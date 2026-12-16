@@ -159,17 +159,19 @@ def _resolve_tag_commit(version: str, *, api_json=gh_json) -> str:
     return sha
 
 
-def _preflight_channel_and_release(version: str, *, api_json=gh_json) -> None:
+def _preflight_channel_and_release(version: str, *, allow_existing_plan: bool = False, api_json=gh_json) -> None:
     """Fail fast before 1-2h of builds if a plan already exists or channels already serve >= version."""
     rel = api_json(f'repos/{UNIFIED_REPO}/releases/tags/v{version}')
     if not isinstance(rel, dict) or rel.get('draft') or rel.get('prerelease'):
         raise ValueError(f'GitHub release v{version} is not a stable published release')
     asset_names = {a.get('name') for a in rel.get('assets', []) if a.get('state') == 'uploaded'}
-    if 'release-delivery-plan.json' in asset_names:
+    if not allow_existing_plan and 'release-delivery-plan.json' in asset_names:
         raise ValueError(
             f'Release v{version} already has a frozen release-delivery-plan.json; '
             'resume delivery directly or cut a new deferred release version.'
         )
+    if allow_existing_plan:
+        return
     channels_raw = api_json(f'repos/{UNIFIED_REPO}/contents/channels.json?ref=release-channels')
     if isinstance(channels_raw, dict) and channels_raw.get('encoding') == 'base64':
         catalog = json.loads(base64.b64decode(channels_raw['content']).decode('utf-8'))
@@ -186,6 +188,7 @@ def _preflight_channel_and_release(version: str, *, api_json=gh_json) -> None:
 
 
 def verify_publication(run_id: int, *, attempt: int | None = None,
+                       allow_existing_plan: bool = False,
                        api_json=gh_json, api_bytes=gh_bytes) -> dict:
     """Resolve and verify an actually published release.yml run using its canonical stamped wheel."""
     endpoint = (
@@ -221,7 +224,7 @@ def verify_publication(run_id: int, *, attempt: int | None = None,
     if tag_commit != source:
         raise ValueError(f'Published tag v{version} points to {tag_commit}, not wheel source {source}')
 
-    _preflight_channel_and_release(version, api_json=api_json)
+    _preflight_channel_and_release(version, allow_existing_plan=allow_existing_plan, api_json=api_json)
 
     pyproject = api_json(f'repos/{UNIFIED_REPO}/contents/pyproject.toml?ref={source}')
     text = base64.b64decode(pyproject['content']).decode('utf-8')
@@ -263,7 +266,8 @@ def check_authored_pins(pyproject_text: str, *, api_json=gh_json) -> list[dict]:
 
 
 def validate_runtime_metadata(meta: dict, *, expected_source: str, expected_target: str,
-                              expected_producer_run: int, expected_app_run: int) -> dict:
+                              expected_producer_run: int, expected_app_run: int,
+                              expected_producer_source: str | None = None) -> dict:
     """Validate compact consumer-runtime-metadata-<target> before signing or delivery."""
     if meta.get('schemaVersion') != 1:
         raise ValueError(f'Unsupported runtime metadata schema: {meta.get("schemaVersion")!r}')
@@ -278,6 +282,10 @@ def validate_runtime_metadata(meta: dict, *, expected_source: str, expected_targ
     producer_source = str(meta.get('producerSource', ''))
     if not SHA40.fullmatch(producer_source):
         raise ValueError(f'Invalid producerSource in runtime metadata: {producer_source!r}')
+    if expected_producer_source and producer_source != expected_producer_source:
+        raise ValueError(
+            f'Runtime metadata producerSource {producer_source!r} != expected {expected_producer_source!r}'
+        )
     runtime = meta.get('runtime') or {}
     runtime_sha = str(runtime.get('sha256', ''))
     if not SHA64.fullmatch(runtime_sha):
@@ -389,39 +397,23 @@ def _await_dispatched_run(repo: str, workflow: str, *, after_id: int,
                           expected_head_sha: str | None = None,
                           expected_job_prefix: str | None = None,
                           api_json=gh_json, sleep=time.sleep) -> tuple[int, int]:
-    """Resolve an exact dispatched run; fail closed on ambiguity rather than guessing."""
-    if dispatched_run_id is not None:
-        run = api_json(f'repos/{repo}/actions/runs/{dispatched_run_id}')
-        return int(run['id']), int(run.get('run_attempt', 1))
-
+    """Bind an exact workflow_run_id from REST return_run_details; fail closed if unconfirmed or mismatched."""
+    if dispatched_run_id is None:
+        raise RuntimeError(
+            f'Dispatch of {repo}/{workflow} did not return an exact workflow_run_id (return_run_details). '
+            'Refusing heuristic run-list matching; inspect GitHub Actions and record the exact runId in '
+            'the state file before resuming.'
+        )
     excluded = set(exclude_ids or ())
-    for _ in range(18):
-        data = api_json(f'repos/{repo}/actions/workflows/{workflow}/runs?event=workflow_dispatch&per_page=10')
-        newer = [
-            r for r in (data.get('workflow_runs') or [])
-            if int(r['id']) > after_id and int(r['id']) not in excluded
-            and (not expected_head_sha or r.get('head_sha') == expected_head_sha)
-        ]
-        if expected_job_prefix:
-            matched = []
-            for run in newer:
-                jobs = api_json(f'repos/{repo}/actions/runs/{int(run["id"])}/jobs?per_page=30').get('jobs') or []
-                if any(j.get('name', '').startswith(expected_job_prefix) for j in jobs):
-                    matched.append(run)
-            newer = matched
-        if len(newer) == 1:
-            return int(newer[0]['id']), int(newer[0].get('run_attempt', 1))
-        if len(newer) > 1:
-            ids = ', '.join(str(r['id']) for r in newer)
-            raise RuntimeError(
-                f'Ambiguous concurrent dispatches for {repo}/{workflow} after {after_id} (found runs: {ids}). '
-                'Inspect GitHub Actions and record the exact runId in the state file before resuming.'
-            )
-        sleep(5)
-    raise RuntimeError(
-        f'Dispatched {repo}/{workflow} after run {after_id}, but run readback was not confirmed. '
-        'Inspect GitHub Actions before retrying; do not blindly redispatch.'
-    )
+    if int(dispatched_run_id) in excluded:
+        raise RuntimeError(f'Dispatched run ID {dispatched_run_id} is already recorded in state.')
+    run = api_json(f'repos/{repo}/actions/runs/{int(dispatched_run_id)}')
+    if expected_head_sha and run.get('head_sha') != expected_head_sha:
+        raise RuntimeError(
+            f'Dispatched {repo}/{workflow} run {run["id"]} resolved to head_sha {run.get("head_sha")!r}, '
+            f'not expected producer SHA {expected_head_sha!r}. Start a new state file if main intentionally advanced.'
+        )
+    return int(run['id']), int(run.get('run_attempt', 1))
 
 
 def _refresh_run_status(repo: str, rec: dict, *, api_json=gh_json) -> dict:
@@ -634,13 +626,18 @@ def _deliver_release(state: dict, state_path: Path, pub: dict, candidates: dict,
 
 
 def orchestrate(args) -> dict:
-    pub = verify_publication(args.publication_run, attempt=args.attempt)
     default_dir = Path(os.environ['AMPLIFIER_SCRATCH_DIR']) if os.environ.get('AMPLIFIER_SCRATCH_DIR') else Path(tempfile.gettempdir())
-    state_path = args.state_file or (default_dir / f'refresh-runtimes-{pub["runId"]}.json')
-
+    state_path = args.state_file or (default_dir / f'refresh-runtimes-{args.publication_run}.json')
+    resuming_delivery = False
+    saved_state = None
     if state_path.is_file() and not args.dry_run:
-        saved = json.loads(state_path.read_text(encoding='utf-8'))
-        producer_source = str(saved.get('producerSource', ''))
+        saved_state = json.loads(state_path.read_text(encoding='utf-8'))
+        resuming_delivery = bool((saved_state.get('delivery') or {}).get('runId'))
+
+    pub = verify_publication(args.publication_run, attempt=args.attempt, allow_existing_plan=resuming_delivery)
+
+    if saved_state is not None:
+        producer_source = str(saved_state.get('producerSource', ''))
     else:
         main_ref = gh_json(f'repos/{UNIFIED_REPO}/git/ref/heads/main')
         producer_source = str((main_ref.get('object') or {}).get('sha', ''))
@@ -690,6 +687,7 @@ def orchestrate(args) -> dict:
         validate_runtime_metadata(
             meta, expected_source=pub['source'], expected_target=target,
             expected_producer_run=rid, expected_app_run=pub['runId'],
+            expected_producer_source=producer_source,
         )
 
     frozen_by_target = {

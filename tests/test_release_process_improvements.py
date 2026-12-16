@@ -414,39 +414,38 @@ def test_refresh_runtimes_metadata_coherence_candidates_and_resume(tmp_path):
     }
 
 
-def test_refresh_runtimes_dispatch_ambiguity_and_direct_run_id():
+def test_refresh_runtimes_dispatch_requires_exact_run_id_and_enforces_producer_sha():
     prod_sha = 'b' * 40
-    # Direct workflow_run_id returned by REST return_run_details=true bypasses heuristic polling
+    other_sha = '9' * 40
+    # Direct workflow_run_id matching expected_head_sha succeeds
     direct_id, direct_att = refresh_runtimes._await_dispatched_run(
         refresh_runtimes.UNIFIED_REPO, 'consumer-host-candidates.yml', after_id=100,
-        dispatched_run_id=205,
-        api_json=lambda path: {'id': 205, 'run_attempt': 1} if path.endswith('/205') else pytest.fail(path),
+        dispatched_run_id=205, expected_head_sha=prod_sha,
+        api_json=lambda path: {'id': 205, 'run_attempt': 1, 'head_sha': prod_sha} if path.endswith('/205') else pytest.fail(path),
     )
     assert (direct_id, direct_att) == (205, 1)
 
-    # Fallback readback fails closed on two ambiguous concurrent dispatches
-    def ambiguous_api(path):
-        if '/runs?' in path:
-            return {'workflow_runs': [
-                {'id': 102, 'run_attempt': 1, 'head_sha': prod_sha},
-                {'id': 101, 'run_attempt': 1, 'head_sha': prod_sha},
-            ]}
-        return {'jobs': [{'name': 'native (linux-x86_64, ubuntu-24.04, x64)'}]}
-
-    with pytest.raises(RuntimeError, match='Ambiguous concurrent dispatches'):
+    # Direct workflow_run_id with mismatched head_sha (main advanced on resume) fails closed
+    with pytest.raises(RuntimeError, match='not expected producer SHA'):
         refresh_runtimes._await_dispatched_run(
             refresh_runtimes.UNIFIED_REPO, 'consumer-host-candidates.yml', after_id=100,
-            expected_head_sha=prod_sha, expected_job_prefix='native (linux-x86_64,',
-            api_json=ambiguous_api, sleep=lambda _: None,
+            dispatched_run_id=206, expected_head_sha=prod_sha,
+            api_json=lambda path: {'id': 206, 'run_attempt': 1, 'head_sha': other_sha},
         )
 
-    # Excluding an already-recorded run ID resolves unambiguously to the new run
-    rid, att = refresh_runtimes._await_dispatched_run(
-        refresh_runtimes.UNIFIED_REPO, 'consumer-host-candidates.yml', after_id=100,
-        exclude_ids={101}, expected_head_sha=prod_sha, expected_job_prefix='native (linux-x86_64,',
-        api_json=ambiguous_api, sleep=lambda _: None,
-    )
-    assert (rid, att) == (102, 1)
+    # Missing workflow_run_id fails closed instead of heuristic run-list adoption
+    with pytest.raises(RuntimeError, match='Refusing heuristic run-list matching'):
+        refresh_runtimes._await_dispatched_run(
+            refresh_runtimes.UNIFIED_REPO, 'consumer-host-candidates.yml', after_id=100,
+            dispatched_run_id=None, expected_head_sha=prod_sha,
+        )
+
+    # Already-recorded run ID is refused
+    with pytest.raises(RuntimeError, match='already recorded in state'):
+        refresh_runtimes._await_dispatched_run(
+            refresh_runtimes.UNIFIED_REPO, 'consumer-host-candidates.yml', after_id=100,
+            dispatched_run_id=101, exclude_ids={101}, expected_head_sha=prod_sha,
+        )
 
 
 def test_refresh_runtimes_verify_publication_uses_stamped_wheel_not_workflow_head(tmp_path):
