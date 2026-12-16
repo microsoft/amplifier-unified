@@ -21,9 +21,11 @@ providers and cached model catalogs via `app_control` (`providers.list`, then
 `{id, provider_type, enabled, default_model, priority}` (never including keys or
 secrets; strip any `provider-` prefix from `module` for `provider_type`), and
 pass them to `resolve_provider.py` via `--providers-json` and `--models-json`
-(using `--auto` when no model is named or on high-stakes work, including with 0
-extra providers). Fall back to `session.handoff.start` with `intent` omitted
-only when an explicit `effort` override or durable root persistence is needed.
+(using `--auto` with `--exclude-provider` and `--exclude-model` set to the
+current session's provider/model when no reviewer is named or on high-stakes
+work, including with 0 extra providers). Only fall back to
+`session.handoff.start` (always omitting `intent`) when an explicit `effort`
+override or durable root persistence is needed.
 Reuse an existing root via `coordination.send` only for the same commissioned
 assignment or an ongoing domain-owning chat named or implied by the user; never
 recycle a completed review chat for an unrelated topic or pick an arbitrary chat

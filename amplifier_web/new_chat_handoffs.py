@@ -52,7 +52,7 @@ def definitions(schema, string):
                 "Visibility classification only; never grants permission or alters access inheritance. "
                 "Omit intent for all agent-orchestrated work whose result you will consume — including background "
                 "reviews, second opinions, tests, or subtasks — even when the user requested that work in the current "
-                "turn (defaults to hidden autonomous in Full mode; Ask mode rejects explicit autonomous). Pass "
+                "turn (defaults to hidden autonomous in Full mode, and user_directed in Ask mode where explicit autonomous is rejected). Pass "
                 "user_directed in Full mode ONLY from the current root when the user explicitly asked to start a new "
                 "chat intended for their direct participation (for example, to open and continue themselves); a human "
                 "request for the underlying task alone is insufficient."
