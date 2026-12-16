@@ -365,7 +365,7 @@ class HostSettingsTests(unittest.TestCase):
             "config:\n  providers:\n  - id: primary\n    module: provider-openai\n    config:\n      default_model: gpt-5\nconfigurator:\n  disabled:\n    providers:\n",
             "config:\n  providers:\n  - id: primary\n    module: provider-openai\n    config:\n      default_model: gpt-5\nconfigurator:\n  disabled:\n",
             "config:\n  providers:\n  - id: primary\n    module: provider-openai\n    config:\n      default_model: gpt-5\nconfigurator:\noverrides:\nsources:\nbundle:\n",
-            "config:\n  providers:\n  - id: primary\n    module: provider-openai\n    config:\n      default_model: gpt-5\noverrides:\n  primary:\nconfigurator:\n  disabled:\n    providers:\n",
+            "config:\n  providers:\n  - id: primary\n    module: provider-openai\n    config:\n      default_model: gpt-5\noverrides:\n  primary:\n  tool-filesystem:\nconfigurator:\n  disabled:\n    providers:\n",
         ]
         for raw_yaml in yaml_cases:
             with self.subTest(raw_yaml=raw_yaml):
@@ -396,7 +396,7 @@ class HostSettingsTests(unittest.TestCase):
                 self.assertEqual(naming_backfill.default_provider(fake_setup, "/workspace"), ("primary", "gpt-5"))
 
                 # Exercise host/session mount-path helpers with null overrides/configurator/bundle/sources.
-                from amplifier_web import chat_permissions, runtime_profiles
+                from amplifier_web import chat_permissions, runtime_profiles, write_policy_refresh
                 from amplifier_web.host.components import explicit_context_forwarding
                 from amplifier_web.host.model_selection import explicit_routing_settings
                 from amplifier_web.host.session import _apply_host_policy
@@ -413,6 +413,9 @@ class HostSettingsTests(unittest.TestCase):
                 self.assertFalse(explicit_routing_settings(settings, []))
                 self.assertEqual(chat_permissions._values(settings), {})
                 self.assertIsInstance(runtime_profiles.configuration_key(settings, Path("/app")), str)
+                policy_source = write_policy_refresh.WritePolicySource(applied, config)
+                write_policy_refresh.LiveWritePolicy(policy_source, settings, "session-1")
+                write_policy_refresh._without_write_defaults(settings)
 
                 # Exercise real SetupManager read, edit, rename, and bundle_selection.defaults.
                 with tempfile.TemporaryDirectory() as directory:
