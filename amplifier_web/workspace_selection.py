@@ -36,16 +36,48 @@ def refresh_workspace_availability(workspaces):
             row['available'] = False
 
 
+def _is_ambient_root(path):
+    """True for user home or filesystem root folders that should not be
+    auto-registered as default workspaces on a fresh installation."""
+    if not path:
+        return False
+    try:
+        resolved = Path(path).expanduser().resolve()
+        home_resolved = Path.home().resolve()
+        anchor_resolved = Path(resolved.anchor).resolve()
+    except (OSError, ValueError, RuntimeError):
+        return False
+    return resolved == home_resolved or resolved == anchor_resolved
+
+
+def _is_active_workspace(row):
+    return not row.get("archived") and row.get("available", True) is not False
+
+
 def initialize(state):
     if "workspaces" not in state:
         from .managed_chats import is_managed
-        paths = [state["settings"]["workspace"]] + [s["workspace"] for s in state["sessions"] if not is_managed(s)]
+        default_path = state["settings"].get("workspace")
+        paths = ([] if _is_ambient_root(default_path) else [default_path]) + [
+            s["workspace"] for s in state["sessions"] if not is_managed(s)
+        ]
         state["workspaces"] = list({_registration(path)["id"]: _registration(path) for path in paths if path}.values())
     refresh_workspace_availability(state['workspaces'])
     selected = next((s for s in state.get("sessions", []) if s["id"] == state.get("selectedSessionId")), {})
     from .managed_chats import is_managed
-    if not is_managed(selected) and state.get("selectedWorkspaceId") not in {w["id"] for w in state["workspaces"]}:
-        state["selectedWorkspaceId"] = next((w["id"] for w in state["workspaces"] if w["path"] == state["settings"]["workspace"]), state["workspaces"][0]["id"] if state["workspaces"] else None)
+    selected_ws_id = state.get("selectedWorkspaceId")
+    selected_ws = next((w for w in state["workspaces"] if w["id"] == selected_ws_id), None)
+    # Reconcile missing selections and archived selections (when not bound to an
+    # explicitly selected session) to the first active workspace or None (managed).
+    needs_reselect = selected_ws is None or (
+        bool(selected_ws.get("archived")) and not selected
+    )
+    if not is_managed(selected) and needs_reselect:
+        active = [w for w in state["workspaces"] if _is_active_workspace(w)]
+        state["selectedWorkspaceId"] = next(
+            (w["id"] for w in active if w.get("path") == state["settings"].get("workspace")),
+            active[0]["id"] if active else None,
+        )
     state.setdefault("canvas", {"open": False, "events": []})
     state["canvas"].setdefault("id", uuid.uuid4().hex)
 

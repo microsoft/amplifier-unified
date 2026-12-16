@@ -656,6 +656,41 @@ def _expand_module_configuration(node, in_provider=False):
     return result
 
 
+def provision_scratch_dir(home, session_id):
+    """Provision a session-owned scratch directory without modifying TMPDIR.
+
+    Lives under ``<app_home>/sessions/<session_id>/scratch`` so it works
+    uniformly across managed chats, workspaces and Git worktrees without
+    polluting repository working trees, and is automatically cleaned up when
+    managed deletion removes the session state directory.
+    """
+    sid = str(session_id)
+    if (
+        not sid
+        or sid in {".", ".."}
+        or "/" in sid
+        or "\\" in sid
+        or "\x00" in sid
+        or Path(sid).name != sid
+    ):
+        raise ValueError("Invalid session_id for scratch directory.")
+    sessions_root = Path(home).expanduser().resolve() / "sessions"
+    sessions_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if sessions_root.is_symlink():
+        raise ValueError("Sessions root must not be a symbolic link.")
+    session_root = sessions_root / sid
+    if session_root.parent != sessions_root:
+        raise ValueError("Session scratch directory escapes sessions root.")
+    session_root.mkdir(mode=0o700, exist_ok=True)
+    scratch_dir = session_root / "scratch"
+    if session_root.is_symlink() or scratch_dir.is_symlink():
+        raise ValueError("Session scratch directory must not be a symbolic link.")
+    scratch_dir.mkdir(mode=0o700, exist_ok=True)
+    if scratch_dir.resolve(strict=True) != sessions_root / sid / "scratch":
+        raise ValueError("Session scratch directory must not be a symbolic link.")
+    return scratch_dir
+
+
 def _apply_host_policy(bundle, config, *, execution_workspace=None):
     """Host write boundaries cover file, patch and image tools, including snapshots."""
     from ..access_mode import restore_file_policy, full_file_policy
@@ -1372,6 +1407,10 @@ async def prepare_manager(workspace, *, runtime=None, bundle=None, background_de
         prepare_registry(config)
     # Registry/cache ownership is passed explicitly below. AMPLIFIER_HOME must
     # remain the community data root, including for mounted CI logging hooks.
+    # Provision session scratch before chdir so a relative config.home cannot
+    # resolve inside the workspace.
+    scratch_dir = provision_scratch_dir(config.home, runtime.session_id)
+    os.environ["AMPLIFIER_SCRATCH_DIR"] = str(scratch_dir)
     execution_workspace = Path(execution_workspace or config.workspace).expanduser().resolve(strict=True)
     os.chdir(execution_workspace)
     from ..session_files import capture_dir
@@ -1577,6 +1616,7 @@ async def prepare_manager(workspace, *, runtime=None, bundle=None, background_de
         from ..session_files import capture_dir
         install_request_redaction(coordinator, directory=capture_dir(config.workspace, runtime.session_id))
         coordinator.register_capability('web.history_workspace', str(config.workspace))
+        coordinator.register_capability('session.scratch_dir', str(scratch_dir))
         coordinator.register_capability('web.provider_credentials_bound',
                                         bool(decision_accounts.records) or getattr(loaded, '_host_provider_credentials_bound', False))
         # Freeze credential/file/source/generation identity before provider

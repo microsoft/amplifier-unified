@@ -479,9 +479,11 @@ def run(home, identity, progress=None):
                     _record_file(value, 'AGENTS.md', status)
                     # The host loads .amplifier/AGENTS.md automatically. The
                     # relative include keeps root guidance/memory portable.
-                if starter['instructions'] or starter.get('scratch'):
-                    includes = ('@../AGENTS.md\n' if starter['instructions'] else '') + ('@../SCRATCH.md\n' if starter.get('scratch') else '')
-                    status = _write_new(root, '.amplifier', 'AGENTS.md', includes)
+                if starter['instructions']:
+                    # Only include stable workspace guidance in .amplifier/AGENTS.md.
+                    # Mutable SCRATCH.md stays on disk for on-demand reads so editing
+                    # it never invalidates provider prompt caches or thinking bindings.
+                    status = _write_new(root, '.amplifier', 'AGENTS.md', '@../AGENTS.md\n')
                     _record_file(value, '.amplifier/AGENTS.md', status)
                 if starter['bundle'] or automatic_starter(starter):
                     import yaml
