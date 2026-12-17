@@ -332,7 +332,7 @@ dependencies = [
 [[package]]
 name = "amplifier-module-loop-live"
 version = "0.2.0"
-source = { git = "https://github.com/microsoft/amplifier-module-loop-live?rev=c3978c65d6a586d7955e5b5ff35bfae00bda0517#c3978c65d6a586d7955e5b5ff35bfae00bda0517" }
+source = { git = "https://github.com/microsoft/amplifier-module-loop-live?rev=1d60936cd9cce1a4b5ce32f7d878c1b00ab6d105#1d60936cd9cce1a4b5ce32f7d878c1b00ab6d105" }
 dependencies = [
     { name = "amplifier-module-loop-streaming" },
     { name = "jsonschema" },
@@ -665,7 +665,7 @@ dev = [
     { name = "amplifier-module-context-simple", git = "https://github.com/microsoft/amplifier-module-context-simple?rev=main" },
     { name = "amplifier-module-hook-context-intelligence", git = "https://github.com/microsoft/amplifier-bundle-context-intelligence?subdirectory=modules%2Fhook-context-intelligence&rev=e46c09fa262136f96e648a4aa905ad3afd62b7ac" },
     { name = "amplifier-module-hooks-candidate-guard", git = "https://github.com/microsoft/amplifier-bundle-converge?subdirectory=modules%2Fhooks-candidate-guard&rev=13211667dee78c3ab9e1ec20bb432dea49a24ba3" },
-    { name = "amplifier-module-loop-live", git = "https://github.com/microsoft/amplifier-module-loop-live?rev=c3978c65d6a586d7955e5b5ff35bfae00bda0517" },
+    { name = "amplifier-module-loop-live", git = "https://github.com/microsoft/amplifier-module-loop-live?rev=1d60936cd9cce1a4b5ce32f7d878c1b00ab6d105" },
     { name = "amplifier-module-provider-anthropic", git = "https://github.com/microsoft/amplifier-module-provider-anthropic?rev=9a165b8a0743daf2896f9190b7faadb75cae919e" },
     { name = "amplifier-module-provider-openai", extras = ["native"], git = "https://github.com/microsoft/amplifier-module-provider-openai?rev=main" },
     { name = "amplifier-module-provider-openai-chatgpt", git = "https://github.com/microsoft/amplifier-module-provider-openai-chatgpt?rev=a37b1595de1270b786b560b97aa4108391469597" },
