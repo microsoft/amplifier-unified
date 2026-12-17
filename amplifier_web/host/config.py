@@ -225,16 +225,18 @@ def worker_environment():
     because a worker inherited the server's environment.
     """
     from ..update_sources import store_environment
-    return {**{name: value for name, value in os.environ.items()
-            if name not in _KEY_FILE_VALUES or value != _KEY_FILE_VALUES[name]},
-            **store_environment(app_home())}
+    with _KEY_ENV_LOCK:
+        env = {name: value for name, value in os.environ.items()
+               if name not in _KEY_FILE_VALUES or value != _KEY_FILE_VALUES[name]}
+    return {**env, **store_environment(app_home())}
 
 
 def credential_environment_source(name):
     """Describe the effective environment value without returning its contents."""
-    if name in _KEY_FILE_VALUES and os.environ.get(name) == _KEY_FILE_VALUES[name]:
-        return "key-file"
-    return "environment"
+    with _KEY_ENV_LOCK:
+        if name in _KEY_FILE_VALUES and os.environ.get(name) == _KEY_FILE_VALUES[name]:
+            return "key-file"
+        return "environment"
 
 
 _ENVIRONMENT_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::([^}]*))?\}")
@@ -251,9 +253,10 @@ def missing_environment_available(name):
     """Passive recovery check for one actually encountered missing reference."""
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,255}", name):
         return False
-    values = _read_keys(declared_shared_home() / "keys.env")
-    if name in os.environ and (name not in _KEY_FILE_VALUES or os.environ[name] != _KEY_FILE_VALUES[name]):
-        values[name] = os.environ[name]
+    with _KEY_ENV_LOCK:
+        values = _read_keys(declared_shared_home() / "keys.env")
+        if name in os.environ and (name not in _KEY_FILE_VALUES or os.environ[name] != _KEY_FILE_VALUES[name]):
+            values[name] = os.environ[name]
     # A no-fallback ${NAME} accepts an empty but present value too.
     return name in values
 

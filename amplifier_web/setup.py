@@ -524,12 +524,12 @@ class SetupManager:
             # One new observation after same-account credential renewal. Never
             # reuse a response across accounts or loop on continuously changing
             # credentials; ordinary failure/cancellation does not retry.
-            with self.read_snapshot(workspace):
-                can_retry=(captured_row.get('module')=='provider-openai-chatgpt'
-                           and captured_row==configured_row() and identity!=self.catalog_key(args,workspace)
-                           and binding==self.catalog_key(args,workspace,binding=True))
-            if _rotation_retry and can_retry:
-                return await self.cached_probe(action,args,workspace,_rotation_retry=False)
+            if _rotation_retry and captured_row.get('module')=='provider-openai-chatgpt':
+                with self.read_snapshot(workspace):
+                    can_retry=(captured_row==configured_row() and identity!=self.catalog_key(args,workspace)
+                               and binding==self.catalog_key(args,workspace,binding=True))
+                if can_retry:
+                    return await self.cached_probe(action,args,workspace,_rotation_retry=False)
             raise
         if not _unchanged():
             self.catalog.discard(key)

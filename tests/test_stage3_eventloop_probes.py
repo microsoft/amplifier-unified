@@ -188,21 +188,33 @@ class _FakeWarmCatalog:
 class _FakeWarmManager:
     global_only = False
 
-    def __init__(self, row_id: str, *, entered: threading.Event | None = None, release: threading.Event | None = None):
-        self._row_id = row_id
+    def __init__(
+        self,
+        current_row: list[str],
+        *,
+        entered: threading.Event | None = None,
+        release: threading.Event | None = None,
+        performed: list[tuple[str, dict]] | None = None,
+    ):
+        self._current_row = current_row
         self._entered = entered
         self._release = release
+        self._blocked_once = False
+        self._performed = performed
 
     def config(self, _ws):
-        if self._entered is not None and self._release is not None:
+        if self._entered is not None and self._release is not None and not self._blocked_once:
+            self._blocked_once = True
             self._entered.set()
             self._release.wait(timeout=5.0)
+        rid = self._current_row[0]
         return SimpleNamespace(
-            configured_connections=[{"id": self._row_id, "module": "provider-openai", "config": {}}]
+            configured_connections=[{"id": rid, "module": "provider-openai", "config": {}}]
         )
 
     def provider_rows(self, _ws):
-        return [{"id": self._row_id, "module": "provider-openai", "enabled": True}]
+        rid = self._current_row[0]
+        return [{"id": rid, "module": "provider-openai", "enabled": True}]
 
     def catalog_key(self, args, _ws):
         return f"key:{args['id']}"
@@ -210,49 +222,124 @@ class _FakeWarmManager:
     def catalog_revision(self, _args, _ws):
         return "rev-1"
 
+    async def perform(self, action, args):
+        if self._performed is not None:
+            self._performed.append((action, dict(args)))
+        return {}
 
-async def test_warm_providers_drops_superseded_out_of_order_inspection(tmp_path: Path):
-    """If an older warm_providers() thread finishes after a newer one, it must not overwrite the newer roster."""
+
+async def test_warm_providers_rereads_fresh_when_superseded_and_preserves_refresh(tmp_path: Path, monkeypatch):
+    """A superseded off-thread warm re-reads fresh under the lock: never publishes stale data and never drops refresh=True."""
     ws = str(tmp_path)
     old_entered = threading.Event()
     release_old = threading.Event()
+    current_row = ["old-conn"]
     published_rosters: list[list[str]] = []
+    performed: list[tuple[str, dict]] = []
+
+    monkeypatch.setattr("amplifier_web.chat_helpers.describe", lambda *_a, **_k: {})
+
+    async def _noop_flush():
+        return None
 
     mgmt = object.__new__(Management)
-    state = {"setup": {"providersWorkspace": ws, "providersLocation": {"kind": "workspace"}}, "modelCatalogs": {}}
+    state = {
+        "setup": {"providersWorkspace": ws, "providersLocation": {"kind": "workspace"}},
+        "modelCatalogs": {},
+        "settings": {},
+    }
     mgmt.service = SimpleNamespace(
         lock=asyncio.Lock(),
         state=state,
         _state=state,
+        data_dir=tmp_path,
         management=mgmt,
         runtime=None,
+        prompt_suggestions=SimpleNamespace(manager=None),
         projections=SimpleNamespace(sessions=lambda _s: SimpleNamespace(active=())),
         _publish_changes=lambda **_kw: None,
+        _publish_progress=lambda **_kw: None,
+        _flush_pending_progress=_noop_flush,
     )
     mgmt.provider_catalog = _FakeWarmCatalog()
     mgmt.catalog_rosters = {}
     mgmt._warm_generations = {}
+    mgmt.catalog_limit = asyncio.Semaphore(3)
     mgmt.publish_catalog_roster = lambda _mgr, _w, rows: (published_rosters.append([r["id"] for r in rows]) or True)
 
     old_task = asyncio.create_task(
-        mgmt.warm_providers(_FakeWarmManager("old-conn", entered=old_entered, release=release_old), ws)
+        mgmt.warm_providers(
+            _FakeWarmManager(current_row, entered=old_entered, release=release_old, performed=performed),
+            ws,
+            refresh=True,
+        )
     )
     assert await asyncio.to_thread(old_entered.wait, 5.0)
-    # Newer warm starts and finishes while old_task is still in worker thread!
-    await mgmt.warm_providers(_FakeWarmManager("new-conn"), ws)
+    # Config switches to new-conn and a newer warm (or browse) finishes while old_task is off-thread!
+    current_row[0] = "new-conn"
+    await mgmt.warm_providers(_FakeWarmManager(current_row, performed=performed), ws, refresh=False)
     release_old.set()
     await old_task
 
+    # Stale "old-conn" was NEVER published, newer "new-conn" remains authoritative,
+    # AND old_task's explicit refresh=True ran against the fresh "new-conn" instead of being dropped!
     assert mgmt.catalog_rosters[(ws, False)] == {"key:new-conn"}
-    assert published_rosters == [["new-conn"]]
+    assert ["old-conn"] not in published_rosters
+    assert published_rosters[-1] == ["new-conn"]
     assert set(state["modelCatalogs"]) == {"key:new-conn"}
+    assert performed == [("providers.models", {"id": "new-conn", "workspace": ws, "refresh": True})]
+
+
+def test_key_env_lock_serializes_readers_and_load_keys(tmp_path: Path, monkeypatch):
+    from amplifier_web.host import config as host_config
+
+    keys_file = tmp_path / "keys.env"
+    keys_file.write_text("STAGE3_LOCK_TEST_KEY=secret-from-file\n", encoding="utf-8")
+    monkeypatch.delenv("STAGE3_LOCK_TEST_KEY", raising=False)
+    monkeypatch.setattr(host_config, "_KEY_FILE_VALUES", {})
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_read_keys = host_config._read_keys
+
+    def slow_read_keys(path):
+        vals = real_read_keys(path)
+        if path == keys_file:
+            entered.set()
+            release.wait(timeout=5.0)
+        return vals
+
+    monkeypatch.setattr(host_config, "_read_keys", slow_read_keys)
+
+    writer = threading.Thread(target=host_config._load_keys, args=(keys_file,))
+    writer.start()
+    assert entered.wait(timeout=5.0)
+
+    reader_done = threading.Event()
+    observed_source: list[str] = []
+
+    def reader():
+        observed_source.append(host_config.credential_environment_source("STAGE3_LOCK_TEST_KEY"))
+        reader_done.set()
+
+    t_read = threading.Thread(target=reader)
+    t_read.start()
+    # Reader MUST block on _KEY_ENV_LOCK until writer completes (cannot observe mid-update state).
+    assert not reader_done.wait(timeout=0.08)
+    release.set()
+    writer.join(timeout=5.0)
+    t_read.join(timeout=5.0)
+    assert observed_source == ["key-file"]
+    assert "STAGE3_LOCK_TEST_KEY" not in host_config.worker_environment()
 
 
 def test_read_yaml_content_hash_cache_same_size_same_mtime_and_error_parity(tmp_path: Path):
-    # Missing, non-directory parent, and NUL-byte paths return {} (matching Path.exists() parity).
+    import yaml
+
+    # Missing, non-directory parent, and NUL-byte paths match Path.exists() parity.
     assert shared_settings.read_yaml(tmp_path / "does-not-exist.yaml") == {}
     regular = tmp_path / "file-not-dir"
-    regular.write_text("x", encoding="utf-8")
+    regular.write_bytes(b"x")
     assert shared_settings.read_yaml(regular / "settings.yaml") == {}
     assert shared_settings.read_yaml(str(tmp_path / "bad\x00name.yaml")) == {}
 
@@ -263,17 +350,23 @@ def test_read_yaml_content_hash_cache_same_size_same_mtime_and_error_parity(tmp_
         shared_settings.read_yaml(sub)
 
     empty = tmp_path / "empty.yaml"
-    empty.write_text("", encoding="utf-8")
+    empty.write_bytes(b"")
     assert shared_settings.read_yaml(empty) == {}
 
     bad = tmp_path / "list.yaml"
-    bad.write_text("- a\n- b\n", encoding="utf-8")
+    bad.write_bytes(b"- a\n- b\n")
     with pytest.raises(ValueError, match="Settings must be a mapping"):
         shared_settings.read_yaml(bad)
 
+    # Exact SafeLoader parity: tab after colon raises YAMLError just like Foundation's yaml.safe_load.
+    tab_yaml = tmp_path / "tab.yaml"
+    tab_yaml.write_bytes(b"matrix:\tbalanced\n")
+    with pytest.raises(yaml.YAMLError):
+        shared_settings.read_yaml(tab_yaml)
+
     # Same-size, same-inode, IDENTICAL-mtime rewrite MUST NOT serve stale cached data!
     cfg = tmp_path / "settings.yaml"
-    cfg.write_text("a: 1\n", encoding="utf-8")
+    cfg.write_bytes(b"a: 1\n")
     st0 = cfg.stat()
     first = shared_settings.read_yaml(cfg)
     assert first == {"a": 1}
@@ -283,8 +376,7 @@ def test_read_yaml_content_hash_cache_same_size_same_mtime_and_error_parity(tmp_
     assert shared_settings.read_yaml(cfg) == {"a": 1}
 
     # Overwrite in place with same byte length and force identical mtime/atime!
-    with open(cfg, "wb") as f:
-        f.write(b"a: 2\n")
+    cfg.write_bytes(b"a: 2\n")
     os.utime(cfg, ns=(st0.st_atime_ns, st0.st_mtime_ns))
     assert cfg.stat().st_size == st0.st_size
     assert cfg.stat().st_mtime_ns == st0.st_mtime_ns

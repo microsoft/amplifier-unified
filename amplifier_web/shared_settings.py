@@ -17,25 +17,20 @@ from .session_files import amplifier_home, project_slug, validate_id
 _YAML_CACHE_LOCK = threading.Lock()
 _YAML_CACHE: OrderedDict[tuple[bytes, int], dict] = OrderedDict()
 _YAML_CACHE_LIMIT = 256
-_YAML_LOADER = None
 
 
 # Provider probes import host configuration without activating a session. Keep
 # Foundation imports at the actual settings operation, not at probe startup.
 def read_yaml(path):
-    """Read a YAML mapping with content-hashed caching and C-accelerated CSafeLoader.
+    """Read a YAML mapping with content-hashed caching and exact Foundation parity.
 
-    Keys parsed mappings by exact file byte digest + length (never by coarse
-    mtime alone) so same-size same-tick rewrites on any filesystem never serve
-    stale settings. Falls back to SafeLoader if CSafeLoader rejects syntax that
-    Foundation's pure-Python loader accepts.
+    Keys parsed mappings by exact file byte digest + length (never coarse mtime
+    alone) so same-size same-tick rewrites on any filesystem never serve stale
+    settings. Uses canonical Path.exists() and yaml.safe_load() on cache misses
+    for 100% parser and error parity with amplifier_foundation.settings.read_yaml.
     """
-    global _YAML_LOADER
     target = Path(path)
-    try:
-        if not target.exists():
-            return {}
-    except (OSError, ValueError):
+    if not target.exists():
         return {}
     try:
         raw_bytes = target.read_bytes()
@@ -49,16 +44,8 @@ def read_yaml(path):
         if cached is not None:
             _YAML_CACHE.move_to_end(cache_key)
             return copy.deepcopy(cached)
-    text = raw_bytes.decode("utf-8")
     import yaml
-    if _YAML_LOADER is None:
-        _YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
-    try:
-        value = yaml.load(text, Loader=_YAML_LOADER)
-    except yaml.YAMLError:
-        if _YAML_LOADER is yaml.SafeLoader:
-            raise
-        value = yaml.safe_load(text)
+    value = yaml.safe_load(raw_bytes.decode("utf-8"))
     if value is None:
         return {}
     if not isinstance(value, dict):

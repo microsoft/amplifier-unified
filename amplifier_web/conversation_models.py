@@ -104,7 +104,10 @@ async def browse(management, session, *, refresh=False, instance=None, include_h
         result.update(effective=current.get('pendingModelSelection') or selection or reported_selection(service, current) or result.get('effective', {}),
                       pinned=bool(selection), phase='ready', configurationRevision=revision,
                       nextMessageRevision=desired_revision)
-        management.catalog_rosters[(current['workspace'], current.get('location', {}).get('kind') == 'managed')] = roster
+        browse_scope = (current['workspace'], current.get('location', {}).get('kind') == 'managed')
+        if hasattr(management, '_advance_roster_generation'):
+            management._advance_roster_generation(browse_scope)
+        management.catalog_rosters[browse_scope] = roster
         if archived and '_lastPromptUsage' not in current:
             from .next_message_impact import context_summary
             current['_lastPromptUsage'] = observation(archived)

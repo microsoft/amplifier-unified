@@ -23,6 +23,7 @@ class Management:
         self.catalog_refresh_interval=CATALOG_REFRESH_INTERVAL_SECONDS
         self.catalog_limit=asyncio.Semaphore(3)
         self.catalog_rosters={}
+        self._warm_generations={}
         self.catalog_refresh_task=None
         self.catalog_refresh_requested=False
         self.catalog_refresh_silent=True
@@ -325,6 +326,7 @@ class Management:
                     scopes.add((workspace, False))
                     break
         for stale in self.catalog_rosters.keys() - scopes:
+            self._advance_roster_generation(stale)
             self.catalog_rosters.pop(stale, None)
         await asyncio.gather(*(self.warm_providers(SetupManager(self.service.data_dir,
             catalog=self.provider_catalog, global_only=global_only, allow_missing_workspace=True), workspace, silent=silent)
@@ -363,7 +365,12 @@ class Management:
         entries, pending = {}, []
         async with self.service.lock:
             if getattr(self, '_warm_generations', {}).get(scope) != generation:
-                return  # Superseded by a newer inspection or explicit roster read for this scope.
+                # A competing warm, roster read, browse, or scope eviction
+                # occurred while inspecting off-thread. Re-read fresh under the
+                # lock so a stale roster is never published AND explicit
+                # refresh/probe work is never silently dropped.
+                rows, enabled, revisions = _inspect()
+                self._advance_roster_generation(scope)
             self.catalog_rosters[scope] = {row['sharedCatalogKey'] for row in enabled}
             # The shared cache is read here, just before publication, and only
             # from memory. A copy made before the wait for the lock would
