@@ -43,7 +43,7 @@ GLOBAL_ACTIONS = {
     'session.export': {'conversationExports'},
     'history.refresh': {'sharedHistory'},
     'session.exportDeliver': {'conversationExports'}, 'session.exportResult': {'conversationExports'},
-    'call.mute': {'voice'}, 'call.keepAwake': {'voice'},
+    'call.mute': {'voice'}, 'call.replyMode': {'voice'}, 'call.keepAwake': {'voice'},
     'call.end': {'voice'}, 'call.resumeAudio': {'voice'},
 }
 # Common command bookkeeping and passive Canvas presentation saved by dispatch.

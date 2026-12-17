@@ -262,8 +262,9 @@ ACTION_DEFINITIONS = {
     "settings.update": ("Change voice, workspace or update defaults. Update checks support intervalHours 1, 4, 8 or 24.", schema({"patch": {"type": "object"}}, ["patch"])),
     "state.export": ("Export app state and attached device views", schema()),
     "notification.request": ("Request notification permission on this device", schema()),
-    "call.start": ("Start a realtime voice call on the connected browser", schema({"attemptId": string(200)}, [])),
+    "call.start": ("Start a realtime voice call on the connected browser", schema({"attemptId": string(200), "replyMode": {"enum": ["silent", "spoken"]}}, [])),
     "call.mute": ("Mute or unmute the call microphone", schema({"muted": {"type": "boolean"}, "callId": string(200), "attemptId": string(200), "controlId": string(200)}, ["muted"])),
+    "call.replyMode": ("Switch voice replies between silent (actions & on-screen text) and spoken (talk back)", schema({"replyMode": {"enum": ["silent", "spoken"]}, "callId": string(200), "attemptId": string(200), "controlId": string(200)}, ["replyMode"])),
     "call.keepAwake": ("Keep the calling browser screen awake while its voice call is active; does not grant background execution.", schema({"enabled": {"type": "boolean"}}, ["enabled"])),
     "call.resumeAudio": ("Retry speaker playback on the calling browser without starting a new call or microphone capture.", schema()),
     "call.end": ("End audio while leaving the work running", schema({"callId": string(200), "attemptId": string(200), "controlId": string(200)}, [])),
@@ -4603,14 +4604,14 @@ class AppService:
                     diagnostic_result = theme_library.mutate(self, args, deleting=action == 'theme.delete')
             elif action == "notification.request":
                 effects.append({"type": "notification.request"})
-            elif action in {"call.start", "call.mute", "call.end", "call.keepAwake", "call.resumeAudio"}:
+            elif action in {"call.start", "call.mute", "call.replyMode", "call.end", "call.keepAwake", "call.resumeAudio"}:
                 call_args = dict(args)
                 current_call = getattr(self.voice_service, 'call', None)
                 scoped = bool(args.get('callId') or args.get('attemptId'))
                 if (current_call and current_call.closed and args.get('attemptId')
                         and not args.get('callId') and args['attemptId'] != getattr(current_call, 'attempt_id', None)):
                     current_call = None  # A new local microphone setup owns no host call yet.
-                if action in {'call.mute', 'call.end'} and scoped and current_call:
+                if action in {'call.mute', 'call.replyMode', 'call.end'} and scoped and current_call:
                     if (args.get('callId') and args['callId'] != current_call.id
                             or args.get('attemptId') and args['attemptId'] != getattr(current_call, 'attempt_id', None)):
                         raise AppError("This call is no longer active.", 409, code='stale_call')
@@ -4636,13 +4637,16 @@ class AppService:
                 elif action == "call.mute":
                     if current_call or not scoped:
                         self.state["voice"]["muted"] = args["muted"]
+                elif action == "call.replyMode":
+                    # Projected replyMode updates only when POST /api/voice/reply-mode confirms it.
+                    pass
                 elif action == "call.keepAwake":
                     self.state["voice"]["keepAwake"] = args["enabled"]
                 elif action == "call.end" and current_call:
                     # Capture the owner now. Delayed reconciliation must never
                     # close a replacement call, including explicit agent ends.
                     pending.append((self._end_call, (current_call,)))
-                if action in {'call.end', 'call.mute'} and not scoped and current_call:
+                if action in {'call.end', 'call.mute', 'call.replyMode'} and not scoped and current_call:
                     call_args.update({key: value for key, value in {
                         'callId': current_call.id, 'attemptId': getattr(current_call, 'attempt_id', None)
                     }.items() if value})

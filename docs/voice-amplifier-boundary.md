@@ -36,6 +36,10 @@ The reviewable changes in `repos/amplifier-module-loop-live` touch only its runt
 
 For an installable host before an upstream release, package the reviewed core source with its original base revision, exact patch, and content hashes. Pin the streaming engine dependency to the core's existing commit. Once reviewed upstream, replace the local patch with an immutable released revision and rerun the same generation-correlation fixtures. Do not depend on mutable working-tree paths or require the CLI adapter at runtime.
 
+## Reversible desktop reflexes (fast path)
+
+Unambiguous, reversible desktop commands spoken during an active call (scroll, close an identified tab, back/forward navigation, focus a known window or browser profile, clear answer ink) may bypass the frontier reasoning turn and execute directly through the host's existing `Computers.dispatch` / `ink.clear` boundary. This fast path acquires no new mutation authority: it reuses host admission, command deduplication, Reach work/selection fencing, overlay exclusion, and ink click-through leases. It is skipped whenever the main conversation is actively executing computer work (`computers.running`), consumes its matched transcript fragments to prevent double execution, and persists a compact structured receipt into the shared conversation so follow-up turns stay coherent. In Silent reply mode (`replyMode: "silent"` on `gpt-realtime-2.1` with `create_response: false` and `output_modalities: ["text"]`), the provider generates no spoken audio and non-obvious notices surface through the existing transient `ink.status` channel.
+
 ## Verification limits
 
 These tests establish local protocol and lifecycle behavior, not live audio quality or model access. Native provider steering, cancellation outcomes, worker handoff, and recovery require capability-specific end-to-end evidence. The completion event proves the manager turn returned; it does not certify that every background operation completed or that the user heard the audio.

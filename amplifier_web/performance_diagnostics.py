@@ -41,6 +41,8 @@ TIMING_MARKS = frozenset({
     'history.copy.end', 'history.read.start', 'history.read.end',
     'context.start', 'context.end', 'store.start', 'store.end',
     'continuity.start', 'continuity.end', 'host.observed',
+    'speech.stopped', 'transcript.ready', 'host.admitted',
+    'target.resolved', 'reach.dispatch.start', 'reach.dispatched', 'receipt.recorded', 'delegation.completed',
 })
 PREPARATION_PHASES = frozenset({'provider.hooks', 'context.view', 'context.factory',
                                'surface.prepare', 'provider.budget', 'provider.refit'})
@@ -77,7 +79,7 @@ def timing_metadata(value):
         item = timing_identity(value.get(key))
         if item is not None:
             result[key] = item
-    if type(value.get('kind')) is str and value['kind'] in {'tool', 'bridge', 'host.bridge', 'checkpoint', 'preparation'}:
+    if type(value.get('kind')) is str and value['kind'] in {'tool', 'bridge', 'host.bridge', 'checkpoint', 'preparation', 'voice.copilot'}:
         result['kind'] = value['kind']
     if result.get('kind') == 'preparation' and result.get('operation') not in PREPARATION_PHASES:
         result.pop('operation', None)
