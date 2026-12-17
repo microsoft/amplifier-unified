@@ -402,7 +402,6 @@ def bind_media(session, store):
     registration.hooks.register("tool:pre", policy.observe, priority=-150, name="unified-media-source")
     registration.hooks.register("tool:error", policy.discard, priority=150, name="unified-media-source-error")
     registration.hooks.register("execution:end", policy.clear_pending, priority=150, name="unified-media-source-end")
-    registration.hooks.register("cancel:completed", policy.clear_pending, priority=150, name="unified-media-source-cancel")
     async def close():
         policy.pending.clear()
         policy.paths.clear()

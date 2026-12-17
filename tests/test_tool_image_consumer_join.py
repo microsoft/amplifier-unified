@@ -620,10 +620,11 @@ async def test_source_policy_pending_lifecycle_nested_errors_and_malformed_ids(t
         await coordinator.hooks.emit("tool:error", {"tool_name": "computers", "tool_call_id": "c-1"})
         assert set(policy.pending) == {"c-2"}
 
-        # cancel:completed and execution:end clear remaining pending observations.
+        # cancel:completed must NOT wipe pending before the terminal cancelled checkpoint settles.
         await coordinator.hooks.emit("cancel:completed", {})
-        assert policy.pending == {}
-        await coordinator.hooks.emit("tool:pre", {"tool_name": "computers", "tool_call_id": "c-3", "tool_input": {}})
+        assert set(policy.pending) == {"c-2"}
+
+        # execution:end clears remaining pending observations after a turn completes.
         await coordinator.hooks.emit("execution:end", {})
         assert policy.pending == {}
 
@@ -640,3 +641,87 @@ async def test_source_policy_pending_lifecycle_nested_errors_and_malformed_ids(t
         {"role": "tool", "name": "computers", "tool_call_id": {"bad": 1}, "metadata": {media.NAMESPACE: {"refs": [{}]}}},
     ]
     assert tool_media_sources(malformed, "root-consumer-join") == ({}, {})
+
+
+async def test_stop_during_parallel_batch_classifies_completed_image_and_clears_pending(tmp_path, monkeypatch):
+    from amplifier_module_loop_live.runtime import Input, Runtime
+
+    monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(tmp_path / "app"))
+    _, original = picture(tmp_path, "PNG")
+    encoded = base64.b64encode(original).decode()
+    image_posted = asyncio.Event()
+    slow_started = asyncio.Event()
+
+    async def on_post(event, data):
+        if data.get("tool_call_id") == "call-fast-shot":
+            image_posted.set()
+        return HookResult()
+
+    async def batch_bridge(operation, args):
+        if operation == "dispatch" and args.get("action") == "computers.call":
+            method = (args.get("args") or {}).get("arguments", {}).get("method")
+            if method == "desktop.observe":
+                return {"accepted": True, "result": {"content": [
+                    {"type": "text", "text": '{"ok": true}'},
+                    {"type": "image", "mimeType": "image/png", "data": encoded},
+                ]}}
+        if operation == "dispatch" and args.get("action") == "computers.list":
+            slow_started.set()
+            await asyncio.Event().wait()
+        return None
+
+    class ParallelStopProvider(ScriptedReadProvider):
+        async def complete(self, request, **kwargs):
+            if any(media.NAMESPACE in (m.metadata or {}) for m in request.messages):
+                assert request is self.counted and self.checkpoint_seen()
+                self.capability.validate(request, purpose="transport", request_options=kwargs)
+            self.observed.append([(m.role, m.tool_call_id, base64.b64decode(b.source["data"]))
+                                  for m in request.messages if isinstance(m.content, list)
+                                  for b in m.content if b.type == "image"])
+            self.calls += 1
+            if self.calls == 1 and self.read:
+                return ChatResponse(content=[
+                    ToolCallBlock(id="call-fast-shot", name="computers",
+                                  input={"operation": "call", "method": "desktop.observe",
+                                         "params": {"target": {"kind": "display", "display_id": 1}}}),
+                    ToolCallBlock(id="call-slow-status", name="computers",
+                                  input={"operation": "status"}),
+                ])
+            return ChatResponse(content=[TextBlock(text="offline completion")])
+
+    provider = ParallelStopProvider(tmp_path / "unused")
+    session, store, checkpoint, _, _, host = await actual_root(
+        tmp_path, provider, post=on_post, bridge=batch_bridge)
+    runtime = Runtime(session.session_id)
+    session.coordinator.register_capability("live.runtime", runtime)
+    policy = session.coordinator.get_capability("web.media.source_policy")
+    execution = asyncio.create_task(session.execute(""))
+    try:
+        await runtime.submit(Input("user", "Capture and check status"))
+        async with asyncio.timeout(5):
+            await image_posted.wait()
+            await slow_started.wait()
+        await asyncio.sleep(0.05)
+        await runtime.submit(Input("stop"))
+        await asyncio.wait_for(execution, timeout=5)
+        await checkpoint()
+        assert host.sealed and policy.pending == {}
+    finally:
+        if not execution.done():
+            await runtime.submit(Input("stop"))
+        try:
+            await asyncio.gather(asyncio.wait_for(execution, timeout=5), return_exceptions=True)
+        finally:
+            await session.cleanup()
+
+    reload_provider = ParallelStopProvider(tmp_path / "unused", read=False)
+    resumed, _, checkpoint, _, checks, host = await actual_root(tmp_path, reload_provider, store=store)
+    try:
+        loaded, _ = store.load("root-consumer-join")
+        await resumed.coordinator.get("context").set_messages(loaded)
+        await checkpoint()
+        await resumed.execute("Describe the image saved before Stop")
+        assert reload_provider.observed == [[("tool", "call-fast-shot", original)]]
+        assert checks == [] and host.sealed
+    finally:
+        await resumed.cleanup()
