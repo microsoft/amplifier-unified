@@ -651,3 +651,320 @@ async def test_a_rollback_confirmation_that_is_cancelled_during_the_owner_questi
         host.owner.go()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+def _real_services_handoff(stopped_handoff, monkeypatch):
+    """Persist recovery and restart receipts on disk using real private directory I/O."""
+    import hashlib
+    from amplifier_web import application_retention, windows_files
+    t = stopped_handoff
+    services = Path(t.spec.data_dir) / "config/services"
+    services.mkdir(parents=True, exist_ok=True)
+    rec_path = services / recovery.FILE
+    restart_path = services / runtime.RESTART
+    rec_path.write_text(json.dumps(t.state["receipt"]))
+    restart_path.write_text(json.dumps(t.restart))
+
+    @contextmanager
+    def fake_directory(path, *, owned_root=None, create=False, allow_missing=False):
+        target_dir = Path(path)
+        if not target_dir.exists():
+            if create:
+                target_dir.mkdir(parents=True, exist_ok=True)
+            else:
+                raise FileNotFoundError(target_dir)
+
+        class Owned:
+            def read_private(self, name, *, limit):
+                raw = (target_dir / name).read_bytes()
+                if len(raw) > limit:
+                    raise ValueError("Windows private file exceeds read limit")
+                return raw
+
+            def publish_private(self, name, value, *, replace=False):
+                with (target_dir / name).open("wb" if replace else "xb") as out:
+                    out.write(value)
+
+            @contextmanager
+            def removal_private(self, name, checksum):
+                target = target_dir / name
+                assert hashlib.sha256(target.read_bytes()).hexdigest() == checksum
+
+                def remove():
+                    assert hashlib.sha256(target.read_bytes()).hexdigest() == checksum
+                    target.unlink()
+
+                yield remove
+
+        yield Owned()
+
+    monkeypatch.setattr(windows_files, "address", lambda p: Path(p))
+    monkeypatch.setattr(windows_files, "directory", fake_directory)
+    monkeypatch.setattr(recovery, "read", lambda spec: recovery._parse_owned_recovery(
+        rec_path.read_bytes() if rec_path.exists() else None, spec
+    ))
+    def disk_write(spec, value):
+        validated = recovery._validate(value, spec)
+        rec_path.write_text(json.dumps(validated))
+        t.state["receipt"] = copy.deepcopy(validated)
+        t.state["writes"].append(validated["status"])
+        return copy.deepcopy(validated)
+    monkeypatch.setattr(recovery, "_write", disk_write)
+    monkeypatch.setattr(runtime, "read_restart", lambda spec: recovery._parse_owned_restart(
+        restart_path.read_bytes() if restart_path.exists() else None, spec
+    ))
+    monkeypatch.setattr(application_retention, "process_references", lambda refs: [])
+    return services, rec_path, restart_path
+
+
+def test_reconcile_stopped_restores_intact_handoff_and_removes_stale_restart(stopped_handoff, monkeypatch):
+    t = stopped_handoff
+    _, rec_path, restart_path = _real_services_handoff(t, monkeypatch)
+
+    result = recovery.reconcile_stopped(t.spec, "exact owned task", references=[str(t.spec.data_dir)])
+    assert result == {"reconciled": True, "restored": True, "removed": [runtime.RESTART], "pointerSha256": None}
+    assert rec_path.exists()
+    assert json.loads(rec_path.read_text())["status"] == "restored"
+    assert not restart_path.exists()
+    assert t.state["active"] is None and len(t.state["restores"]) == 1
+
+
+@pytest.mark.parametrize("drift", ["missing-restart", "mismatched-restart", "changed-promoted"])
+def test_reconcile_stopped_removes_drifted_stale_recovery_and_restart_when_stopped(stopped_handoff, monkeypatch, drift):
+    t = stopped_handoff
+    _, rec_path, restart_path = _real_services_handoff(t, monkeypatch)
+    if drift == "missing-restart":
+        restart_path.unlink()
+    elif drift == "mismatched-restart":
+        other = copy.deepcopy(t.restart)
+        other["target"]["attemptId"] = "9" * 32
+        restart_path.write_text(json.dumps(other))
+    elif drift == "changed-promoted":
+        t.state["active"] = None
+
+    result = recovery.reconcile_stopped(t.spec, "exact owned task", references=[str(t.spec.data_dir)])
+    assert result["reconciled"] is True and result["restored"] is False and result["pointerSha256"] is None
+    assert recovery.FILE in result["removed"]
+    if drift != "missing-restart":
+        assert runtime.RESTART in result["removed"]
+    assert not rec_path.exists()
+    assert not restart_path.exists()
+
+
+def test_reconcile_stopped_removes_orphaned_stale_restart_without_recovery(stopped_handoff, monkeypatch):
+    t = stopped_handoff
+    _, rec_path, restart_path = _real_services_handoff(t, monkeypatch)
+    rec_path.unlink()
+
+    result = recovery.reconcile_stopped(t.spec, "exact owned task", references=[str(t.spec.data_dir)])
+    assert result == {"reconciled": True, "restored": False, "removed": [runtime.RESTART], "pointerSha256": None}
+    assert not restart_path.exists()
+
+
+@pytest.mark.parametrize("case", [
+    "running-task", "live-pid", "active-process-ref", "raced-task-after-restore-failure",
+    "corrupt-recovery", "corrupt-restart", "foreign-registration",
+    "already-restored", "already-acknowledged",
+])
+def test_reconcile_stopped_refuses_unsafe_or_ignores_foreign_and_terminal(stopped_handoff, monkeypatch, case):
+    from amplifier_web import application_retention
+    t = stopped_handoff
+    _, rec_path, restart_path = _real_services_handoff(t, monkeypatch)
+
+    if case == "running-task":
+        t.observed.update(state=4, instances=1)
+    elif case == "live-pid":
+        t.live.add(t.restart["run"]["pid"])
+    elif case == "active-process-ref":
+        monkeypatch.setattr(application_retention, "process_references", lambda refs: [9999])
+    elif case == "raced-task-after-restore-failure":
+        def raced_recover(spec, xml):
+            t.observed.update(state=4, instances=1)
+            raise ValueError("drifted binding")
+        monkeypatch.setattr(recovery, "recover_stopped", raced_recover)
+    elif case == "corrupt-recovery":
+        rec_path.write_text("{corrupt")
+    elif case == "corrupt-restart":
+        restart_path.write_text("{corrupt")
+    elif case == "foreign-registration":
+        foreign_rec = copy.deepcopy(t.state["receipt"])
+        foreign_rec["registration"] = "9" * 32
+        foreign_rec["restart"]["run"]["registration"] = "9" * 32
+        rec_path.write_text(json.dumps(foreign_rec))
+        foreign_restart = copy.deepcopy(t.restart)
+        foreign_restart["run"]["registration"] = "9" * 32
+        restart_path.write_text(json.dumps(foreign_restart))
+    elif case in {"already-restored", "already-acknowledged"}:
+        status = "restored" if case == "already-restored" else "acknowledged"
+        rec_path.write_text(json.dumps({**t.state["receipt"], "status": status}))
+        restart_path.unlink()
+
+    before_rec = rec_path.read_bytes() if rec_path.exists() else None
+    before_restart = restart_path.read_bytes() if restart_path.exists() else None
+
+    if case in {"foreign-registration", "already-restored", "already-acknowledged"}:
+        result = recovery.reconcile_stopped(t.spec, "exact owned task", references=[str(t.spec.data_dir)])
+        assert result == {"reconciled": False, "restored": False, "removed": [], "pointerSha256": None}
+    else:
+        with pytest.raises(ValueError):
+            recovery.reconcile_stopped(t.spec, "exact owned task", references=[str(t.spec.data_dir)])
+
+    assert (rec_path.read_bytes() if rec_path.exists() else None) == before_rec
+    assert (restart_path.read_bytes() if restart_path.exists() else None) == before_restart
+
+
+@pytest.mark.parametrize("mutation", ["receipt-restoring", "pointer-changed"])
+def test_reconcile_stopped_preserves_recovery_after_partial_restore_mutation(stopped_handoff, monkeypatch, mutation):
+    from amplifier_web import deployment
+    t = stopped_handoff
+    _, rec_path, restart_path = _real_services_handoff(t, monkeypatch)
+    pointer_path = Path(t.spec.data_dir) / "updates/application-active.json"
+    deployment.write_private(pointer_path, json.dumps(t.state["active"]), owned_root=Path(t.spec.data_dir))
+
+    def partial_recover(spec, xml):
+        if mutation == "receipt-restoring":
+            rec_path.write_text(json.dumps({**t.state["receipt"], "status": "restoring"}))
+        else:
+            pointer_path.unlink()
+        raise ValueError("post-mutation restore failure")
+
+    monkeypatch.setattr(recovery, "recover_stopped", partial_recover)
+    before_restart = restart_path.read_bytes()
+
+    with pytest.raises(ValueError, match="post-mutation restore failure"):
+        recovery.reconcile_stopped(t.spec, "exact owned task", references=[str(t.spec.data_dir)])
+
+    assert rec_path.exists()
+    assert restart_path.read_bytes() == before_restart
+
+
+def test_reconcile_stopped_refuses_when_task_starts_during_process_scan(stopped_handoff, monkeypatch):
+    from amplifier_web import application_retention
+    t = stopped_handoff
+    _, rec_path, restart_path = _real_services_handoff(t, monkeypatch)
+    rec_path.unlink()
+    before_restart = restart_path.read_bytes()
+
+    calls = {"n": 0}
+
+    def scan_with_task_start(refs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            t.observed.update(state=4, instances=1)
+        return []
+
+    monkeypatch.setattr(application_retention, "process_references", scan_with_task_start)
+    with pytest.raises(ValueError, match="not confirmed stopped"):
+        recovery.reconcile_stopped(t.spec, "exact owned task", references=[str(t.spec.data_dir)])
+
+    assert restart_path.read_bytes() == before_restart
+
+
+def test_reconcile_stopped_rejects_unrelated_pointer_published_after_restore(stopped_handoff, monkeypatch):
+    from amplifier_web import deployment
+    t = stopped_handoff
+    _, _, restart_path = _real_services_handoff(t, monkeypatch)
+    pointer_path = Path(t.spec.data_dir) / "updates/application-active.json"
+    real_recover = recovery.recover_stopped
+
+    def recover_then_plant_pointer(spec, xml, *, before_effect=None):
+        result = real_recover(spec, xml, before_effect=before_effect)
+        deployment.write_private(pointer_path, '{"spoofed": true}', owned_root=Path(t.spec.data_dir))
+        return result
+
+    monkeypatch.setattr(recovery, "recover_stopped", recover_then_plant_pointer)
+    before_restart = restart_path.read_bytes()
+
+    with pytest.raises(ValueError, match="restored application binding changed"):
+        recovery.reconcile_stopped(t.spec, "exact owned task", references=[str(t.spec.data_dir)])
+
+    assert restart_path.read_bytes() == before_restart
+
+
+def test_reconcile_stopped_enforces_before_effect_after_restore_before_deleting_restart(stopped_handoff, monkeypatch):
+    from amplifier_web import application_retention
+    t = stopped_handoff
+    _, _, restart_path = _real_services_handoff(t, monkeypatch)
+    before_restart = restart_path.read_bytes()
+    state = {"valid": True, "rebound": False, "scans": 0}
+
+    def scan(refs):
+        state["scans"] += 1
+        if state["scans"] == 2:
+            state["valid"] = False
+        return []
+
+    def guard():
+        if not state["valid"]:
+            raise ValueError("confirmation invalidated during post-restore scan")
+
+    monkeypatch.setattr(application_retention, "process_references", scan)
+    with pytest.raises(ValueError, match="confirmation invalidated"):
+        recovery.reconcile_stopped(
+            t.spec, "exact owned task",
+            references=[str(t.spec.data_dir)],
+            before_effect=guard,
+            on_restored=lambda sha: state.__setitem__("rebound", True),
+        )
+
+    assert state["rebound"] is True
+    assert restart_path.read_bytes() == before_restart
+
+
+def test_reconcile_stopped_rechecks_stopped_state_between_recovery_and_restart_deletion(stopped_handoff, monkeypatch):
+    from amplifier_web import application_retention
+    t = stopped_handoff
+    _, rec_path, restart_path = _real_services_handoff(t, monkeypatch)
+    t.state["active"] = None  # Force pre-mutation binding drift into stale cleanup path.
+    before_restart = restart_path.read_bytes()
+
+    def scan(refs):
+        # Once task-app-recovery.json has been deleted, simulate Task Scheduler starting.
+        if not rec_path.exists():
+            t.observed.update(state=4, instances=1)
+        return []
+
+    monkeypatch.setattr(application_retention, "process_references", scan)
+    with pytest.raises(ValueError, match="not confirmed stopped"):
+        recovery.reconcile_stopped(t.spec, "exact owned task", references=[str(t.spec.data_dir)])
+
+    assert not rec_path.exists()
+    assert restart_path.read_bytes() == before_restart
+
+
+def test_reconcile_stopped_refuses_when_task_starts_during_before_effect(stopped_handoff, monkeypatch):
+    t = stopped_handoff
+    _, rec_path, restart_path = _real_services_handoff(t, monkeypatch)
+    rec_path.unlink()
+    before_restart = restart_path.read_bytes()
+    calls = {"n": 0}
+
+    def guard_then_task_starts():
+        calls["n"] += 1
+        if calls["n"] == 2:
+            t.observed.update(state=4, instances=1)
+
+    with pytest.raises(ValueError, match="not confirmed stopped"):
+        recovery.reconcile_stopped(
+            t.spec, "exact owned task",
+            references=[str(t.spec.data_dir)],
+            before_effect=guard_then_task_starts,
+        )
+
+    assert restart_path.read_bytes() == before_restart
+
+
+def test_recover_stopped_blocks_restored_write_when_task_starts_during_pointer_restore(stopped_handoff, monkeypatch):
+    t = stopped_handoff
+    _, rec_path, _ = _real_services_handoff(t, monkeypatch)
+    orig_restore = generations.restore
+
+    def restore_then_task_starts(home, promoted, previous, bootstrap, **kwargs):
+        orig_restore(home, promoted, previous, bootstrap, **kwargs)
+        t.observed.update(state=4, instances=1)
+
+    monkeypatch.setattr(generations, "restore", restore_then_task_starts)
+    with pytest.raises(ValueError, match="not confirmed stopped"):
+        recovery.recover_stopped(t.spec, "exact owned task")
+
+    assert json.loads(rec_path.read_text())["status"] == "restoring"

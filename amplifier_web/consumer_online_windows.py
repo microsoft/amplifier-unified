@@ -649,6 +649,233 @@ def _settled_preparation_journal(root, owner, selection, raw_journal):
 _ROLLBACK_AUTHORITY_FILES = frozenset({payload.RECEIPT, payload.QUALIFICATION, 'application'})
 
 
+def _stale_completed_setup_journal(root, owner, raw_journal, *, active_setup=None):
+    """True only for a verified completed rolled-back/unchanged earlier Setup journal.
+
+    Never matches unfinished journals, completed ``refreshed`` journals,
+    non-setup journals, foreign registrations, malformed records, a journal
+    matching the active abandoned preparation (whose ``setupBaseline`` proof is
+    consumed by ``_retire_preparation``), or a journal carrying a
+    ``setupBaseline`` proof still needed because the current host cannot pass
+    normal ``payload.runtime(root)`` validation.
+    """
+    if raw_journal is None:
+        return False
+    try:
+        journal = json.loads(raw_journal)
+    except ValueError:
+        return False
+    setup = journal.get('setup') if isinstance(journal, dict) else None
+    registration = getattr(owner, 'registration', None) or owner.spec.registration_id
+    if (not isinstance(journal, dict)
+            or journal.get('schema') != 1
+            or journal.get('packaged') is not True
+            or journal.get('done') is not True
+            or journal.get('result') not in {'rolled-back', 'unchanged'}
+            or journal.get('registration') != registration
+            or journal.get('root') != str(root)
+            or journal.get('prefix') != str(payload.prefix(root))
+            or not isinstance(setup, dict)
+            or set(setup) != {'root', 'selection', 'payload', 'selectionSha256'}
+            or setup.get('root') != str(root)
+            or setup.get('selection') != str(root / 'new.json')
+            or setup.get('payload') != str(root / 'new')
+            or not isinstance(setup.get('selectionSha256'), str)
+            or not re.fullmatch('[a-f0-9]{64}', setup['selectionSha256'])):
+        return False
+    if active_setup is not None and setup == active_setup:
+        return False
+    from . import windows_launcher_refresh as refresh
+    try:
+        upgrade._maintenance_journal(root, setup, journal)
+    except (ValueError, refresh.Refused):
+        return False
+    if journal.get('setupBaseline') is not None:
+        # Preserve the only baseline proof if the installed host is damaged and
+        # cannot pass full runtime verification on its own.
+        try:
+            payload.runtime(root)
+        except (OSError, ValueError):
+            return False
+    return True
+
+
+def _rebind_after_reconcile(confirmed, before_found, before_authority, *, restored, expected_pointer_sha256):
+    """Rebind confirmation inside held exclusions to the exact verified postimage."""
+    from .consumer_online_setup import confirmation
+    after_found, after_authority = _bound_discovery(confirmed['destination'])
+    before_files = before_authority.get('files', {})
+    after_files = after_authority.get('files', {})
+    if (after_found.get('root') != before_found.get('root')
+            or after_found.get('home') != before_found.get('home')
+            or after_found.get('operation') != before_found.get('operation')
+            or after_found.get('status') != before_found.get('status')
+            or after_authority.get('channel') != before_authority.get('channel')
+            or after_authority.get('root') != before_authority.get('root')
+            or after_authority.get('service') != before_authority.get('service')
+            or set(after_files) != set(before_files)):
+        raise ValueError('The installation changed unexpectedly while reconciling stopped recovery artifacts. Its files were kept.')
+    for key, before_value in before_files.items():
+        if key == 'application' and restored:
+            if after_files.get('application') != expected_pointer_sha256:
+                raise ValueError('The application selection changed unexpectedly while reconciling stopped recovery artifacts. Its files were kept.')
+        elif after_files.get(key) != before_value:
+            raise ValueError('The installation changed unexpectedly while reconciling stopped recovery artifacts. Its files were kept.')
+    rebound = {**confirmed, 'selection': after_found['selection']}
+    rebound['confirmation'] = confirmation(rebound, after_found, after_authority)
+    return after_found, after_authority, rebound
+
+
+def _reconcile_stopped_repair_artifacts(
+    root, home, *, confirmed=None, before_found=None, before_authority=None, check_order=None
+):
+    """Reconcile stale recovery/restart/completed-rollback artifacts on a confirmed stopped task.
+
+    Called only by explicit `Setup --repair` on an owned consumer installation
+    when the task is confirmed stopped (`state == 3`, `instances == 0`, no live
+    run, exclusive `repair_lock` held, and zero live process references).
+    """
+    from contextlib import ExitStack
+    from . import (
+        application_generations as generations,
+        application_retention,
+        windows_app_recovery as recovery,
+        windows_files as files,
+        windows_launcher_refresh as refresh,
+        windows_service as service,
+        windows_task_runtime as runtime,
+    )
+    from .reset import repair_lock
+    from .windows_consumer import _one_at_a_time
+
+    noop = {
+        'changed': False, 'restored': False,
+        'found': before_found, 'authority': before_authority, 'confirmed': confirmed,
+    }
+    services_dir = home / 'config/services'
+    if not any(
+        os.path.lexists(services_dir / name)
+        for name in (recovery.FILE, runtime.RESTART, refresh.JOURNAL)
+    ):
+        return noop
+
+    with _one_at_a_time(root), refresh._lock(home), ExitStack() as pins:
+        current_found, current_authority, current_confirmed = before_found, before_authority, confirmed
+        _require_bound(current_confirmed)
+        if check_order is not None:
+            check_order()
+        if uninstall.unfinished(root):
+            return noop
+        owner = refresh.TaskService(home)
+        refresh._outside(owner)
+        if owner.launcher != payload.prefix(root) or owner.run() is not None:
+            return noop
+        observed, spec = service._read(home)
+        if (spec != owner.spec or getattr(spec, 'supervised', True) is not True
+                or observed.get('state') != 3 or observed.get('instances') != 0):
+            return noop
+        task_xml = observed.get('xml')
+        try:
+            services = pins.enter_context(files.directory(home / 'config/services', owned_root=home, create=False))
+        except FileNotFoundError:
+            return noop
+
+        raw_recovery = recovery._read_private_or_none(services, recovery.FILE, limit=recovery.LIMIT)
+        raw_restart = recovery._read_private_or_none(services, runtime.RESTART, limit=runtime.LIMIT)
+        raw_journal = recovery._read_private_or_none(services, refresh.JOURNAL, limit=1024 * 1024)
+
+        parsed_recovery = recovery._parse_owned_recovery(raw_recovery, spec)
+        parsed_restart = recovery._parse_owned_restart(raw_restart, spec)
+        has_stale_handoff = (
+            (parsed_recovery is not None and parsed_recovery['status'] in {'prepared', 'restoring'})
+            or parsed_restart is not None
+        )
+        active_setup = None
+        started = _started(root)
+        if started is not None:
+            selection = _raw(root, 'new.json')
+            if selection is not None:
+                active_setup = {
+                    'root': str(root),
+                    'selection': str(root / 'new.json'),
+                    'payload': str(root / 'new'),
+                    'selectionSha256': hashlib.sha256(selection).hexdigest(),
+                }
+        has_stale_journal = _stale_completed_setup_journal(root, owner, raw_journal, active_setup=active_setup)
+        if not has_stale_handoff and not has_stale_journal:
+            return noop
+
+        pins.enter_context(repair_lock(home))
+        references = [str(root / 'host'), *_home_process_references(home)]
+        target = generations.active(home)
+        if target is not None:
+            references.append(str(target['prefix']))
+
+        def _before_effect():
+            _require_bound(current_confirmed)
+            if check_order is not None:
+                check_order()
+            if uninstall.unfinished(root) or owner.run() is not None:
+                raise ValueError('The current installation or an unfinished operation changed. Its files were kept.')
+
+        changed = False
+        restored = False
+
+        def _on_restored(pointer_sha256):
+            nonlocal current_found, current_authority, current_confirmed, restored
+            restored = True
+            if current_confirmed is not None:
+                current_found, current_authority, current_confirmed = _rebind_after_reconcile(
+                    current_confirmed, current_found, current_authority,
+                    restored=True, expected_pointer_sha256=pointer_sha256,
+                )
+
+        if has_stale_handoff:
+            result = recovery.reconcile_stopped(
+                spec, task_xml, references=references,
+                before_effect=_before_effect, on_restored=_on_restored,
+            )
+            if result.get('reconciled'):
+                changed = True
+
+        if has_stale_journal:
+            def _confirm_stopped_for_journal():
+                # Run blocking process enumeration and caller admission FIRST,
+                # then immediately recheck live task/runtime/receipt state so a
+                # task started during either step can never slip past deletion.
+                if application_retention.process_references(references):
+                    raise ValueError('The installation or earlier setup is still in use. Keep its files until it has stopped.')
+                _before_effect()
+                now_observed, now_spec = service._read(home)
+                if (paths.home(root) != home or now_spec != owner.spec
+                        or now_observed.get('xml') != task_xml
+                        or now_observed.get('state') != 3 or now_observed.get('instances') != 0
+                        or owner.run() is not None or uninstall.unfinished(root)
+                        or recovery._read_private_or_none(services, refresh.JOURNAL, limit=1024 * 1024) != raw_journal):
+                    raise ValueError('The current installation or an unfinished operation changed. Its files were kept.')
+
+            _confirm_stopped_for_journal()
+            delete_journal = pins.enter_context(
+                services.removal_private(refresh.JOURNAL, hashlib.sha256(raw_journal).hexdigest())
+            )
+            _confirm_stopped_for_journal()
+            delete_journal()
+            changed = True
+
+        if changed and current_confirmed is not None and not restored:
+            # Cleanup-only reconciliation must leave all authority witnesses
+            # (including the application pointer) byte-for-byte unchanged.
+            current_found, current_authority, current_confirmed = _rebind_after_reconcile(
+                current_confirmed, current_found, current_authority,
+                restored=False, expected_pointer_sha256=None,
+            )
+
+        return {
+            'changed': changed, 'restored': restored,
+            'found': current_found, 'authority': current_authority, 'confirmed': current_confirmed,
+        }
+
+
 def _rebind_after_rollback(confirmed, before_found, before_authority):
     """Rebind confirmation after rollback, allowing only rollback-owned receipt/pointer deltas."""
     from .consumer_online_setup import confirmation
@@ -1722,6 +1949,22 @@ async def run(value):
         raise ValueError('No existing Amplifier installation was found.')
     source, delivery, manifest = _verified(value)
     root = Path(found['root'])
+    if (value.get('repair') and found.get('kind') == 'consumer'
+            and (found.get('operation') or {}).get('phase') != 'finish'):
+        reconciled = await asyncio.to_thread(
+            _reconcile_stopped_repair_artifacts, root, Path(found['home']),
+            confirmed=value if bound else None,
+            before_found=found,
+            before_authority=authority,
+            check_order=lambda: _not_older(discover(value['destination']), delivery, value['version']),
+        )
+        if reconciled['changed']:
+            if bound:
+                found, authority, value = (
+                    reconciled['found'], reconciled['authority'], reconciled['confirmed']
+                )
+            else:
+                found = await asyncio.to_thread(discover, value['destination'])
     if found.get('status') == 'repair-available':
         if found['operation'].get('phase') == 'finish':
             incoming = value.get('windowsDesktop')

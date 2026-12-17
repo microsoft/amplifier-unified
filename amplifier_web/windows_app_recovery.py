@@ -114,7 +114,7 @@ def _target(home, value):
             "prefix": folder / ("payload/python" if value.get("consumerBundle") else "tools/amplifier-unified")}
 
 
-def restore(spec, restart, *, recheck=None, resume=False):
+def restore(spec, restart, *, recheck=None, post_recheck=None, resume=False):
     """Restore the saved selection only after its owned hosts have exited."""
     from . import app_component_graph as components, application_generations as generations
     import subprocess
@@ -172,10 +172,14 @@ def restore(spec, restart, *, recheck=None, resume=False):
     if (pointer(generations.active(spec.data_dir)) != value["previous"]
             or generations.bootstrap_identity(bootstrap) != value["bootstrap"]):
         raise ValueError("The restored application binding changed before recovery completed.")
+    if post_recheck is not None:
+        post_recheck()
+    elif recheck is not None:
+        recheck()
     _write(spec, {**value, "status": "restored"})
 
 
-def recover_stopped(spec, task_xml):
+def recover_stopped(spec, task_xml, *, before_effect=None, after_restore=None):
     """Explicit Setup recovery after the owned supervisor and hosts have ended.
 
     The caller holds the existing installation and launcher-refresh exclusions.
@@ -196,7 +200,7 @@ def recover_stopped(spec, task_xml):
             PureWindowsPath(current["image"]) != PureWindowsPath(expected_image)):
         raise ValueError("Another host run must be reconciled before this repair.")
 
-    def stopped():
+    def stopped_core():
         observed, installed = service._read(spec.data_dir)
         # This exact supervised task owns a lifetime Job, including children
         # that exited before publishing identity. Its task must also be ended.
@@ -210,9 +214,217 @@ def recover_stopped(spec, task_xml):
                     if runtime.matches(run, actual) and not actual["exited"]():
                         raise ValueError("An original application host is still running.")
 
+    def stopped():
+        if before_effect is not None:
+            before_effect()
+        stopped_core()
+
+    def post_stopped():
+        if after_restore is not None:
+            after_restore()
+        elif before_effect is not None:
+            before_effect()
+        stopped_core()
+
     stopped()
-    restore(spec, restart, recheck=stopped, resume=True)
+    restore(spec, restart, recheck=stopped, post_recheck=post_stopped, resume=True)
     return {"recovered": True, "started": False, "ready": False, "stopPreserved": True}
+
+
+def _read_private_or_none(services, name, *, limit):
+    try:
+        return services.read_private(name, limit=limit)
+    except FileNotFoundError:
+        return None
+
+
+def _parse_owned_recovery(raw, spec):
+    if raw is None:
+        return None
+    value = json.loads(raw)
+    if isinstance(value, dict) and value.get("registration") != spec.registration_id:
+        return None
+    return _validate(value, spec)
+
+
+def _parse_owned_restart(raw, spec):
+    from .windows_task_runtime import restart_record
+    if raw is None:
+        return None
+    value = json.loads(raw)
+    registration = (
+        (value.get("run") or {}).get("registration")
+        if isinstance(value, dict) and isinstance(value.get("run"), dict)
+        else None
+    )
+    result = restart_record(value, registration)
+    return result if registration == spec.registration_id else None
+
+
+def reconcile_stopped(spec, task_xml, *, references=None, before_effect=None, on_restored=None):
+    """Reconcile stale recovery/restart artifacts on a confirmed stopped task.
+
+    Prefers exact `recover_stopped()` when the saved recovery binding is still
+    intact. Only if the binding fails BEFORE any mutation (neither the receipt
+    nor the active application pointer changed) AND the owned task, every
+    recorded host PID, and any supplied process references are confirmed dead
+    does explicit Repair remove the digest-verified stale artifacts.
+    Foreign-registration records are never touched; malformed records belonging
+    to this registration fail closed.
+    """
+    from contextlib import ExitStack
+    import hashlib
+    from . import (
+        application_generations as generations,
+        application_retention,
+        windows_files as files,
+        windows_service as service,
+        windows_task_runtime as runtime,
+    )
+
+    home = files.address(spec.data_dir)
+    with ExitStack() as pins:
+        try:
+            services = pins.enter_context(
+                files.directory(home / "config/services", owned_root=home, create=False)
+            )
+        except FileNotFoundError:
+            return {"reconciled": False, "restored": False, "removed": [], "pointerSha256": None}
+
+        raw_recovery = _read_private_or_none(services, FILE, limit=LIMIT)
+        raw_restart = _read_private_or_none(services, runtime.RESTART, limit=runtime.LIMIT)
+        value = _parse_owned_recovery(raw_recovery, spec)
+        restart = _parse_owned_restart(raw_restart, spec)
+        stale_recovery = value is not None and value["status"] in {"prepared", "restoring"}
+        stale_restart = restart is not None
+        if not stale_recovery and not stale_restart:
+            return {"reconciled": False, "restored": False, "removed": [], "pointerSha256": None}
+
+        current = runtime.read(spec)
+        observed_runs = [
+            run
+            for run in (
+                value["restart"]["run"] if stale_recovery else None,
+                restart["run"] if stale_restart else None,
+                current,
+            )
+            if run is not None
+        ]
+
+        def stopped(*, expected_recovery=raw_recovery, expected_restart=raw_restart,
+                    check_references=True, run_before_effect=False):
+            # Run slower process scan and caller admission BEFORE the final
+            # live task/runtime/receipt/PID checks so a task started during
+            # either scan or caller admission can never slip past deletion.
+            if check_references and references and application_retention.process_references(references):
+                raise ValueError("The installation or earlier setup is still in use. Keep its files until it has stopped.")
+            if run_before_effect and before_effect is not None:
+                before_effect()
+            observed, installed = service._read(spec.data_dir)
+            if (not spec.supervised or installed != spec or observed.get("xml") != task_xml
+                    or observed.get("state") != 3 or observed.get("instances") != 0
+                    or runtime.read(spec) != current):
+                raise ValueError("The original background task is not confirmed stopped.")
+            if _read_private_or_none(services, FILE, limit=LIMIT) != expected_recovery:
+                raise ValueError("The saved application recovery record changed before reconciliation.")
+            if _read_private_or_none(services, runtime.RESTART, limit=runtime.LIMIT) != expected_restart:
+                raise ValueError("The saved application restart changed before reconciliation.")
+            for run in observed_runs:
+                with runtime.process(run["pid"]) as actual:
+                    if runtime.matches(run, actual) and not actual["exited"]():
+                        raise ValueError("An original application host is still running.")
+
+        def verified_restored_pointer(expected_previous):
+            after_bytes = generations.binding_bytes(spec.data_dir)
+            if expected_previous is None:
+                if after_bytes is not None or generations.active(spec.data_dir) is not None:
+                    raise ValueError("The restored application binding changed after recovery.")
+                return None, None
+            if after_bytes is None:
+                raise ValueError("The restored application binding is missing after recovery.")
+            try:
+                parsed_pointer = json.loads(after_bytes)
+            except ValueError as error:
+                raise ValueError("The restored application binding is invalid after recovery.") from error
+            if (pointer(parsed_pointer) != expected_previous
+                    or pointer(generations.active(spec.data_dir)) != expected_previous):
+                raise ValueError("The restored application binding changed after recovery.")
+            return after_bytes, hashlib.sha256(after_bytes).hexdigest()
+
+        stopped(run_before_effect=True)
+        if stale_recovery:
+            before_pointer = generations.binding_bytes(spec.data_dir)
+            rebound_after_restore = {"done": False}
+
+            def after_restore():
+                _, sha = verified_restored_pointer(value["previous"])
+                if on_restored is not None and not rebound_after_restore["done"]:
+                    on_restored(sha)
+                    rebound_after_restore["done"] = True
+                if before_effect is not None:
+                    before_effect()
+
+            try:
+                if before_effect is not None or on_restored is not None:
+                    recover_stopped(spec, task_xml, before_effect=before_effect, after_restore=after_restore)
+                else:
+                    recover_stopped(spec, task_xml)
+            except ValueError:
+                # Never treat a restore that entered its mutation phase (receipt
+                # status or active pointer changed) as stale state to delete.
+                if (_read_private_or_none(services, FILE, limit=LIMIT) != raw_recovery
+                        or generations.binding_bytes(spec.data_dir) != before_pointer):
+                    raise
+                stopped(expected_recovery=raw_recovery, expected_restart=raw_restart, run_before_effect=True)
+            else:
+                raw_restored = _read_private_or_none(services, FILE, limit=LIMIT)
+                restored_value = _parse_owned_recovery(raw_restored, spec)
+                if restored_value != {**value, "status": "restored"}:
+                    raise ValueError("The restored application recovery record changed.")
+                after_pointer, pointer_sha256 = verified_restored_pointer(value["previous"])
+                if on_restored is not None and not rebound_after_restore["done"]:
+                    on_restored(pointer_sha256)
+                removed = []
+                if stale_restart:
+                    delete_restart = pins.enter_context(
+                        services.removal_private(runtime.RESTART, hashlib.sha256(raw_restart).hexdigest())
+                    )
+                    stopped(expected_recovery=raw_restored, expected_restart=raw_restart, run_before_effect=True)
+                    if generations.binding_bytes(spec.data_dir) != after_pointer:
+                        raise ValueError("The restored application binding changed before reconciliation finished.")
+                    delete_restart()
+                    removed.append(runtime.RESTART)
+                return {
+                    "reconciled": True, "restored": True,
+                    "removed": removed, "pointerSha256": pointer_sha256,
+                }
+
+        delete_recovery = (
+            pins.enter_context(
+                services.removal_private(FILE, hashlib.sha256(raw_recovery).hexdigest())
+            )
+            if stale_recovery
+            else None
+        )
+        delete_restart = (
+            pins.enter_context(
+                services.removal_private(runtime.RESTART, hashlib.sha256(raw_restart).hexdigest())
+            )
+            if stale_restart
+            else None
+        )
+        removed = []
+        expected_recovery = raw_recovery
+        if delete_recovery is not None:
+            stopped(expected_recovery=expected_recovery, expected_restart=raw_restart, run_before_effect=True)
+            delete_recovery()
+            removed.append(FILE)
+            expected_recovery = None
+        if delete_restart is not None:
+            stopped(expected_recovery=expected_recovery, expected_restart=raw_restart, run_before_effect=True)
+            delete_restart()
+            removed.append(runtime.RESTART)
+        return {"reconciled": True, "restored": False, "removed": removed, "pointerSha256": None}
 
 
 def acknowledge(spec, target):
