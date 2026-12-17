@@ -877,7 +877,10 @@ class Computers:
         if await self._preflight_caller(prepared) is None:
             return False
         # Revalidate after async preflight so concurrent edits or newly started work are never disrupted.
-        latest = self.manager._server(identity)
+        try:
+            latest = self.manager._server(identity)
+        except ValueError:
+            return False
         if not latest:
             return False
         if any(record['deviceId'] == identity for running in self.running.values() for record in running.values()):
