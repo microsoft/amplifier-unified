@@ -72,6 +72,7 @@ def _owned_home(tmp_path: Path, monkeypatch) -> Path:
 
 def test_execution_suspension_split_neutralizes_legacy_and_strict_decodes(tmp_path: Path, monkeypatch):
     home = _owned_home(tmp_path, monkeypatch)
+    monkeypatch.setattr(application_retention, "process_text", lambda: "")
     sid = "sess-split"
     pkg_dir = tmp_path / "pkg-v1"
     pkg_dir.mkdir()
@@ -108,6 +109,7 @@ def test_execution_suspension_split_neutralizes_legacy_and_strict_decodes(tmp_pa
     snap = runtime_environment_retention.reference_snapshot(
         home,
         [],
+        process_text="",
         on_text=lambda p, _t: read_paths.append(p.name),
         include_effective=False,
         include_execution=True,

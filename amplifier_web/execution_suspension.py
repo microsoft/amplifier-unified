@@ -323,6 +323,15 @@ def packaged_references(home):
             if is_dedicated
             else validate(decode_controls(raw).get(FIELD), target.parent.name)
         )
+        if not is_dedicated and saved is None:
+            # Re-check dedicated file once if a concurrent migrating save landed
+            # between directory selection and reading the neutralized legacy file.
+            dedicated_raw = stable_bytes(target.parent / FILENAME, missing=True)
+            if dedicated_raw is not None:
+                size += len(dedicated_raw)
+                if size > 128 * 1024 * 1024:
+                    raise ValueError("Saved runtime reference inspection reached its limit")
+                saved = decode_dedicated(dedicated_raw, target.parent.name)
         if retained(saved):
             binding = saved["runtime"]
             if binding.get("kind") == "packaged":
@@ -385,7 +394,9 @@ def save(home, identity, record, check):
             legacy_data = decode_controls(legacy_raw)
             if FIELD in legacy_data:
                 legacy_data.pop(FIELD, None)
-                neutralized_legacy = json.dumps(legacy_data, ensure_ascii=False, allow_nan=False)
+                candidate = json.dumps(legacy_data, ensure_ascii=False, allow_nan=False)
+                candidate.encode()  # Preflight UTF-8 encodability (e.g. lone surrogates) before commit.
+                neutralized_legacy = candidate
     except (OSError, ValueError):
         # Dedicated file is authoritative; do not let damaged legacy controls
         # block saving or settling a live execution suspension.
@@ -395,7 +406,7 @@ def save(home, identity, record, check):
     if neutralized_legacy is not None:
         try:
             write_private(legacy, neutralized_legacy)
-        except OSError:
+        except (OSError, ValueError):
             LOG.warning("Could not neutralize legacy executionSuspension in %s; dedicated file is authoritative.", legacy)
 
 
