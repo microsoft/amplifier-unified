@@ -4,12 +4,37 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>Amplifier</title>
         <item>
-            <title>0.1.31</title>
-            <pubDate>Wed, 16 Dec 2026 20:36:09 +0000</pubDate>
-            <sparkle:version>32</sparkle:version>
-            <sparkle:shortVersionString>0.1.31</sparkle:shortVersionString>
+            <title>0.1.33</title>
+            <pubDate>Thu, 17 Dec 2026 04:48:46 +0000</pubDate>
+            <sparkle:version>34</sparkle:version>
+            <sparkle:shortVersionString>0.1.33</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-            <description sparkle:format="markdown"><![CDATA[# Amplifier for Mac 0.1.31
+            <description sparkle:format="markdown"><![CDATA[# Amplifier for Mac 0.1.33
+
+Redesigns the Edit Ink floating toolbar into a compact frosted icon bar with
+SF Symbols and tooltips, automatically selects Draw when the canvas is empty,
+and disables Select until at least one annotation exists.
+
+Updates the global Push-to-Talk shortcut so pressing it when no voice call is
+active immediately starts voice and displays a top-center floating Voice pill
+with live status, microphone control, and a Stop button to end the call. Your
+existing chats, settings and saved connections stay in place.
+
+# Amplifier for Mac 0.1.32
+
+Updates Amplifier's default opt-in global shortcuts (and the View menu Edit Ink
+Overlay shortcut) to avoid colliding with common desktop assistant chords:
+Control-Option-Shift-A for Quick Message, Control-Option-Shift-I for Edit Ink
+Overlay, and Control-Option-Shift-T for Push-to-Talk. Open View -> Configure
+Global Shortcuts... to customize them or reset all shortcuts back to defaults,
+with duplicate and reserved-chord checks.
+
+Fixes Edit Ink Overlay selection and editing so clicking, dragging, resizing,
+and deleting drawn strokes works reliably across the screen, with highlighted
+Select and Draw controls and cursor feedback. Your existing chats, settings and
+saved connections stay in place.
+
+# Amplifier for Mac 0.1.31
 
 Adds an opt-in, default-off global Push-to-Talk shortcut (`⌥⇧Space`) wired to local Amplifier workspaces so you can hold to talk and release to send while working across desktop apps without changing existing keyboard shortcuts or voice defaults.
 
@@ -445,10 +470,10 @@ Source and native component qualification are recorded in
 Signed-candidate installation and upgrade qualification must complete before
 this release is published. A development build is not the public installer.
 ]]></description>
-            <enclosure url="https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.31/Amplifier-macOS-thin.zip" length="152179764" type="application/octet-stream" sparkle:edSignature="mobIojAkjaksXBLiY49ADWjlN7EznbsYmpbb/sPYzRMayKLKPXS7o2NSDyQRJL/6ZBcxjDsTSXgSk3SpGfoIAQ=="></enclosure>
+            <enclosure url="https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.33/Amplifier-macOS-thin.zip" length="152360324" type="application/octet-stream" sparkle:edSignature="I5o5dPC/qZ6X/Lv3S6obZrrH1mcL82oqBDhskt77Vk6YcpTF/JysjOcMm59+ltBjNmW6q/VCJE4/kmybi6AvAA=="></enclosure>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: rfp2wK+PRtoOEjfq2ilwk9RYhJoH3pli4VvE7rlCvZsnYCN2q0vFKB0zd0g6l2f610Yg6rMf/lF+SnEsfS62AA==
-length: 23115
+edSignature: KC7XuZ+0wSLaPNEUjeDqgo7iE+aE0TO6+1EwsaukMVf7dWKyQRLEcN2RkdXcZmJBbHLNr7rRHPhC9ItT9augAw==
+length: 24384
 -->
