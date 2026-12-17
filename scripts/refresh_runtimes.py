@@ -340,6 +340,7 @@ def overrides_digest(overrides_text: str) -> str:
 
 def init_or_load_state(state_path: Path, pub: dict, *, producer_source: str,
                        macos_target: str, skip_darwin_first_chat: bool,
+                       windows_installed_acceptance: bool = True,
                        source_overrides_sha256: str = '') -> dict:
     expected_cfg = {
         'schemaVersion': 1,
@@ -350,10 +351,15 @@ def init_or_load_state(state_path: Path, pub: dict, *, producer_source: str,
         'producerSource': producer_source,
         'macosDeploymentTarget': macos_target,
         'skipDarwinFirstChat': skip_darwin_first_chat,
+        'windowsInstalledAcceptance': windows_installed_acceptance,
         'sourceOverridesSha256': source_overrides_sha256,
     }
     if state_path.is_file():
         state = json.loads(state_path.read_text(encoding='utf-8'))
+        # Legacy schema-v1 state files created before windowsInstalledAcceptance existed
+        # always used the workflow's default (True); accept resume under True, reject explicit False.
+        if state.get('schemaVersion') == 1 and 'windowsInstalledAcceptance' not in state:
+            state['windowsInstalledAcceptance'] = True
         mismatches = [
             f'{k}: saved={state.get(k)!r} vs requested={v!r}'
             for k, v in expected_cfg.items()
@@ -469,6 +475,7 @@ def _reconcile_resumed_state(state: dict, state_path: Path, *, api_json=gh_json)
 def _dispatch_missing_unified(state: dict, state_path: Path, pub: dict, *,
                               producer_source: str, macos_target: str,
                               skip_darwin_first_chat: bool, overrides_text: str,
+                              windows_installed_acceptance: bool = True,
                               dispatch_fn=gh_dispatch, api_json=gh_json, sleep=time.sleep) -> None:
     for target in ALL_TARGETS:
         if target in state['unified']:
@@ -486,6 +493,8 @@ def _dispatch_missing_unified(state: dict, state_path: Path, pub: dict, *,
         if target in DARWIN_TARGETS:
             fields['macos_engine_deployment_target'] = macos_target
             fields['skip_darwin_first_chat'] = 'true' if skip_darwin_first_chat else 'false'
+        if target == 'windows-x86_64':
+            fields['windows_installed_acceptance'] = 'true' if windows_installed_acceptance else 'false'
         if overrides_text:
             fields['source_overrides'] = overrides_text
         print(f'Dispatching consumer-host-candidates.yml for {target}...')
@@ -659,24 +668,37 @@ def orchestrate(args) -> dict:
         'version': pub['version'], 'publicationRun': pub['runId'], 'publicationAttempt': pub['attempt'],
         'source': pub['source'], 'producerSource': producer_source,
         'macosDeploymentTarget': args.macos_deployment_target,
-        'skipDarwinFirstChat': args.skip_darwin_first_chat, 'deliver': args.deliver,
+        'skipDarwinFirstChat': args.skip_darwin_first_chat,
+        'windowsInstalledAcceptance': args.windows_installed_acceptance,
+        'deliver': args.deliver,
         'stateFile': str(state_path), 'pinChecks': pin_checks, 'targets': list(ALL_TARGETS),
     }
     if args.dry_run:
         print(json.dumps({'dryRun': True, **plan_preview}, indent=2))
         return plan_preview
 
+    if args.deliver and not args.windows_installed_acceptance:
+        print(
+            'WARNING: --no-windows-installed-acceptance combined with --deliver skips the installed '
+            'Windows Setup/service acceptance pass on windows-x86_64; per docs/validation/release-qualification.md, '
+            'only use this for routine upstream refreshes that do not change Windows Setup/services/ACLs '
+            '(assign a separate Setup pass if Windows packaging changed).'
+        )
+
     print(f'State file: {state_path}')
     state = init_or_load_state(
         state_path, pub, producer_source=producer_source,
         macos_target=args.macos_deployment_target, skip_darwin_first_chat=args.skip_darwin_first_chat,
+        windows_installed_acceptance=args.windows_installed_acceptance,
         source_overrides_sha256=overrides_digest(overrides_text),
     )
     _reconcile_resumed_state(state, state_path)
     _dispatch_missing_unified(
         state, state_path, pub, producer_source=producer_source,
         macos_target=args.macos_deployment_target,
-        skip_darwin_first_chat=args.skip_darwin_first_chat, overrides_text=overrides_text,
+        skip_darwin_first_chat=args.skip_darwin_first_chat,
+        windows_installed_acceptance=args.windows_installed_acceptance,
+        overrides_text=overrides_text,
     )
     _poll_candidates(state, state_path, pub, poll_seconds=args.poll_seconds)
 
@@ -732,6 +754,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help='Explicit macOS deployment floor passed to darwin-* builds (default: 26.0)')
     parser.add_argument('--skip-darwin-first-chat', action=argparse.BooleanOptionalAction, default=True,
                         help='Skip unsigned macOS first-chat step before signed-host-candidate.yml (default: true)')
+    parser.add_argument('--windows-installed-acceptance', action=argparse.BooleanOptionalAction, default=True,
+                        help='Run installed Windows acceptance on windows-x86_64 (default: true; pass --no-windows-installed-acceptance for routine upstream-provider refreshes)')
     parser.add_argument('--source-overrides', type=Path, help='Optional JSON file passed as source_overrides')
     parser.add_argument('--allow-stale-pins', action='store_true',
                         help='Continue even if authored pyproject.toml commit pins lag upstream main')

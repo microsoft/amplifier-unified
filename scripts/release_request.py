@@ -23,7 +23,12 @@ import urllib.error
 import urllib.request
 import zipfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 import release
 
 METADATA = ('pyproject.toml', 'amplifier_web/__init__.py', 'uv.lock',
@@ -282,8 +287,22 @@ def request(root, directory, event, env, api, *, sleep=time.sleep):
         if api.call('git/ref/heads/main')['object']['sha'] != chosen['base']:
             raise ValueError('Main advanced before branch publication; start a new request')
         run('git', 'push', 'origin', head + ':refs/heads/' + chosen['branch'], root=root)
-    if matching_ref(api, 'heads', chosen['branch']) != head:
-        raise ValueError('Published branch readback differs')
+    observed_head = None
+    attempts = 0
+    for attempt in range(4):
+        attempts = attempt + 1
+        observed_head = matching_ref(api, 'heads', chosen['branch'])
+        if observed_head == head or observed_head is not None:
+            break
+        # Retry only when GitHub REST API has not yet replicated the just-pushed ref (None).
+        # Never retry an observed different commit SHA.
+        if attempt < 3:
+            sleep(2)
+    if observed_head != head:
+        raise ValueError(
+            f'Published branch readback differs after {attempts} attempt(s): '
+            f'observed {observed_head!r}, expected {head!r}'
+        )
     write(directory / 'branch-result.json', {'branch': chosen['branch'], 'head': head,
           'tree': prepared['tree'], 'base': chosen['base'],
           'url': f"https://github.com/{api.repository}/tree/{head}"})
@@ -706,9 +725,108 @@ def open_pr(run_id, *, repository='microsoft/amplifier-unified', attempt=None,
             'head': head, 'version': chosen['version'], 'branch': expected_branch}
 
 
+def _fetch_repo_pyproject(api, revision):
+    if not re.fullmatch(r'[a-f0-9]{40}', str(revision)):
+        raise ValueError(f'Invalid promoted source revision: {revision!r}')
+    payload = api.call(f'contents/pyproject.toml?ref={revision}')
+    if not isinstance(payload, dict) or payload.get('encoding') != 'base64' or not isinstance(payload.get('content'), str):
+        raise ValueError(f'Could not read pyproject.toml at promoted revision {revision}')
+    return base64.b64decode(payload['content']).decode('utf-8')
+
+
+def _read_public_with_retry(url, *, limit, read, sleep=time.sleep, attempts=3):
+    last_error = None
+    for attempt in range(attempts):
+        try:
+            return read(url, limit=limit)
+        except (urllib.error.URLError, TimeoutError, OSError) as error:
+            last_error = error
+            if attempt + 1 < attempts:
+                sleep(attempt + 1)
+    raise ValueError(f'Could not verify promoted runtime asset {url}: {last_error}') from last_error
+
+
+def _write_step_summary(markdown_text):
+    summary = os.environ.get('GITHUB_STEP_SUMMARY')
+    if summary:
+        with Path(summary).open('a', encoding='utf-8') as stream:
+            stream.write(markdown_text.rstrip() + '\n')
+
+
+def check_runtime_contract(root, api, *, delivery_mode='auto-retain-runtime',
+                           read=None, fetch_pyproject=None, sleep=time.sleep):
+    """Fail fast before release preparation if auto-retain-runtime cannot reuse promoted runtimes."""
+    if delivery_mode == 'defer-for-runtime-refresh':
+        return {'status': 'skipped-deferred', 'deliveryMode': delivery_mode}
+    from amplifier_web import consumer_bundles as bundles
+    from amplifier_web import consumer_composition as composition
+    from scripts.consumer_release_handoff import delivery_policy
+    from scripts.release_delivery import channels, read_asset
+
+    payload = api.call('contents/channels.json?ref=release-channels')
+    if not isinstance(payload, dict) or payload.get('encoding') != 'base64' or not isinstance(payload.get('content'), str):
+        raise ValueError('Could not read release-channels/channels.json to verify runtime contract compatibility')
+    raw_catalog = base64.b64decode(payload['content'])
+    listing = channels.catalog(channels.decode(raw_catalog))
+    declared_targets, independent = delivery_policy(root)
+    recommended = listing['channels'].get('recommended') or {}
+    if independent and set(recommended) != set(declared_targets):
+        missing = sorted(set(declared_targets) - set(recommended))
+        extra = sorted(set(recommended) - set(declared_targets))
+        raise ValueError(
+            f'Recommended channel targets differ from declared targets (missing={missing}, extra={extra}); '
+            'cannot safely auto-retain promoted runtimes.'
+        )
+    if not recommended:
+        raise ValueError('Recommended channel has no promoted runtimes to retain.')
+
+    base_read = read or channels.read_public
+    retrying_read = lambda url, *, limit: _read_public_with_retry(url, limit=limit, read=base_read, sleep=sleep)
+    candidate_contract = release.source_runtime_contract(root)
+    read_py = fetch_pyproject or (lambda rev: _fetch_repo_pyproject(api, rev))
+    promoted_pyprojects = {}
+    checked_targets = {}
+    for target in sorted(recommended):
+        chosen = recommended[target]
+        recipe = composition.validate_recipe(
+            channels.decode(read_asset(chosen, read=retrying_read)),
+            target=target,
+        )
+        manifest = channels.decode(
+            read_asset(recipe['manifest'], limit=bundles.MAX_MANIFEST_BYTES, read=retrying_read),
+            limit=bundles.MAX_MANIFEST_BYTES,
+        )
+        if (manifest.get('version') != recipe['version']
+                or manifest.get('source') != recipe['revision']
+                or manifest.get('target') != target):
+            raise ValueError(f'Promoted {target} manifest identity differs from its verified recipe')
+        promoted_source = manifest.get('source')
+        if not promoted_source:
+            raise ValueError(f'Promoted {target} manifest is missing its source revision')
+        if promoted_source not in promoted_pyprojects:
+            promoted_pyprojects[promoted_source] = read_py(promoted_source)
+        promoted_contract = release.manifest_runtime_contract(
+            manifest, pyproject_text=promoted_pyprojects[promoted_source], target=target,
+        )
+        mismatches = release.runtime_contract_mismatches(candidate_contract, promoted_contract)
+        if mismatches:
+            joined = ', '.join(mismatches)
+            message = (
+                f'Application runtime contract changed relative to promoted {target} runtime '
+                f'({recipe["version"]}): {joined}. Re-run release-request.yml with '
+                'delivery_mode=defer-for-runtime-refresh so fresh native runtimes are built '
+                'instead of failing during delivery (or wait for an in-flight deferred runtime '
+                'refresh to promote first).'
+            )
+            _write_step_summary(f'### Retained runtime contract mismatch\n\n{message}\n')
+            raise ValueError(message)
+        checked_targets[target] = recipe['version']
+    return {'status': 'compatible', 'deliveryMode': delivery_mode, 'targets': checked_targets}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['plan', 'drift', 'seal', 'request', 'open-pr'])
+    parser.add_argument('command', choices=['plan', 'check-runtime-contract', 'drift', 'seal', 'request', 'open-pr'])
     parser.add_argument('--directory', type=Path)
     parser.add_argument('--run-id', help='Release-request workflow run ID (open-pr only)')
     parser.add_argument('--attempt', type=int, help='Exact workflow run attempt (open-pr only)')
@@ -732,6 +850,14 @@ def main():
     try:
         if args.command == 'seal':
             result = seal(root, directory)
+        elif args.command == 'check-runtime-contract':
+            env = os.environ
+            api = GitHub(env.get('GITHUB_REPOSITORY', args.repository))
+            delivery_mode = 'auto-retain-runtime'
+            plan_path = directory / 'plan.json'
+            if plan_path.is_file():
+                delivery_mode = json.loads(plan_path.read_text(encoding='utf-8')).get('deliveryMode', delivery_mode)
+            result = check_runtime_contract(root, api, delivery_mode=delivery_mode)
         elif args.command == 'drift':
             env = os.environ
             api = GitHub(env.get('GITHUB_REPOSITORY', args.repository))

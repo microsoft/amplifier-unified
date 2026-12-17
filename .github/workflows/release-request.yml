@@ -54,6 +54,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python scripts/release_request.py plan --directory "$RUNNER_TEMP/release-request"
+      - name: Verify retained runtime contract compatibility
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/release_request.py check-runtime-contract --directory "$RUNNER_TEMP/release-request"
       - name: Summarize advisory upstream runtime drift
         continue-on-error: true
         timeout-minutes: 2

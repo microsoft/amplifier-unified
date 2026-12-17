@@ -238,7 +238,10 @@ def test_fresh_plan_reads_each_selected_recipe_once(selected, tmp_path, monkeypa
     assert {url: counts[url] for url in manifest_urls} == dict.fromkeys(manifest_urls, 1)
     assert counts[uploaded[delivery.PLAN]['browser_download_url']] == 1
     assert {url: counts[url] for url in recipe_urls} == dict.fromkeys(recipe_urls, 1)
-    assert len(reads) == 2 * target_count + 1
+    # Canonical applicationContract verification reads the new and promoted application zips once each (cached across targets).
+    assert counts[plan['application']['application']['url']] == 1
+    assert counts[original['application']['url']] == 1
+    assert len(reads) == 2 * target_count + 3
 
 
 @pytest.mark.parametrize('changed', ['target', 'url', 'sha256', 'size', 'manifest'])

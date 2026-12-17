@@ -82,10 +82,18 @@ application releases that reuse compatible public runtimes.
 
 Use Track 1.5 whenever a release needs newly merged upstream changes (providers,
 `amplifier-foundation`, `amplifier-bundle-work`, `amplifier-bundle-skills`,
-`context-managed`, or changed worker declarations) baked into the 6 packaged
-native runtimes. Note that an incompatible retained runtime is only detected
-after a plan is frozen, so selecting `defer-for-runtime-refresh` up front is
-mandatory when worker declarations change.
+`context-managed`, or changed worker/Reach/Sandbox declarations) baked into the
+6 packaged native runtimes. Both `release-request.yml` (fast pre-PR check on
+`pyproject.toml` `[project]` requires-python/dependencies/extras,
+`amplifier_web/runtime_deps/pyproject.toml`, `components/reach.source.json`, and
+`components/sandbox-engines.source.json`) and `release-delivery.yml` (exact
+canonical `application.json["contract"]` comparison before freezing a delivery
+plan) automatically reject `auto-retain-runtime` when the contract diverges from
+the promoted runtime, preventing burned versions. If a published release is
+refused before freezing a plan, no version is burned — recover directly by
+running `python scripts/refresh_runtimes.py --publication-run <PUBLISHER_RUN_ID> --deliver`.
+Select `delivery_mode=defer-for-runtime-refresh` up front whenever a runtime
+refresh is needed.
 
 1. **Align pinned host/runtime dependencies first (if needed):** If the drift
    report flags an authored 40-char Git pin (such as `amplifier-module-tool-skills`)
@@ -126,6 +134,15 @@ mandatory when worker declarations change.
      **signed** macOS payload under `sandbox-exec`. Pass
      `--no-skip-darwin-first-chat` to also run the unsigned macOS first-chat
      check.
+   - **Windows installed acceptance toggle:** `--windows-installed-acceptance`
+     defaults to `true` (safe default). Per
+     [Fast Release Guide](validation/release-qualification.md), setting this to
+     `false` is not an installed Windows Setup pass — keep the default `true`
+     whenever Windows Setup, services, or ACLs change. For routine upstream
+     provider/bundle refreshes that do not touch Windows packaging, passing
+     `--no-windows-installed-acceptance` trims `windows-x86_64` from ~53m to
+     ~36m while keeping the sealed Work worker check, Defender scan, and graph
+     probe intact.
    - **Manual fallback:** Dispatch `consumer-host-candidates.yml` once per target
      (passing `-f macos_engine_deployment_target=26.0` on `darwin-*`), sign each
      Darwin runtime via `microsoft/amplifier-client-macos`'s
