@@ -249,8 +249,14 @@ def save_server_config(data_dir: Path, config: dict, *, keep_sign_in=False) -> d
 
 
 def setting_get(config: dict, key: str):
+    from .runtime_retention import OPTIONAL_RETENTION
+    parts = key.split(".")
+    if len(parts) == 2 and parts[0] == "runtime" and parts[1] in OPTIONAL_RETENTION:
+        runtime = config.get("runtime")
+        if isinstance(runtime, dict):
+            return runtime.get(parts[1])
     value = config
-    for part in key.split("."):
+    for part in parts:
         if not isinstance(value, dict) or part not in value:
             raise ValueError(f"Unknown server configuration setting: {key}")
         value = value[part]
@@ -258,6 +264,7 @@ def setting_get(config: dict, key: str):
 
 
 def setting_set(config: dict, key: str, value):
+    from .runtime_retention import OPTIONAL_RETENTION
     result = copy.deepcopy(config)
     target = result
     parts = key.split(".")
@@ -265,7 +272,8 @@ def setting_set(config: dict, key: str, value):
         if not isinstance(target, dict) or part not in target:
             raise ValueError(f"Unknown server configuration setting: {key}")
         target = target[part]
-    if parts[-1] not in target:
+    optional_runtime = len(parts) == 2 and parts[0] == "runtime" and parts[1] in OPTIONAL_RETENTION
+    if parts[-1] not in target and not optional_runtime:
         raise ValueError(f"Unknown server configuration setting: {key}")
     target[parts[-1]] = value
     return validate_server(result)

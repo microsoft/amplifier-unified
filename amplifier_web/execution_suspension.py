@@ -9,11 +9,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from pathlib import Path
 import re
 import stat
 
+LOG = logging.getLogger(__name__)
+
 FIELD = "executionSuspension"
+FILENAME = "execution-suspension.json"
+LEGACY_FILENAME = "control-state.json"
 STATES = {"requested", "checkpointed", "paused", "claimed", "cancelled", "completed"}
 RETAINED = {"requested", "checkpointed", "paused", "claimed"}
 MAX_BYTES = 32 * 1024 * 1024  # The existing private control-state read bound.
@@ -31,11 +36,16 @@ def digest(value):
 
 def path(home, identity):
     from .session_files import validate_id
-    return Path(home) / "sessions" / validate_id(identity) / "control-state.json"
+    return Path(home) / "sessions" / validate_id(identity) / FILENAME
+
+
+def legacy_path(home, identity):
+    from .session_files import validate_id
+    return Path(home) / "sessions" / validate_id(identity) / LEGACY_FILENAME
 
 
 def controls(home, identity):
-    target = path(home, identity)
+    target = legacy_path(home, identity)
     raw = stable_bytes(target, missing=True)
     if raw is None:
         return {}
@@ -163,8 +173,29 @@ def generation_id(record):
     return ((record or {}).get('envelope', {}).get('generation') or {}).get('id')
 
 
+def decode_dedicated(raw, identity):
+    """Strict decoder for dedicated execution-suspension.json: field must be present and non-null."""
+    parsed = decode_controls(raw)
+    if FIELD not in parsed or parsed[FIELD] is None:
+        raise ValueError("Saved execution suspension is missing or null")
+    return validate(parsed[FIELD], identity)
+
+
 def read(home, identity):
-    return validate(controls(home, identity).get(FIELD), identity)
+    """Read authoritative execution suspension (dedicated file first, legacy fallback only if absent)."""
+    target = path(home, identity)
+    raw = stable_bytes(target, missing=True)
+    if raw is not None:
+        return decode_dedicated(raw, identity)
+    legacy_record = controls(home, identity).get(FIELD)
+    if legacy_record is not None:
+        return validate(legacy_record, identity)
+    # Re-check dedicated file once in case a concurrent migrating save wrote it
+    # and neutralized legacy control-state.json between the two reads above.
+    raw = stable_bytes(target, missing=True)
+    if raw is not None:
+        return decode_dedicated(raw, identity)
+    return None
 
 
 def retained(record):
@@ -259,18 +290,48 @@ def verify_packaged_runtime(home, binding, *, load=None, identity=None):
     return runtime
 
 
+def _suspension_files(home):
+    """Yield (path, is_dedicated) once per session directory (single pass, dedicated wins)."""
+    sessions_root = Path(home) / "sessions"
+    if not sessions_root.is_dir():
+        return
+    for session_dir in sorted(sessions_root.iterdir()):
+        if not session_dir.is_dir() or session_dir.is_symlink():
+            continue
+        dedicated = session_dir / FILENAME
+        if dedicated.exists() or dedicated.is_symlink():
+            yield dedicated, True
+            continue
+        legacy = session_dir / LEGACY_FILENAME
+        if legacy.exists() or legacy.is_symlink():
+            yield legacy, False
+
+
 def packaged_references(home):
-    """The existing control-state owner retains packages after a process exits."""
+    """Dedicated execution-suspension.json (or legacy control-state.json) retains packages after exit."""
     result = set()
     size = 0
-    for count, target in enumerate((Path(home) / "sessions").glob("*/control-state.json"), 1):
+    for count, (target, is_dedicated) in enumerate(_suspension_files(home), 1):
         if count > 128000:
             raise ValueError("Saved runtime reference inspection reached its limit")
         raw = stable_bytes(target)
         size += len(raw)
         if size > 128 * 1024 * 1024:
             raise ValueError("Saved runtime reference inspection reached its limit")
-        saved = validate(decode_controls(raw).get(FIELD), target.parent.name)
+        saved = (
+            decode_dedicated(raw, target.parent.name)
+            if is_dedicated
+            else validate(decode_controls(raw).get(FIELD), target.parent.name)
+        )
+        if not is_dedicated and saved is None:
+            # Re-check dedicated file once if a concurrent migrating save landed
+            # between directory selection and reading the neutralized legacy file.
+            dedicated_raw = stable_bytes(target.parent / FILENAME, missing=True)
+            if dedicated_raw is not None:
+                size += len(dedicated_raw)
+                if size > 128 * 1024 * 1024:
+                    raise ValueError("Saved runtime reference inspection reached its limit")
+                saved = decode_dedicated(dedicated_raw, target.parent.name)
         if retained(saved):
             binding = saved["runtime"]
             if binding.get("kind") == "packaged":
@@ -290,7 +351,7 @@ def require_package_unused(home, folder):
 def generation_references(home):
     """Cleanup-only read of durable owner references; PID exit cannot discard them."""
     result = set()
-    for target in (Path(home) / "sessions").glob("*/control-state.json"):
+    for target, _ in _suspension_files(home):
         saved = read(home, target.parent.name)
         if retained(saved):
             binding = saved["runtime"]
@@ -308,17 +369,45 @@ def generation_references(home):
 
 
 def save(home, identity, record, check):
-    """One synchronous private-file replacement under the native writer."""
+    """Write dedicated execution-suspension.json and neutralize any legacy control-state field.
+
+    Preflights legacy decoding BEFORE the dedicated write (the sole commit
+    point) and never calls `check()` or raises after the dedicated write has
+    committed, so compare-and-set callers (such as cold cancellation) and
+    in-memory state owners remain consistent.
+    """
     from .host.config import write_private
+    if record is None:
+        raise ValueError("Saved execution suspension cannot be null")
     validate(record, identity)
     check()
-    saved = controls(home, identity)
-    saved[FIELD] = exact(record)
-    encoded = json.dumps(saved, ensure_ascii=False, allow_nan=False)
+    encoded = json.dumps({FIELD: exact(record)}, ensure_ascii=False, allow_nan=False)
     if len(encoded.encode()) > MAX_BYTES:
         raise ValueError("Saved execution exceeds the private control-state bound")
+    # Preflight legacy control-state.json before publishing so corrupt/symlinked
+    # legacy files cannot fail AFTER the dedicated file has already committed.
+    legacy = legacy_path(home, identity)
+    neutralized_legacy = None
+    try:
+        legacy_raw = stable_bytes(legacy, missing=True)
+        if legacy_raw is not None:
+            legacy_data = decode_controls(legacy_raw)
+            if FIELD in legacy_data:
+                legacy_data.pop(FIELD, None)
+                candidate = json.dumps(legacy_data, ensure_ascii=False, allow_nan=False)
+                candidate.encode()  # Preflight UTF-8 encodability (e.g. lone surrogates) before commit.
+                neutralized_legacy = candidate
+    except (OSError, ValueError):
+        # Dedicated file is authoritative; do not let damaged legacy controls
+        # block saving or settling a live execution suspension.
+        neutralized_legacy = None
     check()
     write_private(path(home, identity), encoded)
+    if neutralized_legacy is not None:
+        try:
+            write_private(legacy, neutralized_legacy)
+        except (OSError, ValueError):
+            LOG.warning("Could not neutralize legacy executionSuspension in %s; dedicated file is authoritative.", legacy)
 
 
 def child_workspace(record):

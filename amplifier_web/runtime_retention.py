@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import os
 import time
 
 DEFAULT_RETENTION = {
@@ -10,6 +11,53 @@ DEFAULT_RETENTION = {
     "idle_timeout_hours": 12,
     "max_background_starts": 2,
 }
+OPTIONAL_RETENTION = frozenset({"max_warm_rss_mb"})
+MAX_WARM_RSS_MB_LIMIT = 16 * 1024 * 1024  # 16 TiB in MB; prevents float*1048576 -> inf OverflowError.
+try:
+    _PAGE_SIZE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+except (ValueError, OSError):
+    _PAGE_SIZE = 4096
+
+
+def _valid_rss_mb(value) -> float | None:
+    if type(value) not in (int, float):
+        return None
+    try:
+        numeric = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(numeric) or numeric <= 0 or numeric > MAX_WARM_RSS_MB_LIMIT:
+        return None
+    return numeric
+
+
+def process_rss_bytes(pid: int | None) -> int:
+    """Best-effort non-blocking resident memory (RSS) read for a worker PID.
+
+    Uses Linux /proc/<pid>/statm (zero subprocesses, O(1)); returns 0 on
+    platforms or closed processes where /proc is unavailable.
+    """
+    if not isinstance(pid, int) or pid <= 0:
+        return 0
+    try:
+        with open(f"/proc/{pid}/statm", encoding="ascii") as stream:
+            fields = stream.read().split()
+        if len(fields) >= 2:
+            return int(fields[1]) * _PAGE_SIZE
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def _env_max_warm_rss_mb() -> float | None:
+    raw = os.environ.get("AMPLIFIER_MAX_WARM_RSS_MB", "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except (ValueError, OverflowError):
+        return None
+    return _valid_rss_mb(value)
 
 
 def validate_retention(value, *, stored=False):
@@ -19,7 +67,8 @@ def validate_retention(value, *, stored=False):
         if type(value["prewarm_on_select"]) is not bool:
             raise ValueError("runtime.prewarm_on_select must be true or false.")
         value = {key: item for key, item in value.items() if key != "prewarm_on_select"}
-    if not isinstance(value, dict) or set(value) - set(DEFAULT_RETENTION):
+    allowed = set(DEFAULT_RETENTION) | OPTIONAL_RETENTION
+    if not isinstance(value, dict) or set(value) - allowed:
         raise ValueError("runtime must contain only the documented worker retention settings.")
     result = {**DEFAULT_RETENTION, **value}
     for key, minimum in (("max_warm_workers", 0), ("max_background_starts", 1)):
@@ -28,14 +77,23 @@ def validate_retention(value, *, stored=False):
     hours = result["idle_timeout_hours"]
     if type(hours) not in (int, float) or not math.isfinite(hours) or hours < 0:
         raise ValueError("runtime.idle_timeout_hours must be a finite nonnegative number.")
+    if "max_warm_rss_mb" in result:
+        rss_mb = result["max_warm_rss_mb"]
+        if rss_mb is None:
+            result.pop("max_warm_rss_mb")
+        elif _valid_rss_mb(rss_mb) is None:
+            raise ValueError(
+                f"runtime.max_warm_rss_mb must be a finite positive number <= {MAX_WARM_RSS_MB_LIMIT} or null."
+            )
     return result
 
 
 class WorkerRetention:
-    def __init__(self, manager, settings=None, *, clock=time.monotonic):
+    def __init__(self, manager, settings=None, *, clock=time.monotonic, rss_reader=process_rss_bytes):
         self.manager = manager
         self.settings = validate_retention(settings or {}, stored=True)
         self.clock = clock
+        self.rss_reader = rss_reader
         self.changed = asyncio.Event()
         self.task = None
         self.background = asyncio.Semaphore(self.settings["max_background_starts"])
@@ -57,31 +115,87 @@ class WorkerRetention:
                 and not row.get("closing") and not row.get("yielding")
                 and not row.get("inflight") and not row.get("bridge_tasks"))
 
-    def due(self, sid, row, *, rank=None, count=None, now=None):
+    def _rss_limit_bytes(self):
+        limit_mb = self.settings.get("max_warm_rss_mb")
+        if limit_mb is None:
+            limit_mb = _env_max_warm_rss_mb()
+        valid = _valid_rss_mb(limit_mb) if limit_mb is not None else None
+        return int(valid * 1024 * 1024) if valid is not None else None
+
+    def _rss_pressure_ids(self, candidates, *, now=None):
+        """Oldest unprotected idle workers whose retirement brings warm idle RSS within budget.
+
+        Strictly an idle-eviction pressure signal: active, inflight, yielding,
+        and protected workers are never evicted or blocked. Workers already due
+        for retirement (update_pending, idle timeout, or max_warm_workers excess)
+        are accounted for first so newer workers are not over-evicted.
+        """
+        limit = self._rss_limit_bytes()
+        if limit is None or not candidates:
+            return set()
+        if now is None:
+            now = self.clock()
+        excess = max(0, len(candidates) - self.settings['max_warm_workers'])
+        timeout_s = self.settings['idle_timeout_hours'] * 3600
+        measured = []
+        remaining = 0
+        for rank, (sid, row) in enumerate(candidates):
+            pid = getattr(row.get("process"), "pid", None)
+            rss = self.rss_reader(pid) if self.rss_reader is not None else 0
+            rss = rss if isinstance(rss, int) and rss > 0 else 0
+            protected = bool(self.protected(sid))
+            already_due = (
+                not protected
+                and (bool(row.get('update_pending'))
+                     or now - row['idle_at'] >= timeout_s
+                     or rank < excess)
+            )
+            if already_due:
+                continue  # Already retiring; do not count its RSS against surviving workers.
+            measured.append((sid, rss, protected))
+            remaining += rss
+        if remaining <= limit:
+            return set()
+        evict = set()
+        for sid, rss, protected in measured:
+            if remaining <= limit:
+                break
+            if protected or rss <= 0:
+                continue
+            evict.add(sid)
+            remaining -= rss
+        return evict
+
+    def due(self, sid, row, *, rank=None, count=None, now=None, rss_due=None):
         """The existing warm-worker policy, also rechecked by attached owners."""
         if (self.manager.workers.get(sid) is not row or not self.eligible(row)
                 or self.protected(sid)):
             return False
-        if rank is None:
-            candidates = sorted(((key, value) for key, value in self.manager.workers.items()
-                                 if self.eligible(value)), key=lambda pair: pair[1]['idle_at'])
-            rank = next(index for index, (key, value) in enumerate(candidates)
-                        if key == sid and value is row)
-            count = len(candidates)
         if now is None:
             now = self.clock()
+        if rank is None or rss_due is None:
+            candidates = sorted(((key, value) for key, value in self.manager.workers.items()
+                                 if self.eligible(value)), key=lambda pair: pair[1]['idle_at'])
+            if rank is None:
+                rank = next(index for index, (key, value) in enumerate(candidates)
+                            if key == sid and value is row)
+                count = len(candidates)
+            if rss_due is None:
+                rss_due = self._rss_pressure_ids(candidates, now=now)
         excess = max(0, count - self.settings['max_warm_workers'])
         return (bool(row.get('update_pending'))
                 or now - row['idle_at'] >= self.settings['idle_timeout_hours'] * 3600
-                or rank < excess)
+                or rank < excess
+                or sid in rss_due)
 
     async def sweep(self):
         async with self.sweep_lock:
             candidates = sorted(((sid, row) for sid, row in self.manager.workers.items()
                                  if self.eligible(row)), key=lambda pair: pair[1]["idle_at"])
             now = self.clock()
+            rss_due = self._rss_pressure_ids(candidates, now=now)
             for rank, (sid, row) in enumerate(candidates):
-                if not self.due(sid, row, rank=rank, count=len(candidates), now=now):
+                if not self.due(sid, row, rank=rank, count=len(candidates), now=now, rss_due=rss_due):
                     continue
                 # Serialize the final idle check with command admission/start.
                 async with self.manager._locks.setdefault(sid, asyncio.Lock()):

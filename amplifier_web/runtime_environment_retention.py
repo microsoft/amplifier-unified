@@ -104,7 +104,17 @@ def reference_snapshot(home, workspaces, *, process_text=None, on_text=None, inc
         if include_effective:
             file(session / 'effective-configuration.json')
         if include_execution:
-            file(session / 'control-state.json')
+            dedicated = session / 'execution-suspension.json'
+            legacy = session / 'control-state.json'
+            # Witness BOTH paths (including absence) so transient creation or
+            # deletion of either is caught by references_unchanged(snapshot),
+            # but only queue the single authoritative body for reading.
+            remember(dedicated)
+            remember(legacy)
+            if witnesses.get(str(dedicated)) is not None:
+                paths.add(dedicated)
+            elif witnesses.get(str(legacy)) is not None:
+                paths.add(legacy)
     updates = home / 'updates'
     file(updates / 'active.json')
     releases = directories(updates / 'releases') + [updates / 'baseline-runtime']
@@ -139,7 +149,7 @@ def reference_snapshot(home, workspaces, *, process_text=None, on_text=None, inc
         size = path.stat().st_size
         if size > REFERENCE_FILE_BYTES:
             raise ValueError('Runtime reference file exceeds its inspection limit')
-        if include_execution and path.name == 'control-state.json':
+        if include_execution and path.name in {'control-state.json', 'execution-suspension.json'}:
             from .execution_suspension import stable_bytes
             raw = stable_bytes(path)
         else:
