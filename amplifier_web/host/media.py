@@ -17,6 +17,7 @@ import os
 
 NAMESPACE = "experimental.media.v1"
 _ISSUED = ContextVar("unified_request_only_images", default=None)
+_TOOL = object()
 
 
 def _digest(value):
@@ -269,41 +270,75 @@ class RequestOnlyRegistry:
 
 
 class SourcePolicy:
-    """Bind originals to actual read_file calls, then recheck current policy.
+    """Bind originals to actual top-level tool calls, rechecking read_file policy.
 
     Call arguments come only from the acknowledged canonical assistant/result
     pair. A producer-supplied path/ref marker alone is never a source grant.
+    Nested tool dispatches (e.g. inside tool_exec) are intentionally excluded:
+    this host does not supply a nested_verifier and nested call IDs never
+    become canonical tool rows.
     """
     def __init__(self, coordinator):
         self.coordinator = coordinator
         self.pending = {}
         self.paths = {}
+        self.tools = {}
         self.store = None
 
     async def observe(self, event, data):
         from amplifier_core import HookResult
         from ..read_policy import media_read_source
+        if data.get("parent_tool_call_id") or data.get("dispatch_source"):
+            return HookResult()
+        tool_name = data.get("tool_name")
+        call_id = data.get("tool_call_id")
         arguments = data.get("tool_input") or {}
-        if (data.get("tool_name") == "read_file"
-                and isinstance(arguments, dict) and isinstance(arguments.get("file_path"), str)):
-            source = media_read_source(self.coordinator, arguments["file_path"])
-            if source is not None:
-                self.pending[data.get("tool_call_id")] = (arguments["file_path"], source)
+        if tool_name == "read_file":
+            if isinstance(arguments, dict) and isinstance(arguments.get("file_path"), str):
+                source = media_read_source(self.coordinator, arguments["file_path"])
+                if source is not None and isinstance(call_id, str) and call_id:
+                    self.pending[call_id] = (arguments["file_path"], source)
+        elif isinstance(tool_name, str) and tool_name and isinstance(call_id, str) and call_id:
+            self.pending[call_id] = (_TOOL, tool_name)
+        return HookResult()
+
+    async def discard(self, event, data):
+        from amplifier_core import HookResult
+        call_id = data.get("tool_call_id") if isinstance(data, dict) else None
+        if isinstance(call_id, str):
+            self.pending.pop(call_id, None)
+        return HookResult()
+
+    async def clear_pending(self, event=None, data=None):
+        from amplifier_core import HookResult
+        self.pending.clear()
         return HookResult()
 
     def settle(self, canonical):
-        from ..read_policy import read_file_call_paths, media_read_source
-        paths = read_file_call_paths(canonical, self.coordinator.session_id)
+        from ..read_policy import media_read_source, tool_media_sources
+        paths, tools = tool_media_sources(canonical, self.coordinator.session_id)
         self.paths = paths
+        self.tools = tools
+        classified = set()
         for row in canonical:
             for ref in ((row.get("metadata") or {}).get(NAMESPACE) or {}).get("refs", []):
                 identity = (ref.get("provenance") or {}).get("id")
-                path = paths.get(identity)
-                source = media_read_source(self.coordinator, path)
-                if identity in self.pending and (path, source) == self.pending[identity]:
-                    self.store.classify_origin(ref, classification="read-file." + _digest([path, source]))
+                if not isinstance(identity, str) or identity in classified:
+                    continue
+                pending = self.pending.get(identity)
+                if pending is None:
+                    continue
+                if identity in paths:
+                    path = paths[identity]
+                    source = media_read_source(self.coordinator, path)
+                    if (path, source) == pending:
+                        self.store.classify_origin(ref, classification="read-file." + _digest([path, source]))
+                        classified.add(identity)
+                elif identity in tools and pending == (_TOOL, tools[identity]):
+                    self.store.classify_origin(ref, classification="tool." + _digest([tools[identity]]))
+                    classified.add(identity)
         for row in canonical:
-            if row.get("role") == "tool":
+            if row.get("role") == "tool" and isinstance(row.get("tool_call_id"), str):
                 self.pending.pop(row.get("tool_call_id"), None)
 
     def validate(self, ref, *, purpose):
@@ -312,20 +347,25 @@ class SourcePolicy:
         origin = ref["provenance"]
         if origin["kind"] == "upload" and origin["session_id"] == self.coordinator.session_id:
             return self.store.get_origin_classification(ref) == "composer-upload"
-        path = self.paths.get(origin["id"])
-        # Publication validates staged bytes before a canonical append exists.
-        # This is only the actual observed call; hydration still requires the
-        # independent committed-checkpoint proof and the settled relation below.
-        if (origin["kind"] == "tool" and origin["session_id"] == self.coordinator.session_id
-                and origin["id"] in self.pending):
-            argument, source = self.pending[origin["id"]]
-            return source is not None and media_read_source(self.coordinator, argument) == source
-        source = media_read_source(self.coordinator, path)
-        if not (origin["kind"] == "tool" and origin["session_id"] == self.coordinator.session_id
-                and self.store.get_origin_classification(ref) == "read-file." + _digest([path, source])
-                and path is not None and source is not None):
-            raise MediaRefusal("Current read_file source policy is unavailable or refused", code="source_policy")
-        return True
+        if origin["kind"] == "tool" and origin["session_id"] == self.coordinator.session_id:
+            classification = self.store.get_origin_classification(ref)
+            # Publication validates staged bytes before a canonical append exists.
+            # This applies only to an unclassified in-flight observation; settled
+            # refs always require their committed classification below.
+            if origin["id"] in self.pending and classification is None:
+                first, second = self.pending[origin["id"]]
+                if first is _TOOL:
+                    return isinstance(second, str) and bool(second)
+                return second is not None and media_read_source(self.coordinator, first) == second
+            tool_name = self.tools.get(origin["id"])
+            if tool_name is not None and classification == "tool." + _digest([tool_name]):
+                return True
+            path = self.paths.get(origin["id"])
+            source = media_read_source(self.coordinator, path)
+            if (path is not None and source is not None
+                    and classification == "read-file." + _digest([path, source])):
+                return True
+        raise MediaRefusal("Current tool media source policy is unavailable or refused", code="source_policy")
 
 
 def bind_media(session, store):
@@ -360,7 +400,12 @@ def bind_media(session, store):
     coordinator.register_capability("web.media.source_policy", policy)
     coordinator.register_capability("web.media.request_only", registry)
     registration.hooks.register("tool:pre", policy.observe, priority=-150, name="unified-media-source")
+    registration.hooks.register("tool:error", policy.discard, priority=150, name="unified-media-source-error")
+    registration.hooks.register("execution:end", policy.clear_pending, priority=150, name="unified-media-source-end")
     async def close():
+        policy.pending.clear()
+        policy.paths.clear()
+        policy.tools.clear()
         registry.requests.clear()
         registry.uploads.clear()
     coordinator.register_cleanup(close)

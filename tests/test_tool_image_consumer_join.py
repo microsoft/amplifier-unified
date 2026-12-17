@@ -96,7 +96,7 @@ class FiniteSourceHost(HostAdapter):
                       for name, provider in providers.items()}, None
 
 
-async def actual_root(tmp_path, provider, *, post=None, store=None, deny_work=False):
+async def actual_root(tmp_path, provider, *, post=None, store=None, deny_work=False, bridge=None):
     plan = {"session": {"orchestrator": {"module": "loop-live", "config": {
                 "configured_bundle": True, "max_iterations": 4}},
             "context": {"module": "context-simple"}},
@@ -137,6 +137,10 @@ async def actual_root(tmp_path, provider, *, post=None, store=None, deny_work=Fa
             # Synthetic host decision; the mounted Work wrapper is real.
             return {"allowed": not (deny_work and arguments.get("file_path") == str(provider.path))}
         async def app_bridge(operation, args):
+            if bridge is not None:
+                response = await bridge(operation, args)
+                if response is not None:
+                    return response
             if operation == "context.prepare":
                 return {}
             if operation == "context.manifest":
@@ -412,5 +416,312 @@ async def test_resumed_composer_refs_share_count_and_send_without_rewriting_hist
         assert replay.reference_blocks == [["first", "image/png", "second", "image/jpeg",
                                             "repeat", "image/png"]]
         assert (await checkpoint())[:len(rows)] == rows
+    finally:
+        await resumed.cleanup()
+
+
+def _rename_canonical_tool(rows, call_id, new_name):
+    tampered = copy.deepcopy(rows)
+    for row in tampered:
+        if row.get("role") == "assistant":
+            for call in row.get("tool_calls") or []:
+                if call.get("id") == call_id:
+                    call["tool"] = new_name
+            for block in row.get("content") if isinstance(row.get("content"), list) else ():
+                if isinstance(block, dict) and block.get("id") == call_id:
+                    block["name"] = new_name
+        elif row.get("role") == "tool" and row.get("tool_call_id") == call_id:
+            row["name"] = new_name
+    return tampered
+
+
+async def test_computers_screenshot_publishes_hydrates_and_reloads_without_replay(tmp_path, monkeypatch):
+    monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(tmp_path / "app"))
+    _, original = picture(tmp_path, "PNG")
+    encoded = base64.b64encode(original).decode()
+    dispatches = []
+    call_input = {"operation": "call", "method": "desktop.observe",
+                  "params": {"target": {"kind": "display", "display_id": 1}, "accessibility": False}}
+
+    async def computers_bridge(operation, args):
+        if operation == "dispatch" and args.get("action") == "computers.call":
+            dispatches.append(copy.deepcopy(args))
+            return {"accepted": True, "result": {"content": [
+                {"type": "text", "text": '{"ok": true}'},
+                {"type": "image", "mimeType": "image/png", "data": encoded},
+            ]}}
+        return None
+
+    class ScriptedComputerProvider(ScriptedReadProvider):
+        async def complete(self, request, **kwargs):
+            if any(media.NAMESPACE in (m.metadata or {}) for m in request.messages):
+                assert request is self.counted, "Image count/send must share one private request"
+                self.capability.validate(request, purpose="transport", request_options=kwargs)
+                assert self.checkpoint_seen()
+            images = [(m.role, m.tool_call_id, base64.b64decode(b.source["data"]))
+                      for m in request.messages if isinstance(m.content, list)
+                      for b in m.content if b.type == "image"]
+            self.observed.append(images)
+            self.calls += 1
+            if self.calls == 1 and self.read:
+                return ChatResponse(content=[ToolCallBlock(
+                    id="call-computer-observe", name="computers", input=call_input)])
+            return ChatResponse(content=[TextBlock(text="offline completion")])
+
+    provider = ScriptedComputerProvider(tmp_path / "unused")
+    session, store, checkpoint, _, checks, host = await actual_root(
+        tmp_path, provider, bridge=computers_bridge)
+    try:
+        assert await session.execute("Observe the screen") == "offline completion"
+        assert host.sealed and len(dispatches) == 1
+        assert checks == [("computers", call_input)]
+        assert provider.calls == 2
+        assert provider.observed[-1] == [("tool", "call-computer-observe", original)]
+        canonical = await checkpoint()
+        assert any(media.NAMESPACE in (row.get("metadata") or {}) for row in canonical)
+    finally:
+        await session.cleanup()
+
+    reload_provider = ScriptedComputerProvider(tmp_path / "unused", read=False)
+    resumed, _, checkpoint, _, checks, host = await actual_root(
+        tmp_path, reload_provider, store=store)
+    try:
+        loaded, _ = store.load("root-consumer-join")
+        await resumed.coordinator.get("context").set_messages(loaded)
+        await checkpoint()
+        await resumed.execute("Describe the saved screenshot")
+        assert reload_provider.observed == [[("tool", "call-computer-observe", original)]]
+        assert checks == [] and host.sealed
+
+        # Renaming the canonical tool call cannot borrow the original tool's classification.
+        await resumed.coordinator.get("context").set_messages(
+            _rename_canonical_tool(loaded, "call-computer-observe", "other_tool"))
+        await checkpoint()
+        reload_provider.observed.clear()
+        await resumed.execute("Attempt tampered replay")
+        assert reload_provider.observed == [[]]
+    finally:
+        await resumed.cleanup()
+
+
+async def test_app_control_multi_image_publishes_hydrates_and_reloads(tmp_path, monkeypatch):
+    monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(tmp_path / "app"))
+    _, png = picture(tmp_path, "PNG")
+    _, jpeg = picture(tmp_path, "JPEG")
+    call_input = {"operation": "dispatch", "args": {
+        "action": "computers.call",
+        "args": {"name": "amplifier_reach_call", "arguments": {"method": "desktop.observe", "params": {}}},
+    }}
+
+    async def multi_bridge(operation, args):
+        if operation == "dispatch" and args.get("action") == "computers.call":
+            return {"accepted": True, "result": {"content": [
+                {"type": "text", "text": '{"ok": true}'},
+                {"type": "image", "mimeType": "image/png", "data": base64.b64encode(png).decode()},
+                {"type": "image", "mimeType": "image/jpeg", "data": base64.b64encode(jpeg).decode()},
+            ]}}
+        return None
+
+    class MultiImageProvider(ScriptedReadProvider):
+        async def complete(self, request, **kwargs):
+            if any(media.NAMESPACE in (m.metadata or {}) for m in request.messages):
+                assert request is self.counted and self.checkpoint_seen()
+                self.capability.validate(request, purpose="transport", request_options=kwargs)
+            self.observed.append([(m.role, m.tool_call_id, base64.b64decode(b.source["data"]))
+                                  for m in request.messages if isinstance(m.content, list)
+                                  for b in m.content if b.type == "image"])
+            self.calls += 1
+            if self.calls == 1 and self.read:
+                return ChatResponse(content=[ToolCallBlock(
+                    id="call-app-multi", name="app_control", input=call_input)])
+            return ChatResponse(content=[TextBlock(text="offline completion")])
+
+    provider = MultiImageProvider(tmp_path / "unused")
+    session, store, checkpoint, _, _, host = await actual_root(tmp_path, provider, bridge=multi_bridge)
+    try:
+        assert await session.execute("Capture two images") == "offline completion"
+        assert host.sealed and provider.calls == 2
+        assert provider.observed[-1] == [("tool", "call-app-multi", png), ("tool", "call-app-multi", jpeg)]
+        await checkpoint()
+    finally:
+        await session.cleanup()
+
+    reload_provider = MultiImageProvider(tmp_path / "unused", read=False)
+    resumed, _, checkpoint, _, checks, host = await actual_root(tmp_path, reload_provider, store=store)
+    try:
+        loaded, _ = store.load("root-consumer-join")
+        await resumed.coordinator.get("context").set_messages(loaded)
+        await checkpoint()
+        await resumed.execute("Describe both saved images")
+        assert reload_provider.observed == [[("tool", "call-app-multi", png), ("tool", "call-app-multi", jpeg)]]
+        assert checks == [] and host.sealed
+    finally:
+        await resumed.cleanup()
+
+
+async def test_read_file_image_cannot_rebind_to_other_tool_or_pending_reuse(tmp_path, monkeypatch):
+    from amplifier_foundation.session.media import MediaRefusal
+
+    monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(tmp_path / "app"))
+    path, original = picture(tmp_path, "PNG")
+    provider = ScriptedReadProvider(path)
+    session, store, checkpoint, _, _, _ = await actual_root(tmp_path, provider)
+    try:
+        assert await session.execute("Read the image") == "offline completion"
+        assert provider.observed[-1] == [("tool", "call-first-image", original)]
+        canonical = await checkpoint()
+        ref = next(row["metadata"][media.NAMESPACE]["refs"][0]
+                   for row in canonical if row.get("tool_call_id") == "call-first-image")
+
+        # Denying read_file path must still refuse validation even if an in-flight
+        # non-read_file tool call reuses the same call_id in policy.pending.
+        mounted_read_file(session.coordinator).denied_read_paths = [str(tmp_path)]
+        policy = session.coordinator.get_capability("web.media.source_policy")
+        await policy.observe("tool:pre", {"tool_name": "computers", "tool_call_id": "call-first-image", "tool_input": {}})
+        with pytest.raises(MediaRefusal):
+            policy.validate(ref, purpose="model")
+    finally:
+        await session.cleanup()
+
+    # Cleanly rewriting both assistant and tool rows to 'computers' cannot bypass read_file classification.
+    reload_provider = ScriptedReadProvider(path, read=False)
+    resumed, _, checkpoint, _, _, _ = await actual_root(tmp_path, reload_provider, store=store)
+    try:
+        loaded, _ = store.load("root-consumer-join")
+        await resumed.coordinator.get("context").set_messages(
+            _rename_canonical_tool(loaded, "call-first-image", "computers"))
+        await checkpoint()
+        await resumed.execute("Attempt read_file rebind as computers")
+        assert reload_provider.observed == [[]]
+    finally:
+        await resumed.cleanup()
+
+
+async def test_source_policy_pending_lifecycle_nested_errors_and_malformed_ids(tmp_path, monkeypatch):
+    from amplifier_web.read_policy import tool_media_sources
+
+    monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(tmp_path / "app"))
+    provider = ScriptedReadProvider(tmp_path / "unused", read=False)
+    session, _, _, _, _, _ = await actual_root(tmp_path, provider)
+    try:
+        coordinator = session.coordinator
+        policy = coordinator.get_capability("web.media.source_policy")
+
+        # Nested tool dispatches never enter policy.pending.
+        await coordinator.hooks.emit("tool:pre", {
+            "tool_name": "computers", "tool_call_id": "nested-1", "parent_tool_call_id": "outer-1", "tool_input": {}})
+        await coordinator.hooks.emit("tool:pre", {
+            "tool_name": "computers", "tool_call_id": "nested-2", "dispatch_source": "tool_exec", "tool_input": {}})
+        assert policy.pending == {}
+
+        # tool:error clears only the failed call, preserving concurrent calls.
+        await coordinator.hooks.emit("tool:pre", {"tool_name": "computers", "tool_call_id": "c-1", "tool_input": {}})
+        await coordinator.hooks.emit("tool:pre", {"tool_name": "computers", "tool_call_id": "c-2", "tool_input": {}})
+        await coordinator.hooks.emit("tool:error", {"tool_name": "computers", "tool_call_id": "c-1"})
+        assert set(policy.pending) == {"c-2"}
+
+        # cancel:completed must NOT wipe pending before the terminal cancelled checkpoint settles.
+        await coordinator.hooks.emit("cancel:completed", {})
+        assert set(policy.pending) == {"c-2"}
+
+        # execution:end clears remaining pending observations after a turn completes.
+        await coordinator.hooks.emit("execution:end", {})
+        assert policy.pending == {}
+
+        # session.cleanup() clears pending entries even without terminal hook events.
+        await coordinator.hooks.emit("tool:pre", {"tool_name": "computers", "tool_call_id": "c-4", "tool_input": {}})
+        assert "c-4" in policy.pending
+    finally:
+        await session.cleanup()
+    assert policy.pending == {}
+
+    # Unhashable / malformed canonical IDs never raise TypeError.
+    malformed = [
+        {"role": "assistant", "tool_calls": [{"id": ["unhashable"], "name": "computers", "arguments": {}}]},
+        {"role": "tool", "name": "computers", "tool_call_id": {"bad": 1}, "metadata": {media.NAMESPACE: {"refs": [{}]}}},
+    ]
+    assert tool_media_sources(malformed, "root-consumer-join") == ({}, {})
+
+
+async def test_stop_during_parallel_batch_classifies_completed_image_and_clears_pending(tmp_path, monkeypatch):
+    from amplifier_module_loop_live.runtime import Input, Runtime
+
+    monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(tmp_path / "app"))
+    _, original = picture(tmp_path, "PNG")
+    encoded = base64.b64encode(original).decode()
+    image_posted = asyncio.Event()
+    slow_started = asyncio.Event()
+
+    async def on_post(event, data):
+        if data.get("tool_call_id") == "call-fast-shot":
+            image_posted.set()
+        return HookResult()
+
+    async def batch_bridge(operation, args):
+        if operation == "dispatch" and args.get("action") == "computers.call":
+            method = (args.get("args") or {}).get("arguments", {}).get("method")
+            if method == "desktop.observe":
+                return {"accepted": True, "result": {"content": [
+                    {"type": "text", "text": '{"ok": true}'},
+                    {"type": "image", "mimeType": "image/png", "data": encoded},
+                ]}}
+        if operation == "dispatch" and args.get("action") == "computers.list":
+            slow_started.set()
+            await asyncio.Event().wait()
+        return None
+
+    class ParallelStopProvider(ScriptedReadProvider):
+        async def complete(self, request, **kwargs):
+            if any(media.NAMESPACE in (m.metadata or {}) for m in request.messages):
+                assert request is self.counted and self.checkpoint_seen()
+                self.capability.validate(request, purpose="transport", request_options=kwargs)
+            self.observed.append([(m.role, m.tool_call_id, base64.b64decode(b.source["data"]))
+                                  for m in request.messages if isinstance(m.content, list)
+                                  for b in m.content if b.type == "image"])
+            self.calls += 1
+            if self.calls == 1 and self.read:
+                return ChatResponse(content=[
+                    ToolCallBlock(id="call-fast-shot", name="computers",
+                                  input={"operation": "call", "method": "desktop.observe",
+                                         "params": {"target": {"kind": "display", "display_id": 1}}}),
+                    ToolCallBlock(id="call-slow-status", name="computers",
+                                  input={"operation": "status"}),
+                ])
+            return ChatResponse(content=[TextBlock(text="offline completion")])
+
+    provider = ParallelStopProvider(tmp_path / "unused")
+    session, store, checkpoint, _, _, host = await actual_root(
+        tmp_path, provider, post=on_post, bridge=batch_bridge)
+    runtime = Runtime(session.session_id)
+    session.coordinator.register_capability("live.runtime", runtime)
+    policy = session.coordinator.get_capability("web.media.source_policy")
+    execution = asyncio.create_task(session.execute(""))
+    try:
+        await runtime.submit(Input("user", "Capture and check status"))
+        async with asyncio.timeout(5):
+            await image_posted.wait()
+            await slow_started.wait()
+        await asyncio.sleep(0.05)
+        await runtime.submit(Input("stop"))
+        await asyncio.wait_for(execution, timeout=5)
+        await checkpoint()
+        assert host.sealed and policy.pending == {}
+    finally:
+        if not execution.done():
+            await runtime.submit(Input("stop"))
+        try:
+            await asyncio.gather(asyncio.wait_for(execution, timeout=5), return_exceptions=True)
+        finally:
+            await session.cleanup()
+
+    reload_provider = ParallelStopProvider(tmp_path / "unused", read=False)
+    resumed, _, checkpoint, _, checks, host = await actual_root(tmp_path, reload_provider, store=store)
+    try:
+        loaded, _ = store.load("root-consumer-join")
+        await resumed.coordinator.get("context").set_messages(loaded)
+        await checkpoint()
+        await resumed.execute("Describe the image saved before Stop")
+        assert reload_provider.observed == [[("tool", "call-fast-shot", original)]]
+        assert checks == [] and host.sealed
     finally:
         await resumed.cleanup()
