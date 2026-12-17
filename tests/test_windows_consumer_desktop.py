@@ -674,3 +674,221 @@ def test_invalid_saved_native_selection_cannot_disappear_during_headless_repair(
     with pytest.raises(ValueError, match='selection is invalid'):
         desktop.prepare(root, {'target': 'windows-x86_64'})
     assert json.loads((root / windows_uninstall.COMPLETE).read_bytes()) == saved
+
+
+def test_image_inside_directory_uses_filesystem_identity_not_case_folded_prefix(tmp_path):
+    root = tmp_path / 'Amplifier'
+    desktop_dir = root / desktop.FOLDER
+    distinct_dir = root / 'bin' / 'desktop-other'
+    desktop_dir.mkdir(parents=True)
+    distinct_dir.mkdir(parents=True)
+    real_exe = desktop_dir / 'Amplifier.exe'
+    distinct_exe = distinct_dir / 'Amplifier.exe'
+    real_exe.write_bytes(b'app')
+    distinct_exe.write_bytes(b'other')
+    assert desktop._image_inside_directory(str(real_exe), desktop_dir) is True
+    assert desktop._image_inside_directory(str(distinct_exe), desktop_dir) is False
+    # On case-sensitive filesystems, a case-differing sibling is also distinct and must be rejected.
+    case_sibling = root / 'bin' / 'Desktop'
+    try:
+        case_sibling.mkdir()
+    except FileExistsError:
+        pass  # Case-insensitive filesystem treats bin/Desktop as the same directory.
+    else:
+        sibling_exe = case_sibling / 'Unrelated.exe'
+        sibling_exe.write_bytes(b'other')
+        assert desktop._image_inside_directory(str(sibling_exe), desktop_dir) is False
+
+
+def test_open_verified_desktop_handles_fails_closed_when_ancestry_is_incomplete(tmp_path, monkeypatch):
+    root = tmp_path / 'Amplifier'
+    (root / desktop.FOLDER).mkdir(parents=True)
+    monkeypatch.setattr(desktop.sys, 'platform', 'win32')
+    monkeypatch.setattr(desktop, '_ancestry_guard', lambda *, kernel: None)
+    assert desktop._open_verified_desktop_handles(root, kernel=object()) == []
+
+
+@pytest.mark.parametrize('mode', ['missing-intermediate', 'recycled-intermediate', 'explorer-before-desktop'])
+def test_ancestry_guard_handles_missing_recycled_and_explorer_parents(tmp_path, monkeypatch, mode):
+    from amplifier_web import windows_files
+
+    root = tmp_path / 'Amplifier'
+    desktop_dir = root / desktop.FOLDER
+    desktop_dir.mkdir(parents=True)
+    desktop_exe = desktop_dir / 'Amplifier.exe'
+    desktop_exe.write_bytes(b'app')
+    closed_handles = []
+
+    if mode == 'missing-intermediate':
+        # desktop(77, t=500) -> helper(20, exited) -> setup(10, t=600): must refuse desktop(77)
+        parents = {10: 20, 77: 1}
+        created_by_pid = {10: 600, 77: 500}
+        expected_pids = []
+    elif mode == 'recycled-intermediate':
+        # desktop(77, t=500) -> helper(20, recycled t=650 > 600) -> setup(10, t=600): must refuse desktop(77)
+        parents = {10: 20, 20: 99, 99: 0, 77: 1}
+        created_by_pid = {10: 600, 20: 650, 99: 100, 77: 500}
+        expected_pids = []
+    else:
+        # userinit(5, exited) -> explorer(20, t=11) -> setup(10, t=600), desktop(77, t=500 > 11): safe to close
+        parents = {10: 20, 20: 5, 77: 20}
+        created_by_pid = {10: 600, 20: 11, 77: 500}
+        expected_pids = [77]
+
+    class FakeKernel:
+        def OpenProcess(self, _access, _inherit, pid):
+            return 1000 + pid if pid in created_by_pid else 0
+
+        def WaitForSingleObject(self, _handle, _ms):
+            return 258
+
+        def QueryFullProcessImageNameW(self, _handle, _flags, buf, _size):
+            buf.value = str(desktop_exe)
+            return 1
+
+        def CloseHandle(self, handle):
+            closed_handles.append(handle)
+            return 1
+
+    class FakeAPI:
+        sid = 'S-1-5-21-OWN'
+
+    monkeypatch.setattr(desktop.sys, 'platform', 'win32')
+    monkeypatch.setattr(desktop, '_process_created', lambda handle, *, kernel: created_by_pid.get(handle - 1000))
+    monkeypatch.setattr(desktop, '_ancestry_guard', lambda *, kernel: desktop._walk_ancestry(10, parents, kernel=kernel))
+    monkeypatch.setattr(application_retention, '_own_windows_pids', lambda: [10, 77])
+    monkeypatch.setattr(desktop, '_token_user_sid', lambda _handle: 'S-1-5-21-OWN')
+    monkeypatch.setattr(windows_files, '_API', FakeAPI)
+
+    pinned = desktop._open_verified_desktop_handles(root, kernel=FakeKernel())
+    assert [item['pid'] for item in pinned] == expected_pids
+    if not expected_pids:
+        assert 1077 in closed_handles
+
+
+def test_open_verified_desktop_handles_closes_collected_handles_on_unexpected_error(tmp_path, monkeypatch):
+    from amplifier_web import windows_files
+
+    root = tmp_path / 'Amplifier'
+    desktop_dir = root / desktop.FOLDER
+    desktop_dir.mkdir(parents=True)
+    desktop_exe = desktop_dir / 'Amplifier.exe'
+    desktop_exe.write_bytes(b'app')
+    closed_handles = []
+
+    class FakeKernel:
+        def OpenProcess(self, _access, _inherit, pid):
+            return 1000 + pid
+
+        def WaitForSingleObject(self, _handle, _ms):
+            return 258
+
+        def QueryFullProcessImageNameW(self, handle, _flags, buf, _size):
+            if handle == 1002:
+                raise MemoryError('boom')
+            buf.value = str(desktop_exe)
+            return 1
+
+        def CloseHandle(self, handle):
+            closed_handles.append(handle)
+            return 1
+
+    class FakeAPI:
+        sid = 'S-1-5-21-OWN'
+
+    monkeypatch.setattr(desktop.sys, 'platform', 'win32')
+    monkeypatch.setattr(desktop, '_ancestry_guard', lambda *, kernel: ({999}, None))
+    monkeypatch.setattr(application_retention, '_own_windows_pids', lambda: [1, 2])
+    monkeypatch.setattr(desktop, '_token_user_sid', lambda _handle: 'S-1-5-21-OWN')
+    monkeypatch.setattr(windows_files, '_API', FakeAPI)
+
+    with pytest.raises(MemoryError, match='boom'):
+        desktop._open_verified_desktop_handles(root, kernel=FakeKernel())
+    assert set(closed_handles) == {1001, 1002}
+
+
+def test_open_verified_desktop_handles_excludes_ancestors_wrong_sid_and_outside_images(tmp_path, monkeypatch):
+    import os
+    from amplifier_web import windows_files
+
+    root = tmp_path / 'Amplifier'
+    desktop_dir = root / desktop.FOLDER
+    desktop_dir.mkdir(parents=True)
+    desktop_exe = desktop_dir / 'Amplifier.exe'
+    desktop_exe.write_bytes(b'app')
+    outside_exe = tmp_path / 'Other' / 'Amplifier.exe'
+    outside_exe.parent.mkdir(parents=True)
+    outside_exe.write_bytes(b'other')
+
+    own_pid = os.getpid()
+    parent_pid = 99
+    closed_handles = []
+    images = {1001: str(desktop_exe), 1002: str(desktop_exe), 1003: str(outside_exe), 1004: str(desktop_exe)}
+    sids = {1001: 'S-1-5-21-OWN', 1002: 'S-1-5-21-OTHER', 1003: 'S-1-5-21-OWN', 1004: 'S-1-5-21-OWN'}
+    waits = {1001: 258, 1002: 258, 1003: 258, 1004: 0}  # 1004 already exited
+
+    class FakeKernel:
+        def OpenProcess(self, access, _inherit, pid):
+            assert access == 0x101001
+            return 1000 + pid
+
+        def WaitForSingleObject(self, handle, _ms):
+            return waits[handle]
+
+        def QueryFullProcessImageNameW(self, handle, _flags, buf, _size):
+            buf.value = images[handle]
+            return 1
+
+        def CloseHandle(self, handle):
+            closed_handles.append(handle)
+            return 1
+
+    class FakeAPI:
+        sid = 'S-1-5-21-OWN'
+
+    monkeypatch.setattr(desktop.sys, 'platform', 'win32')
+    monkeypatch.setattr(desktop, '_ancestry_guard', lambda *, kernel: ({own_pid, parent_pid}, None))
+    monkeypatch.setattr(application_retention, '_own_windows_pids', lambda: [own_pid, parent_pid, 1, 2, 3, 4])
+    monkeypatch.setattr(desktop, '_token_user_sid', lambda handle: sids[handle])
+    monkeypatch.setattr(windows_files, '_API', FakeAPI)
+
+    pinned = desktop._open_verified_desktop_handles(root, kernel=FakeKernel())
+    assert pinned == [{'pid': 1, 'handle': 1001, 'image': str(desktop_exe)}]
+    assert closed_handles == [1002, 1003, 1004]
+
+
+def test_close_running_uses_pinned_handles_and_waits_for_references_to_settle(tmp_path, monkeypatch):
+    root = tmp_path / 'Amplifier'
+    desktop_exe = str(root / desktop.FOLDER / 'Amplifier.exe')
+    pinned = [
+        {'pid': 201, 'handle': 501, 'image': desktop_exe},
+        {'pid': 202, 'handle': 502, 'image': desktop_exe},
+    ]
+    state = {501: 0, 502: 258}  # 201 exited before terminate; 202 is live and terminated via pinned handle
+    terminated = []
+    closed_handles = []
+    ref_checks = iter([True, False])
+
+    class FakeKernel:
+        def WaitForSingleObject(self, handle, _ms):
+            return state[handle]
+
+        def TerminateProcess(self, handle, _code):
+            terminated.append(handle)
+            state[handle] = 0
+            return 1
+
+        def CloseHandle(self, handle):
+            closed_handles.append(handle)
+            return 1
+
+    monkeypatch.setattr(desktop.sys, 'platform', 'win32')
+    monkeypatch.setattr(desktop, '_kernel32', FakeKernel)
+    monkeypatch.setattr(desktop, '_open_verified_desktop_handles', lambda r, *, kernel: list(pinned))
+    monkeypatch.setattr(application_retention, 'process_references', lambda paths: next(ref_checks, False))
+    monkeypatch.setattr(desktop.time, 'sleep', lambda _s: None)
+
+    closed = desktop.close_running(root, timeout=1.0)
+    assert closed == [201, 202]
+    assert terminated == [502]
+    assert closed_handles == [501, 502]

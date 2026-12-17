@@ -878,3 +878,67 @@ def test_validate_bundle_rejects_linked_pycache_file(tmp_path, link):
         pytest.skip("filesystem does not permit fixture link creation")
     with pytest.raises(ValueError, match="regular, unlinked"):
         bundles.validate_bundle(source, expected_sha256=digest)
+
+
+def test_stage_bundle_uses_private_directory_creation_on_windows(tmp_path, monkeypatch):
+    from amplifier_web import windows_files
+
+    source, value, digest = fixture_bundle(tmp_path)
+    destination = tmp_path / "new"
+    created = []
+
+    def fake_create_private(path):
+        created.append(Path(path))
+        Path(path).mkdir(mode=0o700)
+
+    monkeypatch.setattr(bundles.sys, "platform", "win32")
+    monkeypatch.setattr(windows_files, "create_private_directory", fake_create_private)
+    staged = bundles.stage_bundle(source, destination, expected_sha256=digest, target=value["target"])
+    assert staged["status"] == "staged"
+    assert bundles._io_path(destination) in created
+    assert len(created) >= 2  # Top-level destination and nested staged subdirectories.
+
+    archive = tmp_path / "bundle.zip"
+    archive_hash = archive_bundle(source, archive)
+    created.clear()
+    archive_dest = tmp_path / "new-from-archive"
+    staged_archive = bundles.stage_archive(
+        archive, archive_dest, expected_archive_sha256=archive_hash,
+        expected_sha256=digest, target=value["target"],
+    )
+    assert staged_archive["status"] == "staged"
+    assert bundles._io_path(archive_dest) in created
+    assert len(created) >= 2
+
+
+def test_create_private_directory_applies_private_security_and_refuses_existing(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from amplifier_web import windows_files
+
+    calls = []
+    errors = iter([0, 183])
+
+    class FakeAPI:
+        @contextmanager
+        def private_security(self, *, directory=False):
+            calls.append(("private_security", directory))
+            yield windows_files.SECURITY_ATTRIBUTES()
+
+        def CreateDirectoryW(self, target, security_ptr):
+            calls.append(("CreateDirectoryW", target, security_ptr is not None))
+            err = next(errors)
+            if err:
+                monkeypatch.setattr(windows_files.C, "get_last_error", lambda: err, raising=False)
+                return 0
+            os.mkdir(target, 0o700)
+            return 1
+
+    monkeypatch.setattr(windows_files.sys, "platform", "win32")
+    monkeypatch.setattr(windows_files, "_API", FakeAPI)
+    target = tmp_path / "owned-new"
+    windows_files.create_private_directory(target)
+    assert target.is_dir()
+    assert calls[0] == ("private_security", True)
+    assert calls[1][0] == "CreateDirectoryW" and calls[1][2] is True
+    with pytest.raises(FileExistsError):
+        windows_files.create_private_directory(target)

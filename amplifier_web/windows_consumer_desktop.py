@@ -5,12 +5,15 @@ its existing per-user directory. This adds no task, updater or uninstall owner.
 """
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
+import time
 
 from .consumer_bundles import _path, _object, _regular
 from .consumer_composition import native_version as _version
@@ -291,6 +294,268 @@ def source_location(root, request):
         stage_directory(root, request)
         return native_stage_source(root, request)
     return None
+
+
+def _process_created(handle, *, kernel):
+    """Return kernel FILETIME creation timestamp (100ns int) from an open handle, or None."""
+    from ctypes import wintypes as W
+    times = [W.FILETIME() for _ in range(4)]
+    if not kernel.GetProcessTimes(handle, *[ctypes.byref(t) for t in times]):
+        return None
+    return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+
+
+def _pid_created(pid, *, kernel):
+    """Open a query-only handle to pid and return its kernel creation timestamp, or None."""
+    handle = kernel.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return None
+    try:
+        return _process_created(handle, kernel=kernel)
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _ancestry_guard(*, kernel):
+    """Return (known_ancestors, broken_at_created) or None if observation is incomplete.
+
+    When the parent walk breaks at a missing nonzero parent (e.g. Windows explorer.exe whose
+    userinit.exe exited at logon, or an exited intermediate launcher) or a recycled PID
+    (parent created after child), ``broken_at_created`` records the birth time of the oldest
+    verified ancestor. Any candidate process created at or before ``broken_at_created`` could
+    be an unobserved ancestor above the break and is refused.
+    """
+    own_pid = os.getpid()
+    if sys.platform != 'win32':
+        return ({own_pid}, None)
+    from ctypes import wintypes as W
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ('dwSize', W.DWORD), ('cntUsage', W.DWORD), ('th32ProcessID', W.DWORD),
+            ('th32DefaultHeapID', ctypes.c_size_t), ('th32ModuleID', W.DWORD),
+            ('cntThreads', W.DWORD), ('th32ParentProcessID', W.DWORD),
+            ('pcPriClassBase', W.LONG), ('dwFlags', W.DWORD), ('szExeFile', W.WCHAR * 260),
+        ]
+
+    snap_kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    snap_kernel.CreateToolhelp32Snapshot.argtypes = [W.DWORD, W.DWORD]
+    snap_kernel.CreateToolhelp32Snapshot.restype = W.HANDLE
+    snap_kernel.Process32FirstW.argtypes = [W.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    snap_kernel.Process32FirstW.restype = W.BOOL
+    snap_kernel.Process32NextW.argtypes = [W.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    snap_kernel.Process32NextW.restype = W.BOOL
+    snap_kernel.CloseHandle.argtypes = [W.HANDLE]
+    snap_kernel.CloseHandle.restype = W.BOOL
+
+    snap = snap_kernel.CreateToolhelp32Snapshot(0x00000002, 0)
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return None
+    parents = {}
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if not snap_kernel.Process32FirstW(snap, ctypes.byref(entry)):
+            return None
+        while True:
+            parents[entry.th32ProcessID] = entry.th32ParentProcessID
+            if not snap_kernel.Process32NextW(snap, ctypes.byref(entry)):
+                if ctypes.get_last_error() != 18:  # ERROR_NO_MORE_FILES
+                    return None
+                break
+    finally:
+        snap_kernel.CloseHandle(snap)
+    return _walk_ancestry(own_pid, parents, kernel=kernel)
+
+
+def _walk_ancestry(own_pid, parents, *, kernel):
+    """Walk pid->parent verifying birth order; return (ancestors, broken_at_created) or None."""
+    if own_pid not in parents:
+        return None
+    current_created = _pid_created(own_pid, kernel=kernel)
+    if current_created is None:
+        return None
+    ancestors = {own_pid}
+    current = own_pid
+    broken_at = None
+    while True:
+        parent = parents[current]
+        if not parent:
+            break
+        if parent in ancestors or parent not in parents:
+            broken_at = current_created
+            break
+        parent_created = _pid_created(parent, kernel=kernel)
+        if parent_created is None or parent_created > current_created:
+            broken_at = current_created
+            break
+        ancestors.add(parent)
+        current = parent
+        current_created = parent_created
+    return (ancestors, broken_at)
+
+
+def _image_inside_directory(image, desktop_dir):
+    """Verify containment via filesystem identity (os.path.samefile), never case-folded prefix matching."""
+    if not image:
+        return False
+    try:
+        if not desktop_dir.is_dir():
+            return False
+        for ancestor in Path(image).parents:
+            try:
+                if os.path.samefile(ancestor, desktop_dir):
+                    return True
+            except OSError:
+                continue
+    except OSError:
+        return False
+    return False
+
+
+def _token_user_sid(process_handle):
+    """Read the TokenUser SID string directly from an already-open process handle."""
+    if sys.platform != 'win32':
+        return None
+    from ctypes import wintypes as W
+    advapi = ctypes.WinDLL('advapi32', use_last_error=True)
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    advapi.OpenProcessToken.argtypes = [W.HANDLE, W.DWORD, ctypes.POINTER(W.HANDLE)]
+    advapi.OpenProcessToken.restype = W.BOOL
+    advapi.GetTokenInformation.argtypes = [W.HANDLE, W.DWORD, ctypes.c_void_p, W.DWORD, ctypes.POINTER(W.DWORD)]
+    advapi.GetTokenInformation.restype = W.BOOL
+    advapi.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(W.LPWSTR)]
+    advapi.ConvertSidToStringSidW.restype = W.BOOL
+    kernel.CloseHandle.argtypes = [W.HANDLE]
+    kernel.CloseHandle.restype = W.BOOL
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel.LocalFree.restype = ctypes.c_void_p
+
+    token = W.HANDLE()
+    # TOKEN_QUERY = 0x0008
+    if not advapi.OpenProcessToken(process_handle, 0x0008, ctypes.byref(token)):
+        return None
+    try:
+        needed = W.DWORD(0)
+        advapi.GetTokenInformation(token, 1, None, 0, ctypes.byref(needed))
+        if not needed.value:
+            return None
+        buf = ctypes.create_string_buffer(needed.value)
+        if not advapi.GetTokenInformation(token, 1, buf, needed.value, ctypes.byref(needed)):
+            return None
+        sid_ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p)).contents
+        text = W.LPWSTR()
+        if not advapi.ConvertSidToStringSidW(sid_ptr, ctypes.byref(text)):
+            return None
+        try:
+            return text.value
+        finally:
+            kernel.LocalFree(text)
+    finally:
+        kernel.CloseHandle(token)
+
+
+def _open_verified_desktop_handles(root, *, kernel):
+    """Open and retain live, TokenUser-verified, samefile-contained process handles for root/FOLDER."""
+    if sys.platform != 'win32':
+        return []
+    from ctypes import wintypes as W
+    from .application_retention import _own_windows_pids
+    from .windows_files import _API
+
+    desktop_dir = Path(root) / FOLDER
+    if not desktop_dir.is_dir():
+        return []
+    guard = _ancestry_guard(kernel=kernel)
+    if guard is None:
+        return []  # Fail closed when launch-chain ancestry cannot be completely observed.
+    excluded, broken_at = guard
+    own_sid = _API().sid
+    pinned = []
+    try:
+        for pid in _own_windows_pids():
+            if pid in excluded:
+                continue
+            # PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | PROCESS_TERMINATE
+            handle = kernel.OpenProcess(0x101001, False, pid)
+            if not handle:
+                continue
+            keep = False
+            try:
+                # WAIT_TIMEOUT (258) proves the process is still live; holding this handle prevents PID reuse.
+                if kernel.WaitForSingleObject(handle, 0) != 258:
+                    continue
+                if _token_user_sid(handle) != own_sid:
+                    continue
+                buffer, size = ctypes.create_unicode_buffer(32768), W.DWORD(32768)
+                if not kernel.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+                    continue
+                if not _image_inside_directory(buffer.value, desktop_dir):
+                    continue
+                if broken_at is not None:
+                    created = _process_created(handle, kernel=kernel)
+                    if created is None or created <= broken_at:
+                        continue
+                pinned.append({'pid': pid, 'handle': handle, 'image': buffer.value})
+                keep = True
+            except (OSError, ValueError):
+                pass
+            finally:
+                if not keep:
+                    kernel.CloseHandle(handle)
+        return pinned
+    except BaseException:
+        for item in pinned:
+            kernel.CloseHandle(item['handle'])
+        raise
+
+
+def _kernel32():
+    from ctypes import wintypes as W
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
+    kernel.OpenProcess.restype = W.HANDLE
+    kernel.GetProcessTimes.argtypes = [W.HANDLE] + [ctypes.POINTER(W.FILETIME)] * 4
+    kernel.GetProcessTimes.restype = W.BOOL
+    kernel.QueryFullProcessImageNameW.argtypes = [W.HANDLE, W.DWORD, W.LPWSTR, ctypes.POINTER(W.DWORD)]
+    kernel.QueryFullProcessImageNameW.restype = W.BOOL
+    kernel.TerminateProcess.argtypes = [W.HANDLE, W.UINT]
+    kernel.TerminateProcess.restype = W.BOOL
+    kernel.WaitForSingleObject.argtypes = [W.HANDLE, W.DWORD]
+    kernel.WaitForSingleObject.restype = W.DWORD
+    kernel.CloseHandle.argtypes = [W.HANDLE]
+    kernel.CloseHandle.restype = W.BOOL
+    return kernel
+
+
+def close_running(root, *, timeout=10.0):
+    """Close only this installation's own verified non-ancestor desktop processes via pinned handles."""
+    if sys.platform != 'win32':
+        return []
+    from .application_retention import process_references
+    kernel = _kernel32()
+    pinned = _open_verified_desktop_handles(root, kernel=kernel)
+    if not pinned:
+        return []
+    closed = []
+    start = time.monotonic()
+    total_deadline = start + max(0.0, timeout)
+    try:
+        for item in pinned:
+            if kernel.WaitForSingleObject(item['handle'], 0) == 258:
+                remaining_ms = max(200, int((total_deadline - time.monotonic()) * 1000))
+                if kernel.TerminateProcess(item['handle'], 0):
+                    kernel.WaitForSingleObject(item['handle'], remaining_ms)
+        closed = [item['pid'] for item in pinned if kernel.WaitForSingleObject(item['handle'], 0) == 0]
+    finally:
+        for item in pinned:
+            kernel.CloseHandle(item['handle'])
+    if closed:
+        settle_deadline = max(total_deadline, time.monotonic() + min(3.0, max(0.0, timeout)))
+        target = [str(Path(root) / FOLDER)]
+        while process_references(target) and time.monotonic() < settle_deadline:
+            time.sleep(0.2)
+    return closed
 
 
 def prepare(root, request, *, pending=None):

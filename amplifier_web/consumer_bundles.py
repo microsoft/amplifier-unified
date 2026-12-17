@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
+import sys
 import zipfile
 
 TARGETS = frozenset(f"{system}-{arch}" for system in ("darwin", "linux", "windows")
@@ -293,16 +294,26 @@ def _bundle_inventory(value, *, target=None, check_cancelled=None):
     return wanted
 
 
+def _create_stage_dir(path):
+    """Create one private staging directory, enforcing TokenUser ownership on Windows."""
+    target = _io_path(path)
+    if sys.platform == "win32":
+        from .windows_files import create_private_directory
+        create_private_directory(target)
+    else:
+        target.mkdir(mode=0o700)
+
+
 def _stage_directory(path, root):
     """Create each ancestor privately, only inside the newly owned stage."""
     if path == root:
         return
     try:
-        _io_path(path).mkdir(mode=0o700)
+        _create_stage_dir(path)
     except FileNotFoundError:
         # mkdir(parents=True) does not apply its mode to intermediate parents.
         _stage_directory(path.parent, root)
-        _io_path(path).mkdir(mode=0o700)
+        _create_stage_dir(path)
     except FileExistsError:
         if not _io_path(path).is_dir() or _io_path(path).is_symlink():
             raise
@@ -318,7 +329,7 @@ def stage_bundle(source, destination, *, expected_sha256, target):
         raise ValueError("Staging destination cannot be inside the source bundle")
     if _io_path(destination.parent).resolve() != _io_path(destination.parent):
         raise ValueError("Staging parent cannot contain links")
-    _io_path(destination).mkdir(mode=0o700)  # No existing directory is ever reused or removed.
+    _create_stage_dir(destination)  # No existing directory is ever reused or removed.
     try:
         for entry in value["files"]:
             relative = _path(entry["path"])
@@ -429,7 +440,7 @@ def _extract_archive(archive, destination, *, expected_archive_sha256, expected_
                            check_cancelled=check_cancelled) as (package, value, wanted):
         if _io_path(destination.parent).resolve() != _io_path(destination.parent):
             raise ValueError("Staging parent cannot contain links")
-        _io_path(destination).mkdir(mode=0o700)
+        _create_stage_dir(destination)
         try:
             for info in package.infolist():
                 if check_cancelled is not None:

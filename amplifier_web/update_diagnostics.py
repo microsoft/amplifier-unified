@@ -52,7 +52,7 @@ def _bounded_events(events, generation):
     if selected is not None and selected not in recent:
         recent = [selected, *recent[-49:]]
     return recent
-ERROR_TYPES = {'Exception','CommandFailure','CommandTimeout','AssertionError','ImportError','ModuleNotFoundError','FileNotFoundError','PermissionError',
+ERROR_TYPES = {'Exception','Refused','CommandFailure','CommandTimeout','AssertionError','ImportError','ModuleNotFoundError','FileNotFoundError','PermissionError',
                'OSError','RuntimeError','ValueError','TimeoutError','TimeoutExpired','CalledProcessError','SubprocessError','CancelledError','ModuleActivationError',
                'BundleNotFoundError','BundleLoadError','BundleValidationError','BundleDependencyError','HostComponentConflict','AmbiguousBundleReferenceError',
                'ProtectedRuntimeSource','RuntimeDependencyError'}

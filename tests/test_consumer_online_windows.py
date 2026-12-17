@@ -3253,3 +3253,75 @@ def test_native_apply_waits_for_exact_parent_and_one_committed_original(native_p
         assert asyncio.run(online.observe_native_update(t.root / 'app', operation))['status'] == 'installed'
     else:
         assert not t.path.exists() and not (t.root / online.uninstall.STARTED).exists()
+
+
+def test_refused_is_in_error_types_and_main_projects_child_failure_facts(tmp_path, monkeypatch, capsys):
+    from amplifier_web import update_diagnostics
+
+    assert 'Refused' in update_diagnostics.ERROR_TYPES
+
+    root = tmp_path / 'Amplifier'
+    req = root / 'temp' / ('online-' + 'a' * 32 + '-maintenance.json')
+    req.parent.mkdir(parents=True)
+    req.write_text('{}')
+
+    def boom(_root, _rel):
+        raise PermissionError('Windows private files require trusted ownership and a non-null DACL')
+
+    monkeypatch.setattr(online.paths, 'raw', boom)
+    monkeypatch.setattr(online, '_retain_failure', lambda *_a, **_kw: None)
+    code = online.main(['--request', str(req)])
+    assert code == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out['ok'] is False and out['status'] == 'unknown'
+    assert out['errorType'] == 'PermissionError'
+    assert out['failureLocation'].startswith('amplifier_web.consumer_online_windows:')
+
+
+def test_run_closes_running_desktop_app_and_retries_prepare_on_windows(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from amplifier_web import windows_consumer, windows_consumer_desktop as desktop, windows_files as files
+
+    root = tmp_path / 'Amplifier'
+    root.mkdir()
+    attempts = {'prepare': 0, 'closed': 0}
+
+    def fake_prepare(_root, _request):
+        attempts['prepare'] += 1
+        if attempts['prepare'] == 1:
+            raise ValueError('Quit Amplifier, then run Setup again. Your chats and saved settings will be kept.')
+        return {'source': 'a' * 40, 'version': '0.1.0', 'target': 'windows-x86_64',
+                'manifestSha256': 'b' * 64, 'entrypoint': 'Amplifier.exe'}
+
+    def fake_close(_root):
+        attempts['closed'] += 1
+        return [4242]
+
+    @contextmanager
+    def fake_lock(*_a, **_kw):
+        yield None
+
+    found = {'kind': 'fresh', 'root': str(root), 'home': str(root / 'app')}
+    value = {
+        'schemaVersion': 1, 'action': 'install', 'destination': str(root), 'yes': True,
+        'channel': 'recommended', 'operation': 'c' * 32, 'version': '0.145.4',
+        'revision': 'd' * 40, 'target': 'windows-x86_64',
+        'source': str(tmp_path / 'src'),
+        'delivery': {'manifestSha256': 'e' * 64, 'target': 'windows-x86_64',
+                     'url': 'https://example.com/runtime.zip', 'sha256': 'f' * 64, 'size': 10},
+        'windowsDesktop': {'directory': str(tmp_path / 'desk'), 'sha256': '1' * 64},
+    }
+
+    monkeypatch.setattr(online.os, 'name', 'nt')
+    monkeypatch.setattr(online, '_verified', lambda v: (Path(v['source']), v['delivery'], {}))
+    monkeypatch.setattr(online, 'discover', lambda _d: dict(found))
+    monkeypatch.setattr(online, '_not_older', lambda *_a, **_kw: None)
+    monkeypatch.setattr(windows_consumer, '_one_at_a_time', fake_lock)
+    monkeypatch.setattr(files, 'directory', fake_lock)
+    monkeypatch.setattr(desktop, 'prepare', fake_prepare)
+    monkeypatch.setattr(desktop, 'close_running', fake_close)
+    monkeypatch.setattr(online, '_write', lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError('stop-after-prepare')))
+
+    with pytest.raises(RuntimeError, match='stop-after-prepare'):
+        asyncio.run(online.run(value))
+    assert attempts == {'prepare': 2, 'closed': 1}

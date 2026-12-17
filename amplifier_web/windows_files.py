@@ -22,10 +22,12 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import ctypes as C
+import errno
 import io
 import os
 from pathlib import Path, PureWindowsPath
 import re
+import sys
 import time
 import uuid
 
@@ -986,6 +988,25 @@ def directory(path: str | os.PathLike, *, owned_root: str | os.PathLike, create:
         yield pinned
     finally:
         pinned._close()
+
+
+def create_private_directory(path: str | os.PathLike) -> None:
+    """Atomically create one new private directory owned by the current TokenUser.
+
+    Never reuses an existing directory (raises FileExistsError on ERROR_ALREADY_EXISTS).
+    Accepts extended-length ``\\\\?\\`` paths for staged payloads whose subtrees may exceed MAX_PATH.
+    """
+    target = os.fspath(path)
+    if sys.platform != "win32":
+        Path(target).mkdir(mode=0o700)
+        return
+    api = _API()
+    with api.private_security(directory=True) as security:
+        if not api.CreateDirectoryW(target, C.byref(security)):
+            error = C.get_last_error()
+            if error == 183:
+                raise FileExistsError(errno.EEXIST, "Directory already exists", target)
+            raise C.WinError(error)
 
 
 @contextmanager
