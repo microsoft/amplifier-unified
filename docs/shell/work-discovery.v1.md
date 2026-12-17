@@ -123,7 +123,9 @@ Recent date cutoff; Status remains unfiltered). Age uses meaningful navigation
 activity, not selection, rename or intermediate tool progress. Finite ranges
 include the cutoff and exclude unknown/nonpositive dates; non-archived pinned
 chats remain counted in workspace summaries regardless of age, agent-created, or
-Hide-pinned toggles, while archived chats remain excluded everywhere. Unknown
+Hide-pinned toggles, while archived chats remain excluded from active discovery
+and workspace summaries (still listable through the archive filter in chat
+search). Pins still honor search, archive, status and workspace scope. Unknown
 dates remain discoverable under All. Grouping and age apply to the complete
 eligible catalog before bounded paging; the existing sort applies within each
 group. Changing either starts at the first page. Grouping remains local to the

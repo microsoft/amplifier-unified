@@ -204,6 +204,7 @@ async def test_scoped_rename_updates_shared_navigation_without_rebuilding_other_
 
 async def test_clients_share_navigation_despite_layout_and_private_draft_differences(app_factory, monkeypatch):
     from amplifier_web import browser_state
+    monkeypatch.setattr(chat_navigation.time, 'time', lambda: 1_800_000_000)
     app, rows = fixture(app_factory)
     app._projections = None  # Measure a cold publication independently of fixture setup.
     builds, queues = [], []
