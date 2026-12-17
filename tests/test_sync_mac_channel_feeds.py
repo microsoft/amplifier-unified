@@ -318,3 +318,141 @@ def test_verify_feed_accepts_universal_thin_zip_and_blocks_fat_over_thin():
     thin_next = {name: _thin_feed(name, version='0.1.31', build='32') for name in sync.FEEDS}
     result = sync.publish_feeds(thin_next, 'v0.1.31', 32, selected_channels=('experimental',), api=gh.api)
     assert result['status'] == 'published'
+
+
+def _mac_receipt(version: str = '0.1.33', *, sha_char: str = 'a', size: int = 155_319_774, notarized: bool = True) -> dict:
+    return {
+        'schemaVersion': 1,
+        'kind': 'thin-shell-build',
+        'product': 'amplifier-client-macos',
+        'version': version,
+        'source': sha_char * 40,
+        'manifestSha256': sha_char * 64,
+        'packageKind': 'macos-universal-thin-dmg',
+        'notarized': notarized,
+        'installer': {
+            'filename': sync.THIN_DMG,
+            'sha256': sha_char * 64,
+            'size': size,
+        },
+    }
+
+
+def test_load_shell_receipt_verifies_digest_and_dmg_binding():
+    receipt = _mac_receipt('0.1.33', sha_char='b', size=155_319_774)
+    raw = json.dumps(receipt).encode('utf-8')
+    release = {
+        'tag_name': 'v0.1.33',
+        'draft': False,
+        'prerelease': False,
+        'assets': [
+            {'id': 10, 'name': sync.SHELL_RECEIPT, 'digest': digest(raw)},
+            {'id': 11, 'name': sync.THIN_DMG, 'size': 155_319_774, 'digest': 'sha256:' + ('b' * 64)},
+        ],
+    }
+    loaded = sync.load_shell_receipt(release, raw_api=lambda *a, **kw: raw)
+    assert loaded['version'] == '0.1.33'
+    assert loaded['installer']['url'] == f'https://github.com/{sync.SOURCE_REPO}/releases/download/v0.1.33/{sync.THIN_DMG}'
+    assert loaded['installer']['size'] == 155_319_774
+
+    # Mismatched DMG digest must fail closed.
+    bad_release = {**release, 'assets': [release['assets'][0], {**release['assets'][1], 'digest': 'sha256:' + ('0' * 64)}]}
+    with pytest.raises(ValueError, match='SHA-256'):
+        sync.load_shell_receipt(bad_release, raw_api=lambda *a, **kw: raw)
+
+    # Unnotarized receipt must fail closed.
+    unnotarized = json.dumps(_mac_receipt('0.1.33', notarized=False)).encode('utf-8')
+    unnotarized_rel = {**release, 'assets': [{'id': 10, 'name': sync.SHELL_RECEIPT, 'digest': digest(unnotarized)}, release['assets'][1]]}
+    with pytest.raises(ValueError, match='unnotarized'):
+        sync.load_shell_receipt(unnotarized_rel, raw_api=lambda *a, **kw: unnotarized)
+
+
+def test_publish_feeds_atomically_syncs_shells_json_and_self_heals_drift():
+    import publish_shells
+
+    # Seed shells.json at v0.1.31 (seq 3) plus an existing Windows entry that must be preserved.
+    base_shells = publish_shells.empty_catalog()
+    base_shells = publish_shells.apply_shell_update(
+        base_shells,
+        targets=['windows-x86_64'],
+        selected_channels=['experimental', 'preview', 'recommended'],
+        version='0.1.0-preview.5',
+        source='9' * 40,
+        manifest_sha256='8' * 64,
+        package_kind='windows-inno-thin-installer',
+        installer={
+            'url': 'https://github.com/microsoft/amplifier/releases/download/v1.0.1/AmplifierSetup-1.0.1-windows-x86_64.exe',
+            'sha256': '7' * 64,
+            'size': 202_000_000,
+        },
+        preview=False,
+    )
+    for target, preview in (('darwin-aarch64', False), ('darwin-x86_64', True)):
+        base_shells = publish_shells.apply_shell_update(
+            base_shells,
+            targets=[target],
+            selected_channels=['experimental', 'preview', 'recommended'],
+            version='0.1.31',
+            source='1' * 40,
+            manifest_sha256='2' * 64,
+            package_kind='macos-universal-thin-dmg',
+            installer={
+                'url': f'https://github.com/{sync.SOURCE_REPO}/releases/download/v0.1.31/{sync.THIN_DMG}',
+                'sha256': '3' * 64,
+                'size': 155_001_313,
+            },
+            preview=preview,
+        )
+
+    # Simulate today's drift: Sparkle experimental is ALREADY on v0.1.33, while shells.json is still on v0.1.31.
+    initial = {
+        sync.SHELLS_PATH: publish_shells.encoded(base_shells),
+        **{f'macos/experimental/{name}': _thin_feed(name, version='0.1.33', build='34') for name in sync.FEEDS},
+        **{f'macos/{ch}/{name}': _thin_feed(name, version='0.1.31', build='32') for ch in ('preview', 'recommended') for name in sync.FEEDS},
+    }
+    gh = FakeGitHub(initial_files=initial)
+    incoming_feeds = {name: _thin_feed(name, version='0.1.33', build='34') for name in sync.FEEDS}
+    receipt = {
+        'version': '0.1.33',
+        'source': 'b' * 40,
+        'manifestSha256': 'c' * 64,
+        'packageKind': 'macos-universal-thin-dmg',
+        'installer': {
+            'url': f'https://github.com/{sync.SOURCE_REPO}/releases/download/v0.1.33/{sync.THIN_DMG}',
+            'sha256': 'd' * 64,
+            'size': 155_319_774,
+        },
+    }
+
+    # 1. Self-heal experimental shells.json even though Sparkle experimental was already on 0.1.33.
+    healed = sync.publish_feeds(incoming_feeds, 'v0.1.33', 34, shell_receipt=receipt, selected_channels=('experimental',), api=gh.api)
+    assert healed['status'] == 'published'
+    assert healed['changedPaths'] == [sync.SHELLS_PATH]
+    tree_after = gh.trees[gh.commits[healed['commit']]['tree']['sha']]
+    shells_after = json.loads(gh.blobs[tree_after[sync.SHELLS_PATH]['sha']].decode('utf-8'))
+    assert shells_after['channels']['experimental']['darwin-aarch64']['version'] == '0.1.33'
+    assert shells_after['channels']['experimental']['darwin-aarch64'].get('preview', False) is False
+    assert shells_after['channels']['experimental']['darwin-x86_64']['preview'] is True
+    assert shells_after['channels']['recommended']['darwin-aarch64']['version'] == '0.1.31'
+    assert shells_after['channels']['recommended']['windows-x86_64']['version'] == '0.1.0-preview.5'
+    exp_seq = shells_after['channels']['experimental']['darwin-aarch64']['sequence']
+
+    # 2. Promote experimental -> preview,recommended in one command: updates Sparkle + shells.json atomically and preserves seq.
+    promoted = sync.publish_feeds(
+        incoming_feeds,
+        'v0.1.33',
+        34,
+        shell_receipt=receipt,
+        selected_channels=('experimental', 'preview', 'recommended'),
+        api=gh.api,
+    )
+    assert promoted['status'] == 'published'
+    assert sync.SHELLS_PATH in promoted['changedPaths']
+    assert 'macos/recommended/appcast-full-darwin-aarch64.xml' in promoted['changedPaths']
+    tree_final = gh.trees[gh.commits[promoted['commit']]['tree']['sha']]
+    shells_final = json.loads(gh.blobs[tree_final[sync.SHELLS_PATH]['sha']].decode('utf-8'))
+    for ch in ('experimental', 'preview', 'recommended'):
+        assert shells_final['channels'][ch]['darwin-aarch64']['version'] == '0.1.33'
+        assert shells_final['channels'][ch]['darwin-aarch64']['sequence'] == exp_seq
+        assert shells_final['channels'][ch]['darwin-x86_64']['sequence'] == exp_seq
+        assert shells_final['channels'][ch]['darwin-x86_64']['preview'] is True

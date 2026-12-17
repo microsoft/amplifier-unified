@@ -26,7 +26,7 @@
       "computer": "Mac, Apple silicon",
       "label": "Apple silicon",
       "link_text": "Amplifier for Mac (.dmg)",
-      "url": "https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.31/Amplifier-macOS-thin.dmg",
+      "url": "https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.33/Amplifier-macOS-thin.dmg",
       "preview": false
     },
     {
@@ -35,7 +35,7 @@
       "computer": "Mac, Intel",
       "label": "Intel",
       "link_text": "Amplifier for Mac (.dmg)",
-      "url": "https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.31/Amplifier-macOS-thin.dmg",
+      "url": "https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.33/Amplifier-macOS-thin.dmg",
       "preview": true
     },
     {

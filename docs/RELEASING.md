@@ -173,16 +173,31 @@ been retired; all public consumer installers are thin shells built via
    in-place upgrades on `ubuntu-24.04`, `ubuntu-24.04-arm`, `windows-2025`, and
    `windows-11-arm` (under a real non-admin standard Windows account).
 2. Publish each updated target to `experimental` first:
-   - `publish-shells.yml` (`channels=experimental`, preserving `preview=true` on
-     `darwin-x86_64`).
-   - `sync-mac-channel-feeds.yml` (`tag=vX.Y.Z`, `channels=experimental`; the
-     15-minute scheduled sync also targets `experimental` only and blocks fat
-     feeds from replacing thin feeds).
+   - **Mac (automatic):** The 15-minute `sync-mac-channel-feeds.yml` cron
+     automatically syncs **both** the signed Mac Sparkle feeds **and**
+     `release-channels/shells.json` (`darwin-aarch64` + `darwin-x86_64` with
+     `preview: true`) on `experimental` from the release's
+     `shell-build-receipt.json` (blocking legacy fat feeds from replacing thin
+     feeds). You can also trigger it immediately without waiting 15 minutes:
+     `gh workflow run sync-mac-channel-feeds.yml --repo microsoft/amplifier-unified --ref main -f tag=vX.Y.Z -f channels=experimental`.
+   - **Windows / Ubuntu:** Run `publish-shells.yml` with `channels=experimental`
+     **and `-f dry_run=false`** (`publish-shells.yml` defaults `dry_run=true`).
 
 ### 3. Promote to `preview` and `recommended`, then sync the downloads page
 
-1. Atomically promote all six targets from `experimental` to `preview,recommended`
-   (preserving globally monotonic per-target sequence numbers and `preview` flags):
+1. **Mac:** Promote both Mac Sparkle feeds **and** `shells.json` (`darwin-aarch64` + `darwin-x86_64`) in one atomic command:
+
+   ```sh
+   gh workflow run sync-mac-channel-feeds.yml \
+     --repo microsoft/amplifier-unified --ref main \
+     -f tag=vX.Y.Z \
+     -f channels=experimental,preview,recommended \
+     -f dry_run=false
+   ```
+
+2. **Windows / Ubuntu (or all targets):** Atomically promote verified entries
+   from `experimental` to `preview,recommended` (preserving globally monotonic
+   per-target sequence numbers and `preview` flags — remember `-f dry_run=false`):
 
    ```sh
    gh workflow run publish-shells.yml \
@@ -190,16 +205,6 @@ been retired; all public consumer installers are thin shells built via
      -f targets=all \
      -f channels=preview,recommended \
      -f promote_from=experimental \
-     -f dry_run=false
-   ```
-
-2. Promote Mac Sparkle feeds to `preview,recommended`:
-
-   ```sh
-   gh workflow run sync-mac-channel-feeds.yml \
-     --repo microsoft/amplifier-unified --ref main \
-     -f tag=vX.Y.Z \
-     -f channels=preview,recommended \
      -f dry_run=false
    ```
 
