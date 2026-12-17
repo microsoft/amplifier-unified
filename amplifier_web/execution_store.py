@@ -7,14 +7,18 @@ the exact same ACID transaction as ``state_records``.
 Design invariants:
 - Never calls ``db.commit()``; every mutation participates in the caller's
   transaction and rolls back atomically on failure.
-- Never embeds ``$resource`` references inside SQLite execution rows (enforced
-  at the write boundary so GC never needs to scan ``execution_rows``).
+- Never embeds ``$resource`` references inside SQLite execution rows (validated
+  against the exact serialized JSON representation so tuples/subclasses cannot
+  slip through and GC never needs to scan ``execution_rows``).
 - Keeps ``generation`` in ``execution_meta`` (not in the cold session reference)
-  so routine execution updates do not dirty ``state_records`` or rewrite
+  so routine execution commits do not dirty ``state_records`` or rewrite
   ``view.json`` unless a summary boolean changes.
 - Tracks monotonic ``incarnation`` per session in ``execution_incarnations``
   (retained across deletions) so recreated sessions never reuse an old
   reference incarnation.
+- Synchronous window selections bind a shared request-local ``ReadBudget`` and
+  the initial ``generation`` so total bytes stay bounded and concurrent writes
+  fail closed rather than returning mixed-generation rows.
 """
 from __future__ import annotations
 
@@ -27,27 +31,17 @@ from . import resource_files
 COLLECTIONS = ('nodes', 'turns', 'retiredUsageNodes')
 PAGE_ROWS = 128
 
-_COL_NEXT = {
-    'nodes': 'next_nodes_seq',
-    'turns': 'next_turns_seq',
-    'retiredUsageNodes': 'next_retired_seq',
-}
-_COL_COUNT = {
-    'nodes': 'nodes_count',
-    'turns': 'turns_count',
-    'retiredUsageNodes': 'retired_count',
-}
-
 # Opt-in switch until a tagged release containing the Stage 2A.0 storage_layout
-# downgrade fence has shipped. Reading executionProjection == 3 is always active.
+# downgrade fence has shipped. Reading executionProjection == 3 is always active,
+# and existing v3 owners continue updating in v3 even if the opt-in env var is
+# later unset; only new v1/v2 -> v3 migrations require AMPLIFIER_EXECUTION_STORE=sqlite.
 _ENABLED_OVERRIDE: bool | None = None
 
 
 def use_sqlite_execution() -> bool:
     if _ENABLED_OVERRIDE is not None:
         return _ENABLED_OVERRIDE
-    raw = os.environ.get('AMPLIFIER_EXECUTION_STORE', '').strip().lower()
-    return raw in {'sqlite', 'v3', '3', '1', 'true'}
+    return os.environ.get('AMPLIFIER_EXECUTION_STORE', '').strip().lower() == 'sqlite'
 
 
 def set_enabled(value: bool | None) -> None:
@@ -62,6 +56,19 @@ def is_sqlite_reference(reference) -> bool:
         and isinstance(reference.get('$sqliteExecution'), str)
         and bool(reference['$sqliteExecution'])
     )
+
+
+class ReadBudget:
+    """Request-local shared byte budget and optional generation fence for v3 reads."""
+
+    def __init__(self, max_bytes: int = 4 * 1024 * 1024, *, expected_generation: int | None = None):
+        self.remaining = max_bytes
+        self.expected_generation = expected_generation
+
+    def charge(self, size: int) -> None:
+        if size > self.remaining:
+            raise ValueError('Saved execution selection exceeds its byte budget.')
+        self.remaining -= size
 
 
 def initialize(db) -> None:
@@ -125,13 +132,23 @@ def _ensure_tables(db) -> None:
         initialize(db)
 
 
+def has_any_rows(db) -> bool:
+    """Fast O(1) presence check so flag-off saves incur zero per-tombstone overhead."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_meta'").fetchone():
+        return False
+    return db.execute('SELECT 1 FROM execution_meta LIMIT 1').fetchone() is not None
+
+
 def _bump_storage_layout_v2(db) -> None:
-    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_layout'").fetchone():
-        row = db.execute('SELECT MAX(version) FROM storage_layout').fetchone()
-        current = int(row[0]) if row and row[0] is not None else 0
-        if current < 2:
-            db.execute('DELETE FROM storage_layout')
-            db.execute('INSERT INTO storage_layout VALUES (2)')
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_layout'").fetchone():
+        db.execute('CREATE TABLE storage_layout(version INTEGER NOT NULL)')
+        db.execute('INSERT INTO storage_layout VALUES (2)')
+        return
+    row = db.execute('SELECT MAX(version) FROM storage_layout').fetchone()
+    current = int(row[0]) if row and row[0] is not None else 0
+    if current < 2:
+        db.execute('DELETE FROM storage_layout')
+        db.execute('INSERT INTO storage_layout VALUES (2)')
 
 
 def _key(kind: str, row: dict) -> str:
@@ -143,11 +160,6 @@ def _key(kind: str, row: dict) -> str:
         ensure_ascii=False,
         separators=(',', ':'),
     )
-
-
-def _is_active(row: dict) -> bool:
-    from .execution import LIVE_PHASES
-    return row.get('phase') in LIVE_PHASES
 
 
 def _row_flags(kind: str, row: dict) -> tuple[int, int, int, int, int]:
@@ -165,13 +177,16 @@ def _row_flags(kind: str, row: dict) -> tuple[int, int, int, int, int]:
     return (active, 1 if obs else 0, 0, 1 if voice else 0, unassigned)
 
 
-def _assert_no_embedded_resources(value) -> None:
-    if any(True for _ in resource_files.references(value)):
-        raise ValueError('SQLite execution records cannot contain embedded $resource references.')
-
-
-def _encode(value) -> tuple[str, int]:
+def _encode_checked(value) -> tuple[str, int]:
+    """Serialize to JSON and reject any embedded ``$resource`` in the exact JSON output."""
     text = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+    if '"$resource"' in text:
+        # Re-walk the decoded JSON tree so tuples/subclasses serialized as JSON
+        # arrays/objects are caught, while ordinary string literals containing
+        # the substring '"$resource"' are still allowed.
+        decoded = json.loads(text)
+        if any(True for _ in resource_files.references(decoded)):
+            raise ValueError('SQLite execution records cannot contain embedded $resource references.')
     return text, len(text.encode('utf-8'))
 
 
@@ -181,7 +196,7 @@ def _session_id_from_owner(owner) -> str:
     return owner[0]
 
 
-def _verify_meta(db, reference, *, owner=None):
+def _verify_meta(db, reference, *, owner=None, budget: ReadBudget | None = None):
     if not is_sqlite_reference(reference):
         raise ValueError('Invalid SQLite execution reference.')
     sid = reference['$sqliteExecution']
@@ -199,6 +214,8 @@ def _verify_meta(db, reference, *, owner=None):
     ).fetchone()
     if row is None or row[0] != incarnation:
         raise ValueError('Execution records belong to a different owner or unsupported format.')
+    if budget is not None and budget.expected_generation is not None and row[1] != budget.expected_generation:
+        raise ValueError('Saved execution positions changed during selection.')
     return sid, row
 
 
@@ -244,45 +261,36 @@ def _next_incarnation(db, sid: str) -> int:
 
 def delete_session(db, session_id: str) -> None:
     """Remove all SQLite execution rows for ``session_id`` inside caller's transaction."""
-    if not session_id:
-        return
-    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_meta'").fetchone():
+    if not session_id or not has_any_rows(db):
         return
     db.execute('DELETE FROM execution_rows WHERE session_id=?', (session_id,))
     db.execute('DELETE FROM execution_meta WHERE session_id=?', (session_id,))
 
 
-def import_tree(db, owner, tree: dict) -> dict:
-    """Import a complete canonical execution snapshot into SQLite keyed tables."""
-    _ensure_tables(db)
-    sid = _session_id_from_owner(owner)
-    fields = {name: value for name, value in tree.items() if name not in COLLECTIONS}
-    _assert_no_embedded_resources(fields)
-    fields_text, _ = _encode(fields)
+def delete_sessions(db, session_ids) -> None:
+    """Batch-remove SQLite execution rows inside caller's transaction, O(1) when empty."""
+    ids = [sid for sid in session_ids if sid]
+    if not ids or not has_any_rows(db):
+        return
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        placeholders = ','.join('?' * len(chunk))
+        db.execute(f'DELETE FROM execution_rows WHERE session_id IN ({placeholders})', chunk)
+        db.execute(f'DELETE FROM execution_meta WHERE session_id IN ({placeholders})', chunk)
 
-    prepared_rows = []
-    counts = {'nodes': 0, 'turns': 0, 'retiredUsageNodes': 0}
-    any_obs = any_work = any_voice = any_unassigned = False
 
-    for kind in COLLECTIONS:
-        seen = set()
-        for seq, row in enumerate(tree.get(kind, [])):
-            identity = _key(kind, row)
-            if identity in seen:
-                raise ValueError('Duplicate execution identities require the legacy projection.')
-            seen.add(identity)
-            _assert_no_embedded_resources(row)
-            active, obs, work, voice, unassigned = _row_flags(kind, row)
-            any_obs = any_obs or bool(obs)
-            any_work = any_work or bool(work)
-            any_voice = any_voice or bool(voice)
-            any_unassigned = any_unassigned or bool(unassigned)
-            text, byte_len = _encode(row)
-            prepared_rows.append(
-                (sid, kind, seq, identity, active, obs, work, voice, unassigned, byte_len, text)
-            )
-        counts[kind] = len(seen)
+def matches_tree(db, reference, tree: dict, *, owner=None) -> bool:
+    """Return True when ``reference`` already stores the exact canonical ``tree``."""
+    try:
+        stored = materialize(db, reference, owner=owner)
+    except ValueError:
+        return False
+    return stored == tree
 
+
+def _insert_prepared(db, sid: str, fields_text: str, prepared_rows: list,
+                     next_seqs: dict, counts: dict, flags: tuple[bool, bool, bool, bool]) -> dict:
+    any_obs, any_work, any_voice, any_unassigned = flags
     incarnation = _next_incarnation(db, sid)
     db.execute('DELETE FROM execution_rows WHERE session_id=?', (sid,))
     if prepared_rows:
@@ -302,9 +310,9 @@ def import_tree(db, owner, tree: dict) -> dict:
         (
             sid,
             incarnation,
-            counts['nodes'],
-            counts['turns'],
-            counts['retiredUsageNodes'],
+            next_seqs['nodes'],
+            next_seqs['turns'],
+            next_seqs['retiredUsageNodes'],
             counts['nodes'],
             counts['turns'],
             counts['retiredUsageNodes'],
@@ -319,6 +327,84 @@ def import_tree(db, owner, tree: dict) -> dict:
     return _make_reference(sid, incarnation, any_obs, any_work, any_voice, any_unassigned)
 
 
+def import_tree(db, owner, tree: dict) -> dict:
+    """Import a complete canonical execution snapshot into SQLite keyed tables."""
+    _ensure_tables(db)
+    sid = _session_id_from_owner(owner)
+    fields = {name: value for name, value in tree.items() if name not in COLLECTIONS}
+    fields_text, _ = _encode_checked(fields)
+
+    prepared_rows = []
+    counts = {'nodes': 0, 'turns': 0, 'retiredUsageNodes': 0}
+    any_obs = any_work = any_voice = any_unassigned = False
+
+    for kind in COLLECTIONS:
+        seen = set()
+        for seq, row in enumerate(tree.get(kind, [])):
+            identity = _key(kind, row)
+            if identity in seen:
+                raise ValueError('Duplicate execution identities require the legacy projection.')
+            seen.add(identity)
+            active, obs, work, voice, unassigned = _row_flags(kind, row)
+            any_obs = any_obs or bool(obs)
+            any_work = any_work or bool(work)
+            any_voice = any_voice or bool(voice)
+            any_unassigned = any_unassigned or bool(unassigned)
+            text, byte_len = _encode_checked(row)
+            prepared_rows.append(
+                (sid, kind, seq, identity, active, obs, work, voice, unassigned, byte_len, text)
+            )
+        counts[kind] = len(seen)
+
+    return _insert_prepared(
+        db, sid, fields_text, prepared_rows, dict(counts), counts,
+        (any_obs, any_work, any_voice, any_unassigned),
+    )
+
+
+def import_v2(db, owner, v2_reference: dict) -> dict:
+    """Migrate a v2 radix-trie execution into v3 SQLite preserving exact ordinals and next counters."""
+    from . import execution_records as records
+
+    _ensure_tables(db)
+    sid = _session_id_from_owner(owner)
+    root = records._root(db, v2_reference, owner=owner)
+    fields_text, _ = _encode_checked(root['fields'])
+
+    prepared_rows = []
+    next_seqs = {}
+    counts = {}
+    any_obs = any_work = any_voice = any_unassigned = False
+
+    for kind in COLLECTIONS:
+        collection = root['collections'][kind]
+        next_seqs[kind] = int(collection['next'])
+        total = collection['order']['count'] if collection['order'] else 0
+        entries = records._order_window(db, collection['order'], 0, total, records._read) if total else []
+        seen = set()
+        for ordinal, entry in entries:
+            row = entry['value']
+            identity = _key(kind, row)
+            if identity in seen:
+                raise ValueError('Duplicate execution identities require the legacy projection.')
+            seen.add(identity)
+            active, obs, work, voice, unassigned = _row_flags(kind, row)
+            any_obs = any_obs or bool(obs)
+            any_work = any_work or bool(work)
+            any_voice = any_voice or bool(voice)
+            any_unassigned = any_unassigned or bool(unassigned)
+            text, byte_len = _encode_checked(row)
+            prepared_rows.append(
+                (sid, kind, int(ordinal), identity, active, obs, work, voice, unassigned, byte_len, text)
+            )
+        counts[kind] = len(seen)
+
+    return _insert_prepared(
+        db, sid, fields_text, prepared_rows, next_seqs, counts,
+        (any_obs, any_work, any_voice, any_unassigned),
+    )
+
+
 def replace_records(db, reference, changes: dict, *, fields=None, owner=None) -> dict:
     """Stage exact row replacements/deletions in SQLite, preserving ordinals and transaction atomicity."""
     sid, meta = _verify_meta(db, reference, owner=owner)
@@ -331,8 +417,7 @@ def replace_records(db, reference, changes: dict, *, fields=None, owner=None) ->
     if fields is not None:
         if set(fields) & set(COLLECTIONS):
             raise ValueError('Execution fields cannot replace record collections.')
-        _assert_no_embedded_resources(fields)
-        fields_text, _ = _encode(copy.deepcopy(fields))
+        fields_text, _ = _encode_checked(copy.deepcopy(fields))
 
     for kind, values in changes.items():
         if kind not in COLLECTIONS:
@@ -353,9 +438,8 @@ def replace_records(db, reference, changes: dict, *, fields=None, owner=None) ->
                 )
                 counts[kind] -= 1
             else:
-                _assert_no_embedded_resources(value)
                 active, obs, work, voice, unassigned = _row_flags(kind, value)
-                text, byte_len = _encode(value)
+                text, byte_len = _encode_checked(value)
                 if existing is not None:
                     seq = existing[0]
                     db.execute(
@@ -402,13 +486,17 @@ def replace_records(db, reference, changes: dict, *, fields=None, owner=None) ->
     return _make_reference(sid, incarnation, obs, work, voice, unassigned)
 
 
-def read_fields(db, reference, *, owner=None) -> dict:
-    _, meta = _verify_meta(db, reference, owner=owner)
+def read_fields(db, reference, *, owner=None, budget: ReadBudget | None = None) -> dict:
+    _, meta = _verify_meta(db, reference, owner=owner, budget=budget)
+    if budget is not None:
+        budget.charge(len(meta[12].encode('utf-8')))
     return json.loads(meta[12])
 
 
-def selection_metadata(db, reference, kind: str, *, owner=None) -> dict:
-    _, meta = _verify_meta(db, reference, owner=owner)
+def selection_metadata(db, reference, kind: str, *, owner=None, budget: ReadBudget | None = None) -> dict:
+    _, meta = _verify_meta(db, reference, owner=owner, budget=budget)
+    if budget is not None:
+        budget.charge(len(meta[12].encode('utf-8')))
     idx_next = {'nodes': 2, 'turns': 3, 'retiredUsageNodes': 4}[kind]
     idx_count = {'nodes': 5, 'turns': 6, 'retiredUsageNodes': 7}[kind]
     return {
@@ -419,8 +507,24 @@ def selection_metadata(db, reference, kind: str, *, owner=None) -> dict:
     }
 
 
-def read_entry(db, reference, kind: str, identity: str, *, owner=None):
-    sid, _ = _verify_meta(db, reference, owner=owner)
+def read_entry(db, reference, kind: str, identity: str, *, owner=None, budget: ReadBudget | None = None):
+    sid, _ = _verify_meta(db, reference, owner=owner, budget=budget)
+    if budget is not None:
+        # Check byte_len before fetching large JSON bodies into Python memory.
+        sized = db.execute(
+            'SELECT seq, byte_len FROM execution_rows WHERE session_id=? AND kind=? AND identity=?',
+            (sid, kind, identity),
+        ).fetchone()
+        if sized is None:
+            return None
+        budget.charge(sized[1])
+        row = db.execute(
+            'SELECT value FROM execution_rows WHERE session_id=? AND kind=? AND seq=?',
+            (sid, kind, sized[0]),
+        ).fetchone()
+        if row is None:
+            raise ValueError('Saved execution positions changed during selection.')
+        return {'ordinal': sized[0], 'value': json.loads(row[0])}
     row = db.execute(
         'SELECT seq, value FROM execution_rows WHERE session_id=? AND kind=? AND identity=?',
         (sid, kind, identity),
@@ -430,33 +534,52 @@ def read_entry(db, reference, kind: str, identity: str, *, owner=None):
     return {'ordinal': row[0], 'value': json.loads(row[1])}
 
 
-def read_record(db, reference, kind: str, identity: str, *, owner=None):
-    entry = read_entry(db, reference, kind, identity, owner=owner)
+def read_record(db, reference, kind: str, identity: str, *, owner=None, budget: ReadBudget | None = None):
+    entry = read_entry(db, reference, kind, identity, owner=owner, budget=budget)
     return entry['value'] if entry is not None else None
 
 
-def read_window(db, reference, kind: str, *, start=0, limit=100, owner=None, max_bytes=4 * 1024 * 1024) -> dict:
+def read_window(db, reference, kind: str, *, start=0, limit=100, owner=None,
+                max_bytes=4 * 1024 * 1024, budget: ReadBudget | None = None) -> dict:
     if type(start) is not int or type(limit) is not int or start < 0 or not 0 <= limit <= PAGE_ROWS:
         raise ValueError('Choose a bounded execution window.')
-    sid, meta = _verify_meta(db, reference, owner=owner)
+    sid, meta = _verify_meta(db, reference, owner=owner, budget=budget)
     idx_count = {'nodes': 5, 'turns': 6, 'retiredUsageNodes': 7}[kind]
     total = meta[idx_count]
-    rows_out = []
-    remaining = max_bytes
-    for seq, byte_len, text in db.execute(
-        'SELECT seq, byte_len, value FROM execution_rows '
+    active_budget = budget if budget is not None else ReadBudget(max_bytes)
+
+    # First read seq + byte_len only so oversized rows are rejected before
+    # fetching their JSON text from SQLite into Python memory.
+    selected = db.execute(
+        'SELECT seq, byte_len FROM execution_rows '
         'WHERE session_id=? AND kind=? ORDER BY seq LIMIT ? OFFSET ?',
         (sid, kind, limit, start),
-    ):
-        if byte_len > remaining:
-            raise ValueError('Saved execution selection exceeds its byte budget.')
-        remaining -= byte_len
+    ).fetchall()
+    for _, byte_len in selected:
+        active_budget.charge(byte_len)
+    if not selected:
+        return {'rows': [], 'total': total}
+
+    seqs = [seq for seq, _ in selected]
+    placeholders = ','.join('?' * len(seqs))
+    by_seq = {
+        seq: text
+        for seq, text in db.execute(
+            f'SELECT seq, value FROM execution_rows WHERE session_id=? AND kind=? AND seq IN ({placeholders})',
+            (sid, kind, *seqs),
+        )
+    }
+    rows_out = []
+    for seq in seqs:
+        text = by_seq.get(seq)
+        if text is None:
+            raise ValueError('Saved execution positions changed during selection.')
         rows_out.append({'ordinal': seq, 'value': json.loads(text)})
     return {'rows': rows_out, 'total': total}
 
 
-def rank(db, reference, kind: str, ordinal: int, *, owner=None):
-    sid, _ = _verify_meta(db, reference, owner=owner)
+def rank(db, reference, kind: str, ordinal: int, *, owner=None, budget: ReadBudget | None = None):
+    sid, _ = _verify_meta(db, reference, owner=owner, budget=budget)
     exists = db.execute(
         'SELECT 1 FROM execution_rows WHERE session_id=? AND kind=? AND seq=?',
         (sid, kind, ordinal),

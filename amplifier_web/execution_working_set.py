@@ -166,11 +166,24 @@ class WorkingExecution:
         preserves_usage = self.usage_prefix is not None
         reference = self.reference
         want_v3 = execution_store.use_sqlite_execution()
-        if reference.get('executionProjection') not in KEYED_PROJECTIONS or (
-            want_v3 and reference.get('executionProjection') == 2
-        ):
+        if reference.get('executionProjection') not in KEYED_PROJECTIONS:
             from .session_projection import stored_execution
-            reference = records.import_tree(self.db, self.owner, stored_execution(self._stored(detach=False)))
+            tree = stored_execution(self._stored(detach=False))
+            if want_v3:
+                try:
+                    reference = execution_store.import_tree(self.db, self.owner, tree)
+                except ValueError:
+                    # Preserve legacy compatibility if a tree embeds $resource refs.
+                    reference = records.import_tree(self.db, self.owner, tree, _force_v2=True)
+            else:
+                reference = records.import_tree(self.db, self.owner, tree)
+        elif want_v3 and reference.get('executionProjection') == 2:
+            # Preserve exact existing v2 ordinals and next counters on migration;
+            # keep v2 cleanly if any historical record embeds a $resource pointer.
+            try:
+                reference = execution_store.import_v2(self.db, self.owner, reference)
+            except ValueError:
+                pass
         changes = {kind: {identity: None for identity in self.admitted[kind]
                           - {records.key(kind, row) for row in self.current[kind]}}
                    for kind in records.COLLECTIONS}

@@ -20,8 +20,14 @@ class ExecutionWindow:
         self.session, self.db, self.reference = session, session.db, reference
         self.owner = (session['id'],)
         self.identity = ('execution-records', session['id'])
-        self.read = records._bounded_reader(self.db, 4 * 1024 * 1024)
-        self.metadata = records.selection_metadata(self.db, reference, 'nodes', owner=self.owner, read=self.read)
+        if reference.get('executionProjection') == 3:
+            from . import execution_store
+            self.read = execution_store.ReadBudget(4 * 1024 * 1024)
+            self.metadata = records.selection_metadata(self.db, reference, 'nodes', owner=self.owner, read=self.read)
+            self.read.expected_generation = self.metadata['generation']
+        else:
+            self.read = records._bounded_reader(self.db, 4 * 1024 * 1024)
+            self.metadata = records.selection_metadata(self.db, reference, 'nodes', owner=self.owner, read=self.read)
         working = getattr(session, '_working_execution', None)
         self.fields = working.current if working is not None else self.metadata['fields']
         self.current = {records.key('nodes', row): row for row in working.current['nodes']} if working else {}

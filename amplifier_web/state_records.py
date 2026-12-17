@@ -130,6 +130,19 @@ def save(db, state, references, session_ids, global_keys=()):
         changed = db.execute(UPSERT, (kind, identity, json.dumps(value))).rowcount
         if kind == 'global' and changed:
             changed_globals.add(identity)
+    # Reclaim SQLite execution rows whenever an admitted session is deleted,
+    # dropped (non-customized native), or reverts off executionProjection == 3.
+    # O(1) no-op when execution_meta is empty (zero overhead with flag off).
+    from . import execution_store
+    if session_ids and execution_store.has_any_rows(db):
+        stale_v3 = [
+            identity for identity in session_ids
+            if not execution_store.is_sqlite_reference(
+                (references.get(identity) or {}).get('_coldFields', {}).get('execution')
+            )
+        ]
+        if stale_v3:
+            execution_store.delete_sessions(db, stale_v3)
     return changed_globals
 
 
@@ -198,9 +211,6 @@ def save_working(db, state, references, identities, *, global_keys=None, deleted
     # from speculative memory, including during a full/shutdown checkpoint.
     global_keys = set(global_keys) - set(preserve_globals)
     if deleted:
-        from . import execution_store
-        for identity in deleted:
-            execution_store.delete_session(db, identity)
         references = {identity: value for identity, value in references.items() if identity not in deleted}
         state = {**state, 'runtimeControl': {identity: value for identity, value in state.get('runtimeControl', {}).items()
                                             if identity not in deleted}}

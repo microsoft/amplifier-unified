@@ -222,15 +222,16 @@ def _store(db, root):
             'pendingWork': facts[1], 'pendingVoice': facts[2], 'unassignedNodes': facts[3]}
 
 
-def import_tree(db, owner, tree):
+def import_tree(db, owner, tree, *, _force_v2=False):
     """Adopt a complete canonical snapshot once; do not detach issued aliases.
 
     Callers retain their old mutable object until their ownership boundary says
     it is safe to replace. Resource writes here never acknowledge that transfer.
     """
-    from . import execution_store
-    if execution_store.use_sqlite_execution():
-        return execution_store.import_tree(db, owner, tree)
+    if not _force_v2:
+        from . import execution_store
+        if execution_store.use_sqlite_execution():
+            return execution_store.import_tree(db, owner, tree)
     collections, active = {}, {}
     for kind in COLLECTIONS:
         records, entries = {}, []
@@ -265,7 +266,8 @@ def read_entry(db, reference, kind, identity, *, owner=None, read=None):
     """Exact identity plus its stable ordinal for an admitted historical read."""
     if reference.get('executionProjection') == 3:
         from . import execution_store
-        return execution_store.read_entry(db, reference, kind, identity, owner=owner)
+        budget = read if isinstance(read, execution_store.ReadBudget) else None
+        return execution_store.read_entry(db, reference, kind, identity, owner=owner, budget=budget)
     root = _root(db, reference, owner, read=read)
     collection = root['collections'][kind]
     return _ordered_entry(db, collection, identity, _find(db, collection['root'], identity, read=read), read)
@@ -279,8 +281,9 @@ def read_window(db, reference, kind, *, start=0, limit=100, owner=None, max_byte
     """
     if reference.get('executionProjection') == 3:
         from . import execution_store
+        budget = read if isinstance(read, execution_store.ReadBudget) else None
         return execution_store.read_window(db, reference, kind, start=start, limit=limit,
-                                           owner=owner, max_bytes=max_bytes)
+                                           owner=owner, max_bytes=max_bytes, budget=budget)
     if type(start) is not int or type(limit) is not int or start < 0 or not 0 <= limit <= PAGE_ROWS:
         raise ValueError('Choose a bounded execution window.')
     read = read or _bounded_reader(db, max_bytes)
@@ -306,7 +309,8 @@ def read_fields(db, reference, *, owner=None):
 def selection_metadata(db, reference, kind, *, owner=None, read=None):
     if reference.get('executionProjection') == 3:
         from . import execution_store
-        return execution_store.selection_metadata(db, reference, kind, owner=owner)
+        budget = read if isinstance(read, execution_store.ReadBudget) else None
+        return execution_store.selection_metadata(db, reference, kind, owner=owner, budget=budget)
     root = _root(db, reference, owner, read=read)
     collection = root['collections'][kind]
     return {'fields': root['fields'], 'next': collection['next'],
@@ -317,7 +321,8 @@ def rank(db, reference, kind, ordinal, *, owner=None, read=None):
     """Current ordered position of an exact ordinal, without walking gaps."""
     if reference.get('executionProjection') == 3:
         from . import execution_store
-        return execution_store.rank(db, reference, kind, ordinal, owner=owner)
+        budget = read if isinstance(read, execution_store.ReadBudget) else None
+        return execution_store.rank(db, reference, kind, ordinal, owner=owner, budget=budget)
     collection = _root(db, reference, owner, read=read)['collections'][kind]
     reference, height, position = collection['order'], collection['orderHeight'], 0
     while reference:

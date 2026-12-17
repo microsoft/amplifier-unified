@@ -8,11 +8,12 @@ from pathlib import Path
 import pytest
 
 from amplifier_web import execution_records, execution_store
-from amplifier_web.cold_display import MARKER, ColdRecord, load
+from amplifier_web.cold_display import MARKER, ColdRecord, cold_snapshot, detached, execution_reference, load
 from amplifier_web.execution import ensure_turn, ingest, refresh_session_usage
 from amplifier_web.execution_windows import selection
 from amplifier_web.execution_working_set import recent_turns, turns_for_inputs, working
 from amplifier_web.service import AppService
+from amplifier_web.state_records import save_working
 from test_service import Runtime
 
 
@@ -50,6 +51,58 @@ def _make_turn(idx: int, *, phase: str = "completed", lifecycle: str | None = No
     return row
 
 
+def _random_mutation(rng: random.Random, step: int, known_nodes: list[str], known_turns: list[str],
+                     next_node: int, next_turn: int):
+    changes = {"nodes": {}, "turns": {}, "retiredUsageNodes": {}}
+    op = rng.choice(["append_node", "update_node", "delete_node", "append_turn", "update_turn", "receipt"])
+    if op == "append_node":
+        tid = rng.choice([*known_turns, None])
+        phase = rng.choice(["running", "completed", "failed"])
+        kind = rng.choice(["tool", "llm"])
+        node = _make_node(next_node, tid, phase=phase, kind=kind,
+                          producer="p-1" if kind == "llm" and phase == "running" else None,
+                          tokens=rng.randint(10, 500))
+        changes["nodes"][execution_records.key("nodes", node)] = node
+        known_nodes.append(node["id"])
+        next_node += 1
+    elif op == "update_node" and known_nodes:
+        nid = rng.choice(known_nodes)
+        idx = int(nid.split("-")[1])
+        phase = rng.choice(["running", "completed", "outcome_unknown"])
+        node = _make_node(idx, rng.choice([*known_turns, None]), phase=phase,
+                          kind=rng.choice(["tool", "llm"]),
+                          producer="p-2" if phase == "running" else None,
+                          tokens=rng.randint(10, 500))
+        changes["nodes"][execution_records.key("nodes", node)] = node
+    elif op == "delete_node" and known_nodes:
+        nid = rng.choice(known_nodes)
+        known_nodes.remove(nid)
+        changes["nodes"][execution_records.key("nodes", {"id": nid})] = None
+    elif op == "append_turn":
+        turn = _make_turn(next_turn, phase=rng.choice(["running", "completed"]),
+                          lifecycle=rng.choice([None, "voice"]))
+        changes["turns"][execution_records.key("turns", turn)] = turn
+        known_turns.append(turn["id"])
+        next_turn += 1
+    elif op == "update_turn" and known_turns:
+        tid = rng.choice(known_turns)
+        idx = int(tid.split("-")[1])
+        turn = _make_turn(idx, phase=rng.choice(["running", "completed"]),
+                          lifecycle=rng.choice([None, "voice"]))
+        changes["turns"][execution_records.key("turns", turn)] = turn
+    else:
+        rid = f"r-{rng.randint(0, 4)}"
+        if rng.random() < 0.25:
+            changes["retiredUsageNodes"][execution_records.key("retiredUsageNodes", {"id": rid})] = None
+        else:
+            rec = {"id": rid, "sessionId": None, "kind": "llm",
+                   "phase": rng.choice(["running", "completed"]),
+                   "producerId": "p-ret", "revision": step + 1,
+                   "usage": {"totalTokens": rng.randint(1, 200)}}
+            changes["retiredUsageNodes"][execution_records.key("retiredUsageNodes", rec)] = rec
+    return changes, next_node, next_turn
+
+
 def test_differential_fuzz_v3_sqlite_matches_v2_radix_trie(tmp_path: Path):
     """Randomized 120-step differential check: v3 SQLite must match v2 radix trie exactly."""
     app_v2 = AppService(tmp_path / "v2", workspace=tmp_path, runtime=Runtime())
@@ -76,61 +129,13 @@ def test_differential_fuzz_v3_sqlite_matches_v2_radix_trie(tmp_path: Path):
         assert ref_v3["$sqliteExecution"] == "sess-fuzz"
 
         rng = random.Random(20260420)
-        next_node = 5
-        next_turn = 1
-        known_nodes = [f"n-{i}" for i in range(5)]
-        known_turns = ["t-0"]
+        next_node, next_turn = 5, 1
+        known_nodes, known_turns = [f"n-{i}" for i in range(5)], ["t-0"]
 
         for step in range(120):
-            changes = {"nodes": {}, "turns": {}, "retiredUsageNodes": {}}
-            op = rng.choice(["append_node", "update_node", "delete_node", "append_turn", "update_turn", "receipt"])
-            if op == "append_node":
-                tid = rng.choice([*known_turns, None])
-                phase = rng.choice(["running", "completed", "failed"])
-                kind = rng.choice(["tool", "llm"])
-                node = _make_node(next_node, tid, phase=phase, kind=kind,
-                                  producer="p-1" if kind == "llm" and phase == "running" else None,
-                                  tokens=rng.randint(10, 500))
-                key = execution_records.key("nodes", node)
-                changes["nodes"][key] = node
-                known_nodes.append(node["id"])
-                next_node += 1
-            elif op == "update_node" and known_nodes:
-                nid = rng.choice(known_nodes)
-                idx = int(nid.split("-")[1])
-                phase = rng.choice(["running", "completed", "outcome_unknown"])
-                node = _make_node(idx, rng.choice([*known_turns, None]), phase=phase,
-                                  kind=rng.choice(["tool", "llm"]),
-                                  producer="p-2" if phase == "running" else None,
-                                  tokens=rng.randint(10, 500))
-                changes["nodes"][execution_records.key("nodes", node)] = node
-            elif op == "delete_node" and known_nodes:
-                nid = rng.choice(known_nodes)
-                known_nodes.remove(nid)
-                changes["nodes"][execution_records.key("nodes", {"id": nid})] = None
-            elif op == "append_turn":
-                turn = _make_turn(next_turn, phase=rng.choice(["running", "completed"]),
-                                  lifecycle=rng.choice([None, "voice"]))
-                changes["turns"][execution_records.key("turns", turn)] = turn
-                known_turns.append(turn["id"])
-                next_turn += 1
-            elif op == "update_turn" and known_turns:
-                tid = rng.choice(known_turns)
-                idx = int(tid.split("-")[1])
-                turn = _make_turn(idx, phase=rng.choice(["running", "completed"]),
-                                  lifecycle=rng.choice([None, "voice"]))
-                changes["turns"][execution_records.key("turns", turn)] = turn
-            else:
-                rid = f"r-{rng.randint(0, 4)}"
-                if rng.random() < 0.25:
-                    changes["retiredUsageNodes"][execution_records.key("retiredUsageNodes", {"id": rid})] = None
-                else:
-                    rec = {"id": rid, "sessionId": None, "kind": "llm",
-                           "phase": rng.choice(["running", "completed"]),
-                           "producerId": "p-ret", "revision": step + 1,
-                           "usage": {"totalTokens": rng.randint(1, 200)}}
-                    changes["retiredUsageNodes"][execution_records.key("retiredUsageNodes", rec)] = rec
-
+            changes, next_node, next_turn = _random_mutation(
+                rng, step, known_nodes, known_turns, next_node, next_turn
+            )
             fields = {"currentTurnId": known_turns[-1] if known_turns else None, "step": step}
             execution_store.set_enabled(False)
             ref_v2 = execution_records.replace_records(app_v2.db, ref_v2, copy.deepcopy(changes), fields=fields, owner=owner)
@@ -140,11 +145,8 @@ def test_differential_fuzz_v3_sqlite_matches_v2_radix_trie(tmp_path: Path):
             ref_v3 = execution_records.replace_records(app_v3.db, ref_v3, copy.deepcopy(changes), fields=fields, owner=owner)
             app_v3.db.commit()
 
-            # Every summary flag must match v2 bit-for-bit!
             for flag in ("pendingObservation", "pendingWork", "pendingVoice", "unassignedNodes"):
-                assert ref_v3[flag] == ref_v2[flag], f"Step {step} flag {flag} mismatch: v3={ref_v3} v2={ref_v2}"
-
-            # Materialized tree, active set, usage, window, and rank must match v2 exactly!
+                assert ref_v3[flag] == ref_v2[flag]
             assert execution_records.materialize(app_v3.db, ref_v3, owner=owner) == execution_records.materialize(
                 app_v2.db, ref_v2, owner=owner
             )
@@ -181,17 +183,14 @@ def test_rollback_atomicity_and_non_reusable_incarnation(tmp_path: Path, sqlite_
         ref1 = execution_store.import_tree(app.db, owner, tree)
         app.db.commit()
 
-        # Stage a mutation then roll back SQLite; rows and generation must revert atomically.
         app.db.execute("BEGIN IMMEDIATE")
         new_node = _make_node(1, "t-0", phase="running")
         execution_store.replace_records(
             app.db, ref1, {"nodes": {execution_records.key("nodes", new_node): new_node}}, owner=owner
         )
         app.db.rollback()
-        mat = execution_store.materialize(app.db, ref1, owner=owner)
-        assert [n["id"] for n in mat["nodes"]] == ["n-0"]
+        assert [n["id"] for n in execution_store.materialize(app.db, ref1, owner=owner)["nodes"]] == ["n-0"]
 
-        # Retry the same mutation and commit cleanly.
         app.db.execute("BEGIN IMMEDIATE")
         ref2 = execution_store.replace_records(
             app.db, ref1, {"nodes": {execution_records.key("nodes", new_node): new_node}}, owner=owner
@@ -199,7 +198,6 @@ def test_rollback_atomicity_and_non_reusable_incarnation(tmp_path: Path, sqlite_
         app.db.commit()
         assert [n["id"] for n in execution_store.materialize(app.db, ref2, owner=owner)["nodes"]] == ["n-0", "n-1"]
 
-        # Deleting and re-importing allocates a strictly newer incarnation so stale ref2 fails loud.
         execution_store.delete_session(app.db, "sess-rb")
         app.db.commit()
         with pytest.raises(ValueError, match="different owner or unsupported format"):
@@ -214,31 +212,182 @@ def test_rollback_atomicity_and_non_reusable_incarnation(tmp_path: Path, sqlite_
         app.db.close()
 
 
-def test_v3_rejects_embedded_resources_and_enforces_window_byte_budget(tmp_path: Path, sqlite_execution_enabled):
+def test_v3_rejects_tuple_embedded_resources_and_enforces_shared_window_budget_and_generation(
+    tmp_path: Path, sqlite_execution_enabled,
+):
     app = AppService(tmp_path / "state", workspace=tmp_path, runtime=Runtime())
     try:
-        bad_tree = {
-            "nodes": [{"id": "n-bad", "kind": "tool", "blob": {"$resource": "a" * 64, "bytes": 100}}],
+        # Tuple-wrapped $resource (serialized as JSON array) must also be rejected!
+        tuple_bad = {
+            "nodes": [{"id": "n-tuple", "kind": "tool", "blob": ({"$resource": "a" * 64, "bytes": 100},)}],
             "turns": [],
             "retiredUsageNodes": [],
         }
         with pytest.raises(ValueError, match="embedded \\$resource"):
-            execution_store.import_tree(app.db, ("sess-bad",), bad_tree)
+            execution_store.import_tree(app.db, ("sess-tuple",), tuple_bad)
 
+        # Shared 4 MiB ExecutionWindow budget must bound cumulative reads across slices AND exact().
         big_tree = {
-            "nodes": [{"id": f"n-{i}", "kind": "tool", "phase": "completed", "body": "x" * 2048} for i in range(10)],
-            "turns": [],
+            "currentTurnId": "t-0",
+            "turns": [_make_turn(0)],
+            "nodes": [
+                {"id": "n-0", "turnId": "t-0", "kind": "tool", "phase": "completed", "body": "a" * (3 * 1024 * 1024)},
+                {"id": "n-1", "turnId": "t-0", "kind": "tool", "phase": "completed", "body": "b" * (3 * 1024 * 1024)},
+                {"id": "n-2", "turnId": "t-0", "kind": "tool", "phase": "completed", "body": "c" * (5 * 1024 * 1024)},
+            ],
             "retiredUsageNodes": [],
         }
         ref = execution_store.import_tree(app.db, ("sess-big",), big_tree)
         app.db.commit()
+        row = ColdRecord({"id": "sess-big", MARKER: {"execution": ref}}, app.db)
+        win = selection(row)
+        assert win is not None
+        assert win[0]["id"] == "n-0"
         with pytest.raises(ValueError, match="exceeds its byte budget"):
-            execution_store.read_window(app.db, ref, "nodes", start=0, limit=10, owner=("sess-big",), max_bytes=3000)
+            _ = win[1]
+
+        win2 = selection(row)
+        with pytest.raises(ValueError, match="exceeds its byte budget"):
+            win2.exact("n-2")
+
+        # Generation check: concurrent write invalidates an open ExecutionWindow & detached() read.
+        small_tree = {
+            "currentTurnId": "t-0",
+            "turns": [_make_turn(0)],
+            "nodes": [_make_node(0, "t-0"), _make_node(1, "t-0")],
+            "retiredUsageNodes": [],
+        }
+        sref = execution_store.import_tree(app.db, ("sess-gen",), small_tree)
+        app.db.commit()
+        srow = ColdRecord({"id": "sess-gen", MARKER: {"execution": sref}}, app.db)
+        open_win = selection(srow)
+        snap = cold_snapshot(srow)
+        det = detached(srow)
+
+        updated_node = {**_make_node(0, "t-0"), "summary": "after-commit"}
+        execution_store.replace_records(
+            app.db, sref, {"nodes": {execution_records.key("nodes", updated_node): updated_node}}, owner=("sess-gen",)
+        )
+        app.db.commit()
+
+        # cold_snapshot froze its copy at snapshot time; open_win & detached() fail closed on generation drift.
+        assert snap["execution"]["nodes"][0]["summary"] == "summary-0"
+        with pytest.raises(ValueError, match="changed during selection"):
+            _ = open_win[0]
+        with pytest.raises(ValueError, match="changed during selection"):
+            _ = det["execution"]
     finally:
         app.db.close()
 
 
-async def test_v3_end_to_end_working_set_window_restart_and_deletion(tmp_path: Path, sqlite_execution_enabled):
+def test_v2_to_v3_migration_preserves_ordinals_and_falls_back_on_embedded_resource(tmp_path: Path):
+    app = AppService(tmp_path / "state", workspace=tmp_path, runtime=Runtime())
+    try:
+        owner = ("sess-v2",)
+        tree = {
+            "currentTurnId": "t-0",
+            "turns": [_make_turn(0)],
+            "nodes": [_make_node(0, "t-0"), _make_node(1, "t-0"), _make_node(2, "t-0")],
+            "retiredUsageNodes": [],
+        }
+        execution_store.set_enabled(False)
+        ref_v2 = execution_records.import_tree(app.db, owner, tree)
+        # Delete ordinal 0 in v2 so surviving ordinals are [1, 2] with next == 3.
+        ref_v2 = execution_records.replace_records(
+            app.db, ref_v2, {"nodes": {execution_records.key("nodes", {"id": "n-0"}): None}}, owner=owner
+        )
+        app.db.commit()
+
+        execution_store.set_enabled(True)
+        ref_v3 = execution_store.import_v2(app.db, owner, ref_v2)
+        app.db.commit()
+        meta = execution_store.selection_metadata(app.db, ref_v3, "nodes", owner=owner)
+        assert meta["next"] == 3 and meta["count"] == 2
+        w3 = execution_store.read_window(app.db, ref_v3, "nodes", start=0, limit=10, owner=owner)
+        assert [r["ordinal"] for r in w3["rows"]] == [1, 2]
+        assert [r["value"]["id"] for r in w3["rows"]] == ["n-1", "n-2"]
+
+        # Legacy v2 record with an embedded $resource keeps v2 cleanly instead of failing stage().
+        res_owner = ("sess-res",)
+        execution_store.set_enabled(False)
+        res_v2 = execution_records.import_tree(
+            app.db, res_owner, {
+                "currentTurnId": "t-0",
+                "turns": [_make_turn(0)],
+                "nodes": [{"id": "n-res", "turnId": "t-0", "kind": "tool", "phase": "completed",
+                           "payload": {"$resource": "b" * 64, "bytes": 12}}],
+                "retiredUsageNodes": [],
+            },
+        )
+        app.db.commit()
+        row = ColdRecord({"id": "sess-res", MARKER: {"execution": res_v2}}, app.db)
+        execution_store.set_enabled(True)
+        w = working(row)
+        staged = w.stage()
+        assert staged["executionProjection"] == 2
+    finally:
+        execution_store.set_enabled(None)
+        app.db.close()
+
+
+async def test_cold_display_retire_is_atomic_on_save_failure_and_skips_unchanged_reimport(
+    tmp_path: Path, sqlite_execution_enabled, monkeypatch,
+):
+    state_dir = tmp_path / "state"
+    app = AppService(state_dir, workspace=tmp_path, runtime=Runtime())
+    try:
+        await app.dispatch("session.create", {"title": "Atomic Retire"})
+        sid = app.state["selectedSessionId"]
+        session = app._session(sid)
+        big_tree = {
+            "currentTurnId": "t-0",
+            "turns": [_make_turn(0)],
+            "nodes": [{**_make_node(i, "t-0"), "summary": "x" * 1200} for i in range(25)],
+            "retiredUsageNodes": [],
+        }
+        v3_ref = execution_store.import_tree(app.db, (sid,), big_tree)
+        app.db.commit()
+        dict.pop(session, "execution", None)
+        dict.setdefault(session, MARKER, {})["execution"] = v3_ref
+        app._publish(session_ids={sid})
+        assert v3_ref["incarnation"] == 1
+
+        # Unselect sid so ColdDisplay.retire() does not protect it as active selection.
+        app._state["selectedSessionId"] = None
+
+        # Hydrate execution in memory (simulating _session(sid)), then retire with NO edits:
+        # must reuse incarnation 1 without rewriting SQLite rows!
+        _ = session["execution"]
+        assert dict.__contains__(session, "execution")
+        monkeypatch.setattr(app.cold_display, "RECENT_LIMIT", 0)
+        app.cold_display.retire(force=True)
+        assert not dict.__contains__(session, "execution")
+        assert dict.get(session, MARKER, {})["execution"]["incarnation"] == 1
+
+        # Now hydrate, mutate execution, and inject a _save() failure during retire():
+        # SQLite incarnation MUST roll back to 1 so the durable pointer stays readable!
+        # Also verify the resident reference stays intact without dangling refcounts.
+        session["execution"]["nodes"][0]["summary"] = "mutated-" + ("y" * 1200)
+        orig_save = app._save
+
+        def failing_save(*a, **kw):
+            raise OSError("injected save failure during retire")
+
+        monkeypatch.setattr(app, "_save", failing_save)
+        with pytest.raises(OSError, match="injected save failure"):
+            app.cold_display.retire(force=True)
+        monkeypatch.setattr(app, "_save", orig_save)
+
+        # Durable pointer and SQLite meta MUST still agree on incarnation 1!
+        assert app.db.execute("SELECT incarnation FROM execution_meta WHERE session_id=?", (sid,)).fetchone()[0] == 1
+        assert load(app.db, v3_ref)["nodes"][0]["summary"] == "x" * 1200
+    finally:
+        await app.close()
+
+
+async def test_v3_end_to_end_v1_migration_window_restart_and_native_drop_cleanup(
+    tmp_path: Path, sqlite_execution_enabled,
+):
     state_dir = tmp_path / "state"
     app = AppService(state_dir, workspace=tmp_path, runtime=Runtime())
     try:
@@ -246,19 +395,19 @@ async def test_v3_end_to_end_working_set_window_restart_and_deletion(tmp_path: P
         sid = app.state["selectedSessionId"]
         session = app._session(sid)
 
-        # Seed a v1 cold execution reference, then mutate through WorkingExecution so it migrates to v3.
+        # Seed a real v1 cold execution reference, then mutate through WorkingExecution so it migrates v1 -> v3.
         seed_tree = {
             "currentTurnId": "t-0",
             "turns": [_make_turn(0)],
             "nodes": [_make_node(i, "t-0") for i in range(15)],
             "retiredUsageNodes": [],
         }
-        v3_ref = execution_store.import_tree(app.db, (sid,), seed_tree)
+        v1_ref = execution_reference(app.db, seed_tree)
+        assert v1_ref["executionProjection"] == 1
         app.db.commit()
         dict.pop(session, "execution", None)
-        dict.setdefault(session, MARKER, {})["execution"] = v3_ref
+        dict.setdefault(session, MARKER, {})["execution"] = v1_ref
 
-        # WorkingExecution + ExecutionWindow + turns_for_inputs + recent_turns all operate natively on v3.
         owner = working(session)
         assert owner is not None
         ensure_turn(session, "t-1", "second turn")
@@ -276,22 +425,17 @@ async def test_v3_end_to_end_working_set_window_restart_and_deletion(tmp_path: P
         assert win[-1]["id"] == "call-99"
         assert len(recent_turns(session, limit=5)) == 2
         assert len(turns_for_inputs(session, {"t-1"})) == 1
+        assert app.db.execute("SELECT MAX(version) FROM storage_layout").fetchone()[0] == 2
 
-        # Verify storage_layout bumped to 2 when v3 committed.
-        layout = app.db.execute("SELECT MAX(version) FROM storage_layout").fetchone()[0]
-        assert layout == 2
-
-        # Verify zero new execution artifact files were needed for the incremental save.
         artifacts_before = len(list((state_dir / "artifacts").glob("*.json"))) if (state_dir / "artifacts").exists() else 0
         ingest(session, {"id": "call-99", "turnId": "t-1", "kind": "tool", "phase": "completed", "label": "bash", "revision": 2})
         app._publish(session_ids={sid})
         artifacts_after = len(list((state_dir / "artifacts").glob("*.json"))) if (state_dir / "artifacts").exists() else 0
-        # At most viewPayload may change if summary booleans flipped; execution itself writes 0 blobs.
         assert artifacts_after - artifacts_before <= 1
     finally:
         await app.close()
 
-    # Cold restart: verify v3 execution loads cleanly and deletes cleanly with session!
+    # Cold restart: verify v3 execution loads cleanly and dropping the session record purges SQLite rows.
     app2 = AppService(state_dir, workspace=tmp_path, runtime=Runtime())
     try:
         reopened = app2._session(sid, hydrate=False)
@@ -302,14 +446,13 @@ async def test_v3_end_to_end_working_set_window_restart_and_deletion(tmp_path: P
         assert any(n["id"] == "call-99" for n in full["nodes"])
         assert len(full["turns"]) == 2
 
-        # Deleting the session purges execution_meta and execution_rows cleanly.
-        from amplifier_web.state_records import save_working
+        # Simulating a non-customized native drop (omitted from references, not in deleted)
+        # must ALSO purge execution_meta and execution_rows atomically.
         app2._state["sessions"] = [s for s in app2._state["sessions"] if s["id"] != sid]
-        save_working(app2.db, app2._state, {}, set(), deleted={sid})
+        save_working(app2.db, app2._state, {}, {sid})
         app2.db.commit()
         assert app2.db.execute("SELECT COUNT(*) FROM execution_meta WHERE session_id=?", (sid,)).fetchone()[0] == 0
         assert app2.db.execute("SELECT COUNT(*) FROM execution_rows WHERE session_id=?", (sid,)).fetchone()[0] == 0
-        # Incarnation counter remains so a future recreate never reuses incarnation 1.
         assert app2.db.execute("SELECT next_incarnation FROM execution_incarnations WHERE session_id=?", (sid,)).fetchone()[0] >= 2
     finally:
         await app2.close()
