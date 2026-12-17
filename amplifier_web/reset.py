@@ -27,7 +27,7 @@ import urllib.request
 import urllib.error
 
 if __package__:
-    from . import reset_retention, app_optional_features, storage_layout
+    from . import reset_retention, app_optional_features
 else:
     # -I excludes the script directory from sys.path. Load only our inspected
     # sibling, not cwd/PYTHONPATH or the ordinary application package.
@@ -38,9 +38,23 @@ else:
     _spec = importlib.util.spec_from_file_location("app_optional_features", Path(__file__).with_name("app_optional_features.py"))
     app_optional_features = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(app_optional_features)
-    _spec = importlib.util.spec_from_file_location("storage_layout", Path(__file__).with_name("storage_layout.py"))
-    storage_layout = importlib.util.module_from_spec(_spec)
-    _spec.loader.exec_module(storage_layout)
+
+# Keep in sync with storage_layout.STORAGE_LAYOUT_SUPPORTED_VERSION (tested in test_stage2a0.py).
+# Inlined so standalone emergency recovery retains its exact three-file download contract.
+_STORAGE_LAYOUT_SUPPORTED_VERSION = 1
+
+
+def _check_storage_layout(db):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_layout'").fetchone():
+        return 0
+    row = db.execute("SELECT MAX(version) FROM storage_layout").fetchone()
+    version = int(row[0]) if row and row[0] is not None else 0
+    if version > _STORAGE_LAYOUT_SUPPORTED_VERSION:
+        raise RuntimeError(
+            f"Storage layout version {version} requires a newer amplifier-unified release "
+            f"(this version supports up to layout {_STORAGE_LAYOUT_SUPPORTED_VERSION})."
+        )
+    return version
 
 REPOSITORY = "microsoft/amplifier-unified"
 REGENERABLE = ("updates", "runtime", "foundation", "source-store")
@@ -456,7 +470,7 @@ def reset_update_state(home, backup):
     if path.is_symlink():
         raise ValueError("The application database is external; refusing to alter it.")
     with sqlite3.connect(path, timeout=5) as db:
-        storage_layout.check_storage_layout(db)
+        _check_storage_layout(db)
         with sqlite3.connect(backup / "app.sqlite3") as saved:
             db.backup(saved)
         (backup / "app.sqlite3").chmod(0o600)

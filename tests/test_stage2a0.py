@@ -6,7 +6,6 @@ import sqlite3
 from pathlib import Path
 
 import pytest
-from test_service import Runtime
 
 from amplifier_web import access_mode, consumer_adoption, release_channel_settings, reset
 from amplifier_web.cold_display import MARKER, ColdRecord, cold_snapshot
@@ -16,9 +15,11 @@ from amplifier_web.resource_files import ReferenceEdges, detach, put
 from amplifier_web.service import AppService
 from amplifier_web.storage_layout import STORAGE_LAYOUT_SUPPORTED_VERSION, check_storage_layout
 from amplifier_web.storage_migration import close_maintenance
+from test_service import Runtime
 
 
 def test_storage_layout_downgrade_refusal_blocks_all_openers_without_mutation(tmp_path: Path):
+    assert reset._STORAGE_LAYOUT_SUPPORTED_VERSION == STORAGE_LAYOUT_SUPPORTED_VERSION
     data_dir = tmp_path / "future-host"
     data_dir.mkdir(mode=0o700)
     db_path = data_dir / "app.sqlite3"
