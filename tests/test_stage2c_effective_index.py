@@ -307,22 +307,66 @@ def test_warm_fence_catches_in_tx_and_same_conn_and_external_updates_and_zero_st
     """Covers Astra/Fable fence, in_transaction, steady-state total_changes, and IntegrityError cleanup."""
     import pytest
 
-    app_db, _cat, hd, state, _ = _seed_corpus(tmp_path)
+    app_db, cat, hd, state, _ = _seed_corpus(tmp_path)
     try:
         effective_index.set_enabled(True)
         effective_index.invalidate(hd)
 
-        # Warm both raw (`chats`) and normalized (`workspace_counts`) nav tables.
-        c0 = hdq.root_count(hd, state)
-        hdq.chats(hd, state, section="recent")
-        hdq.workspace_counts(hd, state, archive="active")
+        # Add an AVAILABLE archived workspace (so raw registry includes it while active
+        # workspace_counts excludes it) and warm both raw and normalized nav tables.
+        state_with_avail_arch = {
+            **state,
+            "workspaces": [
+                *state["workspaces"],
+                {"id": "ws-4", "path": "/work/avail-archived", "name": "AvailArch", "available": True, "archived": True},
+            ],
+        }
+        c0 = hdq.root_count(hd, state_with_avail_arch)
+        hdq.chats(hd, state_with_avail_arch, section="recent")
+        hdq.workspace_counts(hd, state_with_avail_arch, archive="active")
 
         # Steady-state alternating raw vs normalized reads MUST perform 0 DML (0 db.total_changes)!
         changes_before = app_db.total_changes
         for _ in range(4):
-            hdq.chats(hd, state, section="recent")
-            hdq.workspace_counts(hd, state, archive="active")
-        assert app_db.total_changes == changes_before, "Steady-state reads must perform 0 DML"
+            hdq.chats(hd, state_with_avail_arch, section="recent")
+            hdq.workspace_counts(hd, state_with_avail_arch, archive="active")
+        assert app_db.total_changes == changes_before, "Steady-state reads must perform 0 DML even with available archived workspace"
+
+        # Concurrent external WAL commit to native.sqlite3 landing DURING _rebuild()
+        # MUST NOT be swallowed as fresh (pre-rebuild fence must trigger refresh)!
+        effective_index.invalidate(hd)
+        orig_rebuild_race = effective_index._rebuild
+        injected = [False]
+
+        def rebuild_with_concurrent_native_commit(directory):
+            orig_rebuild_race(directory)
+            if not injected[0]:
+                injected[0] = True
+                with cat.connect() as ndb:
+                    ns = cat.namespace
+                    ts = time.time()
+                    val = json.dumps({
+                        "id": "nat-mid-rebuild", "nativeIdentity": "nat-mid-rebuild",
+                        "nativeProject": "proj-0", "title": "Mid Rebuild",
+                        "workspace": "/work/alpha", "workspaceId": "ws-0",
+                        "sessionKind": "root", "createdAt": ts, "recentActivityAt": ts,
+                    })
+                    ndb.execute(
+                        "INSERT INTO native_rows VALUES(" + ",".join("?" * 28) + ")",
+                        (ns, "proj-0", "nat-mid-rebuild", val, "proj-0:nat-mid-rebuild", "ws-0", "/work/alpha",
+                         "Mid Rebuild", "", "mid rebuild", "", ts, ts, ts, None, "root", None, 1,
+                         "proj-0\0nat-mid-rebuild", "hid-mid", 1, "native", 1, 1, 0, int(ts), 64, 1),
+                    )
+                    ndb.execute("UPDATE native_revisions SET revision=revision+1 WHERE namespace=?", (ns,))
+                    ndb.commit()
+
+        effective_index._rebuild = rebuild_with_concurrent_native_commit
+        try:
+            _ = hdq.root_count(hd, state)  # builds pre-commit snapshot while native WAL commits mid-rebuild
+            assert hdq.root_count(hd, state) == c0 + 1, "Pre-rebuild fence must force refresh after concurrent WAL commit"
+        finally:
+            effective_index._rebuild = orig_rebuild_race
+        c0 = hdq.root_count(hd, state)
 
         # Warm index + outer BEGIN modifying history_local_rows WITHOUT revision bump or invalidate():
         app_db.execute("BEGIN")

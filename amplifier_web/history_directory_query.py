@@ -76,6 +76,7 @@ def _fetch_page_with_summaries(directory, cte_sql, page_select_sql, page_params)
     rows = list(_rows(directory, query, full_params))
     hydrated = []
     for row in rows:
+        row.pop('_page_pos', None)
         if row.get('source') != 'native' and row.get('id') in live:
             row['summary'] = live[row['id']][summary_idx]
         if row.get('summary') is not None:
@@ -138,6 +139,7 @@ def _base(directory, state, *, archive=None, public_ids=None, root_workspace=Fal
     if effective_index.sync_nav_tables(
         directory, ws_id_rows, ws_path_rows, pins, archived, normalized_paths=use_norm_path
     ):
+        id_table = 'temp.nav_ws_id_norm' if use_norm_path else 'temp.nav_ws_id_raw'
         path_table = 'temp.nav_ws_path_norm' if use_norm_path else 'temp.nav_ws_path_raw'
         path_join_lhs = 'directory_norm_path(d.workspace)' if use_norm_path else 'd.workspace'
         sql += f""", navigation_rows AS (
@@ -151,7 +153,7 @@ def _base(directory, state, *, archive=None, public_ids=None, root_workspace=Fal
             ps.pos AS pin_position,
             (ar.id IS NOT NULL) AS archived
           FROM directory_rows d
-          LEFT JOIN temp.nav_ws_id wi ON wi.id = d.workspace_id
+          LEFT JOIN {id_table} wi ON wi.id = d.workspace_id
           LEFT JOIN {path_table} wp ON wp.pkey = {path_join_lhs}
           LEFT JOIN temp.nav_pins ps ON ps.id = d.id
           LEFT JOIN temp.nav_archived ar ON ar.id = d.id
@@ -442,8 +444,12 @@ def pinned_navigation(directory, state, workspaces):
         [*params, json.dumps(chat_ids)],
     )
     chats = {f'session:{row["id"]}': _chat_row(directory, row, labels) for row in rows}
-    return {'items':[{'id':key,'kind':key.split(':',1)[0],'row':chats[key] if key in chats else workspace_rows[key]} for key in ids],
-            'total':total,'index':index,'pages':pages,'start':start,'end':end}
+    items = [
+        {'id': key, 'kind': key.split(':', 1)[0], 'row': chats[key] if key in chats else workspace_rows[key]}
+        for key in ids
+        if key in chats or key in workspace_rows
+    ]
+    return {'items': items, 'total': total, 'index': index, 'pages': pages, 'start': start, 'end': end}
 
 
 def archived_count(directory, state):

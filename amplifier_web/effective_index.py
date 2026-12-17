@@ -199,7 +199,9 @@ def ensure_fresh(directory) -> bool:
     directory._effective_temp_changes = (
         getattr(directory, '_effective_temp_changes', 0) + (db.total_changes - before_changes)
     )
-    directory._effective_index_fence = _durable_fence(directory)
+    # Store the PRE-rebuild fence so any concurrent commit on another connection
+    # that landed during _rebuild() forces a fresh rebuild on the next read!
+    directory._effective_index_fence = fence
     return True
 
 
@@ -242,36 +244,39 @@ def sync_nav_tables(
     prior = getattr(directory, '_nav_tables_fence', None)
     if prior is None:
         try:
-            db.execute('CREATE TEMP TABLE IF NOT EXISTS nav_ws_id(id TEXT PRIMARY KEY, path TEXT, name TEXT)')
+            db.execute('CREATE TEMP TABLE IF NOT EXISTS nav_ws_id_raw(id TEXT PRIMARY KEY, path TEXT, name TEXT)')
+            db.execute('CREATE TEMP TABLE IF NOT EXISTS nav_ws_id_norm(id TEXT PRIMARY KEY, path TEXT, name TEXT)')
             db.execute('CREATE TEMP TABLE IF NOT EXISTS nav_ws_path_raw(pkey TEXT PRIMARY KEY, id TEXT, path TEXT, name TEXT)')
             db.execute('CREATE TEMP TABLE IF NOT EXISTS nav_ws_path_norm(pkey TEXT PRIMARY KEY, id TEXT, path TEXT, name TEXT)')
             db.execute('CREATE TEMP TABLE IF NOT EXISTS nav_pins(id TEXT PRIMARY KEY, pos INTEGER)')
             db.execute('CREATE TEMP TABLE IF NOT EXISTS nav_archived(id TEXT PRIMARY KEY)')
         except sqlite3.OperationalError:
             return False
-        prior = (None, None, None, None, None)
+        prior = (None, None, None, None, None, None)
 
-    path_idx = 2 if normalized_paths else 1
+    id_idx = 1 if normalized_paths else 0
+    path_idx = 3 if normalized_paths else 2
+    id_table = 'temp.nav_ws_id_norm' if normalized_paths else 'temp.nav_ws_id_raw'
     path_table = 'temp.nav_ws_path_norm' if normalized_paths else 'temp.nav_ws_path_raw'
-    if (prior[0] == ws_id_sig and prior[path_idx] == ws_path_sig
-            and prior[3] == pins_sig and prior[4] == arch_sig):
+    if (prior[id_idx] == ws_id_sig and prior[path_idx] == ws_path_sig
+            and prior[4] == pins_sig and prior[5] == arch_sig):
         return True
 
     before_changes = db.total_changes
     try:
-        if prior[0] != ws_id_sig:
-            db.execute('DELETE FROM temp.nav_ws_id')
+        if prior[id_idx] != ws_id_sig:
+            db.execute(f'DELETE FROM {id_table}')
             if ws_id_sig:
-                db.executemany('INSERT INTO temp.nav_ws_id VALUES(?,?,?)', ws_id_sig)
+                db.executemany(f'INSERT INTO {id_table} VALUES(?,?,?)', ws_id_sig)
         if prior[path_idx] != ws_path_sig:
             db.execute(f'DELETE FROM {path_table}')
             if ws_path_sig:
                 db.executemany(f'INSERT INTO {path_table} VALUES(?,?,?,?)', ws_path_sig)
-        if prior[3] != pins_sig:
+        if prior[4] != pins_sig:
             db.execute('DELETE FROM temp.nav_pins')
             if pins_sig:
                 db.executemany('INSERT INTO temp.nav_pins VALUES(?,?)', pins_sig)
-        if prior[4] != arch_sig:
+        if prior[5] != arch_sig:
             db.execute('DELETE FROM temp.nav_archived')
             if arch_sig:
                 db.executemany('INSERT INTO temp.nav_archived VALUES(?)', ((i,) for i in arch_sig))
@@ -296,10 +301,10 @@ def sync_nav_tables(
         getattr(directory, '_effective_temp_changes', 0) + (db.total_changes - before_changes)
     )
     updated = list(prior)
-    updated[0] = ws_id_sig
+    updated[id_idx] = ws_id_sig
     updated[path_idx] = ws_path_sig
-    updated[3] = pins_sig
-    updated[4] = arch_sig
+    updated[4] = pins_sig
+    updated[5] = arch_sig
     directory._nav_tables_fence = tuple(updated)
     return True
 
