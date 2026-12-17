@@ -210,7 +210,7 @@ async def test_completion_before_message_reload_and_older_than_event_caps(tmp_pa
         await restored.close()
 
 
-async def test_folding_preference_is_boolean_and_not_a_new_browser_default(tmp_path):
+async def test_folding_preference_is_boolean_and_ships_collapsed_by_default(tmp_path):
     from test_appearance_preferences import report, select, ack
     app = AppService(tmp_path, workspace=tmp_path)
     queue = None
@@ -224,17 +224,17 @@ async def test_folding_preference_is_boolean_and_not_a_new_browser_default(tmp_p
         await ack(app, client="first")
         first = shell.client("first")
         composition = deepcopy(first["composition"])
-        composition["presentation"]["collapseInterimReplies"] = True
+        composition["presentation"]["collapseInterimReplies"] = False
         receipt = await app.dispatch("shell.changes.prepare", {"clientId": "first",
             "expectedRevision": first["revision"], "composition": composition})
         await app.dispatch("shell.changes.apply", {"clientId": "first",
             "expectedRevision": first["revision"], "changeId": receipt["result"]["id"]})
-        assert app.appearance.read("first")["effective"]["collapseInterimReplies"] is False
-        await ack(app, client="first")
         assert app.appearance.read("first")["effective"]["collapseInterimReplies"] is True
+        await ack(app, client="first")
+        assert app.appearance.read("first")["effective"]["collapseInterimReplies"] is False
         app.clients.attach("second")
         await report(app, client="second")
-        assert app.appearance.read("second")["effective"]["collapseInterimReplies"] is False
+        assert app.appearance.read("second")["effective"]["collapseInterimReplies"] is True
         composition["presentation"]["collapseInterimReplies"] = "true"
         with pytest.raises(AppError, match="boolean"):
             await app.dispatch("shell.changes.prepare", {"clientId": "first",
