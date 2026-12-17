@@ -834,28 +834,45 @@ async def try_execute_reflex(
         except Exception as exc:
             result = ReflexResult(handled=True, action=plan["kind"], target="unknown", outcome="unknown", error=str(exc), summary=str(exc), correction=cmd.correction)
     except (asyncio.CancelledError, _ReflexSuperseded):
-        await _record_cancelled_reflex(
-            service,
-            session_id,
-            command_id,
-            voice_id=voice_id,
-            spoken_item_id=spoken_item_id,
-            action=plan["kind"] if plan else cmd.kind,
+        cancel_task = asyncio.create_task(
+            _record_cancelled_reflex(
+                service,
+                session_id,
+                command_id,
+                voice_id=voice_id,
+                spoken_item_id=spoken_item_id,
+                action=plan["kind"] if plan else cmd.kind,
+            )
         )
+        while not cancel_task.done():
+            try:
+                await asyncio.shield(cancel_task)
+            except asyncio.CancelledError:
+                continue
         raise asyncio.CancelledError() from None
 
-    await _update_command_receipt(service, command_id, result.outcome, result.summary)
-    if not result.handled:
-        return result
-    await _record_reflex_receipt(
-        service, session_id, command_id,
-        voice_id=voice_id,
-        spoken_item_id=spoken_item_id,
-        action=result.action,
-        target=result.target,
-        outcome=result.outcome,
-        summary=result.summary,
-    )
+    async def _persist_completed() -> None:
+        await _update_command_receipt(service, command_id, result.outcome, result.summary)
+        if not result.handled:
+            return
+        await _record_reflex_receipt(
+            service, session_id, command_id,
+            voice_id=voice_id,
+            spoken_item_id=spoken_item_id,
+            action=result.action,
+            target=result.target,
+            outcome=result.outcome,
+            summary=result.summary,
+        )
+
+    # Action already completed; shield receipt persistence so late cancellation
+    # while awaiting service.lock never drops the receipt or voiceReflexHandled.
+    persist_task = asyncio.create_task(_persist_completed())
+    while not persist_task.done():
+        try:
+            await asyncio.shield(persist_task)
+        except asyncio.CancelledError:
+            continue
     if timing:
         timing.mark("receipt.recorded")
     return result

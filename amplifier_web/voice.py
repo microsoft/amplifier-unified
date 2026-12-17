@@ -1120,9 +1120,9 @@ class VoiceCall:
         silent_guidance = (
             "Silent voice mode is active: keep replies concise and action-first, and surface key answers, "
             "comparisons, and sources as persistent contextual ink.upsert callout platters near relevant "
-            "screen content (surviving call end until updated or cleared). When capturing or copying a screen "
-            "region to the clipboard, capture screen regions to clipboard when Reach advertises `clipboard_capture` "
-            "and verify with `clipboard_read` before pasting.\n\n"
+            "screen content (surviving call end until updated or cleared). When capturing a screen region "
+            "to the clipboard, use Reach `clipboard_capture` when advertised and verify with "
+            "`clipboard_read` before pasting.\n\n"
             if self.reply_mode == "silent"
             else ""
         )
@@ -1873,7 +1873,7 @@ class VoiceCall:
             "command_id": f"voice-hangup-pause:{self.id or 'call'}:{gen_id}",
         }
         if caller is not None:
-            dispatch_kwargs["caller"] = caller
+            dispatch_kwargs["caller_session_id"] = caller
         try:
             pause_result = await self.service.dispatch(
                 "conversation.pause",

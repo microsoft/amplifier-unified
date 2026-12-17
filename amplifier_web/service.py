@@ -4829,7 +4829,7 @@ class AppService:
                 elif action == "call.end" and current_call:
                     # Capture the owner now. Delayed reconciliation must never
                     # close a replacement call, including explicit agent ends.
-                    pending.append((self._end_call, (current_call, origin, caller)))
+                    pending.append((self._end_call, (current_call, origin, caller_session_id)))
                 if action in {'call.end', 'call.mute', 'call.replyMode'} and not scoped and current_call:
                     call_args.update({key: value for key, value in {
                         'callId': current_call.id, 'attemptId': getattr(current_call, 'attempt_id', None)

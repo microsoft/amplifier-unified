@@ -1288,7 +1288,7 @@ async def test_hangup_pause_preserves_caller_authority_and_skips_agents_own_call
         "conversation.pause",
         {"sessionId": "main", "generationId": "gen-agent-self", "interruptionRevision": 1},
         origin="agent",
-        caller="other-session",
+        caller_session_id="other-session",
         command_id=f"voice-hangup-pause:{call_id2}:gen-agent-self",
     )
 
@@ -1365,4 +1365,105 @@ async def test_tracked_reflex_cancellation_works_across_spoken_realtime_and_live
     assert any(
         t["kind"] == "voice.copilot" and t["operation"] == "reflex_cancelled"
         for t in service.performance_diagnostics.runtime_timings
+    )
+
+
+async def test_real_app_service_dispatch_call_end_forwards_caller_session_id(tmp_path):
+    """Real AppService.dispatch('call.end', ...) must forward caller_session_id without NameError."""
+    from amplifier_web.service import AppService
+
+    service = AppService(data_dir=tmp_path / "data", workspace=tmp_path)
+    try:
+        session_id = service.state["selectedSessionId"]
+        ended: list[dict] = []
+        ended_ev = asyncio.Event()
+
+        class FakeVoiceService:
+            def __init__(self):
+                self.call = SimpleNamespace(
+                    id="rtc-live-1", attempt_id="att-1", session_id=session_id, closed=False
+                )
+
+            async def end(self, identity=None, *, attempt_id=None, expected_call=None, pause_active_work=True, pause_origin="ui", pause_caller=None):
+                ended.append({
+                    "identity": identity,
+                    "expected_call": expected_call,
+                    "pause_active_work": pause_active_work,
+                    "pause_origin": pause_origin,
+                    "pause_caller": pause_caller,
+                })
+                ended_ev.set()
+                return {"closed": True, "finalized": True, "workPaused": False, "workContinues": True, "pauseStatus": "idle"}
+
+        service.voice_service = FakeVoiceService()
+        service.state["voice"] = {"status": "connected", "id": "rtc-live-1", "attemptId": "att-1", "sessionId": session_id}
+
+        res = await service.dispatch(
+            "call.end",
+            {"callId": "rtc-live-1"},
+            origin="agent",
+            caller_session_id=session_id,
+        )
+        assert res["accepted"] is True
+        await asyncio.wait_for(ended_ev.wait(), timeout=2.0)
+        assert len(ended) == 1
+        assert ended[0]["identity"] == "rtc-live-1"
+        assert ended[0]["pause_active_work"] is False
+        assert ended[0]["pause_origin"] == "agent"
+        assert ended[0]["pause_caller"] == session_id
+    finally:
+        await service.close()
+
+
+async def test_completed_reflex_receipt_persists_when_cancelled_awaiting_service_lock(fast_voice_http):
+    """Once a reflex action completes, late cancellation while awaiting service.lock must not drop receipts."""
+    from amplifier_web.voice_reflex import try_execute_reflex
+
+    _, _, _, service = fast_voice_http
+    active_tab = {
+        "kind": "browser", "route": "browser_extension", "profile_id": "p1",
+        "connection_id": "c1", "tab_id": 77, "window_id": 9, "active": True, "last_accessed": 500.0,
+    }
+    service.state["sessions"][0]["messages"].append({
+        "id": "msg-spoken-1",
+        "role": "user",
+        "content": "Scroll down",
+        "voiceItemId": "item-77",
+        "source": "voice_transcript",
+    })
+
+    # Hold service.lock right after action dispatch completes so receipt persistence blocks on it.
+    action_dispatched = asyncio.Event()
+
+    async def locking_dispatch(action, args, origin, caller=None, command_id=None):
+        if action == "computers.targets":
+            return {"accepted": True, "result": {"targets": [{"kind": "browser", "target": active_tab}]}}
+        await service.lock.acquire()
+        action_dispatched.set()
+        return {"accepted": True, "result": {"result": {"status": "completed"}}}
+
+    service.computers.dispatch = locking_dispatch
+
+    task = asyncio.create_task(
+        try_execute_reflex(
+            service,
+            "main",
+            "Scroll down",
+            command_id="voice:rtc-1:silent-item-77:reflex",
+            voice_id="rtc-1",
+            spoken_item_id="item-77",
+        )
+    )
+    await asyncio.wait_for(action_dispatched.wait(), timeout=2.0)
+    await asyncio.sleep(0)  # Let try_execute_reflex enter _persist_completed and wait on service.lock.
+    task.cancel()
+    await asyncio.sleep(0)
+    service.lock.release()
+    result = await asyncio.wait_for(task, timeout=2.0)
+    assert result is not None and result.handled is True and result.outcome == "verified"
+    # Both receipt and voiceReflexHandled must survive the late cancellation.
+    assert service.state["sessions"][0]["messages"][0].get("voiceReflexHandled") is True
+    assert any(
+        m.get("source") == "voice_reflex" and m.get("inputId") == "voice:rtc-1:silent-item-77:reflex"
+        for m in service.state["sessions"][0]["messages"]
     )
