@@ -21,7 +21,13 @@ import aiohttp
 from aiohttp import web
 from .updates import new_work_paused, work_paused
 from .voice_diagnostics import VoiceDiagnostics, VoiceTrace
-from .voice_reflex import VoiceTurnTiming, is_correction_utterance, match_reflex, try_execute_reflex
+from .voice_reflex import (
+    VoiceTurnTiming,
+    _extract_reach_payload,
+    is_correction_utterance,
+    match_reflex,
+    try_execute_reflex,
+)
 from .voice_settings import (
     DEFAULT_VOICE_LANGUAGE,
     VALID_MIC_MODES,
@@ -84,23 +90,23 @@ _SILENT_VOCAL_FILLER_RE = re.compile(
     r"^(?:u+h+|u+m+|h+m+|m+h*m+|e+r+m*|a+h+|e+h+|o+h+|h+u+h+)$",
     re.I,
 )
-_SILENT_HALLUCINATION_PHRASES = (
+_EN_SILENT_HALLUCINATION_UTTERANCES = frozenset({
     "thanks for watching",
     "thank you for watching",
     "thanks for listening",
     "thank you for listening",
-    "subtitles by",
-    "captioned by",
-    "amara.org",
+    "subtitles by amara org",
+    "subtitles by the amara org community",
+    "captioned by amara org",
     "amara org",
     "please subscribe",
     "like and subscribe",
     "subscribe to my channel",
+    "thanks for watching please subscribe",
+    "thank you for watching please subscribe",
+    # Known Whisper/Realtime silence hallucinations when English is configured.
     "bhuel cad is feidir liom cabhru leat",
-)
-_EN_NON_ENGLISH_HALLUCINATIONS = (
-    "cad is feidir liom",
-    "cabhru leat",
+    "cad is feidir liom cabhru leat",
     "go raibh maith agat",
     "conas ata tu",
     "dia duit",
@@ -109,7 +115,8 @@ _EN_NON_ENGLISH_HALLUCINATIONS = (
     "os gwelwch yn dda",
     "hwyl fawr",
     "bore da",
-)
+})
+_DISPLAY_CACHE_TTL_SECONDS = 15.0
 
 
 def _strip_diacritics(text: str) -> str:
@@ -117,23 +124,22 @@ def _strip_diacritics(text: str) -> str:
 
 
 def _is_ignorable_silent_transcript(text: str, *, language: str = "en") -> tuple[bool, str | None]:
-    """Filter empty, filler-only, or known Whisper/Realtime silence hallucinations in Silent mode."""
+    """Filter empty, punctuation-only, or English filler/exact-utterance silence hallucinations."""
     if not isinstance(text, str) or not text.strip():
         return True, "empty"
     alnum_words = re.findall(r"[^\W_]+", text.strip(), flags=re.UNICODE)
     if not alnum_words:
         return True, "punctuation_only"
+    primary_lang = (language or DEFAULT_VOICE_LANGUAGE).strip().lower().split("-", 1)[0]
+    if primary_lang != "en":
+        return False, None
     lower_words = [w.lower() for w in alnum_words]
     normalized_ascii = " ".join(_strip_diacritics(w) for w in lower_words)
-    if any(phrase in normalized_ascii for phrase in _SILENT_HALLUCINATION_PHRASES):
+    if normalized_ascii in _EN_SILENT_HALLUCINATION_UTTERANCES:
         return True, "hallucination"
-    primary_lang = (language or DEFAULT_VOICE_LANGUAGE).strip().lower().split("-", 1)[0]
-    if primary_lang == "en":
-        if any(phrase in normalized_ascii for phrase in _EN_NON_ENGLISH_HALLUCINATIONS):
-            return True, "hallucination"
-        letters = [ch for ch in text if ch.isalpha()]
-        if letters and not any("LATIN" in unicodedata.name(ch, "") for ch in letters):
-            return True, "non_latin_script"
+    letters = [ch for ch in text if ch.isalpha()]
+    if letters and not any("LATIN" in unicodedata.name(ch, "") for ch in letters):
+        return True, "non_latin_script"
     if (all(w not in _SILENT_SHORT_COMMANDS for w in lower_words)
             and all(_SILENT_VOCAL_FILLER_RE.fullmatch(w) for w in lower_words)):
         return True, "filler"
@@ -413,9 +419,10 @@ class VoiceCall:
         raw_lang = (self.service.state.get("settings") or {}).get("voiceLanguage")
         self.transcription_language = validate_language(raw_lang) or DEFAULT_VOICE_LANGUAGE
         self.last_speech_stopped_ns: int | None = None
-        self._active_reflex_task: asyncio.Task | None = None
+        self._active_reflex_tasks: set[asyncio.Task] = set()
         self._reflex_generation: int = 0
         self._cached_display: tuple[int, dict[str, float], float] | None = None
+        self._last_reply_platter_bottom: float | None = None
         self.socket: Any = None
         self.pump: asyncio.Task | None = None
         self.observer: asyncio.Task | None = None
@@ -1030,14 +1037,19 @@ class VoiceCall:
             if not pending.get('supplement_for'):
                 timing = VoiceTurnTiming(meta={"provider": self.provider, "replyMode": self.reply_mode})
                 timing.mark("transcript.ready")
-                reflex = await try_execute_reflex(
-                    self.service, self.session_id, text,
-                    command_id="voice:" + self.id + ":" + did,
-                    voice_id=self.id,
-                    spoken_item_id=item_id,
-                    transfer_id=self.transfer_id if hasattr(self.service, 'portability') else None,
-                    timing=timing,
-                )
+                try:
+                    reflex = await try_execute_reflex(
+                        self.service, self.session_id, text,
+                        command_id="voice:" + self.id + ":" + did,
+                        voice_id=self.id,
+                        spoken_item_id=item_id,
+                        transfer_id=self.transfer_id if hasattr(self.service, 'portability') else None,
+                        timing=timing,
+                        cancel_check=lambda: self.closed or self.closing,
+                    )
+                except asyncio.CancelledError:
+                    self._record_timing(timing, "reflex_cancelled")
+                    return
                 if reflex is not None and reflex.handled:
                     self._record_timing(timing, "reflex_error" if reflex.outcome == "error" else "reflex_ok")
                     self.accept_delegation(did)
@@ -1365,12 +1377,153 @@ class VoiceCall:
         except Exception:
             pass
 
+    @staticmethod
+    def _parse_display_entries(raw: Any) -> list[tuple[int, dict[str, float], bool]]:
+        items: list[Any] = []
+        if isinstance(raw, list):
+            items = raw
+        elif isinstance(raw, dict):
+            for candidate in (raw.get("displays"), raw.get("result")):
+                if isinstance(candidate, list):
+                    items = candidate
+                    break
+                if isinstance(candidate, dict) and isinstance(candidate.get("displays"), list):
+                    items = candidate["displays"]
+                    break
+        parsed: list[tuple[int, dict[str, float], bool]] = []
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            raw_id = entry.get("display_id", entry.get("id", 0))
+            if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id < 0:
+                continue
+            raw_frame = entry.get("visible_frame")
+            if not (isinstance(raw_frame, dict) and float(raw_frame.get("width") or 0) > 0 and float(raw_frame.get("height") or 0) > 0):
+                raw_frame = entry.get("frame")
+            if not isinstance(raw_frame, dict):
+                continue
+            try:
+                frame = {
+                    "x": float(raw_frame.get("x", 0.0)),
+                    "y": float(raw_frame.get("y", 0.0)),
+                    "width": float(raw_frame["width"]),
+                    "height": float(raw_frame["height"]),
+                }
+            except (KeyError, TypeError, ValueError):
+                continue
+            if frame["width"] <= 0 or frame["height"] <= 0:
+                continue
+            is_main = bool(entry.get("is_main") or entry.get("main") or entry.get("primary"))
+            parsed.append((raw_id, frame, is_main))
+        return parsed
+
+    @staticmethod
+    def _match_foreground_display(
+        displays: list[tuple[int, dict[str, float], bool]], fg_data: Any
+    ) -> tuple[int, dict[str, float]] | None:
+        if not isinstance(fg_data, dict) or fg_data.get("available") is False:
+            return None
+        target = fg_data.get("target") if isinstance(fg_data.get("target"), dict) else fg_data
+        fg_display_id = target.get("display_id") if isinstance(target, dict) else None
+        if fg_display_id is None:
+            fg_display_id = fg_data.get("display_id")
+        if isinstance(fg_display_id, int) and not isinstance(fg_display_id, bool):
+            for did, frame, _ in displays:
+                if did == fg_display_id:
+                    return did, frame
+        geom = fg_data.get("geometry") or (target.get("geometry") if isinstance(target, dict) else None)
+        if geom is None and isinstance(target, dict):
+            geom = target.get("bounds") or target.get("frame")
+        cx = cy = None
+        if isinstance(geom, dict) and {"x", "y", "width", "height"}.issubset(geom):
+            try:
+                cx = float(geom["x"]) + float(geom["width"]) / 2.0
+                cy = float(geom["y"]) + float(geom["height"]) / 2.0
+            except (TypeError, ValueError):
+                cx = cy = None
+        elif isinstance(geom, list) and len(geom) == 4:
+            try:
+                cx = (float(geom[0]) + float(geom[2])) / 2.0
+                cy = (float(geom[1]) + float(geom[3])) / 2.0
+            except (TypeError, ValueError):
+                cx = cy = None
+        if cx is not None and cy is not None:
+            for did, frame, _ in displays:
+                if frame["x"] <= cx < frame["x"] + frame["width"] and frame["y"] <= cy < frame["y"] + frame["height"]:
+                    return did, frame
+        return None
+
+    async def _resolve_active_display(self) -> tuple[int, dict[str, float]]:
+        """Lazily resolve active display geometry from Reach desktop.displays / desktop.foreground."""
+        default_frame = {"x": 0.0, "y": 0.0, "width": 1440.0, "height": 900.0}
+        now = time.monotonic()
+        cached = getattr(self, "_cached_display", None)
+        if isinstance(cached, tuple) and len(cached) >= 3:
+            did, frame, cached_at = cached[0], cached[1], cached[2]
+            if (
+                isinstance(did, int)
+                and did >= 0
+                and isinstance(frame, dict)
+                and frame.get("width", 0) > 0
+                and (now - float(cached_at)) < _DISPLAY_CACHE_TTL_SECONDS
+            ):
+                return did, frame
+        computers = getattr(self.service, "computers", None)
+        if computers is None or not hasattr(computers, "dispatch") or not self.session_id:
+            return 0, default_frame
+        try:
+            disp_resp = await asyncio.wait_for(
+                computers.dispatch(
+                    "computers.call",
+                    {
+                        "sessionId": self.session_id,
+                        "name": "amplifier_reach_call",
+                        "arguments": {"method": "desktop.displays", "params": {}},
+                    },
+                    origin="agent",
+                    caller=self.session_id,
+                    command_id=f"voice-display:{self.id or 'call'}:{uuid.uuid4().hex[:8]}",
+                ),
+                timeout=1.5,
+            )
+            displays = self._parse_display_entries(_extract_reach_payload(disp_resp))
+        except Exception:
+            displays = []
+        if not displays:
+            return 0, default_frame
+        chosen: tuple[int, dict[str, float]] | None = None
+        if len(displays) > 1:
+            try:
+                fg_resp = await asyncio.wait_for(
+                    computers.dispatch(
+                        "computers.call",
+                        {
+                            "sessionId": self.session_id,
+                            "name": "amplifier_reach_call",
+                            "arguments": {"method": "desktop.foreground", "params": {}},
+                        },
+                        origin="agent",
+                        caller=self.session_id,
+                        command_id=f"voice-fg:{self.id or 'call'}:{uuid.uuid4().hex[:8]}",
+                    ),
+                    timeout=1.0,
+                )
+                chosen = self._match_foreground_display(displays, _extract_reach_payload(fg_resp))
+            except Exception:
+                chosen = None
+        if chosen is None:
+            main = next(((did, frame) for did, frame, is_main in displays if is_main), None)
+            chosen = main if main is not None else (displays[0][0], displays[0][1])
+        self._cached_display = (chosen[0], chosen[1], time.monotonic())
+        return chosen
+
     async def _surface_silent_platter(
         self,
         text: str,
         *,
         level: str = "info",
         title: str | None = None,
+        platter_id: str | None = None,
     ) -> None:
         """Upsert a persistent, high-contrast contextual callout platter in Silent mode.
 
@@ -1393,24 +1546,28 @@ class VoiceCall:
             "working": "#38BDF8",
             "info": "#38BDF8",
         }.get(level, "#38BDF8")
-        display_id = 0
-        frame = {"x": 0.0, "y": 0.0, "width": 1440.0, "height": 900.0}
-        cached = getattr(self, "_cached_display", None)
-        if isinstance(cached, tuple) and len(cached) >= 2:
-            if isinstance(cached[0], int) and cached[0] >= 0:
-                display_id = cached[0]
-            if isinstance(cached[1], dict) and cached[1].get("width", 0) > 0:
-                frame = cached[1]
+        display_id, frame = await self._resolve_active_display()
         width = min(380.0, max(240.0, float(frame["width"]) * 0.28))
         approx_lines = sum(max(1, math.ceil(len(line) / 42)) for line in formatted.splitlines())
         height = min(360.0, max(88.0, 36.0 + approx_lines * 22.0))
         x = float(frame["x"]) + max(24.0, float(frame["width"]) - width - 24.0)
-        y = float(frame["y"]) + 96.0
-        platter_id = f"voice-reply-{self.session_id}"[:200]
+        resolved_id = (platter_id or f"voice-reply-{self.session_id}")[:200]
+        top_y = float(frame["y"]) + 96.0
+        if resolved_id.startswith("voice-pause-"):
+            desired_y = (
+                max(float(frame["y"]) + 240.0, self._last_reply_platter_bottom + 16.0)
+                if self._last_reply_platter_bottom is not None
+                else float(frame["y"]) + 240.0
+            )
+            max_y = float(frame["y"]) + max(96.0, float(frame["height"]) - height - 24.0)
+            y = min(max_y, max(top_y, desired_y))
+        else:
+            y = top_y
+            self._last_reply_platter_bottom = y + height
         try:
             await ink.dispatch("ink.upsert", {
                 "sessionId": self.session_id,
-                "id": platter_id,
+                "id": resolved_id,
                 "kind": {"type": "callout", "text": formatted},
                 "bounds": {"x": x, "y": y, "width": width, "height": height},
                 "colorHex": color_hex,
@@ -1422,11 +1579,13 @@ class VoiceCall:
             pass
 
     async def _cancel_active_reflex(self) -> None:
-        task = self._active_reflex_task
-        self._active_reflex_task = None
-        if task is not None and not task.done() and task is not asyncio.current_task():
+        current = asyncio.current_task()
+        tasks = [task for task in list(self._active_reflex_tasks) if not task.done() and task is not current]
+        for task in tasks:
+            self._active_reflex_tasks.discard(task)
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def handle_silent_utterance(self, transcript: str, item_id: str | None = None) -> None:
         """Host-owned Silent utterance pipeline: noise gate, mid-flight correction, reflex, else Amplifier."""
@@ -1466,19 +1625,20 @@ class VoiceCall:
                         spoken_item_id=item_id,
                         transfer_id=transfer_id,
                         timing=timing,
+                        cancel_check=lambda: self._reflex_generation != my_gen or self.closed or self.closing,
                     )
                 )
-                self._active_reflex_task = reflex_task
+                self._active_reflex_tasks.add(reflex_task)
                 try:
                     reflex = await reflex_task
                 except asyncio.CancelledError:
                     self._record_timing(timing, "reflex_cancelled")
                     return
                 finally:
-                    if self._active_reflex_task is reflex_task:
-                        self._active_reflex_task = None
+                    self._active_reflex_tasks.discard(reflex_task)
                 if reflex is not None and reflex.handled:
                     if my_gen != self._reflex_generation:
+                        self._record_timing(timing, "reflex_cancelled")
                         return
                     self.request_revision += 1
                     self.input_revisions[command_id] = self.request_revision
@@ -1555,13 +1715,18 @@ class VoiceCall:
                 if self.last_speech_stopped_ns is not None:
                     timing.mark("speech.stopped", self.last_speech_stopped_ns)
                 timing.mark("transcript.ready")
-                reflex = await try_execute_reflex(
-                    self.service, self.session_id, text,
-                    command_id="voice:" + self.id + ":" + did,
-                    voice_id=self.id,
-                    transfer_id=self.transfer_id if hasattr(self.service, 'portability') else None,
-                    timing=timing,
-                )
+                try:
+                    reflex = await try_execute_reflex(
+                        self.service, self.session_id, text,
+                        command_id="voice:" + self.id + ":" + did,
+                        voice_id=self.id,
+                        transfer_id=self.transfer_id if hasattr(self.service, 'portability') else None,
+                        timing=timing,
+                        cancel_check=lambda: self.closed or self.closing,
+                    )
+                except asyncio.CancelledError:
+                    self._record_timing(timing, "reflex_cancelled")
+                    return
                 if reflex is not None and reflex.handled:
                     self._record_timing(timing, "reflex_error" if reflex.outcome == "error" else "reflex_ok")
                     for row in self.transcript_fragments:
@@ -1662,22 +1827,25 @@ class VoiceCall:
                     self.append_events[identity]['status'] = 'delivery_unknown'
                     raise
 
-    async def _pause_active_work_on_hangup(self) -> bool:
-        """Pause an active unfinished turn on this call's session when hangup stops listening."""
+    async def _pause_active_work_on_hangup(self) -> str:
+        """Pause an active unfinished turn on this call's session when hangup stops listening.
+
+        Returns truthful pause status: 'idle', 'paused', 'requested', 'superseded', 'unknown', or 'failed'.
+        """
         if not self.session_id or not hasattr(self.service, "dispatch"):
-            return False
+            return "idle"
         session = next(
             (row for row in self.service.state.get("sessions", []) if row.get("id") == self.session_id),
             None,
         )
         if not isinstance(session, dict):
-            return False
+            return "idle"
         if session.get("status") not in {"working", "running", "starting"}:
-            return False
+            return "idle"
         gen = session.get("collaborationGeneration") or {}
         gen_id = gen.get("id") if isinstance(gen, dict) else None
         if not isinstance(gen_id, str) or not gen_id or gen.get("terminal") is True:
-            return False
+            return "idle"
         rev = gen.get("interruptionRevision", session.get("interruptionRevision", 0))
         if type(rev) is not int or rev < 0:
             rev = session.get("interruptionRevision", 0)
@@ -1694,15 +1862,52 @@ class VoiceCall:
                 origin="ui",
                 command_id=f"voice-hangup-pause:{self.id or 'call'}:{gen_id}",
             )
-            return bool(isinstance(pause_result, dict) and pause_result.get("accepted"))
         except Exception:
-            return False
+            return "failed"
+        if not isinstance(pause_result, dict):
+            return "unknown"
+        inner = pause_result.get("result") if isinstance(pause_result.get("result"), dict) else {}
+        state_val = inner.get("state") or inner.get("status") or pause_result.get("state") or pause_result.get("status")
+        completed_val = inner.get("completed") if "completed" in inner else pause_result.get("completed")
+        current_session = next(
+            (row for row in self.service.state.get("sessions", []) if row.get("id") == self.session_id),
+            None,
+        )
+        session_paused = bool(
+            isinstance(current_session, dict)
+            and (
+                current_session.get("status") == "paused"
+                or (
+                    isinstance(current_session.get("executionSuspension"), dict)
+                    and current_session["executionSuspension"].get("state") == "paused"
+                )
+            )
+        )
+        if state_val == "paused" or (completed_val is True and state_val in {None, "paused"}) or session_paused:
+            return "paused"
+        if state_val in {"requested", "pausing", "pending"}:
+            return "requested"
+        if state_val == "superseded":
+            return "superseded"
+        if state_val in {"failed", "error"} or pause_result.get("accepted") is False:
+            return "failed"
+        if state_val == "unknown":
+            return "unknown"
+        if pause_result.get("accepted") is True:
+            return "requested"
+        return "unknown"
 
     async def close(self, *, pause_active_work: bool = True) -> dict:
         async with self.close_lock:
             if self.close_result:
                 return self.close_result
             self.closing = True
+            self._reflex_generation += 1
+            # Immediately cancel active reflexes and initiate pause BEFORE network teardown
+            # so unfinished work does not wait up to 8s on provider close.
+            pause_task: asyncio.Task[str] | None = (
+                asyncio.create_task(self._pause_active_work_on_hangup()) if pause_active_work else None
+            )
             await self._cancel_active_reflex()
             try:
                 if self.provider == "live" and self.socket and not self.socket.closed and not self.final.is_set():
@@ -1723,13 +1928,31 @@ class VoiceCall:
             if self.observer and self.observer is not asyncio.current_task():
                 self.observer.cancel()
                 await asyncio.gather(self.observer, return_exceptions=True)
-            work_paused_flag = await self._pause_active_work_on_hangup() if pause_active_work else False
-            if work_paused_flag and self.reply_mode == "silent":
-                await self._surface_silent_platter(
-                    "Paused — call ended. Resume anytime in Amplifier or on your next call.",
-                    level="attention",
-                    title="Paused",
-                )
+            pause_status = await pause_task if pause_task is not None else "idle"
+            work_paused_flag = pause_status == "paused"
+            if self.reply_mode == "silent":
+                pause_platter_id = f"voice-pause-{self.session_id}"
+                if pause_status == "paused":
+                    await self._surface_silent_platter(
+                        "Paused — call ended. Resume anytime in Amplifier or on your next call.",
+                        level="attention",
+                        title="Paused",
+                        platter_id=pause_platter_id,
+                    )
+                elif pause_status == "requested":
+                    await self._surface_silent_platter(
+                        "Pause requested — check Amplifier to confirm work has paused.",
+                        level="attention",
+                        title="Pause requested",
+                        platter_id=pause_platter_id,
+                    )
+                elif pause_status in {"unknown", "failed"}:
+                    await self._surface_silent_platter(
+                        "Call ended — could not confirm work paused. Check Amplifier.",
+                        level="error" if pause_status == "failed" else "attention",
+                        title="Pause unconfirmed",
+                        platter_id=pause_platter_id,
+                    )
             if self.provider == 'live' and not self.final.is_set() and hasattr(self.service, 'record_voice_usage'):
                 await self.service.record_voice_usage(self.session_id, self.id, 'session', MODELS[self.provider], self.latest_usage, 'incomplete',
                     **({'transfer_id': self.transfer_id} if hasattr(self.service, 'portability') else {}))
@@ -1746,6 +1969,7 @@ class VoiceCall:
                 "finalized": self.final.is_set(),
                 "workPaused": work_paused_flag,
                 "workContinues": not work_paused_flag,
+                "pauseStatus": pause_status,
             }
             self.manager.protocol_diagnostics.record(self, {'type': 'local.closed'})
             await self.service.set_voice_status({"id": self.id, "attemptId": self.attempt_id, "status": "ended", **self.close_result})
@@ -2030,9 +2254,9 @@ class VoiceService:
         async with self.lock:
             if not self.call:
                 if identity or attempt_id or expected_call:
-                    return {'closed': True, 'finalized': False, 'workPaused': False, 'workContinues': True}
+                    return {'closed': True, 'finalized': False, 'workPaused': False, 'workContinues': True, 'pauseStatus': 'idle'}
                 await self.service.set_voice_status({"status": "disconnected", "id": None})
-                return {"closed": True, "finalized": True, "workPaused": False, "workContinues": True}
+                return {"closed": True, "finalized": True, "workPaused": False, "workContinues": True, "pauseStatus": "idle"}
             if ((identity and self.call.id != identity) or (attempt_id and self.call.attempt_id != attempt_id)
                     or (expected_call is not None and self.call is not expected_call)):
                 raise VoiceError("This call is no longer active.", 409, "stale_call")

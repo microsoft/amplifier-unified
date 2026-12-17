@@ -268,7 +268,7 @@ ACTION_DEFINITIONS = {
     "call.replyMode": ("Switch voice replies between silent (actions & on-screen text) and spoken (talk back)", schema({"replyMode": {"enum": ["silent", "spoken"]}, "callId": string(200), "attemptId": string(200), "controlId": string(200)}, ["replyMode"])),
     "call.keepAwake": ("Keep the calling browser screen awake while its voice call is active; does not grant background execution.", schema({"enabled": {"type": "boolean"}}, ["enabled"])),
     "call.resumeAudio": ("Retry speaker playback on the calling browser without starting a new call or microphone capture.", schema()),
-    "call.end": ("End audio while leaving the work running", schema({"callId": string(200), "attemptId": string(200), "controlId": string(200)}, [])),
+    "call.end": ("End the call, stop listening, and pause unfinished work", schema({"callId": string(200), "attemptId": string(200), "controlId": string(200)}, [])),
 }
 
 

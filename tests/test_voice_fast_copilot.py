@@ -16,6 +16,7 @@ from amplifier_web import voice_settings
 from amplifier_web.errors import AppError
 from amplifier_web.ink_overlay import _DEFINITIONS as INK_DEFINITIONS
 from amplifier_web.performance_diagnostics import PerformanceDiagnostics
+from amplifier_web.service import ACTION_DEFINITIONS
 from amplifier_web.voice import (
     VoiceError,
     _is_ignorable_silent_transcript,
@@ -423,16 +424,17 @@ async def test_realtime_transcription_language_pin_connect_update_and_auto(fast_
 
 def test_silent_transcript_noise_filter_rules():
     for empty in ("", "   ", "...", "?!", "---"):
-        ignored, reason = _is_ignorable_silent_transcript(empty)
-        assert ignored is True and reason in {"empty", "punctuation_only"}
+        for lang in ("en", "ga", "ja", "auto"):
+            ignored, reason = _is_ignorable_silent_transcript(empty, language=lang)
+            assert ignored is True and reason in {"empty", "punctuation_only"}, (empty, lang)
 
     for filler in ("uh", "Um.", "uhh", "umm", "hm", "hmm?", "mm", "mhm", "er", "erm", "ah", "eh", "oh", "huh", "uh, um"):
-        ignored, reason = _is_ignorable_silent_transcript(filler)
+        ignored, reason = _is_ignorable_silent_transcript(filler, language="en")
         assert ignored is True and reason == "filler", (filler, ignored, reason)
 
     for cmd in ("back", "forward", "stop", "pause", "resume", "yes", "no", "close",
                 "clear", "scroll", "up", "down", "cancel", "done", "okay", "ok", "zoom"):
-        ignored, reason = _is_ignorable_silent_transcript(cmd)
+        ignored, reason = _is_ignorable_silent_transcript(cmd, language="en")
         assert ignored is False and reason is None, (cmd, ignored, reason)
 
     for phantom in (
@@ -444,6 +446,18 @@ def test_silent_transcript_noise_filter_rules():
     ):
         ignored, reason = _is_ignorable_silent_transcript(phantom, language="en")
         assert ignored is True and reason == "hallucination", (phantom, ignored, reason)
+
+    # Exact-utterance matching only: phrases embedded in real requests are NEVER dropped.
+    assert _is_ignorable_silent_transcript("Translate 'thanks for watching' into Spanish", language="en") == (False, None)
+    assert _is_ignorable_silent_transcript("Open amara.org in Chrome", language="en") == (False, None)
+    assert _is_ignorable_silent_transcript("What does 'dia duit' mean in English?", language="en") == (False, None)
+
+    # Non-English language configs are never blocked by English fillers or English/Irish/Welsh hallucination lists.
+    assert _is_ignorable_silent_transcript("Bhuel, cad is féidir liom cabhrú leat?", language="ga") == (False, None)
+    assert _is_ignorable_silent_transcript("Diolch yn fawr", language="cy") == (False, None)
+    assert _is_ignorable_silent_transcript("Thanks for watching!", language="es") == (False, None)
+    assert _is_ignorable_silent_transcript("er", language="de") == (False, None)
+    assert _is_ignorable_silent_transcript("uh", language="ja") == (False, None)
 
     # Non-Latin-script-only hallucination rejected when pinned to English, allowed for auto/native language.
     assert _is_ignorable_silent_transcript("ご視聴ありがとうございました", language="en") == (True, "non_latin_script")
@@ -491,7 +505,8 @@ async def test_at1_silent_phantom_and_filler_transcripts_never_trigger_turns_cha
 
 async def test_at1_hangup_pauses_unfinished_work_and_durable_platter_survives_call_end(fast_voice_http):
     client, manager, socket, service = fast_voice_http
-    service.dispatch = AsyncMock(return_value={"accepted": True, "result": {"state": "requested"}})
+    assert "pauses unfinished work" in ACTION_DEFINITIONS["call.end"][0].lower() or "pause unfinished work" in ACTION_DEFINITIONS["call.end"][0].lower()
+    service.dispatch = AsyncMock(return_value={"accepted": True, "result": {"state": "paused", "completed": True}})
     resp = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
     assert resp.status == 200
     call_id = (await resp.json())["id"]
@@ -524,6 +539,7 @@ async def test_at1_hangup_pauses_unfinished_work_and_durable_platter_survives_ca
     assert end_body["closed"] is True
     assert end_body["workPaused"] is True
     assert end_body["workContinues"] is False
+    assert end_body["pauseStatus"] == "paused"
     assert call.closed is True and socket.closed is True
     service.dispatch.assert_awaited_once_with(
         "conversation.pause",
@@ -532,13 +548,15 @@ async def test_at1_hangup_pauses_unfinished_work_and_durable_platter_survives_ca
         command_id=f"voice-hangup-pause:{call_id}:gen-active-1",
     )
 
-    # Hangup-pause notice is surfaced as a persistent ink.upsert callout platter (not 6s ink.status).
+    # Hangup-pause notice uses dedicated voice-pause-* ID (never overwriting voice-reply-*).
     pause_upserts = [args for action, args in service.ink_overlay.calls if action == "ink.upsert"]
     assert len(pause_upserts) == 1
+    assert pause_upserts[0]["id"] == "voice-pause-main"
     assert "Paused — call ended." in pause_upserts[0]["kind"]["text"]
     jsonschema_validate(pause_upserts[0], INK_DEFINITIONS["ink.upsert"][1])
 
-    # When the in-flight Silent reply completes AFTER call end, its durable platter STILL lands on screen.
+    # When the in-flight Silent reply completes AFTER call end, its durable platter STILL lands on screen
+    # under voice-reply-main, preserving the separate pause platter.
     service.result.set()
     if call.tasks:
         await asyncio.gather(*list(call.tasks))
@@ -548,8 +566,85 @@ async def test_at1_hangup_pauses_unfinished_work_and_durable_platter_survives_ca
     final_platter = all_upserts[-1]
     assert final_platter["id"] == "voice-reply-main"
     assert final_platter["kind"] == {"type": "callout", "text": "Verified work result"}
+    assert final_platter["bounds"]["y"] < pause_upserts[0]["bounds"]["y"]
     jsonschema_validate(final_platter, INK_DEFINITIONS["ink.upsert"][1])
     assert not any(action == "ink.status" for action, _ in service.ink_overlay.calls)
+
+
+@pytest.mark.parametrize(
+    "dispatch_outcome,expected_status,expected_paused,expected_continues,expected_title",
+    [
+        ({"accepted": True, "result": {"state": "requested", "completed": False}}, "requested", False, True, "Pause requested"),
+        ({"accepted": True, "result": {"state": "pausing", "completed": False}}, "requested", False, True, "Pause requested"),
+        ({"accepted": True, "result": {"state": "unknown", "completed": False}}, "unknown", False, True, "Pause unconfirmed"),
+        (RuntimeError("pause transport down"), "failed", False, True, "Pause unconfirmed"),
+    ],
+)
+async def test_at1_hangup_pause_reports_truthful_non_paused_states(
+    fast_voice_http, dispatch_outcome, expected_status, expected_paused, expected_continues, expected_title
+):
+    client, manager, _, service = fast_voice_http
+    if isinstance(dispatch_outcome, BaseException):
+        service.dispatch = AsyncMock(side_effect=dispatch_outcome)
+    else:
+        service.dispatch = AsyncMock(return_value=dispatch_outcome)
+    resp = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp.status == 200
+    call_id = (await resp.json())["id"]
+    service.state["sessions"][0].update(
+        status="working",
+        interruptionRevision=3,
+        collaborationGeneration={"id": "gen-unconfirmed", "interruptionRevision": 3},
+    )
+
+    end_resp = await client.post("/api/voice/end", json={"id": call_id})
+    assert end_resp.status == 200
+    end_body = await end_resp.json()
+    assert end_body["pauseStatus"] == expected_status
+    assert end_body["workPaused"] is expected_paused
+    assert end_body["workContinues"] is expected_continues
+
+    upserts = [args for action, args in service.ink_overlay.calls if action == "ink.upsert"]
+    assert len(upserts) == 1
+    assert upserts[0]["id"] == "voice-pause-main"
+    assert expected_title in upserts[0]["kind"]["text"]
+    assert "Paused — call ended." not in upserts[0]["kind"]["text"]
+
+
+async def test_at1_hangup_dispatches_pause_immediately_before_slow_network_close(fast_voice_http):
+    client, manager, _, service = fast_voice_http
+    pause_dispatched = asyncio.Event()
+    hangup_saw_pause = False
+
+    async def pause_dispatch(action, args, **kwargs):
+        pause_dispatched.set()
+        return {"accepted": True, "result": {"state": "paused", "completed": True}}
+
+    service.dispatch = pause_dispatch
+    resp = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp.status == 200
+    call_id = (await resp.json())["id"]
+    service.state["sessions"][0].update(
+        status="working",
+        interruptionRevision=1,
+        collaborationGeneration={"id": "gen-immediate", "interruptionRevision": 1},
+    )
+
+    async def slow_hangup(method, path, **kwargs):
+        nonlocal hangup_saw_pause
+        # Proves conversation.pause runs BEFORE /hangup completes (never waits on network teardown).
+        await asyncio.wait_for(pause_dispatched.wait(), timeout=1.0)
+        hangup_saw_pause = True
+        return ({}, "", {})
+
+    manager.request = slow_hangup
+    end_resp = await client.post("/api/voice/end", json={"id": call_id})
+    assert end_resp.status == 200
+    body = await end_resp.json()
+    assert hangup_saw_pause is True
+    assert body["pauseStatus"] == "paused"
+    assert body["workPaused"] is True
+    assert body["workContinues"] is False
 
 
 def test_at2_match_reflex_top_bottom_and_correction_prefixes():
@@ -599,16 +694,23 @@ async def test_at2_mid_flight_spoken_correction_cancels_inflight_scroll_and_surf
         service.computers.calls.append((action, args, origin, caller, command_id))
         if action == "computers.targets":
             return {"accepted": True, "result": {"targets": [{"kind": "browser", "target": active_tab}]}}
-        params = (args.get("arguments") or {}).get("params") or {}
-        delta_y = (params.get("params") or {}).get("delta_y", 0)
-        if delta_y < 0:
+        reach_args = args.get("arguments") or {}
+        if reach_args.get("method") == "desktop.displays":
+            return {"accepted": True, "result": {"content": [{"type": "text", "text": json.dumps([
+                {"display_id": 1, "frame": {"x": 0, "y": 0, "width": 1728, "height": 1117}, "is_main": True},
+            ])}]}}
+        params = reach_args.get("params") or {}
+        expr = (params.get("params") or {}).get("expression", "")
+        if "top: 0" in expr:
             first_scroll_started.set()
             try:
                 await asyncio.sleep(10)
             except asyncio.CancelledError:
                 first_scroll_cancelled = True
                 raise
-        return {"accepted": True, "result": {"content": [{"type": "text", "text": json.dumps({"result": {"status": "completed"}})}]}}
+        return {"accepted": True, "result": {"content": [{"type": "text", "text": json.dumps({
+            "result": {"status": "completed", "result": {"type": "object", "value": {"scrollY": 3200, "maxScrollY": 3200}}}
+        })}]}}
 
     service.computers.dispatch = scripted_dispatch
     resp = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
@@ -623,7 +725,7 @@ async def test_at2_mid_flight_spoken_correction_cancels_inflight_scroll_and_surf
     })
     await asyncio.wait_for(first_scroll_started.wait(), timeout=2.0)
 
-    # 2. Spoken mid-flight correction arrives -> cancels upward scroll and scrolls to bottom immediately.
+    # 2. Spoken mid-flight correction arrives -> cancels upward scroll and scrolls to bottom via verified eval.
     await call.handle({
         "type": "conversation.item.input_audio_transcription.completed",
         "item_id": "item-corr-2",
@@ -634,19 +736,91 @@ async def test_at2_mid_flight_spoken_correction_cancels_inflight_scroll_and_surf
 
     assert first_scroll_cancelled is True
     assert service.calls == []
-    scroll_deltas = [
-        ((c[1].get("arguments") or {}).get("params") or {}).get("params", {}).get("delta_y")
+    eval_calls = [
+        (c[1].get("arguments") or {}).get("params") or {}
         for c in service.computers.calls
-        if c[0] == "computers.call"
+        if c[0] == "computers.call" and (c[1].get("arguments") or {}).get("method") == "browser.action"
     ]
-    assert scroll_deltas == [-2400, 2400]
+    assert len(eval_calls) == 2
+    assert all(p["action"] == "eval" for p in eval_calls)
+    assert "top: 0" in eval_calls[0]["params"]["expression"]
+    assert "top: max" in eval_calls[1]["params"]["expression"]
 
-    # Durable platter confirms the correction.
+    # Durable platter confirms the verified correction and anchors to real display geometry.
     upserts = [args for action, args in service.ink_overlay.calls if action == "ink.upsert"]
     assert len(upserts) == 1
+    assert upserts[0]["id"] == "voice-reply-main"
+    assert upserts[0]["anchor"] == {"type": "display", "displayID": 1}
     assert "Correction received" in upserts[0]["kind"]["text"]
-    assert "Scrolled to the bottom." in upserts[0]["kind"]["text"]
+    assert "Scrolled to bottom." in upserts[0]["kind"]["text"]
     jsonschema_validate(upserts[0], INK_DEFINITIONS["ink.upsert"][1])
+
+    # Cancelled reflex recorded a terminal voice.copilot reflex_cancelled timing mark.
+    cancelled_ops = [
+        t["operation"] for t in service.performance_diagnostics.runtime_timings
+        if t["kind"] == "voice.copilot" and t["operation"] == "reflex_cancelled"
+    ]
+    assert len(cancelled_ops) == 1
+
+
+async def test_at2_browser_edge_scroll_unverified_and_desktop_edge_scroll_truthful(fast_voice_http):
+    client, manager, _, service = fast_voice_http
+    active_tab = {
+        "kind": "browser", "route": "browser_extension", "profile_id": "p1",
+        "connection_id": "c1", "tab_id": 66, "window_id": 11, "active": True, "last_accessed": 500.0,
+    }
+    # Browser eval reports scrollY did NOT reach bottom (e.g. inner scrollable container).
+    service.computers.responses = [
+        {"accepted": True, "result": {"targets": [{"kind": "browser", "target": active_tab}]}},
+        {"accepted": True, "result": {"content": [{"type": "text", "text": json.dumps({
+            "result": {"status": "completed", "result": {"scrollY": 400, "maxScrollY": 2500}}
+        })}]}},
+    ]
+    resp = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp.status == 200
+    call = manager.call
+
+    await call.handle({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item-unverified-bottom",
+        "transcript": "Scroll all the way to the bottom",
+    })
+    if call.tasks:
+        await asyncio.gather(*list(call.tasks))
+
+    reflex_msgs = [m for m in service.state["sessions"][0]["messages"] if m.get("source") == "voice_reflex"]
+    assert len(reflex_msgs) == 1
+    assert reflex_msgs[0]["text"] == "Scrolled toward bottom."
+    assert reflex_msgs[0]["voiceReflex"]["outcome"] == "unverified"
+
+    # Desktop target (no browser tabs, foreground native window): sends Cmd+Up and truthfully reports "Sent scroll to top."
+    reset_session_reflex_state("main")
+    service.computers.calls.clear()
+    service.computers.responses = [
+        {"accepted": True, "result": {"targets": []}},
+        {"accepted": True, "result": {"content": [{"type": "text", "text": json.dumps({
+            "available": True,
+            "target": {"kind": "window", "id": "win-notes-1", "title": "Notes", "app": "Notes"},
+        })}]}},
+        {"accepted": True, "result": {"content": [{"type": "text", "text": json.dumps({"result": {"status": "completed"}})}]}},
+    ]
+    await call.handle({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item-desktop-top",
+        "transcript": "Scroll all the way to the top",
+    })
+    if call.tasks:
+        await asyncio.gather(*list(call.tasks))
+
+    desktop_call = next(
+        (c[1]["arguments"] for c in service.computers.calls if c[0] == "computers.call" and c[1]["arguments"]["method"] == "desktop.action")
+    )
+    assert desktop_call["params"]["action"] == "keys"
+    assert desktop_call["params"]["params"] == {"keys": "cmd+up"}
+    assert desktop_call["params"]["target"] == "win-notes-1"
+    reflex_msgs = [m for m in service.state["sessions"][0]["messages"] if m.get("source") == "voice_reflex"]
+    assert reflex_msgs[-1]["text"] == "Sent scroll to top."
+    assert reflex_msgs[-1]["voiceReflex"]["outcome"] == "sent"
 
 
 async def test_at2_correction_reflex_runs_immediately_while_amplifier_turn_is_working(fast_voice_http):
@@ -663,7 +837,9 @@ async def test_at2_correction_reflex_runs_immediately_while_amplifier_turn_is_wo
     }
     service.computers.responses = [
         {"accepted": True, "result": {"targets": [{"kind": "browser", "target": active_tab}]}},
-        {"accepted": True, "result": {"content": [{"type": "text", "text": json.dumps({"result": {"status": "completed"}})}]}},
+        {"accepted": True, "result": {"content": [{"type": "text", "text": json.dumps({
+            "result": {"status": "completed", "result": {"scrollY": 1800, "maxScrollY": 1800}}
+        })}]}},
     ]
     service.state["sessions"][0]["status"] = "working"
 
@@ -680,8 +856,142 @@ async def test_at2_correction_reflex_runs_immediately_while_amplifier_turn_is_wo
         await asyncio.gather(*list(call.tasks))
 
     assert service.calls == []
-    scroll_call = service.computers.calls[-1][1]["arguments"]["params"]
-    assert scroll_call["action"] == "scroll"
-    assert scroll_call["params"]["delta_y"] == 2400
+    browser_calls = [
+        c[1]["arguments"]["params"]
+        for c in service.computers.calls
+        if c[0] == "computers.call" and c[1]["arguments"]["method"] == "browser.action"
+    ]
+    assert len(browser_calls) == 1
+    assert browser_calls[0]["action"] == "eval"
+    assert "window.scrollTo" in browser_calls[0]["params"]["expression"]
     upserts = [args for action, args in service.ink_overlay.calls if action == "ink.upsert"]
     assert len(upserts) == 1 and "Correction received" in upserts[0]["kind"]["text"]
+
+
+async def test_overlapping_reflexes_all_cancel_and_pre_mutation_fence_blocks_stale_ink_clear(fast_voice_http):
+    client, manager, _, service = fast_voice_http
+    active_tab = {
+        "kind": "browser", "route": "browser_extension", "profile_id": "p1",
+        "connection_id": "c1", "tab_id": 44, "window_id": 9, "active": True, "last_accessed": 500.0,
+    }
+    started = [asyncio.Event(), asyncio.Event()]
+    cancelled = [False, False]
+    call_idx = 0
+
+    async def overlapping_dispatch(action, args, origin, caller=None, command_id=None):
+        nonlocal call_idx
+        service.computers.calls.append((action, args, origin, caller, command_id))
+        if action == "computers.targets":
+            return {"accepted": True, "result": {"targets": [{"kind": "browser", "target": active_tab}]}}
+        if (args.get("arguments") or {}).get("method") == "desktop.displays":
+            return {"accepted": True, "result": {"content": [{"type": "text", "text": "[]"}]}}
+        idx = call_idx
+        call_idx += 1
+        if idx < 2:
+            started[idx].set()
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                cancelled[idx] = True
+                raise
+        return {"accepted": True, "result": {"content": [{"type": "text", "text": json.dumps({"result": {"status": "completed"}})}]}}
+
+    service.computers.dispatch = overlapping_dispatch
+    resp = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp.status == 200
+    call = manager.call
+
+    # Launch two overlapping reflexes simultaneously.
+    await call.handle({"type": "conversation.item.input_audio_transcription.completed", "item_id": "ov-1", "transcript": "Scroll down"})
+    await asyncio.wait_for(started[0].wait(), timeout=2.0)
+    await call.handle({"type": "conversation.item.input_audio_transcription.completed", "item_id": "ov-2", "transcript": "Scroll up"})
+    await asyncio.wait_for(started[1].wait(), timeout=2.0)
+    assert len(call._active_reflex_tasks) == 2
+
+    # Correction cancels ALL overlapping reflex tasks (both ov-1 and ov-2).
+    await call.handle({"type": "conversation.item.input_audio_transcription.completed", "item_id": "ov-3", "transcript": "Actually, no, go back"})
+    if call.tasks:
+        await asyncio.gather(*list(call.tasks))
+
+    assert cancelled == [True, True]
+    cancelled_timings = [
+        t for t in service.performance_diagnostics.runtime_timings
+        if t["kind"] == "voice.copilot" and t["operation"] == "reflex_cancelled"
+    ]
+    assert len(cancelled_timings) == 2
+
+    # Pre-mutation stale fence: if cancel_check is True before ink.clear, ink.clear NEVER runs.
+    from amplifier_web.voice_reflex import try_execute_reflex
+
+    service.ink_overlay.calls.clear()
+    stale = {"flag": False}
+    orig_admit = service.db
+
+    class BumpOnSelect:
+        def execute(self, sql, params=()):
+            if "INSERT INTO commands" in sql:
+                stale["flag"] = True
+            return orig_admit.execute(sql, params)
+
+        def commit(self):
+            return orig_admit.commit()
+
+    service.db = BumpOnSelect()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await try_execute_reflex(
+                service, "main", "Clear ink",
+                command_id="voice:stale-ink-clear",
+                cancel_check=lambda: stale["flag"],
+            )
+    finally:
+        service.db = orig_admit
+
+    assert not any(action == "ink.clear" for action, _ in service.ink_overlay.calls)
+    row = service.db.execute("SELECT receipt FROM commands WHERE id=?", ("voice:stale-ink-clear",)).fetchone()
+    assert row is not None and json.loads(row[0])["outcome"] == "cancelled"
+
+
+async def test_silent_platter_resolves_real_multi_display_geometry_and_keeps_pause_separate(fast_voice_http):
+    client, manager, _, service = fast_voice_http
+    displays = [
+        {"display_id": 1, "frame": {"x": 0, "y": 0, "width": 1728, "height": 1117}, "is_main": True},
+        {"display_id": 2, "frame": {"x": 1728, "y": 0, "width": 2560, "height": 1440}, "is_main": False},
+    ]
+    fg = {
+        "available": True,
+        "target": {"kind": "window", "id": "win-ext", "title": "Safari"},
+        "geometry": {"x": 1900, "y": 100, "width": 1200, "height": 900},
+    }
+
+    async def display_dispatch(action, args, origin, caller=None, command_id=None):
+        service.computers.calls.append((action, args, origin, caller, command_id))
+        method = (args.get("arguments") or {}).get("method")
+        if method == "desktop.displays":
+            return {"accepted": True, "result": {"content": [{"type": "text", "text": json.dumps(displays)}]}}
+        if method == "desktop.foreground":
+            return {"accepted": True, "result": {"content": [{"type": "text", "text": json.dumps(fg)}]}}
+        return {"accepted": True, "result": {"content": [{"type": "text", "text": "{}"}]}}
+
+    service.computers.dispatch = display_dispatch
+    resp = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp.status == 200
+    call = manager.call
+
+    await call._surface_silent_platter("Best listing: Atlanta $11,975", level="info")
+    await call._surface_silent_platter("Paused — call ended.", level="attention", title="Paused", platter_id="voice-pause-main")
+
+    upserts = [args for action, args in service.ink_overlay.calls if action == "ink.upsert"]
+    assert len(upserts) == 2
+    reply_platter, pause_platter = upserts[0], upserts[1]
+    assert reply_platter["id"] == "voice-reply-main"
+    assert pause_platter["id"] == "voice-pause-main"
+    # Anchored to active secondary display 2 (x origin 1728, width 2560 -> right margin at 1728 + 2560 - 380 - 24 = 3884).
+    assert reply_platter["anchor"] == {"type": "display", "displayID": 2}
+    assert pause_platter["anchor"] == {"type": "display", "displayID": 2}
+    assert reply_platter["bounds"]["x"] == 1728.0 + 2560.0 - 380.0 - 24.0
+    assert pause_platter["bounds"]["x"] == reply_platter["bounds"]["x"]
+    # Pause platter is offset cleanly below reply platter so both remain simultaneously visible.
+    assert pause_platter["bounds"]["y"] >= reply_platter["bounds"]["y"] + reply_platter["bounds"]["height"]
+    jsonschema_validate(reply_platter, INK_DEFINITIONS["ink.upsert"][1])
+    jsonschema_validate(pause_platter, INK_DEFINITIONS["ink.upsert"][1])

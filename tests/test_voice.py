@@ -151,7 +151,7 @@ async def test_end_call_pauses_unfinished_work_and_stops_listening():
         interruptionRevision=2,
         collaborationGeneration={'id': 'gen-live-1', 'interruptionRevision': 2},
     )
-    service.dispatch = AsyncMock(return_value={'accepted': True})
+    service.dispatch = AsyncMock(return_value={'accepted': True, 'result': {'state': 'paused', 'completed': True}})
     call = VoiceCall(VoiceService(service), 'main')
     call.id, call.socket = 'live_1', socket
     await call.record('user', 'Review my code', 'u1')
@@ -167,7 +167,7 @@ async def test_end_call_pauses_unfinished_work_and_stops_listening():
         origin='ui',
         command_id='voice-hangup-pause:live_1:gen-live-1',
     )
-    assert result['workPaused'] is True and result['workContinues'] is False
+    assert result['workPaused'] is True and result['workContinues'] is False and result['pauseStatus'] == 'paused'
     assert not task.cancelled() and not task.done()
     service.result.set()
     await task
