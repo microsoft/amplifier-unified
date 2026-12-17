@@ -458,7 +458,10 @@
             "dictation",
             "microphone",
             "speech",
-            "voice model"
+            "voice model",
+            "voice replies",
+            "silent",
+            "spoken"
           ],
           "sections": [
             {
@@ -509,6 +512,22 @@
                     "Open mic",
                     "Push-to-talk",
                     "hold to talk"
+                  ],
+                  "readActions": [
+                    "voice.configuration"
+                  ],
+                  "writeActions": [
+                    "voice.configure"
+                  ]
+                },
+                {
+                  "label": "Voice replies",
+                  "keywords": [
+                    "Spoken",
+                    "Silent",
+                    "talk back",
+                    "mute speaker",
+                    "on-screen text"
                   ],
                   "readActions": [
                     "voice.configuration"
