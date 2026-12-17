@@ -14,6 +14,8 @@ import re
 import stat
 
 FIELD = "executionSuspension"
+FILENAME = "execution-suspension.json"
+LEGACY_FILENAME = "control-state.json"
 STATES = {"requested", "checkpointed", "paused", "claimed", "cancelled", "completed"}
 RETAINED = {"requested", "checkpointed", "paused", "claimed"}
 MAX_BYTES = 32 * 1024 * 1024  # The existing private control-state read bound.
@@ -31,11 +33,16 @@ def digest(value):
 
 def path(home, identity):
     from .session_files import validate_id
-    return Path(home) / "sessions" / validate_id(identity) / "control-state.json"
+    return Path(home) / "sessions" / validate_id(identity) / FILENAME
+
+
+def legacy_path(home, identity):
+    from .session_files import validate_id
+    return Path(home) / "sessions" / validate_id(identity) / LEGACY_FILENAME
 
 
 def controls(home, identity):
-    target = path(home, identity)
+    target = legacy_path(home, identity)
     raw = stable_bytes(target, missing=True)
     if raw is None:
         return {}
@@ -164,6 +171,11 @@ def generation_id(record):
 
 
 def read(home, identity):
+    """Read authoritative execution suspension (dedicated file first, legacy fallback only if absent)."""
+    target = path(home, identity)
+    raw = stable_bytes(target, missing=True)
+    if raw is not None:
+        return validate(decode_controls(raw).get(FIELD), identity)
     return validate(controls(home, identity).get(FIELD), identity)
 
 
@@ -259,11 +271,23 @@ def verify_packaged_runtime(home, binding, *, load=None, identity=None):
     return runtime
 
 
+def _suspension_files(home):
+    """Yield one authoritative suspension file per session (dedicated file wins over legacy)."""
+    sessions_root = Path(home) / "sessions"
+    seen = set()
+    for target in sessions_root.glob(f"*/{FILENAME}"):
+        seen.add(target.parent.name)
+        yield target
+    for target in sessions_root.glob(f"*/{LEGACY_FILENAME}"):
+        if target.parent.name not in seen:
+            yield target
+
+
 def packaged_references(home):
-    """The existing control-state owner retains packages after a process exits."""
+    """Dedicated execution-suspension.json (or legacy control-state.json) retains packages after exit."""
     result = set()
     size = 0
-    for count, target in enumerate((Path(home) / "sessions").glob("*/control-state.json"), 1):
+    for count, target in enumerate(_suspension_files(home), 1):
         if count > 128000:
             raise ValueError("Saved runtime reference inspection reached its limit")
         raw = stable_bytes(target)
@@ -290,7 +314,7 @@ def require_package_unused(home, folder):
 def generation_references(home):
     """Cleanup-only read of durable owner references; PID exit cannot discard them."""
     result = set()
-    for target in (Path(home) / "sessions").glob("*/control-state.json"):
+    for target in _suspension_files(home):
         saved = read(home, target.parent.name)
         if retained(saved):
             binding = saved["runtime"]
@@ -308,17 +332,26 @@ def generation_references(home):
 
 
 def save(home, identity, record, check):
-    """One synchronous private-file replacement under the native writer."""
+    """Write dedicated execution-suspension.json and neutralize any legacy control-state field."""
     from .host.config import write_private
     validate(record, identity)
     check()
-    saved = controls(home, identity)
-    saved[FIELD] = exact(record)
-    encoded = json.dumps(saved, ensure_ascii=False, allow_nan=False)
+    encoded = json.dumps({FIELD: exact(record)}, ensure_ascii=False, allow_nan=False)
     if len(encoded.encode()) > MAX_BYTES:
         raise ValueError("Saved execution exceeds the private control-state bound")
     check()
     write_private(path(home, identity), encoded)
+    # Neutralize legacy control-state.json['executionSuspension'] after the
+    # dedicated file is durably written so an older binary or corrupt read can
+    # never resurrect a settled/cancelled frame.
+    legacy = legacy_path(home, identity)
+    legacy_raw = stable_bytes(legacy, missing=True)
+    if legacy_raw is not None:
+        legacy_data = decode_controls(legacy_raw)
+        if FIELD in legacy_data:
+            legacy_data.pop(FIELD, None)
+            check()
+            write_private(legacy, json.dumps(legacy_data, ensure_ascii=False, allow_nan=False))
 
 
 def child_workspace(record):

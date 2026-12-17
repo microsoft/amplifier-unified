@@ -314,8 +314,10 @@ def references(home, workspaces, paths):
         folded = os.path.normcase(value)
         protected.update(path for path in paths if os.path.normcase(path) in folded)
     def inspect(path, text):
-        if path.name == 'control-state.json':
-            from .execution_suspension import FIELD, decode_controls, validate, retained, packaged_folder
+        if path.name in {'execution-suspension.json', 'control-state.json'}:
+            from .execution_suspension import FIELD, FILENAME, decode_controls, validate, retained, packaged_folder
+            if path.name == 'control-state.json' and (path.parent / FILENAME).exists():
+                return  # Dedicated execution-suspension.json is the single authority for this session.
             saved = validate(decode_controls(text).get(FIELD), path.parent.name)
             if retained(saved):
                 binding = saved['runtime']

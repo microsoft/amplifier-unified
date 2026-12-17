@@ -104,6 +104,7 @@ def reference_snapshot(home, workspaces, *, process_text=None, on_text=None, inc
         if include_effective:
             file(session / 'effective-configuration.json')
         if include_execution:
+            file(session / 'execution-suspension.json')
             file(session / 'control-state.json')
     updates = home / 'updates'
     file(updates / 'active.json')
@@ -139,7 +140,7 @@ def reference_snapshot(home, workspaces, *, process_text=None, on_text=None, inc
         size = path.stat().st_size
         if size > REFERENCE_FILE_BYTES:
             raise ValueError('Runtime reference file exceeds its inspection limit')
-        if include_execution and path.name == 'control-state.json':
+        if include_execution and path.name in {'control-state.json', 'execution-suspension.json'}:
             from .execution_suspension import stable_bytes
             raw = stable_bytes(path)
         else:
