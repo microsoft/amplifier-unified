@@ -158,15 +158,21 @@ def test_cold_workers_browser_overlay_and_json_export_parity(tmp_path: Path, sql
         assert exported["exportAvailability"] == {"status": "complete", "unavailableFields": []}
         assert len(exported["workers"]) == 10
 
+        # Dropped/unreadable SQLite worker table (while meta row still exists!) must
+        # hit sqlite3.OperationalError and return a clean partial export.
+        sid_drop = "sess-proj-drop"
+        ref_drop = worker_store.sync_workers(app.db, sid_drop, workers)
+        app.db.commit()
+        cold_drop = ColdRecord({"id": sid_drop, "title": "Drop", "messages": [], MARKER: {"workers": ref_drop}}, app.db)
+
         worker_store.delete_session(app.db, sid)
         app.db.commit()
         partial = work_diagnostics.export_session(app, cold_row)
         assert partial["exportAvailability"]["status"] == "partial"
         assert "workers" in partial["exportAvailability"]["unavailableFields"]
 
-        # Dropped/unreadable SQLite worker table also returns partial instead of OperationalError.
         app.db.execute("DROP TABLE session_worker_rows")
-        partial_sql = work_diagnostics.export_session(app, cold_row)
+        partial_sql = work_diagnostics.export_session(app, cold_drop)
         assert partial_sql["exportAvailability"]["status"] == "partial"
         assert "workers" in partial_sql["exportAvailability"]["unavailableFields"]
     finally:
@@ -174,10 +180,15 @@ def test_cold_workers_browser_overlay_and_json_export_parity(tmp_path: Path, sql
 
 
 def test_cold_workers_malformed_entries_safe_in_browser_projection(tmp_path: Path, sqlite_workers_enabled):
+    from amplifier_web import browser_workers, execution
     app = AppService(tmp_path / "state", workspace=tmp_path, runtime=Runtime())
     try:
         sid = "sess-malformed"
-        malformed = [None, {"id": "w-list", "status": ["unhashable"]}, _make_worker(0, status="completed")]
+        malformed = [
+            None,
+            {"id": "w-list", "runtimeOwnerId": "own-1", "status": ["unhashable"]},
+            _make_worker(0, status="completed"),
+        ]
         ref = worker_store.sync_workers(app.db, sid, malformed)
         app.db.commit()
         cold_row = ColdRecord({"id": sid, "title": "Malformed", "messages": [], MARKER: {"workers": ref}}, app.db)
@@ -185,6 +196,8 @@ def test_cold_workers_malformed_entries_safe_in_browser_projection(tmp_path: Pat
                         "workProjection": {"status": "loading", "current": False}}
         proj = browser_detail.project(cold_row, work_overlay=work_overlay)
         assert proj["workerSummary"]["total"] == 3
+        browser_workers.recovery_workers(cold_row, [{"observation": {"source": "local-job-recovery", "call_id": "c-1"}}])
+        execution._pause_owned_workers(cold_row, "own-1")
     finally:
         app.db.close()
 

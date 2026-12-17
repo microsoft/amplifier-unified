@@ -43,6 +43,8 @@ def recovery_workers(session, messages):
         return
     found = {}
     for row in session.get('workers', []):
+        if not isinstance(row, dict):
+            continue
         for call in (row.get('callId'), row.get('toolCallId')):
             if call in calls and call not in found:
                 found[call] = {key: row[key] for key in ('id', 'sessionId', 'name', 'agent', 'kind') if key in row}
