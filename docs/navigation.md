@@ -495,15 +495,24 @@ Agents use the same `shell.view.update` and `shell.command` paths as the UI:
 - The shared chat filters (`view.navAge` — `24h`, `7d`, `14d`, `30d`, `90d`,
   `all`, default `7d`; `view.navShowAgentCreated` — default `false`, shown as
   **Hide agent-created chats**; and `view.navHidePinned` — default `false`,
-  shown as **Hide pinned chats**) apply to **Recent chats**, **Home**, and
-  **Workspace Home** before counting or paging, with a one-click **Show all**
-  reset inside the filter tray. Saved/API `1y` retains its year meaning for
-  existing clients and custom modules; the bundled control shows that current
-  value until an explicit six-stop choice. Pinned chats do not bypass the age
-  cutoff in Recent/Home (while remaining visible in Pinned); unknown activity
-  dates appear under All. Search chats ignores the Recent date window and
-  Hide-pinned toggle while honoring Hide agent-created. Folder registrations
-  and Sidebar Activity remain unfiltered by these toggles.
+  shown as **Hide pinned chats**) apply globally to **Recent chats**, **Home**,
+  and **Workspace Home** before counting or paging, with a one-click **Show all**
+  reset inside the filter tray. Workspace counts, **All workspaces** cards, and
+  sidebar workspace badges honor `navAge` and `navShowAgentCreated` while always
+  counting non-archived pinned chats (ignoring `navHidePinned` and keeping
+  archived chats excluded). **All workspaces** (`view.navWorkspaceFilters`),
+  **Home** (`view.workHomeFilters`), and individual **Workspace** views
+  (`view.workWorkspaceChats.filters`) all inherit the global filter settings by
+  default; adjusting filters in any of those views updates the global settings
+  unless the user explicitly opts into a local override (**Only this view**),
+  with a **Use global** reset to return to global inheritance. Saved/API `1y` retains
+  its year meaning for existing clients and custom modules; the bundled control
+  shows that current value until an explicit six-stop choice. Pinned chats do
+  not bypass the age cutoff in Recent/Home (while remaining visible in Pinned
+  and counted in workspace summaries); unknown activity dates appear under All.
+  Search chats ignores the Recent date window and Hide-pinned toggle while
+  honoring Hide agent-created. Folder registrations remain navigable at zero
+  chats, and Sidebar Activity remains unfiltered by these toggles.
   This does not filter transcript messages, Work tasks, Files, notifications,
   or change the selected chat, draft, read state, or runtime.
   Reload imports the former builtin list's age once (current list first, then

@@ -115,7 +115,15 @@ def test_recent_age_filters_shortcuts_not_other_pages_or_workspace_aggregates(tm
     expected_workspaces = workspace_navigation._index(state)
     aggregates = workspace_counts(directory, dormant)
     assert workspace_navigation._index(dormant, aggregates=aggregates) == expected_workspaces
-    assert sum(row['chatCount'] for row in aggregates.values()) == chats(directory, dormant)['total']
+    # Workspace aggregates honor navAge while still counting non-archived pinned chats.
+    expected_ws_total = sum(
+        1 for row in state['sessions']
+        if row.get('sessionKind') == 'root'
+        and row.get('workspaceId') != 'gone'
+        and row['id'] not in state.get('conversationOrganization', {}).get('archived', {})
+        and (row['id'] in state.get('pinnedSessionIds', []) or row['navigationActivityAt'] >= now - 86400)
+    )
+    assert sum(row['chatCount'] for row in aggregates.values()) == expected_ws_total
     state['pinnedSessionIds'] = []
     dormant['pinnedSessionIds'] = []
     assert chats(directory, dormant, section=section)['total'] == actual['total']

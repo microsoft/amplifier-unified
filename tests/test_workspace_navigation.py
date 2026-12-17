@@ -25,7 +25,7 @@ def browse(value, **patch):
     return snapshot(value)
 
 
-def test_new_workspace_recency_survives_discovery_with_pin_placement_and_age_independence():
+def test_new_workspace_recency_survives_discovery_with_pin_placement_and_age_filtering():
     value = state([workspace(str(i), '/work/' + str(i)) for i in range(8)],
                   [chat('c' + str(i), str(i), recentActivityAt=100 + i) for i in range(7)])
     value['workspaces'][7]['createdAt'] = 1000
@@ -33,11 +33,15 @@ def test_new_workspace_recency_survives_discovery_with_pin_placement_and_age_ind
     value['view'] = {'navWorkspaceMode': 'recent', 'navAge': '24h'}
     rows = snapshot(value)['rows']
     assert rows[0]['workspaceId'] == '7'
-    assert rows[-1]['chatCount'] == 1  # age never filters aggregates
+    assert rows[-1]['chatCount'] == 0  # old unpinned chats are excluded by navAge
     value['sessions'].append(chat('old-cli-chat', '7', recentActivityAt=1))
     discovered = snapshot(value)['rows'][0]
     assert discovered['workspaceId'] == '7'
-    assert discovered['chatCount'] == 1 and discovered['recentActivityAt'] == 1000
+    assert discovered['chatCount'] == 0 and discovered['recentActivityAt'] == 1000
+    value['view']['navAge'] = 'all'
+    discovered_all = snapshot(value)['rows'][0]
+    assert discovered_all['workspaceId'] == '7'
+    assert discovered_all['chatCount'] == 1 and discovered_all['recentActivityAt'] == 1000
     assert [row['workspaceId'] for row in snapshot(value, pin_first=True)['rows'][:6]] == ['0', '1', '7', '6', '5', '4']
     assert not any(row['pinned'] for row in snapshot(value, exclude_pinned=True)['rows'] if 'pinned' in row)
 
@@ -475,7 +479,8 @@ def test_workspace_cache_keys_cover_whole_pin_vector_including_unavailable_and_o
     value['pinnedWorkspaceIds'] = ['110', '109', '108']
     projections = StateProjections()
     first = projections.workspaces(value)
-    index = projections.values[('workspace-index', 'active')]
+    index_key = ('workspace-index', 'active', 'all', False, None)
+    index = projections.values[index_key]
     key = projections.shell_key(value)
     chat_cache = object()
     projections.values[('chats', 'sentinel')] = chat_cache
@@ -487,7 +492,7 @@ def test_workspace_cache_keys_cover_whole_pin_vector_including_unavailable_and_o
     assert second is not first
     assert [row['workspaceId'] for row in second['rows']] == [row['workspaceId'] for row in first['rows']]
     assert projections.shell_key(value) != key
-    assert projections.values[('workspace-index', 'active')] is index
+    assert projections.values[index_key] is index
     assert projections.values[('chats', 'sentinel')] is chat_cache
     key = projections.shell_key(value)
     projections.invalidate(state=value, session_ids=set())

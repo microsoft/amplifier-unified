@@ -1,7 +1,7 @@
 """Bounded arrival views over the canonical chat catalog; no runtime hydration."""
 from .chat_navigation import DEFAULT_AGE
 
-WORK_QUERY_FIELDS = ('workHomeScope', 'workHomeQuery', 'workHomePages')
+WORK_QUERY_FIELDS = ('workHomeScope', 'workHomeQuery', 'workHomePages', 'workHomeFilters')
 BUNDLED_WORK_QUERY_FIELDS = ('workSurface', 'workWorkspaceId', 'workWorkspaceChats')
 SHARED_CHAT_FILTER_FIELDS = ('navAge', 'navShowAgentCreated', 'navHidePinned')
 STATUS_RESOURCES = {
@@ -9,6 +9,24 @@ STATUS_RESOURCES = {
     'workStatusWorking': 'working', 'workStatusIdle': 'idle',
     'workStatusWaiting': 'waiting', 'workStatusPaused': 'paused',
 }
+
+
+def work_home_filters(state):
+    """Resolve effective Home/Workspace chat filters, honoring local view overrides."""
+    from .chat_navigation import AGE_SECONDS
+    view = state.get('view', {})
+    raw = view.get('workHomeFilters')
+    local = raw if isinstance(raw, dict) and raw else None
+    age = local.get('navAge', view.get('navAge', DEFAULT_AGE)) if local else view.get('navAge', DEFAULT_AGE)
+    if age not in (*AGE_SECONDS, 'all'):
+        age = DEFAULT_AGE
+    show_agent_created = (local['navShowAgentCreated'] is True
+                          if local and 'navShowAgentCreated' in local
+                          else view.get('navShowAgentCreated') is True)
+    hide_pinned = (local['navHidePinned'] is True
+                   if local and 'navHidePinned' in local
+                   else view.get('navHidePinned') is True)
+    return age, show_agent_created, hide_pinned, local is not None
 
 
 def work_home_inputs(state, *, pinned_workspace_id=None, workspace_chats=False):
@@ -23,6 +41,7 @@ def work_home_inputs(state, *, pinned_workspace_id=None, workspace_chats=False):
         return ({**state, 'view': {'workHomeScope': workspace_id,
                                   'workHomeQuery': request.get('query'),
                                   'workHomePages': request.get('pages'),
+                                  'workHomeFilters': request.get('filters'),
                                   **shared}},
                 workspace_id)
     return state, pinned_workspace_id
@@ -73,9 +92,7 @@ def work_home(service, state, *, pinned_workspace_id=None):
     context = work_home_context(state, pinned_workspace_id=pinned_workspace_id)
     view = state.get('view', {})
     query = view.get('workHomeQuery') or ''
-    age = view.get('navAge', DEFAULT_AGE)
-    show_agent_created = view.get('navShowAgentCreated') is True
-    hide_pinned = view.get('navHidePinned') is True
+    age, show_agent_created, hide_pinned, local_filters = work_home_filters(state)
     pages = {status: status_page(service, state, context, status, query=query,
                                 index=(view.get('workHomePages') or {}).get(status, 0),
                                 age=age, show_agent_created=show_agent_created,
@@ -88,6 +105,7 @@ def work_home(service, state, *, pinned_workspace_id=None):
                                        age='all', show_agent_created=True, hide_pinned=False)['total']
     return {**context,
             'query': query, 'age': age, 'showAgentCreated': show_agent_created,
-            'hidePinned': hide_pinned, 'unfilteredTotal': unfiltered_total,
+            'hidePinned': hide_pinned, 'localFilters': local_filters,
+            'unfilteredTotal': unfiltered_total,
             'requestedPages': view.get('workHomePages') or {}, 'groups': pages,
             'items': [row for page in pages.values() for row in page['items']]}

@@ -508,7 +508,7 @@ class ShellModules:
         if instance['package'] in BUILTINS:
             from .chat_navigation import DEFAULT_AGE
             view['navAge'] = state.get('view', {}).get('navAge', DEFAULT_AGE)
-            for key, default in (('navShowAgentCreated', False), ('navHidePinned', False), ('navPinnedWorkspaceLocation', 'pinned')):
+            for key, default in (('navShowAgentCreated', False), ('navHidePinned', False), ('navPinnedWorkspaceLocation', 'pinned'), ('navWorkspaceFilters', None)):
                 view[key] = state.get('view', {}).get(key, view.get(key, default))
         view.setdefault('navWorkspaceMode', 'recent')
         scope = instance.get('scope', {})

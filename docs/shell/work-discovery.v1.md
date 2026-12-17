@@ -116,23 +116,33 @@ slider truthfully reads **1y** at an unticked position between 90d and All until
 the person explicitly chooses one of its six stops; keyboard arrows move to the
 adjacent 90d/All stop. Existing date-group boundaries and labels remain unchanged.
 
-The selected age applies to Home,
-workspace Chats, All chats/search, Recent, Status and workspace session counts
-before counting or paging. Age uses meaningful navigation activity, not selection,
-rename or intermediate tool progress. Finite ranges include the cutoff, exclude
-unknown/nonpositive dates, and retain pinned chats in their saved order. Pins
-still honor search, archive, status and workspace scope. Unknown dates remain
-discoverable under All. Grouping and age apply to the complete eligible catalog
-before bounded paging; the existing sort applies within each group. Changing
-either starts at the first page. Grouping remains local to the originating list;
-age is shared by that client's discovery views and survives reload without
-changing another client, canonical history, the selected conversation, draft,
-read/attention state or runtime. Folder registrations remain navigable with no
-matching chats. The former builtin list age is imported once on attach/reload.
-Home-style workspace Chats keeps its independent search, status filter, pages and
-reading position while honoring that same sidebar age. The workspace catalog
-query retains grouping support for its existing consumers; the bundled workspace
-tab no longer renders that list.
+The selected age and **Hide agent-created chats** filter apply globally to Home,
+workspace Chats, Recent, sidebar workspace badges, and All workspaces counts
+before counting or paging (Search honors Hide agent-created without applying the
+Recent date cutoff; Status remains unfiltered). Age uses meaningful navigation
+activity, not selection, rename or intermediate tool progress. Finite ranges
+include the cutoff and exclude unknown/nonpositive dates; non-archived pinned
+chats remain counted in workspace summaries regardless of age, agent-created, or
+Hide-pinned toggles, while archived chats remain excluded from active discovery
+and workspace summaries (still listable through the archive filter in chat
+search). Pins still honor search, archive, status and workspace scope. Unknown
+dates remain discoverable under All. Grouping and age apply to the complete
+eligible catalog before bounded paging; the existing sort applies within each
+group. Changing either starts at the first page. Grouping remains local to the
+originating list; global chat filters (`navAge`, `navShowAgentCreated`,
+`navHidePinned`) are shared by that client's discovery views and survive reload
+without changing another client, canonical history, the selected conversation,
+draft, read/attention state or runtime. All workspaces (`navWorkspaceFilters`),
+Home (`workHomeFilters`), and individual workspace Chats
+(`workWorkspaceChats.filters`) inherit the global settings by default and edit
+global filters unless the user explicitly opts into a local override (**Only
+this view**, resettable via **Use global**). Folder registrations remain
+navigable with no matching chats. The former builtin list age is imported once
+on attach/reload. Home-style workspace Chats keeps its independent search,
+status filter, pages, optional local filter override, and reading position while
+defaulting to the global filters. The workspace catalog query retains grouping
+support for its existing consumers; the bundled workspace tab no longer renders
+that list.
 
 Use **Workspace** for the registered folder-backed entity and **No workspace** for
 a standalone chat. “Project” remains ordinary language for someone’s undertaking,

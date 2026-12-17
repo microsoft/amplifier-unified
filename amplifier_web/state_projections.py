@@ -225,11 +225,14 @@ class StateProjections:
                                       'navHidePinned', 'navRecentLimit', 'navRecentRevision', 'navGroup', 'navAge')))
 
     @classmethod
-    def workspace_scope(cls, state):
+    def workspace_scope(cls, state, *, local_filters=False):
         from .workspace_navigation import workspace_pins
+        keys = ('navWorkspaceBrowseFor', 'navWorkspacePath', 'navWorkspaceFilter',
+                'navWorkspacePage', 'navWorkspaceMode', 'navWorkspaceArchive',
+                'navAge', 'navShowAgentCreated',
+                *(('navWorkspaceFilters',) if local_filters else ()))
         return (state.get('selectedWorkspaceId'), tuple(workspace_pins(state)),
-                cls.view_scope(state, ('navWorkspaceBrowseFor', 'navWorkspacePath',
-                                      'navWorkspaceFilter', 'navWorkspacePage', 'navWorkspaceMode', 'navWorkspaceArchive')))
+                cls.view_scope(state, keys))
 
     @staticmethod
     def age_scope(state):
@@ -240,16 +243,25 @@ class StateProjections:
     def directory(self):
         return getattr(self.service, 'directory', None)
 
-    def workspace_index(self, state):
-        from .workspace_navigation import _index
+    def workspace_index(self, state, *, local_filters=False):
+        from .workspace_navigation import _index, workspace_filter_values
+        from .chat_navigation import AGE_SECONDS, list_clock
         archive = state.get('view', {}).get('navWorkspaceArchive', 'active')
+        age, show_agent_created, _ = workspace_filter_values(state, local=local_filters)
+        clock = state.get('_navigationListClock', list_clock()) if age in AGE_SECONDS else None
+        if clock is not None and state.get('_navigationListClock') != clock:
+            state = {**state, '_navigationListClock': clock}
         directory = self.directory
-        key = ('workspace-index', archive, *self.workspace_dependencies(state)) if directory else ('workspace-index', archive)
+        deps = self.workspace_dependencies(state) if directory else ()
+        key = ('workspace-index', archive, age, show_agent_created, clock, *deps)
+        request_key = ('workspace-counts', archive, age, show_agent_created, *deps)
         def build():
             aggregates = self.directory_read(('workspace-counts', *key[1:]), 'workspace_counts', state,
-                {'archive': archive}, lambda: directory.workspace_counts(state, archive=archive),
-                request_key=('workspace-counts', *key[1:])) if directory else None
-            return _index(state, aggregates=aggregates)
+                {'archive': archive, 'age': age, 'showAgentCreated': show_agent_created},
+                lambda: directory.workspace_counts(state, archive=archive, age=age,
+                                                   show_agent_created=show_agent_created),
+                request_key=request_key) if directory else None
+            return _index(state, aggregates=aggregates, local_filters=local_filters)
         return self.get(key, build)
 
     def workspace_dependencies(self, state):
@@ -274,10 +286,16 @@ class StateProjections:
     def workspaces(self, state):
         if self.directory is None:
             self.refresh_navigation(state)
-        from .workspace_navigation import _index, snapshot
-        index = self.workspace_index(state)
+        from .workspace_navigation import snapshot, workspace_filter_values
+        from .chat_navigation import AGE_SECONDS, list_clock
+        age, show_agent_created, _ = workspace_filter_values(state, local=True)
+        clock = state.get('_navigationListClock', list_clock()) if age in AGE_SECONDS else None
+        if clock is not None and state.get('_navigationListClock') != clock:
+            state = {**state, '_navigationListClock': clock}
+        index = self.workspace_index(state, local_filters=True)
         dependencies = self.workspace_dependencies(state) if self.directory else ()
-        return self.get(('workspaces', *dependencies, *self.workspace_scope(state)), lambda: snapshot(state, index=index))
+        return self.get(('workspaces', *dependencies, *self.workspace_scope(state, local_filters=True), clock),
+                        lambda: snapshot(state, index=index, local_filters=True))
 
     def chat_catalog(self, state, *, section=None):
         if section not in {'shortcuts', 'recent'}:
@@ -360,46 +378,64 @@ class StateProjections:
         return selected, workspace, view
 
     def pinned_navigation(self, state):
-        state = {**state, 'view': {key: value for key, value in state.get('view', {}).items() if key != 'navAge'}}
         from .pinned_navigation import ordered_ids
+        from .workspace_navigation import workspace_filter_values
+        from .chat_navigation import AGE_SECONDS, list_clock
+        pinned_location = state.get('view', {}).get('navPinnedWorkspaceLocation', 'pinned')
+        include_workspaces = bool(state.get('pinnedWorkspaceIds') and pinned_location == 'pinned')
+        age, show_agent_created, _ = workspace_filter_values(state, local=False)
+        clock = state.get('_navigationListClock', list_clock()) if include_workspaces and age in AGE_SECONDS else None
+        if clock is not None and state.get('_navigationListClock') != clock:
+            state = {**state, '_navigationListClock': clock}
         dependencies = ((*self.root_navigation_dependencies(state), *self.workspace_dependencies(state))
                         if self.directory is not None else ())
+        pin_scope = self.navigation_page_scope(
+            {**state, 'view': {k: v for k, v in state.get('view', {}).items() if k != 'navAge'}},
+            section='pinned')
+        ws_filters = (age, show_agent_created) if include_workspaces else None
         key = ('pinned-navigation', *dependencies, tuple(ordered_ids(state)),
-               *self.navigation_page_scope(state, section='pinned'),
-               (state.get('view', {}).get('navPinnedWorkspaceLocation', 'pinned'), None))
+               *pin_scope, (pinned_location, ws_filters, clock))
         return self.get(key, lambda: self._pinned_navigation(state, key=key))
 
     def _pinned_navigation(self, state, *, key=None):
-        from .workspace_navigation import _index, snapshot as workspace_snapshot
+        from .workspace_navigation import snapshot as workspace_snapshot
         from .pinned_navigation import snapshot
         scoped = {**state, 'view': {**state.get('view', {}), 'navWorkspaceMode': 'recent',
                                    'navWorkspaceArchive': 'active', 'navWorkspaceFilter': '', 'navWorkspacePage': 1}}
         rows = []
         if state.get('pinnedWorkspaceIds') and state.get('view', {}).get('navPinnedWorkspaceLocation', 'pinned') == 'pinned':
-            index = self.workspace_index(scoped)
-            rows = workspace_snapshot(scoped, index=index, pinned_only=True)['rows']
+            index = self.workspace_index(scoped, local_filters=False)
+            rows = workspace_snapshot(scoped, index=index, pinned_only=True, local_filters=False)['rows']
         workspace = state.get('selectedWorkspaceId')
         if state.get('view', {}).get('navChatScope') != 'all':
             rows = [row for row in rows if row['workspaceId'] == workspace]
+        chat_state = {**state, 'view': {k: v for k, v in state.get('view', {}).items() if k != 'navAge'}}
         if self.directory is not None:
             from .history_directory_query import pinned_navigation
             if key is None:
-                return pinned_navigation(self.directory, state, rows)
-            return self.directory_read(key, 'pinned_navigation', state, {'workspaces': rows},
-                lambda: pinned_navigation(self.directory, state, rows),
-                request_key=(*key[:-1], key[-1][0]))
-        return snapshot(state, self.chat_catalog(state, section='pinned')[0], rows)
+                return pinned_navigation(self.directory, chat_state, rows)
+            return self.directory_read(key, 'pinned_navigation', chat_state, {'workspaces': rows},
+                lambda: pinned_navigation(self.directory, chat_state, rows),
+                request_key=(*key[:-1], key[-1][:2]))
+        return snapshot(chat_state, self.chat_catalog(chat_state, section='pinned')[0], rows)
 
     def workspace_shortcuts(self, state, *, workspace_id=None, exclude_pinned=False, pin_first=False):
-        from .workspace_navigation import _index, snapshot
+        from .workspace_navigation import snapshot, workspace_filter_values
+        from .chat_navigation import AGE_SECONDS, list_clock
         base = state.snapshot_dict() if hasattr(state, 'snapshot_dict') else dict(state)
         scoped = {**base, 'view': {**base.get('view', {}), 'navWorkspaceMode': 'recent',
                                    'navWorkspaceArchive': 'active', 'navWorkspaceFilter': '', 'navWorkspacePage': 1}}
-        index = self.workspace_index(scoped)
+        age, _, _ = workspace_filter_values(scoped, local=False)
+        clock = scoped.get('_navigationListClock', list_clock()) if age in AGE_SECONDS else None
+        if clock is not None and scoped.get('_navigationListClock') != clock:
+            scoped['_navigationListClock'] = clock
+        index = self.workspace_index(scoped, local_filters=False)
         dependencies = self.workspace_dependencies(scoped) if self.directory else ()
-        return self.get(('workspace-shortcuts', workspace_id, exclude_pinned, pin_first, *dependencies, *self.workspace_scope(scoped)),
+        return self.get(('workspace-shortcuts', workspace_id, exclude_pinned, pin_first, *dependencies,
+                         *self.workspace_scope(scoped, local_filters=False), clock),
                         lambda: snapshot(scoped, index=index, workspace_id=workspace_id,
-                                         exclude_pinned=exclude_pinned, pin_first=pin_first)['rows'])
+                                         exclude_pinned=exclude_pinned, pin_first=pin_first,
+                                         local_filters=False)['rows'])
 
     def browser(self, state, *, selected_context=False):
         from .browser_state import navigation, subagent_navigation
