@@ -525,7 +525,7 @@ dependencies = [
 
 [[package]]
 name = "amplifier-unified"
-version = "0.145.5"
+version = "0.145.6"
 source = { editable = "." }
 dependencies = [
     { name = "agent-client-protocol" },
