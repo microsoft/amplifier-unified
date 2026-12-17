@@ -392,7 +392,8 @@ class StateProjections:
 
     def workspace_shortcuts(self, state, *, workspace_id=None, exclude_pinned=False, pin_first=False):
         from .workspace_navigation import _index, snapshot
-        scoped = {**state, 'view': {**state.get('view', {}), 'navWorkspaceMode': 'recent',
+        base = state.snapshot_dict() if hasattr(state, 'snapshot_dict') else dict(state)
+        scoped = {**base, 'view': {**base.get('view', {}), 'navWorkspaceMode': 'recent',
                                    'navWorkspaceArchive': 'active', 'navWorkspaceFilter': '', 'navWorkspacePage': 1}}
         index = self.workspace_index(scoped)
         dependencies = self.workspace_dependencies(scoped) if self.directory else ()
@@ -404,7 +405,8 @@ class StateProjections:
         from .browser_state import navigation, subagent_navigation
         from .browser_demand import attention_session_scope
         attention = self.attention(state, session_ids=attention_session_scope(state) if selected_context else None)
-        scoped = {**state, 'attention': attention}
+        base = state.snapshot_dict() if hasattr(state, 'snapshot_dict') else dict(state)
+        scoped = {**base, 'attention': attention}
         if selected_context:
             result = {'attention': attention, 'browserResources': ['selectedContext']}
             if state.get('view', {}).get('panel') == 'subagent-history':

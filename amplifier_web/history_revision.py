@@ -168,6 +168,8 @@ def apply_revision(service, session, result, *, interrupted=False):
     trim_execution(session, previous, edit['messageId'])
     session.pop('streamingId', None)
     session.pop('streamingInputId', None)
+    if hasattr(service, 'stream_buffers'):
+        service.stream_buffers.clear(session['id'])
     session.update(historyManaged=False, historyLoaded=True, historyLoading=False, streaming='', workers=[], approvals=[])
     for key in ('historyActivity', 'nativeBoundary', 'nativeBoundaryId', 'messageWindow', 'executionWindow', 'error', 'failure', 'health'):
         session.pop(key, None)

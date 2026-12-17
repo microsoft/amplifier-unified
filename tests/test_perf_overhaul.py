@@ -149,7 +149,7 @@ async def test_failed_scoped_save_not_dropped_by_subsequent_progress_deadline(tm
             return orig_save()
 
         app._save = flaky_save
-        app._session(sid_a)["streaming"] = "saved-after-retry"
+        app._session(sid_a)["title"] = "saved-after-retry"
         try:
             app._publish(session_ids={sid_a})
         except RuntimeError:
@@ -158,14 +158,14 @@ async def test_failed_scoped_save_not_dropped_by_subsequent_progress_deadline(tm
         assert sid_a in app._progress_session_ids
 
         # Now B schedules a progress deadline; committing due progress must NOT drop A.
-        app._session(sid_b)["streaming"] = "b-progress"
+        app._session(sid_b)["title"] = "b-progress"
         app._progress_session_ids.add(sid_b)
         app._progress_due_by_session[sid_b] = asyncio.get_running_loop().time() - 1.0
         app._commit_due_progress()
 
         assert not app._progress_dirty
         view_a = json.loads(view_path(app.data_dir, app._session(sid_a)).read_text(encoding="utf-8"))
-        assert view_a.get("streaming") == "saved-after-retry"
+        assert view_a.get("title") == "saved-after-retry"
     finally:
         await close_maintenance(app)
         app.db.close()

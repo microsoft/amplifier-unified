@@ -958,6 +958,7 @@ def _cleanup_db(db, plan):
     if id_list:
         for table, column in (
             ('suggestion_cache', 'session_id'),
+            ('streaming_preview', 'session_id'),
             ('automatic_naming_attempts', 'id'),
             ('feedback_excerpts', 'session_id'),
             ('publishing_targets', 'session'),

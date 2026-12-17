@@ -216,7 +216,10 @@ def setup_routes(app, streams):
         snapshot = service.session_state(identity)
         try:
             while True:
-                data = session_snapshot(identity, snapshot)
+                clean = ({k: v for k, v in snapshot.items() if k not in {"_streamSeq", "_ephemeralStream"}}
+                         if isinstance(snapshot, dict) and ("_streamSeq" in snapshot or "_ephemeralStream" in snapshot)
+                         else snapshot)
+                data = session_snapshot(identity, clean)
                 event_id = f"{service.instance_id}:{data['revision']}"
                 await response.write(f"event: snapshot\nid: {event_id}\ndata: {json.dumps(data)}\n\n".encode())
                 if data.get("deleted"):

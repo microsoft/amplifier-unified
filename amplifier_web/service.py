@@ -611,6 +611,11 @@ class AppService:
         self.queue_tokens = {}
         self.queue_clients = {}
         self.queue_sessions = {}
+        from .streaming_preview import StreamBuffers
+        self.stream_buffers = StreamBuffers()
+        self._stream_seq = 0
+        self._progress_stream_only = False
+        self._startup_consumed_previews = set()
         self.instance_id = str(uuid.uuid4())
         self.tasks = set()
         self.workspace_setup_tasks = set()
@@ -706,6 +711,8 @@ class AppService:
         self.state["voice"] = {"status": "disconnected"}
         self.state["runtime"] = {"available": runtime is not None, "description": "Isolated Amplifier sessions; runtime is prepared on first use."}
         from .session_ownership import restore
+        from . import streaming_preview
+        self._startup_consumed_previews = streaming_preview.restore_on_startup(self.db, self.state["sessions"])
         paused_on_restore = set()
         for session in self.state["sessions"]:
             from .capacity import restore_observation
@@ -1159,6 +1166,42 @@ class AppService:
         admitted_ids.intersection_update(admitted_index)
         forgotten = set(getattr(self, '_forgotten_session_ids', ()))
         deleted_ids = self._deleted_session_ids | forgotten
+        self._last_save_was_stream_only = False
+        # Stream-only fast path: when ONLY ephemeral streaming deltas changed
+        # since the last durable commit (no real unsaved client changes,
+        # globals, pending deletions, or unprojected sessions), write ONLY
+        # streaming_preview + revision without re-serializing session blobs
+        # or rewriting view.json.
+        stream_only = (
+            bool(getattr(self, '_publish_stream_only', False))
+            and narrow
+            and not self.clients.has_unsaved_changes()
+            and not self._has_pending_deletions()
+            and not global_keys
+            and bool(admitted_ids)
+            and all(sid in self._session_projection_refs for sid in admitted_ids)
+        )
+        if stream_only:
+            from . import streaming_preview
+            from .state_records import UPSERT
+            try:
+                streaming_preview.sync_durable_commit(self.db, admitted_index, admitted_ids)
+                self.db.execute(UPSERT, ('revision', '', json.dumps(self._state['revision'])))
+                self.db.commit()
+            except BaseException:
+                self.db.rollback()
+                self._browser_snapshot = None
+                self._client_snapshots.clear()
+                self._client_snapshot_preferences = {}
+                raise
+            self._last_save_was_stream_only = True
+            self.stream_buffers.mark_checkpointed(admitted_ids)
+            self._saved_revision = self._state['revision']
+            self._saved_detail_facts.update(facts)
+            while len(self._saved_detail_facts) > 256:
+                self._saved_detail_facts.pop(next(iter(self._saved_detail_facts)))
+            self._advance_client_snapshots(session_ids, narrow, prior_revision, ())
+            return
         # File replacement may precede SQLite commit; it is not rolled back.
         # Private client acknowledgements and SQLite overlays become current
         # only after commit. A failed transaction retains all retry scopes.
@@ -1208,7 +1251,20 @@ class AppService:
                                  if row['id'] in admitted_ids and row['id'] in pending_references), self._state,
                                 deleted=(admitted_ids - pending_references.keys()) | deleted_ids)
             self.directory.finish_migration()
+            from . import streaming_preview
+            startup_previews = set(getattr(self, '_startup_consumed_previews', ()))
+            streaming_preview.sync_durable_commit(
+                self.db, admitted_index, admitted_ids, deleted_ids | startup_previews,
+            )
             self.db.commit()
+            if startup_previews:
+                self._startup_consumed_previews = set()
+            if hasattr(self, 'stream_buffers'):
+                for sid in admitted_ids:
+                    row = admitted_index.get(sid)
+                    if row is None or not dict.get(row, 'streaming'):
+                        self.stream_buffers.clear(sid)
+                self.stream_buffers.mark_checkpointed(admitted_ids)
             if getattr(self, 'workspace_work', None):
                 from .workspace_work_coverage import acknowledge_saved_inputs
                 acknowledge_saved_inputs(self.workspace_work, staged_work_inputs)
@@ -1379,13 +1435,15 @@ class AppService:
                       record_only=True, detail_only=detail_only)
 
     @measured('state.publish')
-    def _publish(self, *, session_ids=None, detail_only=False, record_only=False, global_keys=()):
+    def _publish(self, *, session_ids=None, detail_only=False, record_only=False, global_keys=(), stream_only=False):
         # Exact input receipts can change an independent-chat review displayed
         # in its source conversation. Join that projection scope to this same
         # canonical commit; do not publish from inside the delivery transaction.
         handoff_sources = set(getattr(getattr(self, 'handoffs', None), 'changed_sources', ()))
         if session_ids is not None:
             session_ids = set(session_ids) | handoff_sources
+        if handoff_sources:
+            stream_only = False
         if getattr(self, 'event_log_view', None) is not None:
             self.event_log_view.invalidate(session_ids, notify=False)
         # A mixed publication commits the union, never just the newer writer's
@@ -1397,6 +1455,7 @@ class AppService:
                            if session_ids is not None and pending is not None else None)
             detail_only = detail_only and getattr(self, '_progress_detail_only', False)
             record_only = record_only and getattr(self, '_progress_record_only', False)
+            stream_only = stream_only and getattr(self, '_progress_stream_only', False)
             global_keys = set(global_keys) | getattr(self, '_progress_global_keys', set())
         task = getattr(self, '_progress_publish_task', None)
         if task and task is not asyncio.current_task():
@@ -1412,6 +1471,7 @@ class AppService:
         self._publish_save_scope = session_ids
         self._publish_detail_only = detail_only and session_ids is not None
         self._publish_record_only = record_only and session_ids is not None
+        self._publish_stream_only = stream_only and session_ids is not None and not global_keys
         self._publish_global_keys = set(global_keys)
         try:
             # Keep the original no-argument boundary for host save hooks and
@@ -1428,12 +1488,14 @@ class AppService:
             self._progress_session_ids = set(session_ids) if session_ids is not None else None
             self._progress_detail_only = detail_only and session_ids is not None
             self._progress_record_only = record_only and session_ids is not None
+            self._progress_stream_only = stream_only and session_ids is not None and not global_keys
             self._progress_global_keys = set(global_keys)
             raise
         finally:
             self._publish_save_scope = None
             self._publish_detail_only = False
             self._publish_record_only = False
+            self._publish_stream_only = False
             self._publish_global_keys = set()
         # The save guard compares all shared navigation facts. A requested
         # detail publication must broaden when status/attention actually changed.
@@ -1517,8 +1579,13 @@ class AppService:
             self._progress_scope_known = False
             self._progress_detail_only = True
             self._progress_record_only = True
+            self._progress_stream_only = False
             self._progress_global_keys = set()
         self._progress_publish_error = None
+        if getattr(self, 'event_log_view', None) is not None:
+            self.event_log_view.flush_work_notifications()
+        if getattr(self, '_last_save_was_stream_only', False):
+            return
         # Only after the publication committed and its snapshots were handed
         # out. Dirty/error retries remain hot; retirement itself emits no work.
         try:
@@ -1527,8 +1594,6 @@ class AppService:
             # Publication already committed. Optional cold retirement failure
             # cannot turn its successful durable command into a failed receipt.
             logging.getLogger(__name__).warning('Cold display retirement deferred; resident data kept.', exc_info=True)
-        if getattr(self, 'event_log_view', None) is not None:
-            self.event_log_view.flush_work_notifications()
         from .history_residency import retire
         try:
             retire(self)
@@ -1549,6 +1614,7 @@ class AppService:
             self._progress_session_ids = set(session_ids) if session_ids is not None else None
             self._progress_detail_only = detail_only
             self._progress_record_only = record_only
+            self._progress_stream_only = bool(stream and detail_only and record_only and session_ids and not global_keys)
             self._progress_global_keys = set(global_keys)
             due_map.clear()
         else:
@@ -1558,6 +1624,8 @@ class AppService:
                                          if pending is not None and session_ids is not None else None)
             self._progress_detail_only = getattr(self, '_progress_detail_only', False) and detail_only
             self._progress_record_only = getattr(self, '_progress_record_only', False) and record_only
+            self._progress_stream_only = (getattr(self, '_progress_stream_only', False)
+                                          and bool(stream and detail_only and record_only and session_ids and not global_keys))
             self._progress_global_keys = getattr(self, '_progress_global_keys', set()) | set(global_keys)
         if session_ids is not None and self._progress_session_ids is not None:
             for sid in session_ids:
@@ -1608,20 +1676,33 @@ class AppService:
         else:
             self._publish_changes(globals={'smartTools','canvas','canvasArtifacts','view','events','deviceCommands'})
 
+    def _has_pending_deletions(self):
+        """True only when unpersisted deletions or forgotten sessions remain."""
+        if getattr(self, '_forgotten_session_ids', None):
+            return True
+        refs = getattr(self, '_session_projection_refs', None)
+        if not refs:
+            return False
+        return any(sid in refs for sid in getattr(self, '_deleted_session_ids', ()))
+
     async def _flush_progress(self):
         try:
             # A newly observed stream may shorten its own wait without forcing
             # unrelated background sessions to serialize early.
+            iterations = 0
             while True:
                 while True:
                     remaining = self._progress_publish_due - asyncio.get_running_loop().time()
                     if remaining <= 0:
+                        if iterations > 0:
+                            await asyncio.sleep(0)
                         break
                     try:
                         await asyncio.wait_for(self._progress_publish_wake.wait(), remaining)
                         self._progress_publish_wake.clear()
                     except asyncio.TimeoutError:
                         break
+                iterations += 1
                 async with self.lock:
                     if not self._progress_dirty or self.closed:
                         break
@@ -1652,7 +1733,32 @@ class AppService:
             return
         now = asyncio.get_running_loop().time()
         due_now = {sid for sid, deadline in due_map.items() if deadline <= now + 0.005}
-        if not due_now or due_now >= scope:
+        if not due_now:
+            due_now = set(scope)
+        # Pure stream-only ticks between 2.0 s crash-recovery checkpoints emit
+        # ephemeral live updates into subscribers' latest-only 'stream' slot
+        # with ZERO SQLite writes, ZERO fsyncs, and ZERO view.json rewrites.
+        # _progress_dirty stays True with a strictly future checkpoint deadline
+        # so any CAS command, get_state, SSE connect, or close() flushes now.
+        if (getattr(self, '_progress_stream_only', False)
+                and not self.clients.has_unsaved_changes()
+                and not self._has_pending_deletions()
+                and not getattr(getattr(self, 'handoffs', None), 'changed_sources', ())
+                and all(sid in self._session_projection_refs for sid in due_now)):
+            mono_now = time.monotonic()
+            need_cp = {sid for sid in due_now if self.stream_buffers.needs_checkpoint(sid, now=mono_now)}
+            already_cp = {sid for sid in due_now if sid not in need_cp and not self.stream_buffers.is_dirty(sid)}
+            ephemeral_only = due_now - need_cp - already_cp
+            if ephemeral_only and not need_cp and not already_cp:
+                self._emit_ephemeral_stream(ephemeral_only)
+                for sid in ephemeral_only:
+                    due_map[sid] = max(
+                        now + 0.05,
+                        self.stream_buffers.next_checkpoint_due(sid, loop_now=now, mono_now=mono_now),
+                    )
+                self._progress_publish_due = min(due_map.values())
+                return
+        if due_now >= scope:
             self._commit_pending_progress()
             return
         # Publish only the sessions whose deadline has arrived, leaving slower
@@ -1660,11 +1766,13 @@ class AppService:
         saved_pending = {sid: deadline for sid, deadline in due_map.items() if sid not in due_now}
         saved_detail = getattr(self, '_progress_detail_only', False)
         saved_record = getattr(self, '_progress_record_only', False)
+        saved_stream = getattr(self, '_progress_stream_only', False)
         self._progress_dirty = False
         self._progress_session_ids = set()
         self._progress_due_by_session = saved_pending
         try:
-            self._publish(session_ids=due_now, detail_only=saved_detail, record_only=saved_record)
+            self._publish(session_ids=due_now, detail_only=saved_detail, record_only=saved_record,
+                          stream_only=saved_stream)
         except Exception:
             for sid in due_now:
                 saved_pending[sid] = now
@@ -1674,8 +1782,74 @@ class AppService:
             self._progress_scope_known = True
             self._progress_detail_only = saved_detail
             self._progress_record_only = saved_record
+            self._progress_stream_only = saved_stream
             self._progress_publish_due = min(saved_pending.values())
             raise
+
+    def _emit_ephemeral_stream(self, session_ids):
+        """Deliver latest live streaming text to observed subscribers with zero disk writes."""
+        if not session_ids:
+            return
+        self._stream_seq += 1
+        stream_seq = self._stream_seq
+        affected_detail = self._affected_detail(session_ids)
+        index = self.projections.sessions(self.state)
+        affected_detail.update(index.by_id[key].get('parentId') for key in session_ids if key in index.by_id)
+        affected_detail.discard(None)
+        self._browser_snapshot = None
+        for client in list(self._client_snapshots):
+            record = self.clients.records.get(client, {})
+            interests = {record.get('selectedSessionId'), self._state.get('voice', {}).get('sessionId'),
+                         (record.get('view', {}).get('subagentHistory') or {}).get('sessionId')}
+            if interests.intersection(affected_detail):
+                self._client_snapshots.pop(client, None)
+                self._client_snapshot_preferences.pop(client, None)
+        if not self.queues:
+            return
+        published = {}
+        failed = set()
+
+        def deliver():
+            for queue in self.queues:
+                key = (self.queue_clients.get(queue), self.queue_sessions.get(queue))
+                if key in failed:
+                    continue
+                if key[1] is not None and key[1] not in session_ids:
+                    continue
+                if key[1] is None and key[0] is not None:
+                    record = self.clients.records.get(key[0], {})
+                    interested = {record.get('selectedSessionId'), self._state.get('voice', {}).get('sessionId'),
+                                  (record.get('view', {}).get('subagentHistory') or {}).get('sessionId')}
+                    if not interested.intersection(affected_detail):
+                        continue
+                if key not in published:
+                    try:
+                        with self.clients.bind(key[0]):
+                            base = self.session_state(key[1]) if key[1] is not None else self.browser_state()
+                        published[key] = {**base, '_ephemeralStream': True, '_streamSeq': stream_seq}
+                    except AssertionError:
+                        raise
+                    except Exception as exc:
+                        failed.add(key)
+                        logging.getLogger(__name__).warning(
+                            'Failed to project ephemeral stream for client %s (session %s, %s).',
+                            key[0], key[1], type(exc).__name__,
+                        )
+                        continue
+                snapshot = published[key]
+                if hasattr(queue, 'put_kind'):
+                    queue.put_kind('stream', snapshot)
+                else:
+                    if queue.full():
+                        queue.get_nowait()
+                    queue.put_nowait(snapshot)
+
+        if all(self.queue_sessions.get(queue) is None
+               and self.clients.records.get(self.queue_clients.get(queue), {}).get('kind') == 'web'
+               for queue in self.queues):
+            self.directory.read_frame(deliver)
+        else:
+            deliver()
 
     async def _flush_pending_progress(self):
         """Publish pending runtime mutations before revision-sensitive access.
@@ -1706,10 +1880,12 @@ class AppService:
             self._publish(session_ids=scope,
                           detail_only=getattr(self, '_progress_detail_only', False),
                           record_only=getattr(self, '_progress_record_only', False),
-                          global_keys=getattr(self, '_progress_global_keys', set()))
+                          global_keys=getattr(self, '_progress_global_keys', set()),
+                          stream_only=getattr(self, '_progress_stream_only', False))
 
     def subscribe(self, session_id=None):
-        queue = asyncio.Queue(maxsize=4)
+        from .subscriber_slots import SubscriberSlot
+        queue = SubscriberSlot()
         self.queues.add(queue)
         self.queue_tokens[queue] = uuid.uuid4().hex
         self.queue_clients[queue] = self.clients.current.get()
@@ -5953,6 +6129,7 @@ class AppService:
             except AppError:
                 return
             from .runtime_event_batches import receipt, terminal
+            settled_stream_switch = False
             if receipt(kind, payload):
                 changed = self._apply_runtime_receipt(session, kind, payload)
                 if changed is not None:
@@ -6326,6 +6503,7 @@ class AppService:
                     session.pop("streaming", None)
                     session.pop("streamingId", None)
                     session.pop("streamingInputId", None)
+                    self.stream_buffers.clear(session["id"])
                 # Transport may deliver completion before its saved message.
                 terminal = next((event for event in session.get("generations", [])
                                  if event.get("generation_id") == generation_id
@@ -6339,10 +6517,10 @@ class AppService:
                 input_id = payload.get("inputId")
                 if session.get("streamingInputId") and input_id and session["streamingInputId"] != input_id:
                     settle_stream(session)
-                if input_id:
-                    session["streamingInputId"] = input_id
-                session.setdefault("streamingId", str(uuid.uuid4()))
-                session["streaming"] = session.get("streaming", "") + payload.get("text", payload.get("delta", ""))
+                    self.stream_buffers.clear(session["id"])
+                    settled_stream_switch = True
+                chunk = payload.get("text", payload.get("delta", ""))
+                self.stream_buffers.append(session, chunk, input_id=input_id)
             elif kind == "worker.updated":
                 self.schedules.worker(session, payload)
                 worker = next((w for w in session["workers"] if w["id"] == payload.get("id")), None)
@@ -6466,7 +6644,7 @@ class AppService:
             if progress:
                 self._publish_progress(session_ids={session['id']},
                                        detail_only=kind in {'assistant.delta', 'execution.event'}, record_only=True,
-                                       stream=kind == 'assistant.delta')
+                                       stream=kind == 'assistant.delta' and not settled_stream_switch)
             elif kind == 'execution.event':
                 # Terminal call evidence must commit immediately, but changes
                 # only this session. Reuse the catalog when the save guard

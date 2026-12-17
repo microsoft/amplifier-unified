@@ -626,9 +626,9 @@ class ExternalConversations:
                 return
             kind = update.get('sessionUpdate')
             if kind == 'agent_message_chunk' and update.get('content', {}).get('type') == 'text':
-                session.setdefault('streamingId', str(uuid.uuid4()))
-                session['streamingInputId'] = turn.input_id
-                session['streaming'] = session.get('streaming', '') + update['content']['text']
+                self.service.stream_buffers.append(session, update['content']['text'], input_id=turn.input_id)
+                self.service._publish_progress(session_ids={sid}, detail_only=True, record_only=True, stream=True)
+                return
             elif kind in {'tool_call', 'tool_call_update'}:
                 self.approvals.observe(session, turn, update)
                 self._ingest_tool_update(session, sid, turn, update)
@@ -842,6 +842,8 @@ class ExternalConversations:
             assistant_message = None
             if session.get('streaming'):
                 extra = {'stopReason': stop_reason} if notice else {}
+                if session.get('streamingId'):
+                    extra['streamId'] = session['streamingId']
                 assistant_message = self.service._message(session, 'assistant', session['streaming'], inputId=turn.input_id,
                                       source='external', agentId=binding['id'], agentLabel=binding['label'], **extra)
             elif notice:
@@ -850,6 +852,7 @@ class ExternalConversations:
                                       stopReason=stop_reason)
             for key in ('streaming', 'streamingId', 'streamingInputId'):
                 session.pop(key, None)
+            self.service.stream_buffers.clear(sid)
             session['status'] = 'error' if status == 'unknown' else status
             session['externalAgent']['status'] = status
             binding['status'] = status

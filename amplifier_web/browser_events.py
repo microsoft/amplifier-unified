@@ -60,6 +60,9 @@ async def serve(request, service, streams):
         build_delta = (WarmPageDelta().build if compact and request.query.get('reuse') == 'message-page'
                        else delta)
         while True:
+            stream_seq = snapshot.get('_streamSeq') if isinstance(snapshot, dict) else None
+            if isinstance(snapshot, dict) and ('_streamSeq' in snapshot or '_ephemeralStream' in snapshot):
+                snapshot = {k: v for k, v in snapshot.items() if k not in {'_streamSeq', '_ephemeralStream'}}
             snapshot = with_history_scope(request, snapshot)
             if 'shellClientId' in snapshot:
                 event, payload = 'shell', snapshot
@@ -70,7 +73,12 @@ async def serve(request, service, streams):
             if socket:
                 await response.send_json({'event': event, 'data': payload})
             else:
-                identity = '' if event == 'shell' else 'id: ' + str(snapshot['revision']) + '\n'
+                if event == 'shell':
+                    identity = ''
+                elif stream_seq is not None:
+                    identity = f"id: {snapshot['revision']}:s{stream_seq}\n"
+                else:
+                    identity = 'id: ' + str(snapshot['revision']) + '\n'
                 await response.write(('event: ' + event + '\n' + identity +
                                       'data: ' + json.dumps(payload) + '\n\n').encode())
             try:
