@@ -95,6 +95,101 @@ def replace_runtime_refresh(text, version, *, defer=False):
     return updated
 
 
+def _normalize_requirement(text):
+    try:
+        from packaging.requirements import Requirement
+        from packaging.utils import canonicalize_name
+        req = Requirement(str(text))
+        req.name = canonicalize_name(req.name)
+        return str(req)
+    except Exception:
+        return str(text).strip()
+
+
+def _project_contract_from_pyproject(pyproject_text):
+    project = tomllib.loads(pyproject_text).get('project') or {}
+    opt = project.get('optional-dependencies') or {}
+    return {
+        'requiresPython': str(project.get('requires-python', '')).strip(),
+        'dependencies': sorted(_normalize_requirement(item) for item in project.get('dependencies', ())),
+        'optionalDependencies': {
+            str(key): sorted(_normalize_requirement(item) for item in values)
+            for key, values in sorted(opt.items())
+        },
+    }
+
+
+def source_runtime_contract(root):
+    """Compute the preliminary runtime-compatibility contract from a source checkout."""
+    root = Path(root)
+    contract = _project_contract_from_pyproject((root / 'pyproject.toml').read_text(encoding='utf-8'))
+    worker = root / 'amplifier_web/runtime_deps/pyproject.toml'
+    if worker.is_file():
+        contract['workerSha256'] = hashlib.sha256(worker.read_bytes()).hexdigest()
+    reach = root / 'components/reach.source.json'
+    if reach.is_file():
+        contract['reachSelectionSha256'] = hashlib.sha256(reach.read_bytes()).hexdigest()
+    sandbox = root / 'components/sandbox-engines.source.json'
+    if sandbox.is_file():
+        contract['sandboxEnginesSelectionSha256'] = hashlib.sha256(sandbox.read_bytes()).hexdigest()
+    return contract
+
+
+def manifest_runtime_contract(manifest, *, pyproject_text, target=None):
+    """Extract the promoted runtime's contract from its verified manifest and exact source pyproject."""
+    if not isinstance(manifest, dict):
+        raise ValueError('Promoted runtime manifest must be a JSON object')
+    if not isinstance(pyproject_text, str) or not pyproject_text.strip():
+        raise ValueError('Promoted runtime source pyproject.toml is required for contract verification')
+    contract = _project_contract_from_pyproject(pyproject_text)
+    bi = manifest.get('build_inputs')
+    if not isinstance(bi, dict):
+        raise ValueError('Promoted runtime manifest is missing build_inputs')
+    reach = bi.get('reach')
+    if isinstance(reach, dict) and isinstance(reach.get('selectionSha256'), str):
+        contract['reachSelectionSha256'] = reach['selectionSha256']
+    sandbox = bi.get('sandbox_engines')
+    if isinstance(sandbox, dict) and isinstance(sandbox.get('selectionSha256'), str):
+        contract['sandboxEnginesSelectionSha256'] = sandbox['selectionSha256']
+    resolved_target = target or manifest.get('target')
+    worker_path = None
+    if isinstance(resolved_target, str):
+        from amplifier_web.consumer_composition import site_packages
+        worker_path = site_packages(resolved_target) + '/amplifier_web/runtime_deps/pyproject.toml'
+    files = manifest.get('files')
+    if not isinstance(files, list):
+        raise ValueError('Promoted runtime manifest is missing files inventory')
+    for row in files:
+        if not isinstance(row, dict):
+            continue
+        path = str(row.get('path', ''))
+        matched = (path == worker_path) if worker_path else path.endswith('/amplifier_web/runtime_deps/pyproject.toml')
+        if matched:
+            if isinstance(row.get('sha256'), str):
+                contract['workerSha256'] = row['sha256']
+            break
+    return contract
+
+
+def runtime_contract_mismatches(candidate_contract, promoted_contract):
+    """Return human-readable reasons where candidate_contract cannot reuse promoted_contract."""
+    labels = (
+        ('reachSelectionSha256', 'components/reach.source.json'),
+        ('sandboxEnginesSelectionSha256', 'components/sandbox-engines.source.json'),
+        ('workerSha256', 'amplifier_web/runtime_deps/pyproject.toml'),
+        ('requiresPython', 'pyproject.toml [project].requires-python'),
+        ('dependencies', 'pyproject.toml [project].dependencies'),
+        ('optionalDependencies', 'pyproject.toml [project.optional-dependencies]'),
+    )
+    reasons = []
+    for key, label in labels:
+        if key not in candidate_contract and key not in promoted_contract:
+            continue
+        if candidate_contract.get(key) != promoted_contract.get(key):
+            reasons.append(f'{key} ({label})')
+    return reasons
+
+
 def runtime_refresh_required(pyproject_text, version):
     """Return True when the published source requires fresh native runtimes for exact version."""
     policy = tomllib.loads(pyproject_text).get('tool', {}).get('amplifier', {}).get('release', {})

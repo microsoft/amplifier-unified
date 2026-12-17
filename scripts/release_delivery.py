@@ -416,9 +416,27 @@ def download_native_artifact(candidate, destination, *, token=None, retries=4):
     return dest
 
 
-def make_plan(selected, snapshot, targets, assets, *, sequences=None, read=channels.read_public,
-              recipes=None, native_candidates=None):
+def application_contract_from_asset(item, *, read=None, cache=None):
+    """Read and validate the canonical application.json['contract'] from a SHA-bound application ZIP."""
+    read = channels.read_public if read is None else read
+    key = (item['url'], item['sha256'], item['size'])
+    if cache is not None and key in cache:
+        return cache[key]
+    raw = read_asset(item, limit=composition.MAX_BYTES, read=read)
+    package, descriptor = composition._application_archive(io.BytesIO(raw))
+    try:
+        contract = descriptor['contract']
+    finally:
+        package.close()
+    if cache is not None:
+        cache[key] = contract
+    return contract
+
+
+def make_plan(selected, snapshot, targets, assets, *, sequences=None, read=None,
+              recipes=None, native_candidates=None, verify_application_contract=False):
     """Freeze public selections once. A native installer is never silently dropped."""
+    read = channels.read_public if read is None else read
     selected = check_identity(selected)
     targets = set(targets)
     if not targets or targets - smoke_owner.RUNNERS.keys():
@@ -472,6 +490,25 @@ def make_plan(selected, snapshot, targets, assets, *, sequences=None, read=chann
     if any(item['url'] != composition.RELEASE_URL + selected['tag'] + '/' + names[key]
            for key, item in application.items()):
         raise ValueError('Application assets belong to another release.')
+    if verify_application_contract and any('origin' in row for row in inputs.values()):
+        contract_cache = {}
+        new_contract = application_contract_from_asset(application['application'], read=read, cache=contract_cache)
+        for target, row in sorted(inputs.items()):
+            if 'origin' not in row:
+                continue
+            promoted_app = row['origin']['recipe']['application']
+            promoted_contract = application_contract_from_asset(promoted_app, read=read, cache=contract_cache)
+            if new_contract != promoted_contract:
+                diff_keys = sorted(
+                    key for key in (set(new_contract) | set(promoted_contract))
+                    if new_contract.get(key) != promoted_contract.get(key)
+                )
+                raise ValueError(
+                    f'Refusing to freeze a retain-compatible-recommended plan for {target}: '
+                    f'canonical applicationContract differs ({", ".join(diff_keys)}). '
+                    f'Run scripts/refresh_runtimes.py --publication-run {selected["publisher"]["id"]} --deliver '
+                    'to build and deliver fresh native runtimes.'
+                )
     policy = 'selected-native-candidates' if native_candidates else 'retain-compatible-recommended'
     return {'schemaVersion': 1, 'kind': 'hosted-application-delivery', **selected,
             'runtimePolicy': policy, 'sequence': maximum + 1,
@@ -597,7 +634,8 @@ def freeze_plan(selected, root, output, *, native_candidates_text=''):
         sequences = published_sequences(recipes=recipes)
         resolved_candidates = resolve_native_candidates(parsed_candidates) if parsed_candidates else None
         value = make_plan(selected, snapshot, targets, assets, sequences=sequences, recipes=recipes,
-                          native_candidates=resolved_candidates)
+                          native_candidates=resolved_candidates,
+                          verify_application_contract=(set(parsed_candidates) != set(targets)))
         value['preparedToolRevision'] = trusted_tools()
         raw = encoded(value)
         if len(raw) > MAX_PLAN_BYTES:
