@@ -323,13 +323,14 @@ def view_patch(patch):
     if 'workHomeFilters' in patch:
         value = patch['workHomeFilters']
         if value is not None:
-            if not isinstance(value, dict) or set(value) - {'navAge', 'navShowAgentCreated', 'navHidePinned'}:
+            if not isinstance(value, dict) or not value or set(value) - {'navAge', 'navShowAgentCreated', 'navHidePinned'}:
                 raise ValueError('Choose valid chat filter overrides.')
             view_patch(value)
     if 'navWorkspaceFilters' in patch:
+        from .workspace_navigation import WORKSPACE_FILTER_KEYS
         value = patch['navWorkspaceFilters']
         if value is not None:
-            if not isinstance(value, dict) or set(value) - {'navAge', 'navShowAgentCreated'}:
+            if not isinstance(value, dict) or not value or set(value) - WORKSPACE_FILTER_KEYS:
                 raise ValueError('Choose valid workspace filter overrides.')
             view_patch(value)
     if 'workHomeView' in patch and patch['workHomeView'] not in ('focus', 'brief', 'studio'):

@@ -1094,10 +1094,10 @@ class HistoryDirectory:
         from .history_directory_query import children
         return children(self, state, parent, query=query, index=index)
 
-    def workspace_counts(self, state, *, archive='active', age=None, show_agent_created=None, local_filters=False):
+    def workspace_counts(self, state, *, archive='active', age=None, show_agent_created=None):
         from .history_directory_query import workspace_counts
         return workspace_counts(self, state, archive=archive, age=age,
-                                show_agent_created=show_agent_created, local_filters=local_filters)
+                                show_agent_created=show_agent_created)
 
     def root_count(self, state=None):
         state = self._frozen_state if self.snapshot else state if state is not None else self.service._state

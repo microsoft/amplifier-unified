@@ -21,11 +21,15 @@ WORKSPACE_FILTER_KEYS = frozenset({'navAge', 'navShowAgentCreated'})
 
 
 def workspace_filter_values(state, *, local=False):
-    """Resolve effective workspace chat filters; pinned chats always remain counted."""
+    """Resolve effective workspace chat filters; pinned chats always remain counted.
+
+    Bundled shell views populate `navAge` with `DEFAULT_AGE` (`7d`); direct
+    unscoped callers without `navAge` default to `'all'` to match `chats(..., section='recent')`.
+    """
     from .chat_navigation import AGE_SECONDS
     view = state.get('view', {})
     raw = view.get('navWorkspaceFilters') if local else None
-    overrides = raw if isinstance(raw, dict) else None
+    overrides = raw if isinstance(raw, dict) and raw else None
     age = overrides.get('navAge', view.get('navAge', 'all')) if overrides else view.get('navAge', 'all')
     if age not in (*AGE_SECONDS, 'all'):
         age = 'all'

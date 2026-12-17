@@ -504,9 +504,8 @@ Agents use the same `shell.view.update` and `shell.command` paths as the UI:
   **Home** (`view.workHomeFilters`), and individual **Workspace** views
   (`view.workWorkspaceChats.filters`) all inherit the global filter settings by
   default; adjusting filters in any of those views updates the global settings
-  unless the user explicitly opts into a local override (**Only this view** /
-  **Only Home** / **Only this workspace** / **Only All workspaces**), with a
-  **Use global** reset to return to global inheritance. Saved/API `1y` retains
+  unless the user explicitly opts into a local override (**Only this view**),
+  with a **Use global** reset to return to global inheritance. Saved/API `1y` retains
   its year meaning for existing clients and custom modules; the bundled control
   shows that current value until an explicit six-stop choice. Pinned chats do
   not bypass the age cutoff in Recent/Home (while remaining visible in Pinned

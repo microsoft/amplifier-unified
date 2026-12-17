@@ -371,9 +371,9 @@ def chats(directory, state: dict[str, Any], *, section: str | None = None) -> Ch
     return result
 
 
-def workspace_counts(directory, state, archive='active', *, age=None, show_agent_created=None, local_filters=False):
+def workspace_counts(directory, state, archive='active', *, age=None, show_agent_created=None):
     from .workspace_navigation import workspace_filter_values
-    default_age, default_show, _ = workspace_filter_values(state, local=local_filters)
+    default_age, default_show, _ = workspace_filter_values(state, local=False)
     age = default_age if age is None else age
     show_agent_created = default_show if show_agent_created is None else bool(show_agent_created)
     sql, params, _ = _base(directory, state, archive=archive, fields=_WORKSPACE_COUNT_FIELDS)

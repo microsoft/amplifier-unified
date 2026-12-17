@@ -25,6 +25,7 @@ def fixture(app_factory, count=1000):
 
 
 async def test_publication_shares_indexes_without_copying_full_catalog(app_factory, monkeypatch):
+    monkeypatch.setattr(chat_navigation.time, 'time', lambda: 1_800_000_000)
     app, rows = fixture(app_factory)
     app._projections = None  # Measure a cold publication independently of fixture setup.
     builds, projected, queues = [], [], []

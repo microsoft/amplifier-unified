@@ -16,7 +16,7 @@ def work_home_filters(state):
     from .chat_navigation import AGE_SECONDS
     view = state.get('view', {})
     raw = view.get('workHomeFilters')
-    local = raw if isinstance(raw, dict) else None
+    local = raw if isinstance(raw, dict) and raw else None
     age = local.get('navAge', view.get('navAge', DEFAULT_AGE)) if local else view.get('navAge', DEFAULT_AGE)
     if age not in (*AGE_SECONDS, 'all'):
         age = DEFAULT_AGE

@@ -44,7 +44,7 @@ def membership_part(session, navigation, native_project=None):
 def workspace_part(session, workspace, notices, navigation, native_project=None):
     row = dict(zip(NAVIGATION_FIELDS, navigation[0]))
     return encoded([membership_part(session, navigation, native_project),
-        [workspace, row.get('workspaceId'), navigation[2], navigation[3],
+        [workspace, row.get('workspaceId'), navigation[1], navigation[2], navigation[3],
          [(item['id'], item['fingerprint']) for item in notices]] if session['role'] == 'root' else None])
 
 

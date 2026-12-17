@@ -999,7 +999,7 @@ class AppService:
                               for metadata in self.directory.select(limit=-1, order='ordinal,id')]
         result["attention"] = snapshot(result)
         result.update(navigation(result))
-        result["workspaceExplorer"] = workspace_snapshot(result)
+        result["workspaceExplorer"] = workspace_snapshot(result, local_filters=True)
         result.pop("attentionRead", None)
         return self.clients.project(result)
 

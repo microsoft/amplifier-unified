@@ -353,10 +353,9 @@ class ShellResources:
             and isinstance(row.get('path'), str) and row['path']), None) if pinned else None
         from .chat_navigation import DEFAULT_AGE
         return (bootstrap, 'workspace' if pinned else 'all', workspace,
-                view.get('navAge', DEFAULT_AGE),
-                bool(view.get('navShowAgentCreated')),
+                view.get('navAge', DEFAULT_AGE) if resource == 'recentNavigation' else view.get('navPinnedWorkspaceLocation', 'pinned'),
+                bool(view.get('navShowAgentCreated')) if resource == 'recentNavigation' else None,
                 bool(view.get('navHidePinned')) if resource == 'recentNavigation' else None,
-                view.get('navPinnedWorkspaceLocation', 'pinned') if resource == 'pinnedNavigation' else None,
                 (view.get('navPinnedPage') or 0) if resource == 'pinnedNavigation' else None)
 
     @staticmethod
