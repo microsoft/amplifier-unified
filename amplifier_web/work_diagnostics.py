@@ -2,6 +2,7 @@
 from collections import OrderedDict
 from copy import deepcopy
 import secrets
+import sqlite3
 
 STATUSES = {'unknown', 'loading', 'ready', 'retrying', 'unavailable'}
 STAGES = {'unknown', 'owner', 'source', 'projector', 'cold_resource', 'group', 'complete'}
@@ -82,12 +83,20 @@ def export_session(service, session):
     value = raw(session)
     references = value.pop('_coldFields', {})
     missing = []
-    for field in sorted(SESSION_FIELDS):
+    for field in sorted((*SESSION_FIELDS, 'workers')):
         if field in value or field not in references:
             continue
         try:
-            value[field] = load(service.db, references[field])
-        except (OSError, ValueError, KeyError, TypeError):
+            ref = references[field]
+            if field == 'workers' and ref.get('workerProjection') == 1:
+                from . import worker_store
+                value[field] = worker_store.load_workers(
+                    service.db, ref, owner=value.get('id'),
+                    expected_generation=getattr(session, '_sqlite_workers_generation', None),
+                )
+            else:
+                value[field] = load(service.db, ref)
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
             missing.append(field)
     value['exportAvailability'] = {
         'status': 'partial' if missing else 'complete', 'unavailableFields': missing}

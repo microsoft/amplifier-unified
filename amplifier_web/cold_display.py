@@ -23,6 +23,9 @@ def load(db, reference):
     if reference.get('executionProjection') in {2, 3}:
         from .execution_records import materialize
         return materialize(db, reference)
+    if reference.get('workerProjection') == 1:
+        from . import worker_store
+        return worker_store.load_workers(db, reference)
     value = resource(db, reference['$resource'])
     encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
     if hashlib.sha256(encoded.encode()).hexdigest() != reference['$resource']:
@@ -51,6 +54,15 @@ def detached(row):
                 result._sqlite_generation = gen
                 if owner is not None:
                     result._working_execution._expected_generation = gen
+            except ValueError:
+                pass
+        workers_ref = value[MARKER].get('workers')
+        if workers_ref and workers_ref.get('workerProjection') == 1 and 'workers' not in value:
+            from . import worker_store
+            try:
+                existing_wgen = getattr(row, '_sqlite_workers_generation', None)
+                wgen = existing_wgen if existing_wgen is not None else worker_store.current_generation(row.db, workers_ref)
+                result._sqlite_workers_generation = wgen
             except ValueError:
                 pass
         return result
@@ -100,13 +112,26 @@ def exclusively_owned(row, key):
     return True
 
 
+def _load_workers(row, db, reference):
+    from . import worker_store
+    return worker_store.load_workers(
+        db,
+        reference,
+        owner=dict.get(row, 'id') if isinstance(row, dict) else None,
+        expected_generation=getattr(row, '_sqlite_workers_generation', None),
+    )
+
+
 def materialize(row, db):
     value = raw(row)
     references = value.pop(MARKER, {})
     for key, reference in references.items():
         if key not in value:
-            owner = getattr(row, '_working_execution', None) if key == 'execution' else None
-            value[key] = owner.snapshot() if owner is not None else load(db, reference)
+            if key == 'workers' and reference.get('workerProjection') == 1:
+                value[key] = _load_workers(row, db, reference)
+            else:
+                owner = getattr(row, '_working_execution', None) if key == 'execution' else None
+                value[key] = owner.snapshot() if owner is not None else load(db, reference)
     return value
 
 
@@ -117,15 +142,20 @@ def cold_snapshot(row):
     any active ``_working_execution`` overlay via ``owner.detached()`` so
     callers (like ``_send``, ``_retry_message``, and ``_notify_completion``)
     observe exact current turn state without materializing multi-megabyte cold
-    execution/message blobs from disk. For mutable SQLite v3 executions,
-    freezes a detached execution copy at the snapshot boundary so later
-    commits cannot alter an existing snapshot.
+    execution/message blobs from disk. For mutable SQLite v3 executions and
+    SQLite workers, freezes a detached copy at the snapshot boundary (honoring
+    any attached generation fence) so later commits cannot alter an existing
+    snapshot.
     """
     if not isinstance(row, ColdRecord):
         return copy.deepcopy(row)
     copied = copy.deepcopy(raw(row))
     owner = getattr(row, '_working_execution', None)
     exec_ref = copied.get(MARKER, {}).get('execution')
+    workers_ref = copied.get(MARKER, {}).get('workers')
+    if workers_ref and workers_ref.get('workerProjection') == 1 and 'workers' not in copied:
+        copied['workers'] = _load_workers(row, row.db, workers_ref)
+        copied[MARKER].pop('workers', None)
     if exec_ref and exec_ref.get('executionProjection') == 3 and 'execution' not in copied:
         copied['execution'] = owner.snapshot() if owner is not None else load(row.db, exec_ref)
         copied[MARKER].pop('execution', None)
@@ -158,7 +188,10 @@ class ColdRecord(dict):
                         self.db, reference, 'nodes',
                         budget=execution_store.ReadBudget(expected_generation=expected_gen),
                     )
-                value = owner.expose() if owner is not None else load(self.db, reference)
+                if key == 'workers' and reference.get('workerProjection') == 1:
+                    value = _load_workers(self, self.db, reference)
+                else:
+                    value = owner.expose() if owner is not None else load(self.db, reference)
                 if owner is not None:
                     del self._working_execution
                 if key == 'execution' and reference.get('executionProjection') == 3:
@@ -419,8 +452,11 @@ class ColdDisplay:
                         or row.get('configurationBusy') or row.get('historyLoading')
                         or row.get('naming', {}).get('status') == 'working'
                         or any(a.get('status', 'pending') == 'pending' for a in row.get('approvals', []))
-                        or any(w.get('status') in {'working','running','starting','queued','pending','stopping'}
-                               for w in row.get('workers', []))
+                        or (any(isinstance(w, dict) and isinstance(w.get('status'), str)
+                                and w['status'] in {'working','running','starting','queued','pending','stopping'}
+                                for w in dict.__getitem__(row, 'workers'))
+                            if dict.__contains__(row, 'workers')
+                            else dict.get(row, MARKER, {}).get('workers', {}).get('activeCount', 0) > 0)
                         or (not force and now - self.recent.get(row['id'], 0) < self.IDLE_SECONDS)):
                     continue
                 control = service._state.get('runtimeControl', {}).get(row['id'])

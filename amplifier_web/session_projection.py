@@ -460,6 +460,24 @@ def persist(home, state, cache, *, session_ids=None, by_id=None, references=None
             # Keep the short history inline. Its existing commit callback can
             # still cache a detached snapshot for partial-page attribution.
             message_preparation.prepare(session, messages, pending_messages)
+        workers = value.get('workers')
+        if db is not None and isinstance(workers, list):
+            from . import worker_store
+            prior_workers_ref = (references.get(session['id'], {}) if references is not None else {}).get(MARKER, {}).get('workers')
+            if (worker_store.use_sqlite_workers() or worker_store.is_sqlite_reference(prior_workers_ref)) and worker_store.should_externalize(workers):
+                if not db.in_transaction:
+                    db.execute('BEGIN')
+                db.execute('SAVEPOINT worker_stage')
+                try:
+                    worker_ref = worker_store.sync_workers(
+                        db, session['id'], workers, existing_ref=prior_workers_ref
+                    )
+                    db.execute('RELEASE SAVEPOINT worker_stage')
+                    value[MARKER] = {**value.get(MARKER, {}), 'workers': worker_ref}
+                    value.pop('workers')
+                except (ValueError, TypeError):
+                    db.execute('ROLLBACK TO SAVEPOINT worker_stage')
+                    db.execute('RELEASE SAVEPOINT worker_stage')
         # The compatible view and immutable resource represent the same value.
         # Encode once in the existing resource format, including exact Unicode.
         text = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))

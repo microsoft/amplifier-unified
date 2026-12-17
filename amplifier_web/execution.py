@@ -101,7 +101,10 @@ def _pause_owned_workers(session, owner, identities=None):
     if not owner:
         return
     for worker in session.get('workers', []):
-        if (worker.get('runtimeOwnerId') == owner and worker.get('status') in LIVE_PHASES
+        if not isinstance(worker, dict):
+            continue
+        status = worker.get('status')
+        if (worker.get('runtimeOwnerId') == owner and isinstance(status, str) and status in LIVE_PHASES
                 and (identities is None or
                      (worker.get('kind'), worker.get('id'), worker.get('callId')) in identities)):
             worker['status'] = 'paused'
