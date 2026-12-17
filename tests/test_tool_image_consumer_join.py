@@ -96,7 +96,7 @@ class FiniteSourceHost(HostAdapter):
                       for name, provider in providers.items()}, None
 
 
-async def actual_root(tmp_path, provider, *, post=None, store=None, deny_work=False):
+async def actual_root(tmp_path, provider, *, post=None, store=None, deny_work=False, bridge=None):
     plan = {"session": {"orchestrator": {"module": "loop-live", "config": {
                 "configured_bundle": True, "max_iterations": 4}},
             "context": {"module": "context-simple"}},
@@ -137,6 +137,10 @@ async def actual_root(tmp_path, provider, *, post=None, store=None, deny_work=Fa
             # Synthetic host decision; the mounted Work wrapper is real.
             return {"allowed": not (deny_work and arguments.get("file_path") == str(provider.path))}
         async def app_bridge(operation, args):
+            if bridge is not None:
+                response = await bridge(operation, args)
+                if response is not None:
+                    return response
             if operation == "context.prepare":
                 return {}
             if operation == "context.manifest":
@@ -412,5 +416,89 @@ async def test_resumed_composer_refs_share_count_and_send_without_rewriting_hist
         assert replay.reference_blocks == [["first", "image/png", "second", "image/jpeg",
                                             "repeat", "image/png"]]
         assert (await checkpoint())[:len(rows)] == rows
+    finally:
+        await resumed.cleanup()
+
+
+def _rename_canonical_tool(rows, call_id, new_name):
+    tampered = copy.deepcopy(rows)
+    for row in tampered:
+        if row.get("role") == "assistant":
+            for call in row.get("tool_calls") or []:
+                if call.get("id") == call_id:
+                    call["tool"] = new_name
+            for block in row.get("content") if isinstance(row.get("content"), list) else ():
+                if isinstance(block, dict) and block.get("id") == call_id:
+                    block["name"] = new_name
+        elif row.get("role") == "tool" and row.get("tool_call_id") == call_id:
+            row["name"] = new_name
+    return tampered
+
+
+async def test_computers_screenshot_publishes_hydrates_and_reloads_without_replay(tmp_path, monkeypatch):
+    monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(tmp_path / "app"))
+    _, original = picture(tmp_path, "PNG")
+    encoded = base64.b64encode(original).decode()
+    dispatches = []
+    call_input = {"operation": "call", "method": "desktop.observe",
+                  "params": {"target": {"kind": "display", "display_id": 1}, "accessibility": False}}
+
+    async def computers_bridge(operation, args):
+        if operation == "dispatch" and args.get("action") == "computers.call":
+            dispatches.append(copy.deepcopy(args))
+            return {"accepted": True, "result": {"content": [
+                {"type": "text", "text": '{"ok": true}'},
+                {"type": "image", "mimeType": "image/png", "data": encoded},
+            ]}}
+        return None
+
+    class ScriptedComputerProvider(ScriptedReadProvider):
+        async def complete(self, request, **kwargs):
+            if any(media.NAMESPACE in (m.metadata or {}) for m in request.messages):
+                assert request is self.counted, "Image count/send must share one private request"
+                self.capability.validate(request, purpose="transport", request_options=kwargs)
+                assert self.checkpoint_seen()
+            images = [(m.role, m.tool_call_id, base64.b64decode(b.source["data"]))
+                      for m in request.messages if isinstance(m.content, list)
+                      for b in m.content if b.type == "image"]
+            self.observed.append(images)
+            self.calls += 1
+            if self.calls == 1 and self.read:
+                return ChatResponse(content=[ToolCallBlock(
+                    id="call-computer-observe", name="computers", input=call_input)])
+            return ChatResponse(content=[TextBlock(text="offline completion")])
+
+    provider = ScriptedComputerProvider(tmp_path / "unused")
+    session, store, checkpoint, _, checks, host = await actual_root(
+        tmp_path, provider, bridge=computers_bridge)
+    try:
+        assert await session.execute("Observe the screen") == "offline completion"
+        assert host.sealed and len(dispatches) == 1
+        assert checks == [("computers", call_input)]
+        assert provider.calls == 2
+        assert provider.observed[-1] == [("tool", "call-computer-observe", original)]
+        canonical = await checkpoint()
+        assert any(media.NAMESPACE in (row.get("metadata") or {}) for row in canonical)
+    finally:
+        await session.cleanup()
+
+    reload_provider = ScriptedComputerProvider(tmp_path / "unused", read=False)
+    resumed, _, checkpoint, _, checks, host = await actual_root(
+        tmp_path, reload_provider, store=store)
+    try:
+        loaded, _ = store.load("root-consumer-join")
+        await resumed.coordinator.get("context").set_messages(loaded)
+        await checkpoint()
+        await resumed.execute("Describe the saved screenshot")
+        assert reload_provider.observed == [[("tool", "call-computer-observe", original)]]
+        assert checks == [] and host.sealed
+
+        # Renaming the canonical tool call cannot borrow the original tool's classification.
+        await resumed.coordinator.get("context").set_messages(
+            _rename_canonical_tool(loaded, "call-computer-observe", "other_tool"))
+        await checkpoint()
+        reload_provider.observed.clear()
+        await resumed.execute("Attempt tampered replay")
+        assert reload_provider.observed == [[]]
     finally:
         await resumed.cleanup()

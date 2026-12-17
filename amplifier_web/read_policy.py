@@ -137,8 +137,8 @@ def media_read_allowed(coordinator, original_path):
     return media_read_source(coordinator, original_path) is not None
 
 
-def read_file_call_paths(canonical, session_id):
-    """Only complete canonical assistant/tool pairs can bind source arguments.
+def tool_media_sources(canonical, session_id):
+    """Only complete canonical assistant/tool pairs can bind media origins.
 
     Duplicated IDs, missing results, wrong roles/names and producer-added paths
     are not authority. This index is used only after the primary checkpoint
@@ -146,7 +146,7 @@ def read_file_call_paths(canonical, session_id):
     """
     import json
     from .host.media import NAMESPACE
-    calls, duplicates, paths, paired = {}, set(), {}, set()
+    calls, duplicates, paths, tools, paired = {}, set(), {}, {}, set()
     for index, row in enumerate(canonical):
         if row.get('role') != 'assistant':
             continue
@@ -204,13 +204,26 @@ def read_file_call_paths(canonical, session_id):
         seen.add(identity)
         name, arguments = calls.get(identity, (None, None))
         refs = ((row.get('metadata') or {}).get(NAMESPACE) or {}).get('refs', [])
-        if (identity not in paired or identity in duplicates or name != 'read_file'
-                or row.get('name', 'read_file') != 'read_file'
-                or not isinstance(arguments, dict) or not isinstance(arguments.get('file_path'), str)
-                or not arguments['file_path'] or 'offset' in arguments or 'limit' in arguments or not refs):
+        if (identity not in paired or identity in duplicates
+                or not isinstance(name, str) or not name
+                or row.get('name', name) != name or not refs):
             continue
-        if all((ref.get('provenance') or {}).get('kind') == 'tool'
-               and (ref.get('provenance') or {}).get('session_id') == session_id
-               and (ref.get('provenance') or {}).get('id') == identity for ref in refs):
-            paths[identity] = arguments['file_path']
-    return {identity: path for identity, path in paths.items() if identity not in duplicates}
+        if not all((ref.get('provenance') or {}).get('kind') == 'tool'
+                   and (ref.get('provenance') or {}).get('session_id') == session_id
+                   and (ref.get('provenance') or {}).get('id') == identity for ref in refs):
+            continue
+        if name == 'read_file':
+            if (isinstance(arguments, dict) and isinstance(arguments.get('file_path'), str)
+                    and arguments['file_path'] and 'offset' not in arguments and 'limit' not in arguments):
+                paths[identity] = arguments['file_path']
+        else:
+            tools[identity] = name
+    return (
+        {identity: path for identity, path in paths.items() if identity not in duplicates},
+        {identity: name for identity, name in tools.items() if identity not in duplicates},
+    )
+
+
+def read_file_call_paths(canonical, session_id):
+    """Return canonical read_file call paths bound to session media refs."""
+    return tool_media_sources(canonical, session_id)[0]
