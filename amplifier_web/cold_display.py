@@ -46,8 +46,10 @@ def detached(row):
         if exec_ref and exec_ref.get('executionProjection') == 3 and 'execution' not in value:
             from . import execution_store
             try:
-                meta = execution_store.selection_metadata(row.db, exec_ref, 'nodes')
-                result._sqlite_generation = meta['generation']
+                gen = execution_store.current_generation(row.db, exec_ref)
+                result._sqlite_generation = gen
+                if owner is not None:
+                    result._working_execution._expected_generation = gen
             except ValueError:
                 pass
         return result

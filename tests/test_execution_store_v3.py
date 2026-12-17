@@ -250,32 +250,59 @@ def test_v3_rejects_tuple_embedded_resources_and_enforces_shared_window_budget_a
         with pytest.raises(ValueError, match="exceeds its byte budget"):
             win2.exact("n-2")
 
-        # Generation check: concurrent write invalidates an open ExecutionWindow & detached() read.
+        # Generation check: concurrent write invalidates open ExecutionWindow, detached(),
+        # selection(detached()), and readonly(detached()) (no mixed-generation reads!).
+        from amplifier_web.execution_working_set import readonly
         small_tree = {
             "currentTurnId": "t-0",
-            "turns": [_make_turn(0)],
-            "nodes": [_make_node(0, "t-0"), _make_node(1, "t-0")],
+            "turns": [_make_turn(0, phase="running")],
+            "nodes": [_make_node(0, "t-0", phase="completed"), _make_node(1, "t-0", phase="running")],
             "retiredUsageNodes": [],
         }
         sref = execution_store.import_tree(app.db, ("sess-gen",), small_tree)
         app.db.commit()
         srow = ColdRecord({"id": "sess-gen", MARKER: {"execution": sref}}, app.db)
+        _w = working(srow)
+        assert _w is not None
         open_win = selection(srow)
         snap = cold_snapshot(srow)
         det = detached(srow)
 
-        updated_node = {**_make_node(0, "t-0"), "summary": "after-commit"}
+        updated_node0 = {**_make_node(0, "t-0", phase="completed"), "summary": "after-commit-0"}
+        updated_node1 = {**_make_node(1, "t-0", phase="running"), "summary": "after-commit-1"}
         execution_store.replace_records(
-            app.db, sref, {"nodes": {execution_records.key("nodes", updated_node): updated_node}}, owner=("sess-gen",)
+            app.db, sref, {
+                "nodes": {
+                    execution_records.key("nodes", updated_node0): updated_node0,
+                    execution_records.key("nodes", updated_node1): updated_node1,
+                }
+            }, owner=("sess-gen",),
         )
         app.db.commit()
 
-        # cold_snapshot froze its copy at snapshot time; open_win & detached() fail closed on generation drift.
         assert snap["execution"]["nodes"][0]["summary"] == "summary-0"
         with pytest.raises(ValueError, match="changed during selection"):
             _ = open_win[0]
         with pytest.raises(ValueError, match="changed during selection"):
             _ = det["execution"]
+        with pytest.raises(ValueError, match="changed during selection"):
+            selection(det)
+        with pytest.raises(ValueError, match="changed during selection"):
+            readonly(det)
+
+        # Oversized fields JSON (>4 MiB) must be rejected by ReadBudget BEFORE fetching value text.
+        huge_fields_tree = {
+            "currentTurnId": "t-0",
+            "bigMeta": "m" * (5 * 1024 * 1024),
+            "turns": [_make_turn(0)],
+            "nodes": [_make_node(0, "t-0")],
+            "retiredUsageNodes": [],
+        }
+        hf_ref = execution_store.import_tree(app.db, ("sess-hf",), huge_fields_tree)
+        app.db.commit()
+        hf_row = ColdRecord({"id": "sess-hf", MARKER: {"execution": hf_ref}}, app.db)
+        with pytest.raises(ValueError, match="exceeds its byte budget"):
+            selection(hf_row)
     finally:
         app.db.close()
 
@@ -325,6 +352,17 @@ def test_v2_to_v3_migration_preserves_ordinals_and_falls_back_on_embedded_resour
         w = working(row)
         staged = w.stage()
         assert staged["executionProjection"] == 2
+        # Newly introduced mutation with embedded $resource on an existing v3 session
+        # must roll back its speculative savepoint and fall back cleanly to v2!
+        v3_row = ColdRecord({"id": "sess-v2", MARKER: {"execution": ref_v3}}, app.db)
+        w3 = working(v3_row)
+        w3.current["nodes"].append({
+            "id": "n-new-res", "turnId": "t-0", "kind": "tool", "phase": "completed",
+            "payload": {"$resource": "c" * 64, "bytes": 42},
+        })
+        fallback_ref = w3.stage()
+        assert fallback_ref["executionProjection"] == 2
+        assert any(n["id"] == "n-new-res" for n in execution_records.materialize(app.db, fallback_ref, owner=owner)["nodes"])
     finally:
         execution_store.set_enabled(None)
         app.db.close()
@@ -355,9 +393,10 @@ async def test_cold_display_retire_is_atomic_on_save_failure_and_skips_unchanged
         # Unselect sid so ColdDisplay.retire() does not protect it as active selection.
         app._state["selectedSessionId"] = None
 
-        # Hydrate execution in memory (simulating _session(sid)), then retire with NO edits:
+        # Hydrate execution in memory (without retaining a local alias so Python 3.13
+        # exclusively_owned() allows retirement), then retire with NO edits:
         # must reuse incarnation 1 without rewriting SQLite rows!
-        _ = session["execution"]
+        session["execution"]
         assert dict.__contains__(session, "execution")
         monkeypatch.setattr(app.cold_display, "RECENT_LIMIT", 0)
         app.cold_display.retire(force=True)

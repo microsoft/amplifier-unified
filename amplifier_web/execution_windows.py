@@ -22,7 +22,8 @@ class ExecutionWindow:
         self.identity = ('execution-records', session['id'])
         if reference.get('executionProjection') == 3:
             from . import execution_store
-            self.read = execution_store.ReadBudget(4 * 1024 * 1024)
+            preset_gen = getattr(session, '_sqlite_generation', None)
+            self.read = execution_store.ReadBudget(4 * 1024 * 1024, expected_generation=preset_gen)
             self.metadata = records.selection_metadata(self.db, reference, 'nodes', owner=self.owner, read=self.read)
             self.read.expected_generation = self.metadata['generation']
         else:

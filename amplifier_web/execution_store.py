@@ -64,6 +64,7 @@ class ReadBudget:
     def __init__(self, max_bytes: int = 4 * 1024 * 1024, *, expected_generation: int | None = None):
         self.remaining = max_bytes
         self.expected_generation = expected_generation
+        self._fields_cache: dict[str, dict] = {}
 
     def charge(self, size: int) -> None:
         if size > self.remaining:
@@ -196,7 +197,8 @@ def _session_id_from_owner(owner) -> str:
     return owner[0]
 
 
-def _verify_meta(db, reference, *, owner=None, budget: ReadBudget | None = None):
+def _verify_header(db, reference, *, owner=None, budget: ReadBudget | None = None):
+    """Verify owner, incarnation, and optional generation without fetching ``fields`` JSON."""
     if not is_sqlite_reference(reference):
         raise ValueError('Invalid SQLite execution reference.')
     sid = reference['$sqliteExecution']
@@ -208,7 +210,7 @@ def _verify_meta(db, reference, *, owner=None, budget: ReadBudget | None = None)
     row = db.execute(
         'SELECT incarnation, generation, next_nodes_seq, next_turns_seq, next_retired_seq, '
         'nodes_count, turns_count, retired_count, pending_observation, pending_work, '
-        'pending_voice, unassigned_nodes, fields '
+        'pending_voice, unassigned_nodes, length(CAST(fields AS BLOB)) '
         'FROM execution_meta WHERE session_id=?',
         (sid,),
     ).fetchone()
@@ -217,6 +219,28 @@ def _verify_meta(db, reference, *, owner=None, budget: ReadBudget | None = None)
     if budget is not None and budget.expected_generation is not None and row[1] != budget.expected_generation:
         raise ValueError('Saved execution positions changed during selection.')
     return sid, row
+
+
+def _read_fields_checked(db, sid: str, fields_bytes: int, *, budget: ReadBudget | None = None) -> dict:
+    """Fetch ``fields`` JSON at most once per budget, enforcing byte_len before reading."""
+    if budget is not None:
+        cached = budget._fields_cache.get(sid)
+        if cached is not None:
+            return copy.deepcopy(cached)
+        budget.charge(fields_bytes)
+    row = db.execute('SELECT fields FROM execution_meta WHERE session_id=?', (sid,)).fetchone()
+    if row is None:
+        raise ValueError('Saved execution positions changed during selection.')
+    parsed = json.loads(row[0])
+    if budget is not None:
+        budget._fields_cache[sid] = parsed
+        return copy.deepcopy(parsed)
+    return parsed
+
+
+def current_generation(db, reference, *, owner=None) -> int:
+    _, header = _verify_header(db, reference, owner=owner)
+    return int(header[1])
 
 
 def _recompute_summary(db, sid: str) -> tuple[bool, bool, bool, bool]:
@@ -407,12 +431,12 @@ def import_v2(db, owner, v2_reference: dict) -> dict:
 
 def replace_records(db, reference, changes: dict, *, fields=None, owner=None) -> dict:
     """Stage exact row replacements/deletions in SQLite, preserving ordinals and transaction atomicity."""
-    sid, meta = _verify_meta(db, reference, owner=owner)
+    sid, meta = _verify_header(db, reference, owner=owner)
     incarnation = meta[0]
     generation = meta[1] + 1
     next_seq = {'nodes': meta[2], 'turns': meta[3], 'retiredUsageNodes': meta[4]}
     counts = {'nodes': meta[5], 'turns': meta[6], 'retiredUsageNodes': meta[7]}
-    fields_text = meta[12]
+    fields_text = None
 
     if fields is not None:
         if set(fields) & set(COLLECTIONS):
@@ -461,46 +485,65 @@ def replace_records(db, reference, changes: dict, *, fields=None, owner=None) ->
                     )
 
     obs, work, voice, unassigned = _recompute_summary(db, sid)
-    db.execute(
-        'UPDATE execution_meta SET generation=?, next_nodes_seq=?, next_turns_seq=?, '
-        'next_retired_seq=?, nodes_count=?, turns_count=?, retired_count=?, '
-        'pending_observation=?, pending_work=?, pending_voice=?, unassigned_nodes=?, fields=? '
-        'WHERE session_id=?',
-        (
-            generation,
-            next_seq['nodes'],
-            next_seq['turns'],
-            next_seq['retiredUsageNodes'],
-            counts['nodes'],
-            counts['turns'],
-            counts['retiredUsageNodes'],
-            1 if obs else 0,
-            1 if work else 0,
-            1 if voice else 0,
-            1 if unassigned else 0,
-            fields_text,
-            sid,
-        ),
-    )
+    if fields_text is not None:
+        db.execute(
+            'UPDATE execution_meta SET generation=?, next_nodes_seq=?, next_turns_seq=?, '
+            'next_retired_seq=?, nodes_count=?, turns_count=?, retired_count=?, '
+            'pending_observation=?, pending_work=?, pending_voice=?, unassigned_nodes=?, fields=? '
+            'WHERE session_id=?',
+            (
+                generation,
+                next_seq['nodes'],
+                next_seq['turns'],
+                next_seq['retiredUsageNodes'],
+                counts['nodes'],
+                counts['turns'],
+                counts['retiredUsageNodes'],
+                1 if obs else 0,
+                1 if work else 0,
+                1 if voice else 0,
+                1 if unassigned else 0,
+                fields_text,
+                sid,
+            ),
+        )
+    else:
+        db.execute(
+            'UPDATE execution_meta SET generation=?, next_nodes_seq=?, next_turns_seq=?, '
+            'next_retired_seq=?, nodes_count=?, turns_count=?, retired_count=?, '
+            'pending_observation=?, pending_work=?, pending_voice=?, unassigned_nodes=? '
+            'WHERE session_id=?',
+            (
+                generation,
+                next_seq['nodes'],
+                next_seq['turns'],
+                next_seq['retiredUsageNodes'],
+                counts['nodes'],
+                counts['turns'],
+                counts['retiredUsageNodes'],
+                1 if obs else 0,
+                1 if work else 0,
+                1 if voice else 0,
+                1 if unassigned else 0,
+                sid,
+            ),
+        )
     _bump_storage_layout_v2(db)
     return _make_reference(sid, incarnation, obs, work, voice, unassigned)
 
 
 def read_fields(db, reference, *, owner=None, budget: ReadBudget | None = None) -> dict:
-    _, meta = _verify_meta(db, reference, owner=owner, budget=budget)
-    if budget is not None:
-        budget.charge(len(meta[12].encode('utf-8')))
-    return json.loads(meta[12])
+    sid, meta = _verify_header(db, reference, owner=owner, budget=budget)
+    return _read_fields_checked(db, sid, meta[12], budget=budget)
 
 
 def selection_metadata(db, reference, kind: str, *, owner=None, budget: ReadBudget | None = None) -> dict:
-    _, meta = _verify_meta(db, reference, owner=owner, budget=budget)
-    if budget is not None:
-        budget.charge(len(meta[12].encode('utf-8')))
+    sid, meta = _verify_header(db, reference, owner=owner, budget=budget)
+    fields = _read_fields_checked(db, sid, meta[12], budget=budget)
     idx_next = {'nodes': 2, 'turns': 3, 'retiredUsageNodes': 4}[kind]
     idx_count = {'nodes': 5, 'turns': 6, 'retiredUsageNodes': 7}[kind]
     return {
-        'fields': json.loads(meta[12]),
+        'fields': fields,
         'next': meta[idx_next],
         'count': meta[idx_count],
         'generation': meta[1],
@@ -508,7 +551,7 @@ def selection_metadata(db, reference, kind: str, *, owner=None, budget: ReadBudg
 
 
 def read_entry(db, reference, kind: str, identity: str, *, owner=None, budget: ReadBudget | None = None):
-    sid, _ = _verify_meta(db, reference, owner=owner, budget=budget)
+    sid, _ = _verify_header(db, reference, owner=owner, budget=budget)
     if budget is not None:
         # Check byte_len before fetching large JSON bodies into Python memory.
         sized = db.execute(
@@ -543,7 +586,7 @@ def read_window(db, reference, kind: str, *, start=0, limit=100, owner=None,
                 max_bytes=4 * 1024 * 1024, budget: ReadBudget | None = None) -> dict:
     if type(start) is not int or type(limit) is not int or start < 0 or not 0 <= limit <= PAGE_ROWS:
         raise ValueError('Choose a bounded execution window.')
-    sid, meta = _verify_meta(db, reference, owner=owner, budget=budget)
+    sid, meta = _verify_header(db, reference, owner=owner, budget=budget)
     idx_count = {'nodes': 5, 'turns': 6, 'retiredUsageNodes': 7}[kind]
     total = meta[idx_count]
     active_budget = budget if budget is not None else ReadBudget(max_bytes)
@@ -579,7 +622,7 @@ def read_window(db, reference, kind: str, *, start=0, limit=100, owner=None,
 
 
 def rank(db, reference, kind: str, ordinal: int, *, owner=None, budget: ReadBudget | None = None):
-    sid, _ = _verify_meta(db, reference, owner=owner, budget=budget)
+    sid, _ = _verify_header(db, reference, owner=owner, budget=budget)
     exists = db.execute(
         'SELECT 1 FROM execution_rows WHERE session_id=? AND kind=? AND seq=?',
         (sid, kind, ordinal),
@@ -593,8 +636,8 @@ def rank(db, reference, kind: str, ordinal: int, *, owner=None, budget: ReadBudg
     return int(row[0])
 
 
-def read_collection(db, reference, kind: str, *, owner=None) -> list:
-    sid, _ = _verify_meta(db, reference, owner=owner)
+def read_collection(db, reference, kind: str, *, owner=None, budget: ReadBudget | None = None) -> list:
+    sid, _ = _verify_header(db, reference, owner=owner, budget=budget)
     return [
         json.loads(text)
         for (text,) in db.execute(
@@ -604,9 +647,9 @@ def read_collection(db, reference, kind: str, *, owner=None) -> list:
     ]
 
 
-def materialize(db, reference, *, owner=None) -> dict:
-    sid, meta = _verify_meta(db, reference, owner=owner)
-    result = json.loads(meta[12])
+def materialize(db, reference, *, owner=None, budget: ReadBudget | None = None) -> dict:
+    sid, meta = _verify_header(db, reference, owner=owner, budget=budget)
+    result = _read_fields_checked(db, sid, meta[12], budget=budget)
     for kind in COLLECTIONS:
         result[kind] = [
             json.loads(text)
@@ -618,8 +661,8 @@ def materialize(db, reference, *, owner=None) -> dict:
     return result
 
 
-def read_usage(db, reference, *, owner=None) -> dict:
-    sid, _ = _verify_meta(db, reference, owner=owner)
+def read_usage(db, reference, *, owner=None, budget: ReadBudget | None = None) -> dict:
+    sid, _ = _verify_header(db, reference, owner=owner, budget=budget)
     return {
         kind: [
             json.loads(text)
@@ -632,9 +675,9 @@ def read_usage(db, reference, *, owner=None) -> dict:
     }
 
 
-def read_active(db, reference, *, owner=None) -> dict:
-    sid, meta = _verify_meta(db, reference, owner=owner)
-    result = json.loads(meta[12])
+def read_active(db, reference, *, owner=None, budget: ReadBudget | None = None) -> dict:
+    sid, meta = _verify_header(db, reference, owner=owner, budget=budget)
+    result = _read_fields_checked(db, sid, meta[12], budget=budget)
     for kind in COLLECTIONS:
         result[kind] = [
             json.loads(text)
