@@ -3325,3 +3325,361 @@ def test_run_closes_running_desktop_app_and_retries_prepare_on_windows(tmp_path,
     with pytest.raises(RuntimeError, match='stop-after-prepare'):
         asyncio.run(online.run(value))
     assert attempts == {'prepare': 2, 'closed': 1}
+
+
+def _stale_handoff_fixtures(saved, monkeypatch, *, journal_result='rolled-back', setup_hash=None):
+    """Create stale task-app-recovery.json, task-restart.json, and completed rollback journal on a stopped task."""
+    from amplifier_web import (
+        application_retention,
+        windows_app_recovery as recovery,
+        windows_launcher_refresh as refresh,
+        windows_service as service,
+        windows_task_runtime as runtime,
+    )
+    saved.state['run'] = None
+    saved.state['service'] = {'state': 3, 'instances': 0, 'xml': '<owned-task />'}
+    saved.owner.spec.supervised = True
+    saved.owner.spec.data_dir = str(saved.home)
+    saved.owner.spec.python = str(online.payload.prefix(saved.root) / 'pythonw.exe')
+    monkeypatch.setattr(service, '_read', lambda *a, **kw: (dict(saved.state['service']), saved.owner.spec))
+    monkeypatch.setattr(online.upgrade, '_stopped', lambda root, xml=None, *, home=None: (dict(saved.state['service']), saved.owner.spec))
+    monkeypatch.setattr(runtime, 'read', lambda spec: None)
+    monkeypatch.setattr(application_retention, 'process_references', lambda refs: [])
+
+    @contextmanager
+    def dead_process(pid):
+        yield None
+
+    monkeypatch.setattr(runtime, 'process', dead_process)
+
+    reg = saved.owner.spec.registration_id
+    run_rec = {
+        'schema': 1, 'registration': reg, 'run': 'c' * 32,
+        'pid': 4321, 'created': '134000000000000001',
+        'image': r'C:\Amplifier\host\python\pythonw.exe',
+        'phase': 'listening',
+    }
+    restart = {
+        'schema': 1, 'run': run_rec,
+        'target': {'revision': 'b' * 40, 'generation': 'e' * 32, 'attemptId': 'f' * 32},
+    }
+    owner_id = {'prefix': str(online.payload.prefix(saved.root)), 'digest': 'd' * 64}
+    graph = [{'name': 'amplifier-unified', 'version': '0.142.20',
+              'url': 'https://github.com/microsoft/amplifier-unified', 'revision': '1' * 40}]
+    rec_value = {
+        'schema': 1, 'registration': reg, 'restart': restart,
+        'promoted': {'schema': 1, 'bootstrap': owner_id, 'revision': 'b' * 40,
+                     'generation': 'e' * 32, 'version': '0.145.1', 'componentDigest': '2' * 64},
+        'previous': None, 'bootstrap': owner_id, 'installation': owner_id,
+        'identity': {'version': '0.142.20', 'revision': '1' * 40, 'instanceId': '3' * 32},
+        'graph': graph, 'extras': [], 'artifact': None, 'status': 'prepared',
+    }
+    rec_path = saved.services / recovery.FILE
+    restart_path = saved.services / runtime.RESTART
+    rec_path.write_text(json.dumps(rec_value))
+    restart_path.write_text(json.dumps(restart))
+
+    monkeypatch.setattr(
+        saved.owner, 'handoff_in_flight',
+        lambda: bool(
+            rec_path.exists()
+            and json.loads(rec_path.read_text()).get('status') in {'prepared', 'restoring'}
+        ),
+    )
+
+    digest = 'eef9dd07' + '0' * 56
+    old_id = {'prefix': str(online.payload.prefix(saved.root)), 'digest': digest}
+    orig_delivery = {**saved.request['delivery'], 'url': 'https://example.com/AmplifierHost-0.142.20-windows-x86_64.zip'}
+    _, _, _, consumer_map = _valid_consumer_receipt_pair(saved.root, old_id, '0.142.20', '1' * 40, orig_delivery)
+    journal_setup = {
+        'root': str(saved.root), 'selection': str(saved.root / 'new.json'),
+        'payload': str(saved.root / 'new'), 'selectionSha256': setup_hash or ('9' * 64),
+    }
+    journal = {
+        'schema': 1, 'done': True, 'result': journal_result, 'packaged': True,
+        'wheel': None, 'entries': {}, 'wasRunning': False,
+        'registration': reg, 'root': str(saved.root),
+        'prefix': str(online.payload.prefix(saved.root)),
+        'old': old_id,
+        'from': {'version': '0.142.20', 'revision': '1' * 40},
+        'to': {'version': '0.145.1', 'revision': '2' * 40},
+        'previous': str(saved.root / 'launcher-0.142.20-eef9dd07'),
+        'unused': str(saved.root / 'launcher-not-used'),
+        'pointer': None, 'setup': journal_setup, 'setupTask': '<owned-task />',
+        'consumer': consumer_map,
+    }
+    journal_path = saved.services / refresh.JOURNAL
+    journal_path.write_text(json.dumps(journal))
+    return rec_path, restart_path, journal_path, journal
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['installed', 'repair-available'])
+@pytest.mark.parametrize('journal_result', ['rolled-back', 'unchanged'])
+async def test_repair_reconciles_stale_recovery_restart_and_completed_rollback_journal_on_stopped_task(
+        stopped_preparation, monkeypatch, selected, mode, journal_result):
+    saved = stopped_preparation
+    rec_path, restart_path, journal_path, _ = _stale_handoff_fixtures(
+        saved, monkeypatch, journal_result=journal_result, setup_hash='9' * 64,
+    )
+    if mode == 'installed':
+        # Simulate Arcade Run 1: no unified-setup-started.json, only stale service artifacts.
+        (saved.root / online.uninstall.STARTED).unlink()
+        (saved.root / 'new.json').unlink()
+        shutil.rmtree(saved.root / 'new')
+
+    real_discover = online.discover
+
+    def fake_discover(destination):
+        if (saved.root / online.uninstall.STARTED).exists():
+            return real_discover(destination)
+        return online._result(
+            saved.root, 'installed', 'Existing', kind='consumer',
+            home=str(saved.home), operation=None, channel='recommended',
+        )
+
+    monkeypatch.setattr(online, 'discover', fake_discover)
+    monkeypatch.setattr(online, '_verified', lambda _: selected)
+    monkeypatch.setattr(online, '_not_older', lambda *a, **kw: None)
+
+    child_calls = []
+
+    async def fake_child(root, python, value, phase):
+        child_calls.append(phase)
+        assert not rec_path.exists()
+        assert not restart_path.exists()
+        assert not journal_path.exists()
+        return online._result(root, 'installed', 'Upgraded cleanly')
+
+    monkeypatch.setattr(online, '_child', fake_child)
+    req = {k: v for k, v in saved.request.items() if k not in {'operation', 'phase', 'startup'}}
+    req.update(yes=True, repair=True, channel='recommended')
+
+    result = await online.run(req)
+    assert result['status'] == 'installed'
+    assert child_calls == ['maintenance', 'finish']
+    assert not rec_path.exists()
+    assert not restart_path.exists()
+    assert not journal_path.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', [
+    'running-task', 'foreground-host-lock', 'active-process-ref',
+    'unfinished-journal', 'refreshed-journal', 'foreign-journal',
+])
+async def test_repair_refuses_reconciling_unsafe_state_or_non_rollback_journal(
+        stopped_preparation, monkeypatch, case):
+    from amplifier_web import application_retention
+    from amplifier_web.reset import repair_lock
+    saved = stopped_preparation
+    rec_path, restart_path, journal_path, journal = _stale_handoff_fixtures(
+        saved, monkeypatch, journal_result='rolled-back', setup_hash='9' * 64,
+    )
+
+    if case == 'running-task':
+        saved.state['service'] = {'state': 4, 'instances': 1, 'xml': '<owned-task />'}
+        saved.state['run'] = {'pid': 5555, 'created': '134000000000000001', 'run': 'a' * 32}
+    elif case == 'active-process-ref':
+        monkeypatch.setattr(application_retention, 'process_references', lambda refs: [7777])
+    elif case == 'unfinished-journal':
+        rec_path.unlink()
+        restart_path.unlink()
+        unfinished = {k: v for k, v in journal.items() if k not in {'done', 'result'}}
+        journal_path.write_text(json.dumps(unfinished))
+    elif case == 'refreshed-journal':
+        rec_path.unlink()
+        restart_path.unlink()
+        journal_path.write_text(json.dumps({**journal, 'result': 'refreshed'}))
+    elif case == 'foreign-journal':
+        rec_path.unlink()
+        restart_path.unlink()
+        journal_path.write_text(json.dumps({**journal, 'registration': 'f' * 32}))
+
+    before_rec = rec_path.read_bytes() if rec_path.exists() else None
+    before_restart = restart_path.read_bytes() if restart_path.exists() else None
+    before_journal = journal_path.read_bytes() if journal_path.exists() else None
+
+    if case == 'foreground-host-lock':
+        with repair_lock(saved.home, shared=True):
+            with pytest.raises((OSError, RuntimeError, ValueError)):
+                online._reconcile_stopped_repair_artifacts(saved.root, saved.home)
+    elif case == 'active-process-ref':
+        with pytest.raises(ValueError, match='still in use'):
+            online._reconcile_stopped_repair_artifacts(saved.root, saved.home)
+    else:
+        assert online._reconcile_stopped_repair_artifacts(saved.root, saved.home)['changed'] is False
+
+    assert (rec_path.read_bytes() if rec_path.exists() else None) == before_rec
+    assert (restart_path.read_bytes() if restart_path.exists() else None) == before_restart
+    assert (journal_path.read_bytes() if journal_path.exists() else None) == before_journal
+
+
+def test_repair_preserves_matching_rolled_back_journal_for_baseline_proof(stopped_preparation, monkeypatch):
+    saved = stopped_preparation
+    selection_hash = hashlib.sha256((saved.root / 'new.json').read_bytes()).hexdigest()
+    rec_path, restart_path, journal_path, _ = _stale_handoff_fixtures(
+        saved, monkeypatch, journal_result='rolled-back', setup_hash=selection_hash,
+    )
+    rec_path.unlink()
+    restart_path.unlink()
+    before_journal = journal_path.read_bytes()
+
+    assert online._reconcile_stopped_repair_artifacts(saved.root, saved.home)['changed'] is False
+    assert journal_path.read_bytes() == before_journal
+
+
+def test_repair_preserves_nonmatching_rolled_back_journal_when_host_damaged_needs_baseline(
+        stopped_preparation, monkeypatch):
+    saved = stopped_preparation
+    rec_path, restart_path, journal_path, journal = _stale_handoff_fixtures(
+        saved, monkeypatch, journal_result='rolled-back', setup_hash='9' * 64,
+    )
+    rec_path.unlink()
+    restart_path.unlink()
+    journal_with_baseline = {
+        **journal,
+        'setupBaseline': {'manifestSha256': 'a' * 64, 'snapshot': {'python/python.exe': 'b' * 64}},
+    }
+    journal_path.write_text(json.dumps(journal_with_baseline))
+    monkeypatch.setattr(
+        online.payload, 'runtime',
+        lambda root: (_ for _ in ()).throw(ValueError('Damaged host requires setupBaseline proof')),
+    )
+    before_journal = journal_path.read_bytes()
+
+    assert online._reconcile_stopped_repair_artifacts(saved.root, saved.home)['changed'] is False
+    assert journal_path.read_bytes() == before_journal
+
+
+def test_repair_refuses_journal_deletion_when_task_starts_during_process_scan(stopped_preparation, monkeypatch):
+    from amplifier_web import application_retention
+    saved = stopped_preparation
+    rec_path, restart_path, journal_path, _ = _stale_handoff_fixtures(
+        saved, monkeypatch, journal_result='rolled-back', setup_hash='9' * 64,
+    )
+    rec_path.unlink()
+    restart_path.unlink()
+    before_journal = journal_path.read_bytes()
+    calls = {'n': 0}
+
+    def scan_then_start(refs):
+        calls['n'] += 1
+        if calls['n'] == 2:
+            saved.state['service'] = {'state': 4, 'instances': 1, 'xml': '<owned-task />'}
+        return []
+
+    monkeypatch.setattr(application_retention, 'process_references', scan_then_start)
+    with pytest.raises(ValueError, match='changed'):
+        online._reconcile_stopped_repair_artifacts(saved.root, saved.home)
+    assert journal_path.read_bytes() == before_journal
+
+
+@pytest.mark.asyncio
+async def test_older_unbound_repair_refuses_before_mutating_stale_artifacts(
+        stopped_preparation, monkeypatch, selected):
+    saved = stopped_preparation
+    rec_path, restart_path, journal_path, _ = _stale_handoff_fixtures(
+        saved, monkeypatch, journal_result='rolled-back', setup_hash='9' * 64,
+    )
+    before_rec = rec_path.read_bytes()
+    before_restart = restart_path.read_bytes()
+    before_journal = journal_path.read_bytes()
+
+    monkeypatch.setattr(online, '_verified', lambda _: selected)
+    monkeypatch.setattr(
+        online, '_not_older',
+        lambda *a, **kw: (_ for _ in ()).throw(ValueError('This installation is newer than the selected channel. Its files were kept.')),
+    )
+    monkeypatch.setattr(online, '_child', lambda *a, **kw: pytest.fail('no child after downgrade refusal'))
+
+    req = {k: v for k, v in saved.request.items() if k not in {'operation', 'phase', 'startup'}}
+    req.update(yes=True, repair=True, channel='recommended')
+
+    with pytest.raises(ValueError, match='newer than the selected channel'):
+        await online.run(req)
+
+    assert rec_path.read_bytes() == before_rec
+    assert restart_path.read_bytes() == before_restart
+    assert journal_path.read_bytes() == before_journal
+
+
+@pytest.mark.asyncio
+async def test_confirmed_repair_rechecks_bound_witness_after_process_scan_before_deletion(
+        stopped_preparation, monkeypatch, selected, plan_identity):
+    from amplifier_web import application_retention
+    saved = stopped_preparation
+    rec_path, restart_path, journal_path, _ = _stale_handoff_fixtures(
+        saved, monkeypatch, journal_result='rolled-back', setup_hash='9' * 64,
+    )
+    before_rec = rec_path.read_bytes()
+    before_restart = restart_path.read_bytes()
+    before_journal = journal_path.read_bytes()
+
+    monkeypatch.setattr(online, '_verified', lambda _: selected)
+    monkeypatch.setattr(online, '_not_older', lambda *a, **kw: None)
+    plan_req = {k: v for k, v in saved.request.items() if k not in {'root', 'kind', 'phase', 'operation', 'yes', 'repair', 'startup'}}
+    plan_req.update(action='plan', confirmPlan=True)
+    planned = await online.run(plan_req)
+    assert planned['plan']['canConfirm'] is True and planned['plan']['action'] == 'repair'
+
+    mutated = {'done': False}
+
+    def scan_and_mutate_complete(refs):
+        if not mutated['done']:
+            mutated['done'] = True
+            complete_path = saved.root / online.uninstall.COMPLETE
+            complete_path.write_text(json.dumps({**json.loads(complete_path.read_text()), 'tampered': True}))
+        return []
+
+    monkeypatch.setattr(application_retention, 'process_references', scan_and_mutate_complete)
+    install_req = {
+        **plan_req, 'action': 'install', 'yes': True,
+        'selection': planned['selection'], 'confirmation': planned['confirmation'],
+    }
+    with pytest.raises(ValueError, match='changed'):
+        await online.run(install_req)
+
+    assert rec_path.read_bytes() == before_rec
+    assert restart_path.read_bytes() == before_restart
+    assert journal_path.read_bytes() == before_journal
+
+
+def test_rebind_after_reconcile_enforces_exact_pointer_postimage(stopped_preparation, monkeypatch, plan_identity):
+    from amplifier_web.consumer_online_setup import confirmation
+    saved = stopped_preparation
+    before_found, before_authority = online._bound_discovery(str(saved.root))
+    confirmed = {
+        'destination': str(saved.root), 'action': 'install', 'confirmPlan': True,
+        'selection': before_found['selection'],
+    }
+    confirmed['confirmation'] = confirmation(confirmed, before_found, before_authority)
+
+    swapped_authority = {
+        **before_authority,
+        'files': {**before_authority['files'], 'application': 'f' * 64},
+    }
+    swapped_found = {
+        **before_found,
+        'selection': {'schemaVersion': 1, 'identity': hashlib.sha256(online._json(swapped_authority)).hexdigest()},
+    }
+    monkeypatch.setattr(online, '_bound_discovery', lambda dest, reserved=None: (swapped_found, swapped_authority))
+
+    # Cleanup-only reconciliation must reject ANY application pointer change.
+    with pytest.raises(ValueError, match='changed unexpectedly'):
+        online._rebind_after_reconcile(
+            confirmed, before_found, before_authority, restored=False, expected_pointer_sha256=None,
+        )
+
+    # Restoration must reject a mismatched application pointer hash.
+    with pytest.raises(ValueError, match='application selection changed unexpectedly'):
+        online._rebind_after_reconcile(
+            confirmed, before_found, before_authority, restored=True, expected_pointer_sha256='a' * 64,
+        )
+
+    # Restoration must accept ONLY the exact verified postimage hash.
+    after_found, after_authority, rebound = online._rebind_after_reconcile(
+        confirmed, before_found, before_authority, restored=True, expected_pointer_sha256='f' * 64,
+    )
+    assert after_authority['files']['application'] == 'f' * 64
+    assert rebound['selection'] == after_found['selection']
