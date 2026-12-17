@@ -941,6 +941,7 @@ class AppService:
                 'voiceName': voice.get('voice','marin'),
                 'fallbackVoiceName': voice.get('fallback_voice',''),
                 'voiceInterruptions': voice.get('interruptions',True),
+                'voiceLanguage': voice.get('language', 'en'),
             }
             # Retain derived preferences only, never complete configuration or
             # credentials. A changing file must be read again on the next call.
@@ -955,7 +956,7 @@ class AppService:
         self.state["settings"].update(
             bundle=bundle_defaults["effective"],
             preferredVoice=preferences['preferredVoice'],
-            fallbackVoiceName=preferences['fallbackVoiceName'],fallbackVoice=preferences['fallbackVoice'],voiceName=preferences['voiceName'],voiceInterruptions=preferences['voiceInterruptions'])
+            fallbackVoiceName=preferences['fallbackVoiceName'],fallbackVoice=preferences['fallbackVoice'],voiceName=preferences['voiceName'],voiceInterruptions=preferences['voiceInterruptions'],voiceLanguage=preferences['voiceLanguage'])
         self._shared_preferences_stamp = stamp_value
         self._browser_snapshot = None
         # A different client can select a different workspace. Its preferences
@@ -4704,7 +4705,7 @@ class AppService:
                 pending.append((self.update_manager.command, update_command + ((safe_retry,) if safe_retry else ())))
             elif action == "settings.update":
                 patch = dict(args["patch"])
-                if set(patch) - {"preferredVoice", "fallbackVoice", "voiceName", "fallbackVoiceName", "voiceInterruptions", "bundle", "workspace", "notifications", "updates", "workspaces"}:
+                if set(patch) - {"preferredVoice", "fallbackVoice", "voiceName", "fallbackVoiceName", "voiceInterruptions", "voiceLanguage", "bundle", "workspace", "notifications", "updates", "workspaces"}:
                     raise AppError("Unknown setting.")
                 if 'workspaces' in patch:
                     from .workspace_placement import validate_settings
@@ -4732,6 +4733,12 @@ class AppService:
                         patch={**patch,'fallbackVoiceName':''}
                 if 'voiceInterruptions' in patch and type(patch['voiceInterruptions']) is not bool:
                     raise AppError('Voice interruptions must be on or off.')
+                if 'voiceLanguage' in patch:
+                    from .voice_settings import validate_language
+                    validated_lang = validate_language(patch['voiceLanguage'])
+                    if validated_lang is None:
+                        raise AppError("Choose a valid voice transcription language (for example 'en') or 'auto'.")
+                    patch = {**patch, 'voiceLanguage': validated_lang}
                 if "bundle" in patch and (not isinstance(patch["bundle"],str) or not patch["bundle"].strip()):
                     raise AppError("Enter a default bundle.")
                 if "updates" in patch:
@@ -4758,10 +4765,10 @@ class AppService:
                     patch = {**patch, "updates": {**self.state["settings"].get("updates",{}), **options}}
                     if patch["updates"].get("autoInstall") and not patch["updates"].get("autoCheck"):
                         raise AppError("Enable automatic checking before automatic installation.")
-                if {"preferredVoice", "fallbackVoice", "voiceName", "fallbackVoiceName", "voiceInterruptions", "bundle"}.intersection(patch):
+                if {"preferredVoice", "fallbackVoice", "voiceName", "fallbackVoiceName", "voiceInterruptions", "voiceLanguage", "bundle"}.intersection(patch):
                     from .preferences import SettingsStore
                     def save_shared(settings):
-                        for old, key in (("preferredVoice", "preferred_model"), ("fallbackVoice", "fallback_model"), ("voiceName", "voice"), ("fallbackVoiceName", "fallback_voice"), ("voiceInterruptions", "interruptions")):
+                        for old, key in (("preferredVoice", "preferred_model"), ("fallbackVoice", "fallback_model"), ("voiceName", "voice"), ("fallbackVoiceName", "fallback_voice"), ("voiceInterruptions", "interruptions"), ("voiceLanguage", "language")):
                             if old in patch:
                                 settings.setdefault("voice", {})[key] = patch[old]
                         if "bundle" in patch:

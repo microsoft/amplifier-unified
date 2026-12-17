@@ -8,6 +8,7 @@ import asyncio
 import base64
 import io
 import os
+import re
 import time
 import sys
 import wave
@@ -22,16 +23,33 @@ SAMPLE = "Hello! I'm ready to help."
 PRIVATE_KEY = 'AMPLIFIER_VOICE_API_KEY'
 VALID_MIC_MODES = frozenset({'push_to_talk', 'open_mic'})
 VALID_REPLY_MODES = frozenset({'silent', 'spoken'})
+DEFAULT_VOICE_LANGUAGE = 'en'
+_VOICE_LANGUAGE_RE = re.compile(r'^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$', re.I)
+
+
+def validate_language(value) -> str | None:
+    """Return a normalized transcription language code ('en', 'es', 'auto', ...) or None."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned == 'auto':
+        return 'auto'
+    if _VOICE_LANGUAGE_RE.fullmatch(cleaned):
+        return cleaned
+    return None
 
 
 def definitions(schema, string):
     return {
         'voice.configuration': ('Read voice availability and credential source names, never key values.', schema()),
-        'voice.configure': ('Choose voice microphone mode, reply mode, or the host/private OpenAI key; changes apply to the next call.', {
+        'voice.configure': ('Choose voice microphone mode, reply mode, transcription language, or the host/private OpenAI key; changes apply to the next call.', {
             **schema({'source': {'enum': ['environment', 'private']}, 'apiKey': string(4000),
                       'micMode': {'enum': sorted(VALID_MIC_MODES)},
-                      'replyMode': {'enum': sorted(VALID_REPLY_MODES)}}, []),
-            'anyOf': [{'required': ['source']}, {'required': ['micMode']}, {'required': ['replyMode']}],
+                      'replyMode': {'enum': sorted(VALID_REPLY_MODES)},
+                      'voiceLanguage': string(32)}, []),
+            'anyOf': [{'required': ['source']}, {'required': ['micMode']}, {'required': ['replyMode']}, {'required': ['voiceLanguage']}],
             'dependentRequired': {'apiKey': ['source']}}),
         'voice.preview': ('Generate a short audible sample with the selected voice model. No microphone or conversation is sent.', schema(
             {'model': {'enum': ['gpt-live-1', 'gpt-realtime-2.1']}, 'voice': string(100)}, ['model', 'voice'])),
@@ -62,10 +80,26 @@ def reply_mode(service) -> str:
     return value if isinstance(value, str) and value in VALID_REPLY_MODES else 'spoken'
 
 
+def voice_language(service) -> str:
+    """Saved Realtime transcription language ('en' by default; 'auto' disables pinning)."""
+    if hasattr(service, 'data_dir'):
+        settings = SettingsStore(service.data_dir).read(service.default_workspace)
+        stored = validate_language(settings.get('voice', {}).get('language'))
+        if stored is not None:
+            return stored
+    state = getattr(service, 'state', None)
+    if isinstance(state, dict):
+        state_lang = validate_language((state.get('settings') or {}).get('voiceLanguage'))
+        if state_lang is not None:
+            return state_lang
+    return DEFAULT_VOICE_LANGUAGE
+
+
 def configuration(manager):
     return {'available': bool(manager.api_key), 'source': manager.credential_source,
             'micMode': mic_mode(manager.service),
             'replyMode': reply_mode(manager.service),
+            'voiceLanguage': voice_language(manager.service),
             'environmentAvailable': bool(os.environ.get('OPENAI_API_KEY')),
             'privateKeyAvailable': bool(os.environ.get(PRIVATE_KEY)),
             'reason': None if manager.api_key else 'Add an OpenAI API key in Voice settings to enable calls and previews.'}
@@ -85,11 +119,15 @@ async def dispatch(service, action, args):
             source = args.get('source')
             mode = args.get('micMode')
             rmode = args.get('replyMode')
+            raw_language = args.get('voiceLanguage')
+            language = validate_language(raw_language) if 'voiceLanguage' in args else None
             if 'micMode' in args and (not isinstance(mode, str) or mode not in VALID_MIC_MODES):
                 raise VoiceError('Choose push_to_talk or open_mic.', 400, 'invalid_mic_mode')
             if 'replyMode' in args and (not isinstance(rmode, str) or rmode not in VALID_REPLY_MODES):
                 raise VoiceError('Choose silent or spoken.', 400, 'invalid_reply_mode')
-            if source is None and ('apiKey' in args or (mode is None and rmode is None)):
+            if 'voiceLanguage' in args and language is None:
+                raise VoiceError("Choose a valid language code (for example 'en') or 'auto'.", 400, 'invalid_voice_language')
+            if source is None and ('apiKey' in args or (mode is None and rmode is None and language is None)):
                 raise VoiceError('Choose a credential source when changing its key.', 400)
             value = args.get('apiKey', '').strip()
             if source == 'environment' and not os.environ.get('OPENAI_API_KEY'):
@@ -107,8 +145,12 @@ async def dispatch(service, action, args):
                 changes['mic_mode'] = mode
             if rmode is not None:
                 changes['reply_mode'] = rmode
+            if language is not None:
+                changes['language'] = language
             await asyncio.to_thread(store.update, service.default_workspace, 'global',
                                     lambda settings: settings.setdefault('voice', {}).update(changes))
+            if language is not None and isinstance(service.state.get('settings'), dict):
+                service.state['settings']['voiceLanguage'] = language
     manager.credential_source = key_source(service)
     result = configuration(manager)
     async with service.lock:

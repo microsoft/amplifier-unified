@@ -96,7 +96,7 @@ async def test_storage_failure_does_not_mask_provider_error_or_closure(tmp_path)
     await call.handle({'type': 'error', 'error': {'code': 'server_error'}})
     call.final.set()
     result = await call.close()
-    assert result == {'closed': True, 'finalized': True, 'workContinues': True}
+    assert result == {'closed': True, 'finalized': True, 'workPaused': False, 'workContinues': True}
     assert 'Reconnect the call' in call.service.statuses[0]['error']
     assert 'server_error' not in call.service.statuses[0]['error']
     assert call.manager.protocol_diagnostics.storage_error is True
@@ -215,5 +215,5 @@ async def test_windows_private_storage_refusal_does_not_interrupt_close(tmp_path
     call = make_call(tmp_path)
     call.final.set()
     result = await call.close()
-    assert result == {'closed': True, 'finalized': True, 'workContinues': True}
+    assert result == {'closed': True, 'finalized': True, 'workPaused': False, 'workContinues': True}
     assert call.manager.protocol_diagnostics.storage_error is True

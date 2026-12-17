@@ -23,18 +23,32 @@ _FILLER_PREFIX = re.compile(
     r"^(?:(?:ok(?:ay)?|alright|all right|yeah|yep|yes|hey|uh|um|well|please|now|so)[,\s]+)+",
     re.I,
 )
+_CORRECTION_PREFIX = re.compile(
+    r"^(?:(?:actually(?:\s*,?\s*no)?|wait(?:\s*,?\s*no)?|sorry(?:\s*,?\s*no)?|never\s*mind|no)[,\s]+)+",
+    re.I,
+)
 _POLITE_PREFIX = re.compile(
-    r"^(?:(?:go ahead and|go and|can you|could you|would you|please)\s+)+",
+    r"^(?:(?:go ahead and|go and|can you|could you|would you|please|let'?s(?:\s+just)?|just)\s+)+",
     re.I,
 )
 _POLITE_SUFFIX = re.compile(r"(?:[,\s]+(?:please|for me|now))+$", re.I)
 
+_SCROLL_TOP = re.compile(
+    r"^(?:(?:scroll|go|jump)(?:\s+back)?(?:\s+all\s+the\s+way)?\s+(?:to\s+(?:the\s+)?top|up\s+to\s+(?:the\s+)?top)|"
+    r"scroll\s+all\s+the\s+way\s+up|back\s+to\s+(?:the\s+)?top)$",
+    re.I,
+)
+_SCROLL_BOTTOM = re.compile(
+    r"^(?:(?:scroll|go|jump)(?:\s+back)?(?:\s+all\s+the\s+way)?\s+(?:to\s+(?:the\s+)?bottom|down\s+to\s+(?:the\s+)?bottom)|"
+    r"scroll\s+all\s+the\s+way\s+down|back\s+to\s+(?:the\s+)?bottom)$",
+    re.I,
+)
 _SCROLL_DOWN = re.compile(
-    r"^(?:scroll(?:\s+the)?(?:\s+page)?\s+down(?:\s+a\s+(?:little|bit))?|page\s+down)$",
+    r"^(?:scroll(?:\s+back)?(?:\s+the)?(?:\s+page)?\s+down(?:\s+a\s+(?:little|bit))?|page\s+down)$",
     re.I,
 )
 _SCROLL_UP = re.compile(
-    r"^(?:scroll(?:\s+the)?(?:\s+page)?\s+up(?:\s+a\s+(?:little|bit))?|page\s+up)$",
+    r"^(?:scroll(?:\s+back)?(?:\s+the)?(?:\s+page)?\s+up(?:\s+a\s+(?:little|bit))?|page\s+up)$",
     re.I,
 )
 _SCROLL_MORE = re.compile(
@@ -59,6 +73,7 @@ _COMPOUND_RE = re.compile(
 )
 
 _SCROLL_CACHE_TTL_SECONDS = 15.0
+_SCROLL_EDGE_AMOUNT = 2400
 _WORK_DOMAIN_MARKERS = ("work", "corp", "enterprise", "office", "company")
 
 
@@ -68,6 +83,8 @@ class ReflexCommand:
     direction: int = 0
     amount: int = 600
     query: str = ""
+    edge: str = ""  # "" | "top" | "bottom"
+    correction: bool = False
 
 
 @dataclass
@@ -79,6 +96,7 @@ class ReflexResult:
     summary: str = ""
     error: str = ""
     duplicate: bool = False
+    correction: bool = False
 
 
 @dataclass
@@ -113,53 +131,75 @@ def reset_session_reflex_state(session_id: str | None = None) -> None:
         _SESSION_REFLEX_STATE.pop(session_id, None)
 
 
-def _normalize_utterance(text: str) -> str:
+def _strip_correction_and_normalize(text: str) -> tuple[str, bool]:
     cleaned = re.sub(r"\s+", " ", (text or "").strip())
     cleaned = re.sub(r"[.!?]+$", "", cleaned).strip()
     cleaned = re.sub(r"\b(\w+)-\1\b", r"\1", cleaned, flags=re.I)
-    for _ in range(3):
+    correction = False
+    for _ in range(4):
         prev = cleaned
         cleaned = _FILLER_PREFIX.sub("", cleaned).strip()
+        corr = _CORRECTION_PREFIX.match(cleaned)
+        if corr:
+            remainder = cleaned[corr.end():].strip()
+            if remainder:
+                correction = True
+                cleaned = remainder
         cleaned = _POLITE_PREFIX.sub("", cleaned).strip()
         cleaned = _POLITE_SUFFIX.sub("", cleaned).strip()
         if cleaned == prev:
             break
+    return cleaned, correction
+
+
+def is_correction_utterance(text: str) -> bool:
+    """Return True when the utterance begins with a spoken mid-flight correction prefix."""
+    cleaned, correction = _strip_correction_and_normalize(text)
+    return bool(correction and cleaned)
+
+
+def _normalize_utterance(text: str) -> str:
+    cleaned, _ = _strip_correction_and_normalize(text)
     return cleaned
 
 
 def match_reflex(text: str, *, session_id: str | None = None) -> ReflexCommand | None:
     """Return a bounded, reversible reflex command or None (escalate to Amplifier)."""
-    cleaned = _normalize_utterance(text)
+    cleaned, correction = _strip_correction_and_normalize(text)
     if not cleaned or len(cleaned) > 120 or _COMPOUND_RE.search(cleaned):
         return None
+    if _SCROLL_TOP.match(cleaned):
+        return ReflexCommand(kind="scroll", direction=-1, amount=_SCROLL_EDGE_AMOUNT, edge="top", correction=correction)
+    if _SCROLL_BOTTOM.match(cleaned):
+        return ReflexCommand(kind="scroll", direction=1, amount=_SCROLL_EDGE_AMOUNT, edge="bottom", correction=correction)
     if _SCROLL_DOWN.match(cleaned):
         amount = 300 if re.search(r"\b(?:little|bit)\b", cleaned, re.I) else 600
-        return ReflexCommand(kind="scroll", direction=1, amount=amount)
+        return ReflexCommand(kind="scroll", direction=1, amount=amount, correction=correction)
     if _SCROLL_UP.match(cleaned):
         amount = 300 if re.search(r"\b(?:little|bit)\b", cleaned, re.I) else 600
-        return ReflexCommand(kind="scroll", direction=-1, amount=amount)
+        return ReflexCommand(kind="scroll", direction=-1, amount=amount, correction=correction)
     if _SCROLL_MORE.match(cleaned) and session_id:
         prev = _SESSION_REFLEX_STATE.get(session_id, {})
         direction = prev.get("last_scroll_direction")
         at = prev.get("last_scroll_at", 0.0)
         if direction in (-1, 1) and time.monotonic() - at < _SCROLL_CACHE_TTL_SECONDS:
-            return ReflexCommand(kind="scroll", direction=direction, amount=350)
+            return ReflexCommand(kind="scroll", direction=direction, amount=350, correction=correction)
         return None
     if _CLOSE_TAB.match(cleaned):
-        return ReflexCommand(kind="tab_close")
+        return ReflexCommand(kind="tab_close", correction=correction)
     if _NAV_BACK.match(cleaned):
-        return ReflexCommand(kind="back")
+        return ReflexCommand(kind="back", correction=correction)
     if _NAV_FORWARD.match(cleaned):
-        return ReflexCommand(kind="forward")
+        return ReflexCommand(kind="forward", correction=correction)
     if _CLEAR_INK.match(cleaned):
-        return ReflexCommand(kind="clear_ink")
+        return ReflexCommand(kind="clear_ink", correction=correction)
     match = _FOCUS.match(cleaned)
     if match:
         target_phrase = match.group(1).strip()
         target_phrase = re.sub(r"^(?:my|the)\s+", "", target_phrase, flags=re.I).strip()
         if not target_phrase or len(target_phrase) > 64 or target_phrase.lower() in {"it", "that", "this", "there"}:
             return None
-        return ReflexCommand(kind="focus", query=target_phrase)
+        return ReflexCommand(kind="focus", query=target_phrase, correction=correction)
     return None
 
 
@@ -386,15 +426,23 @@ async def _resolve_fresh_browser_tab(
     return None
 
 
-def _is_busy_or_fenced(service, computers, session_id: str, expected_epoch: int | None = None) -> bool:
+def _is_busy_or_fenced(
+    service,
+    computers,
+    session_id: str,
+    expected_epoch: int | None = None,
+    *,
+    allow_while_working: bool = False,
+) -> bool:
     if computers is not None:
         if getattr(computers, "running", {}).get(session_id):
             return True
         if expected_epoch is not None and getattr(computers, "selection_epochs", {}).get(session_id, 0) != expected_epoch:
             return True
-    session = next((row for row in service.state.get("sessions", []) if row.get("id") == session_id), None)
-    if session is not None and session.get("status") == "working":
-        return True
+    if not allow_while_working:
+        session = next((row for row in service.state.get("sessions", []) if row.get("id") == session_id), None)
+        if session is not None and session.get("status") == "working":
+            return True
     return False
 
 
@@ -584,7 +632,7 @@ async def try_execute_reflex(
         return None
 
     computers = getattr(service, "computers", None)
-    if _is_busy_or_fenced(service, computers, session_id):
+    if _is_busy_or_fenced(service, computers, session_id, allow_while_working=cmd.correction):
         return None
     sel_epoch = getattr(computers, "selection_epochs", {}).get(session_id, 0) if computers is not None else None
 
@@ -599,7 +647,7 @@ async def try_execute_reflex(
         timing.mark("target.resolved")
 
     # 2. Re-check steering / selection fence after async resolution.
-    if _is_busy_or_fenced(service, computers, session_id, expected_epoch=sel_epoch):
+    if _is_busy_or_fenced(service, computers, session_id, expected_epoch=sel_epoch, allow_while_working=cmd.correction):
         return None
 
     # 3. Admit and durably record the command only once a concrete target is bound.
@@ -614,6 +662,7 @@ async def try_execute_reflex(
             outcome=str(dup.get("outcome") or "admitted"),
             summary=str(dup.get("summary") or "Command already submitted."),
             duplicate=True,
+            correction=cmd.correction,
         )
 
     # 4. Execute through Computers.dispatch / ink_overlay and always record terminal outcome.
@@ -624,15 +673,16 @@ async def try_execute_reflex(
             await service.ink_overlay.dispatch("ink.clear", {"sessionId": session_id})
             if timing:
                 timing.mark("reach.dispatched")
-            result = ReflexResult(handled=True, action="ink.clear", target="overlay", outcome="verified", summary="Cleared screen ink.")
+            result = ReflexResult(handled=True, action="ink.clear", target="overlay", outcome="verified", summary="Cleared screen ink.", correction=cmd.correction)
         else:
             # Final fence check immediately prior to mutation.
-            if _is_busy_or_fenced(service, computers, session_id, expected_epoch=sel_epoch):
-                result = ReflexResult(handled=True, action=plan["kind"], target="fenced", outcome="error", error="Interrupted by newer work or target change.", summary="Interrupted by newer work or target change.")
+            if _is_busy_or_fenced(service, computers, session_id, expected_epoch=sel_epoch, allow_while_working=cmd.correction):
+                result = ReflexResult(handled=True, action=plan["kind"], target="fenced", outcome="error", error="Interrupted by newer work or target change.", summary="Interrupted by newer work or target change.", correction=cmd.correction)
             else:
                 result = await _execute_plan(computers, session_id, plan, command_id=command_id, timing=timing)
+                result.correction = cmd.correction
     except Exception as exc:
-        result = ReflexResult(handled=True, action=plan["kind"], target="unknown", outcome="unknown", error=str(exc), summary=str(exc))
+        result = ReflexResult(handled=True, action=plan["kind"], target="unknown", outcome="unknown", error=str(exc), summary=str(exc), correction=cmd.correction)
 
     await _update_command_receipt(service, command_id, result.outcome, result.summary)
     await _record_reflex_receipt(
@@ -753,8 +803,14 @@ async def _execute_plan(
             active_browser_target=tab,
             active_browser_at=time.monotonic(),
         )
-        word = "down" if cmd.direction > 0 else "up"
-        return ReflexResult(handled=True, action="scroll", target=f"tab:{tab.get('tab_id')}", outcome="verified", summary=f"Scrolled {word}.")
+        if cmd.edge == "top":
+            summary = "Scrolled to the top."
+        elif cmd.edge == "bottom":
+            summary = "Scrolled to the bottom."
+        else:
+            word = "down" if cmd.direction > 0 else "up"
+            summary = f"Scrolled {word}."
+        return ReflexResult(handled=True, action="scroll", target=f"tab:{tab.get('tab_id')}", outcome="verified", summary=summary)
 
     if kind == "tab_close":
         tab = plan["tab"]

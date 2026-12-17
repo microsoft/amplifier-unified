@@ -14,9 +14,17 @@ import pytest
 
 from amplifier_web import voice_settings
 from amplifier_web.errors import AppError
+from amplifier_web.ink_overlay import _DEFINITIONS as INK_DEFINITIONS
 from amplifier_web.performance_diagnostics import PerformanceDiagnostics
-from amplifier_web.voice import setup_routes, spoken_reference
-from amplifier_web.voice_reflex import match_reflex, reset_session_reflex_state
+from amplifier_web.voice import (
+    VoiceError,
+    _is_ignorable_silent_transcript,
+    setup_routes,
+    spoken_reference,
+)
+from amplifier_web.voice_input_projection import decode as decode_voice_input
+from amplifier_web.voice_reflex import is_correction_utterance, match_reflex, reset_session_reflex_state
+from jsonschema import validate as jsonschema_validate
 from test_voice import Service, Socket
 
 
@@ -370,3 +378,310 @@ async def test_silent_focus_personal_edge_profile_with_synthetic_accounts(fast_v
     focus_call = service.computers.calls[1][1]["arguments"]
     assert focus_call["params"]["params"] == {"window_id": 555, "focused": True}
     assert focus_call["params"]["target"]["profile_id"] == "p-personal"
+
+
+async def test_realtime_transcription_language_pin_connect_update_and_auto(fast_voice_http):
+    client, manager, socket, service = fast_voice_http
+
+    # 1. Default pins language="en" on connect AND on live reply-mode session.update.
+    resp = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp.status == 200
+    call_id = (await resp.json())["id"]
+    cfg = _provider_session(manager, "realtime")
+    assert cfg["audio"]["input"]["transcription"] == {"model": "gpt-4o-transcribe", "language": "en"}
+
+    toggle = await client.post("/api/voice/reply-mode", json={"id": call_id, "replyMode": "spoken"})
+    assert toggle.status == 200
+    upd = [e for e in socket.sent if e.get("type") == "session.update"][-1]["session"]
+    assert upd["audio"]["input"]["transcription"] == {"model": "gpt-4o-transcribe", "language": "en"}
+    await client.post("/api/voice/end", json={"id": call_id})
+
+    # 2. Custom language via voice.configure persists and pins on connect.
+    configured = await voice_settings.dispatch(service, "voice.configure", {"voiceLanguage": "es"})
+    assert configured["voiceLanguage"] == "es"
+    resp2 = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp2.status == 200
+    cfg2 = _provider_session(manager, "realtime")
+    assert cfg2["audio"]["input"]["transcription"] == {"model": "gpt-4o-transcribe", "language": "es"}
+    await client.post("/api/voice/end", json={"id": (await resp2.json())["id"]})
+
+    # 3. "auto" omits language key entirely so Realtime auto-detects.
+    configured_auto = await voice_settings.dispatch(service, "voice.configure", {"voiceLanguage": "auto"})
+    assert configured_auto["voiceLanguage"] == "auto"
+    resp3 = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp3.status == 200
+    cfg3 = _provider_session(manager, "realtime")
+    assert cfg3["audio"]["input"]["transcription"] == {"model": "gpt-4o-transcribe"}
+    await client.post("/api/voice/end", json={"id": (await resp3.json())["id"]})
+
+    # 4. Invalid language is rejected cleanly.
+    with pytest.raises(VoiceError) as exc_info:
+        await voice_settings.dispatch(service, "voice.configure", {"voiceLanguage": "english please!"})
+    assert exc_info.value.status == 400
+    assert exc_info.value.code == "invalid_voice_language"
+
+
+def test_silent_transcript_noise_filter_rules():
+    for empty in ("", "   ", "...", "?!", "---"):
+        ignored, reason = _is_ignorable_silent_transcript(empty)
+        assert ignored is True and reason in {"empty", "punctuation_only"}
+
+    for filler in ("uh", "Um.", "uhh", "umm", "hm", "hmm?", "mm", "mhm", "er", "erm", "ah", "eh", "oh", "huh", "uh, um"):
+        ignored, reason = _is_ignorable_silent_transcript(filler)
+        assert ignored is True and reason == "filler", (filler, ignored, reason)
+
+    for cmd in ("back", "forward", "stop", "pause", "resume", "yes", "no", "close",
+                "clear", "scroll", "up", "down", "cancel", "done", "okay", "ok", "zoom"):
+        ignored, reason = _is_ignorable_silent_transcript(cmd)
+        assert ignored is False and reason is None, (cmd, ignored, reason)
+
+    for phantom in (
+        "Bhuel, cad is féidir liom cabhrú leat?",
+        "Thanks for watching!",
+        "Thank you for watching.",
+        "Subtitles by Amara.org",
+        "Please subscribe.",
+    ):
+        ignored, reason = _is_ignorable_silent_transcript(phantom, language="en")
+        assert ignored is True and reason == "hallucination", (phantom, ignored, reason)
+
+    # Non-Latin-script-only hallucination rejected when pinned to English, allowed for auto/native language.
+    assert _is_ignorable_silent_transcript("ご視聴ありがとうございました", language="en") == (True, "non_latin_script")
+    assert _is_ignorable_silent_transcript("ご視聴ありがとうございました", language="auto") == (False, None)
+    assert _is_ignorable_silent_transcript("ご視聴ありがとうございました", language="ja") == (False, None)
+    # Real speech preceded by a filler is never dropped.
+    assert _is_ignorable_silent_transcript("uh, scroll down", language="en") == (False, None)
+
+
+async def test_at1_silent_phantom_and_filler_transcripts_never_trigger_turns_chat_or_ink(fast_voice_http):
+    client, manager, socket, service = fast_voice_http
+    resp = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp.status == 200
+    call = manager.call
+
+    samples = [
+        ("noise-gaelic", "Bhuel, cad is féidir liom cabhrú leat?"),
+        ("noise-uh", "uh"),
+        ("noise-watch", "Thanks for watching!"),
+        ("noise-punct", "..."),
+    ]
+    for item_id, text in samples:
+        await call.handle({
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": item_id,
+            "transcript": text,
+        })
+    if call.tasks:
+        await asyncio.gather(*list(call.tasks))
+
+    assert service.calls == []
+    assert service.transcripts == []
+    assert service.state["sessions"][0]["messages"] == []
+    assert service.ink_overlay.calls == []
+    assert not any(e.get("type") == "response.create" for e in socket.sent)
+
+    ignored_ops = [
+        t["operation"] for t in service.performance_diagnostics.runtime_timings
+        if t["kind"] == "voice.copilot" and str(t.get("operation", "")).startswith("ignored_noise:")
+    ]
+    assert "ignored_noise:hallucination" in ignored_ops
+    assert "ignored_noise:filler" in ignored_ops
+    assert "ignored_noise:punctuation_only" in ignored_ops
+
+
+async def test_at1_hangup_pauses_unfinished_work_and_durable_platter_survives_call_end(fast_voice_http):
+    client, manager, socket, service = fast_voice_http
+    service.dispatch = AsyncMock(return_value={"accepted": True, "result": {"state": "requested"}})
+    resp = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp.status == 200
+    call_id = (await resp.json())["id"]
+    call = manager.call
+
+    # Simulate an active unfinished turn on this session while a Silent delegated request is in flight.
+    service.state["sessions"][0].update(
+        status="working",
+        interruptionRevision=4,
+        collaborationGeneration={"id": "gen-active-1", "interruptionRevision": 4},
+    )
+    await call.handle({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item-work-1",
+        "transcript": "Compare the Stranger Things listings and summarize the best deal",
+    })
+    await asyncio.sleep(0)
+    assert len(service.calls) == 1
+    delegated_prompt, cmd_id, _ = service.calls[0]
+    assert "ink.upsert" in delegated_prompt
+    assert "clipboard_capture" in delegated_prompt
+    assert "pauses unfinished work" in delegated_prompt
+    decoded = decode_voice_input(delegated_prompt, cmd_id)
+    assert decoded is not None and "Stranger Things" in decoded["text"]
+
+    # Hangup mid-run stops listening and pauses unfinished work via conversation.pause.
+    end_resp = await client.post("/api/voice/end", json={"id": call_id})
+    assert end_resp.status == 200
+    end_body = await end_resp.json()
+    assert end_body["closed"] is True
+    assert end_body["workPaused"] is True
+    assert end_body["workContinues"] is False
+    assert call.closed is True and socket.closed is True
+    service.dispatch.assert_awaited_once_with(
+        "conversation.pause",
+        {"sessionId": "main", "generationId": "gen-active-1", "interruptionRevision": 4},
+        origin="ui",
+        command_id=f"voice-hangup-pause:{call_id}:gen-active-1",
+    )
+
+    # Hangup-pause notice is surfaced as a persistent ink.upsert callout platter (not 6s ink.status).
+    pause_upserts = [args for action, args in service.ink_overlay.calls if action == "ink.upsert"]
+    assert len(pause_upserts) == 1
+    assert "Paused — call ended." in pause_upserts[0]["kind"]["text"]
+    jsonschema_validate(pause_upserts[0], INK_DEFINITIONS["ink.upsert"][1])
+
+    # When the in-flight Silent reply completes AFTER call end, its durable platter STILL lands on screen.
+    service.result.set()
+    if call.tasks:
+        await asyncio.gather(*list(call.tasks))
+
+    all_upserts = [args for action, args in service.ink_overlay.calls if action == "ink.upsert"]
+    assert len(all_upserts) == 2
+    final_platter = all_upserts[-1]
+    assert final_platter["id"] == "voice-reply-main"
+    assert final_platter["kind"] == {"type": "callout", "text": "Verified work result"}
+    jsonschema_validate(final_platter, INK_DEFINITIONS["ink.upsert"][1])
+    assert not any(action == "ink.status" for action, _ in service.ink_overlay.calls)
+
+
+def test_at2_match_reflex_top_bottom_and_correction_prefixes():
+    top = match_reflex("Scroll all the way to the top")
+    assert top is not None and top.kind == "scroll" and top.direction == -1 and top.edge == "top" and top.correction is False
+
+    go_top = match_reflex("Go all the way to the top")
+    assert go_top is not None and go_top.edge == "top" and go_top.direction == -1
+
+    corr_bottom = match_reflex("Actually, no, let's just scroll back to the bottom")
+    assert corr_bottom is not None
+    assert corr_bottom.kind == "scroll" and corr_bottom.direction == 1 and corr_bottom.edge == "bottom"
+    assert corr_bottom.correction is True
+
+    for phrase in (
+        "Actually no, scroll to the bottom",
+        "Wait, no, scroll down",
+        "Never mind, go back",
+        "No, close this tab",
+    ):
+        cmd = match_reflex(phrase)
+        assert cmd is not None and cmd.correction is True, phrase
+
+    # Bare "no" or conversational corrections without a reflex verb must escalate (not match a reflex).
+    assert match_reflex("No") is None
+    assert match_reflex("Actually, no, summarize the second listing instead") is None
+    assert is_correction_utterance("Actually, no, summarize the second listing instead") is True
+
+
+async def test_at2_mid_flight_spoken_correction_cancels_inflight_scroll_and_surfaces_platter(fast_voice_http):
+    client, manager, _, service = fast_voice_http
+    active_tab = {
+        "kind": "browser",
+        "route": "browser_extension",
+        "profile_id": "p1",
+        "connection_id": "c1",
+        "tab_id": 88,
+        "window_id": 12,
+        "active": True,
+        "last_accessed": 500.0,
+    }
+    first_scroll_started = asyncio.Event()
+    first_scroll_cancelled = False
+
+    async def scripted_dispatch(action, args, origin, caller=None, command_id=None):
+        nonlocal first_scroll_cancelled
+        service.computers.calls.append((action, args, origin, caller, command_id))
+        if action == "computers.targets":
+            return {"accepted": True, "result": {"targets": [{"kind": "browser", "target": active_tab}]}}
+        params = (args.get("arguments") or {}).get("params") or {}
+        delta_y = (params.get("params") or {}).get("delta_y", 0)
+        if delta_y < 0:
+            first_scroll_started.set()
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                first_scroll_cancelled = True
+                raise
+        return {"accepted": True, "result": {"content": [{"type": "text", "text": json.dumps({"result": {"status": "completed"}})}]}}
+
+    service.computers.dispatch = scripted_dispatch
+    resp = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp.status == 200
+    call = manager.call
+
+    # 1. Start slow upward scroll-to-top reflex.
+    await call.handle({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item-top-1",
+        "transcript": "Scroll all the way to the top",
+    })
+    await asyncio.wait_for(first_scroll_started.wait(), timeout=2.0)
+
+    # 2. Spoken mid-flight correction arrives -> cancels upward scroll and scrolls to bottom immediately.
+    await call.handle({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item-corr-2",
+        "transcript": "Actually, no, scroll back to the bottom",
+    })
+    if call.tasks:
+        await asyncio.gather(*list(call.tasks))
+
+    assert first_scroll_cancelled is True
+    assert service.calls == []
+    scroll_deltas = [
+        ((c[1].get("arguments") or {}).get("params") or {}).get("params", {}).get("delta_y")
+        for c in service.computers.calls
+        if c[0] == "computers.call"
+    ]
+    assert scroll_deltas == [-2400, 2400]
+
+    # Durable platter confirms the correction.
+    upserts = [args for action, args in service.ink_overlay.calls if action == "ink.upsert"]
+    assert len(upserts) == 1
+    assert "Correction received" in upserts[0]["kind"]["text"]
+    assert "Scrolled to the bottom." in upserts[0]["kind"]["text"]
+    jsonschema_validate(upserts[0], INK_DEFINITIONS["ink.upsert"][1])
+
+
+async def test_at2_correction_reflex_runs_immediately_while_amplifier_turn_is_working(fast_voice_http):
+    client, manager, _, service = fast_voice_http
+    active_tab = {
+        "kind": "browser",
+        "route": "browser_extension",
+        "profile_id": "p1",
+        "connection_id": "c1",
+        "tab_id": 55,
+        "window_id": 15,
+        "active": True,
+        "last_accessed": 900.0,
+    }
+    service.computers.responses = [
+        {"accepted": True, "result": {"targets": [{"kind": "browser", "target": active_tab}]}},
+        {"accepted": True, "result": {"content": [{"type": "text", "text": json.dumps({"result": {"status": "completed"}})}]}},
+    ]
+    service.state["sessions"][0]["status"] = "working"
+
+    resp = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp.status == 200
+    call = manager.call
+
+    await call.handle({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item-corr-working",
+        "transcript": "Actually, no, scroll back to the bottom",
+    })
+    if call.tasks:
+        await asyncio.gather(*list(call.tasks))
+
+    assert service.calls == []
+    scroll_call = service.computers.calls[-1][1]["arguments"]["params"]
+    assert scroll_call["action"] == "scroll"
+    assert scroll_call["params"]["delta_y"] == 2400
+    upserts = [args for action, args in service.ink_overlay.calls if action == "ink.upsert"]
+    assert len(upserts) == 1 and "Correction received" in upserts[0]["kind"]["text"]
