@@ -107,6 +107,8 @@ try{
  // (unfolded) message path. With the default now ON, the fixture's ordinary
  // phase would otherwise be folded and silently prove nothing.
  await openSettingsPage(page,'appearance');
+ const mediaAdvanced=page.locator('.a-appearance-more');
+ if(!await mediaAdvanced.evaluate(node=>node.open))await mediaAdvanced.locator(':scope > summary').click();
  const mediaCollapse=page.getByRole('checkbox',{name:'Collapse earlier updates',exact:true});
  await expect(mediaCollapse).toBeVisible();await mediaCollapse.uncheck();
  await page.waitForFunction(()=>window.amplifier.getState().appearance?.effective?.collapseInterimReplies===false);
