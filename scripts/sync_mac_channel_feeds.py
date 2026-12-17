@@ -17,6 +17,7 @@ import base64
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -30,6 +31,9 @@ DELIVERY_WORKFLOW = 'release-delivery.yml'
 CHANNELS = ('experimental', 'preview', 'recommended')
 TARGETS = ('darwin-aarch64', 'darwin-x86_64')
 FEEDS = tuple(f'appcast-full-{target}.xml' for target in TARGETS)
+SHELL_RECEIPT = 'shell-build-receipt.json'
+SHELLS_PATH = 'shells.json'
+THIN_DMG = 'Amplifier-macOS-thin.dmg'
 SPARKLE = '{http://www.andymatuschak.org/xml-namespaces/sparkle}'
 TAG_RE = re.compile(r'v[0-9]+\.[0-9]+\.[0-9]+')
 SIGNATURE_RE = re.compile(
@@ -177,6 +181,119 @@ def load_feeds(release: dict, source_repo: str = SOURCE_REPO, *, raw_api=gh_raw)
     return tag, next(iter(builds)), feeds
 
 
+def load_shell_receipt(release: dict, source_repo: str = SOURCE_REPO, *, raw_api=gh_raw) -> dict | None:
+    """Download and verify shell-build-receipt.json when present on a thin Mac release."""
+    rows = release.get('assets') or []
+    matches = [a for a in rows if isinstance(a, dict) and a.get('name') == SHELL_RECEIPT]
+    if not matches:
+        return None
+    if len(matches) != 1 or type(matches[0].get('id')) is not int or matches[0]['id'] < 1:
+        raise ValueError(f'{SHELL_RECEIPT}: expected one published asset')
+    asset = matches[0]
+    raw = raw_api(
+        'api',
+        f'repos/{source_repo}/releases/assets/{asset["id"]}',
+        '-H',
+        'Accept: application/octet-stream',
+    )
+    expected_digest = asset.get('digest', '')
+    if (
+        not isinstance(expected_digest, str)
+        or not re.fullmatch(r'sha256:[a-f0-9]{64}', expected_digest)
+        or 'sha256:' + hashlib.sha256(raw).hexdigest() != expected_digest
+    ):
+        raise ValueError(f'{SHELL_RECEIPT}: SHA-256 digest mismatch or missing digest')
+
+    receipt = json.loads(raw.decode('utf-8'))
+    tag = release.get('tag_name', '')
+    expected_version = version(tag)
+    installer = receipt.get('installer') if isinstance(receipt, dict) else None
+    if (
+        not isinstance(receipt, dict)
+        or receipt.get('kind') != 'thin-shell-build'
+        or receipt.get('notarized') is not True
+        or receipt.get('version') != expected_version
+        or receipt.get('packageKind') != 'macos-universal-thin-dmg'
+        or not isinstance(receipt.get('source'), str)
+        or not re.fullmatch(r'[0-9a-f]{40}', receipt['source'])
+        or not isinstance(receipt.get('manifestSha256'), str)
+        or not re.fullmatch(r'[0-9a-f]{64}', receipt['manifestSha256'])
+        or not isinstance(installer, dict)
+        or installer.get('filename') != THIN_DMG
+        or not isinstance(installer.get('sha256'), str)
+        or not re.fullmatch(r'[0-9a-f]{64}', installer['sha256'])
+        or type(installer.get('size')) is not int
+        or installer['size'] < 1
+    ):
+        raise ValueError(f'{SHELL_RECEIPT}: invalid or unnotarized thin Mac shell receipt')
+
+    dmg_matches = [a for a in rows if isinstance(a, dict) and a.get('name') == THIN_DMG]
+    if len(dmg_matches) != 1:
+        raise ValueError(f'{THIN_DMG}: expected one published asset matching {SHELL_RECEIPT}')
+    dmg_asset = dmg_matches[0]
+    if dmg_asset.get('size') != installer['size']:
+        raise ValueError(f'{THIN_DMG}: release asset size does not match {SHELL_RECEIPT}')
+    dmg_digest = dmg_asset.get('digest')
+    if dmg_digest is not None and dmg_digest != 'sha256:' + installer['sha256']:
+        raise ValueError(f'{THIN_DMG}: release asset SHA-256 does not match {SHELL_RECEIPT}')
+
+    return {
+        'version': expected_version,
+        'source': receipt['source'],
+        'manifestSha256': receipt['manifestSha256'],
+        'packageKind': receipt['packageKind'],
+        'installer': {
+            'url': f'https://github.com/{source_repo}/releases/download/{tag}/{THIN_DMG}',
+            'sha256': installer['sha256'],
+            'size': installer['size'],
+        },
+    }
+
+
+def _build_updated_shells(
+    existing_entries: dict[str, dict],
+    selected_channels: tuple[str, ...] | list[str],
+    shell_receipt: dict,
+    prefix: str,
+    *,
+    api,
+) -> bytes | None:
+    """Compute updated shells.json bytes for both Mac targets, or None if already up to date."""
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import publish_shells
+
+    entry = existing_entries.get(SHELLS_PATH)
+    if entry is None:
+        current = publish_shells.empty_catalog()
+    else:
+        if entry.get('type') != 'blob' or entry.get('mode') == '120000':
+            raise ValueError(f'{SHELLS_PATH}: must be a regular file, not {entry.get("type")}/{entry.get("mode")}')
+        blob = api('api', f'{prefix}/git/blobs/{entry["sha"]}')
+        if blob.get('encoding') != 'base64':
+            raise ValueError(f'{SHELLS_PATH}: unexpected Git blob encoding {blob.get("encoding")!r}')
+        current = json.loads(base64.b64decode(blob['content']).decode('utf-8'))
+
+    updated = current
+    for target, preview in (('darwin-aarch64', False), ('darwin-x86_64', True)):
+        updated = publish_shells.apply_shell_update(
+            updated,
+            targets=[target],
+            selected_channels=list(selected_channels),
+            version=shell_receipt['version'],
+            source=shell_receipt['source'],
+            manifest_sha256=shell_receipt['manifestSha256'],
+            package_kind=shell_receipt['packageKind'],
+            installer=shell_receipt['installer'],
+            preview=preview,
+        )
+    desired_bytes = publish_shells.encoded(updated)
+    if entry is not None and entry.get('sha') == git_blob_sha(desired_bytes):
+        return None
+    return desired_bytes
+
+
 def delivery_is_active(target_repo: str = TARGET_REPO, *, api=gh_json) -> list[int]:
     """Return active Deliver application release run IDs so we never race release-channels."""
     data = api('api', f'repos/{target_repo}/actions/workflows/{DELIVERY_WORKFLOW}/runs?per_page=10')
@@ -231,7 +348,7 @@ def _diff_channel_feeds(
 
 
 def _commit_channel_feeds(
-    feeds: dict[str, bytes],
+    blobs_by_name: dict[str, bytes],
     expected_shas: dict[str, str],
     desired_paths: list[tuple[str, str]],
     changed_paths: list[tuple[str, str]],
@@ -246,7 +363,7 @@ def _commit_channel_feeds(
     """Upload base64 blobs, create one fast-forward commit, and read back both ref and tree."""
     changed_names = {name for _, name in changed_paths}
     uploaded_shas: dict[str, str] = {}
-    for name in FEEDS:
+    for name, data in blobs_by_name.items():
         if name not in changed_names:
             continue
         blob_resp = api(
@@ -254,7 +371,7 @@ def _commit_channel_feeds(
             '--method',
             'POST',
             f'{prefix}/git/blobs',
-            payload={'content': base64.b64encode(feeds[name]).decode('ascii'), 'encoding': 'base64'},
+            payload={'content': base64.b64encode(data).decode('ascii'), 'encoding': 'base64'},
         )
         if blob_resp.get('sha') != expected_shas[name]:
             raise ValueError(f'{name}: uploaded Git blob SHA mismatch; nothing was published')
@@ -314,13 +431,14 @@ def publish_feeds(
     tag: str,
     incoming_build: int,
     *,
+    shell_receipt: dict | None = None,
     target_repo: str = TARGET_REPO,
     branch: str = TARGET_BRANCH,
     selected_channels: tuple[str, ...] | list[str] = CHANNELS,
     dry_run: bool = False,
     api=gh_json,
 ) -> dict:
-    """Atomically publish exact signed feed bytes via the GitHub Git Data API."""
+    """Atomically publish exact signed feed bytes (and shells.json when thin) via the GitHub Git Data API."""
     release_version = version(tag)
     if set(feeds) != set(FEEDS):
         raise ValueError('Both full-Mac feeds are required')
@@ -340,11 +458,20 @@ def publish_feeds(
         if isinstance(entry, dict) and isinstance(entry.get('path'), str)
     }
 
-    expected_shas = {name: git_blob_sha(data) for name, data in feeds.items()}
+    blobs_by_name = dict(feeds)
+    expected_shas = {name: git_blob_sha(data) for name, data in blobs_by_name.items()}
     desired_paths = [(f'macos/{channel}/{name}', name) for channel in selected_channels for name in FEEDS]
     changed_paths = _diff_channel_feeds(
         existing_entries, desired_paths, expected_shas, incoming_build, prefix, incoming_feeds=feeds, api=api
     )
+
+    if shell_receipt is not None:
+        shells_bytes = _build_updated_shells(existing_entries, selected_channels, shell_receipt, prefix, api=api)
+        if shells_bytes is not None:
+            blobs_by_name[SHELLS_PATH] = shells_bytes
+            expected_shas[SHELLS_PATH] = git_blob_sha(shells_bytes)
+            desired_paths.append((SHELLS_PATH, SHELLS_PATH))
+            changed_paths.append((SHELLS_PATH, SHELLS_PATH))
 
     if not changed_paths:
         return {
@@ -378,7 +505,7 @@ def publish_feeds(
         }
 
     commit_sha = _commit_channel_feeds(
-        feeds,
+        blobs_by_name,
         expected_shas,
         desired_paths,
         changed_paths,
@@ -451,10 +578,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     tag, build, feeds = load_feeds(release, args.source_repo)
+    shell_receipt = load_shell_receipt(release, args.source_repo)
     result = publish_feeds(
         feeds,
         tag,
         build,
+        shell_receipt=shell_receipt,
         target_repo=args.target_repo,
         branch=args.target_branch,
         selected_channels=args.channels,
