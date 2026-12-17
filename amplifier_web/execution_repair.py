@@ -115,8 +115,8 @@ def repair_paused(home, identity):
         if session.get('externalAgent') or session.get('historyManaged'):
             raise ValueError('This conversation does not have a local native pause projection.')
         with _released(home, session, locations) as check:
-            original = copy.deepcopy(saved(session))
             before_workers = [row.get('status') for row in session.get('workers', [])]
+            original = copy.deepcopy(saved(session))
             if not restore_suspension(session, home):
                 raise ValueError('The saved pause does not match this conversation; nothing was changed.')
             changed = saved(session) != original

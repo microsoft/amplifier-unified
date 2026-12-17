@@ -713,6 +713,40 @@ def _cold_roots(app, ids):
     return removed_list, retained_list
 
 
+def _retained_sqlite_attachments(db, excluded_session_ids, candidates):
+    """Return any candidate attachment IDs still referenced in retained SQLite worker/execution rows.
+
+    Conservatively preserves all remaining candidates if a table cannot be read.
+    O(1) no-op when both keyed SQLite tables are empty.
+    """
+    remaining = set(candidates)
+    if not remaining:
+        return set()
+    excluded = set(excluded_session_ids)
+    found = set()
+    from . import execution_store, worker_store
+    try:
+        for table, has_rows in (
+            ('session_worker_rows', worker_store.has_any_rows(db)),
+            ('execution_rows', execution_store.has_any_rows(db)),
+        ):
+            if not remaining or not has_rows:
+                continue
+            for sid, value in db.execute(f'SELECT session_id, value FROM {table}'):
+                if sid in excluded or not isinstance(value, str):
+                    continue
+                hits = {cand for cand in remaining if cand in value}
+                if hits:
+                    found |= hits
+                    remaining -= hits
+                    if not remaining:
+                        break
+    except sqlite3.Error:
+        # Unreadable retained SQLite storage conservatively preserves candidates.
+        return set(candidates)
+    return found
+
+
 def _compute_resources_and_attachments(app, ids, sessions, artifacts, owned_rows, provisional, paths):
     retained = _retained_view(app._state, provisional)
     artifact_id_set = set(provisional['artifactIds'])
@@ -774,6 +808,8 @@ def _compute_resources_and_attachments(app, ids, sessions, artifacts, owned_rows
             found = {cand for cand in remaining if cand in content}
             if found:
                 remaining -= found
+    if remaining:
+        remaining -= _retained_sqlite_attachments(app.db, ids, remaining)
     # Only scan other native transcripts if candidates are STILL unmatched, using
     # binary read + short-circuiting. Any unreadable transcript conservatively
     # preserves remaining attachments rather than risking deletion of a shared file.
@@ -1750,6 +1786,10 @@ async def dispatch(app, action, args, origin, include_state, history=None):
                             hit = {aid for aid in remaining_att if aid in content}
                             adopted_att |= hit
                             remaining_att -= hit
+                    if remaining_att:
+                        hit = _retained_sqlite_attachments(app.db, value['ids'], remaining_att)
+                        adopted_att |= hit
+                        remaining_att -= hit
                     if adopted_att:
                         value['attachmentIds'] = [aid for aid in value['attachmentIds'] if aid not in adopted_att]
                         adopted_att_paths = {str(app.data_dir / 'attachments' / aid) for aid in adopted_att}

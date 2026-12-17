@@ -475,7 +475,7 @@ def persist(home, state, cache, *, session_ids=None, by_id=None, references=None
                     db.execute('RELEASE SAVEPOINT worker_stage')
                     value[MARKER] = {**value.get(MARKER, {}), 'workers': worker_ref}
                     value.pop('workers')
-                except ValueError:
+                except (ValueError, TypeError):
                     db.execute('ROLLBACK TO SAVEPOINT worker_stage')
                     db.execute('RELEASE SAVEPOINT worker_stage')
         # The compatible view and immutable resource represent the same value.

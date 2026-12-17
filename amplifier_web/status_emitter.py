@@ -150,6 +150,17 @@ class StatusEmitter:
             plan_items = self.plans.get(identity)
             if identity not in self.plans and isinstance(execution.get("plan"), dict):
                 plan_items = execution["plan"].get("items")
+            workers_list = raw("workers")
+            if workers_list is None:
+                wref = (raw("_coldFields", {}) or {}).get("workers")
+                if wref and wref.get("workerProjection") == 1:
+                    from . import worker_store
+                    try:
+                        workers_list = worker_store.summary_workers(self.service.db, wref, owner=identity, limit=32)
+                    except (ValueError, KeyError, TypeError):
+                        workers_list = []
+                else:
+                    workers_list = []
             admitted = self.publisher.submit(identity, {
                 "where": {"parentSessionId": raw("parentId"), "workspace": raw("workspace"),
                           "cwd": raw("workingDirectory") or raw("workspace"), "bundle": raw("bundle"),
@@ -161,7 +172,7 @@ class StatusEmitter:
                         "tools": [{"id": row.get("callId"), "name": row.get("tool"), "startedAt": row.get("startedAt")}
                                   for row in tools[:32]],
                         "workers": [{"sessionId": row.get("id"), "status": row.get("status")}
-                                    for row in (raw("workers", []) or [])[:32]]},
+                                    for row in workers_list[:32] if isinstance(row, dict)]},
                 "planItems": plan_items, "error": status == "error",
             })
             if admitted:

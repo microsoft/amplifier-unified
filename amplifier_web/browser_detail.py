@@ -339,12 +339,22 @@ def sync_work(session, group, known, *, window_message_id=None):
 def project(session, *, resolver=None, message_overlay=None, work_overlay=None):
     status_source = session
     if work_overlay is not None:
-        from .cold_display import raw
+        from .cold_display import MARKER, raw, load as load_cold
         # ColdRecord's ordinary mapping interface materializes all virtual
         # bodies. A requested display window has no need to issue those aliases.
         resident = raw(session)
         session = {key: value for key, value in resident.items()
                    if not key.startswith('_cold') and key not in {'execution', 'historyActivity'}}
+        if 'workers' not in session:
+            wref = resident.get(MARKER, {}).get('workers')
+            if wref and wref.get('workerProjection') == 1 and hasattr(status_source, 'db'):
+                from . import worker_store
+                session['workers'] = worker_store.load_workers(
+                    status_source.db, wref, owner=resident.get('id'),
+                    expected_generation=getattr(status_source, '_sqlite_workers_generation', None),
+                )
+            elif wref and hasattr(status_source, 'db'):
+                session['workers'] = load_cold(status_source.db, wref)
         session['messages'] = (message_overlay or {}).get('messages', resident.get('messages', [])[-100:])
         session['execution'] = {'nodes': [], 'turns': []}
     result={key: value for key, value in session.items()

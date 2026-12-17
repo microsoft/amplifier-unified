@@ -1,4 +1,4 @@
-"""Tests and benchmark verification for Stage 2A.2 keyed SQLite worker store (workerProjection == 1)."""
+"""Tests and regression coverage for Stage 2A.2 keyed SQLite worker store (workerProjection == 1)."""
 from __future__ import annotations
 
 import copy
@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from amplifier_web import worker_store
-from amplifier_web.cold_display import MARKER, ColdRecord, cold_snapshot, detached, load
+from amplifier_web import browser_detail, managed_deletion, work_diagnostics, worker_store
+from amplifier_web.cold_display import MARKER, ColdRecord, cold_snapshot, detached, load, materialize
 from amplifier_web.service import AppService
 from amplifier_web.state_records import save_working
 from test_service import Runtime
@@ -45,18 +45,22 @@ def test_worker_store_diff_sync_unchanged_update_truncate_and_incarnation(tmp_pa
         assert ref1["count"] == 20 and ref1["activeCount"] == 1
         assert worker_store.load_workers(app.db, ref1, owner=sid) == workers
 
-        # Syncing identical workers performs 0 row writes and keeps generation == 1.
+        # Syncing identical workers performs 0 SQLite changes and keeps generation == 1.
         gen1 = worker_store.current_generation(app.db, ref1, owner=sid)
+        changes_before = app.db.total_changes
         ref_same = worker_store.sync_workers(app.db, sid, workers, existing_ref=ref1)
         app.db.commit()
         assert ref_same == ref1
+        assert app.db.total_changes == changes_before
         assert worker_store.current_generation(app.db, ref_same, owner=sid) == gen1
 
-        # Updating 1 worker bumps generation by 1 while keeping the same incarnation.
+        # Updating 1 worker writes only 1 worker row + 1 metadata row.
+        changes_before = app.db.total_changes
         workers[0]["status"] = "completed"
         workers[0]["summary"] = "updated-summary"
         ref2 = worker_store.sync_workers(app.db, sid, workers, existing_ref=ref1)
         app.db.commit()
+        assert app.db.total_changes - changes_before == 2
         assert ref2["incarnation"] == 1 and ref2["activeCount"] == 0
         assert worker_store.current_generation(app.db, ref2, owner=sid) == gen1 + 1
         assert worker_store.load_workers(app.db, ref2, owner=sid)[0]["summary"] == "updated-summary"
@@ -68,6 +72,14 @@ def test_worker_store_diff_sync_unchanged_update_truncate_and_incarnation(tmp_pa
         assert ref3["count"] == 5
         assert app.db.execute("SELECT COUNT(*) FROM session_worker_rows WHERE session_id=?", (sid,)).fetchone()[0] == 5
         assert worker_store.load_workers(app.db, ref3, owner=sid) == workers_short
+
+        # Cross-owner read & missing row must fail loud instead of silently succeeding.
+        with pytest.raises(ValueError, match="different owner"):
+            worker_store.load_workers(app.db, ref3, owner="other-session")
+        app.db.execute("DELETE FROM session_worker_rows WHERE session_id=? AND seq=2", (sid,))
+        with pytest.raises(ValueError, match="incomplete or out of sequence"):
+            worker_store.load_workers(app.db, ref3, owner=sid)
+        app.db.rollback()
 
         # Deleting and re-syncing advances incarnation monotonically so old ref3 fails loud.
         worker_store.delete_session(app.db, sid)
@@ -83,7 +95,7 @@ def test_worker_store_diff_sync_unchanged_update_truncate_and_incarnation(tmp_pa
         app.db.close()
 
 
-def test_worker_store_rejects_embedded_resources_and_enforces_snapshot_generation_fence(
+def test_worker_store_rejects_embedded_resources_and_enforces_all_snapshot_generation_fences(
     tmp_path: Path, sqlite_workers_enabled,
 ):
     app = AppService(tmp_path / "state", workspace=tmp_path, runtime=Runtime())
@@ -108,14 +120,90 @@ def test_worker_store_rejects_embedded_resources_and_enforces_snapshot_generatio
 
         det_after = detached(det)
         assert snap["workers"][0]["summary"].startswith("summary-0-")
+        for stale in (det, det_nested, det_after):
+            with pytest.raises(ValueError, match="changed during selection"):
+                _ = stale["workers"]
+        # cold_snapshot(), deepcopy(), and materialize() must ALSO honor detached generation fence!
         with pytest.raises(ValueError, match="changed during selection"):
-            _ = det["workers"]
+            cold_snapshot(det)
         with pytest.raises(ValueError, match="changed during selection"):
-            _ = det_nested["workers"]
+            copy.deepcopy(det)
         with pytest.raises(ValueError, match="changed during selection"):
-            _ = det_after["workers"]
+            materialize(det, app.db)
     finally:
         app.db.close()
+
+
+def test_cold_workers_browser_overlay_and_json_export_parity(tmp_path: Path, sqlite_workers_enabled):
+    app = AppService(tmp_path / "state", workspace=tmp_path, runtime=Runtime())
+    try:
+        sid = "sess-proj"
+        workers = [_make_worker(i, status="completed") for i in range(10)]
+        ref = worker_store.sync_workers(app.db, sid, workers)
+        app.db.commit()
+
+        cold_row = ColdRecord({"id": sid, "title": "Proj", "messages": [], MARKER: {"workers": ref}}, app.db)
+        resident_row = {"id": sid, "title": "Proj", "messages": [], "workers": copy.deepcopy(workers)}
+
+        work_overlay = {"execution": {"nodes": [], "turns": [], "detailsDeferred": True}}
+        proj_resident = browser_detail.project(resident_row, work_overlay=work_overlay)
+        proj_cold = browser_detail.project(cold_row, work_overlay=work_overlay)
+        assert proj_cold.get("workerSummary") == proj_resident.get("workerSummary")
+        assert len(proj_cold["workers"]) == len(proj_resident["workers"])
+        assert not dict.__contains__(cold_row, "workers"), "browser_detail.project must not hydrate live ColdRecord"
+
+        # JSON export includes SQLite workers cleanly when readable, and reports partial when missing.
+        exported = work_diagnostics.export_session(app, cold_row)
+        assert exported["exportAvailability"] == {"status": "complete", "unavailableFields": []}
+        assert len(exported["workers"]) == 10
+
+        worker_store.delete_session(app.db, sid)
+        app.db.commit()
+        partial = work_diagnostics.export_session(app, cold_row)
+        assert partial["exportAvailability"]["status"] == "partial"
+        assert "workers" in partial["exportAvailability"]["unavailableFields"]
+    finally:
+        app.db.close()
+
+
+async def test_shared_attachment_in_dormant_sqlite_worker_survives_other_chat_deletion(
+    tmp_path: Path, sqlite_workers_enabled,
+):
+    state_dir = tmp_path / "state"
+    att_id = "a" * 32
+    app = AppService(state_dir, workspace=tmp_path, runtime=Runtime())
+    try:
+        await app.dispatch("session.create", {"title": "Retained Dormant"})
+        sid_a = app.state["selectedSessionId"]
+        await app.dispatch("session.create", {"title": "Deleted Chat"})
+        sid_b = app.state["selectedSessionId"]
+
+        att_dir = state_dir / "attachments"
+        att_dir.mkdir(parents=True, exist_ok=True)
+        att_file = att_dir / att_id
+        att_file.write_bytes(b"shared-upload-bytes")
+
+        sess_a = app._session(sid_a)
+        workers_a = [_make_worker(i) for i in range(10)]
+        workers_a[0]["reportReceipts"][0]["text"] = f"attachment ref {att_id}"
+        sess_a["workers"] = workers_a
+        app._publish(session_ids={sid_a})
+
+        sess_b = app._session(sid_b)
+        sess_b["messages"].append({"id": "m-b", "role": "user", "text": f"uses {att_id}",
+                                   "attachments": [{"id": att_id, "name": "shared.txt"}]})
+        app._publish(session_ids={sid_b})
+    finally:
+        await app.close()
+
+    # Restart so sid_a is dormant (not resident in memory!) and delete sid_b.
+    app2 = AppService(state_dir, workspace=tmp_path, runtime=Runtime())
+    try:
+        preview = managed_deletion.plan(app2, sid_b)
+        assert att_id not in preview["attachmentIds"], "Dormant SQLite worker must protect shared attachment"
+        assert (state_dir / "attachments" / att_id).is_file()
+    finally:
+        await app2.close()
 
 
 async def test_worker_store_end_to_end_persist_rollback_fallback_restart_and_cleanup(
@@ -130,7 +218,6 @@ async def test_worker_store_end_to_end_persist_rollback_fallback_restart_and_cle
         session["workers"] = [_make_worker(i, payload_kb=2) for i in range(15)]
         app._publish(session_ids={sid})
 
-        # Saved session reference externalized workers to SQLite v1 and bumped layout to 2!
         saved_ref = app._session_projection_refs[sid]
         wref = saved_ref.get(MARKER, {}).get("workers")
         assert wref is not None and wref["workerProjection"] == 1 and wref["count"] == 15

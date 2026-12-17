@@ -211,7 +211,8 @@ def sync_workers(db, session_id: str, workers: list, *, existing_ref: dict | Non
     for seq, row in enumerate(workers):
         text, byte_len, row_hash = _encode_checked(row)
         wid = row.get('id') if isinstance(row, dict) and isinstance(row.get('id'), str) else None
-        if isinstance(row, dict) and row.get('status') in ACTIVE_WORKER_STATUSES:
+        status = row.get('status') if isinstance(row, dict) else None
+        if isinstance(status, str) and status in ACTIVE_WORKER_STATUSES:
             active_count += 1
         encoded_rows.append((seq, wid, row_hash, byte_len, text))
 
@@ -285,14 +286,40 @@ def sync_workers(db, session_id: str, workers: list, *, existing_ref: dict | Non
 
 
 def load_workers(db, reference, *, owner=None, expected_generation: int | None = None) -> list:
-    sid, _ = _verify_header(db, reference, owner=owner, expected_generation=expected_generation)
-    return [
-        json.loads(text)
-        for (text,) in db.execute(
-            'SELECT value FROM session_worker_rows WHERE session_id=? ORDER BY seq',
-            (sid,),
-        )
-    ]
+    sid, header = _verify_header(db, reference, owner=owner, expected_generation=expected_generation)
+    incarnation, generation, expected_count = header[0], header[1], header[2]
+    rows = db.execute(
+        'SELECT seq, value FROM session_worker_rows WHERE session_id=? ORDER BY seq',
+        (sid,),
+    ).fetchall()
+    # Re-verify header after reading rows so an interleaved commit on another
+    # connection cannot mix generations, and confirm exact row continuity.
+    after = db.execute(
+        'SELECT incarnation, generation, row_count FROM session_worker_meta WHERE session_id=?',
+        (sid,),
+    ).fetchone()
+    if after is None or after[0] != incarnation or after[1] != generation:
+        raise ValueError('Saved worker records changed during selection.')
+    if len(rows) != expected_count or any(seq != idx for idx, (seq, _) in enumerate(rows)):
+        raise ValueError('Saved worker records are incomplete or out of sequence.')
+    return [json.loads(text) for _, text in rows]
+
+
+def summary_workers(db, reference, *, owner=None, limit: int = 32) -> list:
+    """Bounded worker summary rows for status emitters without loading full histories."""
+    sid, header = _verify_header(db, reference, owner=owner)
+    incarnation, generation = header[0], header[1]
+    rows = db.execute(
+        'SELECT value FROM session_worker_rows WHERE session_id=? ORDER BY seq LIMIT ?',
+        (sid, limit),
+    ).fetchall()
+    after = db.execute(
+        'SELECT incarnation, generation FROM session_worker_meta WHERE session_id=?',
+        (sid,),
+    ).fetchone()
+    if after is None or after[0] != incarnation or after[1] != generation:
+        raise ValueError('Saved worker records changed during selection.')
+    return [json.loads(text) for (text,) in rows]
 
 
 def matches_workers(db, reference, workers: list, *, owner=None) -> bool:
