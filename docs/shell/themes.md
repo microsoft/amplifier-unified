@@ -72,7 +72,9 @@ preservation or reconstruction of old independent preferences.
   Empty selects none. Missing accounting remains unavailable, never invented.
 - `conversationStatus`: boolean. Hidden totals do not initiate accounting reads.
 - `workStartView`: `appearance`, `focus`, `brief`, `studio`.
-- `collapseInterimReplies`: boolean; defaults to on (missing means collapsed).
+- `collapseInterimReplies`: boolean; defaults to on when no profile is saved.
+  Reported browser profiles are complete, so this only sets the default
+  effective value before anything is stored.
 - `planPlacement`: `inline` (in chat) or `overview` (Chat overview only).
   `composer` (the host's serialized default) and `active` remain accepted for
   retained profiles and render inline; existing saved values are not rewritten.

@@ -30,8 +30,9 @@ try{
  // The shipped default collapses earlier updates, so the rows are already
  // folded here; the OFF layout is exercised below after turning the
  // preference off explicitly.
- // Playwright's expect() treats a second argument as locator options, not a
- // failure message, so attach the description as the locator's own name.
+ // Playwright's expect() takes an optional failure message as its second
+ // argument (expect(actual, message)); toBe()'s second argument is options,
+ // which a bare string would corrupt.
  await expect(page.locator('[data-interim-group]'),'earlier updates are collapsed by default').toHaveCount(1);
  const saved=await page.evaluate(()=>window.amplifier.getState().sessions.find(s=>s.id===window.amplifier.getState().selectedSessionId));
  const progress=saved.messages.find(m=>m.text==='Checking the first detail.');
@@ -128,9 +129,9 @@ try{
   return values.collapseInterimReplies;
  },{message:'second browser stored its own OFF value',timeout:10000}).toBe(false);
  await second.getByRole('button',{name:'Close panel',exact:true}).click();
- await expect(second.locator('[data-interim-group]')).toHaveCount(0,'second browser renders unfolded');
+ await expect(second.locator('[data-interim-group]'),'second browser renders unfolded').toHaveCount(0);
  await second.reload();await showFixtureConversation(second);
- await expect(second.locator('[data-interim-group]')).toHaveCount(0,'second browser stays unfolded across reload');
+ await expect(second.locator('[data-interim-group]'),'second browser stays unfolded across reload').toHaveCount(0);
  await expect(second.getByText('Checking the first detail.',{exact:true})).toBeVisible();
  // Meanwhile the first browser's saved ON value is unaffected.
  await expect(group).toHaveCount(1);
