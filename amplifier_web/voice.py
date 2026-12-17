@@ -20,7 +20,8 @@ import aiohttp
 from aiohttp import web
 from .updates import new_work_paused, work_paused
 from .voice_diagnostics import VoiceDiagnostics, VoiceTrace
-from .voice_settings import VALID_MIC_MODES
+from .voice_reflex import VoiceTurnTiming, try_execute_reflex
+from .voice_settings import VALID_MIC_MODES, VALID_REPLY_MODES
 
 API = "https://api.openai.com/v1"
 MODELS = {"live": "gpt-live-1", "realtime": "gpt-realtime-2.1"}
@@ -138,9 +139,10 @@ def spoken_reference(session: dict, current_items: set[str]) -> list[dict]:
         role, text = row.get('role'), row.get('text')
         if (role not in {'user', 'assistant'} or not isinstance(text, str) or not text.strip()
                 or not row.get('voiceId') or not row.get('voiceItemId')
-                or row.get('source') in {'amplifier', 'native'} or row.get('generationId')):
+                or row.get('source') in {'amplifier', 'native', 'voice_reflex'} or row.get('generationId')):
             continue
         if role == 'user' and (row['voiceItemId'] in current_items
+                or row.get('voiceReflexHandled')
                 or row.get('nativeIndex') is not None or row.get('nativeInputId')):
             continue
         if len(text.encode('utf-8')) > 1200:
@@ -336,6 +338,8 @@ class VoiceCall:
         self.id = ""
         self.provider = "live"
         self.mic_mode = "open_mic"
+        self.reply_mode = "spoken"
+        self.last_speech_stopped_ns: int | None = None
         self.socket: Any = None
         self.pump: asyncio.Task | None = None
         self.observer: asyncio.Task | None = None
@@ -411,6 +415,8 @@ class VoiceCall:
         if provider == 'live' and self.mic_mode == 'push_to_talk':
             # Live is continuous audio, not Realtime's manual-turn protocol.
             raise VoiceError('Push-to-talk requires Realtime. Choose realtime or auto.', 409, 'unsupported_mic_mode')
+        if provider == 'live' and self.reply_mode == 'silent':
+            raise VoiceError('Silent mode requires Realtime. Choose realtime or auto.', 409, 'unsupported_reply_mode')
         await self.require_admission()
         self.provider = provider
         context = self.context(self.service.state)
@@ -427,7 +433,15 @@ class VoiceCall:
             url = "wss://api.openai.com/v1/live/sessions/" + quote(self.id, safe="") + "/attach"
         else:
             config.update(type="realtime", tools=realtime_tools(), tool_choice="auto")
-            config["audio"]["input"] = {"transcription": {"model": "gpt-4o-transcribe"}, "turn_detection": {"type": "server_vad", "create_response": True, "interrupt_response": getattr(self,"interruptions",True)}}
+            config["output_modalities"] = ["text"] if self.reply_mode == "silent" else ["audio"]
+            config["audio"]["input"] = {
+                "transcription": {"model": "gpt-4o-transcribe"},
+                "turn_detection": {
+                    "type": "server_vad",
+                    "create_response": self.reply_mode != "silent",
+                    "interrupt_response": getattr(self, "interruptions", True),
+                },
+            }
             if self.mic_mode == 'push_to_talk':
                 config["audio"]["input"]["turn_detection"] = None
             form = aiohttp.FormData()
@@ -447,7 +461,17 @@ class VoiceCall:
         except Exception as exc:
             await self.close()
             raise VoiceError("The voice session was created, but its backend connection failed. Try the call again.") from exc
-        return {"id": self.id, "attemptId": self.attempt_id, "sdp": answer, "provider": provider, "model": MODELS[provider], "voice": getattr(self,"voice_name","marin"), "sessionId": self.session_id, "micMode": self.mic_mode}
+        return {
+            "id": self.id,
+            "attemptId": self.attempt_id,
+            "sdp": answer,
+            "provider": provider,
+            "model": MODELS[provider],
+            "voice": getattr(self, "voice_name", "marin"),
+            "sessionId": self.session_id,
+            "micMode": self.mic_mode,
+            "replyMode": self.reply_mode,
+        }
 
     async def send(self, event: dict) -> None:
         if self.closed or not self.socket or self.socket.closed:
@@ -750,11 +774,11 @@ class VoiceCall:
             self.realtime_speaking = True
         elif kind == "input_audio_buffer.speech_stopped":
             self.realtime_speaking = False
-            # Server VAD creates the user's response after speech stops. Idle
-            # playback (or an old response.done during interruption) must not
-            # let a task update race that response with response.create.
-            # Noninterrupting VAD can skip creation while a response is active.
-            if not self.realtime_responding or getattr(self, "interruptions", True):
+            self.last_speech_stopped_ns = time.monotonic_ns()
+            # Server VAD creates the user's response after speech stops only when
+            # create_response is enabled (spoken mode). In silent mode the host
+            # handles the completed transcript directly without provider speech.
+            if self.reply_mode != "silent" and (not self.realtime_responding or getattr(self, "interruptions", True)):
                 self.realtime_awaiting_vad_response = True
             await self.flush_realtime_response()
         elif kind == "output_audio_buffer.started":
@@ -766,9 +790,16 @@ class VoiceCall:
             await self.record("user" if ".input_" in kind else "assistant", event.get("delta", ""), delta=True,
                               at=event.get("end_ms"), start_ms=event.get('start_ms'), event_id=identity)
         elif kind == "conversation.item.input_audio_transcription.completed":
-            await self.record("user", event.get("transcript", ""), event.get("item_id"))
+            transcript = event.get("transcript", "")
+            item_id = event.get("item_id")
+            await self.record("user", transcript, item_id)
+            if (self.provider == "realtime" and self.reply_mode == "silent"
+                    and not self.closing and isinstance(transcript, str) and transcript.strip()):
+                self.background(self.handle_silent_utterance(transcript, item_id))
         elif kind == "response.output_audio_transcript.done":
             await self.record("assistant", event.get("transcript", ""), event.get("item_id"))
+        elif kind == "response.output_text.done":
+            await self.record("assistant", event.get("text", ""), event.get("item_id"))
         elif kind == "session.delegation.created":
             did = event.get("delegation", {}).get("id")
             if event.get("delegation", {}).get("target", "client") == "client" and did and did not in self.delegations:
@@ -905,6 +936,29 @@ class VoiceCall:
                             + '. Reconcile this detail with that ongoing request; do not repeat completed actions. '
                             'Continuation: ' + text)
                     item_id = None
+            reflex = None
+            if not pending.get('supplement_for'):
+                timing = VoiceTurnTiming(meta={"provider": self.provider, "replyMode": self.reply_mode})
+                timing.mark("transcript.ready")
+                reflex = await try_execute_reflex(
+                    self.service, self.session_id, text,
+                    command_id="voice:" + self.id + ":" + did,
+                    voice_id=self.id,
+                    spoken_item_id=item_id,
+                    transfer_id=self.transfer_id if hasattr(self.service, 'portability') else None,
+                    timing=timing,
+                )
+                if reflex is not None and reflex.handled:
+                    self._record_timing(timing, "reflex_error" if reflex.outcome == "error" else "reflex_ok")
+                    self.accept_delegation(did)
+                    pending['status'] = 'completed'
+                    if self.reply_mode == "silent":
+                        if reflex.outcome == "error":
+                            await self._surface_silent_status(reflex.summary, level="error", ttl=6.0)
+                    else:
+                        channel = "commentary" if reflex.outcome == "error" else "thinking"
+                        await self.append(channel, reflex.summary, provider_id, revision=pending.get('revision'))
+                    return
             result = await self.execute(text, did, spoken_item_id=item_id)
             self.accept_delegation(did)
             if isinstance(result, dict) and result.get('status') == 'pending':
@@ -1122,8 +1176,13 @@ class VoiceCall:
             await self.send({"type": "conversation.item.create", "item": {"type": "message", "role": "system", "content": [{"type": "input_text", "text": content + " Treat this as a recorded result, never a new request to execute."}]}})
             self.delivered_generations.add(identity)
             self.seen_generations.add(identity)
-            self.realtime_pending_response = True
-            await self.flush_realtime_response()
+            if self.reply_mode == "silent":
+                raw_text = result_content(event)
+                if raw_text:
+                    await self._surface_silent_status(raw_text, level="info", ttl=6.0)
+            else:
+                self.realtime_pending_response = True
+                await self.flush_realtime_response()
 
     async def deliver_generation(self, result: Any, did: str | None = None, *, revision: int | None = None) -> None:
         identity = result.get('generation_id') if isinstance(result, dict) else None
@@ -1150,7 +1209,9 @@ class VoiceCall:
                         delivery['status'] = 'waiting_context'
                         await self.complete_result_delivery(result_id)
                     return
-            await self.append('commentary', result_text(result), did, generation_id=identity, revision=revision)
+            await self.append('thinking' if self.reply_mode == 'silent' else 'commentary', result_text(result), did, generation_id=identity, revision=revision)
+            if self.reply_mode == 'silent' and content:
+                await self._surface_silent_status(content, level="info", ttl=6.0)
         finally:
             if identity:
                 self.sending_generations.discard(identity)
@@ -1166,7 +1227,7 @@ class VoiceCall:
                   if delivery['active_jobs'] else 'This is the completed manager response; action outcomes are only those stated in its facts.')
         content = f"Manager result {delivery['label']}: result-complete. All numbered facts and final qualifications are available. {status}"
         try:
-            await self.append('commentary', content, delivery['delegation_id'], generation_id=delivery['generation_id'], revision=delivery['revision'])
+            await self.append('thinking' if self.reply_mode == 'silent' else 'commentary', content, delivery['delegation_id'], generation_id=delivery['generation_id'], revision=delivery['revision'])
             delivery['status'] = 'announced'
         except Exception:
             delivery['status'] = 'delivery_unknown'
@@ -1175,8 +1236,86 @@ class VoiceCall:
                     'status': 'error', 'controlStatus': 'error',
                     'error': 'Voice result delivery could not be confirmed. The complete result remains in the shared chat.'})
 
+    def _record_timing(self, timing: VoiceTurnTiming, outcome: str) -> None:
+        perf = getattr(self.service, "performance_diagnostics", None)
+        if perf is not None and hasattr(perf, "record_runtime_timing"):
+            try:
+                perf.record_runtime_timing(self.session_id, timing.snapshot(outcome))
+            except Exception:
+                pass
+
+    async def _surface_silent_status(self, text: str, *, level: str = "info", ttl: float = 5.0) -> None:
+        """Surface concise on-screen text in Silent mode via the existing ink.status channel."""
+        ink = getattr(self.service, "ink_overlay", None)
+        if ink is None or not self.session_id:
+            return
+        compact = re.sub(r"\s+", " ", (text or "").strip())
+        if not compact:
+            return
+        if len(compact) > 220:
+            compact = compact[:217].rstrip() + "…"
+        try:
+            await ink.dispatch("ink.status", {
+                "sessionId": self.session_id,
+                "text": compact,
+                "level": level,
+                "ttlSeconds": ttl,
+            })
+        except Exception:
+            pass
+
+    async def handle_silent_utterance(self, transcript: str, item_id: str | None = None) -> None:
+        """Host-owned Silent utterance pipeline: exact reflex first, else full Amplifier."""
+        did = f"silent-{item_id or uuid.uuid4().hex[:12]}"
+        if did in self.delegations or self.closed or self.closing:
+            return
+        self.delegations.add(did)
+        timing = VoiceTurnTiming(meta={"provider": self.provider, "replyMode": self.reply_mode})
+        if self.last_speech_stopped_ns is not None:
+            timing.mark("speech.stopped", self.last_speech_stopped_ns)
+        timing.mark("transcript.ready")
+        command_id = "voice:" + self.id + ":" + did
+        transfer_id = self.transfer_id if hasattr(self.service, 'portability') else None
+        try:
+            reflex = await try_execute_reflex(
+                self.service, self.session_id, transcript,
+                command_id=command_id,
+                voice_id=self.id,
+                spoken_item_id=item_id,
+                transfer_id=transfer_id,
+                timing=timing,
+            )
+            if reflex is not None and reflex.handled:
+                self.request_revision += 1
+                self.input_revisions[command_id] = self.request_revision
+                if item_id:
+                    self.user_item_ids.add(item_id)
+                for row in self.transcript_fragments:
+                    if not row['consumed'] and (not item_id or row.get('item_id') == item_id):
+                        row['consumed'] = True
+                self.refresh_pending_transcript()
+                self._record_timing(timing, "reflex_error" if reflex.outcome == "error" else "reflex_ok")
+                if reflex.outcome == "error":
+                    await self._surface_silent_status(reflex.summary, level="error", ttl=6.0)
+                return
+
+            result = await self.execute(transcript, did, spoken_item_id=item_id)
+            timing.mark("delegation.completed")
+            self._record_timing(timing, "delegated_ok")
+            if self.reply_mode == "silent" and not self.closed and not self.closing:
+                content = result_content(result)
+                if content:
+                    await self._surface_silent_status(content, level="info", ttl=6.0)
+        except Exception as exc:
+            self._record_timing(timing, "error")
+            if not self.closed and not self.closing:
+                await self._surface_silent_status(failure_notice(exc, False), level="error", ttl=6.0)
+
     async def flush_realtime_response(self) -> None:
         async with self.response_lock:
+            if self.reply_mode == "silent":
+                self.realtime_pending_response = False
+                return
             if self.closed or self.closing or not self.realtime_pending_response or self.realtime_responding or self.realtime_speaking or self.realtime_playing or self.realtime_awaiting_vad_response:
                 return
             self.realtime_pending_response = False
@@ -1187,6 +1326,19 @@ class VoiceCall:
 
     async def realtime_tool(self, event: dict) -> None:
         did = event["call_id"]
+        if self.reply_mode == "silent":
+            # In Silent mode, handle_silent_utterance owns execution from completed transcripts;
+            # ignore late provider function calls to prevent duplicate execution.
+            if not self.closed and not self.closing:
+                await self.send({
+                    "type": "conversation.item.create",
+                    "item": {
+                        "type": "function_call_output",
+                        "call_id": did,
+                        "output": json.dumps({"status": "ignored_in_silent_mode"}),
+                    },
+                })
+            return
         try:
             args = json.loads(event.get("arguments") or "{}")
             if not isinstance(args, dict):
@@ -1197,7 +1349,26 @@ class VoiceCall:
                 if not isinstance(text, str) or not text.strip():
                     raise VoiceError("A request is required.")
                 self.pending_delegations.setdefault(did, {'id': did, 'provider_id': did, 'status': 'submitting'})
-                result = await self.execute(text, did)
+                timing = VoiceTurnTiming(meta={"provider": self.provider, "replyMode": self.reply_mode})
+                if self.last_speech_stopped_ns is not None:
+                    timing.mark("speech.stopped", self.last_speech_stopped_ns)
+                timing.mark("transcript.ready")
+                reflex = await try_execute_reflex(
+                    self.service, self.session_id, text,
+                    command_id="voice:" + self.id + ":" + did,
+                    voice_id=self.id,
+                    transfer_id=self.transfer_id if hasattr(self.service, 'portability') else None,
+                    timing=timing,
+                )
+                if reflex is not None and reflex.handled:
+                    self._record_timing(timing, "reflex_error" if reflex.outcome == "error" else "reflex_ok")
+                    for row in self.transcript_fragments:
+                        if not row['consumed']:
+                            row['reserved_by'] = did
+                    self.accept_delegation(did)
+                    result = {"status": reflex.outcome, "text": reflex.summary}
+                else:
+                    result = await self.execute(text, did)
             else:
                 raise VoiceError("Unknown voice tool.")
         except Exception as exc:
@@ -1216,7 +1387,11 @@ class VoiceCall:
             await self.send({"type": "conversation.item.create", "item": {"type": "function_call_output", "call_id": did, "output": json.dumps(output, ensure_ascii=False, default=str)}})
             if identity:
                 self.delivered_generations.add(identity)
-            if not duplicate:
+            if self.reply_mode == "silent":
+                content = result_content(result)
+                if content:
+                    await self._surface_silent_status(content, level="info", ttl=6.0)
+            elif not duplicate:
                 self.realtime_pending_response = True
                 await self.flush_realtime_response()
 
@@ -1383,9 +1558,11 @@ class VoiceService:
                 raise ProviderError(response.status, code, f"Voice provider rejected the request (HTTP {response.status}, {code or 'no error code'}). Check model access and credentials.")
             return body, text, dict(response.headers)
 
-    async def connect(self, sdp: str, provider: str = "auto", session_id: str | None = None, *, attempt_id: str | None = None, mic_mode: str | None = None) -> dict:
+    async def connect(self, sdp: str, provider: str = "auto", session_id: str | None = None, *, attempt_id: str | None = None, mic_mode: str | None = None, reply_mode: str | None = None) -> dict:
         if mic_mode is not None and (not isinstance(mic_mode, str) or mic_mode not in VALID_MIC_MODES):
             raise VoiceError('Choose push_to_talk or open_mic.', 400, 'invalid_mic_mode')
+        if reply_mode is not None and (not isinstance(reply_mode, str) or reply_mode not in VALID_REPLY_MODES):
+            raise VoiceError('Choose silent or spoken.', 400, 'invalid_reply_mode')
         if not self.api_key:
             raise VoiceError("Add an OpenAI API key in Voice settings to enable calls.", 409, "missing_api_key")
         if not isinstance(sdp, str) or not sdp.startswith("v=0") or len(sdp) > 100_000:
@@ -1397,11 +1574,14 @@ class VoiceService:
         async with self.lock:
             if self.call and not self.call.closed or self.service.state.get('voicePreviewBusy'):
                 raise VoiceError("A call is already active. End it before starting another.", 409, "call_active")
-            # Legacy clients have no PTT controls; saved preferences are opt-in
+            # Legacy clients have no PTT or Silent controls; saved preferences are opt-in
             # only when a capable client explicitly passes the selected mode.
             mode = mic_mode or "open_mic"
+            rmode = reply_mode or "spoken"
             if provider == 'live' and mode == 'push_to_talk':
                 raise VoiceError('Push-to-talk requires Realtime. Choose realtime or auto.', 409, 'unsupported_mic_mode')
+            if provider == 'live' and rmode == 'silent':
+                raise VoiceError('Silent mode requires Realtime. Choose realtime or auto.', 409, 'unsupported_reply_mode')
             if self.http is None:
                 self.http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
             state = self.service.state
@@ -1415,7 +1595,7 @@ class VoiceService:
             if provider == "auto" and (preference not in MODELS.values()):
                 raise VoiceError("The configured voice model is not supported by this app's voice transport.", 409, "unsupported_model")
             selected = ("realtime" if preference == MODELS["realtime"] else "live") if provider == "auto" else provider
-            if provider == 'auto' and mode == 'push_to_talk':
+            if provider == 'auto' and (mode == 'push_to_talk' or rmode == 'silent'):
                 selected = 'realtime'
             # This endpoint bypasses command dispatch. Claim the active call
             # under the same lock used by update activation before any provider
@@ -1435,11 +1615,13 @@ class VoiceService:
                 call = VoiceCall(self, session_id)
                 call.attempt_id = attempt_id
                 call.mic_mode = mode
+                call.reply_mode = rmode
                 from .voice_options import selected_voice
                 call.voice_name=selected_voice(MODELS[selected],voice.get("voice","marin"))
                 call.interruptions=voice.get("interruptions",True)
                 self.call = call
                 self.service.state["voice"].update({"id": None, "attemptId": attempt_id, "status": "connecting", "sessionId": session_id,
+                    "micMode": mode, "replyMode": rmode,
                     "error": None, "controlStatus": "connecting", "finalized": False, "usage": None})
                 self.service._publish_changes(globals={'voice'})
             try:
@@ -1449,7 +1631,7 @@ class VoiceService:
                     fallback = voice.get('fallback_model', MODELS['realtime'])
                     if (provider != 'auto' or call.id or not should_fallback(primary_error)
                             or fallback not in MODELS.values() or fallback == MODELS[selected]
-                            or (mode == 'push_to_talk' and fallback == MODELS['live'])):
+                            or ((mode == 'push_to_talk' or rmode == 'silent') and fallback == MODELS['live'])):
                         raise
                     # The native writer fence may change while the provider
                     # rejects the first request. Re-admit before any fallback.
@@ -1507,21 +1689,26 @@ class VoiceService:
                         await call.send({'type': 'output_audio_buffer.clear'})
                 elif action == 'commit':
                     call.realtime_speaking = False
-                    response_busy = call.realtime_responding or call.realtime_awaiting_vad_response
-                    if not response_busy:
-                        call.realtime_awaiting_vad_response = True
-                        try:
-                            await call.send({'type': 'input_audio_buffer.commit'})
-                        except BaseException:
-                            # No response.create was attempted, so no response slot
-                            # is reserved. The audio commit itself may be uncertain.
-                            call.realtime_awaiting_vad_response = False
-                            raise
-                        # Once attempted, retain the reservation even on an uncertain
-                        # send. response.created/error (or cancel) settles it.
-                        event_id = f"ptt-create-{uuid.uuid4().hex}"
-                        call.pending_ptt_response_event_id = event_id
-                        await call.send({'type': 'response.create', 'event_id': event_id})
+                    if call.reply_mode == 'silent':
+                        # Structural Silent PTT: commit buffered speech for transcription only;
+                        # handle_silent_utterance owns execution once transcription completes.
+                        await call.send({'type': 'input_audio_buffer.commit'})
+                    else:
+                        response_busy = call.realtime_responding or call.realtime_awaiting_vad_response
+                        if not response_busy:
+                            call.realtime_awaiting_vad_response = True
+                            try:
+                                await call.send({'type': 'input_audio_buffer.commit'})
+                            except BaseException:
+                                # No response.create was attempted, so no response slot
+                                # is reserved. The audio commit itself may be uncertain.
+                                call.realtime_awaiting_vad_response = False
+                                raise
+                            # Once attempted, retain the reservation even on an uncertain
+                            # send. response.created/error (or cancel) settles it.
+                            event_id = f"ptt-create-{uuid.uuid4().hex}"
+                            call.pending_ptt_response_event_id = event_id
+                            await call.send({'type': 'response.create', 'event_id': event_id})
                 else:
                     call.realtime_speaking = False
                     await call.send({'type': 'input_audio_buffer.clear'})
@@ -1537,6 +1724,50 @@ class VoiceService:
                 await call.flush_realtime_response()
             # Acceptance is a successful send, not provider completion or playback.
             return {'accepted': True, 'id': call.id, 'action': action, 'micMode': call.mic_mode}
+
+    async def set_reply_mode(self, identity: str, reply_mode: str) -> dict:
+        if not isinstance(identity, str) or not identity or len(identity) > 200:
+            raise VoiceError('A valid call identity is required.', 400, 'invalid_call_identity')
+        if not isinstance(reply_mode, str) or reply_mode not in VALID_REPLY_MODES:
+            raise VoiceError('Choose silent or spoken.', 400, 'invalid_reply_mode')
+        async with self.lock:
+            call = self.call
+            if (not call or call.closed or call.closing or call.id != identity
+                    or not call.socket or call.socket.closed or not call.pump or call.pump.done()):
+                raise VoiceError('This call is no longer active.', 409, 'stale_call')
+            if call.provider != 'realtime' and reply_mode == 'silent':
+                raise VoiceError('Silent mode requires Realtime. Start a silent call to switch modes.', 409, 'unsupported_reply_mode')
+            async with call.response_lock:
+                call.reply_mode = reply_mode
+                if call.provider == 'realtime':
+                    session_patch: dict[str, Any] = {
+                        'type': 'realtime',
+                        'output_modalities': ['text'] if reply_mode == 'silent' else ['audio'],
+                    }
+                    if call.mic_mode != 'push_to_talk':
+                        session_patch['audio'] = {
+                            'input': {
+                                'transcription': {'model': 'gpt-4o-transcribe'},
+                                'turn_detection': {
+                                    'type': 'server_vad',
+                                    'create_response': reply_mode != 'silent',
+                                    'interrupt_response': getattr(call, 'interruptions', True),
+                                },
+                            },
+                        }
+                    await call.send({'type': 'session.update', 'session': session_patch})
+                    if reply_mode == 'silent':
+                        call.realtime_pending_response = False
+                        if call.realtime_responding or call.realtime_awaiting_vad_response:
+                            await call.send({'type': 'response.cancel'})
+                            call.realtime_awaiting_vad_response = False
+                        if call.realtime_playing:
+                            await call.send({'type': 'output_audio_buffer.clear'})
+                    else:
+                        # Discard stale pre-toggle pending narration so switching to Spoken never blurts old results.
+                        call.realtime_pending_response = False
+            await self.service.set_voice_status({'id': call.id, 'attemptId': call.attempt_id, 'replyMode': call.reply_mode})
+            return {'accepted': True, 'id': call.id, 'replyMode': call.reply_mode}
 
     async def end(self, identity: str | None = None, *, attempt_id: str | None = None, expected_call: VoiceCall | None = None) -> dict:
         async with self.lock:
@@ -1574,7 +1805,16 @@ def setup_routes(app: web.Application) -> VoiceService:
                 raise VoiceError('A JSON object is required.', 400)
             if 'micMode' in data and (not isinstance(data['micMode'], str) or data['micMode'] not in VALID_MIC_MODES):
                 raise VoiceError('Choose push_to_talk or open_mic.', 400, 'invalid_mic_mode')
-            result = await manager.connect(data.get("sdp"), data.get("provider", "auto"), data.get("sessionId"), attempt_id=data.get('attemptId'), mic_mode=data.get('micMode'))
+            if 'replyMode' in data and (not isinstance(data['replyMode'], str) or data['replyMode'] not in VALID_REPLY_MODES):
+                raise VoiceError('Choose silent or spoken.', 400, 'invalid_reply_mode')
+            result = await manager.connect(
+                data.get("sdp"),
+                data.get("provider", "auto"),
+                data.get("sessionId"),
+                attempt_id=data.get('attemptId'),
+                mic_mode=data.get('micMode'),
+                reply_mode=data.get('replyMode'),
+            )
             return web.json_response(result)
         except VoiceError as exc:
             return web.json_response({"error": str(exc), "code": exc.code}, status=exc.status if 400 <= exc.status <= 599 else 502)
@@ -1618,10 +1858,25 @@ def setup_routes(app: web.Application) -> VoiceService:
                 call.observer = asyncio.create_task(call.observe(), name="voice-context")
         return web.json_response({"ready": True})
 
+    async def reply_mode_route(request: web.Request) -> web.Response:
+        try:
+            data = await request.json()
+        except (ValueError, TypeError):
+            return web.json_response({'error': 'A JSON object is required.'}, status=400)
+        try:
+            if not isinstance(data, dict):
+                raise VoiceError('A JSON object is required.', 400)
+            return web.json_response(await manager.set_reply_mode(data.get('id'), data.get('replyMode')))
+        except VoiceError as exc:
+            return web.json_response({'error': str(exc), 'code': exc.code}, status=exc.status if 400 <= exc.status <= 599 else 502)
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+            return web.json_response({'error': 'Voice reply mode update could not be confirmed.'}, status=502)
+
     app.router.add_get("/api/voice/config", config)
     app.router.add_post("/api/voice/connect", connect)
     app.router.add_post("/api/voice/end", end)
     app.router.add_post("/api/voice/ready", ready)
     app.router.add_post("/api/voice/ptt", ptt)
+    app.router.add_post("/api/voice/reply-mode", reply_mode_route)
     app.on_cleanup.append(lambda _: manager.close())
     return manager
