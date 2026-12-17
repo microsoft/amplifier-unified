@@ -25,9 +25,12 @@ class LegacyExecution(ValueError):
     """An older complete mutable representation cannot use keyed records."""
 
 
+KEYED_PROJECTIONS = frozenset({2, 3})
+
+
 def _stored(db, reference):
     from .cold_display import load
-    if reference.get('executionProjection') == 2:
+    if reference.get('executionProjection') in KEYED_PROJECTIONS:
         return records.materialize(db, reference)
     return load(db, reference)
 
@@ -38,7 +41,7 @@ class WorkingExecution:
         self.owner = _owner(session)
         self.reference = copy.deepcopy(reference)
         self._legacy_read = None
-        if reference.get('executionProjection') == 2:
+        if reference.get('executionProjection') in KEYED_PROJECTIONS:
             self.current = records.read_active(self.db, reference, owner=self.owner)
         else:
             # One legacy ownership transition, not a repeated current update.
@@ -71,7 +74,7 @@ class WorkingExecution:
         present = next((row for row in self.current[kind] if records.key(kind, row) == identity), None)
         if present is not None:
             return present
-        if self.reference.get('executionProjection') == 2:
+        if self.reference.get('executionProjection') in KEYED_PROJECTIONS:
             value = records.read_record(self.db, self.reference, kind, identity, owner=self.owner)
         else:
             value = next((row for row in self._stored().get(kind, [])
@@ -88,7 +91,7 @@ class WorkingExecution:
     def _complete(self, *, detach_current=False, collections=records.COLLECTIONS, borrow_stored=False):
         current = copy.deepcopy(self.current) if detach_current else self.current
         value = {name: item for name, item in current.items() if name not in records.COLLECTIONS}
-        if self.reference.get('executionProjection') == 2 and collections != records.COLLECTIONS:
+        if self.reference.get('executionProjection') in KEYED_PROJECTIONS and collections != records.COLLECTIONS:
             stored = {kind: records.read_collection(self.db, self.reference, kind, owner=self.owner)
                       for kind in collections}
         else:
@@ -119,7 +122,7 @@ class WorkingExecution:
     def usage_input(self):
         """Complete ordered accounting inputs, keeping current aliases live."""
         kinds = ('nodes', 'turns')
-        if self.reference.get('executionProjection') != 2 or any(
+        if self.reference.get('executionProjection') not in KEYED_PROJECTIONS or any(
                 type(row) is not dict or type(row.get('id')) is not str or not row['id']
                 for kind in kinds for row in self.current[kind]):
             return self._complete(collections=kinds), False
@@ -157,11 +160,15 @@ class WorkingExecution:
 
     def stage(self):
         """Project resident records; immutable historical pages are not revisited."""
+        from . import execution_store
         from .session_projection import accounting_projection, _stored_nodes
         from .execution_usage_prefix import preserves_contribution, Rebuild
         preserves_usage = self.usage_prefix is not None
         reference = self.reference
-        if reference.get('executionProjection') != 2:
+        want_v3 = execution_store.use_sqlite_execution()
+        if reference.get('executionProjection') not in KEYED_PROJECTIONS or (
+            want_v3 and reference.get('executionProjection') == 2
+        ):
             from .session_projection import stored_execution
             reference = records.import_tree(self.db, self.owner, stored_execution(self._stored(detach=False)))
         changes = {kind: {identity: None for identity in self.admitted[kind]
@@ -329,7 +336,7 @@ def turns_for_inputs(session, identities):
         return [row for row in session.get('execution', {}).get('turns', [])
                 if row.get('inputId', row['id']) in identities]
     rows = (records.read_collection(owner.db, owner.reference, 'turns', owner=owner.owner)
-            if owner.reference.get('executionProjection') == 2 else _stored(owner.db, owner.reference).get('turns', []))
+            if owner.reference.get('executionProjection') in KEYED_PROJECTIONS else _stored(owner.db, owner.reference).get('turns', []))
     current = {records.key('turns', row): row for row in owner.current['turns']}
     result, seen = [], set()
     for stored in rows:
@@ -353,7 +360,7 @@ def recent_turns(session, limit=80):
     owner = working(session)
     if owner is None:
         return session.get('execution', {}).get('turns', [])[-limit:]
-    if owner.reference.get('executionProjection') != 2:
+    if owner.reference.get('executionProjection') not in KEYED_PROJECTIONS:
         return owner.snapshot().get('turns', [])[-limit:]
     current = {records.key('turns', row): row for row in owner.current['turns']}
     deleted = owner.admitted['turns'] - current.keys()

@@ -228,6 +228,9 @@ def import_tree(db, owner, tree):
     Callers retain their old mutable object until their ownership boundary says
     it is safe to replace. Resource writes here never acknowledge that transfer.
     """
+    from . import execution_store
+    if execution_store.use_sqlite_execution():
+        return execution_store.import_tree(db, owner, tree)
     collections, active = {}, {}
     for kind in COLLECTIONS:
         records, entries = {}, []
@@ -251,12 +254,18 @@ def import_tree(db, owner, tree):
 
 def read_record(db, reference, kind, identity, *, owner=None):
     """Detached exact-record read. It does not admit historical mutable state."""
+    if reference.get('executionProjection') == 3:
+        from . import execution_store
+        return execution_store.read_record(db, reference, kind, identity, owner=owner)
     row = read_entry(db, reference, kind, identity, owner=owner)
     return row['value'] if row is not None else None
 
 
 def read_entry(db, reference, kind, identity, *, owner=None, read=None):
     """Exact identity plus its stable ordinal for an admitted historical read."""
+    if reference.get('executionProjection') == 3:
+        from . import execution_store
+        return execution_store.read_entry(db, reference, kind, identity, owner=owner)
     root = _root(db, reference, owner, read=read)
     collection = root['collections'][kind]
     return _ordered_entry(db, collection, identity, _find(db, collection['root'], identity, read=read), read)
@@ -268,6 +277,10 @@ def read_window(db, reference, kind, *, start=0, limit=100, owner=None, max_byte
     A same-ID correction retains its ordinal. Deletion removes membership;
     reinsertion gets a new ordinal. Consumers bind exact ordinal/ID pairs.
     """
+    if reference.get('executionProjection') == 3:
+        from . import execution_store
+        return execution_store.read_window(db, reference, kind, start=start, limit=limit,
+                                           owner=owner, max_bytes=max_bytes)
     if type(start) is not int or type(limit) is not int or start < 0 or not 0 <= limit <= PAGE_ROWS:
         raise ValueError('Choose a bounded execution window.')
     read = read or _bounded_reader(db, max_bytes)
@@ -284,10 +297,16 @@ def read_window(db, reference, kind, *, start=0, limit=100, owner=None, max_byte
 
 
 def read_fields(db, reference, *, owner=None):
+    if reference.get('executionProjection') == 3:
+        from . import execution_store
+        return execution_store.read_fields(db, reference, owner=owner)
     return _root(db, reference, owner)['fields']
 
 
 def selection_metadata(db, reference, kind, *, owner=None, read=None):
+    if reference.get('executionProjection') == 3:
+        from . import execution_store
+        return execution_store.selection_metadata(db, reference, kind, owner=owner)
     root = _root(db, reference, owner, read=read)
     collection = root['collections'][kind]
     return {'fields': root['fields'], 'next': collection['next'],
@@ -296,6 +315,9 @@ def selection_metadata(db, reference, kind, *, owner=None, read=None):
 
 def rank(db, reference, kind, ordinal, *, owner=None, read=None):
     """Current ordered position of an exact ordinal, without walking gaps."""
+    if reference.get('executionProjection') == 3:
+        from . import execution_store
+        return execution_store.rank(db, reference, kind, ordinal, owner=owner)
     collection = _root(db, reference, owner, read=read)['collections'][kind]
     reference, height, position = collection['order'], collection['orderHeight'], 0
     while reference:
@@ -316,6 +338,9 @@ def replace_records(db, reference, changes, *, fields=None, owner=None):
     retain the same identity/ordinal; new records append. No status declares a
     record permanently immutable, and no absent change implies deletion.
     """
+    if reference.get('executionProjection') == 3:
+        from . import execution_store
+        return execution_store.replace_records(db, reference, changes, fields=fields, owner=owner)
     root = _root(db, reference, owner)
     if fields is not None:
         if set(fields) & set(COLLECTIONS):
@@ -348,6 +373,9 @@ def replace_records(db, reference, changes, *, fields=None, owner=None):
 
 def materialize(db, reference, *, owner=None):
     """Explicit complete legacy/export view, with ordinary detached containers."""
+    if reference.get('executionProjection') == 3:
+        from . import execution_store
+        return execution_store.materialize(db, reference, owner=owner)
     root = _root(db, reference, owner)
     result = root['fields']
     for kind, collection in root['collections'].items():
@@ -362,11 +390,17 @@ def _collection(db, collection):
 
 def read_collection(db, reference, kind, *, owner=None):
     """An explicitly requested record family, without other historical bodies."""
+    if reference.get('executionProjection') == 3:
+        from . import execution_store
+        return execution_store.read_collection(db, reference, kind, owner=owner)
     return _collection(db, _root(db, reference, owner)['collections'][kind])
 
 
 def read_usage(db, reference, *, owner=None):
     """Complete reducer/recovery input, without the separate admission ledger."""
+    if reference.get('executionProjection') == 3:
+        from . import execution_store
+        return execution_store.read_usage(db, reference, owner=owner)
     root = _root(db, reference, owner)
     return {kind: _collection(db, root['collections'][kind])
             for kind in ('nodes', 'turns')}
@@ -379,6 +413,9 @@ def is_active(row):
 
 def read_active(db, reference, *, owner=None):
     """Only pending records are automatically admitted into the working set."""
+    if reference.get('executionProjection') == 3:
+        from . import execution_store
+        return execution_store.read_active(db, reference, owner=owner)
     root = _root(db, reference, owner)
     result = root['fields']
     for kind in COLLECTIONS:

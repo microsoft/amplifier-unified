@@ -10,7 +10,7 @@ from .cold_display import MARKER
 
 def selection(session):
     reference = dict.get(session, MARKER, {}).get('execution')
-    if not dict.__contains__(session, 'execution') and reference and reference.get('executionProjection') == 2:
+    if not dict.__contains__(session, 'execution') and reference and reference.get('executionProjection') in {2, 3}:
         return ExecutionWindow(session, reference)
     return None
 

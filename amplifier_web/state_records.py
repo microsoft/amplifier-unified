@@ -20,6 +20,8 @@ def initialize(db):
     db.execute('''CREATE TABLE IF NOT EXISTS state_records (
         kind TEXT NOT NULL CHECK(kind IN ('session','runtime','revision','global')),
         id TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(kind,id))''')
+    from . import execution_store
+    execution_store.initialize(db)
 
 
 def load(db, *, decode=json.loads):
@@ -196,6 +198,9 @@ def save_working(db, state, references, identities, *, global_keys=None, deleted
     # from speculative memory, including during a full/shutdown checkpoint.
     global_keys = set(global_keys) - set(preserve_globals)
     if deleted:
+        from . import execution_store
+        for identity in deleted:
+            execution_store.delete_session(db, identity)
         references = {identity: value for identity, value in references.items() if identity not in deleted}
         state = {**state, 'runtimeControl': {identity: value for identity, value in state.get('runtimeControl', {}).items()
                                             if identity not in deleted}}

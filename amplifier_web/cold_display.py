@@ -20,7 +20,7 @@ SESSION_FIELDS = frozenset({'messages', 'execution', 'historyActivity', 'configu
 CONTROL_FIELDS = frozenset({'modelCatalogs', 'catalog.inspect', 'configuration.inspect'})
 
 def load(db, reference):
-    if reference.get('executionProjection') == 2:
+    if reference.get('executionProjection') in {2, 3}:
         from .execution_records import materialize
         return materialize(db, reference)
     value = resource(db, reference['$resource'])
@@ -329,9 +329,18 @@ class ColdDisplay:
             if len(encoded.encode()) < self.MIN_BYTES:
                 continue
             if key == 'execution':
+                from . import execution_store
                 from .session_projection import stored_execution
                 value = stored_execution(value)
-            reference = execution_reference(self.service.db, value) if key == 'execution' else put(self.service.db, value)
+                if execution_store.use_sqlite_execution():
+                    try:
+                        reference = execution_store.import_tree(self.service.db, (row['id'],), value)
+                    except ValueError:
+                        reference = execution_reference(self.service.db, value)
+                else:
+                    reference = execution_reference(self.service.db, value)
+            else:
+                reference = put(self.service.db, value)
             if key == 'messages':
                 from .media_saved_aliases import binding_hint
                 reference = binding_hint(row, reference, value)
@@ -474,7 +483,7 @@ def compact_execution_references(state, db):
     for row in state.get('sessions', []):
         references = dict.get(row, MARKER, {})
         reference = references.get('execution')
-        if not reference or reference.get('executionProjection') in {1, 2}:
+        if not reference or reference.get('executionProjection') in {1, 2, 3}:
             continue
         identity = reference['$resource']
         if identity not in converted:
