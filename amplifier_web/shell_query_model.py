@@ -77,7 +77,8 @@ class ShellQueryModel:
             if operation == 'chats':
                 value = query.chats(directory, state, section=args['section'])
             elif operation == 'workspace_counts':
-                value = query.workspace_counts(directory, state, archive=args['archive'])
+                value = query.workspace_counts(directory, state, archive=args['archive'],
+                    age=args.get('age'), show_agent_created=args.get('showAgentCreated'))
             elif operation == 'pinned_navigation':
                 value = query.pinned_navigation(directory, state, args['workspaces'])
             elif operation == 'naming_candidates':

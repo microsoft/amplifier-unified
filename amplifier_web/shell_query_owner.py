@@ -24,7 +24,8 @@ QUERY_GLOBALS = frozenset({'workspaces', 'pinnedSessionIds', 'pinnedWorkspaceIds
 WORKSPACE_FIELDS = frozenset({'id', 'path', 'name', 'available', 'archived'})
 VIEW_FIELDS = frozenset({'navChatScope', 'navSort', 'navFilter', 'navStatusFilter',
     'navLocationFilter', 'navArchive', 'navCollection', 'navChatPage', 'navPinnedPage',
-    'navShowAgentCreated', 'navHidePinned', 'navRecentLimit', 'navRecentRevision', 'navWorkspaceArchive', 'navGroup', 'navAge'})
+    'navShowAgentCreated', 'navHidePinned', 'navRecentLimit', 'navRecentRevision',
+    'navWorkspaceArchive', 'navWorkspaceFilters', 'workHomeFilters', 'navGroup', 'navAge'})
 
 
 class InputLimit(ValueError):

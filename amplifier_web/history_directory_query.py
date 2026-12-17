@@ -40,7 +40,7 @@ _CHAT_FIELDS = frozenset({
 })
 _WORKSPACE_COUNT_FIELDS = frozenset({
     'id', 'session_kind', 'workspace', 'workspace_id', 'managed',
-    'unread', 'recent', 'activity_kind', 'activity_label',
+    'agent_created', 'unread', 'recent', 'activity_kind', 'activity_label',
 })
 
 
@@ -371,9 +371,25 @@ def chats(directory, state: dict[str, Any], *, section: str | None = None) -> Ch
     return result
 
 
-def workspace_counts(directory, state, archive='active'):
+def workspace_counts(directory, state, archive='active', *, age=None, show_agent_created=None, local_filters=False):
+    from .workspace_navigation import workspace_filter_values
+    default_age, default_show, _ = workspace_filter_values(state, local=local_filters)
+    age = default_age if age is None else age
+    show_agent_created = default_show if show_agent_created is None else bool(show_agent_created)
     sql, params, _ = _base(directory, state, archive=archive, fields=_WORKSPACE_COUNT_FIELDS)
-    sql += " SELECT resolved_workspace,COUNT(*),SUM(unread),MAX(recent),activity_kind,activity_label FROM navigation_rows WHERE session_kind='root' AND NOT archived AND resolved_workspace_id IS NOT NULL GROUP BY resolved_workspace,activity_kind,activity_label"
+    where = ["session_kind='root'", 'NOT archived', 'resolved_workspace_id IS NOT NULL']
+    unpinned_filters = []
+    if not show_agent_created:
+        unpinned_filters.append('NOT agent_created')
+    if age in AGE_SECONDS:
+        now = state.get('_navigationListClock', list_clock())
+        unpinned_filters.append('(recent>0 AND recent>=?)')
+        params.append(now - AGE_SECONDS[age])
+    if unpinned_filters:
+        where.append('(pin_position IS NOT NULL OR (' + ' AND '.join(unpinned_filters) + '))')
+    sql += (' SELECT resolved_workspace,COUNT(*),SUM(unread),MAX(recent),activity_kind,activity_label '
+            'FROM navigation_rows WHERE ' + ' AND '.join(where) +
+            ' GROUP BY resolved_workspace,activity_kind,activity_label')
     result = {}
     for path, count, unread, recent, kind, label in directory.db.execute(sql, params):
         entry = result.setdefault(path, {'chatCount':0,'unread':0,'recentActivityAt':0,

@@ -11,12 +11,29 @@ from functools import lru_cache
 from pathlib import PurePosixPath, PureWindowsPath
 import re
 
-from .session_navigation import is_top_level
+from .session_navigation import is_top_level, is_agent_created
 from .chat_navigation import navigation_activity
 from .navigation_summary import activity, path_labels, task_blocked
 
 PAGE_SIZE = 100
 NAV_KEYS = {'navWorkspacePath', 'navWorkspaceFilter', 'navWorkspacePage', 'navWorkspaceMode', 'navWorkspaceArchive'}
+WORKSPACE_FILTER_KEYS = frozenset({'navAge', 'navShowAgentCreated'})
+
+
+def workspace_filter_values(state, *, local=False):
+    """Resolve effective workspace chat filters; pinned chats always remain counted."""
+    from .chat_navigation import AGE_SECONDS
+    view = state.get('view', {})
+    raw = view.get('navWorkspaceFilters') if local else None
+    overrides = raw if isinstance(raw, dict) else None
+    age = overrides.get('navAge', view.get('navAge', 'all')) if overrides else view.get('navAge', 'all')
+    if age not in (*AGE_SECONDS, 'all'):
+        age = 'all'
+    if overrides and 'navShowAgentCreated' in overrides:
+        show_agent_created = overrides['navShowAgentCreated'] is True
+    else:
+        show_agent_created = view.get('navShowAgentCreated') is True
+    return age, show_agent_created, overrides is not None
 
 
 def workspace_pins(state):
@@ -219,7 +236,7 @@ def _name_qualifiers(registrations):
     return result
 
 
-def _index(state, *, aggregates=None):
+def _index(state, *, aggregates=None, local_filters=False):
     archive = state.get('view', {}).get('navWorkspaceArchive', 'active')
     registrations = [row for row in state.get('workspaces', [])
                      if (row.get('available') is True or row.get('archived')) and _path(row.get('path')) is not None
@@ -236,13 +253,24 @@ def _index(state, *, aggregates=None):
         chats[path]['workspaceSelections'][workspace['id']] = workspace
     seen = set()
     from .attention import reviewed_session_errors
+    from .chat_navigation import AGE_SECONDS, list_clock
     attention = state.get('attention', {})
     unread_sessions = attention.get('sessions', {})
     reviewed_errors = reviewed_session_errors(attention)
     archived = state.get('conversationOrganization', {}).get('archived', {})
+    pins = set(state.get('pinnedSessionIds', ()))
+    age, show_agent_created, _ = workspace_filter_values(state, local=local_filters)
+    cutoff = (state.get('_navigationListClock', list_clock()) - AGE_SECONDS[age]) if age in AGE_SECONDS else None
     for session in (() if aggregates is not None else state.get('sessions', [])):
         if not is_top_level(session) or session.get('id') in seen or session.get('id') in archived:
             continue
+        pinned = session.get('id') in pins
+        recent = navigation_activity(session)
+        if not pinned:
+            if not show_agent_created and is_agent_created(session):
+                continue
+            if cutoff is not None and not (0 < recent >= cutoff):
+                continue
         seen.add(session.get('id'))
         workspace = by_id.get(session.get('workspaceId')) or by_path.get(_path(session.get('workspace')))
         if workspace is None:
@@ -251,7 +279,7 @@ def _index(state, *, aggregates=None):
         entry = chats[path]
         entry['chatCount'] += 1
         entry['unread'] += bool(unread_sessions.get(session.get('id')))
-        entry['recentActivityAt'] = max(entry['recentActivityAt'], navigation_activity(session))
+        entry['recentActivityAt'] = max(entry['recentActivityAt'], recent)
         summary = activity(session, bool(unread_sessions.get(session.get('id'))),
                            error_reviewed=session.get('id') in reviewed_errors,
                            blocked=task_blocked(state, session['id']))
@@ -344,9 +372,10 @@ def _matches(row, query):
     return any(query in term.casefold() for term in terms)
 
 
-def snapshot(state, *, index=None, pinned_only=False, exclude_pinned=False, workspace_id=None, pin_first=False):
+def snapshot(state, *, index=None, pinned_only=False, exclude_pinned=False, workspace_id=None, pin_first=False, local_filters=False):
     """Return the same bounded explorer shown to users and agents."""
-    root, nodes, total = _index(state) if index is None else index
+    root, nodes, total = _index(state, local_filters=local_filters) if index is None else index
+    age, show_agent_created, is_local = workspace_filter_values(state, local=local_filters)
     location, query, requested_page = _location(state, root, nodes)
     mode = state.get('view', {}).get('navWorkspaceMode', 'folders')
     paths = [path for path, node in nodes.items() if node.get('workspace')] if pinned_only or query or mode == 'recent' else nodes[location]['children']
@@ -401,6 +430,7 @@ def snapshot(state, *, index=None, pinned_only=False, exclude_pinned=False, work
     parent = None if location == root else _text(location.parent if location.parent != location else None)
     return {'path': _text(location), 'parentPath': parent, 'rootPath': _text(root),
             'breadcrumbs': breadcrumbs, 'filter': query, 'mode': mode, 'archive': state.get('view', {}).get('navWorkspaceArchive', 'active'),
+            'filters': {'age': age, 'showAgentCreated': show_agent_created, 'local': is_local},
             'rows': rows if pinned_only else rows[(page - 1) * PAGE_SIZE:page * PAGE_SIZE],
             'selected': next((_row(path, node, selected) for path, node in nodes.items() if selected in node.get('workspaceSelections', {})), None),
             'totalWorkspaces': total, 'totalRows': len(rows), 'page': page, 'pages': pages,

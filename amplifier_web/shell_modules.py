@@ -88,7 +88,7 @@ DEFAULT = {'instances': [
 BUILTINS = {name: {'id': name, 'version': '1.0.0', 'apiVersion': API, 'profile': PROFILE, 'stateSchema': 'navigation-v1', 'capabilities': CAPABILITIES}
             for name in ['builtin.workspaces', 'builtin.chats']}
 BUILTINS.update(components.BUILTINS)
-VIEW_KEYS = {'navSimple', 'navSectionsCollapsed', 'navRecentView', 'navShowAgentCreated', 'navHidePinned', 'navRecentLimit', 'navPinnedPage', 'navSort', 'navGroup', 'navAge', 'navLocationFilter', 'navWorkspaceList', 'navStatusFilter', 'navArchive', 'navCollection', 'navWorkspaceMode', 'navWorkspaceArchive', 'navFilter', 'navChatScope', 'navChatPage', 'navWorkspacePath', 'navWorkspaceFilter', 'navWorkspacePage', 'navWorkspaceAncestorsOpen', 'workspaceDraft', 'locationPicker'}
+VIEW_KEYS = {'navSimple', 'navSectionsCollapsed', 'navRecentView', 'navShowAgentCreated', 'navHidePinned', 'navRecentLimit', 'navPinnedPage', 'navSort', 'navGroup', 'navAge', 'navLocationFilter', 'navWorkspaceList', 'navStatusFilter', 'navArchive', 'navCollection', 'navWorkspaceMode', 'navWorkspaceArchive', 'navWorkspaceFilters', 'navFilter', 'navChatScope', 'navChatPage', 'navWorkspacePath', 'navWorkspaceFilter', 'navWorkspacePage', 'navWorkspaceAncestorsOpen', 'workspaceDraft', 'locationPicker'}
 VIEW_KEYS.add('navPinnedWorkspaceLocation')
 EDIT_STATE = {'type': 'object', 'additionalProperties': False, 'properties': {
     'mode': {'enum': ['add', 'rename', 'remove', 'chat-rename', 'chat-delete']}, 'id': {'type': 'string', 'maxLength': 200},
@@ -508,7 +508,7 @@ class ShellModules:
         if instance['package'] in BUILTINS:
             from .chat_navigation import DEFAULT_AGE
             view['navAge'] = state.get('view', {}).get('navAge', DEFAULT_AGE)
-            for key, default in (('navShowAgentCreated', False), ('navHidePinned', False), ('navPinnedWorkspaceLocation', 'pinned')):
+            for key, default in (('navShowAgentCreated', False), ('navHidePinned', False), ('navPinnedWorkspaceLocation', 'pinned'), ('navWorkspaceFilters', None)):
                 view[key] = state.get('view', {}).get(key, view.get(key, default))
         view.setdefault('navWorkspaceMode', 'recent')
         scope = instance.get('scope', {})

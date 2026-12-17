@@ -41,14 +41,14 @@ async def test_only_recent_cutoff_expires_through_settled_browser_delivery(servi
         assert service.browser_state() is first
         revision = service.state['revision']
         now[0] += 60
-        # Search still refreshes date-group labels. Recent and Home lose membership
-        # when their shared age cutoff expires; Status and workspace aggregates do not.
+        # Search still refreshes date-group labels. Recent, Home, and workspace
+        # aggregates lose membership when their shared age cutoff expires; Status does not.
         changed = service.browser_state()
-        assert (changed is not first) == (resource in {'recentNavigation', 'workHome', 'sidebarSearch', 'sidebarWorkspace'})
+        assert (changed is not first) == (resource in {'recentNavigation', 'workHome', 'workspaceShortcuts', 'sidebarSearch', 'sidebarWorkspace'})
         await settled_resources(service, 'age-client')
         service._client_snapshots.pop('age-client', None)
         expired = service.browser_state()
-        if resource in {'recentNavigation', 'workHome'}:
+        if resource in {'recentNavigation', 'workHome', 'workspaceShortcuts'}:
             assert page(expired)['total'] == 0
             assert page(expired)['items'] == []
         else:

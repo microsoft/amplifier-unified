@@ -314,10 +314,24 @@ def view_patch(patch):
         raise ValueError('Choose home, chat, workspace, workspaces or chats.')
     if 'workWorkspaceChats' in patch:
         request = patch['workWorkspaceChats']
-        if not isinstance(request, dict) or set(request) != {'workspaceId', 'query', 'pages'}:
+        if (not isinstance(request, dict) or not {'workspaceId', 'query', 'pages'} <= set(request)
+                or set(request) - {'workspaceId', 'query', 'pages', 'filters'}):
             raise ValueError('Supply the active workspace chat query.')
         view_patch({'workHomeScope': request['workspaceId'], 'workHomeQuery': request['query'],
-                    'workHomePages': request['pages']})
+                    'workHomePages': request['pages'],
+                    **({'workHomeFilters': request['filters']} if 'filters' in request else {})})
+    if 'workHomeFilters' in patch:
+        value = patch['workHomeFilters']
+        if value is not None:
+            if not isinstance(value, dict) or set(value) - {'navAge', 'navShowAgentCreated', 'navHidePinned'}:
+                raise ValueError('Choose valid chat filter overrides.')
+            view_patch(value)
+    if 'navWorkspaceFilters' in patch:
+        value = patch['navWorkspaceFilters']
+        if value is not None:
+            if not isinstance(value, dict) or set(value) - {'navAge', 'navShowAgentCreated'}:
+                raise ValueError('Choose valid workspace filter overrides.')
+            view_patch(value)
     if 'workHomeView' in patch and patch['workHomeView'] not in ('focus', 'brief', 'studio'):
         raise ValueError('Choose Overview or One at a time.')
     if 'workHomeFilter' in patch and patch['workHomeFilter'] not in ('all', 'attention', 'unread', 'working', 'idle', 'waiting', 'paused'):
