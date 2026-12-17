@@ -374,6 +374,8 @@ class HistoryDirectory:
             self.db.execute('DETACH DATABASE history_native')
         self.db.execute('ATTACH DATABASE ? AS history_native', (path,))
         self._native_path, self._native_namespace = path, catalog.namespace
+        from . import effective_index
+        effective_index.invalidate(self)
 
     @property
     def revision(self):
@@ -460,6 +462,8 @@ class HistoryDirectory:
             changed = True
         if changed:
             self.db.execute('UPDATE history_directory_layout SET revision=revision+1 WHERE version=1')
+            from . import effective_index
+            effective_index.invalidate(self)
         return changed
 
     def naming_conflicts(self, rows, state):
@@ -594,6 +598,8 @@ class HistoryDirectory:
             self.db.execute('UPDATE history_directory_layout SET revision=revision+1, '
                             'membership_revision=membership_revision+? WHERE version=1',
                             (int(membership_changed),))
+            from . import effective_index
+            effective_index.invalidate(self)
 
     def finish_migration(self):
         if not ready(self.db):
@@ -656,7 +662,7 @@ class HistoryDirectory:
             encoded[include_summary] = json.dumps(rows, separators=(',', ':'))
         return encoded[include_summary], prior[3]
 
-    def effective(self, state=None, *, identity=None, public_ids=None, children_of=None, native_root_workspace=None, exact_parent=None, fields=None, notice_values=False, local_only=False):
+    def effective(self, state=None, *, identity=None, public_ids=None, children_of=None, native_root_workspace=None, exact_parent=None, fields=None, notice_values=False, local_only=False, roots_only=False):
         """Return effective rows with optional alias, exact-ID or child scope.
 
         exact_parent uses the child candidate indexes but preserves the agent
@@ -669,6 +675,8 @@ class HistoryDirectory:
         local_only retains canonical native metadata and suppression for local
         owners, but excludes native-only rows. Notices belong to local owners;
         joining them must not materialize unrelated native catalog rows first.
+        roots_only pushes session_kind='root' into durable sources and uses
+        the connection-local materialized temp.effective_root_index when valid.
         """
         if sum(value is not None for value in (identity, public_ids, children_of, exact_parent)) > 1:
             raise ValueError('Use one directory source scope per query.')
@@ -684,6 +692,48 @@ class HistoryDirectory:
             raise ValueError('Public-ID candidates require one bounded batch.')
         state = self._frozen_state if self.snapshot else state if state is not None else self.service._state
         self._sync_live(state)
+        scoped = any(value is not None for value in (identity, public_ids, children_of, exact_parent))
+        if scoped and native_root_workspace is not None:
+            raise ValueError('Workspace candidates cannot replace an exact source scope.')
+
+        # Fast path: use connection-local materialized temp.effective_root_index
+        # for unscoped, non-workspace-candidate root-only queries without heavy summary/parent columns.
+        if (roots_only and not scoped and native_root_workspace is None and not notice_values and not local_only):
+            from . import effective_index
+            from .managed_deletion import CatalogSuppression
+            hidden = state.get('hiddenNativeSessions', [])
+            hidden_workspaces = state.get('hiddenNativeWorkspaces', [])
+            deleted = CatalogSuppression(self.db)
+            mat_required = set(required_fields)
+            mat_filters: list[str] = []
+            mat_filter_params: list = []
+            for column, values in (('hidden_id', hidden), ('workspace_id', hidden_workspaces),
+                                   ('native_project', sorted(deleted.projects)),
+                                   ('id', sorted(deleted.ids))):
+                if values:
+                    mat_required.add(column)
+                    mat_filters.append(f"COALESCE(r.{column},'') NOT IN (SELECT value FROM json_each(?))")
+                    mat_filter_params.append(json.dumps(values))
+            if deleted.native:
+                mat_required.update(('native_project', 'native_id', 'id'))
+                native_keys = json.dumps(deleted.keys(deleted.native))
+                for col_id in ('native_id', 'id'):
+                    mat_filters.append(f"COALESCE(r.native_project,'')||char(0)||COALESCE(r.{col_id},'') NOT IN (SELECT value FROM json_each(?))")
+                    mat_filter_params.append(native_keys)
+            if (mat_required.issubset(effective_index.INDEX_COLUMN_SET | {'activity_kind', 'activity_label'})
+                    and effective_index.ensure_fresh(self)
+                    and effective_index.live_preserves_native_shadows(self)):
+                return effective_index.build_materialized_root_cte(
+                    self,
+                    state,
+                    requested_fields=requested_fields,
+                    required_fields=mat_required,
+                    needs_notice_status=needs_notice_status,
+                    filters=mat_filters,
+                    filter_params=mat_filter_params,
+                    columns=COLUMNS,
+                )
+
         columns = ','.join(COLUMNS)
         # A VALUES projection avoids taking a writer transaction during a read.
         # Only the bounded admitted working set is encoded in this parameter.
@@ -719,9 +769,6 @@ class HistoryDirectory:
         elif children_of is not None or exact_parent is not None:
             parent = children_of if children_of is not None else {'id': exact_parent}
             prefix, scope_params, live_lookup, stored_lookup = _child_candidates(parent, self._native_namespace)
-        scoped = any(value is not None for value in (identity, public_ids, children_of, exact_parent))
-        if scoped and native_root_workspace is not None:
-            raise ValueError('Workspace candidates cannot replace an exact source scope.')
         # Extract the admitted scalar overlay once per statement. Inlining it
         # makes native ownership/parent lookups parse each live row's summary
         # again for every catalog row, even when the query only needs counts.
@@ -744,12 +791,16 @@ class HistoryDirectory:
                 MAX(n.is_error AND r.value=n.fingerprint) AS error_reviewed,
                 MAX(n.is_error AND COALESCE(r.value!=n.fingerprint,1)) AS error_unread
                 FROM directory_notices n LEFT JOIN read_receipts r ON r.key=n.key GROUP BY owner)'''
+        needs_parent = 'parent_id' in required_fields or children_of is not None or exact_parent is not None
         if self._native_path:
-            parent = '''COALESCE((SELECT p.id FROM live_rows p WHERE p.native_project=n.project AND p.native_id=n.parent_id LIMIT 1),
+            parent = (
+                '''CASE WHEN n.parent_id IS NOT NULL THEN COALESCE((SELECT p.id FROM live_rows p WHERE p.native_project=n.project AND p.native_id=n.parent_id LIMIT 1),
                 (SELECT p.id FROM history_local_rows p WHERE p.native_project=n.project AND p.native_id=n.parent_id LIMIT 1),
                 (SELECT CASE WHEN EXISTS(SELECT 1 FROM history_native.native_rows d WHERE d.namespace=p.namespace
                     AND d.identity=p.identity AND d.project!=p.project) THEN p.public_id ELSE p.identity END
-                 FROM history_native.native_rows p WHERE p.namespace=n.namespace AND p.project=n.project AND p.identity=n.parent_id),n.parent_id)'''
+                 FROM history_native.native_rows p WHERE p.namespace=n.namespace AND p.project=n.project AND p.identity=n.parent_id),n.parent_id) END'''
+                if needs_parent else 'NULL'
+            )
             canonical = []
             historic = 'n.identity IS NOT NULL AND l.history_managed'
             name_current = 'n.identity IS NOT NULL AND n.name_revision>=l.name_revision'
@@ -784,8 +835,9 @@ class HistoryDirectory:
                 f"CASE WHEN {current_error} THEN 'attention' WHEN {quiet} THEN CASE WHEN ns.unread THEN 'unread' ELSE 'idle' END ELSE l.base_activity_kind END" if name == 'activity_kind' else
                 f"CASE WHEN {current_error} THEN 'Needs attention' WHEN {quiet} THEN CASE WHEN ns.unread THEN 'New response' ELSE 'Idle' END ELSE l.base_activity_label END" if name == 'activity_label' else f'l.{name}')
             expressions.append(expression + ' AS ' + name)
-        local += (', local_rows AS (SELECT ' + ','.join(expressions) + ' FROM raw_local_rows l LEFT JOIN notice_status ns ON ns.owner=l.id)'
-                  if needs_notice_status else ', local_rows AS (SELECT * FROM raw_local_rows)')
+        root_local_where = " WHERE l.session_kind='root'" if roots_only else ''
+        local += (', local_rows AS (SELECT ' + ','.join(expressions) + ' FROM raw_local_rows l LEFT JOIN notice_status ns ON ns.owner=l.id' + root_local_where + ')'
+                  if needs_notice_status else ', local_rows AS (SELECT * FROM raw_local_rows l' + root_local_where + ')')
         rows, notices = self._overlay_parameters(include_summary='summary' in requested_fields)
         parameters = scope_params + [rows]
         if needs_attention:
@@ -793,54 +845,80 @@ class HistoryDirectory:
         if self._native_path:
             parameters.append(self._native_namespace)
         if self._native_path and not local_only:
-            native = '''native_rows AS (
-                SELECT CASE WHEN EXISTS(SELECT 1 FROM history_native.native_rows d
-                    WHERE d.namespace=n.namespace AND d.identity=n.identity AND d.project!=n.project)
-                    THEN n.public_id ELSE n.identity END AS id,
-                    n.identity AS native_id,n.project AS native_project,n.parent_id,n.parent_id AS native_parent_id,
-                    n.kind AS session_kind,n.purpose,n.workspace_path AS workspace,n.workspace_id,
-                    EXISTS(SELECT 1 FROM history_directory_locations p WHERE p.path=n.workspace_path) AS managed,
-                    COALESCE((SELECT available FROM history_directory_locations p WHERE p.path=n.workspace_path),n.available) AS available,n.title,n.description,n.created,n.recent,
-                    n.ordinal,'idle' AS status,0 AS agent_created,'idle' AS activity_kind,
-                    'Idle' AS activity_label,0 AS unread,0 AS execution,0 AS preparing,0 AS loading,
-                    n.value AS summary,'native' AS source,n.public_id AS alias_id,n.hidden_id,
-                    0 AS notice_count,'idle' AS base_activity_kind,'Idle' AS base_activity_label,
-                    1 AS history_managed,'native' AS title_source,n.name_source,n.auto_name,n.name_revision,n.name_policy_revision
-                FROM history_native.native_rows n WHERE n.namespace=?
-                AND (n.project IS NULL OR n.identity IS NULL OR json_array(n.project,n.identity) NOT IN (
-                    SELECT json_array(CAST(native_project AS TEXT),CAST(native_id AS TEXT)) FROM stored_local_rows
-                    WHERE native_project IS NOT NULL AND native_id IS NOT NULL))
-            )'''
-            # Ownership keys are unchanged by canonical metadata/notice joins.
-            # Build their set once: older SQLite planners otherwise scan the
-            # expanded local overlay separately for every native row. Use an
-            # unambiguous scalar key: tuple NOT IN still scans for NULL matches
-            # on every miss. Only the two identity scalars are encoded here.
-            # Incomplete local keys cannot suppress unrelated native history.
-            native = native.replace('n.project AS native_project,n.parent_id,', 'n.project AS native_project,' + parent + ' AS parent_id,')
-            parameters.append(self._native_namespace)
-            if identity is not None:
-                native = native.replace('FROM history_native.native_rows n WHERE n.namespace=?',
-                    'FROM history_native.native_rows n NOT INDEXED WHERE n.namespace=? AND n.rowid IN ('
-                    'SELECT rowid FROM history_native.native_rows WHERE namespace=? AND identity=? UNION '
-                    'SELECT rowid FROM history_native.native_rows WHERE namespace=? AND public_id=?)')
-                parameters.extend((self._native_namespace, identity, self._native_namespace, identity))
-            elif native_root_workspace is not None:
-                # Prune only native candidates. All local owners still shadow
-                # native identities before final canonical workspace filtering.
-                # Registered IDs win over paths; only unknown IDs use a path.
-                workspace_id, fallback_paths = native_root_workspace
-                native = native.replace('FROM history_native.native_rows n WHERE n.namespace=?',
-                    "FROM history_native.native_rows n NOT INDEXED WHERE n.namespace=? AND n.rowid IN ("
-                    "SELECT rowid FROM history_native.native_rows WHERE namespace=? AND workspace_id=? AND kind='root' UNION "
-                    "SELECT rowid FROM history_native.native_rows WHERE namespace=? AND workspace_path IN "
-                    "(SELECT value FROM json_each(?)) AND kind='root' AND NOT directory_known_workspace(workspace_id))")
-                parameters.extend((self._native_namespace, workspace_id, self._native_namespace,
-                                   json.dumps(fallback_paths, separators=(',', ':'))))
-            elif public_ids is not None or children_of is not None or exact_parent is not None:
-                native = native.replace('FROM history_native.native_rows n WHERE n.namespace=?',
-                    'FROM history_native.native_rows n NOT INDEXED WHERE n.namespace=? '
-                    'AND n.rowid IN (SELECT rowid FROM native_candidates)')
+            # For unscoped root-only scans (e.g. ShellQueryModel with PRAGMA query_only=ON),
+            # compute duplicate native IDs and local shadow keys ONCE as MATERIALIZED
+            # CTEs instead of running correlated EXISTS/location subqueries per row.
+            use_bulk_native = roots_only and not scoped and native_root_workspace is None
+            if use_bulk_native:
+                native = f'''native_dup_ids AS MATERIALIZED (
+                    SELECT identity FROM history_native.native_rows
+                    WHERE namespace=? AND project IS NOT NULL AND identity IS NOT NULL
+                    GROUP BY identity HAVING COUNT(DISTINCT project) > 1
+                ), local_shadow_keys AS MATERIALIZED (
+                    SELECT json_array(CAST(native_project AS TEXT), CAST(native_id AS TEXT)) AS skey
+                    FROM stored_local_rows
+                    WHERE native_project IS NOT NULL AND native_id IS NOT NULL
+                ), native_rows AS (
+                    SELECT CASE WHEN n.project IS NOT NULL AND n.identity IN (SELECT identity FROM native_dup_ids) THEN n.public_id ELSE n.identity END AS id,
+                        n.identity AS native_id,n.project AS native_project,{parent} AS parent_id,n.parent_id AS native_parent_id,
+                        n.kind AS session_kind,n.purpose,n.workspace_path AS workspace,n.workspace_id,
+                        (loc.path IS NOT NULL) AS managed,
+                        COALESCE(loc.available,n.available) AS available,n.title,n.description,n.created,n.recent,
+                        n.ordinal,'idle' AS status,0 AS agent_created,'idle' AS activity_kind,
+                        'Idle' AS activity_label,0 AS unread,0 AS execution,0 AS preparing,0 AS loading,
+                        n.value AS summary,'native' AS source,n.public_id AS alias_id,n.hidden_id,
+                        0 AS notice_count,'idle' AS base_activity_kind,'Idle' AS base_activity_label,
+                        1 AS history_managed,'native' AS title_source,n.name_source,n.auto_name,n.name_revision,n.name_policy_revision
+                    FROM history_native.native_rows n
+                    LEFT JOIN history_directory_locations loc ON loc.path=n.workspace_path
+                    WHERE n.namespace=? AND n.kind='root'
+                      AND (n.project IS NULL OR n.identity IS NULL
+                           OR json_array(CAST(n.project AS TEXT), CAST(n.identity AS TEXT)) NOT IN (SELECT skey FROM local_shadow_keys))
+                )'''
+                parameters.extend((self._native_namespace, self._native_namespace))
+            else:
+                native = '''native_rows AS (
+                    SELECT CASE WHEN EXISTS(SELECT 1 FROM history_native.native_rows d
+                        WHERE d.namespace=n.namespace AND d.identity=n.identity AND d.project!=n.project)
+                        THEN n.public_id ELSE n.identity END AS id,
+                        n.identity AS native_id,n.project AS native_project,n.parent_id,n.parent_id AS native_parent_id,
+                        n.kind AS session_kind,n.purpose,n.workspace_path AS workspace,n.workspace_id,
+                        EXISTS(SELECT 1 FROM history_directory_locations p WHERE p.path=n.workspace_path) AS managed,
+                        COALESCE((SELECT available FROM history_directory_locations p WHERE p.path=n.workspace_path),n.available) AS available,n.title,n.description,n.created,n.recent,
+                        n.ordinal,'idle' AS status,0 AS agent_created,'idle' AS activity_kind,
+                        'Idle' AS activity_label,0 AS unread,0 AS execution,0 AS preparing,0 AS loading,
+                        n.value AS summary,'native' AS source,n.public_id AS alias_id,n.hidden_id,
+                        0 AS notice_count,'idle' AS base_activity_kind,'Idle' AS base_activity_label,
+                        1 AS history_managed,'native' AS title_source,n.name_source,n.auto_name,n.name_revision,n.name_policy_revision
+                    FROM history_native.native_rows n WHERE n.namespace=?
+                    AND (n.project IS NULL OR n.identity IS NULL OR json_array(n.project,n.identity) NOT IN (
+                        SELECT json_array(CAST(native_project AS TEXT),CAST(native_id AS TEXT)) FROM stored_local_rows
+                        WHERE native_project IS NOT NULL AND native_id IS NOT NULL))
+                )'''
+                native = native.replace('n.project AS native_project,n.parent_id,', 'n.project AS native_project,' + parent + ' AS parent_id,')
+                parameters.append(self._native_namespace)
+                if identity is not None:
+                    native = native.replace('FROM history_native.native_rows n WHERE n.namespace=?',
+                        'FROM history_native.native_rows n NOT INDEXED WHERE n.namespace=? AND n.rowid IN ('
+                        'SELECT rowid FROM history_native.native_rows WHERE namespace=? AND identity=? UNION '
+                        'SELECT rowid FROM history_native.native_rows WHERE namespace=? AND public_id=?)')
+                    parameters.extend((self._native_namespace, identity, self._native_namespace, identity))
+                elif native_root_workspace is not None:
+                    # Prune only native candidates. All local owners still shadow
+                    # native identities before final canonical workspace filtering.
+                    # Registered IDs win over paths; only unknown IDs use a path.
+                    workspace_id, fallback_paths = native_root_workspace
+                    native = native.replace('FROM history_native.native_rows n WHERE n.namespace=?',
+                        "FROM history_native.native_rows n NOT INDEXED WHERE n.namespace=? AND n.rowid IN ("
+                        "SELECT rowid FROM history_native.native_rows WHERE namespace=? AND workspace_id=? AND kind='root' UNION "
+                        "SELECT rowid FROM history_native.native_rows WHERE namespace=? AND workspace_path IN "
+                        "(SELECT value FROM json_each(?)) AND kind='root' AND NOT directory_known_workspace(workspace_id))")
+                    parameters.extend((self._native_namespace, workspace_id, self._native_namespace,
+                                       json.dumps(fallback_paths, separators=(',', ':'))))
+                elif public_ids is not None or children_of is not None or exact_parent is not None:
+                    native = native.replace('FROM history_native.native_rows n WHERE n.namespace=?',
+                        'FROM history_native.native_rows n NOT INDEXED WHERE n.namespace=? '
+                        'AND n.rowid IN (SELECT rowid FROM native_candidates)')
         else:
             native = f'native_rows AS (SELECT {columns} FROM local_rows WHERE 0)'
         # Suppression is keyed, independent of residency. Receipts remain the
@@ -916,7 +994,7 @@ class HistoryDirectory:
                         row['nativeRevision'] = canonical.get('transcriptRevision')
         if values['source'] == 'native':
             row.update(nativeIdentity=values['native_id'], runtimeSessionId=values['native_id'], nativeProject=values['native_project'])
-        row.update(id=values['id'], parentId=values['parent_id'], nativeParentId=values['native_parent_id'],
+        row.update(id=values['id'], parentId=values.get('parent_id'), nativeParentId=values.get('native_parent_id'),
             sessionKind=values['session_kind'], workspace=values['workspace'], workspaceId=values['workspace_id'],
             workspaceAvailable=bool(values['available']), title=values['title'], description=values['description'],
             createdAt=values['created'], recentActivityAt=max(timestamp(raw.get('recentActivityAt')) or 0, values['recent'])

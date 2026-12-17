@@ -30,7 +30,61 @@ def _registry(state, archive=None):
     return rows, by_path
 
 
-def _base(directory, state, *, archive=None, public_ids=None, root_workspace=False):
+_CHAT_FIELDS = frozenset({
+    'id', 'native_id', 'native_project', 'session_kind', 'purpose',
+    'workspace', 'workspace_id', 'managed', 'available',
+    'title', 'description', 'created', 'recent', 'ordinal',
+    'status', 'agent_created', 'activity_kind', 'activity_label',
+    'unread', 'source', 'history_managed', 'title_source', 'name_source',
+    'auto_name', 'name_revision', 'name_policy_revision',
+})
+_WORKSPACE_COUNT_FIELDS = frozenset({
+    'id', 'session_kind', 'workspace', 'workspace_id', 'managed',
+    'unread', 'recent', 'activity_kind', 'activity_label',
+})
+
+
+def _fetch_page_with_summaries(directory, cte_sql, page_select_sql, page_params):
+    """Select visible page rows and hydrate their `summary` in ONE SQLite statement.
+
+    Running summary hydration inside the same SQLite read snapshot prevents
+    interleaved delete/update races, avoids SQLite variable limits on large
+    shortcut windows, and dispatches strictly by `source` so colliding local
+    and native IDs can never cross ownership boundaries.
+    """
+    from .history_directory import COLUMNS
+    summary_idx = COLUMNS.index('summary')
+    live = directory._live_values
+    if directory._native_path:
+        query = (
+            f"{cte_sql}, _page_rows AS MATERIALIZED ({page_select_sql}) "
+            "SELECT p.*, CASE WHEN p.source='native' THEN ("
+            "  SELECT n.value FROM history_native.native_rows n "
+            "  WHERE n.namespace=? AND n.project=p.native_project AND n.identity=p.native_id"
+            ") ELSE ("
+            "  SELECT hl.summary FROM history_local_rows hl WHERE hl.id=p.id"
+            ") END AS summary FROM _page_rows p"
+        )
+        full_params = [*page_params, directory._native_namespace]
+    else:
+        query = (
+            f"{cte_sql}, _page_rows AS MATERIALIZED ({page_select_sql}) "
+            "SELECT p.*, (SELECT hl.summary FROM history_local_rows hl WHERE hl.id=p.id) AS summary "
+            "FROM _page_rows p"
+        )
+        full_params = page_params
+    rows = list(_rows(directory, query, full_params))
+    hydrated = []
+    for row in rows:
+        row.pop('_page_pos', None)
+        if row.get('source') != 'native' and row.get('id') in live:
+            row['summary'] = live[row['id']][summary_idx]
+        if row.get('summary') is not None:
+            hydrated.append(row)
+    return hydrated
+
+
+def _base(directory, state, *, archive=None, public_ids=None, root_workspace=False, fields=None):
     rows, by_path = _registry(state, archive)
     native_workspace = None
     if root_workspace and public_ids is None:
@@ -40,17 +94,22 @@ def _base(directory, state, *, archive=None, public_ids=None, root_workspace=Fal
         native_workspace = (selected, [path for path, row in by_path.items() if row['id'] == selected])
         directory.db.create_function('directory_known_workspace', 1,
                                      lambda identity: int(identity in available_ids), deterministic=True)
-    sql, params = directory.effective(state, public_ids=public_ids, native_root_workspace=native_workspace)
+    sql, params = directory.effective(
+        state,
+        public_ids=public_ids,
+        native_root_workspace=native_workspace,
+        fields=fields,
+        roots_only=True,
+    )
     directory.db.create_function('directory_lower', 1, lambda text: str(text or '').lower(), deterministic=True)
     directory.db.create_function('directory_match', 7,
         lambda query, *fields: int(_matches(fields, query)), deterministic=True)
-    # These are host-global registry facts, already resident independently of
-    # chat history. Resolve them once, rather than joining json_each for every
-    # catalog row (catalog size × registry size, including repeated JSON parse).
-    # The maps have the same ID/path precedence as the in-memory navigation
-    # owner; all filtering, ordering, counting and paging remain in SQLite.
+    # Resolve host-global workspace registry, pins, and archives via pure-SQL
+    # MATERIALIZED CTE LEFT JOINs (zero Python UDF calls per catalog row on
+    # the hot path) while preserving exact ID-wins-over-path and duplicate-path
+    # last-wins / duplicate-pin first-wins precedence.
     registry = rows
-    path_key = lambda value: value
+    use_norm_path = False
     if archive is not None:
         from .workspace_navigation import _path
         from pathlib import PureWindowsPath
@@ -58,14 +117,51 @@ def _base(directory, state, *, archive=None, public_ids=None, root_workspace=Fal
         @lru_cache(maxsize=512)
         def normalized(value):
             path = _path(value)
-            return ('windows:' + str(path).casefold() if isinstance(path,PureWindowsPath) else 'posix:' + str(path)) if path is not None else None
+            return ('windows:' + str(path).casefold() if isinstance(path, PureWindowsPath) else 'posix:' + str(path)) if path is not None else None
         paths = {}
         for row in rows:
-            paths.setdefault(normalized(row['path']),row['path'])
-        registry = [{**row, 'path':paths[normalized(row['path'])]} for row in rows]
-        path_key = normalized
+            paths.setdefault(normalized(row['path']), row['path'])
+        registry = [{**row, 'path': paths[normalized(row['path'])]} for row in rows]
+        path_owners = {normalized(row['path']): row for row in registry}
+        directory.db.create_function('directory_norm_path', 1, normalized, deterministic=True)
+        use_norm_path = True
+    else:
+        path_owners = {row['path']: row for row in registry}
     by_id = {row['id']: row for row in registry}
-    path_owners = {path_key(row['path']): row for row in registry}
+    ws_id_rows = [(row['id'], row['path'], row.get('name') or '') for row in by_id.values()]
+    ws_path_rows = [
+        (pkey, row['id'], row['path'], row.get('name') or '')
+        for pkey, row in path_owners.items() if pkey is not None
+    ]
+    pins = {identity: position for position, identity in reversed(list(enumerate(state.get('pinnedSessionIds', []))))}
+    archived = set(state.get('conversationOrganization', {}).get('archived', {}))
+    from . import effective_index
+    if effective_index.sync_nav_tables(
+        directory, ws_id_rows, ws_path_rows, pins, archived, normalized_paths=use_norm_path
+    ):
+        id_table = 'temp.nav_ws_id_norm' if use_norm_path else 'temp.nav_ws_id_raw'
+        path_table = 'temp.nav_ws_path_norm' if use_norm_path else 'temp.nav_ws_path_raw'
+        path_join_lhs = 'directory_norm_path(d.workspace)' if use_norm_path else 'd.workspace'
+        sql += f""", navigation_rows AS (
+          SELECT d.*,
+            COALESCE(wi.id, wp.id) AS resolved_workspace_id,
+            COALESCE(wi.path, wp.path, d.workspace, '') AS resolved_workspace,
+            CASE WHEN wi.id IS NOT NULL THEN wi.name
+                 WHEN wp.id IS NOT NULL THEN wp.name
+                 WHEN d.managed THEN 'No workspace'
+                 ELSE '' END AS workspace_name,
+            ps.pos AS pin_position,
+            (ar.id IS NOT NULL) AS archived
+          FROM directory_rows d
+          LEFT JOIN {id_table} wi ON wi.id = d.workspace_id
+          LEFT JOIN {path_table} wp ON wp.pkey = {path_join_lhs}
+          LEFT JOIN temp.nav_pins ps ON ps.id = d.id
+          LEFT JOIN temp.nav_archived ar ON ar.id = d.id
+        )"""
+        return sql, params, rows
+    # Read-only fallback (e.g. ShellQueryModel with PRAGMA query_only=ON): use O(1)
+    # Python dict lookups rather than unindexed nested-loop json_each joins.
+    path_key = normalized if use_norm_path else (lambda value: value)
     def workspace(field, identity, path, managed):
         row = by_id.get(identity)
         if row is None:
@@ -75,8 +171,6 @@ def _base(directory, state, *, archive=None, public_ids=None, root_workspace=Fal
         if field == 'path':
             return row['path'] if row else path or ''
         return (row.get('name') or '') if row else 'No workspace' if managed else ''
-    pins = {identity: position for position, identity in reversed(list(enumerate(state.get('pinnedSessionIds', []))))}
-    archived = set(state.get('conversationOrganization', {}).get('archived', {}))
     directory.db.create_function('directory_workspace', 4, workspace, deterministic=True)
     directory.db.create_function('directory_pin', 1, pins.get, deterministic=True)
     directory.db.create_function('directory_archived', 1, lambda identity: int(identity in archived), deterministic=True)
@@ -98,7 +192,8 @@ def _chat_query(directory, state, section, *, activity_counts=True, now=None):
     # sets keep the original globally ordered query rather than page per batch.
     public_ids = pins if section == 'pinned' and len(pins) <= PUBLIC_ID_BATCH else None
     sql, params, workspaces = _base(directory, state, public_ids=public_ids,
-                                   root_workspace=state.get('view', {}).get('navChatScope') != 'all')
+                                   root_workspace=state.get('view', {}).get('navChatScope') != 'all',
+                                   fields=_CHAT_FIELDS)
     view = state.get('view', {})
     by_id = {row['id']: row for row in workspaces}
     selected = by_id.get(state.get('selectedWorkspaceId'))
@@ -155,21 +250,39 @@ def _chat_query(directory, state, section, *, activity_counts=True, now=None):
                 where.append('pin_position IS NULL')
                 filter_where.append('pin_position IS NULL')
     if section in {'recent', 'shortcuts'}:
-        sql += ', base_eligible AS (SELECT * FROM navigation_rows WHERE ' + ' AND '.join(unfiltered_where) + ')'
-        sql += ', eligible AS (SELECT * FROM base_eligible' + (' WHERE ' + ' AND '.join(filter_where) if filter_where else '') + ')'
+        base_sql = sql + ', base_eligible AS (SELECT * FROM navigation_rows WHERE ' + ' AND '.join(unfiltered_where) + ')'
+        sql = base_sql + ', eligible AS (SELECT * FROM base_eligible' + (' WHERE ' + ' AND '.join(filter_where) if filter_where else '') + ')'
         params = unfiltered_params + filter_params
     else:
+        base_sql = None
         sql += ', eligible AS (SELECT * FROM navigation_rows WHERE ' + ' AND '.join(where) + ')'
     counts = dict.fromkeys(('attention', 'working', 'unread', 'idle'), 0)
     total, unfiltered_total = 0, None
     if activity_counts:
-        count_query = sql + ' SELECT activity_kind,COUNT(*) FROM eligible GROUP BY activity_kind'
-        if section in {'recent', 'shortcuts'}:
-            count_query += " UNION ALL SELECT '__unfiltered__',COUNT(*) FROM base_eligible"
-        for kind, count in directory.db.execute(count_query, params):
-            if kind == '__unfiltered__':
-                unfiltered_total = count
+        if section in {'recent', 'shortcuts'} and base_sql is not None:
+            # Single-pass aggregation computes both filtered activity counts
+            # and unfiltered_total in ONE scan instead of UNION ALL scanning twice.
+            if filter_where:
+                cond = ' AND '.join(filter_where)
+                count_query = (
+                    base_sql
+                    + f' SELECT activity_kind, SUM(CASE WHEN {cond} THEN 1 ELSE 0 END), COUNT(*) '
+                    'FROM base_eligible GROUP BY activity_kind'
+                )
+                count_params = [*unfiltered_params, *filter_params]
             else:
+                count_query = base_sql + ' SELECT activity_kind, COUNT(*), COUNT(*) FROM base_eligible GROUP BY activity_kind'
+                count_params = unfiltered_params
+            unfiltered_total = 0
+            for kind, filtered_cnt, raw_cnt in directory.db.execute(count_query, count_params):
+                unfiltered_total += raw_cnt
+                if filtered_cnt:
+                    counts[kind] = filtered_cnt
+                    if status == 'all' or kind == status:
+                        total += filtered_cnt
+        else:
+            count_query = sql + ' SELECT activity_kind,COUNT(*) FROM eligible GROUP BY activity_kind'
+            for kind, count in directory.db.execute(count_query, params):
                 counts[kind] = count
                 if status == 'all' or kind == status: total += count
     if status != 'all':
@@ -180,7 +293,12 @@ def _chat_query(directory, state, section, *, activity_counts=True, now=None):
     ordering = 'directory_lower(title)' if sort == 'name' else '-COALESCE(created,0)' if sort == 'created' else '-COALESCE(recent,0)'
     order = f'pin_position IS NULL,CASE WHEN pin_position IS NOT NULL THEN pin_position END,CASE WHEN pin_position IS NULL THEN {ordering} END,ordinal,id'
     if section in {'recent', 'shortcuts'}:
-        order = f'{ordering},ordinal,id'
+        # temp.effective_root_index normalizes recent as NOT NULL COALESCE(..., 0) on
+        # both durable and live rows, so `recent DESC` hits eff_root_recent directly
+        # with exact parity; pure-SQL keeps `-COALESCE(recent,0)` for NULL parity.
+        recent_order = 'recent DESC' if 'temp.effective_root_index' in sql else '-COALESCE(recent,0)'
+        direct_ordering = 'directory_lower(title)' if sort == 'name' else '-COALESCE(created,0)' if sort == 'created' else recent_order
+        order = f'{direct_ordering},ordinal,id'
     if grouped:
         directory.db.create_function('directory_group_rank', 5,
             lambda pin, recent, workspace, name, kind:
@@ -241,15 +359,20 @@ def chats(directory, state: dict[str, Any], *, section: str | None = None) -> Ch
         result = {'total':total,'index':index,'pages':pages,'start':start,'end':end,'scope':scope,'activityCounts':counts,'items':[]}
         if unfiltered_total is not None: result['unfilteredTotal'] = unfiltered_total
     labels = path_labels(row['path'] for row in workspaces)
-    rows = _rows(directory, sql + f' SELECT * FROM filtered ORDER BY {order} LIMIT ? OFFSET ?', [*params,end-start,start])
-    result['items'] = [_chat_row(directory,row,labels) for row in rows]
+    rows = _fetch_page_with_summaries(
+        directory,
+        sql,
+        f'SELECT * FROM filtered ORDER BY {order} LIMIT ? OFFSET ?',
+        [*params, end - start, start],
+    )
+    result['items'] = [_chat_row(directory, row, labels) for row in rows]
     if section in {'search', 'workspace'}:
         result['items'] = [group_row(row, scope['group'], now) for row in result['items']]
     return result
 
 
 def workspace_counts(directory, state, archive='active'):
-    sql, params, _ = _base(directory, state, archive=archive)
+    sql, params, _ = _base(directory, state, archive=archive, fields=_WORKSPACE_COUNT_FIELDS)
     sql += " SELECT resolved_workspace,COUNT(*),SUM(unread),MAX(recent),activity_kind,activity_label FROM navigation_rows WHERE session_kind='root' AND NOT archived AND resolved_workspace_id IS NOT NULL GROUP BY resolved_workspace,activity_kind,activity_label"
     result = {}
     for path, count, unread, recent, kind, label in directory.db.execute(sql, params):
@@ -267,7 +390,7 @@ def workspace_counts(directory, state, archive='active'):
 
 
 def root_count(directory, state):
-    sql, params = directory.effective(state)
+    sql, params = directory.effective(state, fields={'session_kind'}, roots_only=True)
     return directory.db.execute(sql + " SELECT COUNT(*) FROM directory_rows WHERE session_kind='root'", params).fetchone()[0]
 
 
@@ -314,10 +437,19 @@ def pinned_navigation(directory, state, workspaces):
     ids = [row[0] for row in directory.db.execute(sql+' SELECT id FROM pin_rows ORDER BY position LIMIT ? OFFSET ?',[*params,end-start,start])]
     chat_ids = [key[len('session:'):] for key in ids if key.startswith('session:')]
     labels = path_labels(row['path'] for row in registrations)
-    rows = _rows(directory, sql+' SELECT * FROM filtered WHERE id IN (SELECT value FROM json_each(?))',[*params,json.dumps(chat_ids)])
-    chats = {f'session:{row["id"]}':_chat_row(directory,row,labels) for row in rows}
-    return {'items':[{'id':key,'kind':key.split(':',1)[0],'row':chats[key] if key in chats else workspace_rows[key]} for key in ids],
-            'total':total,'index':index,'pages':pages,'start':start,'end':end}
+    rows = _fetch_page_with_summaries(
+        directory,
+        sql,
+        'SELECT * FROM filtered WHERE id IN (SELECT value FROM json_each(?))',
+        [*params, json.dumps(chat_ids)],
+    )
+    chats = {f'session:{row["id"]}': _chat_row(directory, row, labels) for row in rows}
+    items = [
+        {'id': key, 'kind': key.split(':', 1)[0], 'row': chats[key] if key in chats else workspace_rows[key]}
+        for key in ids
+        if key in chats or key in workspace_rows
+    ]
+    return {'items': items, 'total': total, 'index': index, 'pages': pages, 'start': start, 'end': end}
 
 
 def archived_count(directory, state):

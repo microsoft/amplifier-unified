@@ -78,6 +78,7 @@ on:
       - tests/test_reset.py
       - tests/test_stage2a0.py
       - tests/test_stage2b1_streaming.py
+      - tests/test_stage2c_effective_index.py
       - tests/test_tool_source_proof.py
       - tests/test_updates_cache.py
       - tests/test_windowless_subprocesses.py
@@ -179,6 +180,7 @@ jobs:
           tests/test_reset.py
           tests/test_stage2a0.py
           tests/test_stage2b1_streaming.py
+          tests/test_stage2c_effective_index.py
           tests/test_tool_source_proof.py
           tests/test_updates_cache.py
           tests/test_windowless_subprocesses.py
