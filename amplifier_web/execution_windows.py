@@ -10,7 +10,7 @@ from .cold_display import MARKER
 
 def selection(session):
     reference = dict.get(session, MARKER, {}).get('execution')
-    if not dict.__contains__(session, 'execution') and reference and reference.get('executionProjection') == 2:
+    if not dict.__contains__(session, 'execution') and reference and reference.get('executionProjection') in {2, 3}:
         return ExecutionWindow(session, reference)
     return None
 
@@ -20,8 +20,15 @@ class ExecutionWindow:
         self.session, self.db, self.reference = session, session.db, reference
         self.owner = (session['id'],)
         self.identity = ('execution-records', session['id'])
-        self.read = records._bounded_reader(self.db, 4 * 1024 * 1024)
-        self.metadata = records.selection_metadata(self.db, reference, 'nodes', owner=self.owner, read=self.read)
+        if reference.get('executionProjection') == 3:
+            from . import execution_store
+            preset_gen = getattr(session, '_sqlite_generation', None)
+            self.read = execution_store.ReadBudget(4 * 1024 * 1024, expected_generation=preset_gen)
+            self.metadata = records.selection_metadata(self.db, reference, 'nodes', owner=self.owner, read=self.read)
+            self.read.expected_generation = self.metadata['generation']
+        else:
+            self.read = records._bounded_reader(self.db, 4 * 1024 * 1024)
+            self.metadata = records.selection_metadata(self.db, reference, 'nodes', owner=self.owner, read=self.read)
         working = getattr(session, '_working_execution', None)
         self.fields = working.current if working is not None else self.metadata['fields']
         self.current = {records.key('nodes', row): row for row in working.current['nodes']} if working else {}

@@ -41,7 +41,7 @@ else:
 
 # Keep in sync with storage_layout.STORAGE_LAYOUT_SUPPORTED_VERSION (tested in test_stage2a0.py).
 # Inlined so standalone emergency recovery retains its exact three-file download contract.
-_STORAGE_LAYOUT_SUPPORTED_VERSION = 1
+_STORAGE_LAYOUT_SUPPORTED_VERSION = 2
 
 
 def _check_storage_layout(db):

@@ -20,7 +20,7 @@ SESSION_FIELDS = frozenset({'messages', 'execution', 'historyActivity', 'configu
 CONTROL_FIELDS = frozenset({'modelCatalogs', 'catalog.inspect', 'configuration.inspect'})
 
 def load(db, reference):
-    if reference.get('executionProjection') == 2:
+    if reference.get('executionProjection') in {2, 3}:
         from .execution_records import materialize
         return materialize(db, reference)
     value = resource(db, reference['$resource'])
@@ -42,6 +42,17 @@ def detached(row):
         result = ColdRecord(value, row.db)
         if owner is not None:
             result._working_execution = owner.detached()
+        exec_ref = value[MARKER].get('execution')
+        if exec_ref and exec_ref.get('executionProjection') == 3 and 'execution' not in value:
+            from . import execution_store
+            try:
+                existing_gen = getattr(row, '_sqlite_generation', None)
+                gen = existing_gen if existing_gen is not None else execution_store.current_generation(row.db, exec_ref)
+                result._sqlite_generation = gen
+                if owner is not None:
+                    result._working_execution._expected_generation = gen
+            except ValueError:
+                pass
         return result
     return dict(row)
 
@@ -106,12 +117,20 @@ def cold_snapshot(row):
     any active ``_working_execution`` overlay via ``owner.detached()`` so
     callers (like ``_send``, ``_retry_message``, and ``_notify_completion``)
     observe exact current turn state without materializing multi-megabyte cold
-    execution/message blobs from disk.
+    execution/message blobs from disk. For mutable SQLite v3 executions,
+    freezes a detached execution copy at the snapshot boundary so later
+    commits cannot alter an existing snapshot.
     """
     if not isinstance(row, ColdRecord):
         return copy.deepcopy(row)
-    result = ColdRecord(copy.deepcopy(raw(row)), row.db)
+    copied = copy.deepcopy(raw(row))
     owner = getattr(row, '_working_execution', None)
+    exec_ref = copied.get(MARKER, {}).get('execution')
+    if exec_ref and exec_ref.get('executionProjection') == 3 and 'execution' not in copied:
+        copied['execution'] = owner.snapshot() if owner is not None else load(row.db, exec_ref)
+        copied[MARKER].pop('execution', None)
+        return ColdRecord(copied, row.db)
+    result = ColdRecord(copied, row.db)
     if owner is not None:
         result._working_execution = owner.detached()
     return result
@@ -132,9 +151,18 @@ class ColdRecord(dict):
             if reference is not None:
                 # Do not replace newer metadata or hide an unreadable body.
                 owner = getattr(self, '_working_execution', None) if key == 'execution' else None
+                expected_gen = getattr(self, '_sqlite_generation', None) if key == 'execution' else None
+                if expected_gen is not None and reference.get('executionProjection') == 3:
+                    from . import execution_store
+                    execution_store.selection_metadata(
+                        self.db, reference, 'nodes',
+                        budget=execution_store.ReadBudget(expected_generation=expected_gen),
+                    )
                 value = owner.expose() if owner is not None else load(self.db, reference)
                 if owner is not None:
                     del self._working_execution
+                if key == 'execution' and reference.get('executionProjection') == 3:
+                    self._exposed_v3_ref = copy.deepcopy(reference)
                 dict.__setitem__(self, key, value)
                 # The returned list/dict is mutable. Once handed out it must be
                 # saved from live memory, never from its older frozen reference.
@@ -316,7 +344,7 @@ class ColdDisplay:
                 control[key]
         return row
 
-    def _cool(self, row, fields):
+    def _cool(self, row, fields, *, deferred_sqlite=None):
         safe = {key for key in fields if dict.__contains__(row, key)
                 and exclusively_owned(row, key)}
         values = raw(row)
@@ -329,9 +357,18 @@ class ColdDisplay:
             if len(encoded.encode()) < self.MIN_BYTES:
                 continue
             if key == 'execution':
+                from . import execution_store
                 from .session_projection import stored_execution
                 value = stored_execution(value)
-            reference = execution_reference(self.service.db, value) if key == 'execution' else put(self.service.db, value)
+                if execution_store.use_sqlite_execution() and deferred_sqlite is not None:
+                    # Defer mutable SQLite v3 import until the atomic _save()
+                    # transaction so a save failure or crash cannot orphan a
+                    # pre-committed incarnation bump.
+                    deferred_sqlite[row['id']] = (row, value)
+                    continue
+                reference = execution_reference(self.service.db, value)
+            else:
+                reference = put(self.service.db, value)
             if key == 'messages':
                 from .media_saved_aliases import binding_hint
                 reference = binding_hint(row, reference, value)
@@ -370,42 +407,51 @@ class ColdDisplay:
             ids = ordered[:self.PROBE_BATCH]
             candidates = [index.by_id[sid] for sid in ids if sid in index.by_id]
         began = time.monotonic()
-        for row in candidates:
-            if not force:
-                self.probe_cursor += 1
-                if time.monotonic() - began >= self.SLICE_SECONDS:
-                    break
-            if (not isinstance(row, ColdRecord) or row['id'] in protected
-                    or row.get('status') in {'working','running','starting','stopping','ready'}
-                    or row.get('configurationBusy') or row.get('historyLoading')
-                    or row.get('naming', {}).get('status') == 'working'
-                    or any(a.get('status', 'pending') == 'pending' for a in row.get('approvals', []))
-                    or any(w.get('status') in {'working','running','starting','queued','pending','stopping'}
-                           for w in row.get('workers', []))
-                    or (not force and now - self.recent.get(row['id'], 0) < self.IDLE_SECONDS)):
-                continue
-            control = service._state.get('runtimeControl', {}).get(row['id'])
-            if control is not None and not isinstance(control, ColdRecord):
-                # Do not disconnect an issued alias to the authoritative control
-                # record. The map + this local + getrefcount are its only known
-                # references; other owners require keeping its exact identity.
-                if sys.implementation.name == 'cpython' and sys.getrefcount(control) == 3:
-                    control = ColdRecord(control, service.db, lambda sid=row['id']: self.touch(sid))
-                    service._state['runtimeControl'][row['id']] = control
-                else:
-                    control = None
-            body_refs = self._cool(row, SESSION_FIELDS)
-            control_refs = self._cool(control, CONTROL_FIELDS) if control is not None else {}
-            if body_refs != dict.get(row, MARKER, {}) or control_refs != dict.get(control or {}, MARKER, {}):
-                eligible.append((row, control, body_refs, control_refs))
-            if not force and (len(eligible) >= self.RETIRE_BATCH
-                              or time.monotonic() - began >= self.SLICE_SECONDS):
-                break  # deadline checked between records, not inside a payload
+        deferred_sqlite = {}
+        try:
+            for row in candidates:
+                if not force:
+                    self.probe_cursor += 1
+                    if time.monotonic() - began >= self.SLICE_SECONDS:
+                        break
+                if (not isinstance(row, ColdRecord) or row['id'] in protected
+                        or row.get('status') in {'working','running','starting','stopping','ready'}
+                        or row.get('configurationBusy') or row.get('historyLoading')
+                        or row.get('naming', {}).get('status') == 'working'
+                        or any(a.get('status', 'pending') == 'pending' for a in row.get('approvals', []))
+                        or any(w.get('status') in {'working','running','starting','queued','pending','stopping'}
+                               for w in row.get('workers', []))
+                        or (not force and now - self.recent.get(row['id'], 0) < self.IDLE_SECONDS)):
+                    continue
+                control = service._state.get('runtimeControl', {}).get(row['id'])
+                if control is not None and not isinstance(control, ColdRecord):
+                    # Do not disconnect an issued alias to the authoritative control
+                    # record. The map + this local + getrefcount are its only known
+                    # references; other owners require keeping its exact identity.
+                    if sys.implementation.name == 'cpython' and sys.getrefcount(control) == 3:
+                        control = ColdRecord(control, service.db, lambda sid=row['id']: self.touch(sid))
+                        service._state['runtimeControl'][row['id']] = control
+                    else:
+                        control = None
+                body_refs = self._cool(row, SESSION_FIELDS, deferred_sqlite=deferred_sqlite)
+                control_refs = self._cool(control, CONTROL_FIELDS) if control is not None else {}
+                if (body_refs != dict.get(row, MARKER, {}) or control_refs != dict.get(control or {}, MARKER, {})
+                        or row['id'] in deferred_sqlite):
+                    eligible.append((row, control, body_refs, control_refs))
+                if not force and (len(eligible) >= self.RETIRE_BATCH
+                                  or time.monotonic() - began >= self.SLICE_SECONDS):
+                    break  # deadline checked between records, not inside a payload
+        except BaseException:
+            if service.db.in_transaction:
+                service.db.rollback()
+            raise
         if not eligible:
             return set()
-        # Commit resource bodies before removing mutable resident values. A
-        # failed write leaves all in-memory bodies present and retryable.
-        service.db.commit()
+        # Commit additive file-backed resource bodies before persisting manifests.
+        # Mutable SQLite v3 executions are staged below in the SAME transaction as
+        # service._save() so a save failure or crash can never orphan an incarnation.
+        if service.db.in_transaction:
+            service.db.commit()
         for row, control, body_refs, control_refs in eligible:
             # Rollback restores earlier cold manifests, including fields that
             # have no resident value; it must never throw those references away.
@@ -420,10 +466,28 @@ class ColdDisplay:
         changed = {row['id'] for row, *_ in eligible}
         self.persisting = True
         try:
+            if deferred_sqlite:
+                from . import execution_store
+                if not service.db.in_transaction:
+                    service.db.execute('BEGIN IMMEDIATE')
+                for sid, (row, stored_tree) in deferred_sqlite.items():
+                    prev_ref = getattr(row, '_exposed_v3_ref', None)
+                    if prev_ref is not None and execution_store.matches_tree(
+                            service.db, prev_ref, stored_tree, owner=(sid,)):
+                        ref = copy.deepcopy(prev_ref)
+                    else:
+                        try:
+                            ref = execution_store.import_tree(service.db, (sid,), stored_tree)
+                        except ValueError:
+                            ref = execution_reference(service.db, stored_tree)
+                    row[MARKER]['execution'] = ref
             # Persist references while values still exist; persistence explicitly
-            # prefers committed refs. Failure must not evict resident bodies.
+            # prefers committed refs. Failure rolls back any staged SQLite v3 import
+            # and must not evict resident bodies.
             service._save(session_ids=changed, record_only=True)
         except BaseException:
+            if service.db.in_transaction:
+                service.db.rollback()
             for row, control, *_ in eligible:
                 row[MARKER] = row._previous_cold_refs
                 if control is not None:
@@ -474,7 +538,7 @@ def compact_execution_references(state, db):
     for row in state.get('sessions', []):
         references = dict.get(row, MARKER, {})
         reference = references.get('execution')
-        if not reference or reference.get('executionProjection') in {1, 2}:
+        if not reference or reference.get('executionProjection') in {1, 2, 3}:
             continue
         identity = reference['$resource']
         if identity not in converted:

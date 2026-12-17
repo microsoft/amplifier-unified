@@ -1,7 +1,7 @@
 """Dependency-free storage layout version fence for all SQLite openers."""
 from __future__ import annotations
 
-STORAGE_LAYOUT_SUPPORTED_VERSION = 1
+STORAGE_LAYOUT_SUPPORTED_VERSION = 2
 
 
 def check_storage_layout(db) -> int:

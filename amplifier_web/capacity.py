@@ -274,7 +274,7 @@ def restore_observation(session):
     reference = dict.get(session, '_coldFields', {}).get('execution', {})
     if (not dict.__contains__(session, 'execution')
             and getattr(session, '_working_execution', None) is None
-            and reference.get('executionProjection') in {1, 2}
+            and reference.get('executionProjection') in {1, 2, 3}
             and reference.get('pendingObservation') is False):
         return  # Compact metadata proves there is no running receipt to settle.
     changed = False

@@ -25,9 +25,17 @@ class LegacyExecution(ValueError):
     """An older complete mutable representation cannot use keyed records."""
 
 
-def _stored(db, reference):
+KEYED_PROJECTIONS = frozenset({2, 3})
+
+
+def _stored(db, reference, *, expected_generation=None):
     from .cold_display import load
-    if reference.get('executionProjection') == 2:
+    if reference.get('executionProjection') == 3 and expected_generation is not None:
+        from . import execution_store
+        return execution_store.materialize(
+            db, reference, budget=execution_store.ReadBudget(expected_generation=expected_generation)
+        )
+    if reference.get('executionProjection') in KEYED_PROJECTIONS:
         return records.materialize(db, reference)
     return load(db, reference)
 
@@ -38,7 +46,8 @@ class WorkingExecution:
         self.owner = _owner(session)
         self.reference = copy.deepcopy(reference)
         self._legacy_read = None
-        if reference.get('executionProjection') == 2:
+        self._expected_generation = getattr(session, '_sqlite_generation', None)
+        if reference.get('executionProjection') in KEYED_PROJECTIONS:
             self.current = records.read_active(self.db, reference, owner=self.owner)
         else:
             # One legacy ownership transition, not a repeated current update.
@@ -65,13 +74,13 @@ class WorkingExecution:
             # Each public read used to receive an independent JSON value.
             # Only private read-only projections may borrow this verified input.
             return copy.deepcopy(self._legacy_read[1]) if detach else self._legacy_read[1]
-        return _stored(self.db, self.reference)
+        return _stored(self.db, self.reference, expected_generation=self._expected_generation)
 
     def record(self, kind, identity, *, derived=False):
         present = next((row for row in self.current[kind] if records.key(kind, row) == identity), None)
         if present is not None:
             return present
-        if self.reference.get('executionProjection') == 2:
+        if self.reference.get('executionProjection') in KEYED_PROJECTIONS:
             value = records.read_record(self.db, self.reference, kind, identity, owner=self.owner)
         else:
             value = next((row for row in self._stored().get(kind, [])
@@ -88,7 +97,7 @@ class WorkingExecution:
     def _complete(self, *, detach_current=False, collections=records.COLLECTIONS, borrow_stored=False):
         current = copy.deepcopy(self.current) if detach_current else self.current
         value = {name: item for name, item in current.items() if name not in records.COLLECTIONS}
-        if self.reference.get('executionProjection') == 2 and collections != records.COLLECTIONS:
+        if self.reference.get('executionProjection') in KEYED_PROJECTIONS and collections != records.COLLECTIONS:
             stored = {kind: records.read_collection(self.db, self.reference, kind, owner=self.owner)
                       for kind in collections}
         else:
@@ -119,7 +128,7 @@ class WorkingExecution:
     def usage_input(self):
         """Complete ordered accounting inputs, keeping current aliases live."""
         kinds = ('nodes', 'turns')
-        if self.reference.get('executionProjection') != 2 or any(
+        if self.reference.get('executionProjection') not in KEYED_PROJECTIONS or any(
                 type(row) is not dict or type(row.get('id')) is not str or not row['id']
                 for kind in kinds for row in self.current[kind]):
             return self._complete(collections=kinds), False
@@ -149,6 +158,14 @@ class WorkingExecution:
         value.usage_prefix = None
         value._usage_stage = None
         value._legacy_read = None
+        if self.reference.get('executionProjection') == 3 and value._expected_generation is None:
+            from . import execution_store
+            try:
+                value._expected_generation = execution_store.current_generation(
+                    self.db, self.reference, owner=self.owner
+                )
+            except ValueError:
+                pass
         return value
 
     def expose(self):
@@ -157,50 +174,104 @@ class WorkingExecution:
 
     def stage(self):
         """Project resident records; immutable historical pages are not revisited."""
+        from . import execution_store
         from .session_projection import accounting_projection, _stored_nodes
         from .execution_usage_prefix import preserves_contribution, Rebuild
         preserves_usage = self.usage_prefix is not None
-        reference = self.reference
-        if reference.get('executionProjection') != 2:
-            from .session_projection import stored_execution
-            reference = records.import_tree(self.db, self.owner, stored_execution(self._stored(detach=False)))
-        changes = {kind: {identity: None for identity in self.admitted[kind]
-                          - {records.key(kind, row) for row in self.current[kind]}}
-                   for kind in records.COLLECTIONS}
-        for row in self.current['retiredUsageNodes']:
-            changes['retiredUsageNodes'][records.key('retiredUsageNodes', row)] = row
-        turns = {row['id'] for row in self.current['turns']}
-        for row in self.current['turns']:
-            changes['turns'][records.key('turns', row)] = (
-                row if not row.get('nativeHistory') and not row.get('canonicalHistory') else None)
-            if not records.is_active(row) and changes['turns'][records.key('turns', row)] is None:
-                preserves_usage = False
-        for row in self.current['nodes']:
-            turn = row.get('turnId')
-            if turn and turn not in turns and records.read_record(
-                    self.db, reference, 'turns', records.key('turns', {'id': turn}), owner=self.owner) is not None:
-                turns.add(turn)
-            receipts = {}
-            if row.get('kind') in {'llm', 'worker'}:
-                identity = records.key('retiredUsageNodes', row)
-                prior = changes['retiredUsageNodes'].get(identity)
-                if identity not in changes['retiredUsageNodes']:
-                    prior = records.read_record(self.db, reference, 'retiredUsageNodes', identity, owner=self.owner)
-                projected = accounting_projection({'retiredUsageNodes': [prior] if prior is not None else [],
-                                                    'nodes': [row]})
-                if projected:
-                    receipt = projected[0]
-                    changes['retiredUsageNodes'][identity] = receipt
-                    receipts[(receipt.get('sessionId'), receipt['id'])] = receipt
-            nodes = _stored_nodes([row], turns, receipts)
-            changes['nodes'][records.key('nodes', row)] = nodes[0] if nodes else None
-            if preserves_usage and not records.is_active(row):
+        original_reference = self.reference
+        reference = original_reference
+        want_v3 = execution_store.use_sqlite_execution()
+        used_savepoint = False
+        if want_v3 or reference.get('executionProjection') == 3:
+            # Ensure an enclosing outer transaction exists before SAVEPOINT so
+            # RELEASE SAVEPOINT never acts as an early top-level COMMIT before
+            # state_records.save() and service._save()'s own commit boundary.
+            if not self.db.in_transaction:
+                self.db.execute('BEGIN')
+            self.db.execute('SAVEPOINT v3_stage')
+            used_savepoint = True
+        try:
+            if reference.get('executionProjection') not in KEYED_PROJECTIONS:
+                from .session_projection import stored_execution
+                tree = stored_execution(self._stored(detach=False))
+                if want_v3:
+                    try:
+                        reference = execution_store.import_tree(self.db, self.owner, tree)
+                    except ValueError:
+                        reference = records.import_tree(self.db, self.owner, tree, _force_v2=True)
+                else:
+                    reference = records.import_tree(self.db, self.owner, tree)
+            elif want_v3 and reference.get('executionProjection') == 2:
+                # Preserve exact existing v2 ordinals and next counters on migration;
+                # keep v2 cleanly if any historical record embeds a $resource pointer.
                 try:
-                    preserves_usage = preserves_contribution(row, nodes[0] if nodes else None)
-                except Rebuild:
+                    reference = execution_store.import_v2(self.db, self.owner, reference)
+                except ValueError:
+                    pass
+            changes = {kind: {identity: None for identity in self.admitted[kind]
+                              - {records.key(kind, row) for row in self.current[kind]}}
+                       for kind in records.COLLECTIONS}
+            for row in self.current['retiredUsageNodes']:
+                changes['retiredUsageNodes'][records.key('retiredUsageNodes', row)] = row
+            turns = {row['id'] for row in self.current['turns']}
+            for row in self.current['turns']:
+                changes['turns'][records.key('turns', row)] = (
+                    row if not row.get('nativeHistory') and not row.get('canonicalHistory') else None)
+                if not records.is_active(row) and changes['turns'][records.key('turns', row)] is None:
                     preserves_usage = False
-        fields = {name: value for name, value in self.current.items() if name not in {*records.COLLECTIONS, 'plan'}}
-        selected = records.replace_records(self.db, reference, changes, fields=fields, owner=self.owner)
+            for row in self.current['nodes']:
+                turn = row.get('turnId')
+                if turn and turn not in turns and records.read_record(
+                        self.db, reference, 'turns', records.key('turns', {'id': turn}), owner=self.owner) is not None:
+                    turns.add(turn)
+                receipts = {}
+                if row.get('kind') in {'llm', 'worker'}:
+                    identity = records.key('retiredUsageNodes', row)
+                    prior = changes['retiredUsageNodes'].get(identity)
+                    if identity not in changes['retiredUsageNodes']:
+                        prior = records.read_record(self.db, reference, 'retiredUsageNodes', identity, owner=self.owner)
+                    projected = accounting_projection({'retiredUsageNodes': [prior] if prior is not None else [],
+                                                        'nodes': [row]})
+                    if projected:
+                        receipt = projected[0]
+                        changes['retiredUsageNodes'][identity] = receipt
+                        receipts[(receipt.get('sessionId'), receipt['id'])] = receipt
+                nodes = _stored_nodes([row], turns, receipts)
+                changes['nodes'][records.key('nodes', row)] = nodes[0] if nodes else None
+                if preserves_usage and not records.is_active(row):
+                    try:
+                        preserves_usage = preserves_contribution(row, nodes[0] if nodes else None)
+                    except Rebuild:
+                        preserves_usage = False
+            fields = {name: value for name, value in self.current.items() if name not in {*records.COLLECTIONS, 'plan'}}
+            try:
+                selected = records.replace_records(self.db, reference, changes, fields=fields, owner=self.owner)
+            except ValueError as exc:
+                if reference.get('executionProjection') != 3 or '$resource' not in str(exc):
+                    raise
+                # A newly staged mutation embedded a $resource pointer. Roll back
+                # speculative v3 SQLite writes and persist the exact same mutation
+                # cleanly in v2 so the session never becomes unsaveable.
+                if used_savepoint:
+                    self.db.execute('ROLLBACK TO SAVEPOINT v3_stage')
+                    self.db.execute('RELEASE SAVEPOINT v3_stage')
+                    used_savepoint = False
+                if original_reference.get('executionProjection') == 2:
+                    v2_ref = original_reference
+                else:
+                    from .session_projection import stored_execution
+                    v2_ref = records.import_tree(
+                        self.db, self.owner, stored_execution(self._stored(detach=False)), _force_v2=True
+                    )
+                selected = records.replace_records(self.db, v2_ref, changes, fields=fields, owner=self.owner)
+            if used_savepoint:
+                self.db.execute('RELEASE SAVEPOINT v3_stage')
+                used_savepoint = False
+        except BaseException:
+            if used_savepoint:
+                self.db.execute('ROLLBACK TO SAVEPOINT v3_stage')
+                self.db.execute('RELEASE SAVEPOINT v3_stage')
+            raise
         self._usage_stage = (selected, preserves_usage)
         return selected
 
@@ -329,7 +400,7 @@ def turns_for_inputs(session, identities):
         return [row for row in session.get('execution', {}).get('turns', [])
                 if row.get('inputId', row['id']) in identities]
     rows = (records.read_collection(owner.db, owner.reference, 'turns', owner=owner.owner)
-            if owner.reference.get('executionProjection') == 2 else _stored(owner.db, owner.reference).get('turns', []))
+            if owner.reference.get('executionProjection') in KEYED_PROJECTIONS else _stored(owner.db, owner.reference).get('turns', []))
     current = {records.key('turns', row): row for row in owner.current['turns']}
     result, seen = [], set()
     for stored in rows:
@@ -353,7 +424,7 @@ def recent_turns(session, limit=80):
     owner = working(session)
     if owner is None:
         return session.get('execution', {}).get('turns', [])[-limit:]
-    if owner.reference.get('executionProjection') != 2:
+    if owner.reference.get('executionProjection') not in KEYED_PROJECTIONS:
         return owner.snapshot().get('turns', [])[-limit:]
     current = {records.key('turns', row): row for row in owner.current['turns']}
     deleted = owner.admitted['turns'] - current.keys()
@@ -380,13 +451,15 @@ def snapshot(session):
 
 def readonly(session):
     """Complete nonmutating consumer; ordinary mutable callers keep their form."""
-    from .cold_display import ColdRecord, MARKER, load
+    from .cold_display import ColdRecord, MARKER
     if isinstance(session, ColdRecord) and not dict.__contains__(session, 'execution'):
         owner = getattr(session, '_working_execution', None)
         if owner is not None:
             return owner.snapshot()
         reference = dict.get(session, MARKER, {}).get('execution')
-        return load(session.db, reference) if reference is not None else {}
+        if reference is None:
+            return {}
+        return _stored(session.db, reference, expected_generation=getattr(session, '_sqlite_generation', None))
     return session.get('execution', {})
 
 

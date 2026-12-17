@@ -364,7 +364,7 @@ class WorkWindows:
         # authoritative ColdRecord or accept arbitrary event rows as placement.
         from .cold_display import raw
         saved_reference = deepcopy(raw(owner).get('_coldFields', {}).get('execution'))
-        if saved_reference and 'execution' not in raw(owner) and saved_reference.get('executionProjection') == 2:
+        if saved_reference and 'execution' not in raw(owner) and saved_reference.get('executionProjection') in {2, 3}:
             # Host placement has its own bounded ordered reader. A native page
             # does not import that entire ledger into its disposable payload.
             from .execution_windows import selection
