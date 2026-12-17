@@ -4,12 +4,25 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>Amplifier</title>
         <item>
-            <title>0.1.34</title>
-            <pubDate>Thu, 17 Dec 2026 12:56:21 +0000</pubDate>
-            <sparkle:version>35</sparkle:version>
-            <sparkle:shortVersionString>0.1.34</sparkle:shortVersionString>
+            <title>0.1.35</title>
+            <pubDate>Thu, 17 Dec 2026 19:24:32 +0000</pubDate>
+            <sparkle:version>36</sparkle:version>
+            <sparkle:shortVersionString>0.1.35</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-            <description sparkle:format="markdown"><![CDATA[# Amplifier for Mac 0.1.34
+            <description sparkle:format="markdown"><![CDATA[# Amplifier for Mac 0.1.35
+
+Restores your last-open workspace windows when you reopen Amplifier (including
+the first time you open a window after a start-at-login launch), preserving
+each window's retained views, screen position, and stacking order while
+starting any managed local service as needed.
+
+Adds **File → Reopen Last Windows** (`⇧⌘T`) and a **File → Recent Windows**
+submenu (with **Clear Recent Windows**) so you can rehydrate individual past
+windows without duplicating open views, persisting private chat titles to
+Preferences, or retargeting removed or paused computers. Your existing chats,
+settings and saved connections stay in place.
+
+# Amplifier for Mac 0.1.34
 
 Defaults the global Voice shortcut to Silent reply mode on Realtime so calls
 open quietly with zero synthesized speech audio while keeping the channel open
@@ -483,10 +496,10 @@ Source and native component qualification are recorded in
 Signed-candidate installation and upgrade qualification must complete before
 this release is published. A development build is not the public installer.
 ]]></description>
-            <enclosure url="https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.34/Amplifier-macOS-thin.zip" length="152374699" type="application/octet-stream" sparkle:edSignature="abfjmt7M39heqrPtiDq3uF03vlS8N0vIg31Roft3cVZLOAf70r+R7LSyQNE+L/RSSNAR4YdxoEvqWFAFcwMICg=="></enclosure>
+            <enclosure url="https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.35/Amplifier-macOS-thin.zip" length="152493928" type="application/octet-stream" sparkle:edSignature="/7WzkublfE1TwjUOkxzPLRcx726IkXdXyzfDUi0MrJHtgJK4jJdkc1bmfn0IiNo2MH6Y1D/MeONVOWrVIiKhDQ=="></enclosure>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: O4LG7+e4bdJiu8p7WuH5IoSPJpdF+9NcTsrhygHY6Y/vjn27oJ5BvO2YFddlM+jMmLByKHdAPar4AeDEyVqTCg==
-length: 25090
+edSignature: urrCvU+mP1PZw4uYMXGhMmavsvhTZop3HiiZ7ipNwib6mvKMYZ1m0oiX4zddUCda9QDba9YysHdWe/7lrwObDg==
+length: 25752
 -->
