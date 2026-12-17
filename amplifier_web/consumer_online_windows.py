@@ -1766,13 +1766,21 @@ async def run(value):
         if current != found:
             raise ValueError('The installation changed while setup was preparing. Check it again.')
         _not_older(found, delivery, value['version'])
-        from . import windows_consumer_desktop as desktop
-        request['desktopSelection'] = desktop.prepare(root, request)
         if found['kind'] == 'consumer':
             from . import windows_launcher_refresh as refresh
-            # Refuse known caller ancestry problems before creating STARTED or
-            # staging thousands of files. The maintenance child rechecks this.
+            # Refuse known caller ancestry problems before closing any running app,
+            # creating STARTED, or staging thousands of files. Maintenance rechecks this.
             refresh._outside(refresh.TaskService(Path(found['home'])))
+        from . import windows_consumer_desktop as desktop
+        if os.name == 'nt' and request.get('windowsDesktop') is not None:
+            try:
+                request['desktopSelection'] = desktop.prepare(root, request)
+            except ValueError as error:
+                if 'Quit Amplifier' not in str(error) or not desktop.close_running(root):
+                    raise
+                request['desktopSelection'] = desktop.prepare(root, request)
+        else:
+            request['desktopSelection'] = desktop.prepare(root, request)
         started = {'schema': 1, 'kind': 'online-setup', 'id': operation, 'root': str(root),
                    'selection': delivery, 'phase': 'preparing'}
         _write(root, uninstall.STARTED, started)
@@ -1994,6 +2002,8 @@ def main(argv=None):
             _retain_failure(args.request, error)
         except Exception:
             pass  # Optional diagnostics must not replace the original failure.
+        from .update_diagnostics import exception_facts
+        facts = exception_facts(error)
         message = (
             'Setup did not finish in time. Check the saved operation before trying again.'
             if isinstance(error, subprocess.TimeoutExpired) else
@@ -2003,6 +2013,12 @@ def main(argv=None):
         )
         result = {'schemaVersion': 1, 'ok': False, 'status': 'unknown',
                   'message': message}
+        if facts.get('errorType'):
+            result['errorType'] = facts['errorType']
+        if facts.get('osError'):
+            result['osError'] = facts['osError']
+        if facts.get('failureLocation'):
+            result['failureLocation'] = facts['failureLocation']
     print(json.dumps(result, sort_keys=True))
     return 1 if result.get('ok') is False else 0
 
