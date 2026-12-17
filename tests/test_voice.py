@@ -144,17 +144,34 @@ async def test_transcripts_persist_without_execution_and_are_deduplicated():
     assert service.transcripts[1][2]['append'] is True
     assert call.user_text=='Please check the code.'
 
-async def test_end_call_keeps_already_delegated_work_running():
-    service,socket=Service(),Socket();call=VoiceCall(VoiceService(service),'main')
-    call.id,call.socket='live_1',socket
-    await call.record('user','Review my code','u1')
-    call.background(call.delegate_live('d1'));await asyncio.sleep(0)
-    assert service.calls[0][2]=='main'
-    task=next(iter(call.tasks));call.final.set()
-    result=await call.close()
-    assert result['workContinues'] is True and not task.cancelled() and not task.done()
-    service.result.set();await task
-    assert not any(e['type']=='session.commentary.append' for e in socket.sent)
+async def test_end_call_pauses_unfinished_work_and_stops_listening():
+    service, socket = Service(), Socket()
+    service.state['sessions'][0].update(
+        status='working',
+        interruptionRevision=2,
+        collaborationGeneration={'id': 'gen-live-1', 'interruptionRevision': 2},
+    )
+    service.dispatch = AsyncMock(return_value={'accepted': True, 'result': {'state': 'paused', 'completed': True}})
+    call = VoiceCall(VoiceService(service), 'main')
+    call.id, call.socket = 'live_1', socket
+    await call.record('user', 'Review my code', 'u1')
+    call.background(call.delegate_live('d1'))
+    await asyncio.sleep(0)
+    assert service.calls[0][2] == 'main'
+    task = next(iter(call.tasks))
+    call.final.set()
+    result = await call.close()
+    service.dispatch.assert_awaited_once_with(
+        'conversation.pause',
+        {'sessionId': 'main', 'generationId': 'gen-live-1', 'interruptionRevision': 2},
+        origin='ui',
+        command_id='voice-hangup-pause:live_1:gen-live-1',
+    )
+    assert result['workPaused'] is True and result['workContinues'] is False and result['pauseStatus'] == 'paused'
+    assert not task.cancelled() and not task.done()
+    service.result.set()
+    await task
+    assert not any(e['type'] == 'session.commentary.append' for e in socket.sent)
 
 async def test_delegation_waits_for_matching_result_and_does_not_repeat():
     service,socket=Service(),Socket();call=VoiceCall(VoiceService(service),'main');call.id,call.socket='live_1',socket

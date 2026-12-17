@@ -268,7 +268,7 @@ ACTION_DEFINITIONS = {
     "call.replyMode": ("Switch voice replies between silent (actions & on-screen text) and spoken (talk back)", schema({"replyMode": {"enum": ["silent", "spoken"]}, "callId": string(200), "attemptId": string(200), "controlId": string(200)}, ["replyMode"])),
     "call.keepAwake": ("Keep the calling browser screen awake while its voice call is active; does not grant background execution.", schema({"enabled": {"type": "boolean"}}, ["enabled"])),
     "call.resumeAudio": ("Retry speaker playback on the calling browser without starting a new call or microphone capture.", schema()),
-    "call.end": ("End audio while leaving the work running", schema({"callId": string(200), "attemptId": string(200), "controlId": string(200)}, [])),
+    "call.end": ("End the call, stop listening, and pause unfinished work", schema({"callId": string(200), "attemptId": string(200), "controlId": string(200)}, [])),
 }
 
 
@@ -941,6 +941,7 @@ class AppService:
                 'voiceName': voice.get('voice','marin'),
                 'fallbackVoiceName': voice.get('fallback_voice',''),
                 'voiceInterruptions': voice.get('interruptions',True),
+                'voiceLanguage': voice.get('language', 'en'),
             }
             # Retain derived preferences only, never complete configuration or
             # credentials. A changing file must be read again on the next call.
@@ -955,7 +956,7 @@ class AppService:
         self.state["settings"].update(
             bundle=bundle_defaults["effective"],
             preferredVoice=preferences['preferredVoice'],
-            fallbackVoiceName=preferences['fallbackVoiceName'],fallbackVoice=preferences['fallbackVoice'],voiceName=preferences['voiceName'],voiceInterruptions=preferences['voiceInterruptions'])
+            fallbackVoiceName=preferences['fallbackVoiceName'],fallbackVoice=preferences['fallbackVoice'],voiceName=preferences['voiceName'],voiceInterruptions=preferences['voiceInterruptions'],voiceLanguage=preferences['voiceLanguage'])
         self._shared_preferences_stamp = stamp_value
         self._browser_snapshot = None
         # A different client can select a different workspace. Its preferences
@@ -4704,7 +4705,7 @@ class AppService:
                 pending.append((self.update_manager.command, update_command + ((safe_retry,) if safe_retry else ())))
             elif action == "settings.update":
                 patch = dict(args["patch"])
-                if set(patch) - {"preferredVoice", "fallbackVoice", "voiceName", "fallbackVoiceName", "voiceInterruptions", "bundle", "workspace", "notifications", "updates", "workspaces"}:
+                if set(patch) - {"preferredVoice", "fallbackVoice", "voiceName", "fallbackVoiceName", "voiceInterruptions", "voiceLanguage", "bundle", "workspace", "notifications", "updates", "workspaces"}:
                     raise AppError("Unknown setting.")
                 if 'workspaces' in patch:
                     from .workspace_placement import validate_settings
@@ -4732,6 +4733,12 @@ class AppService:
                         patch={**patch,'fallbackVoiceName':''}
                 if 'voiceInterruptions' in patch and type(patch['voiceInterruptions']) is not bool:
                     raise AppError('Voice interruptions must be on or off.')
+                if 'voiceLanguage' in patch:
+                    from .voice_settings import validate_language
+                    validated_lang = validate_language(patch['voiceLanguage'])
+                    if validated_lang is None:
+                        raise AppError("Choose a valid voice transcription language (for example 'en') or 'auto'.")
+                    patch = {**patch, 'voiceLanguage': validated_lang}
                 if "bundle" in patch and (not isinstance(patch["bundle"],str) or not patch["bundle"].strip()):
                     raise AppError("Enter a default bundle.")
                 if "updates" in patch:
@@ -4758,10 +4765,10 @@ class AppService:
                     patch = {**patch, "updates": {**self.state["settings"].get("updates",{}), **options}}
                     if patch["updates"].get("autoInstall") and not patch["updates"].get("autoCheck"):
                         raise AppError("Enable automatic checking before automatic installation.")
-                if {"preferredVoice", "fallbackVoice", "voiceName", "fallbackVoiceName", "voiceInterruptions", "bundle"}.intersection(patch):
+                if {"preferredVoice", "fallbackVoice", "voiceName", "fallbackVoiceName", "voiceInterruptions", "voiceLanguage", "bundle"}.intersection(patch):
                     from .preferences import SettingsStore
                     def save_shared(settings):
-                        for old, key in (("preferredVoice", "preferred_model"), ("fallbackVoice", "fallback_model"), ("voiceName", "voice"), ("fallbackVoiceName", "fallback_voice"), ("voiceInterruptions", "interruptions")):
+                        for old, key in (("preferredVoice", "preferred_model"), ("fallbackVoice", "fallback_model"), ("voiceName", "voice"), ("fallbackVoiceName", "fallback_voice"), ("voiceInterruptions", "interruptions"), ("voiceLanguage", "language")):
                             if old in patch:
                                 settings.setdefault("voice", {})[key] = patch[old]
                         if "bundle" in patch:
@@ -4822,7 +4829,7 @@ class AppService:
                 elif action == "call.end" and current_call:
                     # Capture the owner now. Delayed reconciliation must never
                     # close a replacement call, including explicit agent ends.
-                    pending.append((self._end_call, (current_call,)))
+                    pending.append((self._end_call, (current_call, origin, caller_session_id)))
                 if action in {'call.end', 'call.mute', 'call.replyMode'} and not scoped and current_call:
                     call_args.update({key: value for key, value in {
                         'callId': current_call.id, 'attemptId': getattr(current_call, 'attempt_id', None)
@@ -5769,11 +5776,20 @@ class AppService:
         if not preserve_draft and current.get('draft', '').strip() == text.strip():
             current['draft'] = ''
 
-    async def _end_call(self, call):
+    async def _end_call(self, call, origin="ui", caller=None):
         if getattr(self.voice_service, 'call', None) is not call:
             return
+        # Never pause the agent's own call.end turn on the same session; preserve caller authority otherwise.
+        pause_active_work = not (origin not in {"ui", "user"} and caller == getattr(call, "session_id", None))
         try:
-            await self.voice_service.end(call.id, attempt_id=getattr(call, 'attempt_id', None), expected_call=call)
+            await self.voice_service.end(
+                call.id,
+                attempt_id=getattr(call, 'attempt_id', None),
+                expected_call=call,
+                pause_active_work=pause_active_work,
+                pause_origin=origin,
+                pause_caller=caller,
+            )
         except Exception as exc:
             if getattr(self.voice_service, 'call', None) is call:
                 await self.set_voice_status({"status": "error", "id": call.id, "error": str(exc)})

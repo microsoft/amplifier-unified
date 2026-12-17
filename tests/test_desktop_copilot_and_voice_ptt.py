@@ -110,7 +110,7 @@ async def test_connect_mode_preserves_vad_unless_explicitly_ptt(voice_http, mode
     expected = mode or 'open_mic'
     assert (await response.json())['micMode'] == manager.call.mic_mode == expected
     audio = provider_config(manager, 'realtime')['audio']['input']
-    assert audio['transcription'] == {'model': 'gpt-4o-transcribe'}
+    assert audio['transcription'] == {'model': 'gpt-4o-transcribe', 'language': 'en'}
     assert audio['turn_detection'] == (None if expected == 'push_to_talk' else {
         'type': 'server_vad', 'create_response': True, 'interrupt_response': True})
 

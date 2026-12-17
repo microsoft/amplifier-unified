@@ -30,7 +30,7 @@ Voice and backend policy carry unfinished explicit requests forward. A clear, au
 
 Named application controls such as Settings, Canvas and AI connections should be resolved by Amplifier, rather than asking the caller to define the interface terms. Clarification should wait for the rest of a still-arriving utterance. This is conversational policy, not an inferred speech-stop event: synthetic speech can be mistranscribed, and actual delegation and visible effects must still be measured.
 
-Ending a call asks the provider to finalize, closes browser media, and leaves accepted Amplifier work running. A result arriving after hangup remains in the conversation without trying to speak through a closed connection. A false `finalized` flag means the call closed locally but final provider accounting was not confirmed. Closing the whole host process remains a separate application shutdown.
+Continuous listening is only while the voice session is active. Ending a call asks the provider to finalize, closes browser media, stops listening, and pauses unfinished Amplifier work on that conversation. A result arriving after hangup remains in the conversation (and as a durable visual platter in Silent mode) without trying to speak through a closed connection. Passive provider disconnects and host shutdown close the call locally without dispatching a pause. A false `finalized` flag means the call closed locally but final provider accounting was not confirmed. Closing the whole host process remains a separate application shutdown.
 
 Live accounting starts with a pending receipt when provider session creation succeeds. Provider duration arrives separately in usage updates; the host never invents billed seconds from wall time. A sideband failure after creation settles that receipt as incomplete.
 
@@ -39,7 +39,7 @@ Live accounting starts with a pending receipt when provider session creation suc
 - `GET /api/voice/config`: credential availability, model names and `micMode`, never credentials.
 - `POST /api/voice/connect`: `{sdp, sessionId?, attemptId?, provider?: "auto"|"live"|"realtime", micMode?: "push_to_talk"|"open_mic"}` → `{id,attemptId,sdp,provider,model,sessionId,micMode,fallbackReason?}`. The bundled browser creates a fresh `attemptId` for each microphone setup.
 - `POST /api/voice/ready`: `{id,attemptId?}` after media and the data channel connect, and after Live emits `session.started`. Both identities must match the active call.
-- `POST /api/voice/end`: `{id?,attemptId?}` → `{closed,finalized,workContinues}`. At least one identity is required; delayed requests cannot end a replacement call. Explicit host-side `end()` remains a separate global operation.
+- `POST /api/voice/end`: `{id?,attemptId?}` → `{closed,finalized,workPaused,workContinues,pauseStatus}`. Stops listening and pauses unfinished work on the call's conversation. At least one identity is required; delayed requests cannot end a replacement call. Explicit host-side `end()` remains a separate global operation.
 - `POST /api/voice/ptt`: `{id, action: "begin"|"commit"|"cancel"}` → `{accepted,id,action,micMode}`. Only an active push-to-talk call accepts controls; stale IDs and open-mic calls return 409.
 
 Omitting `micMode` on `POST /api/voice/connect` always selects `open_mic`,

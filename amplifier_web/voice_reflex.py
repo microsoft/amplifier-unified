@@ -8,11 +8,14 @@ receipts, and monotonic timing telemetry.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import math
 import re
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -23,18 +26,36 @@ _FILLER_PREFIX = re.compile(
     r"^(?:(?:ok(?:ay)?|alright|all right|yeah|yep|yes|hey|uh|um|well|please|now|so)[,\s]+)+",
     re.I,
 )
+_CORRECTION_PREFIX = re.compile(
+    r"^(?:(?:actually(?:\s*,?\s*no)?|wait(?:\s*,?\s*no)?|sorry(?:\s*,?\s*no)?|never\s*mind|no)[,\s]+)+",
+    re.I,
+)
+_POLITE_NO_PREFIX_RE = re.compile(
+    r"^no(?:[,\s]+(?:thanks|thank\s+you|worries|problem|probs|big\s+deal|rush))\b",
+    re.I,
+)
 _POLITE_PREFIX = re.compile(
-    r"^(?:(?:go ahead and|go and|can you|could you|would you|please)\s+)+",
+    r"^(?:(?:go ahead and|go and|can you|could you|would you|please|let'?s(?:\s+just)?|just)\s+)+",
     re.I,
 )
 _POLITE_SUFFIX = re.compile(r"(?:[,\s]+(?:please|for me|now))+$", re.I)
 
+_SCROLL_TOP = re.compile(
+    r"^(?:(?:scroll|go|jump)(?:\s+back)?(?:\s+all\s+the\s+way)?\s+(?:to\s+(?:the\s+)?top|up\s+to\s+(?:the\s+)?top)|"
+    r"scroll\s+all\s+the\s+way\s+up|back\s+to\s+(?:the\s+)?top)$",
+    re.I,
+)
+_SCROLL_BOTTOM = re.compile(
+    r"^(?:(?:scroll|go|jump)(?:\s+back)?(?:\s+all\s+the\s+way)?\s+(?:to\s+(?:the\s+)?bottom|down\s+to\s+(?:the\s+)?bottom)|"
+    r"scroll\s+all\s+the\s+way\s+down|back\s+to\s+(?:the\s+)?bottom)$",
+    re.I,
+)
 _SCROLL_DOWN = re.compile(
-    r"^(?:scroll(?:\s+the)?(?:\s+page)?\s+down(?:\s+a\s+(?:little|bit))?|page\s+down)$",
+    r"^(?:scroll(?:\s+back)?(?:\s+the)?(?:\s+page)?\s+down(?:\s+a\s+(?:little|bit))?|page\s+down)$",
     re.I,
 )
 _SCROLL_UP = re.compile(
-    r"^(?:scroll(?:\s+the)?(?:\s+page)?\s+up(?:\s+a\s+(?:little|bit))?|page\s+up)$",
+    r"^(?:scroll(?:\s+back)?(?:\s+the)?(?:\s+page)?\s+up(?:\s+a\s+(?:little|bit))?|page\s+up)$",
     re.I,
 )
 _SCROLL_MORE = re.compile(
@@ -62,12 +83,18 @@ _SCROLL_CACHE_TTL_SECONDS = 15.0
 _WORK_DOMAIN_MARKERS = ("work", "corp", "enterprise", "office", "company")
 
 
+class _ReflexSuperseded(Exception):
+    """Internal signal raised when a stale reflex is fenced before mutating."""
+
+
 @dataclass(frozen=True)
 class ReflexCommand:
     kind: str  # scroll | tab_close | back | forward | clear_ink | focus
     direction: int = 0
     amount: int = 600
     query: str = ""
+    edge: str = ""  # "" | "top" | "bottom"
+    correction: bool = False
 
 
 @dataclass
@@ -79,6 +106,7 @@ class ReflexResult:
     summary: str = ""
     error: str = ""
     duplicate: bool = False
+    correction: bool = False
 
 
 @dataclass
@@ -113,53 +141,76 @@ def reset_session_reflex_state(session_id: str | None = None) -> None:
         _SESSION_REFLEX_STATE.pop(session_id, None)
 
 
-def _normalize_utterance(text: str) -> str:
+def _strip_correction_and_normalize(text: str) -> tuple[str, bool]:
     cleaned = re.sub(r"\s+", " ", (text or "").strip())
     cleaned = re.sub(r"[.!?]+$", "", cleaned).strip()
     cleaned = re.sub(r"\b(\w+)-\1\b", r"\1", cleaned, flags=re.I)
-    for _ in range(3):
+    correction = False
+    for _ in range(4):
         prev = cleaned
         cleaned = _FILLER_PREFIX.sub("", cleaned).strip()
+        if not _POLITE_NO_PREFIX_RE.match(cleaned):
+            corr = _CORRECTION_PREFIX.match(cleaned)
+            if corr:
+                remainder = cleaned[corr.end():].strip()
+                if remainder:
+                    correction = True
+                    cleaned = remainder
         cleaned = _POLITE_PREFIX.sub("", cleaned).strip()
         cleaned = _POLITE_SUFFIX.sub("", cleaned).strip()
         if cleaned == prev:
             break
+    return cleaned, correction
+
+
+def is_correction_utterance(text: str) -> bool:
+    """Return True when the utterance begins with a spoken mid-flight correction prefix."""
+    cleaned, correction = _strip_correction_and_normalize(text)
+    return bool(correction and cleaned)
+
+
+def _normalize_utterance(text: str) -> str:
+    cleaned, _ = _strip_correction_and_normalize(text)
     return cleaned
 
 
 def match_reflex(text: str, *, session_id: str | None = None) -> ReflexCommand | None:
     """Return a bounded, reversible reflex command or None (escalate to Amplifier)."""
-    cleaned = _normalize_utterance(text)
+    cleaned, correction = _strip_correction_and_normalize(text)
     if not cleaned or len(cleaned) > 120 or _COMPOUND_RE.search(cleaned):
         return None
+    if _SCROLL_TOP.match(cleaned):
+        return ReflexCommand(kind="scroll", direction=-1, amount=0, edge="top", correction=correction)
+    if _SCROLL_BOTTOM.match(cleaned):
+        return ReflexCommand(kind="scroll", direction=1, amount=0, edge="bottom", correction=correction)
     if _SCROLL_DOWN.match(cleaned):
         amount = 300 if re.search(r"\b(?:little|bit)\b", cleaned, re.I) else 600
-        return ReflexCommand(kind="scroll", direction=1, amount=amount)
+        return ReflexCommand(kind="scroll", direction=1, amount=amount, correction=correction)
     if _SCROLL_UP.match(cleaned):
         amount = 300 if re.search(r"\b(?:little|bit)\b", cleaned, re.I) else 600
-        return ReflexCommand(kind="scroll", direction=-1, amount=amount)
+        return ReflexCommand(kind="scroll", direction=-1, amount=amount, correction=correction)
     if _SCROLL_MORE.match(cleaned) and session_id:
         prev = _SESSION_REFLEX_STATE.get(session_id, {})
         direction = prev.get("last_scroll_direction")
         at = prev.get("last_scroll_at", 0.0)
         if direction in (-1, 1) and time.monotonic() - at < _SCROLL_CACHE_TTL_SECONDS:
-            return ReflexCommand(kind="scroll", direction=direction, amount=350)
+            return ReflexCommand(kind="scroll", direction=direction, amount=350, correction=correction)
         return None
     if _CLOSE_TAB.match(cleaned):
-        return ReflexCommand(kind="tab_close")
+        return ReflexCommand(kind="tab_close", correction=correction)
     if _NAV_BACK.match(cleaned):
-        return ReflexCommand(kind="back")
+        return ReflexCommand(kind="back", correction=correction)
     if _NAV_FORWARD.match(cleaned):
-        return ReflexCommand(kind="forward")
+        return ReflexCommand(kind="forward", correction=correction)
     if _CLEAR_INK.match(cleaned):
-        return ReflexCommand(kind="clear_ink")
+        return ReflexCommand(kind="clear_ink", correction=correction)
     match = _FOCUS.match(cleaned)
     if match:
         target_phrase = match.group(1).strip()
         target_phrase = re.sub(r"^(?:my|the)\s+", "", target_phrase, flags=re.I).strip()
         if not target_phrase or len(target_phrase) > 64 or target_phrase.lower() in {"it", "that", "this", "there"}:
             return None
-        return ReflexCommand(kind="focus", query=target_phrase)
+        return ReflexCommand(kind="focus", query=target_phrase, correction=correction)
     return None
 
 
@@ -220,6 +271,32 @@ async def _reach_call(computers, session_id: str, method: str, params: dict[str,
     )
 
 
+def _extract_scroll_metrics(response: Any) -> tuple[float, float] | None:
+    """Extract numeric (scrollY, maxScrollY) from Playwright or CDP eval responses."""
+    cur = _extract_reach_payload(response)
+    for _ in range(6):
+        if not isinstance(cur, dict):
+            return None
+        sy = cur.get("scrollY")
+        msy = cur.get("maxScrollY")
+        if (
+            not isinstance(sy, bool)
+            and not isinstance(msy, bool)
+            and isinstance(sy, (int, float))
+            and isinstance(msy, (int, float))
+            and math.isfinite(float(sy))
+            and math.isfinite(float(msy))
+        ):
+            return float(sy), float(msy)
+        if isinstance(cur.get("value"), dict):
+            cur = cur["value"]
+        elif isinstance(cur.get("result"), dict):
+            cur = cur["result"]
+        else:
+            return None
+    return None
+
+
 async def _reach_action_fast(
     computers,
     session_id: str,
@@ -229,6 +306,7 @@ async def _reach_action_fast(
     command_id: str,
     observe_method: str | None = None,
     observe_params: dict[str, Any] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> Any:
     """Invoke a foreground Reach action with idle_seconds=0.0.
 
@@ -237,6 +315,8 @@ async def _reach_action_fast(
     - ``reobserve_required`` / ``observation_required`` (binds a fresh ``work`` ref once).
     Never replays uncertain, interrupted, or partially completed mutations.
     """
+    if cancel_check and cancel_check():
+        raise _ReflexSuperseded()
     fast_params = {**params, "idle_seconds": 0.0}
     res = await _reach_call(computers, session_id, method, fast_params, command_id=command_id)
     is_err, code, msg, effect, work = _reach_error_info(res)
@@ -245,6 +325,8 @@ async def _reach_action_fast(
 
     # 1. Older Reach helper rejecting unknown idle_seconds with confirmed no-effect.
     if code == "invalid_request" and "idle_seconds" in msg and effect == "none":
+        if cancel_check and cancel_check():
+            raise _ReflexSuperseded()
         res = await _reach_call(computers, session_id, method, params, command_id=f"{command_id}:compat")
         is_err, code, msg, effect, work = _reach_error_info(res)
         if not is_err:
@@ -257,6 +339,8 @@ async def _reach_action_fast(
         if code == "reobserve_required" and work:
             retry_params["work"] = work
         elif observe_method and observe_params is not None:
+            if cancel_check and cancel_check():
+                raise _ReflexSuperseded()
             obs = await _reach_call(
                 computers, session_id, observe_method, observe_params, command_id=f"{command_id}:obs"
             )
@@ -267,6 +351,8 @@ async def _reach_action_fast(
                 if obs_data.get("work"):
                     retry_params["work"] = obs_data["work"]
         if retry_params != fast_params:
+            if cancel_check and cancel_check():
+                raise _ReflexSuperseded()
             return await _reach_call(computers, session_id, method, retry_params, command_id=f"{command_id}:bound")
     return res
 
@@ -386,15 +472,23 @@ async def _resolve_fresh_browser_tab(
     return None
 
 
-def _is_busy_or_fenced(service, computers, session_id: str, expected_epoch: int | None = None) -> bool:
+def _is_busy_or_fenced(
+    service,
+    computers,
+    session_id: str,
+    expected_epoch: int | None = None,
+    *,
+    allow_while_working: bool = False,
+) -> bool:
     if computers is not None:
         if getattr(computers, "running", {}).get(session_id):
             return True
         if expected_epoch is not None and getattr(computers, "selection_epochs", {}).get(session_id, 0) != expected_epoch:
             return True
-    session = next((row for row in service.state.get("sessions", []) if row.get("id") == session_id), None)
-    if session is not None and session.get("status") == "working":
-        return True
+    if not allow_while_working:
+        session = next((row for row in service.state.get("sessions", []) if row.get("id") == session_id), None)
+        if session is not None and session.get("status") == "working":
+            return True
     return False
 
 
@@ -503,6 +597,57 @@ async def _record_reflex_receipt(
             service._publish_changes(sessions={session_id})
 
 
+def _window_local_center(fg_window: dict[str, Any]) -> tuple[float, float] | None:
+    """Extract window-local center (width/2, height/2) from window bounds/geometry/frame."""
+    for key in ("bounds", "geometry", "frame"):
+        geom = fg_window.get(key)
+        if isinstance(geom, dict):
+            w = geom.get("width")
+            h = geom.get("height")
+            if (
+                not isinstance(w, bool)
+                and not isinstance(h, bool)
+                and isinstance(w, (int, float))
+                and isinstance(h, (int, float))
+                and math.isfinite(float(w))
+                and math.isfinite(float(h))
+                and float(w) > 0
+                and float(h) > 0
+            ):
+                return float(w) / 2.0, float(h) / 2.0
+        elif isinstance(geom, (list, tuple)) and len(geom) == 4:
+            if all(
+                not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))
+                for v in geom
+            ):
+                w = float(geom[2]) - float(geom[0])
+                h = float(geom[3]) - float(geom[1])
+                if w > 0 and h > 0:
+                    return w / 2.0, h / 2.0
+    return None
+
+
+async def _resolve_foreground_desktop_window(
+    computers, session_id: str, *, command_id: str
+) -> dict | None:
+    """Resolve the current foreground desktop window via Reach desktop.foreground."""
+    try:
+        resp = await _reach_call(computers, session_id, "desktop.foreground", {}, command_id=f"{command_id}:fg")
+    except Exception:
+        return None
+    data = _extract_reach_payload(resp)
+    if not isinstance(data, dict) or data.get("available") is not True:
+        return None
+    target = data.get("target")
+    if isinstance(target, dict) and target.get("id"):
+        resolved = dict(target)
+        for key in ("geometry", "bounds", "frame"):
+            if key not in resolved and data.get(key) is not None:
+                resolved[key] = data[key]
+        return resolved
+    return None
+
+
 async def _resolve_plan(
     service, computers, session_id: str, cmd: ReflexCommand, *, command_id: str
 ) -> dict[str, Any] | None:
@@ -544,9 +689,17 @@ async def _resolve_plan(
             tab = await _resolve_fresh_browser_tab(
                 computers, session_id, command_id=command_id, prefer_window_id=cached.get("focused_window_id")
             )
-        if tab is None:
-            return None
-        return {"kind": "scroll", "tab": tab, "cmd": cmd}
+        if tab is not None:
+            return {"kind": "scroll", "route": "browser", "tab": tab, "cmd": cmd}
+        fg_win = await _resolve_foreground_desktop_window(computers, session_id, command_id=command_id)
+        if fg_win is not None:
+            if not cmd.edge:
+                center = _window_local_center(fg_win)
+                if center is None:
+                    return None
+                return {"kind": "scroll", "route": "desktop", "window": fg_win, "center": center, "cmd": cmd}
+            return {"kind": "scroll", "route": "desktop", "window": fg_win, "cmd": cmd}
+        return None
 
     if cmd.kind in {"tab_close", "back", "forward"}:
         # Always query fresh active tab — never close or navigate a stale cached tab.
@@ -561,6 +714,37 @@ async def _resolve_plan(
     return None
 
 
+async def _record_cancelled_reflex(
+    service,
+    session_id: str,
+    command_id: str,
+    *,
+    voice_id: str | None,
+    spoken_item_id: str | None,
+    action: str,
+    summary: str = "Cancelled by newer voice input or call end.",
+) -> None:
+    """Record a cancelled reflex receipt and mark its user bubble handled so it never replays."""
+    try:
+        await _update_command_receipt(service, command_id, "cancelled", summary)
+    except Exception:
+        pass
+    try:
+        await _record_reflex_receipt(
+            service,
+            session_id,
+            command_id,
+            voice_id=voice_id,
+            spoken_item_id=spoken_item_id,
+            action=action,
+            target="cancelled",
+            outcome="cancelled",
+            summary=summary,
+        )
+    except Exception:
+        pass
+
+
 async def try_execute_reflex(
     service,
     session_id: str,
@@ -571,6 +755,7 @@ async def try_execute_reflex(
     spoken_item_id: str | None = None,
     transfer_id: str | None = None,
     timing: VoiceTurnTiming | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> ReflexResult | None:
     """Attempt to execute an exact reversible reflex via Computers.dispatch / ink_overlay.
 
@@ -583,74 +768,257 @@ async def try_execute_reflex(
     if cmd is None:
         return None
 
-    computers = getattr(service, "computers", None)
-    if _is_busy_or_fenced(service, computers, session_id):
-        return None
-    sel_epoch = getattr(computers, "selection_epochs", {}).get(session_id, 0) if computers is not None else None
-
-    # 1. Read-only target resolution BEFORE reserving command_id.
+    plan: dict[str, Any] | None = None
     try:
-        plan = await _resolve_plan(service, computers, session_id, cmd, command_id=command_id)
-    except AppError:
-        return None  # No connected computer or transient discovery refusal -> escalate cleanly.
-    if plan is None:
-        return None
-    if timing:
-        timing.mark("target.resolved")
+        if cancel_check and cancel_check():
+            raise _ReflexSuperseded()
 
-    # 2. Re-check steering / selection fence after async resolution.
-    if _is_busy_or_fenced(service, computers, session_id, expected_epoch=sel_epoch):
-        return None
+        computers = getattr(service, "computers", None)
+        if _is_busy_or_fenced(service, computers, session_id, allow_while_working=cmd.correction):
+            return None
+        sel_epoch = getattr(computers, "selection_epochs", {}).get(session_id, 0) if computers is not None else None
 
-    # 3. Admit and durably record the command only once a concrete target is bound.
-    dup = await _admit_reflex(service, session_id, command_id, text, transfer_id=transfer_id)
-    if timing:
-        timing.mark("host.admitted")
-    if dup:
-        return ReflexResult(
-            handled=True,
-            action=cmd.kind,
-            target="cached",
-            outcome=str(dup.get("outcome") or "admitted"),
-            summary=str(dup.get("summary") or "Command already submitted."),
-            duplicate=True,
+        # 1. Read-only target resolution BEFORE reserving command_id.
+        try:
+            plan = await _resolve_plan(service, computers, session_id, cmd, command_id=command_id)
+        except AppError:
+            return None  # No connected computer or transient discovery refusal -> escalate cleanly.
+        if plan is None:
+            return None
+        if timing:
+            timing.mark("target.resolved")
+
+        # 2. Re-check cancellation and steering/selection fence after async resolution.
+        if cancel_check and cancel_check():
+            raise _ReflexSuperseded()
+        if _is_busy_or_fenced(service, computers, session_id, expected_epoch=sel_epoch, allow_while_working=cmd.correction):
+            return None
+
+        # 3. Admit and durably record the command only once a concrete target is bound.
+        dup = await _admit_reflex(service, session_id, command_id, text, transfer_id=transfer_id)
+        if timing:
+            timing.mark("host.admitted")
+        if dup:
+            return ReflexResult(
+                handled=True,
+                action=cmd.kind,
+                target="cached",
+                outcome=str(dup.get("outcome") or "admitted"),
+                summary=str(dup.get("summary") or "Command already submitted."),
+                duplicate=True,
+                correction=cmd.correction,
+            )
+
+        # 4. Execute through Computers.dispatch / ink_overlay and always record terminal outcome.
+        try:
+            if cancel_check and cancel_check():
+                raise _ReflexSuperseded()
+            if plan["kind"] == "clear_ink":
+                if timing:
+                    timing.mark("reach.dispatch.start")
+                await service.ink_overlay.dispatch("ink.clear", {"sessionId": session_id})
+                if timing:
+                    timing.mark("reach.dispatched")
+                result = ReflexResult(handled=True, action="ink.clear", target="overlay", outcome="verified", summary="Cleared screen ink.", correction=cmd.correction)
+            else:
+                # Final fence check immediately prior to mutation.
+                if _is_busy_or_fenced(service, computers, session_id, expected_epoch=sel_epoch, allow_while_working=cmd.correction):
+                    result = ReflexResult(handled=True, action=plan["kind"], target="fenced", outcome="error", error="Interrupted by newer work or target change.", summary="Interrupted by newer work or target change.", correction=cmd.correction)
+                else:
+                    result = await _execute_plan(
+                        computers, session_id, plan, command_id=command_id, timing=timing, cancel_check=cancel_check
+                    )
+                    result.correction = cmd.correction
+        except (asyncio.CancelledError, _ReflexSuperseded):
+            raise
+        except Exception as exc:
+            result = ReflexResult(handled=True, action=plan["kind"], target="unknown", outcome="unknown", error=str(exc), summary=str(exc), correction=cmd.correction)
+    except (asyncio.CancelledError, _ReflexSuperseded):
+        cancel_task = asyncio.create_task(
+            _record_cancelled_reflex(
+                service,
+                session_id,
+                command_id,
+                voice_id=voice_id,
+                spoken_item_id=spoken_item_id,
+                action=plan["kind"] if plan else cmd.kind,
+            )
+        )
+        while not cancel_task.done():
+            try:
+                await asyncio.shield(cancel_task)
+            except asyncio.CancelledError:
+                continue
+        raise asyncio.CancelledError() from None
+
+    async def _persist_completed() -> None:
+        await _update_command_receipt(service, command_id, result.outcome, result.summary)
+        if not result.handled:
+            return
+        await _record_reflex_receipt(
+            service, session_id, command_id,
+            voice_id=voice_id,
+            spoken_item_id=spoken_item_id,
+            action=result.action,
+            target=result.target,
+            outcome=result.outcome,
+            summary=result.summary,
         )
 
-    # 4. Execute through Computers.dispatch / ink_overlay and always record terminal outcome.
-    try:
-        if plan["kind"] == "clear_ink":
-            if timing:
-                timing.mark("reach.dispatch.start")
-            await service.ink_overlay.dispatch("ink.clear", {"sessionId": session_id})
-            if timing:
-                timing.mark("reach.dispatched")
-            result = ReflexResult(handled=True, action="ink.clear", target="overlay", outcome="verified", summary="Cleared screen ink.")
-        else:
-            # Final fence check immediately prior to mutation.
-            if _is_busy_or_fenced(service, computers, session_id, expected_epoch=sel_epoch):
-                result = ReflexResult(handled=True, action=plan["kind"], target="fenced", outcome="error", error="Interrupted by newer work or target change.", summary="Interrupted by newer work or target change.")
-            else:
-                result = await _execute_plan(computers, session_id, plan, command_id=command_id, timing=timing)
-    except Exception as exc:
-        result = ReflexResult(handled=True, action=plan["kind"], target="unknown", outcome="unknown", error=str(exc), summary=str(exc))
-
-    await _update_command_receipt(service, command_id, result.outcome, result.summary)
-    await _record_reflex_receipt(
-        service, session_id, command_id,
-        voice_id=voice_id,
-        spoken_item_id=spoken_item_id,
-        action=result.action,
-        target=result.target,
-        outcome=result.outcome,
-        summary=result.summary,
-    )
+    # Action already completed; shield receipt persistence so late cancellation
+    # while awaiting service.lock never drops the receipt or voiceReflexHandled.
+    persist_task = asyncio.create_task(_persist_completed())
+    while not persist_task.done():
+        try:
+            await asyncio.shield(persist_task)
+        except asyncio.CancelledError:
+            continue
     if timing:
         timing.mark("receipt.recorded")
     return result
 
 
+async def _execute_scroll_plan(
+    computers,
+    session_id: str,
+    plan: dict[str, Any],
+    *,
+    command_id: str,
+    timing: VoiceTurnTiming | None,
+    cancel_check: Callable[[], bool] | None,
+) -> ReflexResult:
+    cmd = plan["cmd"]
+    if plan.get("route") == "desktop":
+        win = plan["window"]
+        win_id = win["id"]
+        label = win.get("title") or win.get("app") or str(win_id)
+        if timing:
+            timing.mark("reach.dispatch.start")
+        if cmd.edge in {"top", "bottom"}:
+            key_chord = "home" if cmd.edge == "top" else "end"
+            res = await _reach_action_fast(
+                computers, session_id, "desktop.action",
+                {"action": "keys", "params": {"keys": key_chord}, "target": win_id},
+                command_id=f"{command_id}:scroll_edge",
+                observe_method="desktop.observe",
+                observe_params={"target": win_id, "screenshot": False, "accessibility": False},
+                cancel_check=cancel_check,
+            )
+            summary = "Sent scroll to top." if cmd.edge == "top" else "Sent scroll to bottom."
+        else:
+            cx, cy = plan["center"]
+            delta = cmd.direction * cmd.amount
+            res = await _reach_action_fast(
+                computers, session_id, "desktop.action",
+                {"action": "scroll", "params": {"x": cx, "y": cy, "delta_y": delta, "unit": "pixels"}, "target": win_id},
+                command_id=f"{command_id}:scroll",
+                observe_method="desktop.observe",
+                observe_params={"target": win_id, "screenshot": False, "accessibility": False},
+                cancel_check=cancel_check,
+            )
+            word = "down" if cmd.direction > 0 else "up"
+            summary = f"Sent scroll {word}."
+        if timing:
+            timing.mark("reach.dispatched")
+        is_err, _, err_msg, _, _ = _reach_error_info(res)
+        if is_err:
+            return ReflexResult(handled=True, action="scroll", target=label, outcome="error", error=err_msg, summary=err_msg)
+        _SESSION_REFLEX_STATE.setdefault(session_id, {}).update(
+            last_scroll_direction=cmd.direction,
+            last_scroll_at=time.monotonic(),
+        )
+        return ReflexResult(handled=True, action="scroll", target=label, outcome="sent", summary=summary)
+
+    tab = plan["tab"]
+    if timing:
+        timing.mark("reach.dispatch.start")
+    if cmd.edge in {"top", "bottom"}:
+        if cmd.edge == "top":
+            expr = (
+                "(() => { window.scrollTo({top: 0, behavior: 'instant'}); "
+                "return {scrollY: window.scrollY, "
+                "maxScrollY: Math.max(0, document.documentElement.scrollHeight - window.innerHeight)}; })()"
+            )
+        else:
+            expr = (
+                "(() => { const max = Math.max(0, document.documentElement.scrollHeight - window.innerHeight); "
+                "window.scrollTo({top: max, behavior: 'instant'}); "
+                "return {scrollY: window.scrollY, "
+                "maxScrollY: Math.max(0, document.documentElement.scrollHeight - window.innerHeight)}; })()"
+            )
+        res = await _reach_action_fast(
+            computers, session_id, "browser.action",
+            {"action": "eval", "params": {"expression": expr}, "target": tab},
+            command_id=f"{command_id}:scroll_edge",
+            observe_method="browser.observe",
+            observe_params={"target": tab, "screenshot": False},
+            cancel_check=cancel_check,
+        )
+        if timing:
+            timing.mark("reach.dispatched")
+        is_err, _, err_msg, _, _ = _reach_error_info(res)
+        if is_err:
+            return ReflexResult(handled=True, action="scroll", target=f"tab:{tab.get('tab_id')}", outcome="error", error=err_msg, summary=err_msg)
+        _SESSION_REFLEX_STATE.setdefault(session_id, {}).update(
+            last_scroll_direction=cmd.direction,
+            last_scroll_at=time.monotonic(),
+            active_browser_target=tab,
+            active_browser_at=time.monotonic(),
+        )
+        metrics = _extract_scroll_metrics(res)
+        if metrics is not None:
+            scroll_y, max_scroll_y = metrics
+            if max_scroll_y <= 2.0:
+                return ReflexResult(
+                    handled=False,
+                    action="scroll",
+                    target=f"tab:{tab.get('tab_id')}",
+                    outcome="unverified",
+                    summary="Could not confirm scroll edge on this page.",
+                )
+            reached = (scroll_y <= 2.0) if cmd.edge == "top" else (scroll_y >= max_scroll_y - 2.0)
+        else:
+            reached = False
+        if reached:
+            summary = "Scrolled to top." if cmd.edge == "top" else "Scrolled to bottom."
+            outcome = "verified"
+        else:
+            summary = "Scrolled toward top." if cmd.edge == "top" else "Scrolled toward bottom."
+            outcome = "unverified"
+        return ReflexResult(handled=True, action="scroll", target=f"tab:{tab.get('tab_id')}", outcome=outcome, summary=summary)
+
+    delta = cmd.direction * cmd.amount
+    res = await _reach_action_fast(
+        computers, session_id, "browser.action",
+        {"action": "scroll", "params": {"delta_y": delta, "y": delta}, "target": tab},
+        command_id=f"{command_id}:scroll",
+        observe_method="browser.observe",
+        observe_params={"target": tab, "screenshot": False},
+        cancel_check=cancel_check,
+    )
+    if timing:
+        timing.mark("reach.dispatched")
+    is_err, _, err_msg, _, _ = _reach_error_info(res)
+    if is_err:
+        return ReflexResult(handled=True, action="scroll", target=f"tab:{tab.get('tab_id')}", outcome="error", error=err_msg, summary=err_msg)
+    _SESSION_REFLEX_STATE.setdefault(session_id, {}).update(
+        last_scroll_direction=cmd.direction,
+        last_scroll_at=time.monotonic(),
+        active_browser_target=tab,
+        active_browser_at=time.monotonic(),
+    )
+    word = "down" if cmd.direction > 0 else "up"
+    return ReflexResult(handled=True, action="scroll", target=f"tab:{tab.get('tab_id')}", outcome="verified", summary=f"Scrolled {word}.")
+
+
 async def _execute_plan(
-    computers, session_id: str, plan: dict[str, Any], *, command_id: str, timing: VoiceTurnTiming | None
+    computers,
+    session_id: str,
+    plan: dict[str, Any],
+    *,
+    command_id: str,
+    timing: VoiceTurnTiming | None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> ReflexResult:
     kind = plan["kind"]
     if kind == "focus_profile":
@@ -668,6 +1036,7 @@ async def _execute_plan(
             computers, session_id, "browser.action",
             {"action": "window_update", "params": {"window_id": win_id, "focused": True}, "target": prof_target},
             command_id=f"{command_id}:focus_prof",
+            cancel_check=cancel_check,
         )
         if timing:
             timing.mark("reach.dispatched")
@@ -704,6 +1073,8 @@ async def _execute_plan(
 
     if kind == "window_focus":
         win = plan["window"]
+        if cancel_check and cancel_check():
+            raise _ReflexSuperseded()
         if timing:
             timing.mark("reach.dispatch.start")
         obs = await _reach_call(
@@ -720,6 +1091,7 @@ async def _execute_plan(
             command_id=f"{command_id}:wfocus",
             observe_method="desktop.observe",
             observe_params={"target": win["id"], "screenshot": False, "accessibility": False},
+            cancel_check=cancel_check,
         )
         if timing:
             timing.mark("reach.dispatched")
@@ -730,31 +1102,9 @@ async def _execute_plan(
         return ReflexResult(handled=True, action="window_focus", target=label, outcome="verified", summary=f"Switched to {label}.")
 
     if kind == "scroll":
-        tab = plan["tab"]
-        cmd = plan["cmd"]
-        delta = cmd.direction * cmd.amount
-        if timing:
-            timing.mark("reach.dispatch.start")
-        res = await _reach_action_fast(
-            computers, session_id, "browser.action",
-            {"action": "scroll", "params": {"delta_y": delta, "y": delta}, "target": tab},
-            command_id=f"{command_id}:scroll",
-            observe_method="browser.observe",
-            observe_params={"target": tab, "screenshot": False},
+        return await _execute_scroll_plan(
+            computers, session_id, plan, command_id=command_id, timing=timing, cancel_check=cancel_check
         )
-        if timing:
-            timing.mark("reach.dispatched")
-        is_err, _, err_msg, _, _ = _reach_error_info(res)
-        if is_err:
-            return ReflexResult(handled=True, action="scroll", target=f"tab:{tab.get('tab_id')}", outcome="error", error=err_msg, summary=err_msg)
-        _SESSION_REFLEX_STATE.setdefault(session_id, {}).update(
-            last_scroll_direction=cmd.direction,
-            last_scroll_at=time.monotonic(),
-            active_browser_target=tab,
-            active_browser_at=time.monotonic(),
-        )
-        word = "down" if cmd.direction > 0 else "up"
-        return ReflexResult(handled=True, action="scroll", target=f"tab:{tab.get('tab_id')}", outcome="verified", summary=f"Scrolled {word}.")
 
     if kind == "tab_close":
         tab = plan["tab"]
@@ -764,6 +1114,7 @@ async def _execute_plan(
             computers, session_id, "browser.action",
             {"action": "tab_close", "params": {"tab_id": tab["tab_id"]}, "target": tab},
             command_id=f"{command_id}:tclose",
+            cancel_check=cancel_check,
         )
         if timing:
             timing.mark("reach.dispatched")
@@ -781,6 +1132,7 @@ async def _execute_plan(
         computers, session_id, "browser.action",
         {"action": kind, "params": {}, "target": tab},
         command_id=f"{command_id}:nav_{kind}",
+        cancel_check=cancel_check,
     )
     if timing:
         timing.mark("reach.dispatched")
