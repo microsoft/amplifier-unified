@@ -219,17 +219,5 @@ def test_producer_requires_exact_clean_source(monkeypatch, dirty, head):
         assert subject.producer_identity(NEW, '202', 1)['source'] == NEW
 
 
-def test_workflow_only_composes_setup_and_exports_its_finite_outputs():
-    workflow = yaml.safe_load((ROOT / '.github/workflows/consumer-windows-setup.yml').read_text())
-    assert workflow['permissions'] == {'contents': 'read', 'actions': 'read'}
-    job = workflow['jobs']['setup']
-    assert job['runs-on'] == 'windows-2025'
-    assert job['timeout-minutes'] * 60 >= subject.NATIVE_CHECK_TIMEOUT + 30 + 120 + 180 + 120 + 3 * 600 + 2 * 30
-    commands = '\n'.join(step.get('run', '') for step in job['steps'])
-    assert 'build_windows_setup_candidate.py' in commands
-    assert 'build_consumer_candidate.py' not in commands and 'publish' not in commands
-    upload = job['steps'][-1]
-    assert upload['if'] == 'always()' and upload['with']['name'] == 'consumer-windows-setup'
-    assert 'windows-setup-candidate-original' not in upload['with']['path']
-    assert 'windows-setup-candidate.json' in upload['with']['path']
-    assert 'native-checks.json' in upload['with']['path']
+def test_legacy_windows_setup_workflow_is_retired():
+    assert not (ROOT / '.github/workflows/consumer-windows-setup.yml').exists()

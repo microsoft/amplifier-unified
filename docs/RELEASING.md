@@ -141,8 +141,11 @@ mandatory when worker declarations change.
 ## Track 2: Thin native shell release (`shells.json` + downloads page)
 
 Run this track only when the macOS app, Windows/Ubuntu native wrapper, or
-bootstrapper changes. Legacy bundled-runtime fat-installer build paths remain
-retained during the initial soak cycle and require explicit opt-in.
+bootstrapper changes. Legacy bundled-runtime fat-installer build workflows
+(`consumer-host-candidates.yml` `windows_native_inputs`,
+`consumer-windows-setup.yml`, and `amplifier-client-macos` `full_host_tag`) have
+been retired; all public consumer installers are thin shells built via
+`build-thin-shells.yml` and `thin-release.yml`.
 
 ### 1. Build, sign, and upload immutable shell artifacts
 

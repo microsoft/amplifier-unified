@@ -973,50 +973,16 @@ def test_complete_inno_job_composes_same_job_host_and_retains_bound_original(com
     assert args['host_archive'].read_bytes() == original_bytes
 
 
-def test_complete_inno_workflow_is_explicit_after_sealed_proof_and_retains_originals():
+def test_consumer_host_candidates_retired_legacy_complete_inno_build_path():
     workflow = yaml.load((shared.ROOT / '.github/workflows/consumer-host-candidates.yml').read_text(), Loader=yaml.BaseLoader)
     for event in ('workflow_dispatch', 'workflow_call'):
-        assert workflow['on'][event]['inputs']['windows_native_inputs']['type'] == 'string'
-    job = workflow['jobs']['native']
-    steps = job['steps']
-    complete = next(step for step in steps if step.get('name') == 'Compose the complete Inno installer from the qualified local host')
-    sealed = next(step for step in steps if step.get('name') == 'Check the sealed Windows Work worker without installing a service')
-    compiler = next(step for step in steps if step.get('name') == 'Check the complete installer compiler before preparing its host')
-    build = next(step for step in steps if step.get('name') == 'Materialize native wheels and seal the complete payload')
-    assert steps.index(compiler) < steps.index(build) < steps.index(sealed) < steps.index(complete)
-    assert complete['if'] == "startsWith(matrix.target, 'windows-') && inputs.windows_native_inputs != ''"
-    assert complete['timeout-minutes'] == '25'
-    assert complete['env']['INNO_NATIVE_INPUTS'] == '${{ inputs.windows_native_inputs }}'
-    assert complete['env']['GH_TOKEN'] == '${{ secrets.CONSUMER_ARTIFACTS_READ_TOKEN || github.token }}'
-    assert 'GH_TOKEN' not in job.get('env', {})
-    assert '--complete-host (Join-Path $root \'candidate.json\')' in complete['run']
-    assert '${{ inputs.windows_native_inputs }}' not in complete['run']
-    assert 'consumer_inno_compile.py' in complete['run'] and 'pip' not in complete['run']
+        assert 'windows_native_inputs' not in workflow['on'][event]['inputs']
+    steps = workflow['jobs']['native']['steps']
+    names = {step.get('name') for step in steps}
+    assert 'Compose the complete Inno installer from the qualified local host' not in names
+    assert 'Check the complete installer compiler before preparing its host' not in names
     retained = next(step for step in steps if step.get('name') == 'Retain exact candidate assets and finite producer evidence')
-    assert retained['if'] == 'always()'
-    assert '${{ runner.temp }}/native-consumer/complete-installer\n' in retained['with']['path']
-    assert '${{ runner.temp }}/native-consumer/complete-installer-result.json\n' in retained['with']['path']
-
-
-@pytest.mark.parametrize('target,native_target,accepted', [
-    ('windows-x86_64', 'windows-x86_64', True), ('windows-aarch64', 'windows-aarch64', True),
-    ('all', 'windows-x86_64', False), ('linux-x86_64', 'windows-x86_64', False),
-    ('windows-x86_64', 'windows-aarch64', False),
-])
-def test_complete_inno_workflow_refuses_ambiguous_selection_before_jobs(tmp_path, target, native_target, accepted):
-    import os
-    workflow = yaml.load((shared.ROOT / '.github/workflows/consumer-host-candidates.yml').read_text(), Loader=yaml.BaseLoader)
-    command = workflow['jobs']['select-targets']['steps'][0]['run']
-    script = command.split("python3 - <<'PY'\n", 1)[1].rsplit('\nPY', 1)[0]
-    output = tmp_path / 'selected'
-    result = subprocess.run([sys.executable, '-I', '-S', '-c', script], capture_output=True,
-        env={**os.environ, 'SELECTED_TARGET': target, 'GITHUB_OUTPUT': str(output),
-             'WINDOWS_NATIVE_INPUTS': json.dumps({'target': native_target})})
-    assert (result.returncode == 0) is accepted
-    assert output.exists() is accepted
-    if accepted:
-        matrix = json.loads(output.read_text().splitlines()[0].split('=', 1)[1])
-        assert [row['target'] for row in matrix['include']] == [target]
+    assert 'complete-installer' not in retained['with']['path']
 
 
 @pytest.mark.parametrize('changed', ['host', 'kind', 'application', 'native-target', 'online-runtime'])
