@@ -97,6 +97,7 @@ on:
       # step below runs the new file.
       - tests/test_windows_launcher_*.py
       - tests/test_windows_user_trial_probe.py
+      - tests/test_worker_store_v1.py
   push:
     branches: [main]
     paths: *inputs
@@ -197,6 +198,7 @@ jobs:
           tests/test_windows_launcher_ancestry.py
           tests/test_windows_launcher_task.py
           tests/test_windows_user_trial_probe.py
+          tests/test_worker_store_v1.py
           """.split()
           # platform-mechanisms.yml runs the other cases of this file on
           # Windows and leaves this one out. That job installs no plugin that

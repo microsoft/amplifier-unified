@@ -20,8 +20,9 @@ def initialize(db):
     db.execute('''CREATE TABLE IF NOT EXISTS state_records (
         kind TEXT NOT NULL CHECK(kind IN ('session','runtime','revision','global')),
         id TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(kind,id))''')
-    from . import execution_store
+    from . import execution_store, worker_store
     execution_store.initialize(db)
+    worker_store.initialize(db)
 
 
 def load(db, *, decode=json.loads):
@@ -130,10 +131,10 @@ def save(db, state, references, session_ids, global_keys=()):
         changed = db.execute(UPSERT, (kind, identity, json.dumps(value))).rowcount
         if kind == 'global' and changed:
             changed_globals.add(identity)
-    # Reclaim SQLite execution rows whenever an admitted session is deleted,
-    # dropped (non-customized native), or reverts off executionProjection == 3.
-    # O(1) no-op when execution_meta is empty (zero overhead with flag off).
-    from . import execution_store
+    # Reclaim SQLite execution & worker rows whenever an admitted session is
+    # deleted, dropped (non-customized native), or leaves SQLite storage.
+    # O(1) no-op when tables are empty (zero overhead with flags off).
+    from . import execution_store, worker_store
     if session_ids and execution_store.has_any_rows(db):
         stale_v3 = [
             identity for identity in session_ids
@@ -143,6 +144,15 @@ def save(db, state, references, session_ids, global_keys=()):
         ]
         if stale_v3:
             execution_store.delete_sessions(db, stale_v3)
+    if session_ids and worker_store.has_any_rows(db):
+        stale_workers = [
+            identity for identity in session_ids
+            if not worker_store.is_sqlite_reference(
+                (references.get(identity) or {}).get('_coldFields', {}).get('workers')
+            )
+        ]
+        if stale_workers:
+            worker_store.delete_sessions(db, stale_workers)
     return changed_globals
 
 

@@ -23,6 +23,9 @@ def load(db, reference):
     if reference.get('executionProjection') in {2, 3}:
         from .execution_records import materialize
         return materialize(db, reference)
+    if reference.get('workerProjection') == 1:
+        from . import worker_store
+        return worker_store.load_workers(db, reference)
     value = resource(db, reference['$resource'])
     encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
     if hashlib.sha256(encoded.encode()).hexdigest() != reference['$resource']:
@@ -51,6 +54,15 @@ def detached(row):
                 result._sqlite_generation = gen
                 if owner is not None:
                     result._working_execution._expected_generation = gen
+            except ValueError:
+                pass
+        workers_ref = value[MARKER].get('workers')
+        if workers_ref and workers_ref.get('workerProjection') == 1 and 'workers' not in value:
+            from . import worker_store
+            try:
+                existing_wgen = getattr(row, '_sqlite_workers_generation', None)
+                wgen = existing_wgen if existing_wgen is not None else worker_store.current_generation(row.db, workers_ref)
+                result._sqlite_workers_generation = wgen
             except ValueError:
                 pass
         return result
@@ -126,6 +138,10 @@ def cold_snapshot(row):
     copied = copy.deepcopy(raw(row))
     owner = getattr(row, '_working_execution', None)
     exec_ref = copied.get(MARKER, {}).get('execution')
+    workers_ref = copied.get(MARKER, {}).get('workers')
+    if workers_ref and workers_ref.get('workerProjection') == 1 and 'workers' not in copied:
+        copied['workers'] = load(row.db, workers_ref)
+        copied[MARKER].pop('workers', None)
     if exec_ref and exec_ref.get('executionProjection') == 3 and 'execution' not in copied:
         copied['execution'] = owner.snapshot() if owner is not None else load(row.db, exec_ref)
         copied[MARKER].pop('execution', None)
@@ -158,7 +174,17 @@ class ColdRecord(dict):
                         self.db, reference, 'nodes',
                         budget=execution_store.ReadBudget(expected_generation=expected_gen),
                     )
-                value = owner.expose() if owner is not None else load(self.db, reference)
+                if key == 'workers' and reference.get('workerProjection') == 1:
+                    expected_wgen = getattr(self, '_sqlite_workers_generation', None)
+                    if expected_wgen is not None:
+                        from . import worker_store
+                        value = worker_store.load_workers(
+                            self.db, reference, expected_generation=expected_wgen
+                        )
+                    else:
+                        value = load(self.db, reference)
+                else:
+                    value = owner.expose() if owner is not None else load(self.db, reference)
                 if owner is not None:
                     del self._working_execution
                 if key == 'execution' and reference.get('executionProjection') == 3:
@@ -419,8 +445,10 @@ class ColdDisplay:
                         or row.get('configurationBusy') or row.get('historyLoading')
                         or row.get('naming', {}).get('status') == 'working'
                         or any(a.get('status', 'pending') == 'pending' for a in row.get('approvals', []))
-                        or any(w.get('status') in {'working','running','starting','queued','pending','stopping'}
-                               for w in row.get('workers', []))
+                        or (any(w.get('status') in {'working','running','starting','queued','pending','stopping'}
+                                for w in dict.__getitem__(row, 'workers'))
+                            if dict.__contains__(row, 'workers')
+                            else dict.get(row, MARKER, {}).get('workers', {}).get('activeCount', 0) > 0)
                         or (not force and now - self.recent.get(row['id'], 0) < self.IDLE_SECONDS)):
                     continue
                 control = service._state.get('runtimeControl', {}).get(row['id'])

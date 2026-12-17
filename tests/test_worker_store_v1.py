@@ -1,0 +1,195 @@
+"""Tests and benchmark verification for Stage 2A.2 keyed SQLite worker store (workerProjection == 1)."""
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+
+import pytest
+
+from amplifier_web import worker_store
+from amplifier_web.cold_display import MARKER, ColdRecord, cold_snapshot, detached, load
+from amplifier_web.service import AppService
+from amplifier_web.state_records import save_working
+from test_service import Runtime
+
+
+@pytest.fixture
+def sqlite_workers_enabled():
+    worker_store.set_enabled(True)
+    try:
+        yield
+    finally:
+        worker_store.set_enabled(None)
+
+
+def _make_worker(idx: int, *, status: str = "completed", payload_kb: int = 1) -> dict:
+    return {
+        "id": f"w-{idx}",
+        "name": f"worker-{idx}",
+        "status": status,
+        "summary": f"summary-{idx}-" + ("x" * (payload_kb * 1024)),
+        "reportReceipts": [{"id": f"r-{idx}", "text": "report-" + ("y" * 256)}],
+    }
+
+
+def test_worker_store_diff_sync_unchanged_update_truncate_and_incarnation(tmp_path: Path, sqlite_workers_enabled):
+    app = AppService(tmp_path / "state", workspace=tmp_path, runtime=Runtime())
+    try:
+        sid = "sess-workers"
+        workers = [_make_worker(i, status="running" if i == 0 else "completed") for i in range(20)]
+        ref1 = worker_store.sync_workers(app.db, sid, workers)
+        app.db.commit()
+        assert ref1["workerProjection"] == 1
+        assert ref1["$sqliteWorkers"] == sid
+        assert ref1["incarnation"] == 1
+        assert ref1["count"] == 20 and ref1["activeCount"] == 1
+        assert worker_store.load_workers(app.db, ref1, owner=sid) == workers
+
+        # Syncing identical workers performs 0 row writes and keeps generation == 1.
+        gen1 = worker_store.current_generation(app.db, ref1, owner=sid)
+        ref_same = worker_store.sync_workers(app.db, sid, workers, existing_ref=ref1)
+        app.db.commit()
+        assert ref_same == ref1
+        assert worker_store.current_generation(app.db, ref_same, owner=sid) == gen1
+
+        # Updating 1 worker bumps generation by 1 while keeping the same incarnation.
+        workers[0]["status"] = "completed"
+        workers[0]["summary"] = "updated-summary"
+        ref2 = worker_store.sync_workers(app.db, sid, workers, existing_ref=ref1)
+        app.db.commit()
+        assert ref2["incarnation"] == 1 and ref2["activeCount"] == 0
+        assert worker_store.current_generation(app.db, ref2, owner=sid) == gen1 + 1
+        assert worker_store.load_workers(app.db, ref2, owner=sid)[0]["summary"] == "updated-summary"
+
+        # Truncating workers removes tail rows cleanly.
+        workers_short = workers[:5]
+        ref3 = worker_store.sync_workers(app.db, sid, workers_short, existing_ref=ref2)
+        app.db.commit()
+        assert ref3["count"] == 5
+        assert app.db.execute("SELECT COUNT(*) FROM session_worker_rows WHERE session_id=?", (sid,)).fetchone()[0] == 5
+        assert worker_store.load_workers(app.db, ref3, owner=sid) == workers_short
+
+        # Deleting and re-syncing advances incarnation monotonically so old ref3 fails loud.
+        worker_store.delete_session(app.db, sid)
+        app.db.commit()
+        with pytest.raises(ValueError, match="different owner or unsupported format"):
+            worker_store.load_workers(app.db, ref3, owner=sid)
+        ref4 = worker_store.sync_workers(app.db, sid, workers_short)
+        app.db.commit()
+        assert ref4["incarnation"] == 2
+        with pytest.raises(ValueError, match="different owner or unsupported format"):
+            worker_store.load_workers(app.db, ref3, owner=sid)
+    finally:
+        app.db.close()
+
+
+def test_worker_store_rejects_embedded_resources_and_enforces_snapshot_generation_fence(
+    tmp_path: Path, sqlite_workers_enabled,
+):
+    app = AppService(tmp_path / "state", workspace=tmp_path, runtime=Runtime())
+    try:
+        sid = "sess-wfence"
+        bad = [{"id": "w-bad", "blob": ({"$resource": "a" * 64, "bytes": 10},)}]
+        with pytest.raises(ValueError, match="embedded \\$resource"):
+            worker_store.sync_workers(app.db, sid, bad)
+
+        workers = [_make_worker(i) for i in range(10)]
+        ref = worker_store.sync_workers(app.db, sid, workers)
+        app.db.commit()
+
+        row = ColdRecord({"id": sid, MARKER: {"workers": ref}}, app.db)
+        snap = cold_snapshot(row)
+        det = detached(row)
+        det_nested = detached(det)
+
+        workers[0]["summary"] = "after-commit"
+        worker_store.sync_workers(app.db, sid, workers, existing_ref=ref)
+        app.db.commit()
+
+        det_after = detached(det)
+        assert snap["workers"][0]["summary"].startswith("summary-0-")
+        with pytest.raises(ValueError, match="changed during selection"):
+            _ = det["workers"]
+        with pytest.raises(ValueError, match="changed during selection"):
+            _ = det_nested["workers"]
+        with pytest.raises(ValueError, match="changed during selection"):
+            _ = det_after["workers"]
+    finally:
+        app.db.close()
+
+
+async def test_worker_store_end_to_end_persist_rollback_fallback_restart_and_cleanup(
+    tmp_path: Path, sqlite_workers_enabled,
+):
+    state_dir = tmp_path / "state"
+    app = AppService(state_dir, workspace=tmp_path, runtime=Runtime())
+    try:
+        await app.dispatch("session.create", {"title": "Workers SQLite Chat"})
+        sid = app.state["selectedSessionId"]
+        session = app._session(sid)
+        session["workers"] = [_make_worker(i, payload_kb=2) for i in range(15)]
+        app._publish(session_ids={sid})
+
+        # Saved session reference externalized workers to SQLite v1 and bumped layout to 2!
+        saved_ref = app._session_projection_refs[sid]
+        wref = saved_ref.get(MARKER, {}).get("workers")
+        assert wref is not None and wref["workerProjection"] == 1 and wref["count"] == 15
+        assert app.db.execute("SELECT MAX(version) FROM storage_layout").fetchone()[0] == 2
+        assert load(app.db, wref) == session["workers"]
+
+        # Failed _publish after SAVEPOINT must roll back SQLite worker updates atomically!
+        gen_before = app.db.execute(
+            "SELECT generation FROM session_worker_meta WHERE session_id=?", (sid,)
+        ).fetchone()[0]
+        from amplifier_web import state_records as sr
+        orig_sw = sr.save_working
+
+        def fail_sw(*a, **kw):
+            raise RuntimeError("injected worker save failure")
+
+        sr.save_working = fail_sw
+        old_summary = session["workers"][0]["summary"]
+        try:
+            session["workers"][0]["summary"] = "rolled-back-summary"
+            with pytest.raises(RuntimeError, match="injected worker save failure"):
+                app._publish(session_ids={sid})
+        finally:
+            sr.save_working = orig_sw
+        assert app.db.execute(
+            "SELECT generation FROM session_worker_meta WHERE session_id=?", (sid,)
+        ).fetchone()[0] == gen_before
+        assert load(app.db, wref)[0]["summary"] == old_summary
+
+        # Embedded $resource in a worker falls back cleanly to inline storage and cleans SQLite rows.
+        session["workers"][0]["summary"] = old_summary
+        session["workers"][0]["attachment"] = {"$resource": "d" * 64, "bytes": 12}
+        app._publish(session_ids={sid})
+        assert MARKER not in app._session_projection_refs[sid] or "workers" not in app._session_projection_refs[sid].get(MARKER, {})
+        assert app.db.execute("SELECT COUNT(*) FROM session_worker_meta WHERE session_id=?", (sid,)).fetchone()[0] == 0
+
+        # Remove $resource -> re-externalizes cleanly into SQLite with incarnation == 2!
+        session["workers"][0].pop("attachment")
+        app._publish(session_ids={sid})
+        wref2 = app._session_projection_refs[sid][MARKER]["workers"]
+        assert wref2["workerProjection"] == 1 and wref2["incarnation"] == 2
+    finally:
+        await app.close()
+
+    # Cold restart: verify workers reload cleanly and deletion purges SQLite rows!
+    app2 = AppService(state_dir, workspace=tmp_path, runtime=Runtime())
+    try:
+        reopened = app2._session(sid, hydrate=False)
+        assert isinstance(reopened, ColdRecord)
+        reloaded = copy.deepcopy(reopened["workers"])
+        assert len(reloaded) == 15
+
+        app2._state["sessions"] = [s for s in app2._state["sessions"] if s["id"] != sid]
+        save_working(app2.db, app2._state, {}, {sid})
+        app2.db.commit()
+        assert app2.db.execute("SELECT COUNT(*) FROM session_worker_meta WHERE session_id=?", (sid,)).fetchone()[0] == 0
+        assert app2.db.execute("SELECT COUNT(*) FROM session_worker_rows WHERE session_id=?", (sid,)).fetchone()[0] == 0
+        assert app2.db.execute(
+            "SELECT next_incarnation FROM session_worker_incarnations WHERE session_id=?", (sid,)
+        ).fetchone()[0] >= 3
+    finally:
+        await app2.close()
