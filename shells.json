@@ -3,17 +3,17 @@
     "experimental": {
       "darwin-aarch64": {
         "installer": {
-          "sha256": "0cd5cab470197768ab0a874f129897b3eb3e33123b89d34a713548b32ca76799",
-          "size": 155806086,
-          "url": "https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.30/Amplifier-macOS-thin.dmg"
+          "sha256": "8bd6543aa4dfc9684afd2e1f3632655d5a34156e296b3ff62e251118affa3cd9",
+          "size": 155001313,
+          "url": "https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.31/Amplifier-macOS-thin.dmg"
         },
-        "manifestSha256": "b770739d4825d79f73020bed0250fae24147f8c30828176d62477ba8397197a5",
+        "manifestSha256": "a6f2e2e9f493c33c891d54c9e9b3349372fb8460c156b73ce66483130e501201",
         "packageKind": "macos-universal-thin-dmg",
         "preview": false,
         "product": "amplifier-client-macos",
-        "sequence": 2,
-        "source": "a87b971626bd968595d31d8d7818e93ac87ffc53",
-        "version": "0.1.30"
+        "sequence": 3,
+        "source": "8a63a6216a71eac38566dd3d00eefe9e62f7306c",
+        "version": "0.1.31"
       },
       "darwin-x86_64": {
         "installer": {
