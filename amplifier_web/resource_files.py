@@ -652,6 +652,8 @@ class ReferenceEdges:
     rebuildable SQLite file so cold server restarts avoid re-reading gigabytes
     of immutable artifacts just to rebuild the reference graph.
     """
+    _CACHE_SCHEMA_VERSION = 1
+
     def __init__(self, *, max_entries=65_536, max_edges=262_144, cache_path=None):
         self.entries = OrderedDict()
         self.max_entries, self.max_edges = max_entries, max_edges
@@ -662,12 +664,25 @@ class ReferenceEdges:
         self._cache_lock = threading.Lock()
         self._pending_writes = []
 
+    @staticmethod
+    def _entry_integrity(identity, indexed, sig_json, edges_json):
+        payload = json.dumps(
+            ('reference-edges/1', identity, indexed, sig_json, edges_json),
+            ensure_ascii=False,
+            separators=(',', ':'),
+        ).encode('utf-8')
+        return hashlib.sha256(payload).hexdigest()
+
     def _open_cache(self):
         if self._cache_path is None:
             return None
         if self._cache_db is not None:
             return self._cache_db
+        db = None
         try:
+            if self._cache_path.is_symlink():
+                self._cache_path = None
+                return None
             self._cache_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             db = sqlite3.connect(self._cache_path, timeout=2.0, check_same_thread=False)
             try:
@@ -677,20 +692,28 @@ class ReferenceEdges:
             db.execute('PRAGMA journal_mode=WAL')
             db.execute('PRAGMA synchronous=NORMAL')
             db.execute('PRAGMA temp_store=MEMORY')
+            version = db.execute('PRAGMA user_version').fetchone()[0]
+            if version != self._CACHE_SCHEMA_VERSION:
+                db.execute('DROP TABLE IF EXISTS reference_edges')
+                db.execute(f'PRAGMA user_version={self._CACHE_SCHEMA_VERSION}')
             db.execute(
                 'CREATE TABLE IF NOT EXISTS reference_edges ('
-                'id TEXT PRIMARY KEY, dev INTEGER NOT NULL, ino INTEGER NOT NULL, '
-                'size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, ctime_ns INTEGER NOT NULL, '
-                'edges TEXT NOT NULL)'
+                'id TEXT PRIMARY KEY, indexed TEXT NOT NULL, signature TEXT NOT NULL, '
+                'edges TEXT NOT NULL, integrity TEXT NOT NULL)'
             )
             db.commit()
             self._cache_db = db
             return db
         except (OSError, sqlite3.Error):
+            if db is not None:
+                try:
+                    db.close()
+                except sqlite3.Error:
+                    pass
             self._cache_path = None
             return None
 
-    def _read_disk(self, identity, signature):
+    def _read_disk(self, source, signature):
         if self._cache_path is None:
             return None
         with self._cache_lock:
@@ -701,16 +724,22 @@ class ReferenceEdges:
                 return None
             try:
                 row = db.execute(
-                    'SELECT dev, ino, size, mtime_ns, ctime_ns, edges FROM reference_edges WHERE id=?',
-                    (identity,),
+                    'SELECT indexed, signature, edges, integrity FROM reference_edges WHERE id=?',
+                    (source.identity,),
                 ).fetchone()
             except sqlite3.Error:
                 return None
-        if row is None or row[:5] != signature:
+        if row is None or any(not isinstance(col, str) for col in row):
+            return None
+        indexed, sig_json, edges_json, integrity = row
+        expected_sig = json.dumps(list(signature), separators=(',', ':'))
+        if indexed != source.indexed or sig_json != expected_sig:
+            return None
+        if integrity != self._entry_integrity(source.identity, indexed, sig_json, edges_json):
             return None
         try:
-            parsed = json.loads(row[5])
-        except ValueError:
+            parsed = json.loads(edges_json)
+        except (ValueError, TypeError):
             return None
         if not isinstance(parsed, list) or any(
             not isinstance(edge, str) or not re.fullmatch('[a-f0-9]{64}', edge) for edge in parsed
@@ -718,11 +747,14 @@ class ReferenceEdges:
             return None
         return tuple(parsed)
 
-    def _stage_disk(self, identity, signature, edges):
+    def _stage_disk(self, source, signature, edges):
         if self._cache_path is None:
             return
+        sig_json = json.dumps(list(signature), separators=(',', ':'))
+        edges_json = json.dumps(sorted(edges), separators=(',', ':'))
+        integrity = self._entry_integrity(source.identity, source.indexed, sig_json, edges_json)
         with self._cache_lock:
-            self._pending_writes.append((identity, *signature, json.dumps(list(edges))))
+            self._pending_writes.append((source.identity, source.indexed, sig_json, edges_json, integrity))
             if len(self._pending_writes) >= 64:
                 self._flush_locked()
 
@@ -737,16 +769,35 @@ class ReferenceEdges:
         self._pending_writes = []
         try:
             db.executemany(
-                'INSERT OR REPLACE INTO reference_edges(id, dev, ino, size, mtime_ns, ctime_ns, edges) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                'INSERT OR REPLACE INTO reference_edges(id, indexed, signature, edges, integrity) '
+                'VALUES (?, ?, ?, ?, ?)',
                 batch,
             )
             db.commit()
-        except sqlite3.Error:
+        except (sqlite3.Error, OverflowError, ValueError, TypeError):
             try:
                 db.rollback()
             except sqlite3.Error:
                 pass
+
+    def drop_ids(self, identities):
+        ids = [identity for identity in identities if isinstance(identity, str)]
+        if not ids or self._cache_path is None:
+            return
+        with self._cache_lock:
+            if self._cache_db is None and not self._cache_path.exists():
+                return
+            db = self._open_cache()
+            if db is None:
+                return
+            try:
+                db.executemany('DELETE FROM reference_edges WHERE id=?', ((i,) for i in ids))
+                db.commit()
+            except sqlite3.Error:
+                try:
+                    db.rollback()
+                except sqlite3.Error:
+                    pass
 
     def flush(self):
         with self._cache_lock:
@@ -788,7 +839,7 @@ class ReferenceEdges:
             self.hits += 1
             return prior[1]
         if blob:
-            cached = self._read_disk(source.identity, signature)
+            cached = self._read_disk(source, signature)
             if cached is not None:
                 self.hits += 1
                 self._remember(source, signature, cached)
@@ -805,7 +856,7 @@ class ReferenceEdges:
         self.bytes_read += signature[2] if blob else len(source.indexed.encode())
         if blob:
             self._remember(source, signature, edges)
-            self._stage_disk(source.identity, signature, edges)
+            self._stage_disk(source, signature, edges)
         return edges
 
 

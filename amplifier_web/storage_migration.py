@@ -86,21 +86,10 @@ def trim_operations(db, state, *, expire_limit=None):
     return {'expired': expired, 'changed': changed}
 
 
-STORAGE_LAYOUT_SUPPORTED_VERSION = 1
-
-
-def check_storage_layout(db):
-    """Fail loud before any schema mutation or read if DB requires a newer release."""
-    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_layout'").fetchone():
-        return 0
-    row = db.execute('SELECT MAX(version) FROM storage_layout').fetchone()
-    version = int(row[0]) if row and row[0] is not None else 0
-    if version > STORAGE_LAYOUT_SUPPORTED_VERSION:
-        raise RuntimeError(
-            f'Storage layout version {version} requires a newer amplifier-unified release '
-            f'(this version supports up to layout {STORAGE_LAYOUT_SUPPORTED_VERSION}).'
-        )
-    return version
+from .storage_layout import (
+    STORAGE_LAYOUT_SUPPORTED_VERSION as STORAGE_LAYOUT_SUPPORTED_VERSION,
+    check_storage_layout as check_storage_layout,
+)
 
 
 def upgrade(service):
@@ -238,6 +227,9 @@ async def _finish_async(service, marked, *, after='', scan=True, indexed=True):
         # New rows behind it wait until the next wrap, with a fresh full proof.
         service._resource_prune_after = '' if complete else candidates[-1]
         removed = await remove_files_async(service.db, stale)
+        edges = getattr(service, '_resource_edges', None)
+        if stale and edges is not None and hasattr(edges, 'drop_ids'):
+            await asyncio.to_thread(edges.drop_ids, stale)
         service._resource_scan_status['indexedRemoved'] = len(stale)
         service._resource_scan_status['indexedInspected'] = len(candidates)
         return {'indexedPruned': len(stale),
@@ -499,7 +491,12 @@ async def _maintenance_async(service):
         count(service, 'storage.gc.edgeHits', edges.hits - before[0])
         count(service, 'storage.gc.edgeMisses', edges.misses - before[1])
         count(service, 'storage.gc.bodyBytesRead', edges.bytes_read - before[2])
-        edges.flush()
+        try:
+            await settle_worker(edges.flush)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
 
 
 async def close_maintenance(service):

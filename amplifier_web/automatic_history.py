@@ -475,9 +475,8 @@ class AutomaticHistory:
                 LOG.exception('AutomaticHistory background loop failed (attempt %d); will retry', loop_failures)
                 await asyncio.sleep(min(30.0, float(2 ** min(loop_failures, 5))))
                 continue
-            # Prioritize targeted watcher backlog. Ordinary cold discovery
-            # gets one cooperative 64-step/25ms slice per second; it must not
-            # keep the host busy reconciling thousands of dormant histories.
+            # Coalesce targeted watcher backlog (500ms) and ordinary cold
+            # discovery (2s) so external writes do not spin the host loop.
             if self._consecutive_catalog_failures > 0:
                 await asyncio.sleep(min(30.0, float(2 ** min(self._consecutive_catalog_failures, 5))))
                 continue

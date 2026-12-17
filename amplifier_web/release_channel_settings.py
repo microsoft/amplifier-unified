@@ -28,6 +28,8 @@ def read_saved(home):
 
 def _saved_settings(path):
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        from .storage_layout import check_storage_layout
+        check_storage_layout(db)
         row = None
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='state_records'").fetchone():
             row = db.execute("SELECT value FROM state_records WHERE kind='global' AND id='settings'").fetchone()

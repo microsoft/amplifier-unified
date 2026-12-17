@@ -27,7 +27,7 @@ import urllib.request
 import urllib.error
 
 if __package__:
-    from . import reset_retention, app_optional_features
+    from . import reset_retention, app_optional_features, storage_layout
 else:
     # -I excludes the script directory from sys.path. Load only our inspected
     # sibling, not cwd/PYTHONPATH or the ordinary application package.
@@ -38,6 +38,9 @@ else:
     _spec = importlib.util.spec_from_file_location("app_optional_features", Path(__file__).with_name("app_optional_features.py"))
     app_optional_features = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(app_optional_features)
+    _spec = importlib.util.spec_from_file_location("storage_layout", Path(__file__).with_name("storage_layout.py"))
+    storage_layout = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(storage_layout)
 
 REPOSITORY = "microsoft/amplifier-unified"
 REGENERABLE = ("updates", "runtime", "foundation", "source-store")
@@ -453,6 +456,7 @@ def reset_update_state(home, backup):
     if path.is_symlink():
         raise ValueError("The application database is external; refusing to alter it.")
     with sqlite3.connect(path, timeout=5) as db:
+        storage_layout.check_storage_layout(db)
         with sqlite3.connect(backup / "app.sqlite3") as saved:
             db.backup(saved)
         (backup / "app.sqlite3").chmod(0o600)
