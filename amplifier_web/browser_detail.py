@@ -393,7 +393,7 @@ def project(session, *, resolver=None, message_overlay=None, work_overlay=None):
         and result.get('workProjection', {}).get('status') == 'loading'
         and result.get('workProjection', {}).get('current') is False)
     workers, summary = worker_view(session.get('workers', []), result.get('execution', {}), loading=loading)
-    result['workers']=[compact(row,session['id'],'workers',SUMMARY_LIMIT) for row in workers]
+    result['workers']=[compact(row,session['id'],'workers',SUMMARY_LIMIT) for row in workers if isinstance(row, dict)]
     if summary is not None:
         result['workerSummary'] = summary
     result['generations']=[{k:v for k,v in row.items() if k!='text'} for row in session.get('generations',[])[-20:]]

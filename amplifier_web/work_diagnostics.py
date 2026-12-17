@@ -2,6 +2,7 @@
 from collections import OrderedDict
 from copy import deepcopy
 import secrets
+import sqlite3
 
 STATUSES = {'unknown', 'loading', 'ready', 'retrying', 'unavailable'}
 STAGES = {'unknown', 'owner', 'source', 'projector', 'cold_resource', 'group', 'complete'}
@@ -95,7 +96,7 @@ def export_session(service, session):
                 )
             else:
                 value[field] = load(service.db, ref)
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
             missing.append(field)
     value['exportAvailability'] = {
         'status': 'partial' if missing else 'complete', 'unavailableFields': missing}

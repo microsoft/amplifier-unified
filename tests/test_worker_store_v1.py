@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import sys
 from pathlib import Path
 
 import pytest
@@ -162,13 +163,38 @@ def test_cold_workers_browser_overlay_and_json_export_parity(tmp_path: Path, sql
         partial = work_diagnostics.export_session(app, cold_row)
         assert partial["exportAvailability"]["status"] == "partial"
         assert "workers" in partial["exportAvailability"]["unavailableFields"]
+
+        # Dropped/unreadable SQLite worker table also returns partial instead of OperationalError.
+        app.db.execute("DROP TABLE session_worker_rows")
+        partial_sql = work_diagnostics.export_session(app, cold_row)
+        assert partial_sql["exportAvailability"]["status"] == "partial"
+        assert "workers" in partial_sql["exportAvailability"]["unavailableFields"]
+    finally:
+        app.db.close()
+
+
+def test_cold_workers_malformed_entries_safe_in_browser_projection(tmp_path: Path, sqlite_workers_enabled):
+    app = AppService(tmp_path / "state", workspace=tmp_path, runtime=Runtime())
+    try:
+        sid = "sess-malformed"
+        malformed = [None, {"id": "w-list", "status": ["unhashable"]}, _make_worker(0, status="completed")]
+        ref = worker_store.sync_workers(app.db, sid, malformed)
+        app.db.commit()
+        cold_row = ColdRecord({"id": sid, "title": "Malformed", "messages": [], MARKER: {"workers": ref}}, app.db)
+        work_overlay = {"execution": {"nodes": [], "turns": [], "detailsDeferred": True},
+                        "workProjection": {"status": "loading", "current": False}}
+        proj = browser_detail.project(cold_row, work_overlay=work_overlay)
+        assert proj["workerSummary"]["total"] == 3
     finally:
         app.db.close()
 
 
 async def test_shared_attachment_in_dormant_sqlite_worker_survives_other_chat_deletion(
-    tmp_path: Path, sqlite_workers_enabled,
+    tmp_path: Path, sqlite_workers_enabled, monkeypatch,
 ):
+    if sys.platform == "win32":
+        # Pre-existing _check_no_mounts compares DirEntry.stat().st_dev (0 on Windows).
+        monkeypatch.setattr(managed_deletion, "_check_no_mounts", lambda *a, **kw: None)
     state_dir = tmp_path / "state"
     att_id = "a" * 32
     app = AppService(state_dir, workspace=tmp_path, runtime=Runtime())
