@@ -1551,3 +1551,207 @@ async def test_work_handles_raced_interrupt_and_lru_eviction(service, monkeypatc
         'sessionId': 'chat-a', 'name': CALL, 'arguments': {'method': 'browser.action', 'params': {'work': minted[-1]}},
     }, 'agent', 'chat-a')
     assert len(forwarded) == before + 1
+
+
+async def test_project_reports_split_browser_desktop_readiness_and_setup_hint(service):
+    # Full-computer with Linux Wayland unknown desktop readiness and Playwright browser ready.
+    service.computers.readiness['fixture'] = {
+        'ready': False,
+        'status': 'needs_setup',
+        'device': {'access_mode': 'full-computer'},
+        'capabilities': {'browser': {'available': True}, 'native': {'platform': 'linux', 'wayland_session': True}},
+        'issues': [{
+            'code': 'native_readiness_unknown',
+            'message': 'The helper has not established native session readiness.',
+            'remedy': 'Use an Amplifier Reach private desktop or browser protocol on this build.',
+        }],
+    }
+    projected = service.computers.project('chat-a')['devices'][0]
+    assert projected['state'] == 'needs_setup'
+    assert projected['browserReady'] is True
+    assert projected['desktopReady'] is None
+    assert projected['setupHint'] == 'Use an Amplifier Reach private desktop or browser protocol on this build.'
+
+    # Fallback setupHint from capabilities.native.wayland_remedy when issue has no inline remedy.
+    service.computers.readiness['fixture'] = {
+        'ready': False,
+        'status': 'needs_setup',
+        'device': {'access_mode': 'full-computer'},
+        'capabilities': {
+            'browser': {'available': False, 'extension': {'profiles': [{'connected': True}]}},
+            'native': {'platform': 'linux', 'wayland_remedy': 'Call native.request_permissions.'},
+        },
+        'issues': [{'code': 'native_setup_required', 'message': 'Finish native access setup.'}],
+    }
+    projected = service.computers.project('chat-a')['devices'][0]
+    assert projected['browserReady'] is True
+    assert projected['desktopReady'] is False
+    assert projected['setupHint'] == 'Call native.request_permissions.'
+
+    # Browser-only connection with aggregate ready=True must report desktopReady=False (never True).
+    service.computers.readiness['fixture'] = {
+        'ready': True,
+        'status': 'connected',
+        'device': {'access_mode': 'browser-only'},
+        'capabilities': {'browser': {'available': True}, 'native': {'available': False}},
+        'issues': [],
+    }
+    projected = service.computers.project('chat-a')['devices'][0]
+    assert projected['state'] == 'ready'
+    assert projected['browserReady'] is True
+    assert projected['desktopReady'] is False
+
+    # Observe-only connection must never report verified full desktopReady=True.
+    service.computers.readiness['fixture'] = {
+        'ready': True,
+        'status': 'connected',
+        'device': {'access_mode': 'observe-only'},
+        'capabilities': {'browser': {'available': True}, 'native': {'available': True}},
+        'issues': [],
+    }
+    projected = service.computers.project('chat-a')['devices'][0]
+    assert projected['desktopReady'] is None
+
+    # Non-list issues payload (e.g. None from a helper) must not raise TypeError in project().
+    service.computers.readiness['fixture'] = {
+        'ready': False,
+        'status': 'needs_setup',
+        'device': {'access_mode': 'full-computer'},
+        'capabilities': {'browser': {'available': True}, 'native': {'available': False}},
+        'issues': None,
+    }
+    projected = service.computers.project('chat-a')['devices'][0]
+    assert projected['browserReady'] is True
+    assert projected['desktopReady'] is False
+
+
+async def test_reconnect_running_local_refreshes_stale_adopted_caller_safely(service, tmp_path, monkeypatch):
+    from amplifier_web import reach_delivery
+
+    reach_root = tmp_path / 'amplifier-reach'
+    stale_bin = reach_root / '0.6.2' / 'amplifier-reach' / 'amplifier-reach'
+    new_bin = reach_root / '0.6.4' / 'amplifier-reach' / 'amplifier-reach'
+    fixture_script = Path(__file__).parent / 'fixtures' / 'reach_mcp_server.py'
+    device_dir = tmp_path / 'device'
+    for binary in (stale_bin, new_bin):
+        binary.parent.mkdir(parents=True)
+        binary.write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "{fixture_script}" "{device_dir}"\n',
+            encoding='utf-8',
+        )
+        binary.chmod(0o755)
+
+    # Realistic managed local Reach row (uses Unified's real ['--device', 'default', 'mcp'] shape).
+    row = service.smart_tools._server('fixture')
+    row['reachLocal'] = True
+    row['reachDevice'] = 'default'
+    row['command'] = str(stale_bin)
+    row['args'] = ['--device', 'default', 'mcp']
+
+    monkeypatch.delenv('AMPLIFIER_REACH_EXECUTABLE', raising=False)
+    monkeypatch.setattr(reach_delivery, 'prepared_caller', lambda: str(new_bin))
+
+    async def inspect_running(*args):
+        assert args == ('installation', 'inspect')
+        return {'status': 'ready', 'ready': True, 'running': True, 'device': {'device_id': 'local-device'}}
+
+    monkeypatch.setattr(service.computers, 'cli', inspect_running)
+
+    # 1) Failed preflight must leave the existing working caller and readiness untouched.
+    service.computers.readiness['fixture'] = {'ready': True, 'device': {'access_mode': 'full-computer'}}
+
+    async def preflight_fail(executable):
+        return None
+
+    monkeypatch.setattr(service.computers, '_preflight_caller', preflight_fail)
+    await service.computers.reconnect_running_local()
+    assert service.smart_tools._server('fixture')['command'] == str(stale_bin)
+    assert service.computers.project('chat-a')['devices'][0]['state'] == 'ready'
+
+    # 2) Passing preflight migrates managed local row (['--device', 'default', 'mcp']) and preserves reachLocal=True.
+    async def preflight_ok(executable):
+        assert executable == str(new_bin)
+        return {'ready': True, 'device': {'device_id': 'local-device'}}
+
+    monkeypatch.setattr(service.computers, '_preflight_caller', preflight_ok)
+    service.computers.readiness['fixture'] = {'ready': False, 'issues': [{'code': 'stale'}]}
+    await service.computers.reconnect_running_local()
+    assert Path(service.smart_tools._server('fixture')['command']).resolve() == new_bin.resolve()
+    assert service.smart_tools._server('fixture')['reachLocal'] is True
+    assert service.computers.project('chat-a')['devices'][0]['state'] == 'ready'
+
+    # 2b) Managed ['--local', 'mcp'] row invoked through a ~/.local/bin symlink to managed Reach ALSO migrates.
+    fake_home = tmp_path / 'fake-home'
+    fake_bin = fake_home / '.local' / 'bin' / 'amplifier-reach'
+    fake_bin.parent.mkdir(parents=True)
+    fake_bin.symlink_to(stale_bin)
+    monkeypatch.setenv('HOME', str(fake_home))
+    service.smart_tools._server('fixture')['command'] = str(fake_bin)
+    service.smart_tools._server('fixture')['args'] = ['--local', 'mcp']
+    service.smart_tools._server('fixture')['reachDevice'] = ''
+    await service.computers.reconnect_running_local()
+    assert Path(service.smart_tools._server('fixture')['command']).resolve() == new_bin.resolve()
+
+    # 2c) An arbitrary regular wrapper file at ~/.local/bin/amplifier-reach must NOT be migrated!
+    fake_bin.unlink()
+    fake_bin.write_text('#!/bin/sh\necho custom\n', encoding='utf-8')
+    fake_bin.chmod(0o755)
+    service.smart_tools._server('fixture')['command'] = str(fake_bin)
+    await service.computers.reconnect_running_local()
+    assert service.smart_tools._server('fixture')['command'] == str(fake_bin)
+    service.smart_tools._server('fixture')['args'] = ['--device', 'default', 'mcp']
+    service.smart_tools._server('fixture')['reachDevice'] = 'default'
+
+    # 3) Custom executable or custom argv must NOT be migrated even with reachLocal=True.
+    custom_bin = tmp_path / 'custom-wrapper' / 'my-reach'
+    custom_bin.parent.mkdir()
+    custom_bin.write_text('#!/bin/sh\n', encoding='utf-8')
+    custom_bin.chmod(0o755)
+    service.smart_tools._server('fixture')['command'] = str(custom_bin)
+    await service.computers.reconnect_running_local()
+    assert service.smart_tools._server('fixture')['command'] == str(custom_bin)
+
+    service.smart_tools._server('fixture')['command'] = str(stale_bin)
+    service.smart_tools._server('fixture')['args'] = ['--custom-flag', 'mcp']
+    await service.computers.reconnect_running_local()
+    assert service.smart_tools._server('fixture')['command'] == str(stale_bin)
+    service.smart_tools._server('fixture')['args'] = ['mcp']
+
+    # 4) Concurrent busy transition during async preflight aborts migration before disconnect.
+    async def preflight_becomes_busy(executable):
+        service.computers.running['chat-a'] = {'op-1': {'deviceId': 'fixture'}}
+        return {'ready': True, 'device': {'device_id': 'local-device'}}
+
+    monkeypatch.setattr(service.computers, '_preflight_caller', preflight_becomes_busy)
+    await service.computers.reconnect_running_local()
+    assert service.smart_tools._server('fixture')['command'] == str(stale_bin)
+    service.computers.running.pop('chat-a', None)
+
+    # 5) Explicit AMPLIFIER_REACH_EXECUTABLE override must NOT be overwritten.
+    monkeypatch.setenv('AMPLIFIER_REACH_EXECUTABLE', str(stale_bin))
+    await service.computers.reconnect_running_local()
+    assert service.smart_tools._server('fixture')['command'] == str(stale_bin)
+
+    # 6) Connect failure during migration ACTUALLY runs rollback and restores prior working caller.
+    monkeypatch.delenv('AMPLIFIER_REACH_EXECUTABLE', raising=False)
+    service.smart_tools._server('fixture')['command'] = str(new_bin)
+    orig_connect = service.smart_tools.connect
+    failed_once = [False]
+
+    async def flaky_connect(identity, **kw):
+        if not failed_once[0]:
+            failed_once[0] = True
+            raise RuntimeError('replacement connect failed')
+        return await orig_connect(identity, **kw)
+
+    monkeypatch.setattr(service.smart_tools, 'connect', flaky_connect)
+    monkeypatch.setattr(reach_delivery, 'prepared_caller', lambda: str(stale_bin))
+
+    async def preflight_stale(executable):
+        return {'ready': True, 'device': {'device_id': 'local-device'}}
+
+    monkeypatch.setattr(service.computers, '_preflight_caller', preflight_stale)
+    await service.computers.reconnect_running_local()
+    assert failed_once[0] is True
+    assert Path(service.smart_tools._server('fixture')['command']).resolve() == new_bin.resolve()
+    assert service.computers.project('chat-a')['devices'][0]['state'] == 'ready'

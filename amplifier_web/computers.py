@@ -249,12 +249,56 @@ class Computers:
         devices = []
         for row in self.rows():
             ready = self.readiness.get(row['id'], {})
+            connected = row.get('connectionState') == 'ready'
+            raw_issues = ready.get('issues')
+            issues = raw_issues if isinstance(raw_issues, list) else []
+            caps = ready.get('capabilities') if isinstance(ready.get('capabilities'), dict) else {}
+            access_mode = ready.get('device', {}).get('access_mode') or caps.get('access_mode')
+            browser_caps = caps.get('browser') if isinstance(caps.get('browser'), dict) else {}
+            ext_caps = browser_caps.get('extension') if isinstance(browser_caps.get('extension'), dict) else {}
+            ext_connected = any(
+                isinstance(profile, dict) and profile.get('connected') is True
+                for profile in (ext_caps.get('profiles') or [])
+            )
+            proto_avail = browser_caps.get('available')
+            if not connected or not ready or not browser_caps:
+                browser_ready = None
+            elif ext_connected or proto_avail is True:
+                browser_ready = True
+            elif proto_avail is False:
+                browser_ready = False
+            else:
+                browser_ready = None
+            native_caps = caps.get('native') if isinstance(caps.get('native'), dict) else {}
+            if not connected or not ready:
+                desktop_ready = None
+            elif access_mode == 'browser-only' or native_caps.get('available') is False:
+                desktop_ready = False
+            elif access_mode != 'full-computer':
+                desktop_ready = None
+            elif ready.get('ready') is True:
+                desktop_ready = True
+            elif any(isinstance(i, dict) and i.get('code') in {'native_setup_required', 'access_denied'} for i in issues):
+                desktop_ready = False
+            else:
+                desktop_ready = None
+            setup_hint = next(
+                (i['remedy'] for i in issues if isinstance(i, dict) and isinstance(i.get('remedy'), str) and i['remedy'].strip()),
+                None,
+            )
+            if (setup_hint is None
+                    and any(isinstance(i, dict) and i.get('code') in {'native_setup_required', 'native_readiness_unknown'} for i in issues)
+                    and isinstance(native_caps.get('wayland_remedy'), str) and native_caps['wayland_remedy'].strip()):
+                setup_hint = native_caps['wayland_remedy']
             devices.append({'id': row['id'], 'name': row['name'],
-                'state': ('offline' if row.get('connectionState') != 'ready' else 'ready' if ready.get('ready') is True else 'needs_setup'),
-                'accessMode': ready.get('device', {}).get('access_mode') or ready.get('capabilities', {}).get('access_mode'),
-                'setupRequired': bool(ready.get('issues')),
-                'canManage': row.get('connectionState') == 'ready',
-                'device': ready.get('device'), 'issues': ready.get('issues', [])})
+                'state': ('offline' if not connected else 'ready' if ready.get('ready') is True else 'needs_setup'),
+                'accessMode': access_mode,
+                'setupRequired': bool(issues),
+                'browserReady': browser_ready,
+                'desktopReady': desktop_ready,
+                'setupHint': setup_hint,
+                'canManage': connected,
+                'device': ready.get('device'), 'issues': issues})
         return {'sessionId': sid, 'devices': devices, 'selected': copy.deepcopy(self.selections.get(sid)),
                 'deterministicOnly': bool(sid in self.deterministic_only),
                 'activity': copy.deepcopy(self.activity.get(sid, {'state': 'idle', 'canInterrupt': False})),
@@ -702,6 +746,181 @@ class Computers:
             if not quiet:
                 raise
 
+    @staticmethod
+    def _configure_args_from_row(row, *, command=None):
+        """Build a full SmartToolManager.configure payload preserving every saved field."""
+        payload_args = {
+            'id': row['id'],
+            'name': row.get('name') or 'This device',
+            'transport': row.get('transport') or 'stdio',
+            'command': command if command is not None else (row.get('command') or ''),
+            'args': list(row.get('args') or []),
+            'env': copy.deepcopy(row.get('env') or {}),
+            'cwd': row.get('cwd'),
+            'headers': copy.deepcopy(row.get('headers') or {}),
+            'url': row.get('url'),
+            'auth': row.get('auth') or 'environment',
+            'installationId': row.get('installationId'),
+            'integration': row.get('integration'),
+        }
+        if isinstance(row.get('reachDevice'), str):
+            payload_args['reachDevice'] = row['reachDevice']
+            payload_args['reachLocal'] = row.get('reachLocal') is True
+        if row.get('ephemeral') is True:
+            payload_args['ephemeral'] = True
+        if row.get('autoConnect') is True:
+            payload_args['autoConnect'] = True
+        if row.get('oauth'):
+            payload_args['oauth'] = copy.deepcopy(row['oauth'])
+        return payload_args
+
+    async def _preflight_caller(self, executable):
+        """Verify a candidate local Reach caller can inspect the running local helper before migrating."""
+        try:
+            process = await asyncio.create_subprocess_exec(
+                executable, 'installation', 'inspect',
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                stdin=asyncio.subprocess.DEVNULL, limit=1_048_577,
+            )
+            try:
+                stdout, _ = await asyncio.wait_for(process.communicate(), 5)
+            except BaseException:
+                if process.returncode is None:
+                    try:
+                        process.terminate()
+                        await asyncio.wait_for(process.wait(), 2)
+                    except Exception:
+                        try:
+                            process.kill()
+                        except Exception:
+                            pass
+                raise
+            if process.returncode != 0:
+                return None
+            parsed = json.loads((stdout or b'{}').decode('utf-8', errors='replace'))
+            return parsed if isinstance(parsed, dict) and parsed.get('ready') is True else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _is_managed_local_caller_command(command: str, argv: list[str], prepared: str) -> bool:
+        """True only when command+argv match a standard managed Amplifier Reach caller (never a custom wrapper)."""
+        if not command:
+            return False
+        default_argv = (
+            argv == ['mcp']
+            or argv == ['--local', 'mcp']
+            or (len(argv) == 3 and argv[0] == '--device' and isinstance(argv[1], str) and bool(argv[1].strip()) and argv[2] == 'mcp')
+            or (len(argv) == 3 and argv[0] == '--state-dir' and isinstance(argv[1], str) and bool(argv[1].strip()) and argv[2] == 'mcp')
+        )
+        if not default_argv:
+            return False
+        cmd_path = Path(command).expanduser()
+        if cmd_path.name not in {'amplifier-reach', 'amplifier-reach.exe'}:
+            return False
+        try:
+            resolved = cmd_path.resolve()
+        except OSError:
+            return False
+        if resolved.name not in {'amplifier-reach', 'amplifier-reach.exe'}:
+            return False
+        managed_roots: list[Path] = []
+        try:
+            prep_resolved = Path(prepared).expanduser().resolve()
+            for ancestor in list(prep_resolved.parents)[:4]:
+                if ancestor.name in {'amplifier-reach', 'reach', 'cache', 'share'}:
+                    managed_roots.append(ancestor)
+        except OSError:
+            pass
+        home = Path.home()
+        managed_roots.extend([
+            home / '.local' / 'share' / 'amplifier-reach',
+            home / '.cache' / 'amplifier-reach',
+            Path(os.environ.get('XDG_DATA_HOME', str(home / '.local' / 'share'))) / 'amplifier-reach',
+        ])
+        # Only match the RESOLVED binary inside a managed Reach root (so an arbitrary non-symlink wrapper
+        # placed at ~/.local/bin/amplifier-reach is never overwritten, while a symlink into a managed Reach root IS).
+        for root in managed_roots:
+            try:
+                if resolved.is_relative_to(root.resolve()):
+                    return True
+            except OSError:
+                continue
+        return False
+
+    async def _refresh_stale_local_caller(self, row):
+        """Safely migrate a standard managed local Reach row to the current prepared caller with preflight and rollback."""
+        identity = row['id']
+        if (os.environ.get('AMPLIFIER_REACH_EXECUTABLE')
+                or row.get('reachLocal') is not True
+                or row.get('integration') != 'amplifier-reach'
+                or row.get('transport', 'stdio') != 'stdio'
+                or row.get('cwd') or row.get('env') or row.get('headers') or row.get('url')
+                or row.get('installationId') or row.get('ephemeral') or row.get('autoConnect')):
+            return False
+        if any(record['deviceId'] == identity for running in self.running.values() for record in running.values()):
+            return False
+        from .reach_delivery import prepared_caller
+        prepared = prepared_caller()
+        if not prepared or not Path(prepared).is_file():
+            return False
+        current = str(row.get('command') or '').strip()
+        argv = list(row.get('args') or [])
+        if not self._is_managed_local_caller_command(current, argv, prepared):
+            return False
+        try:
+            if Path(current).resolve() == Path(prepared).resolve():
+                return False
+        except OSError:
+            return False
+        # Preflight the replacement caller BEFORE disrupting a working connection.
+        if await self._preflight_caller(prepared) is None:
+            return False
+        # Revalidate after async preflight so concurrent edits or newly started work are never disrupted.
+        latest = self.manager._server(identity)
+        if not latest:
+            return False
+        if any(record['deviceId'] == identity for running in self.running.values() for record in running.values()):
+            return False
+        if (latest.get('reachLocal') is not True
+                or latest.get('integration') != 'amplifier-reach'
+                or latest.get('transport', 'stdio') != 'stdio'
+                or latest.get('cwd') or latest.get('env') or latest.get('headers') or latest.get('url')
+                or latest.get('installationId') or latest.get('ephemeral') or latest.get('autoConnect')
+                or str(latest.get('command') or '').strip() != current
+                or list(latest.get('args') or []) != argv):
+            return False
+        previous_args = self._configure_args_from_row(latest)
+        updated_args = self._configure_args_from_row(latest, command=prepared)
+        was_connected = latest.get('connectionState') == 'ready'
+        previous_readiness = copy.deepcopy(self.readiness.get(identity))
+        if was_connected:
+            try:
+                await asyncio.wait_for(self.manager.disconnect(identity), 10)
+            except Exception:
+                return False
+        self.readiness.pop(identity, None)
+        try:
+            await self.manager.configure(updated_args)
+            await asyncio.wait_for(self.manager.connect(identity), 15)
+        except Exception:
+            # Roll back cleanly to the prior caller configuration and connection state.
+            self.readiness.pop(identity, None)
+            try:
+                await self.manager.configure(previous_args)
+                if was_connected:
+                    await asyncio.wait_for(self.manager.connect(identity), 15)
+                    if previous_readiness is not None:
+                        self.readiness[identity] = previous_readiness
+            except Exception:
+                pass
+            return False
+        try:
+            await asyncio.wait_for(self.probe_readiness(identity, passive=True), 5)
+        except Exception:
+            pass
+        return True
+
     async def reconnect_running_local(self):
         """Quietly reattach or once adopt an already-running local Reach helper on startup.
 
@@ -718,7 +937,11 @@ class Computers:
         if local_rows and marker is not None and not marker.exists():
             self._mark_local_observed(quiet=True)
         adopt_local = not local_rows and bool(self.executable()) and not (marker and marker.exists())
-        if not disconnected and not adopt_local:
+        has_managed_local = any(
+            row.get('reachLocal') is True and row.get('integration') == 'amplifier-reach'
+            for row in local_rows
+        )
+        if not disconnected and not adopt_local and not has_managed_local:
             return
         try:
             local = await asyncio.wait_for(self.cli('installation', 'inspect'), 5)
@@ -726,8 +949,14 @@ class Computers:
             return
         if not isinstance(local, dict) or local.get('ready') is not True:
             return
+        migrated_ids = set()
+        for row in local_rows:
+            if await self._refresh_stale_local_caller(row):
+                migrated_ids.add(row['id'])
         for row in disconnected:
             identity = row['id']
+            if identity in migrated_ids:
+                continue
             try:
                 await asyncio.wait_for(self.manager.connect(identity), 15)
                 await asyncio.wait_for(self.probe_readiness(identity, passive=True), 5)
