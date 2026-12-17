@@ -119,11 +119,21 @@ class Management:
         enabled = [row for row in rows if row.get('enabled', True) and row['id'] in chat_ids]
         return rows, enabled
 
+    def _advance_roster_generation(self, scope):
+        gens = getattr(self, '_warm_generations', None)
+        if gens is None:
+            gens = {}
+            self._warm_generations = gens
+        gen = gens.get(scope, 0) + 1
+        gens[scope] = gen
+        return gen
+
     def catalog_roster(self, manager, workspace):
         """Connection references only; model bodies have one service owner."""
         with manager.read_snapshot(workspace):
             rows, enabled = self._read_catalog_roster(manager, workspace)
         scope = (workspace, bool(manager.global_only))
+        self._advance_roster_generation(scope)
         self.catalog_rosters[scope] = {row['sharedCatalogKey'] for row in enabled}
         return rows, enabled
 
@@ -338,6 +348,8 @@ class Management:
         from contextlib import nullcontext
         from .provider_catalog import model_key
         from .conversation_models import publish_catalogs
+        scope = (workspace, bool(manager.global_only))
+        generation = self._advance_roster_generation(scope)
         def _inspect():
             # Keep roster AND all per-provider revision lookups inside one
             # config snapshot, off the event loop, so load_config / SQLite /
@@ -348,10 +360,11 @@ class Management:
                 revisions = [(row, manager.catalog_revision({'id': row['id']}, workspace)) for row in enabled]
             return rows, enabled, revisions
         rows, enabled, revisions = await asyncio.to_thread(_inspect)
-        scope = (workspace, bool(manager.global_only))
-        self.catalog_rosters[scope] = {row['sharedCatalogKey'] for row in enabled}
         entries, pending = {}, []
         async with self.service.lock:
+            if getattr(self, '_warm_generations', {}).get(scope) != generation:
+                return  # Superseded by a newer inspection or explicit roster read for this scope.
+            self.catalog_rosters[scope] = {row['sharedCatalogKey'] for row in enabled}
             # The shared cache is read here, just before publication, and only
             # from memory. A copy made before the wait for the lock would
             # replace a list that another owner published during the wait, and

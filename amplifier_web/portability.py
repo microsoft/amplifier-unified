@@ -410,11 +410,12 @@ class Portability:
                 raise ValueError('The destination provider must use installed code or an independent destination-owned source')
         probe_directory = self.node.directory / 'probe'
         probe_directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        probe_env = {**os.environ, 'AMPLIFIER_WEB_HOME': str(self.app.data_dir)}
         from .runtime import probe_command
         command = await asyncio.to_thread(probe_command, Path(__file__).with_name('portability_probe.py'))
         process = await asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, cwd=probe_directory,
-            env={**os.environ, 'AMPLIFIER_WEB_HOME': str(self.app.data_dir)}, start_new_session=True)
+            env=probe_env, start_new_session=True)
         try:
             # The admitted policy owns any explicit provider deadline. An outer
             # wall-clock default must not interrupt a healthy no-deadline probe.

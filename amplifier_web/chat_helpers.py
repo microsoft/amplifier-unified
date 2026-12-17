@@ -341,11 +341,9 @@ def configure(manager, args, workspace=None):
     if scope != 'global':
         raise ValueError('Chat helpers use app-global Settings.')
     ws = str(workspace or manager.home)
-    snapshot = getattr(manager, '_config_snapshot', None)
 
     def mutate(settings):
-        manager._config_snapshot = None
-        try:
+        with manager.suspend_snapshot():
             with manager.read_snapshot(ws):
                 if 'expectedRevision' in args and args['expectedRevision'] is not None:
                     if args['expectedRevision'] != describe(manager, ws)['revision']:
@@ -408,18 +406,14 @@ def configure(manager, args, workspace=None):
                         updated['model'] = None
 
                 settings['chat_helpers'] = updated
-        finally:
-            manager._config_snapshot = None
 
-    try:
+    with manager.suspend_snapshot():
         manager.store.update(ws, 'global', mutate)
         with manager.read_snapshot(ws):
             return {
                 'chatHelpers': describe(manager, ws),
                 'providers': _provider_inventory(manager, ws),
             }
-    finally:
-        manager._config_snapshot = snapshot
 
 
 def _row_text(row):

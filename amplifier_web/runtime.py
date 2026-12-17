@@ -632,10 +632,10 @@ class RuntimeManager:
             self._consumer_runtime_lock = lock
         loader = consumer_runtime.load_runtime
         with lock:
-            key = (str(folder), checksum, _file_signature(folder / 'bundle.json'), qualification, id(loader))
+            key = (str(folder), checksum, _file_signature(folder / 'bundle.json'), qualification)
             cached = getattr(self, '_consumer_runtime_cache', None)
-            if cached is None or cached[0] != key:
-                cached = (key, loader(folder, expected_sha256=checksum))
+            if cached is None or cached[0] != key or cached[2] is not loader:
+                cached = (key, loader(folder, expected_sha256=checksum), loader)
                 self._consumer_runtime_cache = cached
             return cached[1]
 
@@ -3127,5 +3127,8 @@ def probe_command(script: Path | str, *, home=None, release=_CURRENT_GENERATION)
         if _PROBE_RUNTIME_MANAGER is None:
             _PROBE_RUNTIME_MANAGER = RuntimeManager()
         manager = _PROBE_RUNTIME_MANAGER
-    prefix = manager._command(release, home=home)[:-1]
+    if release is _CURRENT_GENERATION and home is None:
+        prefix = manager._command()[:-1]
+    else:
+        prefix = manager._command(release, home=home)[:-1]
     return [*prefix, str(script)]

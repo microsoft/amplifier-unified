@@ -8,6 +8,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
+import threading
 
 
 from ..deployment import write_private as _write_private
@@ -23,6 +24,7 @@ PRECONFIGURED_BUNDLES = {
     "work-amp-dev": "git+https://github.com/microsoft/amplifier-bundle-work@main#subdirectory=bundles/work-amp-dev.md",
 }
 _KEY_FILE_VALUES = {}
+_KEY_ENV_LOCK = threading.RLock()
 _KNOWN_PROVIDER_SOURCES = json.loads((Path(__file__).parents[1] / 'provider_sources.json').read_text())
 
 
@@ -188,18 +190,19 @@ def _read_keys(path):
 
 def _load_keys(path):
     """Load keys.env from the caller's declared shared home, never create it."""
-    values = _read_keys(path)
-    # Keep explicitly supplied process environment authoritative, while values
-    # this loader previously installed are refreshed (or removed) on remount.
-    for name, previous in tuple(_KEY_FILE_VALUES.items()):
-        if name not in values and os.environ.get(name) == previous:
-            os.environ.pop(name, None)
-            _KEY_FILE_VALUES.pop(name, None)
-    for name, value in values.items():
-        previous = _KEY_FILE_VALUES.get(name)
-        if name not in os.environ or (previous is not None and os.environ.get(name) == previous):
-            os.environ[name] = value
-            _KEY_FILE_VALUES[name] = value
+    with _KEY_ENV_LOCK:
+        values = _read_keys(path)
+        # Keep explicitly supplied process environment authoritative, while values
+        # this loader previously installed are refreshed (or removed) on remount.
+        for name, previous in tuple(_KEY_FILE_VALUES.items()):
+            if name not in values and os.environ.get(name) == previous:
+                os.environ.pop(name, None)
+                _KEY_FILE_VALUES.pop(name, None)
+        for name, value in values.items():
+            previous = _KEY_FILE_VALUES.get(name)
+            if name not in os.environ or (previous is not None and os.environ.get(name) == previous):
+                os.environ[name] = value
+                _KEY_FILE_VALUES[name] = value
 
 
 def validate_key_environment(values):
