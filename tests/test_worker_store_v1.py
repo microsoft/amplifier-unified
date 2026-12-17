@@ -175,6 +175,17 @@ def test_cold_workers_browser_overlay_and_json_export_parity(tmp_path: Path, sql
         partial_sql = work_diagnostics.export_session(app, cold_drop)
         assert partial_sql["exportAvailability"]["status"] == "partial"
         assert "workers" in partial_sql["exportAvailability"]["unavailableFields"]
+
+        # StatusEmitter._project also degrades cleanly when session_worker_rows is unreadable.
+        from amplifier_web.status_emitter import StatusEmitter
+        submitted = []
+        emitter = StatusEmitter(app, tmp_path / "status")
+        emitter.publisher.submit = lambda sid, payload: (submitted.append((sid, payload)) or True)
+        app._state["selectedSessionId"] = sid_drop
+        app._state["sessions"] = [cold_drop]
+        emitter._project({sid_drop})
+        assert submitted and submitted[0][0] == sid_drop
+        assert submitted[0][1]["now"]["workers"] == []
     finally:
         app.db.close()
 
