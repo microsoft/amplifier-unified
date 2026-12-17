@@ -31,8 +31,8 @@ try{
  // folded here; the OFF layout is exercised below after turning the
  // preference off explicitly.
  // Playwright's expect() takes an optional failure message as its second
- // argument (expect(actual, message)); toBe()'s second argument is options,
- // which a bare string would corrupt.
+ // argument (expect(actual, message)); toHaveCount()'s second argument is
+ // options, where a bare string is silently ignored.
  await expect(page.locator('[data-interim-group]'),'earlier updates are collapsed by default').toHaveCount(1);
  const saved=await page.evaluate(()=>window.amplifier.getState().sessions.find(s=>s.id===window.amplifier.getState().selectedSessionId));
  const progress=saved.messages.find(m=>m.text==='Checking the first detail.');
