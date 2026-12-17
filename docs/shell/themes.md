@@ -56,7 +56,7 @@ stored or reported profile value. This does not rewrite either palette/package.
 The complete baseline is Amplifier, system scheme, balanced layout (Canvas to the
 right), comfortable density, decorations on, standard execution and interface
 detail, `executionVisibility: {}` (all three scopes visible), all ten metrics,
-conversation status off, `workStartView: appearance`, interim replies expanded,
+conversation status off, `workStartView: appearance`, interim replies collapsed,
 Plan inline in chat and no accent override. These are new baseline choices, not
 preservation or reconstruction of old independent preferences.
 
@@ -72,7 +72,7 @@ preservation or reconstruction of old independent preferences.
   Empty selects none. Missing accounting remains unavailable, never invented.
 - `conversationStatus`: boolean. Hidden totals do not initiate accounting reads.
 - `workStartView`: `appearance`, `focus`, `brief`, `studio`.
-- `collapseInterimReplies`: boolean.
+- `collapseInterimReplies`: boolean; defaults to on (missing means collapsed).
 - `planPlacement`: `inline` (in chat) or `overview` (Chat overview only).
   `composer` (the host's serialized default) and `active` remain accepted for
   retained profiles and render inline; existing saved values are not rewritten.

@@ -30,7 +30,9 @@ try{
  // The shipped default collapses earlier updates, so the rows are already
  // folded here; the OFF layout is exercised below after turning the
  // preference off explicitly.
- await expect(page.locator('[data-interim-group]')).toHaveCount(1,'earlier updates are collapsed by default');
+ // Playwright's expect() treats a second argument as locator options, not a
+ // failure message, so attach the description as the locator's own name.
+ await expect(page.locator('[data-interim-group]'),'earlier updates are collapsed by default').toHaveCount(1);
  const saved=await page.evaluate(()=>window.amplifier.getState().sessions.find(s=>s.id===window.amplifier.getState().selectedSessionId));
  const progress=saved.messages.find(m=>m.text==='Checking the first detail.');
  const exportText=()=>page.evaluate(async id=>{const r=await window.amplifier.dispatch('session.export',{id,format:'markdown',destination:'none'});return (await (await fetch(r.result.url)).json()).content},started.alpha);
@@ -49,7 +51,7 @@ try{
  // first assert the shipped default and then turn it off explicitly.
  await expect(toggle).toBeChecked();await toggle.uncheck();
  await expect(toggle).not.toBeChecked();
- await expect(page.locator('[data-interim-group]')).toHaveCount(0,'OFF is the existing layout');
+ await expect(page.locator('[data-interim-group]'),'OFF is the existing layout').toHaveCount(0);
  await toggle.check();
  await expect(toggle).toBeChecked();await page.getByRole('button',{name:'Close panel',exact:true}).click();
  const group=page.locator('[data-interim-group]'),header=group.locator('button.a-execution-turn-line').first();
@@ -96,15 +98,43 @@ try{
  // regrouping is deliberately deferred. Resume following before asserting.
  await resumeFollowing();
  await expect(header).toHaveAttribute('aria-expanded','false');
- // Another browser has its own presentation choice. The server's effective
- // default reaches it, so it renders folded too; expand before asserting.
+ // Two-client isolation: the second browser has its own presentation choice.
+ // It shares the account (same cookie), so it starts with the saved ON value
+ // and renders folded; it then stores OFF explicitly and renders unfolded --
+ // while the first browser still folds -- and stays unfolded across a reload.
  otherBrowser=await chromium.launch(launchOptions);
  const other=await otherBrowser.newContext({extraHTTPHeaders:headers});
  await other.addCookies([{name:'amplifier_unified_session',value:started.cookie,url:base,httpOnly:true,sameSite:'Strict'}]);
  const second=await other.newPage();await second.goto(base);await showFixtureConversation(second);
- await expect(second.locator('[data-interim-group]').first()).toBeVisible();
- await second.locator('[data-interim-group] button.a-execution-turn-line').first().click();
+ await expect(second.locator('[data-interim-group]').first(),'second client starts on the shared ON value').toBeVisible();
+ await openSettingsPage(second,'appearance');
+ const otherProfile=second.getByRole('button',{name:'This browser',exact:true});
+ if(await otherProfile.getAttribute('aria-pressed')!=='true')await otherProfile.click();
+ await expect(otherProfile).toHaveAttribute('aria-pressed','true');
+ // Scope switches are asynchronous: wait for the save to settle before editing.
+ await expect(otherProfile).toBeEnabled();
+ const otherAdvanced=second.locator('.a-appearance-more');
+ if(!await otherAdvanced.evaluate(node=>node.open))await otherAdvanced.locator(':scope > summary').click();
+ const otherToggle=second.getByRole('checkbox',{name:'Collapse earlier updates',exact:true});
+ // Nothing of its own is stored yet: the control falls back to the shared
+ // effective value, so it shows checked before any browser-local save.
+ await expect(otherToggle).toBeChecked();
+ await expect(otherToggle).toBeEnabled();
+ await otherToggle.uncheck();
+ await expect(otherToggle).not.toBeChecked();
+ // Toggling is fire-and-forget: poll until the browser profile actually stores OFF.
+ await expect.poll(async()=>{
+  const values=await second.evaluate(async()=>(await window.amplifier.dispatch('appearance.preferences.read',{})).result.local.values);
+  return values.collapseInterimReplies;
+ },{message:'second browser stored its own OFF value',timeout:10000}).toBe(false);
+ await second.getByRole('button',{name:'Close panel',exact:true}).click();
+ await expect(second.locator('[data-interim-group]')).toHaveCount(0,'second browser renders unfolded');
+ await second.reload();await showFixtureConversation(second);
+ await expect(second.locator('[data-interim-group]')).toHaveCount(0,'second browser stays unfolded across reload');
  await expect(second.getByText('Checking the first detail.',{exact:true})).toBeVisible();
+ // Meanwhile the first browser's saved ON value is unaffected.
+ await expect(group).toHaveCount(1);
+ await expect(header).toHaveAttribute('aria-expanded','false');
  await otherBrowser.close();otherBrowser=null;
  // Exact host-observed tools stay interleaved with prose/model rows after the
  // saved-view transform. Full service recreation is covered by the HTTP test.
@@ -292,6 +322,7 @@ try{
  await page.keyboard.press('Tab');await expect(group).toHaveCount(0);
  await page.getByRole('textbox',{name:'Message Amplifier'}).focus();
  await resumeAfterFocus();
+ await expect(group).toHaveCount(1); // the folded group must reappear once following resumes
  // Actual retained media is visible once, outside collapsed prose and in order when opened.
  await control({op:'interim-media'});
  await expect(page.getByText('Retained interim animation',{exact:true})).toBeVisible();
