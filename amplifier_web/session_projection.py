@@ -478,12 +478,6 @@ def persist(home, state, cache, *, session_ids=None, by_id=None, references=None
                 except (ValueError, TypeError):
                     db.execute('ROLLBACK TO SAVEPOINT worker_stage')
                     db.execute('RELEASE SAVEPOINT worker_stage')
-        # Strip ephemeral live streaming fields before persisting view.json /
-        # state_records — streaming_preview owns crash-recovery previews so
-        # streaming deltas never dirty or rewrite multi-MB session blobs.
-        from .streaming_preview import STREAMING_FIELDS
-        for key in STREAMING_FIELDS:
-            value.pop(key, None)
         # The compatible view and immutable resource represent the same value.
         # Encode once in the existing resource format, including exact Unicode.
         text = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))

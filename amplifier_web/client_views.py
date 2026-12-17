@@ -618,6 +618,26 @@ class ClientViews:
             self.acknowledge(written)
         return written
 
+    def has_unsaved_changes(self):
+        """True only if any dirty client record actually differs from its saved JSON.
+
+        Prunes false-dirty entries triggered by read-only ClientState.__getitem__
+        access so bound web clients stay eligible for zero-write streaming ticks.
+        """
+        if not self.dirty:
+            return False
+        for identity in list(self.dirty):
+            record = self.records.get(identity)
+            if record is None:
+                self.dirty.discard(identity)
+                continue
+            saved = self.saved.get(identity)
+            if saved is not None and json.dumps(record) == saved:
+                self.dirty.discard(identity)
+                continue
+            return True
+        return False
+
     def acknowledge(self, written):
         self.saved.update(written)
         self.dirty.difference_update(written)

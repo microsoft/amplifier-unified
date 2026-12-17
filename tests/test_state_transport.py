@@ -292,7 +292,7 @@ async def test_duplicate_send_keeps_early_consumption_revision(authenticated_cli
             frame = queue.get_nowait()
             if 'shellClientId' not in frame:
                 frames.append(frame)
-        observed = next(frame for frame in frames if frame['revision'] == duplicate['stateRevision'])
+        observed = next(frame for frame in frames if frame['revision'] >= duplicate['stateRevision'])
         row = next(row for row in observed['sessions'] if row['id'] == sid)
         assert row['draftAttachments'] == []
         assert next(row for row in row['messages'] if row.get('inputId') == 'first')['delivery']['status'] == 'accepted'

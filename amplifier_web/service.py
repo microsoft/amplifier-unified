@@ -1166,15 +1166,17 @@ class AppService:
         admitted_ids.intersection_update(admitted_index)
         forgotten = set(getattr(self, '_forgotten_session_ids', ()))
         deleted_ids = self._deleted_session_ids | forgotten
+        self._last_save_was_stream_only = False
         # Stream-only fast path: when ONLY ephemeral streaming deltas changed
-        # since the last durable commit (no dirty clients, globals, deletions,
-        # or unprojected sessions), write ONLY streaming_preview + revision
-        # without re-serializing session blobs or rewriting view.json.
+        # since the last durable commit (no real unsaved client changes,
+        # globals, pending deletions, or unprojected sessions), write ONLY
+        # streaming_preview + revision without re-serializing session blobs
+        # or rewriting view.json.
         stream_only = (
             bool(getattr(self, '_publish_stream_only', False))
             and narrow
-            and not self.clients.dirty
-            and not deleted_ids
+            and not self.clients.has_unsaved_changes()
+            and not self._has_pending_deletions()
             and not global_keys
             and bool(admitted_ids)
             and all(sid in self._session_projection_refs for sid in admitted_ids)
@@ -1192,6 +1194,7 @@ class AppService:
                 self._client_snapshots.clear()
                 self._client_snapshot_preferences = {}
                 raise
+            self._last_save_was_stream_only = True
             self.stream_buffers.mark_checkpointed(admitted_ids)
             self._saved_revision = self._state['revision']
             self._saved_detail_facts.update(facts)
@@ -1459,7 +1462,7 @@ class AppService:
             task.cancel()
             self._progress_publish_task = None
         authority = getattr(self, 'configuration_authority', None)
-        if authority is not None and not stream_only:
+        if authority is not None:
             for owner in self.state['sessions']:
                 if session_ids is None or owner['id'] in session_ids:
                     authority.reconcile(owner)
@@ -1579,7 +1582,9 @@ class AppService:
             self._progress_stream_only = False
             self._progress_global_keys = set()
         self._progress_publish_error = None
-        if stream_only:
+        if getattr(self, 'event_log_view', None) is not None:
+            self.event_log_view.flush_work_notifications()
+        if getattr(self, '_last_save_was_stream_only', False):
             return
         # Only after the publication committed and its snapshots were handed
         # out. Dirty/error retries remain hot; retirement itself emits no work.
@@ -1589,8 +1594,6 @@ class AppService:
             # Publication already committed. Optional cold retirement failure
             # cannot turn its successful durable command into a failed receipt.
             logging.getLogger(__name__).warning('Cold display retirement deferred; resident data kept.', exc_info=True)
-        if getattr(self, 'event_log_view', None) is not None:
-            self.event_log_view.flush_work_notifications()
         from .history_residency import retire
         try:
             retire(self)
@@ -1673,20 +1676,33 @@ class AppService:
         else:
             self._publish_changes(globals={'smartTools','canvas','canvasArtifacts','view','events','deviceCommands'})
 
+    def _has_pending_deletions(self):
+        """True only when unpersisted deletions or forgotten sessions remain."""
+        if getattr(self, '_forgotten_session_ids', None):
+            return True
+        refs = getattr(self, '_session_projection_refs', None)
+        if not refs:
+            return False
+        return any(sid in refs for sid in getattr(self, '_deleted_session_ids', ()))
+
     async def _flush_progress(self):
         try:
             # A newly observed stream may shorten its own wait without forcing
             # unrelated background sessions to serialize early.
+            iterations = 0
             while True:
                 while True:
                     remaining = self._progress_publish_due - asyncio.get_running_loop().time()
                     if remaining <= 0:
+                        if iterations > 0:
+                            await asyncio.sleep(0)
                         break
                     try:
                         await asyncio.wait_for(self._progress_publish_wake.wait(), remaining)
                         self._progress_publish_wake.clear()
                     except asyncio.TimeoutError:
                         break
+                iterations += 1
                 async with self.lock:
                     if not self._progress_dirty or self.closed:
                         break
@@ -1722,21 +1738,24 @@ class AppService:
         # Pure stream-only ticks between 2.0 s crash-recovery checkpoints emit
         # ephemeral live updates into subscribers' latest-only 'stream' slot
         # with ZERO SQLite writes, ZERO fsyncs, and ZERO view.json rewrites.
-        # _progress_dirty stays True with the next checkpoint deadline so any
-        # CAS command, get_state, SSE connect, or close() flushes immediately.
+        # _progress_dirty stays True with a strictly future checkpoint deadline
+        # so any CAS command, get_state, SSE connect, or close() flushes now.
         if (getattr(self, '_progress_stream_only', False)
-                and not self.clients.dirty
-                and not getattr(self, '_deleted_session_ids', set())
-                and not getattr(self, '_forgotten_session_ids', set())
+                and not self.clients.has_unsaved_changes()
+                and not self._has_pending_deletions()
                 and not getattr(getattr(self, 'handoffs', None), 'changed_sources', ())
                 and all(sid in self._session_projection_refs for sid in due_now)):
             mono_now = time.monotonic()
             need_cp = {sid for sid in due_now if self.stream_buffers.needs_checkpoint(sid, now=mono_now)}
-            ephemeral_only = due_now - need_cp
-            if ephemeral_only and not need_cp:
+            already_cp = {sid for sid in due_now if sid not in need_cp and not self.stream_buffers.is_dirty(sid)}
+            ephemeral_only = due_now - need_cp - already_cp
+            if ephemeral_only and not need_cp and not already_cp:
                 self._emit_ephemeral_stream(ephemeral_only)
                 for sid in ephemeral_only:
-                    due_map[sid] = self.stream_buffers.next_checkpoint_due(sid, loop_now=now, mono_now=mono_now)
+                    due_map[sid] = max(
+                        now + 0.05,
+                        self.stream_buffers.next_checkpoint_due(sid, loop_now=now, mono_now=mono_now),
+                    )
                 self._progress_publish_due = min(due_map.values())
                 return
         if due_now >= scope:
@@ -6110,6 +6129,7 @@ class AppService:
             except AppError:
                 return
             from .runtime_event_batches import receipt, terminal
+            settled_stream_switch = False
             if receipt(kind, payload):
                 changed = self._apply_runtime_receipt(session, kind, payload)
                 if changed is not None:
@@ -6498,6 +6518,7 @@ class AppService:
                 if session.get("streamingInputId") and input_id and session["streamingInputId"] != input_id:
                     settle_stream(session)
                     self.stream_buffers.clear(session["id"])
+                    settled_stream_switch = True
                 chunk = payload.get("text", payload.get("delta", ""))
                 self.stream_buffers.append(session, chunk, input_id=input_id)
             elif kind == "worker.updated":
@@ -6623,7 +6644,7 @@ class AppService:
             if progress:
                 self._publish_progress(session_ids={session['id']},
                                        detail_only=kind in {'assistant.delta', 'execution.event'}, record_only=True,
-                                       stream=kind == 'assistant.delta')
+                                       stream=kind == 'assistant.delta' and not settled_stream_switch)
             elif kind == 'execution.event':
                 # Terminal call evidence must commit immediately, but changes
                 # only this session. Reuse the catalog when the save guard

@@ -842,6 +842,8 @@ class ExternalConversations:
             assistant_message = None
             if session.get('streaming'):
                 extra = {'stopReason': stop_reason} if notice else {}
+                if session.get('streamingId'):
+                    extra['streamId'] = session['streamingId']
                 assistant_message = self.service._message(session, 'assistant', session['streaming'], inputId=turn.input_id,
                                       source='external', agentId=binding['id'], agentLabel=binding['label'], **extra)
             elif notice:

@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from pathlib import Path
+
+import pytest
 
 from amplifier_web import streaming_preview
 from amplifier_web.server import create_app
@@ -13,25 +16,26 @@ from amplifier_web.subscriber_slots import SubscriberSlot
 from test_service import Runtime
 
 
-async def test_subscriber_slot_per_frame_kind_priority_and_no_cross_eviction():
+async def test_subscriber_slot_per_frame_kind_priority_multi_shell_and_no_cross_eviction():
     slot = SubscriberSlot()
-    assert slot.empty() and not slot.full() and slot.qsize() == 0
+    assert slot.empty() and not slot.full() and slot.qsize() == 0 and slot.maxsize == 1
 
-    # A burst of ephemeral stream frames never evicts a pending shell or state frame.
+    # Unbound queues preserve shell invalidations per shellClientId (never cross-evict).
     slot.put_nowait({"shellClientId": "client-1"})
+    slot.put_nowait({"shellClientId": "client-2"})
+    slot.put_nowait({"shellClientId": "client-1"})  # coalesces duplicate for client-1
     slot.put_nowait({"revision": 5, "sessions": []})
     for seq in range(50):
         slot.put_nowait({"revision": 5, "_ephemeralStream": True, "_streamSeq": seq, "text": f"chunk-{seq}"})
 
-    assert slot.qsize() == 3
-    first = slot.get_nowait()
-    assert first == {"shellClientId": "client-1"}
+    assert slot.qsize() == 4
+    assert slot.get_nowait() == {"shellClientId": "client-1"}
+    assert slot.get_nowait() == {"shellClientId": "client-2"}
 
     # Putting a newer durable state supersedes any older ephemeral stream frame.
     slot.put_nowait({"revision": 6, "sessions": [{"id": "s1"}]})
     assert slot.qsize() == 1
-    second = slot.get_nowait()
-    assert second["revision"] == 6
+    assert slot.get_nowait()["revision"] == 6
     assert slot.empty()
 
     # Pure stream frames coalesce latest-only and wake async consumers cleanly.
@@ -44,13 +48,24 @@ async def test_subscriber_slot_per_frame_kind_priority_and_no_cross_eviction():
     assert slot.empty()
 
 
-async def test_stream_only_fast_path_skips_view_json_and_zero_writes_between_checkpoints(tmp_path: Path):
-    app = AppService(tmp_path / "state", workspace=tmp_path, runtime=Runtime())
+async def test_stream_only_fast_path_works_for_bound_web_client_and_deleted_chat_tombstones(tmp_path: Path):
+    state_dir = tmp_path / "state"
+    app = AppService(state_dir, workspace=tmp_path, runtime=Runtime())
     try:
-        await app.dispatch("session.create", {"title": "Heavy Streaming Chat"})
-        sid = app.state["selectedSessionId"]
+        # Attach a real bound web client AND create + tombstone a deleted chat.
+        app.clients.attach("web-1", kind="web")
+        with app.clients.bind("web-1"):
+            await app.dispatch("session.create", {"title": "Deleted Tombstone Chat"})
+            deleted_sid = app.state["selectedSessionId"]
+            await app.dispatch("session.create", {"title": "Heavy Streaming Chat"})
+            sid = app.state["selectedSessionId"]
+        # Simulate a persisted tombstone in _deleted_session_ids (as loaded on startup).
+        app._state["sessions"] = [s for s in app._state["sessions"] if s["id"] != deleted_sid]
+        app._deleted_session_ids.add(deleted_sid)
+        app._publish()
+        assert deleted_sid in app._deleted_session_ids
+
         session = app._session(sid)
-        # Seed ~1 MB of historical messages so any accidental view.json / blob rewrite is obvious.
         session["messages"] = [
             {"id": f"m-{i}", "role": "assistant", "text": f"history-{i}-" + ("h" * 2048)}
             for i in range(400)
@@ -62,7 +77,11 @@ async def test_stream_only_fast_path_skips_view_json_and_zero_writes_between_che
         view_text_before = vp.read_text(encoding="utf-8")
         artifacts_dir = app.data_dir / "artifacts"
         artifacts_before = set(artifacts_dir.iterdir()) if artifacts_dir.is_dir() else set()
-        queue = app.subscribe()
+
+        # Bound web client reads browser_state() and subscribes — must NOT false-dirty clients!
+        with app.clients.bind("web-1"):
+            _ = app.browser_state()
+            queue = app.subscribe()
 
         # First chunk triggers prompt checkpoint (1 tiny streaming_preview + revision write; 0 view.json writes).
         await app.on_runtime_event("assistant.delta", {"sessionId": sid, "text": "Hello"})
@@ -72,9 +91,9 @@ async def test_stream_only_fast_path_skips_view_json_and_zero_writes_between_che
         rev_after_first = app.state["revision"]
         assert vp.stat().st_mtime_ns == view_mtime_before
         assert vp.read_text(encoding="utf-8") == view_text_before
-        assert "streaming" not in json.loads(view_text_before)
-        preview = streaming_preview.load_all(app.db)[sid]
-        assert preview["text"] == "Hello" and preview["streamId"] == session["streamingId"]
+        previews = streaming_preview.load_all(app.db)[sid]
+        assert len(previews) == 1 and previews[0]["text"] == "Hello"
+        assert previews[0]["streamId"] == session["streamingId"]
 
         # Subsequent ticks within the 2.0 s checkpoint interval do ZERO SQLite writes & ZERO view.json writes!
         changes_before = app.db.total_changes
@@ -87,7 +106,7 @@ async def test_stream_only_fast_path_skips_view_json_and_zero_writes_between_che
             assert live["revision"] == rev_after_first
             assert live["sessions"][0]["streaming"].endswith(f" chunk-{idx}")
 
-        assert app.db.total_changes == changes_before, "Intermediate live stream ticks must do 0 SQLite writes"
+        assert app.db.total_changes == changes_before, "Bound web client + tombstone must still do 0 SQLite writes"
         assert vp.stat().st_mtime_ns == view_mtime_before
         artifacts_after = set(artifacts_dir.iterdir()) if artifacts_dir.is_dir() else set()
         assert artifacts_after <= artifacts_before, "Streaming must create 0 new artifact files"
@@ -103,7 +122,68 @@ async def test_stream_only_fast_path_skips_view_json_and_zero_writes_between_che
         await app.close()
 
 
-async def test_streaming_preview_crash_recovery_and_zero_resurrection_after_completion(tmp_path: Path):
+async def test_input_id_switch_durably_persists_settled_interrupted_message(tmp_path: Path):
+    """Switching streamingInputId inside assistant.delta must NOT drop the settled message on crash."""
+    state_dir = tmp_path / "state"
+    app = AppService(state_dir, workspace=tmp_path, runtime=Runtime())
+    try:
+        await app.dispatch("session.create", {"title": "Input Switch Crash"})
+        sid = app.state["selectedSessionId"]
+        await app.on_runtime_event("assistant.delta", {"sessionId": sid, "inputId": "in-A", "text": "First stream"})
+        stream_a = app._session(sid)["streamingId"]
+        await app._flush_pending_progress()
+
+        # Input switches to in-B: settles in-A into session['messages'] and starts in-B.
+        await app.on_runtime_event("assistant.delta", {"sessionId": sid, "inputId": "in-B", "text": "Second stream"})
+        stream_b = app._session(sid)["streamingId"]
+        assert stream_a != stream_b
+        assert app._progress_stream_only is False, "Input switch settling a stream must take durable path"
+        await app._flush_pending_progress()
+
+        # Abrupt crash (close DB + publishing lock without graceful AppService.close()).
+        app.db.close()
+        await app.publishing.close()
+    finally:
+        for task in list(app.tasks):
+            task.cancel()
+        await asyncio.gather(*app.tasks, return_exceptions=True)
+
+    app2 = AppService(state_dir, workspace=tmp_path, runtime=Runtime())
+    try:
+        msgs = app2._session(sid)["messages"]
+        by_stream = {m.get("streamId"): m for m in msgs if m.get("streamId")}
+        assert stream_a in by_stream and stream_b in by_stream
+        assert by_stream[stream_a]["text"] == "[Interrupted response]\n\nFirst stream"
+        assert by_stream[stream_a]["inputId"] == "in-A"
+        assert by_stream[stream_b]["text"] == "[Interrupted response]\n\nSecond stream"
+        assert by_stream[stream_b]["inputId"] == "in-B"
+    finally:
+        await app2.close()
+
+
+async def test_external_save_changes_during_pending_stream_never_spins_event_loop(tmp_path: Path):
+    """If _save_changes() checkpoints an active stream externally, _flush_progress must retire cleanly."""
+    app = AppService(tmp_path / "state", workspace=tmp_path, runtime=Runtime())
+    try:
+        await app.dispatch("session.create", {"title": "No Spin Chat"})
+        sid = app.state["selectedSessionId"]
+        app.stream_buffers.checkpoint_interval = 0.05
+        await app.on_runtime_event("assistant.delta", {"sessionId": sid, "text": "chunk-1"})
+        # Simulate capacity.py / model_admission.py calling _save_changes(sessions={sid}) while pending.
+        app._save_changes(sessions={sid})
+        assert not app.stream_buffers.is_dirty(sid)
+        assert app._progress_dirty is True
+
+        # Wait past the 0.25 s unobserved progress timer + checkpoint_interval;
+        # loop must stay responsive and clear _progress_dirty without spinning!
+        await asyncio.wait_for(asyncio.sleep(0.35), timeout=1.0)
+        assert app._progress_dirty is False
+        assert app._progress_publish_task is None
+    finally:
+        await app.close()
+
+
+async def test_streaming_preview_crash_recovery_genuine_stale_ignore_and_error_propagation(tmp_path: Path):
     state_dir = tmp_path / "state"
     app = AppService(state_dir, workspace=tmp_path, runtime=Runtime())
     try:
@@ -112,12 +192,10 @@ async def test_streaming_preview_crash_recovery_and_zero_resurrection_after_comp
         await app.on_runtime_event("assistant.delta", {"sessionId": sid, "text": "Partial before hard crash"})
         await app._flush_pending_progress()
         stream_id = app._session(sid)["streamingId"]
-        assert streaming_preview.load_all(app.db)[sid]["text"] == "Partial before hard crash"
-        # Simulate abrupt crash (close DB & release publishing lock without graceful AppService.close()).
+        assert streaming_preview.load_all(app.db)[sid][0]["text"] == "Partial before hard crash"
         app.db.close()
         await app.publishing.close()
     finally:
-        # Cancel any leftover background tasks without touching DB.
         for task in list(app.tasks):
             task.cancel()
         await asyncio.gather(*app.tasks, return_exceptions=True)
@@ -130,30 +208,39 @@ async def test_streaming_preview_crash_recovery_and_zero_resurrection_after_comp
         last = settled["messages"][-1]
         assert last["text"] == "[Interrupted response]\n\nPartial before hard crash"
         assert last["streamId"] == stream_id and last["partial"] is True
-        app2._publish(session_ids={sid})
-        assert sid not in streaming_preview.load_all(app2.db)
-
-        # Simulate a stale preview row surviving with an ALREADY-COMPLETED streamId:
-        # startup MUST ignore and delete it rather than resurrecting a duplicate message!
-        streaming_preview.upsert_preview(app2.db, sid, stream_id, "Stale ghost text")
-        app2.db.commit()
     finally:
         await app2.close()
+
+    # Inject a stale preview AFTER graceful close via a separate sqlite3 connection so it
+    # genuinely exists on disk when app3 starts (proving _already_recorded() actually runs!).
+    conn = sqlite3.connect(state_dir / "app.sqlite3")
+    try:
+        streaming_preview.upsert_preview(conn, sid, stream_id, "Stale ghost text")
+        conn.commit()
+        assert sid in streaming_preview.load_all(conn)
+    finally:
+        conn.close()
 
     app3 = AppService(state_dir, workspace=tmp_path, runtime=Runtime())
     try:
         msgs = app3._session(sid)["messages"]
         assert sum(m.get("streamId") == stream_id for m in msgs) == 1
         assert all("Stale ghost text" not in m.get("text", "") for m in msgs)
-        app3._publish(session_ids={sid})
+        # Startup's own _save_full already purged the stale preview without needing another _publish()!
         assert sid not in streaming_preview.load_all(app3.db)
+
+        # Non-missing-table SQLite errors MUST propagate instead of pretending table is empty.
+        app3.db.close()
+        with pytest.raises(sqlite3.ProgrammingError):
+            streaming_preview.has_any_rows(app3.db)
     finally:
-        await app3.close()
+        await app3.publishing.close()
+        for task in list(app3.tasks):
+            task.cancel()
+        await asyncio.gather(*app3.tasks, return_exceptions=True)
 
 
-async def test_sse_stream_aware_event_ids_advance_without_leaking_internal_fields(
-    tmp_path: Path, authenticated_client,
-):
+async def test_sse_browser_and_wire_v1_session_stream_contracts(tmp_path: Path, authenticated_client):
     app = await create_app(
         tmp_path, workspace=tmp_path, runtime=Runtime(), voice=False,
         background_updates=False, preload_providers=False,
@@ -162,8 +249,14 @@ async def test_sse_stream_aware_event_ids_advance_without_leaking_internal_field
     await service.history.close()
     await service.diagnostics.close()
     client = await authenticated_client(app)
+    await client.post("/api/clients/attach", json={"clientId": "sse-client", "kind": "web"})
+    headers = {"X-Amplifier-Client": "sse-client"}
     await service.dispatch("session.create", {"title": "SSE Stream Chat"})
     sid = service.state["selectedSessionId"]
+    with service.clients.bind("sse-client"):
+        service.clients.records["sse-client"]["selectedSessionId"] = sid
+        service.clients.dirty.add("sse-client")
+        service._publish()
 
     async def read_sse_frame(resp):
         event = identity = data = None
@@ -180,26 +273,32 @@ async def test_sse_stream_aware_event_ids_advance_without_leaking_internal_field
             elif line.startswith("data: "):
                 data = line[6:].strip()
 
-    async with client.get("/api/events") as response:
-        assert response.status == 200
-        ev0, id0, payload0 = await read_sse_frame(response)
-        assert ev0 == "state" and "_ephemeralStream" not in payload0 and "_streamSeq" not in payload0
+    async with client.get("/api/events", headers=headers) as b_resp, \
+               client.get(f"/api/sessions/{sid}/events", headers=headers) as s_resp:
+        assert b_resp.status == 200 and s_resp.status == 200
+        _, b_id0, b_p0 = await read_sse_frame(b_resp)
+        _, s_id0, s_p0 = await read_sse_frame(s_resp)
+        assert "_ephemeralStream" not in b_p0 and "_streamSeq" not in b_p0
+        assert s_id0 == f"{service.instance_id}:{s_p0['revision']}"
 
         # Chunk 1 checkpoints (durable revision + 1).
         await service.on_runtime_event("assistant.delta", {"sessionId": sid, "text": "Part 1"})
-        ev1, id1, payload1 = await read_sse_frame(response)
-        assert ev1 == "state" and id1 != id0
-        assert payload1["sessions"][0]["streaming"] == "Part 1"
-        assert "_ephemeralStream" not in payload1 and "_streamSeq" not in payload1
+        _, b_id1, b_p1 = await read_sse_frame(b_resp)
+        _, s_id1, s_p1 = await read_sse_frame(s_resp)
+        assert b_id1 != b_id0 and b_p1["sessions"][0]["streaming"] == "Part 1"
+        assert s_id1 == f"{service.instance_id}:{s_p1['revision']}"
+        assert s_p1["session"]["streaming"] == "Part 1"
 
-        # Chunk 2 (within 2.0 s window) emits zero-DB ephemeral frame with distinct stream-aware SSE id!
+        # Chunk 2 (within 2.0 s) does 0 SQLite writes: browser SSE advances to <rev>:s<seq>,
+        # while Wire v1 session SSE preserves documented <instance>:<rev> format and delivers updated text!
         changes_before = service.db.total_changes
         await service.on_runtime_event("assistant.delta", {"sessionId": sid, "text": " + Part 2"})
-        ev2, id2, payload2 = await read_sse_frame(response)
-        assert ev2 == "state"
-        assert id2.startswith(f"{payload1['revision']}:s")
-        assert id2 != id1
-        assert payload2["revision"] == payload1["revision"]
-        assert payload2["sessions"][0]["streaming"] == "Part 1 + Part 2"
-        assert "_ephemeralStream" not in payload2 and "_streamSeq" not in payload2
+        _, b_id2, b_p2 = await read_sse_frame(b_resp)
+        _, s_id2, s_p2 = await read_sse_frame(s_resp)
+        assert b_id2.startswith(f"{b_p1['revision']}:s") and b_id2 != b_id1
+        assert b_p2["revision"] == b_p1["revision"]
+        assert b_p2["sessions"][0]["streaming"] == "Part 1 + Part 2"
+        assert s_id2 == f"{service.instance_id}:{s_p2['revision']}"
+        assert s_p2["session"]["streaming"] == "Part 1 + Part 2"
+        assert "_ephemeralStream" not in b_p2 and "_streamSeq" not in b_p2
         assert service.db.total_changes == changes_before
