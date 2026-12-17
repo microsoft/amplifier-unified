@@ -183,6 +183,11 @@ class WorkingExecution:
         want_v3 = execution_store.use_sqlite_execution()
         used_savepoint = False
         if want_v3 or reference.get('executionProjection') == 3:
+            # Ensure an enclosing outer transaction exists before SAVEPOINT so
+            # RELEASE SAVEPOINT never acts as an early top-level COMMIT before
+            # state_records.save() and service._save()'s own commit boundary.
+            if not self.db.in_transaction:
+                self.db.execute('BEGIN')
             self.db.execute('SAVEPOINT v3_stage')
             used_savepoint = True
         try:
@@ -446,13 +451,15 @@ def snapshot(session):
 
 def readonly(session):
     """Complete nonmutating consumer; ordinary mutable callers keep their form."""
-    from .cold_display import ColdRecord, MARKER, load
+    from .cold_display import ColdRecord, MARKER
     if isinstance(session, ColdRecord) and not dict.__contains__(session, 'execution'):
         owner = getattr(session, '_working_execution', None)
         if owner is not None:
             return owner.snapshot()
         reference = dict.get(session, MARKER, {}).get('execution')
-        return load(session.db, reference) if reference is not None else {}
+        if reference is None:
+            return {}
+        return _stored(session.db, reference, expected_generation=getattr(session, '_sqlite_generation', None))
     return session.get('execution', {})
 
 

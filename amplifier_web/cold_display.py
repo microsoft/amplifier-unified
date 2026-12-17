@@ -46,7 +46,8 @@ def detached(row):
         if exec_ref and exec_ref.get('executionProjection') == 3 and 'execution' not in value:
             from . import execution_store
             try:
-                gen = execution_store.current_generation(row.db, exec_ref)
+                existing_gen = getattr(row, '_sqlite_generation', None)
+                gen = existing_gen if existing_gen is not None else execution_store.current_generation(row.db, exec_ref)
                 result._sqlite_generation = gen
                 if owner is not None:
                     result._working_execution._expected_generation = gen

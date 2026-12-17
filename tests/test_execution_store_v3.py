@@ -268,6 +268,12 @@ def test_v3_rejects_tuple_embedded_resources_and_enforces_shared_window_budget_a
         snap = cold_snapshot(srow)
         det = detached(srow)
 
+        # Ownerless detached row and re-detached row must BOTH preserve the original
+        # generation fence and reject mixed-generation reads after commit.
+        ownerless = ColdRecord({"id": "sess-gen", MARKER: {"execution": sref}}, app.db)
+        det_ownerless = detached(ownerless)
+        det_nested = detached(det)
+
         updated_node0 = {**_make_node(0, "t-0", phase="completed"), "summary": "after-commit-0"}
         updated_node1 = {**_make_node(1, "t-0", phase="running"), "summary": "after-commit-1"}
         execution_store.replace_records(
@@ -280,6 +286,8 @@ def test_v3_rejects_tuple_embedded_resources_and_enforces_shared_window_budget_a
         )
         app.db.commit()
 
+        # Re-detaching an already-stale detached row MUST inherit its original fence.
+        det_after_commit = detached(det)
         assert snap["execution"]["nodes"][0]["summary"] == "summary-0"
         with pytest.raises(ValueError, match="changed during selection"):
             _ = open_win[0]
@@ -289,6 +297,16 @@ def test_v3_rejects_tuple_embedded_resources_and_enforces_shared_window_budget_a
             selection(det)
         with pytest.raises(ValueError, match="changed during selection"):
             readonly(det)
+        with pytest.raises(ValueError, match="changed during selection"):
+            readonly(det_ownerless)
+        with pytest.raises(ValueError, match="changed during selection"):
+            selection(det_nested)
+        with pytest.raises(ValueError, match="changed during selection"):
+            readonly(det_nested)
+        with pytest.raises(ValueError, match="changed during selection"):
+            selection(det_after_commit)
+        with pytest.raises(ValueError, match="changed during selection"):
+            readonly(det_after_commit)
 
         # Oversized fields JSON (>4 MiB) must be rejected by ReadBudget BEFORE fetching value text.
         huge_fields_tree = {
@@ -471,6 +489,28 @@ async def test_v3_end_to_end_v1_migration_window_restart_and_native_drop_cleanup
         app._publish(session_ids={sid})
         artifacts_after = len(list((state_dir / "artifacts").glob("*.json"))) if (state_dir / "artifacts").exists() else 0
         assert artifacts_after - artifacts_before <= 1
+
+        # A failed _publish (after WorkingExecution.stage() runs SAVEPOINT) must roll back
+        # SQLite execution rows and generation completely without early top-level commit!
+        gen_before = app.db.execute("SELECT generation FROM execution_meta WHERE session_id=?", (sid,)).fetchone()[0]
+        from amplifier_web import state_records as sr
+        orig_sw = sr.save_working
+
+        def fail_sw(*a, **kw):
+            raise RuntimeError("injected save_working failure")
+
+        sr.save_working = fail_sw
+        try:
+            ingest(session, {"id": "call-rolled-back", "turnId": "t-1", "kind": "tool", "phase": "running", "label": "bash", "revision": 1})
+            with pytest.raises(RuntimeError, match="injected save_working failure"):
+                app._publish(session_ids={sid})
+        finally:
+            sr.save_working = orig_sw
+        assert app.db.execute("SELECT generation FROM execution_meta WHERE session_id=?", (sid,)).fetchone()[0] == gen_before
+        assert app.db.execute(
+            "SELECT COUNT(*) FROM execution_rows WHERE session_id=? AND identity=?",
+            (sid, execution_records.key("nodes", {"id": "call-rolled-back"})),
+        ).fetchone()[0] == 0
     finally:
         await app.close()
 
