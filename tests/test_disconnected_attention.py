@@ -304,3 +304,212 @@ def test_legacy_agent_tool_errors_stay_suppressed_after_result_expiry():
     assert 'failureReason' not in by_id['legacy-timeout']
     assert 'result' not in by_id['legacy-inline'] and 'result' not in by_id['legacy-resource']
     assert [item['id'] for item in snapshot(state)['items']] == ['smart-tool:legacy-timeout']
+
+
+@pytest.mark.parametrize('status', ['failed', 'interrupted'])
+def test_resolved_smart_tool_lifecycle_failures_clear_without_deleting_receipts(status):
+    keep_pkg = {'id': 'pkg-keep', 'name': 'kept-tool', 'status': 'installed', 'installedAt': 0}
+    old_pkg = {'id': 'pkg-old', 'name': 'old-dtu', 'status': 'installed', 'installedAt': 0}
+    srv_down = {'id': 'srv-down', 'name': 'Down MCP', 'status': 'disconnected'}
+    srv_rm = {'id': 'srv-rm', 'name': 'Removed MCP', 'status': 'disconnected'}
+    ops = [
+        {'id': 'uninst-old-1', 'action': 'smartTools.uninstall', 'origin': 'ui', 'status': status,
+         'target': {'id': 'pkg-old'},
+         'error': 'This backend still owns test environments.', 'updatedAt': 1},
+        {'id': 'uninst-old-2', 'action': 'smartTools.uninstall', 'origin': 'ui', 'status': status,
+         'target': {'id': 'pkg-old'},
+         'error': 'This backend still owns test environments.', 'updatedAt': 2},
+        {'id': 'uninst-keep', 'action': 'smartTools.uninstall', 'origin': 'ui', 'status': status,
+         'target': {'id': 'pkg-keep'},
+         'error': 'Remove dependent connections first.', 'updatedAt': 3},
+        {'id': 'remove-srv', 'action': 'smartTools.remove', 'origin': 'ui', 'status': status,
+         'target': {'id': 'srv-rm'}, 'error': 'Disconnect failed.', 'updatedAt': 4},
+        {'id': 'connect-down', 'action': 'smartTools.connect', 'origin': 'ui', 'status': status,
+         'target': {'id': 'srv-down'}, 'error': 'Connection refused.', 'updatedAt': 5},
+        {'id': 'reconnect-down', 'action': 'smartTools.reconnect', 'origin': 'ui', 'status': status,
+         'target': {'id': 'srv-down'}, 'error': 'Handshake timed out.', 'updatedAt': 6},
+    ]
+    state = {
+        'smartTools': {
+            'installations': [keep_pkg, old_pkg],
+            'servers': [srv_down, srv_rm],
+            'operations': copy.deepcopy(ops),
+        }
+    }
+    initial_snapshot_input = copy.deepcopy(state)
+    initial = snapshot(state)
+    assert state == initial_snapshot_input
+    assert {item['id'] for item in initial['items']} == {
+        'smart-tool:uninst-old-1',
+        'smart-tool:uninst-old-2',
+        'smart-tool:uninst-keep',
+        'smart-tool:remove-srv',
+        'smart-tool:connect-down',
+        'smart-tool:reconnect-down',
+    }
+    assert initial['unread'] == 6
+
+    # Removing pkg-old clears both of its historical uninstall failure banners while keeping receipts intact.
+    state['smartTools']['installations'] = [keep_pkg]
+    after_uninstall = snapshot(state)
+    assert {item['id'] for item in after_uninstall['items']} == {
+        'smart-tool:uninst-keep',
+        'smart-tool:remove-srv',
+        'smart-tool:connect-down',
+        'smart-tool:reconnect-down',
+    }
+    assert state['smartTools']['operations'] == ops
+
+    # Verifying srv-down connected and removing srv-rm clears their stale lifecycle banners too.
+    srv_down.update(status='connected', lastVerifiedAt=10)
+    state['smartTools']['servers'] = [srv_down]
+    after_recover = snapshot(state)
+    assert [item['id'] for item in after_recover['items']] == ['smart-tool:uninst-keep']
+    assert after_recover['unread'] == 1
+
+    # Removing the final installation clears its banner even when installations is empty.
+    state['smartTools']['installations'] = []
+    after_empty = snapshot(state)
+    assert after_empty['items'] == []
+    assert after_empty['unread'] == 0
+    assert state['smartTools']['operations'] == ops
+
+
+def test_resolved_connect_failures_stay_cleared_across_disconnect_restart_and_later_failure():
+    server = {'id': 'srv-1', 'name': 'Example MCP', 'status': 'disconnected'}
+    ops = [
+        {'id': 'conn-old', 'action': 'smartTools.connect', 'origin': 'ui', 'status': 'failed',
+         'target': {'id': 'srv-1'}, 'error': 'Connection refused.', 'updatedAt': 5},
+    ]
+    state = {'smartTools': {'servers': [server], 'installations': [], 'operations': ops}, 'attentionRead': {}}
+    first = snapshot(state)
+    assert [item['id'] for item in first['items']] == ['smart-tool:conn-old']
+    state['attentionRead'] = {first['items'][0]['id']: first['items'][0]['fingerprint']}
+    assert snapshot(state)['unread'] == 0
+
+    # Successful reconnect records lastVerifiedAt and hides the stale failure; read-receipt pruning follows.
+    server.update(status='connected', lastVerifiedAt=10)
+    assert snapshot(state)['items'] == []
+    state['attentionRead'] = {}
+
+    # Deliberate disconnect or app restart resets status to disconnected, keeping lastVerifiedAt:
+    # the earlier failure must NOT resurrect (especially not as unread).
+    server['status'] = 'disconnected'
+    after_restart = snapshot(state)
+    assert after_restart['items'] == []
+    assert after_restart['unread'] == 0
+
+    # A new reconnect failure after lastVerifiedAt shows ONLY the new failure.
+    ops.append({'id': 'reconn-new', 'action': 'smartTools.reconnect', 'origin': 'ui', 'status': 'failed',
+                'target': {'id': 'srv-1'}, 'error': 'Handshake timed out.', 'updatedAt': 20})
+    after_new_fail = snapshot(state)
+    assert [item['id'] for item in after_new_fail['items']] == ['smart-tool:reconn-new']
+    assert after_new_fail['unread'] == 1
+
+
+def test_reinstalling_same_deterministic_package_id_does_not_resurrect_old_uninstall_banners():
+    pkg_id = 'a' * 24
+    ops = [
+        {'id': 'uninst-old-1', 'action': 'smartTools.uninstall', 'origin': 'ui', 'status': 'failed',
+         'target': {'id': pkg_id}, 'error': 'This backend still owns test environments.', 'updatedAt': 5},
+        {'id': 'uninst-old-2', 'action': 'smartTools.uninstall', 'origin': 'ui', 'status': 'interrupted',
+         'target': {'id': pkg_id}, 'error': 'Interrupted.', 'updatedAt': 6},
+    ]
+    state = {'smartTools': {'installations': [{'id': pkg_id, 'installedAt': 1}], 'servers': [], 'operations': ops}}
+    assert {item['id'] for item in snapshot(state)['items']} == {'smart-tool:uninst-old-1', 'smart-tool:uninst-old-2'}
+
+    # Removed: both old banners clear.
+    state['smartTools']['installations'] = []
+    assert snapshot(state)['items'] == []
+
+    # Reinstalled at the same deterministic ID with a newer installedAt: old banners stay cleared.
+    state['smartTools']['installations'] = [{'id': pkg_id, 'installedAt': 20}]
+    assert snapshot(state)['items'] == []
+
+    # A new uninstall failure against the reinstalled package appears without resurrecting old ones.
+    ops.append({'id': 'uninst-new', 'action': 'smartTools.uninstall', 'origin': 'ui', 'status': 'failed',
+                'target': {'id': pkg_id}, 'error': 'Remove dependent connections first.', 'updatedAt': 25})
+    assert [item['id'] for item in snapshot(state)['items']] == ['smart-tool:uninst-new']
+
+    # Conservative fallback: missing installedAt or updatedAt keeps failure visible while installed.
+    state['smartTools']['installations'] = [{'id': pkg_id}]
+    assert {item['id'] for item in snapshot(state)['items']} == {
+        'smart-tool:uninst-old-1', 'smart-tool:uninst-old-2', 'smart-tool:uninst-new',
+    }
+
+
+@pytest.mark.parametrize('bad_inventory', [None, {'pkg-1': {}}, [None], [{}], [{'id': ['unhashable']}]])
+def test_unknown_or_malformed_smart_tool_inventories_stay_conservative(bad_inventory):
+    ops = [
+        {'id': 'uninst-1', 'action': 'smartTools.uninstall', 'origin': 'ui', 'status': 'failed',
+         'target': {'id': 'pkg-1'}, 'error': 'Uninstall failed.', 'updatedAt': 1},
+        {'id': 'remove-1', 'action': 'smartTools.remove', 'origin': 'ui', 'status': 'failed',
+         'target': {'id': 'srv-1'}, 'error': 'Remove failed.', 'updatedAt': 2},
+        {'id': 'connect-1', 'action': 'smartTools.connect', 'origin': 'ui', 'status': 'failed',
+         'target': {'id': 'srv-1'}, 'error': 'Connect failed.', 'updatedAt': 3},
+    ]
+    state = {'smartTools': {'installations': bad_inventory, 'servers': bad_inventory, 'operations': ops}}
+    result = snapshot(state)
+    assert {item['id'] for item in result['items']} == {
+        'smart-tool:uninst-1', 'smart-tool:remove-1', 'smart-tool:connect-1',
+    }
+
+
+def test_missing_targets_uncertain_calls_and_install_failures_stay_visible_when_inventories_empty():
+    ops = [
+        {'id': 'uninst-no-id', 'action': 'smartTools.uninstall', 'origin': 'ui', 'status': 'failed',
+         'target': {}, 'error': 'Missing package id.', 'updatedAt': 1},
+        {'id': 'call-timeout-removed', 'action': 'smartTools.call', 'origin': 'ui', 'status': 'failed',
+         'target': {'id': 'srv-gone', 'name': 'mutate'}, 'error': 'The request timed out.', 'updatedAt': 2},
+        {'id': 'call-interrupted-removed', 'action': 'smartTools.call', 'origin': 'agent', 'status': 'interrupted',
+         'target': {'id': 'srv-gone', 'name': 'mutate'}, 'error': 'Interrupted.', 'updatedAt': 3},
+        {'id': 'install-failed', 'action': 'smartTools.install', 'origin': 'ui', 'status': 'failed',
+         'target': {'repository': 'https://example.invalid/tool'}, 'error': 'Clone failed.', 'updatedAt': 4},
+        {'id': 'uninst-gone', 'action': 'smartTools.uninstall', 'origin': 'ui', 'status': 'failed',
+         'target': {'id': 'pkg-gone'}, 'error': 'Old uninstall failure.', 'updatedAt': 5},
+    ]
+    state = {'smartTools': {'installations': [], 'servers': [], 'operations': ops}}
+    result = snapshot(state)
+    assert {item['id'] for item in result['items']} == {
+        'smart-tool:uninst-no-id',
+        'smart-tool:call-timeout-removed',
+        'smart-tool:call-interrupted-removed',
+        'smart-tool:install-failed',
+    }
+
+
+async def test_command_produced_uninstall_failure_clears_after_successful_uninstall(tmp_path):
+    from amplifier_web.smart_tools import SmartToolsManager
+    from test_smart_tools import Service
+
+    service = Service(tmp_path)
+    manager = SmartToolsManager(service)
+    try:
+        pkg_id = 'a' * 24
+        folder = manager.root / 'installs' / pkg_id
+        folder.mkdir(parents=True)
+        server = {'id': 'srv-dep', 'name': 'Dependent MCP', 'installationId': pkg_id, 'status': 'disconnected'}
+        service.state['smartTools']['servers'].append(server)
+        service.state['smartTools']['installations'].append({
+            'id': pkg_id, 'name': 'fixture-pkg', 'status': 'installed', 'installedAt': 1.0,
+        })
+
+        # Uninstall fails while the dependent server registration still references this installation.
+        await manager.command('smartTools.uninstall', {'id': pkg_id}, 'uninst-blocked', origin='ui')
+        failed_op = manager.operation('uninst-blocked')
+        assert failed_op['status'] == 'failed'
+        assert failed_op['target'] == {'id': pkg_id}
+        assert [item['id'] for item in snapshot(service.state)['items'] if item['page'] == 'smart-tools'] == [
+            'smart-tool:uninst-blocked',
+        ]
+
+        # Once the dependent registration is detached and uninstall succeeds, the banner clears
+        # while the original failed receipt remains preserved.
+        server['installationId'] = None
+        await manager.command('smartTools.uninstall', {'id': pkg_id}, 'uninst-ok', origin='ui')
+        assert manager.operation('uninst-ok')['status'] == 'completed'
+        assert not folder.exists()
+        assert [item for item in snapshot(service.state)['items'] if item['page'] == 'smart-tools'] == []
+        assert manager.operation('uninst-blocked') == failed_op
+    finally:
+        await manager.close()

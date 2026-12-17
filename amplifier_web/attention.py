@@ -1,6 +1,7 @@
 """Shared, acknowledgeable attention state derived from currently actionable facts."""
 import hashlib
 import json
+import math
 from collections import Counter
 
 
@@ -55,6 +56,58 @@ def _is_agent_tool_result_error(operation):
         return True
     result = operation.get('result')
     return isinstance(result, dict) and (result.get('isError') is True or '$resource' in result)
+
+
+def _timestamp(value):
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
+
+
+def _index_inventory(rows):
+    if not isinstance(rows, list):
+        return None
+    indexed = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        identity = row.get('id')
+        if not isinstance(identity, str) or not identity:
+            return None
+        indexed[identity] = row
+    return indexed
+
+
+def _is_resolved_smart_tool_operation(operation, servers_by_id, installations_by_id):
+    """Clear stale lifecycle banners once their target state is resolved.
+
+    Operation receipts remain intact in smartTools.operations; only
+    non-actionable Settings banners are omitted once the target package or
+    server has been removed, reinstalled, or verified connected afterward.
+    """
+    target = operation.get('target')
+    target_id = target.get('id') if isinstance(target, dict) else None
+    if not isinstance(target_id, str) or not target_id:
+        return False
+    op_at = _timestamp(operation.get('updatedAt'))
+    action = operation.get('action')
+    if action == 'smartTools.uninstall':
+        if installations_by_id is None:
+            return False
+        installation = installations_by_id.get(target_id)
+        if installation is None:
+            return True
+        installed_at = _timestamp(installation.get('installedAt'))
+        return installed_at is not None and op_at is not None and installed_at > op_at
+    if action == 'smartTools.remove':
+        return servers_by_id is not None and target_id not in servers_by_id
+    if action in {'smartTools.connect', 'smartTools.reconnect'}:
+        if servers_by_id is None:
+            return False
+        server = servers_by_id.get(target_id)
+        if server is None:
+            return True
+        verified_at = _timestamp(server.get('lastVerifiedAt'))
+        return verified_at is not None and op_at is not None and verified_at > op_at
+    return False
 
 
 def make_item(read, key, title, section, page, detail='', version=None, previous_titles=(), **target):
@@ -171,15 +224,21 @@ def snapshot(state, *, session_items=None):
         section,page=routes.get(action.split('.')[0],('maintenance','repair'))
         target = op.get('target', {}).get('sessionId') if action.split('.')[0] in {'configuration', 'runtime', 'conversation', 'session'} else None
         add('action:'+action,'Action needs attention','chats' if target else section,'chats' if target else page,op['error'],op.get('commandId'),**({'sessionId':target} if target else {}))
-    servers_by_id = {
-        row['id']: row for row in state.get('smartTools', {}).get('servers', [])
-        if isinstance(row, dict) and row.get('id')
+    smart_tools = state.get('smartTools') or {}
+    servers_list = smart_tools.get('servers')
+    known_servers = _index_inventory(servers_list)
+    servers_by_id = known_servers if known_servers is not None else {
+        row['id']: row for row in (servers_list if isinstance(servers_list, list) else ())
+        if isinstance(row, dict) and isinstance(row.get('id'), str) and row['id']
     }
+    known_installations = _index_inventory(smart_tools.get('installations'))
     connection_groups = {}
-    for op in state.get('smartTools',{}).get('operations',[]):
+    for op in smart_tools.get('operations') or []:
         if op.get('status') not in {'failed','interrupted'}:
             continue
-        if _is_internal_reach_operation(op, servers_by_id) or _is_agent_tool_result_error(op):
+        if (_is_internal_reach_operation(op, servers_by_id)
+                or _is_agent_tool_result_error(op)
+                or _is_resolved_smart_tool_operation(op, known_servers, known_installations)):
             continue
         group = connection_failure_key(op)
         if group:
