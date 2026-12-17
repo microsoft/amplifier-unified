@@ -73,12 +73,15 @@ class ClientViews:
         self.records = {}
         self.saved = {}
         self.dirty = set()
+        self.saved_raw = {}
+        self._pending_raw = {}
         self.startup_selections = {}
         service.db.execute("CREATE TABLE IF NOT EXISTS client_views (id TEXT PRIMARY KEY, value TEXT NOT NULL)")
         for identity, value in service.db.execute("SELECT id,value FROM client_views"):
             self.records[identity] = json.loads(value)
             self.records[identity]["canvasTabs"] = self.records[identity].get("canvasTabs") or {}
             self.saved[identity] = value
+            self.saved_raw[identity] = json.dumps(self.records[identity])
             self.startup_selections[identity] = (
                 self.records[identity].get('selectedSessionId'),
                 self.records[identity].get('selectedWorkspaceId'))
@@ -600,6 +603,7 @@ class ClientViews:
         for identity in pending:
             self.remember_canvas(self.records[identity])
             self.selection_revision(identity)
+            self._pending_raw[identity] = json.dumps(self.records[identity])
             value = copy.deepcopy(self.records[identity])
             # The artifact store already owns large bodies. A presentation
             # record keeps only the currently selected artifact and controls.
@@ -619,10 +623,11 @@ class ClientViews:
         return written
 
     def has_unsaved_changes(self):
-        """True only if any dirty client record actually differs from its saved JSON.
+        """True only if any dirty client record actually differs from its last acknowledged save.
 
-        Prunes false-dirty entries triggered by read-only ClientState.__getitem__
-        access so bound web clients stay eligible for zero-write streaming ticks.
+        Compares raw record JSON against saved_raw (so clients with Canvas
+        documents whose bodies are externalized to contentResource in saved[]
+        still match like-for-like) and prunes false-dirty read entries.
         """
         if not self.dirty:
             return False
@@ -631,8 +636,10 @@ class ClientViews:
             if record is None:
                 self.dirty.discard(identity)
                 continue
-            saved = self.saved.get(identity)
-            if saved is not None and json.dumps(record) == saved:
+            baseline = self.saved_raw.get(identity)
+            if baseline is None:
+                baseline = self.saved.get(identity)
+            if baseline is not None and json.dumps(record) == baseline:
                 self.dirty.discard(identity)
                 continue
             return True
@@ -640,4 +647,10 @@ class ClientViews:
 
     def acknowledge(self, written):
         self.saved.update(written)
+        for identity in written:
+            raw = self._pending_raw.pop(identity, None)
+            if raw is not None:
+                self.saved_raw[identity] = raw
+            elif identity in self.records:
+                self.saved_raw[identity] = json.dumps(self.records[identity])
         self.dirty.difference_update(written)

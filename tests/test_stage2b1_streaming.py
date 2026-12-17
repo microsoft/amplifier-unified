@@ -78,10 +78,20 @@ async def test_stream_only_fast_path_works_for_bound_web_client_and_deleted_chat
         artifacts_dir = app.data_dir / "artifacts"
         artifacts_before = set(artifacts_dir.iterdir()) if artifacts_dir.is_dir() else set()
 
-        # Bound web client reads browser_state() and subscribes — must NOT false-dirty clients!
+        # Bound web client with a real Canvas document (whose body is replaced by
+        # contentResource in client_views.saved) must ALSO take the zero-write fast path!
         with app.clients.bind("web-1"):
+            await app.dispatch("canvas.show", {
+                "title": "Design Notes",
+                "kind": "markdown",
+                "content": "# Live Canvas\n" + ("details " * 100),
+            })
             _ = app.browser_state()
             queue = app.subscribe()
+        # Re-capture baseline after canvas.show committed.
+        view_mtime_before = vp.stat().st_mtime_ns
+        view_text_before = vp.read_text(encoding="utf-8")
+        artifacts_before = set(artifacts_dir.iterdir()) if artifacts_dir.is_dir() else set()
 
         # First chunk triggers prompt checkpoint (1 tiny streaming_preview + revision write; 0 view.json writes).
         await app.on_runtime_event("assistant.delta", {"sessionId": sid, "text": "Hello"})
@@ -273,6 +283,13 @@ async def test_sse_browser_and_wire_v1_session_stream_contracts(tmp_path: Path, 
             elif line.startswith("data: "):
                 data = line[6:].strip()
 
+    async def read_until(resp, pred):
+        for _ in range(10):
+            ev, ident, payload = await read_sse_frame(resp)
+            if pred(payload):
+                return ev, ident, payload
+        raise AssertionError("Expected SSE frame not observed")
+
     async with client.get("/api/events", headers=headers) as b_resp, \
                client.get(f"/api/sessions/{sid}/events", headers=headers) as s_resp:
         assert b_resp.status == 200 and s_resp.status == 200
@@ -283,18 +300,17 @@ async def test_sse_browser_and_wire_v1_session_stream_contracts(tmp_path: Path, 
 
         # Chunk 1 checkpoints (durable revision + 1).
         await service.on_runtime_event("assistant.delta", {"sessionId": sid, "text": "Part 1"})
-        _, b_id1, b_p1 = await read_sse_frame(b_resp)
-        _, s_id1, s_p1 = await read_sse_frame(s_resp)
+        _, b_id1, b_p1 = await read_until(b_resp, lambda p: (p.get("sessions") or [{}])[0].get("streaming") == "Part 1")
+        _, s_id1, s_p1 = await read_until(s_resp, lambda p: (p.get("session") or {}).get("streaming") == "Part 1")
         assert b_id1 != b_id0 and b_p1["sessions"][0]["streaming"] == "Part 1"
         assert s_id1 == f"{service.instance_id}:{s_p1['revision']}"
-        assert s_p1["session"]["streaming"] == "Part 1"
 
         # Chunk 2 (within 2.0 s) does 0 SQLite writes: browser SSE advances to <rev>:s<seq>,
         # while Wire v1 session SSE preserves documented <instance>:<rev> format and delivers updated text!
         changes_before = service.db.total_changes
         await service.on_runtime_event("assistant.delta", {"sessionId": sid, "text": " + Part 2"})
-        _, b_id2, b_p2 = await read_sse_frame(b_resp)
-        _, s_id2, s_p2 = await read_sse_frame(s_resp)
+        _, b_id2, b_p2 = await read_until(b_resp, lambda p: (p.get("sessions") or [{}])[0].get("streaming") == "Part 1 + Part 2")
+        _, s_id2, s_p2 = await read_until(s_resp, lambda p: (p.get("session") or {}).get("streaming") == "Part 1 + Part 2")
         assert b_id2.startswith(f"{b_p1['revision']}:s") and b_id2 != b_id1
         assert b_p2["revision"] == b_p1["revision"]
         assert b_p2["sessions"][0]["streaming"] == "Part 1 + Part 2"
