@@ -39,6 +39,23 @@ else:
     app_optional_features = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(app_optional_features)
 
+# Keep in sync with storage_layout.STORAGE_LAYOUT_SUPPORTED_VERSION (tested in test_stage2a0.py).
+# Inlined so standalone emergency recovery retains its exact three-file download contract.
+_STORAGE_LAYOUT_SUPPORTED_VERSION = 1
+
+
+def _check_storage_layout(db):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_layout'").fetchone():
+        return 0
+    row = db.execute("SELECT MAX(version) FROM storage_layout").fetchone()
+    version = int(row[0]) if row and row[0] is not None else 0
+    if version > _STORAGE_LAYOUT_SUPPORTED_VERSION:
+        raise RuntimeError(
+            f"Storage layout version {version} requires a newer amplifier-unified release "
+            f"(this version supports up to layout {_STORAGE_LAYOUT_SUPPORTED_VERSION})."
+        )
+    return version
+
 REPOSITORY = "microsoft/amplifier-unified"
 REGENERABLE = ("updates", "runtime", "foundation", "source-store")
 UNIT = "amplifier-unified.service"
@@ -453,6 +470,7 @@ def reset_update_state(home, backup):
     if path.is_symlink():
         raise ValueError("The application database is external; refusing to alter it.")
     with sqlite3.connect(path, timeout=5) as db:
+        _check_storage_layout(db)
         with sqlite3.connect(backup / "app.sqlite3") as saved:
             db.backup(saved)
         (backup / "app.sqlite3").chmod(0o600)

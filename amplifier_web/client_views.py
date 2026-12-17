@@ -119,7 +119,26 @@ class ClientViews:
                     handoffs.capture_on_attach(resume, previous, record)
             else:
                 shared = self.service._state
-                record = {key: copy.deepcopy(shared.get(key)) for key in LOCAL_KEYS}
+                first_migration = device is None and not shared.get("clientViewsMigrated")
+                skip_drafts = frozenset({
+                    "moduleEditor", "themeDraft", "themeDraftName", "providerEditor",
+                    "aiConnectionEditor", "routingEditor", "registryDraft", "bundleManager",
+                    "bundleDefaultsDraft", "smartToolsEditor", "canvasDraft", "messageEdit",
+                    "feedbackDraft", "feedbackFollowupDraft", "feedbackCorrectionDraft",
+                    "feedbackLifecycleDraft", "diagnosticsDraft", "maintenanceDraft",
+                    "newSessionDraft", "workerDraft", "workspaceDraft", "locationPicker",
+                    "newChatText",
+                })
+                record = {}
+                for key in LOCAL_KEYS:
+                    if key == "view" and not first_migration and isinstance(shared.get("view"), dict):
+                        record["view"] = {
+                            k: copy.deepcopy(v)
+                            for k, v in shared["view"].items()
+                            if k not in skip_drafts
+                        }
+                    else:
+                        record[key] = copy.deepcopy(shared.get(key))
                 record["view"] = record.get("view") or {}
                 if kind == 'web':
                     record['view']['workSurface'] = 'home'
@@ -129,7 +148,7 @@ class ClientViews:
                 record["drafts"] = {}
                 record["attachments"] = {}
                 # Preserve pre-client drafts during the first migration only.
-                if device is None and not shared.get("clientViewsMigrated"):
+                if first_migration:
                     for session in shared.get("sessions", []):
                         if session.get("draft"):
                             record["drafts"][session["id"]] = session["draft"]

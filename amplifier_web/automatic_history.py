@@ -475,16 +475,15 @@ class AutomaticHistory:
                 LOG.exception('AutomaticHistory background loop failed (attempt %d); will retry', loop_failures)
                 await asyncio.sleep(min(30.0, float(2 ** min(loop_failures, 5))))
                 continue
-            # Prioritize targeted watcher backlog. Ordinary cold discovery
-            # gets one cooperative 64-step/25ms slice per second; it must not
-            # keep the host busy reconciling thousands of dormant histories.
+            # Coalesce targeted watcher backlog (500ms) and ordinary cold
+            # discovery (2s) so external writes do not spin the host loop.
             if self._consecutive_catalog_failures > 0:
                 await asyncio.sleep(min(30.0, float(2 ** min(self._consecutive_catalog_failures, 5))))
                 continue
             targeted = (bool(getattr(self.index, '_recovery_urgent', ()))
                         or bool(getattr(self.index, '_pending_invalidations', ())))
             recovering = getattr(self.index, '_recovery', None) is not None
-            await asyncio.sleep(.1 if targeted else 1 if recovering else 15)
+            await asyncio.sleep(0.5 if targeted else 2.0 if recovering else 15)
 
     def hide_session(self, session):
         project = session.get('nativeProject') or project_slug(session['workspace'])

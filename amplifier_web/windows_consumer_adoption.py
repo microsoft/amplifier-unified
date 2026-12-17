@@ -90,6 +90,8 @@ class _Database:
             owned._check()
             self.connection = sqlite3.connect((home / "app.sqlite3").as_uri() + "?mode=ro", uri=True)
             self.connection.execute("PRAGMA query_only=ON")
+            from .storage_layout import check_storage_layout
+            check_storage_layout(self.connection)
             # All projected rows must come from one committed view while the
             # running host remains free to save newer work. The caller repeats
             # the snapshot before and after the exact normal service stop.

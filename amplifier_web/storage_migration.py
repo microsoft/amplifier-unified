@@ -86,9 +86,16 @@ def trim_operations(db, state, *, expire_limit=None):
     return {'expired': expired, 'changed': changed}
 
 
+from .storage_layout import (
+    STORAGE_LAYOUT_SUPPORTED_VERSION as STORAGE_LAYOUT_SUPPORTED_VERSION,
+    check_storage_layout as check_storage_layout,
+)
+
+
 def upgrade(service):
     """Runs before accepting connections; keep the complete old DB for rollback."""
     db, state = service.db, service.state
+    check_storage_layout(db)
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='storage_layout'").fetchone():
         return
     existing = db.execute('SELECT 1 FROM state WHERE id=1').fetchone()
@@ -220,6 +227,9 @@ async def _finish_async(service, marked, *, after='', scan=True, indexed=True):
         # New rows behind it wait until the next wrap, with a fresh full proof.
         service._resource_prune_after = '' if complete else candidates[-1]
         removed = await remove_files_async(service.db, stale)
+        edges = getattr(service, '_resource_edges', None)
+        if stale and edges is not None and hasattr(edges, 'drop_ids'):
+            await asyncio.to_thread(edges.drop_ids, stale)
         service._resource_scan_status['indexedRemoved'] = len(stale)
         service._resource_scan_status['indexedInspected'] = len(candidates)
         return {'indexedPruned': len(stale),
@@ -257,7 +267,9 @@ async def _maintenance_async(service):
 
     edges = getattr(service, '_resource_edges', None)
     if edges is None:
-        edges = service._resource_edges = ReferenceEdges()
+        data_dir = getattr(service, 'data_dir', None)
+        cache_path = (data_dir / 'reference-edges.sqlite3') if data_dir is not None else None
+        edges = service._resource_edges = ReferenceEdges(cache_path=cache_path)
     before = (edges.hits, edges.misses, edges.bytes_read)
     deferred = None
     reason = None
@@ -479,6 +491,12 @@ async def _maintenance_async(service):
         count(service, 'storage.gc.edgeHits', edges.hits - before[0])
         count(service, 'storage.gc.edgeMisses', edges.misses - before[1])
         count(service, 'storage.gc.bodyBytesRead', edges.bytes_read - before[2])
+        try:
+            await settle_worker(edges.flush)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
 
 
 async def close_maintenance(service):
@@ -487,3 +505,6 @@ async def close_maintenance(service):
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         service._storage_maintenance_task = None
+    edges = getattr(service, '_resource_edges', None)
+    if edges is not None and hasattr(edges, 'close'):
+        edges.close()
