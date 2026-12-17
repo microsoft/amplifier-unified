@@ -301,3 +301,143 @@ def test_fence_reuse_invalidation_transaction_isolation_and_query_only_fallback(
     finally:
         effective_index.set_enabled(None)
         app_db.close()
+
+
+def test_warm_fence_catches_in_tx_and_same_conn_and_external_updates_and_zero_steady_dml(tmp_path: Path):
+    """Covers Astra/Fable fence, in_transaction, steady-state total_changes, and IntegrityError cleanup."""
+    import pytest
+
+    app_db, _cat, hd, state, _ = _seed_corpus(tmp_path)
+    try:
+        effective_index.set_enabled(True)
+        effective_index.invalidate(hd)
+
+        # Warm both raw (`chats`) and normalized (`workspace_counts`) nav tables.
+        c0 = hdq.root_count(hd, state)
+        hdq.chats(hd, state, section="recent")
+        hdq.workspace_counts(hd, state, archive="active")
+
+        # Steady-state alternating raw vs normalized reads MUST perform 0 DML (0 db.total_changes)!
+        changes_before = app_db.total_changes
+        for _ in range(4):
+            hdq.chats(hd, state, section="recent")
+            hdq.workspace_counts(hd, state, archive="active")
+        assert app_db.total_changes == changes_before, "Steady-state reads must perform 0 DML"
+
+        # Warm index + outer BEGIN modifying history_local_rows WITHOUT revision bump or invalidate():
+        app_db.execute("BEGIN")
+        app_db.execute("UPDATE history_local_rows SET session_kind='worker' WHERE id='local-agent'")
+        assert hdq.root_count(hd, state) == c0 - 1
+        assert app_db.in_transaction
+        app_db.rollback()
+        assert hdq.root_count(hd, state) == c0
+
+        # Same-connection committed in-place update WITHOUT revision bump MUST invalidate fence!
+        app_db.execute("UPDATE history_local_rows SET session_kind='worker' WHERE id='local-agent'")
+        app_db.commit()
+        assert hdq.root_count(hd, state) == c0 - 1
+
+        # External-connection committed in-place update WITHOUT revision bump MUST invalidate via main.data_version!
+        ext = sqlite3.connect(tmp_path / "app.sqlite3")
+        try:
+            ext.execute("UPDATE history_local_rows SET session_kind='root' WHERE id='local-agent'")
+            ext.commit()
+        finally:
+            ext.close()
+        assert hdq.root_count(hd, state) == c0
+
+        # Non-OperationalError during _rebuild MUST roll back and leave db.in_transaction == False!
+        effective_index.invalidate(hd)
+        orig_rebuild = effective_index._rebuild
+
+        def boom(directory):
+            directory.db.execute("DELETE FROM temp.effective_root_index")
+            raise sqlite3.IntegrityError("injected rebuild constraint error")
+
+        effective_index._rebuild = boom
+        try:
+            with pytest.raises(sqlite3.IntegrityError):
+                effective_index.ensure_fresh(hd)
+            assert not app_db.in_transaction
+        finally:
+            effective_index._rebuild = orig_rebuild
+    finally:
+        effective_index.set_enabled(None)
+        app_db.close()
+
+
+def test_source_isolation_on_id_collision_and_null_recency_ordering_parity(tmp_path: Path):
+    """Covers live/native ID collision, local notice isolation, and NULL/0/-1 recent ordering."""
+    app_db, cat, hd, state, now = _seed_corpus(tmp_path)
+    try:
+        # 1) Add an unrelated live session whose id collides with an unshadowed native root (nat-0003)
+        #    with a live error notice, PLUS a durable local notice colliding with unshadowed native 'nat-0004'.
+        colliding_live = {
+            "id": "nat-0003",
+            "title": "Unrelated Local Live",
+            "workspace": "/work/alpha",
+            "workspaceId": "ws-0",
+            "status": "error",
+            "error": "Live failure on local twin",
+            "errorAt": now,
+            "sessionKind": "root",
+            "createdAt": now,
+            "recentActivityAt": now,
+            "navigationActivityAt": now,
+        }
+        app_db.execute(
+            "INSERT INTO history_directory_notices VALUES(?,?,?,?,?,?)",
+            ("nat-0004", 0, "notice:nat-0004:err", "fp-err", 1, json.dumps({"kind": "error"})),
+        )
+        app_db.commit()
+        col_state = {**state, "sessions": [*state["sessions"], colliding_live]}
+
+        # 2) Add three native roots with NULL, 0, and -1 recency (ordinals a, b, c) for NULL parity!
+        with cat.connect() as ndb:
+            ns = cat.namespace
+            for label, rec in (("ord-a", None), ("ord-b", 0.0), ("ord-c", -1.0)):
+                ident = f"null-rec-{label}"
+                val = json.dumps({
+                    "id": ident, "nativeIdentity": ident, "nativeProject": "proj-0",
+                    "title": ident, "workspace": "/work/alpha", "workspaceId": "ws-0",
+                    "sessionKind": "root", "createdAt": 0, "recentActivityAt": rec,
+                })
+                ndb.execute(
+                    "INSERT INTO native_rows VALUES(" + ",".join("?" * 28) + ")",
+                    (ns, "proj-0", ident, val, f"proj-0:{ident}", "ws-0", "/work/alpha",
+                     ident, "", ident, "", 0.0, rec, 0.0, None, "root", None, 1,
+                     label, f"hid-{ident}", 1, "native", 1, 1, 0, 0, 64, 1),
+                )
+            ndb.execute("UPDATE native_revisions SET revision=revision+1 WHERE namespace=?", (ns,))
+            ndb.commit()
+
+        results = {}
+        for enabled in (False, True):
+            effective_index.set_enabled(enabled)
+            effective_index.invalidate(hd)
+            page = hdq.chats(hd, {**col_state, "view": {"navChatScope": "all", "navFilter": ""}}, section="recent")
+            null_page = hdq.chats(
+                hd,
+                {**col_state, "view": {"navChatScope": "all", "navFilter": "null-rec-"}},
+                section="recent",
+            )
+            results[enabled] = (page, null_page)
+
+        assert results[True] == results[False]
+        # Verify BOTH live local and unrelated native 'nat-0003' appear, with distinct titles & activities!
+        nat3_rows = [row for row in results[True][0]["items"] if row["id"] == "nat-0003"]
+        assert len(nat3_rows) == 2
+        by_title = {row["title"]: row for row in nat3_rows}
+        assert by_title["Native Session 3"]["activity"] == {"kind": "idle", "label": "Idle"}
+        assert by_title["Unrelated Local Live"]["activity"] == {"kind": "attention", "label": "Needs attention"}
+        # Unrelated durable notice on 'nat-0004' must NOT leak onto native row 'nat-0004'!
+        nat4_page = hdq.chats(hd, {**col_state, "view": {"navChatScope": "all", "navArchive": "all", "navFilter": "Native Session 4"}}, section="recent")
+        nat4 = next(row for row in nat4_page["items"] if row["id"] == "nat-0004")
+        assert nat4["activity"] == {"kind": "idle", "label": "Idle"}
+
+        # Verify NULL, 0, -1 recency sorts identically as a (NULL==0), b (0), c (-1)!
+        null_ids = [row["id"] for row in results[True][1]["items"]]
+        assert null_ids == ["null-rec-ord-a", "null-rec-ord-b", "null-rec-ord-c"]
+    finally:
+        effective_index.set_enabled(None)
+        app_db.close()

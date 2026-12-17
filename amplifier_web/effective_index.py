@@ -10,18 +10,21 @@ Key properties:
   - Zero disk writes and zero writer-lock contention on `app.sqlite3` or
     `native.sqlite3` (SQLite TEMP tables live private to the connection).
   - Automatically skipped on `PRAGMA query_only=ON` connections (such as
-    `ShellQueryModel`), where the pure-SQL CTE optimizations still apply.
-  - Uses synthetic `row_key` primary key (`L:<id>` / `N:<project>\\0<identity>`)
+    `ShellQueryModel`) and inside caller-owned outer transactions
+    (`db.in_transaction`), where the pure-SQL CTE optimizations still apply.
+  - Uses unambiguous `row_key` primary key (`L:<id>` / `N:<json_array(project, identity)>`)
     so the materialized rows are a 1:1 bijection with the canonical UNION ALL.
-  - Exact revision fence detects every durable local change, location change,
-    and external native catalog commit (`PRAGMA history_native.data_version` +
-    `native_revisions`), rebuilding only when durable base sources change.
-  - Live admitted overlays (`live_rows`), live notices/`attentionRead`,
-    workspace registration, pins, archives, and suppressions compose cleanly
-    on top without invalidating the materialized base table.
+  - Exact freshness fence checks `PRAGMA main.data_version`,
+    `history_directory_layout.revision`, non-TEMP `db.total_changes`,
+    `history_directory_locations`, `PRAGMA history_native.data_version`, and
+    `native_revisions`, rebuilding whenever any durable source changes.
+  - Separate `temp.nav_ws_path_raw` and `temp.nav_ws_path_norm` tables keep
+    steady-state alternating `chats()` / `workspace_counts()` reads at 0 DML
+    (`0` `db.total_changes`).
 """
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 
@@ -63,13 +66,23 @@ def _is_query_only(db) -> bool:
 
 
 def _durable_fence(directory) -> tuple:
-    """Compute an O(1)-fast exact fence covering durable local, location, and native rows."""
+    """Compute an exact freshness fence over main DB, locations, and native DB.
+
+    Tracks `db.total_changes - temp_dml_changes` so same-connection durable
+    writes (even in-place updates without a layout revision bump, or direct
+    same-connection writes to `history_native`) invalidate immediately, while
+    our own TEMP table maintenance never self-invalidates.
+    """
     db = directory.db
+    main_ver = db.execute('PRAGMA main.data_version').fetchone()
     layout = db.execute('SELECT revision FROM history_directory_layout WHERE version=1').fetchone()
-    if layout is not None:
-        local_rev = ('layout', layout[0], db.execute('SELECT COUNT(*) FROM history_local_rows').fetchone()[0])
-    else:
-        local_rev = ('raw', db.execute('SELECT COUNT(*) FROM history_local_rows').fetchone()[0], db.total_changes)
+    own_temp = getattr(directory, '_effective_temp_changes', 0)
+    durable_changes = db.total_changes - own_temp
+    local_sig = (
+        main_ver[0] if main_ver else 0,
+        layout[0] if layout is not None else None,
+        durable_changes,
+    )
     loc_rows = tuple(db.execute('SELECT path, available FROM history_directory_locations ORDER BY path'))
     native_path = directory._native_path
     native_ns = directory._native_namespace
@@ -80,14 +93,10 @@ def _durable_fence(directory) -> tuple:
             'FROM history_native.native_revisions WHERE namespace=?',
             (native_ns,),
         ).fetchone()
-        nat_count = db.execute(
-            'SELECT COUNT(*) FROM history_native.native_rows WHERE namespace=? AND kind=?',
-            (native_ns, 'root'),
-        ).fetchone()[0]
-        native_sig = (native_path, native_ns, data_ver[0] if data_ver else 0, nat_rev, nat_count)
+        native_sig = (native_path, native_ns, data_ver[0] if data_ver else 0, nat_rev)
     else:
         native_sig = None
-    return (local_rev, loc_rows, native_sig)
+    return (local_sig, loc_rows, native_sig)
 
 
 def _ensure_schema(db) -> None:
@@ -106,7 +115,7 @@ def _ensure_schema(db) -> None:
             title TEXT,
             description TEXT,
             created REAL,
-            recent REAL,
+            recent REAL NOT NULL,
             ordinal TEXT,
             status TEXT,
             agent_created INTEGER,
@@ -147,11 +156,17 @@ def ensure_fresh(directory) -> bool:
     """Materialize or validate temp.effective_root_index for `directory`.
 
     Returns True when temp.effective_root_index is ready to query, or False
-    when materialized indexing is disabled or unsupported (e.g., query_only).
+    when materialized indexing is disabled, query_only, or inside an active
+    caller-owned transaction (`db.in_transaction`).
     """
     if not is_enabled():
         return False
     db = directory.db
+    # Always bypass inside a caller-owned transaction BEFORE checking any fence:
+    # uncommitted outer writes (including in-place updates) must see canonical SQL,
+    # and we must never mutate TEMP tables or commit a caller's transaction.
+    if db.in_transaction:
+        return False
     query_only = getattr(directory, '_effective_query_only', None)
     if query_only is None:
         query_only = _is_query_only(db)
@@ -161,19 +176,30 @@ def ensure_fresh(directory) -> bool:
     fence = _durable_fence(directory)
     if getattr(directory, '_effective_index_fence', None) == fence:
         return True
-    if db.in_transaction:
-        # Never mutate TEMP tables inside an active outer transaction (an outer
-        # rollback would desync our fence, and we must not commit the caller's tx).
-        return False
+    before_changes = db.total_changes
     try:
         _rebuild(directory)
         db.commit()  # TEMP-only commit: 0 WAL/disk I/O, leaves db.in_transaction == False!
     except sqlite3.OperationalError:
         if db.in_transaction:
             db.rollback()
+        directory._effective_temp_changes = (
+            getattr(directory, '_effective_temp_changes', 0) + (db.total_changes - before_changes)
+        )
         directory._effective_index_fence = None
         return False
-    directory._effective_index_fence = fence
+    except Exception:
+        if db.in_transaction:
+            db.rollback()
+        directory._effective_temp_changes = (
+            getattr(directory, '_effective_temp_changes', 0) + (db.total_changes - before_changes)
+        )
+        directory._effective_index_fence = None
+        raise
+    directory._effective_temp_changes = (
+        getattr(directory, '_effective_temp_changes', 0) + (db.total_changes - before_changes)
+    )
+    directory._effective_index_fence = _durable_fence(directory)
     return True
 
 
@@ -182,15 +208,26 @@ def invalidate(directory) -> None:
     directory._nav_tables_fence = None
 
 
-def sync_nav_tables(directory, ws_id_rows, ws_path_rows, pins_map, archived_ids) -> bool:
-    """Maintain 4 tiny PRIMARY-KEY indexed TEMP lookup tables for O(log N) C-speed SQL joins.
+def sync_nav_tables(
+    directory,
+    ws_id_rows,
+    ws_path_rows,
+    pins_map,
+    archived_ids,
+    *,
+    normalized_paths: bool = False,
+) -> bool:
+    """Maintain PRIMARY-KEY indexed TEMP lookup tables for O(log N) C-speed SQL joins.
 
-    Rebuilds only the specific table whose signature changed (typically 0 ms hit).
-    Returns False if TEMP tables are unavailable (e.g. PRAGMA query_only=ON).
+    Keeps separate `temp.nav_ws_path_raw` and `temp.nav_ws_path_norm` tables so
+    alternating raw (`chats`) and normalized (`workspace_counts`) reads perform
+    ZERO steady-state DML (`0` `db.total_changes`).
     """
     if not is_enabled():
         return False
     db = directory.db
+    if db.in_transaction:
+        return False
     query_only = getattr(directory, '_effective_query_only', None)
     if query_only is None:
         query_only = _is_query_only(db)
@@ -203,35 +240,38 @@ def sync_nav_tables(directory, ws_id_rows, ws_path_rows, pins_map, archived_ids)
     pins_sig = tuple(sorted(pins_map.items()))
     arch_sig = tuple(sorted(archived_ids))
     prior = getattr(directory, '_nav_tables_fence', None)
-    new_fence = (ws_id_sig, ws_path_sig, pins_sig, arch_sig)
-    if prior == new_fence:
-        return True
-    if db.in_transaction:
-        return False
     if prior is None:
         try:
             db.execute('CREATE TEMP TABLE IF NOT EXISTS nav_ws_id(id TEXT PRIMARY KEY, path TEXT, name TEXT)')
-            db.execute('CREATE TEMP TABLE IF NOT EXISTS nav_ws_path(pkey TEXT PRIMARY KEY, id TEXT, path TEXT, name TEXT)')
+            db.execute('CREATE TEMP TABLE IF NOT EXISTS nav_ws_path_raw(pkey TEXT PRIMARY KEY, id TEXT, path TEXT, name TEXT)')
+            db.execute('CREATE TEMP TABLE IF NOT EXISTS nav_ws_path_norm(pkey TEXT PRIMARY KEY, id TEXT, path TEXT, name TEXT)')
             db.execute('CREATE TEMP TABLE IF NOT EXISTS nav_pins(id TEXT PRIMARY KEY, pos INTEGER)')
             db.execute('CREATE TEMP TABLE IF NOT EXISTS nav_archived(id TEXT PRIMARY KEY)')
         except sqlite3.OperationalError:
             return False
-        prior = (None, None, None, None)
+        prior = (None, None, None, None, None)
 
+    path_idx = 2 if normalized_paths else 1
+    path_table = 'temp.nav_ws_path_norm' if normalized_paths else 'temp.nav_ws_path_raw'
+    if (prior[0] == ws_id_sig and prior[path_idx] == ws_path_sig
+            and prior[3] == pins_sig and prior[4] == arch_sig):
+        return True
+
+    before_changes = db.total_changes
     try:
         if prior[0] != ws_id_sig:
             db.execute('DELETE FROM temp.nav_ws_id')
             if ws_id_sig:
                 db.executemany('INSERT INTO temp.nav_ws_id VALUES(?,?,?)', ws_id_sig)
-        if prior[1] != ws_path_sig:
-            db.execute('DELETE FROM temp.nav_ws_path')
+        if prior[path_idx] != ws_path_sig:
+            db.execute(f'DELETE FROM {path_table}')
             if ws_path_sig:
-                db.executemany('INSERT INTO temp.nav_ws_path VALUES(?,?,?,?)', ws_path_sig)
-        if prior[2] != pins_sig:
+                db.executemany(f'INSERT INTO {path_table} VALUES(?,?,?,?)', ws_path_sig)
+        if prior[3] != pins_sig:
             db.execute('DELETE FROM temp.nav_pins')
             if pins_sig:
                 db.executemany('INSERT INTO temp.nav_pins VALUES(?,?)', pins_sig)
-        if prior[3] != arch_sig:
+        if prior[4] != arch_sig:
             db.execute('DELETE FROM temp.nav_archived')
             if arch_sig:
                 db.executemany('INSERT INTO temp.nav_archived VALUES(?)', ((i,) for i in arch_sig))
@@ -239,14 +279,28 @@ def sync_nav_tables(directory, ws_id_rows, ws_path_rows, pins_map, archived_ids)
     except sqlite3.OperationalError:
         if db.in_transaction:
             db.rollback()
+        directory._effective_temp_changes = (
+            getattr(directory, '_effective_temp_changes', 0) + (db.total_changes - before_changes)
+        )
         directory._nav_tables_fence = None
         return False
     except Exception:
         if db.in_transaction:
             db.rollback()
+        directory._effective_temp_changes = (
+            getattr(directory, '_effective_temp_changes', 0) + (db.total_changes - before_changes)
+        )
         directory._nav_tables_fence = None
         raise
-    directory._nav_tables_fence = new_fence
+    directory._effective_temp_changes = (
+        getattr(directory, '_effective_temp_changes', 0) + (db.total_changes - before_changes)
+    )
+    updated = list(prior)
+    updated[0] = ws_id_sig
+    updated[path_idx] = ws_path_sig
+    updated[3] = pins_sig
+    updated[4] = arch_sig
+    directory._nav_tables_fence = tuple(updated)
     return True
 
 
@@ -256,92 +310,83 @@ def _rebuild(directory) -> None:
     cols = ','.join(INDEX_COLUMNS)
     native_path = directory._native_path
     ns = directory._native_namespace
-    in_tx = db.in_transaction
-    if in_tx:
-        db.execute('SAVEPOINT eff_idx_rebuild')
-    try:
-        db.execute('DELETE FROM temp.effective_root_index')
-        if native_path:
-            historic = 'n.identity IS NOT NULL AND l.history_managed'
-            name_current = 'n.identity IS NOT NULL AND n.name_revision>=l.name_revision'
-            policy_current = name_current + ' AND n.name_policy_revision>=l.name_policy_revision'
-            named = name_current + " AND (n.has_name OR (l.history_managed AND COALESCE(l.title_source,'')!='manual'))"
-            canonical_fields = {
-                'workspace': 'workspace_path',
-                'workspace_id': 'workspace_id',
-                'description': 'description',
-                'created': 'created',
-                'session_kind': 'kind',
-                'purpose': 'purpose',
-            }
-            local_exprs = []
-            for name in INDEX_COLUMNS:
-                expr = (
-                    f'CASE WHEN {named} THEN n.title ELSE l.title END' if name == 'title' else
-                    f'CASE WHEN {historic} AND {name_current} THEN n.description ELSE l.description END' if name == 'description' else
-                    'CASE WHEN n.identity IS NOT NULL THEN COALESCE((SELECT available FROM history_directory_locations p WHERE p.path=n.workspace_path),n.available) ELSE l.available END' if name == 'available' else
-                    f"COALESCE(CASE WHEN {historic} AND l.status NOT IN ('working','starting','stopping','ready') THEN MAX(l.recent,n.recent) ELSE l.recent END, 0)" if name == 'recent' else
-                    f'CASE WHEN {historic} THEN n.{canonical_fields[name]} ELSE l.{name} END' if name in canonical_fields else
-                    f'CASE WHEN {name_current} THEN n.name_source ELSE l.name_source END' if name == 'name_source' else
-                    f'CASE WHEN {policy_current} THEN n.auto_name ELSE l.auto_name END' if name == 'auto_name' else
-                    f'CASE WHEN {name_current} THEN n.name_revision ELSE l.name_revision END' if name == 'name_revision' else
-                    f'CASE WHEN {policy_current} THEN n.name_policy_revision ELSE l.name_policy_revision END' if name == 'name_policy_revision' else
-                    f'l.{name}'
+    db.execute('DELETE FROM temp.effective_root_index')
+    if native_path:
+        historic = 'n.identity IS NOT NULL AND l.history_managed'
+        name_current = 'n.identity IS NOT NULL AND n.name_revision>=l.name_revision'
+        policy_current = name_current + ' AND n.name_policy_revision>=l.name_policy_revision'
+        named = name_current + " AND (n.has_name OR (l.history_managed AND COALESCE(l.title_source,'')!='manual'))"
+        canonical_fields = {
+            'workspace': 'workspace_path',
+            'workspace_id': 'workspace_id',
+            'description': 'description',
+            'created': 'created',
+            'session_kind': 'kind',
+            'purpose': 'purpose',
+        }
+        local_exprs = []
+        for name in INDEX_COLUMNS:
+            expr = (
+                f'CASE WHEN {named} THEN n.title ELSE l.title END' if name == 'title' else
+                f'CASE WHEN {historic} AND {name_current} THEN n.description ELSE l.description END' if name == 'description' else
+                'CASE WHEN n.identity IS NOT NULL THEN COALESCE((SELECT available FROM history_directory_locations p WHERE p.path=n.workspace_path),n.available) ELSE l.available END' if name == 'available' else
+                f"COALESCE(CASE WHEN {historic} AND l.status NOT IN ('working','starting','stopping','ready') THEN MAX(l.recent,n.recent) ELSE l.recent END, 0)" if name == 'recent' else
+                f'CASE WHEN {historic} THEN n.{canonical_fields[name]} ELSE l.{name} END' if name in canonical_fields else
+                f'CASE WHEN {name_current} THEN n.name_source ELSE l.name_source END' if name == 'name_source' else
+                f'CASE WHEN {policy_current} THEN n.auto_name ELSE l.auto_name END' if name == 'auto_name' else
+                f'CASE WHEN {name_current} THEN n.name_revision ELSE l.name_revision END' if name == 'name_revision' else
+                f'CASE WHEN {policy_current} THEN n.name_policy_revision ELSE l.name_policy_revision END' if name == 'name_policy_revision' else
+                f'l.{name}'
+            )
+            local_exprs.append(expr + ' AS ' + name)
+        db.execute(
+            f'''INSERT INTO temp.effective_root_index(row_key,{cols})
+                SELECT 'L:'||merged.id,{cols} FROM (
+                    SELECT {','.join(local_exprs)}
+                    FROM history_local_rows l
+                    LEFT JOIN history_native.native_rows n
+                      ON n.namespace=? AND n.project=l.native_project AND n.identity=l.native_id
+                ) merged
+                WHERE merged.session_kind='root' ''',
+            (ns,),
+        )
+        # COUNT(DISTINCT project) > 1 matches EXISTS(d.project != n.project) even for nullable project values.
+        db.execute(
+            f'''WITH native_dups AS MATERIALIZED (
+                    SELECT identity FROM history_native.native_rows
+                    WHERE namespace=? AND project IS NOT NULL AND identity IS NOT NULL
+                    GROUP BY identity HAVING COUNT(DISTINCT project) > 1
+                ),
+                local_shadow AS MATERIALIZED (
+                    SELECT json_array(CAST(native_project AS TEXT), CAST(native_id AS TEXT)) AS skey
+                    FROM history_local_rows
+                    WHERE native_project IS NOT NULL AND native_id IS NOT NULL
                 )
-                local_exprs.append(expr + ' AS ' + name)
-            db.execute(
-                f'''INSERT INTO temp.effective_root_index(row_key,{cols})
-                    SELECT 'L:'||merged.id,{cols} FROM (
-                        SELECT {','.join(local_exprs)}
-                        FROM history_local_rows l
-                        LEFT JOIN history_native.native_rows n
-                          ON n.namespace=? AND n.project=l.native_project AND n.identity=l.native_id
-                    ) merged
-                    WHERE merged.session_kind='root' ''',
-                (ns,),
-            )
-            db.execute(
-                f'''WITH native_dups AS MATERIALIZED (
-                        SELECT identity FROM history_native.native_rows
-                        WHERE namespace=? GROUP BY identity HAVING COUNT(*) > 1
-                    ),
-                    local_shadow AS MATERIALIZED (
-                        SELECT json_array(CAST(native_project AS TEXT), CAST(native_id AS TEXT)) AS skey
-                        FROM history_local_rows
-                        WHERE native_project IS NOT NULL AND native_id IS NOT NULL
-                    )
-                    INSERT INTO temp.effective_root_index(row_key,{cols})
-                    SELECT
-                        'N:'||COALESCE(n.project,'')||char(0)||COALESCE(n.identity,''),
-                        CASE WHEN n.identity IN (SELECT identity FROM native_dups) THEN n.public_id ELSE n.identity END,
-                        n.identity, n.project, n.kind, n.purpose,
-                        n.workspace_path, n.workspace_id,
-                        (loc.path IS NOT NULL), COALESCE(loc.available, n.available),
-                        n.title, n.description, n.created, COALESCE(n.recent, 0), n.ordinal,
-                        'idle', 0, 0, 0, 0, 0,
-                        'native', n.public_id, n.hidden_id, 0,
-                        'idle', 'Idle', 1,
-                        'native', n.name_source, n.auto_name, n.name_revision, n.name_policy_revision
-                    FROM history_native.native_rows n
-                    LEFT JOIN history_directory_locations loc ON loc.path=n.workspace_path
-                    WHERE n.namespace=? AND n.kind='root'
-                      AND (n.project IS NULL OR n.identity IS NULL
-                           OR json_array(CAST(n.project AS TEXT), CAST(n.identity AS TEXT)) NOT IN (SELECT skey FROM local_shadow))''',
-                (ns, ns),
-            )
-        else:
-            local_select = ','.join("COALESCE(recent,0)" if c == 'recent' else c for c in INDEX_COLUMNS)
-            db.execute(
-                f'''INSERT INTO temp.effective_root_index(row_key,{cols})
-                    SELECT 'L:'||id,{local_select} FROM history_local_rows WHERE session_kind='root' '''
-            )
-        if in_tx:
-            db.execute('RELEASE SAVEPOINT eff_idx_rebuild')
-    except Exception:
-        if in_tx:
-            db.execute('ROLLBACK TO SAVEPOINT eff_idx_rebuild')
-            db.execute('RELEASE SAVEPOINT eff_idx_rebuild')
-        raise
+                INSERT INTO temp.effective_root_index(row_key,{cols})
+                SELECT
+                    'N:'||json_array(n.project, n.identity),
+                    CASE WHEN n.project IS NOT NULL AND n.identity IN (SELECT identity FROM native_dups) THEN n.public_id ELSE n.identity END,
+                    n.identity, n.project, n.kind, n.purpose,
+                    n.workspace_path, n.workspace_id,
+                    (loc.path IS NOT NULL), COALESCE(loc.available, n.available),
+                    n.title, n.description, n.created, COALESCE(n.recent, 0), n.ordinal,
+                    'idle', 0, 0, 0, 0, 0,
+                    'native', n.public_id, n.hidden_id, 0,
+                    'idle', 'Idle', 1,
+                    'native', n.name_source, n.auto_name, n.name_revision, n.name_policy_revision
+                FROM history_native.native_rows n
+                LEFT JOIN history_directory_locations loc ON loc.path=n.workspace_path
+                WHERE n.namespace=? AND n.kind='root'
+                  AND (n.project IS NULL OR n.identity IS NULL
+                       OR json_array(CAST(n.project AS TEXT), CAST(n.identity AS TEXT)) NOT IN (SELECT skey FROM local_shadow))''',
+            (ns, ns),
+        )
+    else:
+        local_select = ','.join("COALESCE(recent,0)" if c == 'recent' else c for c in INDEX_COLUMNS)
+        db.execute(
+            f'''INSERT INTO temp.effective_root_index(row_key,{cols})
+                SELECT 'L:'||id,{local_select} FROM history_local_rows WHERE session_kind='root' '''
+        )
 
 
 def live_preserves_native_shadows(directory) -> bool:
@@ -350,7 +395,6 @@ def live_preserves_native_shadows(directory) -> bool:
         return True
     db = directory.db
     for sid, vals in directory._live_values.items():
-        # COLUMNS indices: 1=native_id, 2=native_project
         stored = db.execute(
             'SELECT native_project, native_id FROM history_local_rows WHERE id=?', (sid,)
         ).fetchone()
@@ -372,8 +416,6 @@ def build_materialized_root_cte(
     columns: tuple[str, ...],
 ):
     """Build a compact SQL CTE reading `temp.effective_root_index` + live overlay."""
-    import json
-
     selected_cols = [name for name in columns if name in required_fields]
     output_cols = [name for name in columns if name in requested_fields]
     has_live = bool(directory._live_values)
@@ -428,30 +470,37 @@ def build_materialized_root_cte(
         "AND b.base_activity_label NOT IN ('Approval requested','Answer requested','Check answer delivery'))"
     )
 
-    def _project_expr(name: str, alias: str = 'b', *, with_ns: bool = False) -> str:
+    def _project_expr(name: str, alias: str = 'b', *, with_ns: bool = False, is_live_local: bool = False) -> str:
+        # Native rows NEVER join local notice_status: they always retain idle/0 unread.
         if name == 'unread':
             if with_ns:
-                return 'COALESCE(ns.unread,0) AS unread'
+                return 'COALESCE(ns.unread,0) AS unread' if is_live_local else f"CASE WHEN {alias}.source='native' THEN 0 ELSE COALESCE(ns.unread,0) END AS unread"
             return '0 AS unread' if needs_notice_status else f'{alias}.unread AS unread'
         if name == 'activity_kind':
             if with_ns:
-                return f"CASE WHEN {current_error} THEN 'attention' WHEN {quiet} THEN CASE WHEN ns.unread THEN 'unread' ELSE 'idle' END ELSE {alias}.base_activity_kind END AS activity_kind"
+                local_expr = f"CASE WHEN {current_error} THEN 'attention' WHEN {quiet} THEN CASE WHEN ns.unread THEN 'unread' ELSE 'idle' END ELSE {alias}.base_activity_kind END"
+                return f"{local_expr} AS activity_kind" if is_live_local else f"CASE WHEN {alias}.source='native' THEN 'idle' ELSE {local_expr} END AS activity_kind"
             return (
-                f"CASE WHEN {alias}.base_activity_label IN ('Idle','New response') THEN 'idle' "
+                f"CASE WHEN {alias}.source='native' THEN 'idle' "
+                f"WHEN {alias}.base_activity_label IN ('Idle','New response') THEN 'idle' "
                 f"ELSE {alias}.base_activity_kind END AS activity_kind"
             )
         if name == 'activity_label':
             if with_ns:
-                return f"CASE WHEN {current_error} THEN 'Needs attention' WHEN {quiet} THEN CASE WHEN ns.unread THEN 'New response' ELSE 'Idle' END ELSE {alias}.base_activity_label END AS activity_label"
+                local_expr = f"CASE WHEN {current_error} THEN 'Needs attention' WHEN {quiet} THEN CASE WHEN ns.unread THEN 'New response' ELSE 'Idle' END ELSE {alias}.base_activity_label END"
+                return f"{local_expr} AS activity_label" if is_live_local else f"CASE WHEN {alias}.source='native' THEN 'Idle' ELSE {local_expr} END AS activity_label"
             return (
-                f"CASE WHEN {alias}.base_activity_label IN ('Idle','New response') THEN 'Idle' "
+                f"CASE WHEN {alias}.source='native' THEN 'Idle' "
+                f"WHEN {alias}.base_activity_label IN ('Idle','New response') THEN 'Idle' "
                 f"ELSE {alias}.base_activity_label END AS activity_label"
             )
+        if name == 'recent' and is_live_local:
+            return f'COALESCE({alias}.recent, 0) AS recent'
         return f'{alias}.{name} AS {name}'
 
     if not has_live:
         base_proj = ','.join(_project_expr(name, 'b', with_ns=has_notices) for name in selected_cols)
-        join_ns = ' LEFT JOIN notice_status ns ON ns.owner=b.id' if has_notices else ''
+        join_ns = " LEFT JOIN notice_status ns ON b.source!='native' AND ns.owner=b.id" if has_notices else ''
         ctes.append(f'all_directory_rows AS (SELECT {base_proj} FROM temp.effective_root_index b{join_ns})')
     else:
         if directory._native_path:
@@ -468,7 +517,7 @@ def build_materialized_root_cte(
                 'purpose': 'purpose',
             }
             live_raw_cols = []
-            needed_live_raw = set(selected_cols) | {'id', 'session_kind', 'base_activity_kind', 'base_activity_label'}
+            needed_live_raw = set(selected_cols) | {'id', 'session_kind', 'source', 'base_activity_kind', 'base_activity_label'}
             for name in INDEX_COLUMNS:
                 if name not in needed_live_raw:
                     continue
@@ -476,7 +525,7 @@ def build_materialized_root_cte(
                     f'CASE WHEN {named} THEN n.title ELSE l.title END' if name == 'title' else
                     f'CASE WHEN {historic} AND {name_current} THEN n.description ELSE l.description END' if name == 'description' else
                     'CASE WHEN n.identity IS NOT NULL THEN COALESCE((SELECT available FROM history_directory_locations p WHERE p.path=n.workspace_path),n.available) ELSE l.available END' if name == 'available' else
-                    f"CASE WHEN {historic} AND l.status NOT IN ('working','starting','stopping','ready') THEN MAX(l.recent,n.recent) ELSE l.recent END" if name == 'recent' else
+                    f"COALESCE(CASE WHEN {historic} AND l.status NOT IN ('working','starting','stopping','ready') THEN MAX(l.recent,n.recent) ELSE l.recent END, 0)" if name == 'recent' else
                     f'CASE WHEN {historic} THEN n.{canonical_fields[name]} ELSE l.{name} END' if name in canonical_fields else
                     f'CASE WHEN {name_current} THEN n.name_source ELSE l.name_source END' if name == 'name_source' else
                     f'CASE WHEN {policy_current} THEN n.auto_name ELSE l.auto_name END' if name == 'auto_name' else
@@ -494,19 +543,23 @@ def build_materialized_root_cte(
             live_src = 'live_merged'
         else:
             live_src = 'live_rows'
-        live_proj = ','.join(_project_expr(name, 'b', with_ns=has_notices) for name in selected_cols)
+        live_proj = ','.join(_project_expr(name, 'b', with_ns=has_notices, is_live_local=True) for name in selected_cols)
         base_proj = ','.join(_project_expr(name, 'b', with_ns=has_notices) for name in selected_cols)
-        join_ns = ' LEFT JOIN notice_status ns ON ns.owner=b.id' if has_notices else ''
+        join_live_ns = ' LEFT JOIN notice_status ns ON ns.owner=b.id' if has_notices else ''
+        join_base_ns = " LEFT JOIN notice_status ns ON b.source!='native' AND ns.owner=b.id" if has_notices else ''
+        # Source-isolated shadowing:
+        # - Local rows in temp.effective_root_index are shadowed ONLY by live_rows.id
+        # - Native rows in temp.effective_root_index are shadowed ONLY by live_rows.(native_project, native_id)
         ctes.append(
             f'''all_directory_rows AS (
-                SELECT {live_proj} FROM {live_src} b{join_ns} WHERE b.session_kind='root'
+                SELECT {live_proj} FROM {live_src} b{join_live_ns} WHERE b.session_kind='root'
                 UNION ALL
-                SELECT {base_proj} FROM temp.effective_root_index b{join_ns}
-                WHERE b.id NOT IN (SELECT id FROM live_rows)
-                  AND (b.source!='native' OR b.native_project IS NULL OR b.native_id IS NULL
+                SELECT {base_proj} FROM temp.effective_root_index b{join_base_ns}
+                WHERE (b.source!='native' AND b.id NOT IN (SELECT id FROM live_rows))
+                   OR (b.source='native' AND (b.native_project IS NULL OR b.native_id IS NULL
                        OR json_array(CAST(b.native_project AS TEXT), CAST(b.native_id AS TEXT)) NOT IN (
                            SELECT json_array(CAST(native_project AS TEXT), CAST(native_id AS TEXT))
-                           FROM live_rows WHERE native_project IS NOT NULL AND native_id IS NOT NULL))
+                           FROM live_rows WHERE native_project IS NOT NULL AND native_id IS NOT NULL)))
             )'''
         )
 

@@ -44,50 +44,43 @@ _WORKSPACE_COUNT_FIELDS = frozenset({
 })
 
 
-def _attach_summaries(directory, rows):
-    """Fetch JSON `summary` ONLY for the 20-50 rows in the visible page."""
-    if not rows:
-        return rows
+def _fetch_page_with_summaries(directory, cte_sql, page_select_sql, page_params):
+    """Select visible page rows and hydrate their `summary` in ONE SQLite statement.
+
+    Running summary hydration inside the same SQLite read snapshot prevents
+    interleaved delete/update races, avoids SQLite variable limits on large
+    shortcut windows, and dispatches strictly by `source` so colliding local
+    and native IDs can never cross ownership boundaries.
+    """
     from .history_directory import COLUMNS
     summary_idx = COLUMNS.index('summary')
     live = directory._live_values
-    local_ids = []
-    native_keys = []
+    if directory._native_path:
+        query = (
+            f"{cte_sql}, _page_rows AS MATERIALIZED ({page_select_sql}) "
+            "SELECT p.*, CASE WHEN p.source='native' THEN ("
+            "  SELECT n.value FROM history_native.native_rows n "
+            "  WHERE n.namespace=? AND n.project=p.native_project AND n.identity=p.native_id"
+            ") ELSE ("
+            "  SELECT hl.summary FROM history_local_rows hl WHERE hl.id=p.id"
+            ") END AS summary FROM _page_rows p"
+        )
+        full_params = [*page_params, directory._native_namespace]
+    else:
+        query = (
+            f"{cte_sql}, _page_rows AS MATERIALIZED ({page_select_sql}) "
+            "SELECT p.*, (SELECT hl.summary FROM history_local_rows hl WHERE hl.id=p.id) AS summary "
+            "FROM _page_rows p"
+        )
+        full_params = page_params
+    rows = list(_rows(directory, query, full_params))
+    hydrated = []
     for row in rows:
-        if 'summary' in row and row['summary'] is not None:
-            continue
-        sid = row['id']
-        if sid in live:
-            row['summary'] = live[sid][summary_idx]
-        elif row.get('source') == 'native' and directory._native_path:
-            native_keys.append((row.get('native_project'), row.get('native_id')))
-        else:
-            local_ids.append(sid)
-    if local_ids:
-        placeholders = ','.join('?' for _ in local_ids)
-        fetched = dict(directory.db.execute(
-            f'SELECT id, summary FROM history_local_rows WHERE id IN ({placeholders})',
-            local_ids,
-        ))
-        for row in rows:
-            if row.get('summary') is None and row['id'] in fetched:
-                row['summary'] = fetched[row['id']]
-    if native_keys and directory._native_path:
-        ns = directory._native_namespace
-        fetched_nat = {}
-        for proj, nid in native_keys:
-            if proj is None or nid is None:
-                continue
-            found = directory.db.execute(
-                'SELECT value FROM history_native.native_rows WHERE namespace=? AND project=? AND identity=?',
-                (ns, proj, nid),
-            ).fetchone()
-            if found is not None:
-                fetched_nat[(proj, nid)] = found[0]
-        for row in rows:
-            if row.get('summary') is None and row.get('source') == 'native':
-                row['summary'] = fetched_nat.get((row.get('native_project'), row.get('native_id')))
-    return rows
+        if row.get('source') != 'native' and row.get('id') in live:
+            row['summary'] = live[row['id']][summary_idx]
+        if row.get('summary') is not None:
+            hydrated.append(row)
+    return hydrated
 
 
 def _base(directory, state, *, archive=None, public_ids=None, root_workspace=False, fields=None):
@@ -142,7 +135,10 @@ def _base(directory, state, *, archive=None, public_ids=None, root_workspace=Fal
     pins = {identity: position for position, identity in reversed(list(enumerate(state.get('pinnedSessionIds', []))))}
     archived = set(state.get('conversationOrganization', {}).get('archived', {}))
     from . import effective_index
-    if effective_index.sync_nav_tables(directory, ws_id_rows, ws_path_rows, pins, archived):
+    if effective_index.sync_nav_tables(
+        directory, ws_id_rows, ws_path_rows, pins, archived, normalized_paths=use_norm_path
+    ):
+        path_table = 'temp.nav_ws_path_norm' if use_norm_path else 'temp.nav_ws_path_raw'
         path_join_lhs = 'directory_norm_path(d.workspace)' if use_norm_path else 'd.workspace'
         sql += f""", navigation_rows AS (
           SELECT d.*,
@@ -156,7 +152,7 @@ def _base(directory, state, *, archive=None, public_ids=None, root_workspace=Fal
             (ar.id IS NOT NULL) AS archived
           FROM directory_rows d
           LEFT JOIN temp.nav_ws_id wi ON wi.id = d.workspace_id
-          LEFT JOIN temp.nav_ws_path wp ON wp.pkey = {path_join_lhs}
+          LEFT JOIN {path_table} wp ON wp.pkey = {path_join_lhs}
           LEFT JOIN temp.nav_pins ps ON ps.id = d.id
           LEFT JOIN temp.nav_archived ar ON ar.id = d.id
         )"""
@@ -295,7 +291,11 @@ def _chat_query(directory, state, section, *, activity_counts=True, now=None):
     ordering = 'directory_lower(title)' if sort == 'name' else '-COALESCE(created,0)' if sort == 'created' else '-COALESCE(recent,0)'
     order = f'pin_position IS NULL,CASE WHEN pin_position IS NOT NULL THEN pin_position END,CASE WHEN pin_position IS NULL THEN {ordering} END,ordinal,id'
     if section in {'recent', 'shortcuts'}:
-        direct_ordering = 'directory_lower(title)' if sort == 'name' else '-COALESCE(created,0)' if sort == 'created' else 'recent DESC'
+        # temp.effective_root_index normalizes recent as NOT NULL COALESCE(..., 0) on
+        # both durable and live rows, so `recent DESC` hits eff_root_recent directly
+        # with exact parity; pure-SQL keeps `-COALESCE(recent,0)` for NULL parity.
+        recent_order = 'recent DESC' if 'temp.effective_root_index' in sql else '-COALESCE(recent,0)'
+        direct_ordering = 'directory_lower(title)' if sort == 'name' else '-COALESCE(created,0)' if sort == 'created' else recent_order
         order = f'{direct_ordering},ordinal,id'
     if grouped:
         directory.db.create_function('directory_group_rank', 5,
@@ -357,9 +357,11 @@ def chats(directory, state: dict[str, Any], *, section: str | None = None) -> Ch
         result = {'total':total,'index':index,'pages':pages,'start':start,'end':end,'scope':scope,'activityCounts':counts,'items':[]}
         if unfiltered_total is not None: result['unfilteredTotal'] = unfiltered_total
     labels = path_labels(row['path'] for row in workspaces)
-    rows = _attach_summaries(
+    rows = _fetch_page_with_summaries(
         directory,
-        list(_rows(directory, sql + f' SELECT * FROM filtered ORDER BY {order} LIMIT ? OFFSET ?', [*params, end - start, start])),
+        sql,
+        f'SELECT * FROM filtered ORDER BY {order} LIMIT ? OFFSET ?',
+        [*params, end - start, start],
     )
     result['items'] = [_chat_row(directory, row, labels) for row in rows]
     if section in {'search', 'workspace'}:
@@ -433,9 +435,11 @@ def pinned_navigation(directory, state, workspaces):
     ids = [row[0] for row in directory.db.execute(sql+' SELECT id FROM pin_rows ORDER BY position LIMIT ? OFFSET ?',[*params,end-start,start])]
     chat_ids = [key[len('session:'):] for key in ids if key.startswith('session:')]
     labels = path_labels(row['path'] for row in registrations)
-    rows = _attach_summaries(
+    rows = _fetch_page_with_summaries(
         directory,
-        list(_rows(directory, sql + ' SELECT * FROM filtered WHERE id IN (SELECT value FROM json_each(?))', [*params, json.dumps(chat_ids)])),
+        sql,
+        'SELECT * FROM filtered WHERE id IN (SELECT value FROM json_each(?))',
+        [*params, json.dumps(chat_ids)],
     )
     chats = {f'session:{row["id"]}': _chat_row(directory, row, labels) for row in rows}
     return {'items':[{'id':key,'kind':key.split(':',1)[0],'row':chats[key] if key in chats else workspace_rows[key]} for key in ids],

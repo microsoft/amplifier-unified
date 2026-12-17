@@ -697,8 +697,8 @@ class HistoryDirectory:
             raise ValueError('Workspace candidates cannot replace an exact source scope.')
 
         # Fast path: use connection-local materialized temp.effective_root_index
-        # for unscoped root-only queries without heavy summary/parent columns.
-        if (roots_only and not scoped and not notice_values and not local_only):
+        # for unscoped, non-workspace-candidate root-only queries without heavy summary/parent columns.
+        if (roots_only and not scoped and native_root_workspace is None and not notice_values and not local_only):
             from . import effective_index
             from .managed_deletion import CatalogSuppression
             hidden = state.get('hiddenNativeSessions', [])
@@ -845,21 +845,21 @@ class HistoryDirectory:
         if self._native_path:
             parameters.append(self._native_namespace)
         if self._native_path and not local_only:
-            # For unscoped scans (e.g. ShellQueryModel with PRAGMA query_only=ON),
+            # For unscoped root-only scans (e.g. ShellQueryModel with PRAGMA query_only=ON),
             # compute duplicate native IDs and local shadow keys ONCE as MATERIALIZED
             # CTEs instead of running correlated EXISTS/location subqueries per row.
-            use_bulk_native = not scoped and native_root_workspace is None
+            use_bulk_native = roots_only and not scoped and native_root_workspace is None
             if use_bulk_native:
-                root_filter = " AND n.kind='root'" if roots_only else ''
                 native = f'''native_dup_ids AS MATERIALIZED (
                     SELECT identity FROM history_native.native_rows
-                    WHERE namespace=? GROUP BY identity HAVING COUNT(*) > 1
+                    WHERE namespace=? AND project IS NOT NULL AND identity IS NOT NULL
+                    GROUP BY identity HAVING COUNT(DISTINCT project) > 1
                 ), local_shadow_keys AS MATERIALIZED (
                     SELECT json_array(CAST(native_project AS TEXT), CAST(native_id AS TEXT)) AS skey
                     FROM stored_local_rows
                     WHERE native_project IS NOT NULL AND native_id IS NOT NULL
                 ), native_rows AS (
-                    SELECT CASE WHEN n.identity IN (SELECT identity FROM native_dup_ids) THEN n.public_id ELSE n.identity END AS id,
+                    SELECT CASE WHEN n.project IS NOT NULL AND n.identity IN (SELECT identity FROM native_dup_ids) THEN n.public_id ELSE n.identity END AS id,
                         n.identity AS native_id,n.project AS native_project,{parent} AS parent_id,n.parent_id AS native_parent_id,
                         n.kind AS session_kind,n.purpose,n.workspace_path AS workspace,n.workspace_id,
                         (loc.path IS NOT NULL) AS managed,
@@ -871,7 +871,7 @@ class HistoryDirectory:
                         1 AS history_managed,'native' AS title_source,n.name_source,n.auto_name,n.name_revision,n.name_policy_revision
                     FROM history_native.native_rows n
                     LEFT JOIN history_directory_locations loc ON loc.path=n.workspace_path
-                    WHERE n.namespace=?{root_filter}
+                    WHERE n.namespace=? AND n.kind='root'
                       AND (n.project IS NULL OR n.identity IS NULL
                            OR json_array(CAST(n.project AS TEXT), CAST(n.identity AS TEXT)) NOT IN (SELECT skey FROM local_shadow_keys))
                 )'''
