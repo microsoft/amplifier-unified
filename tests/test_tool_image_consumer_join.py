@@ -502,3 +502,141 @@ async def test_computers_screenshot_publishes_hydrates_and_reloads_without_repla
         assert reload_provider.observed == [[]]
     finally:
         await resumed.cleanup()
+
+
+async def test_app_control_multi_image_publishes_hydrates_and_reloads(tmp_path, monkeypatch):
+    monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(tmp_path / "app"))
+    _, png = picture(tmp_path, "PNG")
+    _, jpeg = picture(tmp_path, "JPEG")
+    call_input = {"operation": "dispatch", "args": {
+        "action": "computers.call",
+        "args": {"name": "amplifier_reach_call", "arguments": {"method": "desktop.observe", "params": {}}},
+    }}
+
+    async def multi_bridge(operation, args):
+        if operation == "dispatch" and args.get("action") == "computers.call":
+            return {"accepted": True, "result": {"content": [
+                {"type": "text", "text": '{"ok": true}'},
+                {"type": "image", "mimeType": "image/png", "data": base64.b64encode(png).decode()},
+                {"type": "image", "mimeType": "image/jpeg", "data": base64.b64encode(jpeg).decode()},
+            ]}}
+        return None
+
+    class MultiImageProvider(ScriptedReadProvider):
+        async def complete(self, request, **kwargs):
+            if any(media.NAMESPACE in (m.metadata or {}) for m in request.messages):
+                assert request is self.counted and self.checkpoint_seen()
+                self.capability.validate(request, purpose="transport", request_options=kwargs)
+            self.observed.append([(m.role, m.tool_call_id, base64.b64decode(b.source["data"]))
+                                  for m in request.messages if isinstance(m.content, list)
+                                  for b in m.content if b.type == "image"])
+            self.calls += 1
+            if self.calls == 1 and self.read:
+                return ChatResponse(content=[ToolCallBlock(
+                    id="call-app-multi", name="app_control", input=call_input)])
+            return ChatResponse(content=[TextBlock(text="offline completion")])
+
+    provider = MultiImageProvider(tmp_path / "unused")
+    session, store, checkpoint, _, _, host = await actual_root(tmp_path, provider, bridge=multi_bridge)
+    try:
+        assert await session.execute("Capture two images") == "offline completion"
+        assert host.sealed and provider.calls == 2
+        assert provider.observed[-1] == [("tool", "call-app-multi", png), ("tool", "call-app-multi", jpeg)]
+        await checkpoint()
+    finally:
+        await session.cleanup()
+
+    reload_provider = MultiImageProvider(tmp_path / "unused", read=False)
+    resumed, _, checkpoint, _, checks, host = await actual_root(tmp_path, reload_provider, store=store)
+    try:
+        loaded, _ = store.load("root-consumer-join")
+        await resumed.coordinator.get("context").set_messages(loaded)
+        await checkpoint()
+        await resumed.execute("Describe both saved images")
+        assert reload_provider.observed == [[("tool", "call-app-multi", png), ("tool", "call-app-multi", jpeg)]]
+        assert checks == [] and host.sealed
+    finally:
+        await resumed.cleanup()
+
+
+async def test_read_file_image_cannot_rebind_to_other_tool_or_pending_reuse(tmp_path, monkeypatch):
+    from amplifier_foundation.session.media import MediaRefusal
+
+    monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(tmp_path / "app"))
+    path, original = picture(tmp_path, "PNG")
+    provider = ScriptedReadProvider(path)
+    session, store, checkpoint, _, _, _ = await actual_root(tmp_path, provider)
+    try:
+        assert await session.execute("Read the image") == "offline completion"
+        assert provider.observed[-1] == [("tool", "call-first-image", original)]
+        canonical = await checkpoint()
+        ref = next(row["metadata"][media.NAMESPACE]["refs"][0]
+                   for row in canonical if row.get("tool_call_id") == "call-first-image")
+
+        # Denying read_file path must still refuse validation even if an in-flight
+        # non-read_file tool call reuses the same call_id in policy.pending.
+        mounted_read_file(session.coordinator).denied_read_paths = [str(tmp_path)]
+        policy = session.coordinator.get_capability("web.media.source_policy")
+        await policy.observe("tool:pre", {"tool_name": "computers", "tool_call_id": "call-first-image", "tool_input": {}})
+        with pytest.raises(MediaRefusal):
+            policy.validate(ref, purpose="model")
+    finally:
+        await session.cleanup()
+
+    # Cleanly rewriting both assistant and tool rows to 'computers' cannot bypass read_file classification.
+    reload_provider = ScriptedReadProvider(path, read=False)
+    resumed, _, checkpoint, _, _, _ = await actual_root(tmp_path, reload_provider, store=store)
+    try:
+        loaded, _ = store.load("root-consumer-join")
+        await resumed.coordinator.get("context").set_messages(
+            _rename_canonical_tool(loaded, "call-first-image", "computers"))
+        await checkpoint()
+        await resumed.execute("Attempt read_file rebind as computers")
+        assert reload_provider.observed == [[]]
+    finally:
+        await resumed.cleanup()
+
+
+async def test_source_policy_pending_lifecycle_nested_errors_and_malformed_ids(tmp_path, monkeypatch):
+    from amplifier_web.read_policy import tool_media_sources
+
+    monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(tmp_path / "app"))
+    provider = ScriptedReadProvider(tmp_path / "unused", read=False)
+    session, _, _, _, _, _ = await actual_root(tmp_path, provider)
+    try:
+        coordinator = session.coordinator
+        policy = coordinator.get_capability("web.media.source_policy")
+
+        # Nested tool dispatches never enter policy.pending.
+        await coordinator.hooks.emit("tool:pre", {
+            "tool_name": "computers", "tool_call_id": "nested-1", "parent_tool_call_id": "outer-1", "tool_input": {}})
+        await coordinator.hooks.emit("tool:pre", {
+            "tool_name": "computers", "tool_call_id": "nested-2", "dispatch_source": "tool_exec", "tool_input": {}})
+        assert policy.pending == {}
+
+        # tool:error clears only the failed call, preserving concurrent calls.
+        await coordinator.hooks.emit("tool:pre", {"tool_name": "computers", "tool_call_id": "c-1", "tool_input": {}})
+        await coordinator.hooks.emit("tool:pre", {"tool_name": "computers", "tool_call_id": "c-2", "tool_input": {}})
+        await coordinator.hooks.emit("tool:error", {"tool_name": "computers", "tool_call_id": "c-1"})
+        assert set(policy.pending) == {"c-2"}
+
+        # cancel:completed and execution:end clear remaining pending observations.
+        await coordinator.hooks.emit("cancel:completed", {})
+        assert policy.pending == {}
+        await coordinator.hooks.emit("tool:pre", {"tool_name": "computers", "tool_call_id": "c-3", "tool_input": {}})
+        await coordinator.hooks.emit("execution:end", {})
+        assert policy.pending == {}
+
+        # session.cleanup() clears pending entries even without terminal hook events.
+        await coordinator.hooks.emit("tool:pre", {"tool_name": "computers", "tool_call_id": "c-4", "tool_input": {}})
+        assert "c-4" in policy.pending
+    finally:
+        await session.cleanup()
+    assert policy.pending == {}
+
+    # Unhashable / malformed canonical IDs never raise TypeError.
+    malformed = [
+        {"role": "assistant", "tool_calls": [{"id": ["unhashable"], "name": "computers", "arguments": {}}]},
+        {"role": "tool", "name": "computers", "tool_call_id": {"bad": 1}, "metadata": {media.NAMESPACE: {"refs": [{}]}}},
+    ]
+    assert tool_media_sources(malformed, "root-consumer-join") == ({}, {})
