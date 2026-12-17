@@ -42,11 +42,11 @@ const layoutMatches=(s,e)=>{
   if(!s.canvas.rendered||s.canvas.hidden||!near(s.canvas.bounds.x,right(s.chat)+gap)||!near(right(s.canvas.bounds),e.width))return false;
  }else if(s.canvas.rendered||!near(right(s.chat),e.width))return false;
  if(e.chatWidth!==undefined&&!near(s.chat.width,e.chatWidth))return false;
- // This browser's default chat width is 820px, less the edges of a narrower
+ // This browser's default chat width is 960px, less the edges of a narrower
  // transcript. The transcript and the composer each keep one scrollbar gutter
  // beside that column. A request is no longer a capped card above the composer,
  // so its height has no share-of-viewport limit.
- const edge=s.transcript.width<=520?14:24,column=Math.min(820,s.transcript.width-edge*2),
+ const edge=s.transcript.width<=520?14:24,column=Math.min(960,s.transcript.width-edge*2),
   width=column-s.transcript.gutter,x=s.chatContent.x+(s.chatContent.width-column)/2;
  return columnMatches(s)&&[...s.approvals,s.composer].every(box=>near(box.x,x)&&near(box.width,width))
   &&s.approvals.every(box=>box.height>0)&&s.requests.every(ids=>ids.length===1);
