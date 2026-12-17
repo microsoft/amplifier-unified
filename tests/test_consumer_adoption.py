@@ -343,7 +343,7 @@ async def test_adoption_keeps_claimed_execution_and_old_runtime_addresses(legacy
         db.execute("update state_records set value=? where kind='global' and id='updates'", (
             json.dumps({'phase': 'error', 'error': 'original reference inspection failure',
                         'application': {'waitingForSettlement': True, 'canInstall': False}}),))
-    control = home / 'sessions' / sid / 'control-state.json'
+    control = execution.path(home, sid)
     pointer = (home / 'updates/application-active.json').read_bytes()
     original_files = [home / 'app.sqlite3', control,
                       *[path for folder in roots for path in folder.rglob('*') if path.is_file()]]

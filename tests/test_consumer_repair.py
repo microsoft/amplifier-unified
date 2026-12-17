@@ -240,7 +240,7 @@ def paused_chat(current, *, between_turns=False):
             workers=[{"id": "original-child", "status": "paused"}],
             configurationBusy=True, pendingConfiguration={"phase": "error", "effect": "unknown"})
         db.execute("update state_records set value=? where kind='session'", (json.dumps(row),))
-    control = home / "sessions/retained-chat/control-state.json"
+    control = execution.path(home, "retained-chat")
     before.update({path: path.read_bytes() for path in (home / "app.sqlite3", control)})
     return record
 

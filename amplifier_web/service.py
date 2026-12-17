@@ -133,10 +133,11 @@ ACTION_DEFINITIONS = {
     "peer.preview": ("Inspect a receipt-bound source in a read-only Canvas preview without selecting or starting it.", schema({
         "proof": string(4096), "sourceSessionId": string(200)}, ["proof", "sourceSessionId"])),
     "session.warm": ("Prepare a conversation in the background without sending input or requesting takeover", schema({"id": string(200)})),
-    "runtime.retention.update": ("Set this host's idle worker count and lifetime", schema({"patch": {
+    "runtime.retention.update": ("Set this host's idle worker count, lifetime, and optional warm RSS budget", schema({"patch": {
         "type": "object", "properties": {
             "max_warm_workers": {"type": "integer", "minimum": 0},
-            "idle_timeout_hours": {"type": "number", "minimum": 0}}, "additionalProperties": False}}, ["patch"])),
+            "idle_timeout_hours": {"type": "number", "minimum": 0},
+            "max_warm_rss_mb": {"anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 16777216}, {"type": "null"}]}}, "additionalProperties": False}}, ["patch"])),
     "session.takeover": ("Explicitly request execution ownership here; the current owner saves and releases automatically.", schema({"id": string(200)})),
     "session.rename": ("Rename a conversation", schema({"id": string(100), "title": string(200)})),
     "session.naming.backfill": ("Name existing chats that still have a fallback or placeholder title and Auto naming on, without starting a conversation worker or replaying work: one naming call per chat with the default provider, at most two at a time. Manual and generated names, Auto=false, busy chats and worker/internal sessions are skipped. Omit ids to take the most recent eligible chats up to limit (default 20, max 200). Progress is each chat's naming.status; the summary (named, skipped and failed with reasons) is /namingBackfill.", schema({"ids": {"type": "array", "items": string(100), "maxItems": 200}, "limit": {"type": "integer", "minimum": 1, "maximum": 200}}, [])),
