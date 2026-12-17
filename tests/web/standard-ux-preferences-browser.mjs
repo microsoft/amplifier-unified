@@ -73,11 +73,11 @@ for(const variant of variants){
    evidence.assertion('Plan location choices',await planLocation.locator('option').evaluateAll(options=>options.map(option=>option.value)),['inline','overview']);
    await expect(planLocation).toHaveValue('inline');
    for(const value of ['overview','inline']){await setPresentation('planPlacement',value,planLocation);await expect(planLocation).toHaveValue(value)}
-   const collapse=page.getByRole('checkbox',{name:'Collapse earlier updates',exact:true});for(const value of [true,false])await setPresentation('collapseInterimReplies',value,collapse,'checkbox');
+   const collapse=page.getByRole('checkbox',{name:'Collapse earlier updates',exact:true});for(const value of [false,true])await setPresentation('collapseInterimReplies',value,collapse,'checkbox');
    await expect(page.getByRole('group',{name:'Appearance profile',exact:true}).getByRole('button',{name:'This browser',exact:true})).toHaveAttribute('aria-pressed','true');
    for(const value of ['conversation','work','balanced']){await setPresentation('layout',value,page.getByRole('combobox',{name:'Layout',exact:true}));await expect(page.locator('#amp-one')).toHaveAttribute('data-layout',value)}
    const decorations=page.getByRole('checkbox',{name:'Show background decorations',exact:true});for(const value of [false,true]){await setPresentation('decorations',value,decorations,'checkbox');await expect(page.locator('#amp-one')).toHaveAttribute('data-decorations',value?'on':'off')}
-   await evidence.action('Reload after accepted preferences',()=>page.reload());await section('appearance');const current=await presentation();for(const [key,value] of Object.entries({scheme:'system',interfaceDetail:'standard',planPlacement:'inline',collapseInterimReplies:false,layout:'balanced',decorations:true}))evidence.assertion('Reload preserves '+key,current[key],value);
+   await evidence.action('Reload after accepted preferences',()=>page.reload());await section('appearance');const current=await presentation();for(const [key,value] of Object.entries({scheme:'system',interfaceDetail:'standard',planPlacement:'inline',collapseInterimReplies:true,layout:'balanced',decorations:true}))evidence.assertion('Reload preserves '+key,current[key],value);
   });
   await probe('notification-defaults',['notifications.phone','notifications.browser'],async()=>{
    await section('notifications');const badge=page.getByRole('checkbox',{name:'Response badge',exact:true});await expect(badge).toHaveAccessibleDescription(/^Count finished responses in the app badge\./);await expect(badge).not.toBeChecked();evidence.assertion('Badge initially off',(await state()).notificationSettings?.completionBadge??false,false);

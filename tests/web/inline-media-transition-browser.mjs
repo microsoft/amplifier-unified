@@ -103,6 +103,17 @@ try{
   await figure.dispose();
  };
  await page.goto(base);await showFixtureConversation(page);await expect(page.getByText('The final next step.',{exact:true})).toBeVisible();
+ // Explicitly disable the collapse preference: this test covers the ordinary
+ // (unfolded) message path. With the default now ON, the fixture's ordinary
+ // phase would otherwise be folded and silently prove nothing.
+ await openSettingsPage(page,'appearance');
+ const mediaAdvanced=page.locator('.a-appearance-more');
+ if(!await mediaAdvanced.evaluate(node=>node.open))await mediaAdvanced.locator(':scope > summary').click();
+ const mediaCollapse=page.getByRole('checkbox',{name:'Collapse earlier updates',exact:true});
+ await expect(mediaCollapse).toBeVisible();await mediaCollapse.uncheck();
+ await page.waitForFunction(()=>window.amplifier.getState().appearance?.effective?.collapseInterimReplies===false);
+ await page.getByRole('button',{name:'Close panel',exact:true}).click();
+ await expect(page.locator('[data-interim-group]')).toHaveCount(0);
  await applied(initialBusy,true);
  await page.waitForTimeout(250);assert.equal(requests.length,0,'ordinary messages defer while busy');
  await discover('ordinary-ready');const ordinaryCount=requests.length;
@@ -113,7 +124,7 @@ try{
  const advanced=page.locator('.a-appearance-more');
  if(!await advanced.evaluate(node=>node.open))await advanced.locator(':scope > summary').click();
  const collapse=page.getByRole('checkbox',{name:'Collapse earlier updates',exact:true});
- await expect(collapse).toBeVisible();await collapse.check();
+ await expect(collapse).toBeVisible();await collapse.check(); // fold from here on; explicitly unchecked for the ordinary phase above (default is ON)
  await page.waitForFunction(()=>window.amplifier.getState().appearance?.effective?.collapseInterimReplies===true);
  await page.getByRole('button',{name:'Close panel',exact:true}).click();
  await expect(page.locator('[data-interim-group]')).toHaveCount(1);await expect(page.getByText('Retained interim animation',{exact:true})).toBeVisible();
@@ -126,7 +137,7 @@ try{
  const foldedCount=requests.length;await page.waitForTimeout(300);assert.equal(requests.length,foldedCount,'settled view does not poll');
  await expect(page.getByRole('button',{name:'Retry media metadata'})).toHaveCount(0);
  assert.deepEqual(errors,[]);await page.screenshot({path:out+'/settled.png'});
- await writeFile(out+'/result.json',JSON.stringify({passed:true,ordinaryMessagePath:true,foldedInterimPath:true,initialBusyMetadataRequests:0,foldedBusyMetadataRequests:0,ordinarySettledRequests:ordinaryCount,foldedSettledRequests:foldedCount,qualifiedMediaRetainedDuringBusy:true,messageId,qualified,requests,transitions,dispatchWitness:await witness(),errors,scope:'Built bundled client + real ephemeral AppService/GIF registry; synthetic configurationBusy publication, not real provider bundle switching.'},null,2)+'\n');
+ await writeFile(out+'/result.json',JSON.stringify({passed:true,ordinaryMessagePath:true,foldedInterimPath:true,initialBusyMetadataRequests:0,foldedBusyMetadataRequests:0,ordinarySettledRequests:ordinaryCount,foldedSettledRequests:foldedCount,qualifiedMediaRetainedDuringBusy:true,messageId,qualified,requests,transitions,dispatchWitness:await witness(),errors,scope:'Built bundled client + real ephemeral AppService/GIF registry; synthetic configurationBusy publication, not real provider bundle switching. Collapse preference explicitly toggled off then on, since the new default is ON.'},null,2)+'\n');
  console.log('Browser media transition paths passed');
 }catch(error){await writeFile(out+'/failure.txt',String(error.stack)+'\n'+log);await writeFile(out+'/failure-requests.json',JSON.stringify({requests,transitions,responseErrors,dispatchWitness:page?await page.evaluate(()=>window.mediaDiscoveryWitness||[]).catch(()=>[]):[]},null,2));if(page)await page.screenshot({path:out+'/failure.png'}).catch(()=>{});throw error}
 finally{if(browser)await browser.close();fixture.kill('SIGTERM');await exited;await writeFile(out+'/fixture.log',log)}

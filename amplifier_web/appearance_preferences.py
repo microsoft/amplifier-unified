@@ -24,7 +24,7 @@ DEFAULTS = {
         'outputTokens', 'grossTotalTokens', 'cacheReadTokens', 'cacheWriteTokens',
         'reasoningTokens', 'voiceSeconds', 'costUsd', 'calls'],
     'conversationStatus': False, 'workStartView': 'appearance',
-    'collapseInterimReplies': False, 'planPlacement': 'composer',
+    'collapseInterimReplies': True, 'planPlacement': 'composer',
     'decorations': True, 'density': 'comfortable',
 }
 
