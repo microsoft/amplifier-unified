@@ -3,53 +3,53 @@
   "kind": "amplifier-reach-caller",
   "source": {
     "repository": "https://github.com/bkrabach/amplifier-smart-tool-reach",
-    "revision": "eddbc06d35c173359650cb1d68ab664f0e5804cc"
+    "revision": "1ff083ca7232aa5996f84364e76ea12fcef7e28b"
   },
   "bootstrap": {
-    "sourceRevision": "eddbc06d35c173359650cb1d68ab664f0e5804cc",
+    "sourceRevision": "1ff083ca7232aa5996f84364e76ea12fcef7e28b",
     "path": "common/amplifier_reach/bootstrap.py",
     "sha256": "1da41334433f8188997535f55fda79a55dc7d580fc686aeef9fc19f8177a3491"
   },
   "release": {
     "schema": 1,
-    "version": "0.6.4",
-    "source_revision": "eddbc06d35c173359650cb1d68ab664f0e5804cc",
+    "version": "0.6.5",
+    "source_revision": "1ff083ca7232aa5996f84364e76ea12fcef7e28b",
     "platforms": {
       "linux-aarch64": {
-        "url": "https://github.com/bkrabach/amplifier-smart-tool-reach/releases/download/v0.6.4/amplifier-reach-linux-aarch64.tar.gz",
-        "sha256": "e138da09d803088968cf83b5607d6fc25041277e8687cc3b9530b268d1c654a0",
-        "bytes": 138909311,
+        "url": "https://github.com/bkrabach/amplifier-smart-tool-reach/releases/download/v0.6.5/amplifier-reach-linux-aarch64.tar.gz",
+        "sha256": "29f67ab3d083d3fae6514e13f38537580a431f63cb5565290794b48795cdaedb",
+        "bytes": 138985647,
         "executable": "amplifier-reach/amplifier-reach"
       },
       "linux-x86_64": {
-        "url": "https://github.com/bkrabach/amplifier-smart-tool-reach/releases/download/v0.6.4/amplifier-reach-linux-x86_64.tar.gz",
-        "sha256": "2d7975f9e9adc52fd34e5ede14a4da9e9d13f756e5c0f9f7c8882a144f2ce920",
-        "bytes": 142046963,
+        "url": "https://github.com/bkrabach/amplifier-smart-tool-reach/releases/download/v0.6.5/amplifier-reach-linux-x86_64.tar.gz",
+        "sha256": "d44d8312b2882bc857097f94356cb253d334e38cf4021a8c764fcd64fc26efea",
+        "bytes": 142131984,
         "executable": "amplifier-reach/amplifier-reach"
       },
       "windows-arm64": {
-        "url": "https://github.com/bkrabach/amplifier-smart-tool-reach/releases/download/v0.6.4/amplifier-reach-windows-arm64.zip",
-        "sha256": "83e4952396d6bd4cd18863a309f6ffdb441942872d4261d9041657c3c8f093e6",
-        "bytes": 102739555,
+        "url": "https://github.com/bkrabach/amplifier-smart-tool-reach/releases/download/v0.6.5/amplifier-reach-windows-arm64.zip",
+        "sha256": "e8c040f0a28143173cff3b2d824c67df150274788ce26ae116b13170b5af72a5",
+        "bytes": 102826374,
         "executable": "amplifier-reach/amplifier-reach.exe"
       },
       "windows-x86_64": {
-        "url": "https://github.com/bkrabach/amplifier-smart-tool-reach/releases/download/v0.6.4/amplifier-reach-windows-x86_64.zip",
-        "sha256": "5fcf2b5bc4d076e82dc562d50dd9729049ab6276ba55a6a7c851cf67386cf8ec",
-        "bytes": 112376267,
+        "url": "https://github.com/bkrabach/amplifier-smart-tool-reach/releases/download/v0.6.5/amplifier-reach-windows-x86_64.zip",
+        "sha256": "0ea370b25646409ddec07101abbfaa2b31bfaed6492224fc70ac9d1b3350ad9c",
+        "bytes": 112463228,
         "executable": "amplifier-reach/amplifier-reach.exe"
       },
       "macos-arm64": {
-        "url": "https://github.com/bkrabach/amplifier-smart-tool-reach/releases/download/v0.6.4/amplifier-reach-0.6.4-macos-arm64.zip",
-        "sha256": "c8147604553cfe298af669630f7102ff1c2483cb75a8ba4927fe0de3f9312f55",
-        "bytes": 120057877,
+        "url": "https://github.com/bkrabach/amplifier-smart-tool-reach/releases/download/v0.6.5/amplifier-reach-0.6.5-macos-arm64.zip",
+        "sha256": "202f8a32f1e0e451b0b288a41c5215067d5afb4366ed70135f86ff54fe7e62e3",
+        "bytes": 120152732,
         "executable": "Amplifier Reach.app/Contents/Resources/runner/amplifier-reach",
         "app": "Amplifier Reach.app"
       },
       "macos-x86_64": {
-        "url": "https://github.com/bkrabach/amplifier-smart-tool-reach/releases/download/v0.6.4/amplifier-reach-0.6.4-macos-x86_64.zip",
-        "sha256": "52131bed05fe0677415d45eca339b0ed0327f8895379ca1970b645b863bd222c",
-        "bytes": 122400664,
+        "url": "https://github.com/bkrabach/amplifier-smart-tool-reach/releases/download/v0.6.5/amplifier-reach-0.6.5-macos-x86_64.zip",
+        "sha256": "2bdd817f8210c1ca43f91aad367e18d8910868a6fc9630bd093059ed8edfba37",
+        "bytes": 122494046,
         "executable": "Amplifier Reach.app/Contents/Resources/runner/amplifier-reach",
         "app": "Amplifier Reach.app"
       }
