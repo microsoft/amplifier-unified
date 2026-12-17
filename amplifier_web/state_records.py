@@ -20,9 +20,10 @@ def initialize(db):
     db.execute('''CREATE TABLE IF NOT EXISTS state_records (
         kind TEXT NOT NULL CHECK(kind IN ('session','runtime','revision','global')),
         id TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(kind,id))''')
-    from . import execution_store, worker_store
+    from . import execution_store, streaming_preview, worker_store
     execution_store.initialize(db)
     worker_store.initialize(db)
+    streaming_preview.initialize(db)
 
 
 def load(db, *, decode=json.loads):
@@ -153,6 +154,12 @@ def save(db, state, references, session_ids, global_keys=()):
         ]
         if stale_workers:
             worker_store.delete_sessions(db, stale_workers)
+    if session_ids:
+        from . import streaming_preview
+        if streaming_preview.has_any_rows(db):
+            removed_previews = [identity for identity in session_ids if references.get(identity) is None]
+            if removed_previews:
+                streaming_preview.delete_sessions(db, removed_previews)
     return changed_globals
 
 
@@ -179,6 +186,9 @@ def load_working(db, identities=()):
             state[identity] = value['value']
     requested = set(identities)
     requested.update(identity for identity, in db.execute('SELECT id FROM history_local_rows WHERE startup=1'))
+    from . import streaming_preview
+    if streaming_preview.has_any_rows(db):
+        requested.update(identity for identity, in db.execute('SELECT session_id FROM streaming_preview'))
     if state.get('selectedSessionId'):
         requested.add(state['selectedSessionId'])
     for identity in requested:

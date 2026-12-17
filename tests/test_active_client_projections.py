@@ -129,10 +129,12 @@ async def test_slow_scoped_subscriber_gets_latest_affected_revision_not_unrelate
     for number in range(6):
         await app.on_runtime_event('assistant.delta', {'sessionId': rows[0]['id'], 'text': str(number)})
         await app._flush_pending_progress()
-    assert queue.qsize() == 4
-    frames = [queue.get_nowait() for _ in range(4)]
-    assert frames[-1]['revision'] == app.state['revision']
-    assert frames[-1]['sessions'][0]['streaming'] == '012345'
+    # Latest-only SubscriberSlot coalesces rapid state frames to the newest revision
+    # instead of holding 4 stale snapshot copies in a FIFO queue.
+    assert queue.qsize() == 1
+    latest = queue.get_nowait()
+    assert latest['revision'] == app.state['revision']
+    assert latest['sessions'][0]['streaming'] == '012345'
     # Unrelated detail commits do not needlessly copy or queue X's body.
     app._publish(session_ids={rows[1]['id']}, detail_only=True)
     assert queue.empty()
@@ -437,7 +439,10 @@ async def test_ordinary_snapshots_repair_a_dropped_shell_invalidation(app_factor
         assert chat_resource(completed)['value']['chatNavigation']['total'] == 0
         for _ in range(4):
             app._publish()
-        frames = [queue.get_nowait() for _ in range(4)]
+        frames = []
+        while not queue.empty():
+            frames.append(queue.get_nowait())
+        assert frames
         assert all('shellClientId' not in frame for frame in frames)
         assert all(frame['shellResources'] == completed['shellResources'] for frame in frames)
         assert all(frame['shellResources']['demandId'] == 1 for frame in frames)
