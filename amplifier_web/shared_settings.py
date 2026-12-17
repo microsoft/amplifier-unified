@@ -6,18 +6,61 @@ bundle composition has separate merge rules; it must not change this contract.
 """
 from __future__ import annotations
 
-from collections import OrderedDict
 import copy
+import os
+import threading
+from collections import OrderedDict
 from pathlib import Path
 
 from .session_files import amplifier_home, project_slug, validate_id
+
+_YAML_CACHE_LOCK = threading.Lock()
+_YAML_CACHE: OrderedDict[tuple, dict] = OrderedDict()
+_YAML_CACHE_LIMIT = 256
+_YAML_LOADER = None
 
 
 # Provider probes import host configuration without activating a session. Keep
 # Foundation imports at the actual settings operation, not at probe startup.
 def read_yaml(path):
-    from amplifier_foundation.settings import read_yaml as read
-    return read(path)
+    """Read a YAML mapping with C-accelerated CSafeLoader and stat-keyed caching.
+
+    Preserves exact amplifier_foundation.settings.read_yaml semantics:
+    missing/empty -> {}, non-dict -> ValueError, and returns a fresh deep copy
+    so caller mutations never affect cached entries.
+    """
+    global _YAML_LOADER
+    target = Path(path)
+    try:
+        info = os.stat(target)
+    except FileNotFoundError:
+        return {}
+    key = (os.path.abspath(os.fspath(target)), info.st_dev, info.st_ino,
+           info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+    with _YAML_CACHE_LOCK:
+        cached = _YAML_CACHE.get(key)
+        if cached is not None:
+            _YAML_CACHE.move_to_end(key)
+            return copy.deepcopy(cached)
+    if _YAML_LOADER is None:
+        import yaml
+        _YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    import yaml
+    try:
+        raw = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    value = yaml.load(raw, Loader=_YAML_LOADER)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"Settings must be a mapping: {target}")  # noqa: TRY004 - invalid file content
+    with _YAML_CACHE_LOCK:
+        _YAML_CACHE[key] = copy.deepcopy(value)
+        _YAML_CACHE.move_to_end(key)
+        while len(_YAML_CACHE) > _YAML_CACHE_LIMIT:
+            _YAML_CACHE.popitem(last=False)
+    return value
 
 
 def overlay(base, patch):

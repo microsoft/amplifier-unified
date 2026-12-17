@@ -16,6 +16,7 @@ from pathlib import Path
 import shutil
 import signal
 import sys
+import threading
 import time
 import uuid
 from typing import Any, Awaitable, Callable
@@ -432,6 +433,7 @@ class RuntimeManager:
         self._locks: dict[str, asyncio.Lock] = {}
         self._closed = False
         self._retired = {}
+        self._consumer_runtime_lock = threading.Lock()
         self._ephemeral_mcp = {}  # Current trusted attachments only; never durable session configuration.
         self._execution_state = None
         self._configuration_revision = lambda: 0
@@ -621,15 +623,21 @@ class RuntimeManager:
 
     def _load_consumer_runtime(self, folder, checksum, *, qualification=None):
         """Reuse this manager's verification for one exact immutable package."""
-        from .consumer_runtime import load_runtime
+        from . import consumer_runtime
         from .consumer_updates import _file_signature
         folder = Path(folder)
-        key = (str(folder), checksum, _file_signature(folder / 'bundle.json'), qualification)
-        cached = getattr(self, '_consumer_runtime_cache', None)
-        if cached is None or cached[0] != key:
-            cached = (key, load_runtime(folder, expected_sha256=checksum))
-            self._consumer_runtime_cache = cached
-        return cached[1]
+        lock = getattr(self, '_consumer_runtime_lock', None)
+        if lock is None:
+            lock = threading.Lock()
+            self._consumer_runtime_lock = lock
+        loader = consumer_runtime.load_runtime
+        with lock:
+            key = (str(folder), checksum, _file_signature(folder / 'bundle.json'), qualification, id(loader))
+            cached = getattr(self, '_consumer_runtime_cache', None)
+            if cached is None or cached[0] != key:
+                cached = (key, loader(folder, expected_sha256=checksum))
+                self._consumer_runtime_cache = cached
+            return cached[1]
 
     def _consumer_runtime(self, generation, *, home=None, session=None):
         """Choose executable bytes, independently of custom content readiness.
@@ -2852,7 +2860,7 @@ class RuntimeManager:
         """Run one read-only shared-state request inside the isolated runtime."""
         if not isinstance(request, dict):
             raise ValueError("Shared-state request must be an object.")
-        command = self._command()
+        command = await asyncio.to_thread(self._command)
         command[-1] = str(Path(__file__).with_name("shared_state_probe.py"))
         if _WINDOWS:
             return await self._windows_shared_state_probe(command, request)
@@ -3091,3 +3099,33 @@ class RuntimeManager:
             "Use the normal delegate tool and preserve all approval checks. Report the actual worker identity "
             "once created; if delegation is unavailable, explain that honestly. Request:\n\n" + instruction,
             input_id, emit)
+
+
+_PROBE_RUNTIME_LOCK = threading.Lock()
+_PROBE_RUNTIME_MANAGER: RuntimeManager | None = None
+
+
+def clear_probe_runtime_cache() -> None:
+    """Reset the shared probe RuntimeManager cache (primarily for tests)."""
+    global _PROBE_RUNTIME_MANAGER
+    with _PROBE_RUNTIME_LOCK:
+        _PROBE_RUNTIME_MANAGER = None
+
+
+def probe_command(script: Path | str, *, home=None, release=_CURRENT_GENERATION) -> list[str]:
+    """Resolve the Python command prefix for a short-lived host probe script.
+
+    Reuses one process-scoped RuntimeManager's immutable-bundle verification
+    cache (keyed by folder, expected SHA-256, bundle.json stat signature, and
+    loader identity) so repeated provider/auth/portability/registry/draft probes
+    do not re-walk and SHA-256 hash gigabytes of packaged bundle files on every
+    call. Safe to invoke from asyncio.to_thread(); concurrent callers coalesce
+    onto a single bundle verification.
+    """
+    global _PROBE_RUNTIME_MANAGER
+    with _PROBE_RUNTIME_LOCK:
+        if _PROBE_RUNTIME_MANAGER is None:
+            _PROBE_RUNTIME_MANAGER = RuntimeManager()
+        manager = _PROBE_RUNTIME_MANAGER
+    prefix = manager._command(release, home=home)[:-1]
+    return [*prefix, str(script)]

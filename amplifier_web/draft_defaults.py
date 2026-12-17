@@ -12,12 +12,12 @@ async def resolve_defaults(home, workspace, bundle=None, app_bundle=None, *, glo
         manager = SetupManager(home, catalog=catalog_cache, global_only=global_only, allow_missing_workspace=True)
         return await manager.discover_catalog(workspace, refresh=refresh, instance=instance, selected_only=selected_only, cache_only=cache_only)
     from .bundle_selection import defaults
-    from .runtime import RuntimeManager
+    from .runtime import probe_command
     chosen=bundle or defaults(home,workspace,app_bundle,global_only=global_only)['effective']
     from .host.config import worker_environment
     process = None
     try:
-        command = RuntimeManager()._command(None, home=home)[:-1] + [str(Path(__file__).with_name('draft_defaults_probe.py'))]
+        command = await asyncio.to_thread(probe_command, Path(__file__).with_name('draft_defaults_probe.py'), home=home, release=None)
         cwd = Path(workspace).expanduser().resolve()
         while not cwd.is_dir() and cwd.parent != cwd:
             cwd = cwd.parent

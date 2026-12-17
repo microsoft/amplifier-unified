@@ -109,16 +109,20 @@ class Management:
         self.service.tasks.add(task)
         task.add_done_callback(self.service.tasks.discard)
 
+    def _read_catalog_roster(self, manager, workspace):
+        from .decision_settings import row_id
+        chat_ids = {row_id(row) for row in manager.config(workspace).configured_connections}
+        rows = manager.provider_rows(workspace)
+        for row in rows:
+            if row['id'] in chat_ids:
+                row['sharedCatalogKey'] = manager.catalog_key({'id': row['id']}, workspace)
+        enabled = [row for row in rows if row.get('enabled', True) and row['id'] in chat_ids]
+        return rows, enabled
+
     def catalog_roster(self, manager, workspace):
         """Connection references only; model bodies have one service owner."""
         with manager.read_snapshot(workspace):
-            from .decision_settings import row_id
-            chat_ids = {row_id(row) for row in manager.config(workspace).configured_connections}
-            rows = manager.provider_rows(workspace)
-            for row in rows:
-                if row['id'] in chat_ids:
-                    row['sharedCatalogKey'] = manager.catalog_key({'id': row['id']}, workspace)
-            enabled = [row for row in rows if row.get('enabled', True) and row['id'] in chat_ids]
+            rows, enabled = self._read_catalog_roster(manager, workspace)
         scope = (workspace, bool(manager.global_only))
         self.catalog_rosters[scope] = {row['sharedCatalogKey'] for row in enabled}
         return rows, enabled
@@ -331,12 +335,21 @@ class Management:
 
     async def warm_providers(self, manager, workspace, *, refresh=False, silent=False, _retry=True):
         """One service inventory, refreshed by startup/periodic/configuration/explicit action."""
+        from contextlib import nullcontext
         from .provider_catalog import model_key
         from .conversation_models import publish_catalogs
-        rows, enabled = self.catalog_roster(manager, workspace)
-        # The implementation witness reads the configuration and a receipt: it
-        # stays outside the lock.
-        revisions = [(row, manager.catalog_revision({'id': row['id']}, workspace)) for row in enabled]
+        def _inspect():
+            # Keep roster AND all per-provider revision lookups inside one
+            # config snapshot, off the event loop, so load_config / SQLite /
+            # YAML reads run once instead of (1 + N_providers) times on main.
+            snap = manager.read_snapshot(workspace) if hasattr(manager, 'read_snapshot') else nullcontext()
+            with snap:
+                rows, enabled = self._read_catalog_roster(manager, workspace)
+                revisions = [(row, manager.catalog_revision({'id': row['id']}, workspace)) for row in enabled]
+            return rows, enabled, revisions
+        rows, enabled, revisions = await asyncio.to_thread(_inspect)
+        scope = (workspace, bool(manager.global_only))
+        self.catalog_rosters[scope] = {row['sharedCatalogKey'] for row in enabled}
         entries, pending = {}, []
         async with self.service.lock:
             # The shared cache is read here, just before publication, and only

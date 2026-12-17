@@ -162,8 +162,8 @@ class RegistryManager:
         check_current()
         if self.validation_command:command=list(self.validation_command)
         else:
-            from .runtime import RuntimeManager
-            command=RuntimeManager()._command()[:-1]+[str(Path(__file__).with_name('module_validate.py'))]
+            from .runtime import probe_command
+            command=await asyncio.to_thread(probe_command, Path(__file__).with_name('module_validate.py'))
             if args.get('behavioral'):command=command[:2]+['--with','pytest','--with','pytest-asyncio']+command[2:]
         from .probe_process import spawn, stop
         process=await spawn(*command,owned_git=True,stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL,env={**os.environ,'AMPLIFIER_WEB_HOME':str(self.home)})
