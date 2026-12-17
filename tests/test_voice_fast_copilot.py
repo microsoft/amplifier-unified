@@ -415,11 +415,12 @@ async def test_realtime_transcription_language_pin_connect_update_and_auto(fast_
     assert cfg3["audio"]["input"]["transcription"] == {"model": "gpt-4o-transcribe"}
     await client.post("/api/voice/end", json={"id": (await resp3.json())["id"]})
 
-    # 4. Invalid language is rejected cleanly.
-    with pytest.raises(VoiceError) as exc_info:
-        await voice_settings.dispatch(service, "voice.configure", {"voiceLanguage": "english please!"})
-    assert exc_info.value.status == 400
-    assert exc_info.value.code == "invalid_voice_language"
+    # 4. Invalid language (including > 16 chars) is rejected cleanly.
+    for bad_lang in ("english please!", "en-latn-us-x-verylongtag"):
+        with pytest.raises(VoiceError) as exc_info:
+            await voice_settings.dispatch(service, "voice.configure", {"voiceLanguage": bad_lang})
+        assert exc_info.value.status == 400
+        assert exc_info.value.code == "invalid_voice_language"
 
 
 def test_silent_transcript_noise_filter_rules():
@@ -552,7 +553,8 @@ async def test_at1_hangup_pauses_unfinished_work_and_durable_platter_survives_ca
     pause_upserts = [args for action, args in service.ink_overlay.calls if action == "ink.upsert"]
     assert len(pause_upserts) == 1
     assert pause_upserts[0]["id"] == "voice-pause-main"
-    assert "Paused — call ended." in pause_upserts[0]["kind"]["text"]
+    assert pause_upserts[0]["kind"]["text"] == "Paused — call ended. Resume anytime in Amplifier."
+    assert "next call" not in pause_upserts[0]["kind"]["text"]
     jsonschema_validate(pause_upserts[0], INK_DEFINITIONS["ink.upsert"][1])
 
     # When the in-flight Silent reply completes AFTER call end, its durable platter STILL lands on screen
@@ -614,10 +616,11 @@ async def test_at1_hangup_pause_reports_truthful_non_paused_states(
 async def test_at1_hangup_dispatches_pause_immediately_before_slow_network_close(fast_voice_http):
     client, manager, _, service = fast_voice_http
     pause_dispatched = asyncio.Event()
-    hangup_saw_pause = False
+    hangup_saw_pause_on_entry = False
 
     async def pause_dispatch(action, args, **kwargs):
         pause_dispatched.set()
+        await asyncio.sleep(0)
         return {"accepted": True, "result": {"state": "paused", "completed": True}}
 
     service.dispatch = pause_dispatch
@@ -631,17 +634,16 @@ async def test_at1_hangup_dispatches_pause_immediately_before_slow_network_close
     )
 
     async def slow_hangup(method, path, **kwargs):
-        nonlocal hangup_saw_pause
-        # Proves conversation.pause runs BEFORE /hangup completes (never waits on network teardown).
-        await asyncio.wait_for(pause_dispatched.wait(), timeout=1.0)
-        hangup_saw_pause = True
+        nonlocal hangup_saw_pause_on_entry
+        # Synchronously verify conversation.pause has ALREADY begun BEFORE network teardown starts.
+        hangup_saw_pause_on_entry = pause_dispatched.is_set()
         return ({}, "", {})
 
     manager.request = slow_hangup
     end_resp = await client.post("/api/voice/end", json={"id": call_id})
     assert end_resp.status == 200
     body = await end_resp.json()
-    assert hangup_saw_pause is True
+    assert hangup_saw_pause_on_entry is True
     assert body["pauseStatus"] == "paused"
     assert body["workPaused"] is True
     assert body["workContinues"] is False
@@ -668,10 +670,21 @@ def test_at2_match_reflex_top_bottom_and_correction_prefixes():
         cmd = match_reflex(phrase)
         assert cmd is not None and cmd.correction is True, phrase
 
-    # Bare "no" or conversational corrections without a reflex verb must escalate (not match a reflex).
+    # Bare "no", polite/casual phrases, and conversational corrections must not falsely trigger reflexes/corrections.
     assert match_reflex("No") is None
     assert match_reflex("Actually, no, summarize the second listing instead") is None
     assert is_correction_utterance("Actually, no, summarize the second listing instead") is True
+    for polite in (
+        "no, thanks",
+        "no thanks",
+        "No, thank you",
+        "no worries",
+        "no problem",
+        "ok, no thanks",
+        "yeah, no worries at all",
+    ):
+        assert is_correction_utterance(polite) is False, polite
+        assert match_reflex(polite) is None, polite
 
 
 async def test_at2_mid_flight_spoken_correction_cancels_inflight_scroll_and_surfaces_platter(fast_voice_http):
@@ -793,10 +806,16 @@ async def test_at2_browser_edge_scroll_unverified_and_desktop_edge_scroll_truthf
     assert reflex_msgs[0]["text"] == "Scrolled toward bottom."
     assert reflex_msgs[0]["voiceReflex"]["outcome"] == "unverified"
 
-    # Desktop target (no browser tabs, foreground native window): sends Cmd+Up and truthfully reports "Sent scroll to top."
+    # Desktop target (no browser tabs, foreground native window): sends safe Home/End keys (never cmd+up/cmd+down).
     reset_session_reflex_state("main")
     service.computers.calls.clear()
     service.computers.responses = [
+        {"accepted": True, "result": {"targets": []}},
+        {"accepted": True, "result": {"content": [{"type": "text", "text": json.dumps({
+            "available": True,
+            "target": {"kind": "window", "id": "win-notes-1", "title": "Notes", "app": "Notes"},
+        })}]}},
+        {"accepted": True, "result": {"content": [{"type": "text", "text": json.dumps({"result": {"status": "completed"}})}]}},
         {"accepted": True, "result": {"targets": []}},
         {"accepted": True, "result": {"content": [{"type": "text", "text": json.dumps({
             "available": True,
@@ -811,15 +830,28 @@ async def test_at2_browser_edge_scroll_unverified_and_desktop_edge_scroll_truthf
     })
     if call.tasks:
         await asyncio.gather(*list(call.tasks))
+    await call.handle({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item-desktop-bottom",
+        "transcript": "Scroll all the way to the bottom",
+    })
+    if call.tasks:
+        await asyncio.gather(*list(call.tasks))
 
-    desktop_call = next(
-        (c[1]["arguments"] for c in service.computers.calls if c[0] == "computers.call" and c[1]["arguments"]["method"] == "desktop.action")
-    )
-    assert desktop_call["params"]["action"] == "keys"
-    assert desktop_call["params"]["params"] == {"keys": "cmd+up"}
-    assert desktop_call["params"]["target"] == "win-notes-1"
+    desktop_calls = [
+        c[1]["arguments"] for c in service.computers.calls
+        if c[0] == "computers.call" and c[1]["arguments"]["method"] == "desktop.action"
+    ]
+    assert len(desktop_calls) == 2
+    assert desktop_calls[0]["params"]["action"] == "keys"
+    assert desktop_calls[0]["params"]["params"] == {"keys": "home"}
+    assert desktop_calls[0]["params"]["target"] == "win-notes-1"
+    assert desktop_calls[1]["params"]["action"] == "keys"
+    assert desktop_calls[1]["params"]["params"] == {"keys": "end"}
     reflex_msgs = [m for m in service.state["sessions"][0]["messages"] if m.get("source") == "voice_reflex"]
-    assert reflex_msgs[-1]["text"] == "Sent scroll to top."
+    assert reflex_msgs[-2]["text"] == "Sent scroll to top."
+    assert reflex_msgs[-2]["voiceReflex"]["outcome"] == "sent"
+    assert reflex_msgs[-1]["text"] == "Sent scroll to bottom."
     assert reflex_msgs[-1]["voiceReflex"]["outcome"] == "sent"
 
 
@@ -986,12 +1018,351 @@ async def test_silent_platter_resolves_real_multi_display_geometry_and_keeps_pau
     reply_platter, pause_platter = upserts[0], upserts[1]
     assert reply_platter["id"] == "voice-reply-main"
     assert pause_platter["id"] == "voice-pause-main"
-    # Anchored to active secondary display 2 (x origin 1728, width 2560 -> right margin at 1728 + 2560 - 380 - 24 = 3884).
+    # Anchored to active secondary display 2 using display-local coordinates (0..2560, NOT global 1728 + ...).
     assert reply_platter["anchor"] == {"type": "display", "displayID": 2}
     assert pause_platter["anchor"] == {"type": "display", "displayID": 2}
-    assert reply_platter["bounds"]["x"] == 1728.0 + 2560.0 - 380.0 - 24.0
+    assert reply_platter["bounds"]["x"] == 2560.0 - 380.0 - 24.0
+    assert reply_platter["bounds"]["y"] == 88.0
     assert pause_platter["bounds"]["x"] == reply_platter["bounds"]["x"]
     # Pause platter is offset cleanly below reply platter so both remain simultaneously visible.
+    assert pause_platter["bounds"]["y"] >= 248.0
     assert pause_platter["bounds"]["y"] >= reply_platter["bounds"]["y"] + reply_platter["bounds"]["height"]
     jsonschema_validate(reply_platter, INK_DEFINITIONS["ink.upsert"][1])
     jsonschema_validate(pause_platter, INK_DEFINITIONS["ink.upsert"][1])
+
+
+async def test_desktop_scroll_passes_window_center_and_escalates_when_geometry_missing(fast_voice_http):
+    client, manager, _, service = fast_voice_http
+    service.result.set()
+    resp = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp.status == 200
+    call = manager.call
+
+    # 1. Foreground desktop window WITH geometry -> passes window-local center (width/2, height/2).
+    service.computers.responses = [
+        {"accepted": True, "result": {"targets": []}},
+        {"accepted": True, "result": {"content": [{"type": "text", "text": json.dumps({
+            "available": True,
+            "target": {"kind": "window", "id": "win-doc-1", "title": "Draft", "app": "TextEdit"},
+            "geometry": {"x": 200, "y": 100, "width": 1200, "height": 800},
+        })}]}},
+        {"accepted": True, "result": {"content": [{"type": "text", "text": json.dumps({"result": {"status": "completed"}})}]}},
+    ]
+    await call.handle({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item-desk-center",
+        "transcript": "Scroll down",
+    })
+    if call.tasks:
+        await asyncio.gather(*list(call.tasks))
+
+    assert service.calls == []
+    scroll_call = next(
+        c[1]["arguments"]["params"] for c in service.computers.calls
+        if c[0] == "computers.call" and c[1]["arguments"]["method"] == "desktop.action"
+    )
+    assert scroll_call["action"] == "scroll"
+    assert scroll_call["params"] == {"x": 600.0, "y": 400.0, "delta_y": 600, "unit": "pixels"}
+
+    # 2. Foreground desktop window WITHOUT geometry -> escalates cleanly to Amplifier with zero DB collision.
+    reset_session_reflex_state("main")
+    service.computers.calls.clear()
+    service.computers.responses = [
+        {"accepted": True, "result": {"targets": []}},
+        {"accepted": True, "result": {"content": [{"type": "text", "text": json.dumps({
+            "available": True,
+            "target": {"kind": "window", "id": "win-nogeom", "title": "Mystery", "app": "Mystery"},
+        })}]}},
+    ]
+    await call.handle({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item-desk-nogeom",
+        "transcript": "Scroll down",
+    })
+    if call.tasks:
+        await asyncio.gather(*list(call.tasks))
+
+    assert not any(
+        c[0] == "computers.call" and (c[1].get("arguments") or {}).get("method") == "desktop.action"
+        for c in service.computers.calls
+    )
+    assert len(service.calls) == 1
+
+
+async def test_browser_edge_scroll_inner_container_max_scroll_zero_escalates_cleanly(fast_voice_http):
+    client, manager, _, service = fast_voice_http
+    active_tab = {
+        "kind": "browser", "route": "browser_extension", "profile_id": "p1",
+        "connection_id": "c1", "tab_id": 71, "window_id": 14, "active": True, "last_accessed": 500.0,
+    }
+    service.computers.responses = [
+        {"accepted": True, "result": {"targets": [{"kind": "browser", "target": active_tab}]}},
+        {"accepted": True, "result": {"content": [{"type": "text", "text": json.dumps({
+            "result": {"status": "completed", "result": {"scrollY": 0, "maxScrollY": 0}}
+        })}]}},
+    ]
+    service.result.set()
+    resp = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp.status == 200
+    call = manager.call
+
+    await call.handle({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item-inner-scroll",
+        "transcript": "Scroll all the way to the bottom",
+    })
+    if call.tasks:
+        await asyncio.gather(*list(call.tasks))
+
+    # Must NOT falsely claim "Scrolled to bottom." and must escalate cleanly to Amplifier.
+    reflex_msgs = [m for m in service.state["sessions"][0]["messages"] if m.get("source") == "voice_reflex"]
+    assert reflex_msgs == []
+    assert len(service.calls) == 1
+    assert "Scroll all the way to the bottom" in service.calls[0][0]
+
+
+async def test_cancelled_reflex_marks_user_bubble_handled_so_spoken_reference_never_replays(fast_voice_http):
+    client, manager, _, service = fast_voice_http
+    active_tab = {
+        "kind": "browser", "route": "browser_extension", "profile_id": "p1",
+        "connection_id": "c1", "tab_id": 91, "window_id": 17, "active": True, "last_accessed": 500.0,
+    }
+    started = asyncio.Event()
+
+    async def slow_first_dispatch(action, args, origin, caller=None, command_id=None):
+        service.computers.calls.append((action, args, origin, caller, command_id))
+        if action == "computers.targets":
+            return {"accepted": True, "result": {"targets": [{"kind": "browser", "target": active_tab}]}}
+        if (args.get("arguments") or {}).get("method") == "desktop.displays":
+            return {"accepted": True, "result": {"content": [{"type": "text", "text": "[]"}]}}
+        expr = (((args.get("arguments") or {}).get("params") or {}).get("params") or {}).get("expression", "")
+        if "top: 0" in expr:
+            started.set()
+            await asyncio.sleep(10)
+        return {"accepted": True, "result": {"content": [{"type": "text", "text": json.dumps({
+            "result": {"status": "completed", "result": {"scrollY": 2400, "maxScrollY": 2400}}
+        })}]}}
+
+    service.computers.dispatch = slow_first_dispatch
+    resp = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp.status == 200
+    call = manager.call
+
+    # Seed user transcript rows as AppService.record_voice_transcript creates them.
+    service.state["sessions"][0]["messages"].extend([
+        {"role": "user", "text": "Scroll all the way to the top", "via": "call", "voiceId": call.id, "voiceItemId": "u-top"},
+        {"role": "user", "text": "Actually, no, scroll back to the bottom", "via": "call", "voiceId": call.id, "voiceItemId": "u-bot"},
+    ])
+    await call.handle({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "u-top",
+        "transcript": "Scroll all the way to the top",
+    })
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    await call.handle({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "u-bot",
+        "transcript": "Actually, no, scroll back to the bottom",
+    })
+    if call.tasks:
+        await asyncio.gather(*list(call.tasks))
+
+    # Cancelled reflex row MUST be marked voiceReflexHandled=True with a cancelled receipt so spoken_reference excludes it.
+    top_user_row = next(m for m in service.state["sessions"][0]["messages"] if m.get("voiceItemId") == "u-top")
+    assert top_user_row.get("voiceReflexHandled") is True
+    cancelled_receipts = [
+        m for m in service.state["sessions"][0]["messages"]
+        if m.get("source") == "voice_reflex" and (m.get("voiceReflex") or {}).get("outcome") == "cancelled"
+    ]
+    assert len(cancelled_receipts) == 1
+    assert spoken_reference(service.state["sessions"][0], set()) == []
+
+
+async def test_completed_reflex_keeps_bookkeeping_when_generation_bumps_after_finish(fast_voice_http):
+    client, manager, _, service = fast_voice_http
+    active_tab = {
+        "kind": "browser", "route": "browser_extension", "profile_id": "p1",
+        "connection_id": "c1", "tab_id": 92, "window_id": 18, "active": True, "last_accessed": 500.0,
+    }
+    resp = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp.status == 200
+    call = manager.call
+
+    async def bump_after_action(action, args, origin, caller=None, command_id=None):
+        if action == "computers.targets":
+            return {"accepted": True, "result": {"targets": [{"kind": "browser", "target": active_tab}]}}
+        # Simulate another utterance bumping generation right as this completed action returns.
+        call._reflex_generation += 1
+        return {"accepted": True, "result": {"content": [{"type": "text", "text": json.dumps({"result": {"status": "completed"}})}]}}
+
+    service.computers.dispatch = bump_after_action
+    await call.handle({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "u-done-race",
+        "transcript": "Scroll down",
+    })
+    if call.tasks:
+        await asyncio.gather(*list(call.tasks))
+
+    assert call.request_revision == 1
+    assert any(k.endswith(":silent-u-done-race:reflex") for k in call.input_revisions)
+    ops = [t["operation"] for t in service.performance_diagnostics.runtime_timings if t["kind"] == "voice.copilot"]
+    assert "reflex_ok" in ops
+    assert "reflex_cancelled" not in ops
+
+
+async def test_passive_disconnect_host_shutdown_and_pause_timeout_boundaries(fast_voice_http, monkeypatch):
+    import amplifier_web.voice as voice_mod
+
+    client, manager, _, service = fast_voice_http
+    service.dispatch = AsyncMock(return_value={"accepted": True, "result": {"state": "paused", "completed": True}})
+
+    # 1. Passive provider-initiated session.closed must NOT pause active work.
+    resp = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp.status == 200
+    call1 = manager.call
+    service.state["sessions"][0].update(
+        status="working",
+        interruptionRevision=2,
+        collaborationGeneration={"id": "gen-passive", "interruptionRevision": 2},
+    )
+    await call1.handle({"type": "session.closed", "usage": {}})
+    if call1.tasks:
+        await asyncio.gather(*list(call1.tasks))
+    assert call1.closed is True
+    assert call1.close_result["pauseStatus"] == "idle"
+    service.dispatch.assert_not_awaited()
+
+    # 2. Host shutdown (manager.close()) must NOT pause active work.
+    resp2 = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp2.status == 200
+    call2 = manager.call
+    await manager.close()
+    assert call2.closed is True
+    assert call2.close_result["pauseStatus"] == "idle"
+    service.dispatch.assert_not_awaited()
+
+    # 3. Stalled conversation.pause is bounded by timeout and never deadlocks voice.lock.
+    monkeypatch.setattr(voice_mod, "_HANGUP_PAUSE_TIMEOUT_SECONDS", 0.05)
+
+    async def stalled_pause(*args, **kwargs):
+        await asyncio.sleep(10)
+
+    service.dispatch = stalled_pause
+    resp3 = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp3.status == 200
+    call_id3 = (await resp3.json())["id"]
+    end_resp = await client.post("/api/voice/end", json={"id": call_id3})
+    assert end_resp.status == 200
+    body3 = await end_resp.json()
+    assert body3["closed"] is True
+    assert body3["pauseStatus"] == "unknown"
+    assert body3["workPaused"] is False
+    assert not manager.lock.locked()
+
+
+async def test_hangup_pause_preserves_caller_authority_and_skips_agents_own_call_end_turn(fast_voice_http):
+    client, manager, _, service = fast_voice_http
+    service.dispatch = AsyncMock(return_value={"accepted": True, "result": {"state": "paused", "completed": True}})
+
+    # 1. Agent ending call on its OWN session never pauses its own turn.
+    resp = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp.status == 200
+    call_id = (await resp.json())["id"]
+    service.state["sessions"][0].update(
+        status="working",
+        interruptionRevision=1,
+        collaborationGeneration={"id": "gen-agent-self", "interruptionRevision": 1},
+    )
+    res_self = await manager.end(call_id, pause_origin="agent", pause_caller="main")
+    assert res_self["pauseStatus"] == "idle"
+    service.dispatch.assert_not_awaited()
+
+    # 2. Non-UI caller on another session preserves origin & caller (never spoofs origin="ui").
+    resp2 = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp2.status == 200
+    call_id2 = (await resp2.json())["id"]
+    res_other = await manager.end(call_id2, pause_origin="agent", pause_caller="other-session")
+    assert res_other["pauseStatus"] == "paused"
+    service.dispatch.assert_awaited_once_with(
+        "conversation.pause",
+        {"sessionId": "main", "generationId": "gen-agent-self", "interruptionRevision": 1},
+        origin="agent",
+        caller="other-session",
+        command_id=f"voice-hangup-pause:{call_id2}:gen-agent-self",
+    )
+
+    # 3. AppService._end_call forwards caller authority and sets pause_active_work=False for agent self-hangup.
+    from amplifier_web.service import AppService
+
+    service.dispatch.reset_mock()
+    resp3 = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp3.status == 200
+    call3 = manager.call
+    await AppService._end_call(service, call3, origin="agent", caller="main")
+    assert call3.closed is True and call3.close_result["pauseStatus"] == "idle"
+    service.dispatch.assert_not_awaited()
+
+
+async def test_tracked_reflex_cancellation_works_across_spoken_realtime_and_live_paths(fast_voice_http):
+    client, manager, socket, service = fast_voice_http
+    active_tab = {
+        "kind": "browser", "route": "browser_extension", "profile_id": "p1",
+        "connection_id": "c1", "tab_id": 95, "window_id": 21, "active": True, "last_accessed": 500.0,
+    }
+    started = asyncio.Event()
+    cancelled_flag = False
+
+    async def slow_scroll_dispatch(action, args, origin, caller=None, command_id=None):
+        nonlocal cancelled_flag
+        if action == "computers.targets":
+            return {"accepted": True, "result": {"targets": [{"kind": "browser", "target": active_tab}]}}
+        started.set()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled_flag = True
+            raise
+
+    service.computers.dispatch = slow_scroll_dispatch
+
+    # 1. Spoken Realtime path (realtime_tool) registers in _active_reflex_tasks and cancels on hangup.
+    resp = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "realtime", "replyMode": "spoken"})
+    assert resp.status == 200
+    call = manager.call
+    await call.handle({
+        "type": "response.function_call_arguments.done",
+        "call_id": "fn-scroll-1",
+        "name": "amplifier_delegate",
+        "arguments": json.dumps({"text": "Scroll down"}),
+    })
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    assert len(call._active_reflex_tasks) == 1
+    await call.close(pause_active_work=False)
+    if call.tasks:
+        await asyncio.gather(*list(call.tasks))
+    assert cancelled_flag is True
+    assert any(
+        t["kind"] == "voice.copilot" and t["operation"] == "reflex_cancelled"
+        for t in service.performance_diagnostics.runtime_timings
+    )
+
+    # 2. Live path (delegate_live) registers in _active_reflex_tasks and cancels on hangup.
+    started.clear()
+    cancelled_flag = False
+    service.performance_diagnostics.runtime_timings.clear()
+    resp2 = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "live"})
+    assert resp2.status == 200
+    live_call = manager.call
+    await live_call.record("user", "Scroll down", "live-u1")
+    live_call.background(live_call.delegate_live("live-d1"))
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    assert len(live_call._active_reflex_tasks) == 1
+    await live_call.close(pause_active_work=False)
+    if live_call.tasks:
+        await asyncio.gather(*list(live_call.tasks))
+    assert cancelled_flag is True
+    assert any(
+        t["kind"] == "voice.copilot" and t["operation"] == "reflex_cancelled"
+        for t in service.performance_diagnostics.runtime_timings
+    )

@@ -32,7 +32,7 @@ def validate_language(value) -> str | None:
     if not isinstance(value, str):
         return None
     cleaned = value.strip().lower()
-    if not cleaned:
+    if not cleaned or len(cleaned) > 16:
         return None
     if cleaned == 'auto':
         return 'auto'
@@ -48,7 +48,7 @@ def definitions(schema, string):
             **schema({'source': {'enum': ['environment', 'private']}, 'apiKey': string(4000),
                       'micMode': {'enum': sorted(VALID_MIC_MODES)},
                       'replyMode': {'enum': sorted(VALID_REPLY_MODES)},
-                      'voiceLanguage': string(32)}, []),
+                      'voiceLanguage': string(16)}, []),
             'anyOf': [{'required': ['source']}, {'required': ['micMode']}, {'required': ['replyMode']}, {'required': ['voiceLanguage']}],
             'dependentRequired': {'apiKey': ['source']}}),
         'voice.preview': ('Generate a short audible sample with the selected voice model. No microphone or conversation is sent.', schema(

@@ -72,7 +72,7 @@ async def test_provider_error_retains_correlation_without_payload_or_state_chang
     assert not call.closed and not call.closing and not call.final.is_set()
     assert call.socket.sent == [command]
     assert call.service.statuses == [{'id': 'call_1', 'attemptId': None,
-        'error': 'Voice could not accept an update. Reconnect the call for current context; Amplifier work continues.'}]
+        'error': 'Voice could not accept an update. Reconnect the call for current context, or check Amplifier for current work status.'}]
 
 
 async def test_terminal_reason_and_local_finalization_are_retained_without_transcripts(tmp_path):

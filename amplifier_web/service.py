@@ -4829,7 +4829,7 @@ class AppService:
                 elif action == "call.end" and current_call:
                     # Capture the owner now. Delayed reconciliation must never
                     # close a replacement call, including explicit agent ends.
-                    pending.append((self._end_call, (current_call,)))
+                    pending.append((self._end_call, (current_call, origin, caller)))
                 if action in {'call.end', 'call.mute', 'call.replyMode'} and not scoped and current_call:
                     call_args.update({key: value for key, value in {
                         'callId': current_call.id, 'attemptId': getattr(current_call, 'attempt_id', None)
@@ -5776,11 +5776,20 @@ class AppService:
         if not preserve_draft and current.get('draft', '').strip() == text.strip():
             current['draft'] = ''
 
-    async def _end_call(self, call):
+    async def _end_call(self, call, origin="ui", caller=None):
         if getattr(self.voice_service, 'call', None) is not call:
             return
+        # Never pause the agent's own call.end turn on the same session; preserve caller authority otherwise.
+        pause_active_work = not (origin not in {"ui", "user"} and caller == getattr(call, "session_id", None))
         try:
-            await self.voice_service.end(call.id, attempt_id=getattr(call, 'attempt_id', None), expected_call=call)
+            await self.voice_service.end(
+                call.id,
+                attempt_id=getattr(call, 'attempt_id', None),
+                expected_call=call,
+                pause_active_work=pause_active_work,
+                pause_origin=origin,
+                pause_caller=caller,
+            )
         except Exception as exc:
             if getattr(self.voice_service, 'call', None) is call:
                 await self.set_voice_status({"status": "error", "id": call.id, "error": str(exc)})

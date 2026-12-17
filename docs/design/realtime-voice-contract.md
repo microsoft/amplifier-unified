@@ -23,7 +23,7 @@ Provider events stay inside adapters rather than becoming application APIs.
 | `ptt.commit` | active call identity | accepted control send, not a completed response |
 | `ptt.cancel` | active call identity | discard buffered input/cancel voice generation where supported |
 | `delegate` | call/conversation identity, request identity, user request | accepted input identity, then separately correlated progress/result |
-| `end` | call or connecting-attempt identity | closed/finalized status; accepted work continues |
+| `end` | call or connecting-attempt identity | closed/finalized status; stops listening and pauses unfinished work |
 
 Each control names its call; a delayed control must not affect a replacement.
 Reject invalid input before provider I/O. Reject stale/closed calls with conflict.
@@ -86,7 +86,7 @@ Authenticate controls through the serving host's existing origin/client rules.
 This design does not widen restricted native companion permissions.
 Adapters receive credential access through host injection, not Unified imports.
 Call identity identifies a resource; it is not an authorization credential.
-Ending or interrupting voice does not cancel accepted agent work.
+Interrupting voice does not cancel accepted agent work. Continuous listening is only while the voice session is active; explicit hangup stops listening and pauses unfinished work.
 Delegated stop requests use the Agent Instance's existing authorized controls.
 
 ## Desktop Copilot delegation
