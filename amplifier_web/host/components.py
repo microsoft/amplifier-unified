@@ -306,6 +306,50 @@ def _packaged_portable_source(path, descriptor, payloads, verified_paths, home):
     return portable
 
 
+_PORTABLE_REMOTE_PREFIXES = (
+    'git+https://', 'git+http://', 'git+ssh://',
+    'https://', 'http://', 'zip+https://', 'zip+http://',
+)
+
+
+def _is_garbage_collected_packaged_source(path, home):
+    """True only when path is under an owned home packaged-release layout whose generation dir is absent."""
+    from ..staged_sources import owned_path
+
+    descriptor = _packaged_source_descriptor(path, home, None, None)
+    if descriptor is None:
+        return False
+    generation = descriptor[0].parent
+    try:
+        owned_path(generation, home)
+        if generation.exists():
+            return False
+        return not any(parent.exists() and not parent.is_dir()
+                       for parent in generation.parents if parent != home and parent.is_relative_to(home))
+    except (OSError, ValueError):
+        return False
+
+
+def can_fallback_garbage_collected_packaged_plan(plan, home):
+    """True only when an already-normalized plan fails solely on absent GC'd packaged releases."""
+    if home is None or not isinstance(plan, dict):
+        return False
+    home = Path(home).resolve()
+    saw_gc_packaged = False
+    for row in declarations(plan):
+        source = row.get('source')
+        if not isinstance(source, str):
+            continue
+        if source.startswith(_PORTABLE_REMOTE_PREFIXES):
+            continue
+        strict_path = _normalized_local_path(source, reject_traversal=True)
+        if strict_path is not None and _is_garbage_collected_packaged_source(strict_path, home):
+            saw_gc_packaged = True
+            continue
+        return False
+    return saw_gc_packaged
+
+
 def portable_module_sources(plan, home):
     """Replace verified managed checkout and packaged locations, not user choices.
 

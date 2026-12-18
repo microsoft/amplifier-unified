@@ -1152,3 +1152,177 @@ async def test_prepare_bundle_active_retired_and_deleted_packaged_sources(tmp_pa
                 source_home=home,
                 install_deps=False,
             )
+
+
+@pytest.mark.parametrize("layout", ["applications", "compact"])
+@pytest.mark.parametrize("recovery", [False, True])
+def test_fork_and_recovery_fall_back_to_current_bundle_on_garbage_collected_release(
+    tmp_path, monkeypatch, recovery, layout,
+):
+    """Fork/recovery drops stale effective-configuration.json when its packaged release was GC'd."""
+    import shutil
+    from amplifier_web.host.storage import SessionStore
+    from amplifier_web.session_store import fork_session
+
+    monkeypatch.delenv("AMPLIFIER_CONSUMER_BUNDLE", raising=False)
+    monkeypatch.delenv("AMPLIFIER_CONSUMER_BUNDLE_SHA256", raising=False)
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    rev1, gen1 = "a" * 40, "1" * 32
+    payload_dir = (home / "updates/a" / gen1 / "payload" if layout == "compact"
+                   else home / "updates/applications" / rev1 / gen1 / "payload")
+    payload1, root1, mod1, _h1, sha1, uri = _packaged_sub_module_payload(payload_dir, revision=rev1)
+    _write_validated(payload1.parent, revision=rev1, generation=gen1, manifest_sha=sha1)
+
+    store = SessionStore.for_app(home, workspace)
+    store.save(
+        "origin",
+        [
+            {"role": "system", "content": "old release prompt"},
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+        ],
+        {"bundle_name": "work"},
+        preserve_system=True,
+    )
+    origin_dir = home / "sessions/origin"
+    origin_dir.mkdir(parents=True)
+    # Ordinary session: only effective-configuration.json (no explicit configuration.json override).
+    (origin_dir / "effective-configuration.json").write_text(json.dumps({
+        "session": {"context": {"module": "context-managed", "config": {"engine": "boundary"}}},
+        "tools": [
+            {"module": "tool-demo", "source": str(mod1)},
+            {"module": "tool-portable", "source": uri},
+            {"module": "tool-skills", "config": {"skills": [str(root1 / "skills")]}},
+        ],
+    }))
+    (origin_dir / "control-state.json").write_text(json.dumps({
+        "selection": {"provider": "openai", "model": "gpt-5"},
+        "configurator": {"disabled": {"tools": ["tool-extra"]}},
+        "configurationCheckpoint": {"operationId": "op-old"},
+    }))
+    (origin_dir / "context-checkpoint.json").write_text(json.dumps({
+        "summary": "old summary", "sourceRevision": {"messages": 2, "sha256": "0" * 64}, "sha256": "0" * 64,
+    }))
+    # Garbage-collect the old release completely before forking/recovering.
+    shutil.rmtree(payload1.parent if layout == "compact" else home / "updates/applications" / rev1)
+
+    src = {
+        "id": "origin", "status": "idle", "workspace": str(workspace), "bundle": "work",
+        "selection": {"provider": "openai", "model": "gpt-5"},
+        "messages": [{"role": "user", "text": "hi"}, {"role": "assistant", "text": "hello"}],
+    }
+    result = fork_session(home, src, "child", recovery=recovery)
+
+    target_dir = home / "sessions/child"
+    assert result["configurationFallback"] == "current-bundle"
+    assert result["forkContinuity"]["status"] == "originals-only"
+    assert not (target_dir / "configuration.json").exists()
+    assert not (target_dir / "context-checkpoint.json").exists()
+    control = json.loads((target_dir / "control-state.json").read_text())
+    assert control["selection"] == {"provider": "openai", "model": "gpt-5"}
+    assert control["configurator"]["disabled"]["tools"] == ["tool-extra"]
+    assert control["configurationCheckpoint"] is None
+    # Old system prompt is not preserved across bundle fallback.
+    saved_messages, _ = store.load("child")
+    assert all(m.get("role") != "system" for m in saved_messages)
+
+
+@pytest.mark.parametrize("case", [
+    "explicit-configuration-override",
+    "present-tampered-release",
+    "present-missing-validated",
+    "mixed-external-local",
+    "mixed-relative-local",
+    "mixed-git-file",
+    "symlink-generation",
+    "symlink-revision",
+    "parent-traversal",
+])
+async def test_fork_and_recovery_never_fallback_on_explicit_override_tampered_or_external_sources(
+    tmp_path, monkeypatch, case,
+):
+    """Explicit overrides, tampered/present releases, symlinks, and external local sources stay fail-closed."""
+    import shutil
+    from amplifier_foundation import Bundle
+    from amplifier_foundation.sources.policy import SourceResolutionDenied
+    from amplifier_web.host.components import prepare_bundle
+    from amplifier_web.host.storage import SessionStore
+    from amplifier_web.session_store import fork_session
+
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    rev1, gen1 = "a" * 40, "1" * 32
+    rev2, gen2 = "e" * 40, "2" * 32
+    payload1, root1, mod1, _h1, sha1, _uri1 = _packaged_sub_module_payload(
+        home / "updates/applications" / rev1 / gen1 / "payload", revision=rev1, source_id="b" * 24)
+    _write_validated(payload1.parent, revision=rev1, generation=gen1, manifest_sha=sha1)
+    payload2, _r2, _mod2, _h2, sha2, _uri2 = _packaged_sub_module_payload(
+        home / "updates/applications" / rev2 / gen2 / "payload", revision=rev2, source_id="d" * 24)
+    _write_validated(payload2.parent, revision=rev2, generation=gen2, manifest_sha=sha2)
+
+    tools = [{"module": "tool-demo", "source": str(mod1)}]
+    store = SessionStore.for_app(home, workspace)
+    store.save("origin", [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}],
+               {"bundle_name": "work"}, preserve_system=True)
+    origin_dir = home / "sessions/origin"
+    origin_dir.mkdir(parents=True)
+
+    if case == "explicit-configuration-override":
+        shutil.rmtree(home / "updates/applications" / rev1)
+        (origin_dir / "configuration.json").write_text(json.dumps({"tools": tools}))
+    elif case == "present-tampered-release":
+        (mod1 / "__init__.py").write_text('VALUE = "tampered"\n')
+    elif case == "present-missing-validated":
+        (payload1.parent / "validated.json").unlink()
+    elif case == "mixed-external-local":
+        shutil.rmtree(home / "updates/applications" / rev1)
+        external = tmp_path / "custom-local-tool"
+        external.mkdir()
+        tools.append({"module": "tool-custom", "source": str(external)})
+    elif case == "mixed-relative-local":
+        shutil.rmtree(home / "updates/applications" / rev1)
+        tools.append({"module": "tool-custom", "source": "./local-tool"})
+    elif case == "mixed-git-file":
+        shutil.rmtree(home / "updates/applications" / rev1)
+        tools.append({"module": "tool-custom", "source": f"git+{(tmp_path / 'repo').as_uri()}@main"})
+    elif case == "symlink-generation":
+        gen_dir = payload1.parent
+        shutil.rmtree(gen_dir)
+        gen_dir.symlink_to(tmp_path / "missing-target", target_is_directory=True)
+    elif case == "symlink-revision":
+        rev_dir = home / "updates/applications" / rev1
+        shutil.rmtree(rev_dir)
+        rev_dir.symlink_to(tmp_path / "missing-target", target_is_directory=True)
+    elif case == "parent-traversal":
+        shutil.rmtree(home / "updates/applications" / rev1)
+        tools = [{"module": "tool-demo", "source": f"{root1}/../{root1.name}/modules/tool-demo"}]
+
+    (origin_dir / "effective-configuration.json").write_text(json.dumps({"tools": tools}))
+    src = {
+        "id": "origin", "status": "idle", "workspace": str(workspace), "bundle": "work",
+        "messages": [{"role": "user", "text": "hi"}, {"role": "assistant", "text": "hello"}],
+    }
+    monkeypatch.delenv("AMPLIFIER_CONSUMER_BUNDLE", raising=False)
+    monkeypatch.delenv("AMPLIFIER_CONSUMER_BUNDLE_SHA256", raising=False)
+    result = fork_session(home, src, "child", recovery=True)
+
+    assert "configurationFallback" not in result
+    saved_path = home / "sessions/child/configuration.json"
+    assert saved_path.is_file()
+    saved = json.loads(saved_path.read_text())
+    assert saved["tools"] == tools
+
+    # Preparing the saved plan under Release 2 still fails closed with SourceResolutionDenied.
+    monkeypatch.setenv("AMPLIFIER_CONSUMER_BUNDLE", str(payload2))
+    monkeypatch.setenv("AMPLIFIER_CONSUMER_BUNDLE_SHA256", sha2)
+    monkeypatch.setenv("AMPLIFIER_RUNTIME_IMMUTABLE", "1")
+    with source_scope():
+        with pytest.raises(SourceResolutionDenied):
+            await prepare_bundle(
+                Bundle(name="work", version="1.0.0", tools=saved["tools"]),
+                source_home=home,
+                install_deps=False,
+            )
