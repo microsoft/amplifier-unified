@@ -2762,7 +2762,8 @@ class VoiceCall:
         timeout: float,
     ) -> tuple[str, str]:
         """Wait for conversation.stop to settle by inspecting LIVE session state only."""
-        expected_rev = stop_rev if stop_rev > pre_rev else pre_rev + 1
+        del stop_rev  # A dispatched conversation.stop must settle on the exact next revision.
+        expected_rev = pre_rev + 1
 
         def _check_live() -> tuple[str, str] | None:
             live = self._current_session()
@@ -2893,16 +2894,12 @@ class VoiceCall:
             if state_val == "unknown":
                 return "unknown", "Stop could not be confirmed."
 
-            post_session = self._current_session()
-            post_rev_raw = post_session.get("interruptionRevision", pre_rev) if isinstance(post_session, dict) else pre_rev
-            post_rev = post_rev_raw if type(post_rev_raw) is int and post_rev_raw >= 0 else pre_rev
             expected_rev = pre_rev + 1
-            stop_rev = post_rev if post_rev > pre_rev else expected_rev
             self._last_dispatched_stop = (command_id, expected_rev)
             return await self._wait_for_stop_settlement(
                 queue,
                 pre_rev=pre_rev,
-                stop_rev=stop_rev,
+                stop_rev=expected_rev,
                 command_id=command_id,
                 timeout=effective_timeout,
             )

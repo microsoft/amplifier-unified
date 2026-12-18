@@ -1874,7 +1874,20 @@ async def test_stop_settlement_requires_revision_increment_and_matching_command_
     )
     assert outcome2 == "unknown"
 
-    # 3. Incremented revision (6) AND exact matching commandId -> settled!
+    # 3. Revision jump (+2) even with matching commandId -> superseded (must be exact pre_rev + 1).
+    session.update(status="stopped", interruptionRevision=7)
+    session["lastInterruption"] = {"commandId": "voice-spoken-stop:test:1"}
+    outcome_jump, _ = await call._wait_for_stop_settlement(
+        None,
+        pre_rev=5,
+        stop_rev=7,
+        command_id="voice-spoken-stop:test:1",
+        timeout=0.0,
+    )
+    assert outcome_jump == "superseded"
+
+    # 4. Exact incremented revision (6) AND exact matching commandId -> settled!
+    session.update(status="stopped", interruptionRevision=6)
     session["lastInterruption"] = {"commandId": "voice-spoken-stop:test:1"}
     outcome3, _ = await call._wait_for_stop_settlement(
         None,
