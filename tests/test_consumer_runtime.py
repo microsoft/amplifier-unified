@@ -959,15 +959,16 @@ def test_portable_module_sources_normalizes_packaged_runtime_layouts(tmp_path, m
     assert verified == [mod_dir, root]
 
 
-def test_normalized_local_path_handles_file_uris_encoding_and_rejects_remote_or_traversal():
+def test_normalized_local_path_handles_file_uris_encoding_and_rejects_remote_or_traversal(tmp_path):
     """file:// URIs unquote paths, strip Windows drive slashes, and reject remote hosts or traversal."""
     from amplifier_web.host.components import _normalized_local_path
 
+    base = tmp_path / "my app"
     assert _normalized_local_path("file://evil.invalid/tmp/x") is None
-    assert _normalized_local_path("file:///tmp/my%20app/a/../b", reject_traversal=True) is None
-    assert _normalized_local_path("file:///tmp/my%20app#subdirectory=a/../b", reject_traversal=True) is None
-    parsed = _normalized_local_path("file:///tmp/my%20app#subdirectory=modules/tool%20demo", reject_traversal=True)
-    assert parsed is not None and parsed.as_posix().endswith("/tmp/my app/modules/tool demo")
+    assert _normalized_local_path(f"{base.as_uri()}/a/../b", reject_traversal=True) is None
+    assert _normalized_local_path(f"{base.as_uri()}#subdirectory=a/../b", reject_traversal=True) is None
+    parsed = _normalized_local_path(f"{base.as_uri()}#subdirectory=modules/tool%20demo", reject_traversal=True)
+    assert parsed == base / "modules" / "tool demo"
     # Windows drive-letter stripping is handled via Foundation's strip_uri_drive_prefix.
     from amplifier_foundation.paths.resolution import strip_uri_drive_prefix
     assert strip_uri_drive_prefix("/C:/Users/me/my app") == "C:/Users/me/my app"
