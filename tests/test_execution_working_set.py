@@ -94,37 +94,52 @@ def test_full_mutable_read_transfers_current_aliases_to_legacy_contract(saved):
     assert working(session) is None and not hasattr(session, '_working_execution')
 
 
-def test_usage_refresh_matches_complete_reducer_without_reading_retired_receipts(saved, monkeypatch):
-    db, session, _ = saved
-    from amplifier_web.execution_working_set import refresh_usage
-    known = exact(session, 'nodes', {'id': '7'})
-    known.update(kind='llm', usage={'inputTokens': 3, 'outputTokens': 2, 'costUsd': .1,
-                                  'voiceSeconds': 1.25, 'usageFinalized': False})
-    pending = exact(session, 'nodes', {'id': '9'})
-    pending.update(kind='llm', parentId='7', turnId=None, phase='running', usage={})
-    current(session)['retiredUsageNodes'].append({'id': 'receipt-only', 'sessionId': 'chat',
-        'kind': 'llm', 'phase': 'completed', 'usage': {'inputTokens': 999}})
-    expected = snapshot(session)
-    execution.refresh_usage(expected)
-    collections = records._root(db, working(session).reference)['collections']
-    read = records._collection
-    families = []
-    def selected(db, collection, **kwargs):
-        kind = next(kind for kind, value in collections.items() if value == collection)
-        assert kind != 'retiredUsageNodes', 'Usage does not consume the admission receipt ledger'
-        families.append(kind)
-        return read(db, collection, **kwargs)
-    with monkeypatch.context() as guard:
-        guard.setattr(records, '_collection', selected)
-        guard.setattr(records, 'materialize', lambda *args, **kwargs: pytest.fail('Unused full history read'))
-        refresh_usage(session)
-    assert families == ['nodes', 'turns']
-    actual = snapshot(session)
-    assert actual == expected
-    assert actual['aggregateUsage']['calls'] == 2
-    assert actual['aggregateUsage']['tokenPendingCalls'] == 1
-    assert actual['aggregateUsage']['voiceIncompleteCalls'] == 1
-    assert pending['turnId'] == 'old'
+def test_usage_refresh_matches_complete_reducer_without_reading_retired_receipts(tmp_path, monkeypatch):
+    monkeypatch.setenv('AMPLIFIER_EXECUTION_STORE', 'json')
+    db = sqlite3.connect(tmp_path / 'app.sqlite3')
+    db.execute('CREATE TABLE state_resources (id TEXT PRIMARY KEY, value TEXT)')
+    tree = {'currentTurnId': 'turn', 'aggregateUsage': execution.rollup([]),
+            'nodes': [{'id': str(i), 'kind': 'tool', 'phase': 'completed',
+                       'turnId': 'old', 'detail': {'values': [i]}} for i in range(400)],
+            'turns': [{'id': 'old', 'phase': 'completed', 'anchorMessageId': None},
+                      {'id': 'turn', 'phase': 'running', 'anchorMessageId': None}],
+            'retiredUsageNodes': []}
+    reference = records.import_tree(db, ('chat',), tree)
+    db.commit()
+    session = ColdRecord({'id': 'chat', 'runtimeSessionId': 'native', 'workspace': '/workspace',
+                          'messages': [], MARKER: {'execution': reference}}, db)
+    try:
+        from amplifier_web.execution_working_set import refresh_usage
+        known = exact(session, 'nodes', {'id': '7'})
+        known.update(kind='llm', usage={'inputTokens': 3, 'outputTokens': 2, 'costUsd': .1,
+                                      'voiceSeconds': 1.25, 'usageFinalized': False})
+        pending = exact(session, 'nodes', {'id': '9'})
+        pending.update(kind='llm', parentId='7', turnId=None, phase='running', usage={})
+        current(session)['retiredUsageNodes'].append({'id': 'receipt-only', 'sessionId': 'chat',
+            'kind': 'llm', 'phase': 'completed', 'usage': {'inputTokens': 999}})
+        expected = snapshot(session)
+        execution.refresh_usage(expected)
+        collections = records._root(db, working(session).reference)['collections']
+        read = records._collection
+        families = []
+        def selected(db, collection, **kwargs):
+            kind = next(kind for kind, value in collections.items() if value == collection)
+            assert kind != 'retiredUsageNodes', 'Usage does not consume the admission receipt ledger'
+            families.append(kind)
+            return read(db, collection, **kwargs)
+        with monkeypatch.context() as guard:
+            guard.setattr(records, '_collection', selected)
+            guard.setattr(records, 'materialize', lambda *args, **kwargs: pytest.fail('Unused full history read'))
+            refresh_usage(session)
+        assert families == ['nodes', 'turns']
+        actual = snapshot(session)
+        assert actual == expected
+        assert actual['aggregateUsage']['calls'] == 2
+        assert actual['aggregateUsage']['tokenPendingCalls'] == 1
+        assert actual['aggregateUsage']['voiceIncompleteCalls'] == 1
+        assert pending['turnId'] == 'old'
+    finally:
+        db.close()
 
 
 def test_usage_refresh_preserves_shared_current_aliases_and_late_edits(saved):
@@ -199,19 +214,34 @@ def test_historical_turn_repair_carries_fresh_aggregate_with_source_flags(saved,
     assert snapshot(session) == expected
 
 
-def test_failed_save_keeps_original_root_and_current_changes_for_retry(saved):
-    db, session, original = saved
-    owner = working(session)
-    first = copy.deepcopy(owner.reference)
-    exact(session, 'nodes', {'id': '7'})['detail']['values'].append('pending')
-    pending = owner.stage()
-    db.rollback()
-    assert dict.get(session, MARKER)['execution'] == first
-    assert owner.reference == first
-    assert records.materialize(db, first) == original
-    with pytest.raises(ValueError, match='unavailable'):
-        records.materialize(db, pending)
-    assert records.materialize(db, save(db, session))['nodes'][7]['detail']['values'] == [7, 'pending']
+def test_failed_save_keeps_original_root_and_current_changes_for_retry(tmp_path, monkeypatch):
+    monkeypatch.setenv('AMPLIFIER_EXECUTION_STORE', 'json')
+    db = sqlite3.connect(tmp_path / 'app.sqlite3')
+    db.execute('CREATE TABLE state_resources (id TEXT PRIMARY KEY, value TEXT)')
+    original = {'currentTurnId': 'turn', 'aggregateUsage': execution.rollup([]),
+                'nodes': [{'id': str(i), 'kind': 'tool', 'phase': 'completed',
+                           'turnId': 'old', 'detail': {'values': [i]}} for i in range(400)],
+                'turns': [{'id': 'old', 'phase': 'completed', 'anchorMessageId': None},
+                          {'id': 'turn', 'phase': 'running', 'anchorMessageId': None}],
+                'retiredUsageNodes': []}
+    reference = records.import_tree(db, ('chat',), original)
+    db.commit()
+    session = ColdRecord({'id': 'chat', 'runtimeSessionId': 'native', 'workspace': '/workspace',
+                          'messages': [], MARKER: {'execution': reference}}, db)
+    try:
+        owner = working(session)
+        first = copy.deepcopy(owner.reference)
+        exact(session, 'nodes', {'id': '7'})['detail']['values'].append('pending')
+        pending = owner.stage()
+        db.rollback()
+        assert dict.get(session, MARKER)['execution'] == first
+        assert owner.reference == first
+        assert records.materialize(db, first) == original
+        with pytest.raises(ValueError, match='unavailable'):
+            records.materialize(db, pending)
+        assert records.materialize(db, save(db, session))['nodes'][7]['detail']['values'] == [7, 'pending']
+    finally:
+        db.close()
 
 
 def test_explicit_current_deletion_preserves_other_historical_records(saved):
@@ -393,7 +423,7 @@ async def test_ordinary_model_admission_preserves_indexed_history_budget_and_rep
                         producerId='producer', phase='running', endedAt=None, usage={})
         assert (await admission(app, sid, {'call': admitted}))['allowed']
         assert not dict.__contains__(session, 'execution')
-        assert dict.get(session, MARKER)['execution']['executionProjection'] == 2
+        assert dict.get(session, MARKER)['execution']['executionProjection'] in (2, 3)
         assert not (await admission(app, sid, {'call': admitted}))['allowed']
         result = usage_snapshot(session)
         assert result['calls'] == 501
@@ -458,7 +488,7 @@ async def test_ordinary_web_send_claims_legacy_cold_execution_without_full_hydra
         assert not dict.__contains__(session, 'execution')
         assert getattr(session, '_working_execution', None) is not None
         reference = dict.get(session, MARKER)['execution']
-        assert reference['executionProjection'] == 2
+        assert reference['executionProjection'] in (2, 3)
         saved = records.materialize(app.db, reference)
         assert saved['nodes'] == expected['nodes']
         assert saved['retiredUsageNodes'] == expected['retiredUsageNodes']

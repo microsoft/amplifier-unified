@@ -226,7 +226,7 @@ async def test_queued_send_keeps_indexed_owners_and_passes_one_detached_snapshot
         for session in (source, target):
             assert not dict.__contains__(session, 'execution')
             assert getattr(session, '_working_execution', None) is owners[session['id']]
-            assert dict.get(session, MARKER)['execution']['executionProjection'] == 2
+            assert dict.get(session, MARKER)['execution']['executionProjection'] in (2, 3)
 
     snapshots = []
     original_input = app.runtime.collaboration_input

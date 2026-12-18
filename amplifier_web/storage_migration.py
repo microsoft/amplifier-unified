@@ -261,7 +261,7 @@ async def _maintenance_async(service):
     conservative closure across a time-bounded drain, yielding between indexed
     pages and revalidating fresh roots before EACH deletion boundary.
     """
-    from .resource_files import references, detach, ReferenceEdges, settle_worker
+    from .resource_files import references, detach_many, ReferenceEdges, settle_worker
     from . import resource_roots
     from .performance_diagnostics import measure, count
 
@@ -308,13 +308,14 @@ async def _maintenance_async(service):
     def unavailable():
         return service.closed or getattr(service, 'backup_in_progress', False)
 
-    async def finish(current, pre_witness=None):
+    async def finish(current, pre_witness=None, walk_witness=None):
         # Caller retains app.lock from the current live-root capture, with no
         # intervening await. Durable/index witnesses are checked in the writer
         # transaction before pruning; file cleanup retains the same exclusion.
         nonlocal valid, reason, stage, removed, deferred, outcome, after, complete, drain_deadline, scan_complete
         service.db.execute('BEGIN IMMEDIATE')
         try:
+            cur_witness = None
             with measure(service, 'storage.gc.roots', synchronous=True):
                 if valid and current is None:
                     valid, reason = False, 'presentation-recovery-pending'
@@ -332,10 +333,15 @@ async def _maintenance_async(service):
                         if resource_roots.capture(service.db) != snapshot:
                             valid, reason = False, 'durable-roots-changed'
             if valid:
-                try:
-                    valid = all(detach(service.db, key) == value for key, value in sources.items())
-                except ValueError:
-                    valid = False
+                # If ZERO writes occurred on app.sqlite3 from any connection
+                # between walk start and BEGIN IMMEDIATE, every Detached entry
+                # in sources is guaranteed unchanged. Otherwise revalidate all
+                # sources in batched IN(...) chunks with a single root(db) call.
+                if walk_witness is None or cur_witness != walk_witness:
+                    try:
+                        valid = detach_many(service.db, sources.keys()) == sources
+                    except ValueError:
+                        valid = False
                 if not valid:
                     reason = 'resource-index-changed'
             # A slow revalidation/catch-up can use the remainder of the drain
@@ -370,6 +376,11 @@ async def _maintenance_async(service):
                 return
             with measure(service, 'storage.gc.roots', synchronous=True):
                 initial = live_roots()
+                snapshot_witness = (
+                    (service.db.execute('PRAGMA data_version').fetchone()[0], service.db.total_changes)
+                    if not service.db.in_transaction else None
+                )
+                walk_start_witness = snapshot_witness
                 snapshot = resource_roots.capture(service.db)
         stage = 'durable-roots-unavailable'
         saved = await settle_worker(durable_roots, snapshot) if initial is not None else set()
@@ -398,7 +409,7 @@ async def _maintenance_async(service):
                     async with service.lock:
                         if unavailable():
                             return
-                        batch = {identity: detach(service.db, identity) for identity in identities}
+                        batch = detach_many(service.db, identities)
                     # One handoff for a small metadata batch, not one per retained
                     # file. Bodies still stay outside the app/writer boundary;
                     # the complete mark is revalidated before any deletion.
@@ -419,19 +430,23 @@ async def _maintenance_async(service):
                     return
                 current = live_roots()
                 db_witness = (
-                    service.db.execute('PRAGMA data_version').fetchone()[0],
-                    service.db.total_changes,
+                    (service.db.execute('PRAGMA data_version').fetchone()[0], service.db.total_changes)
+                    if not service.db.in_transaction else None
                 )
-                final_snapshot = resource_roots.capture(service.db)
+                if snapshot_witness is not None and db_witness == snapshot_witness:
+                    final_snapshot = snapshot
+                else:
+                    final_snapshot = resource_roots.capture(service.db)
                 if (current is not None and final_snapshot == snapshot
                         and (current | saved) <= sources.keys()):
                     # Nothing can mutate live roots before finish takes its
                     # writer boundary. Rewalking the same graph adds no proof.
-                    await finish(current, pre_witness=db_witness)
+                    await finish(current, pre_witness=db_witness, walk_witness=walk_start_witness)
                     if not valid or (complete and scan_complete) or time.monotonic() >= drain_deadline:
                         return
                     # finish's file worker settled before releasing app/writer
                     # exclusion. A new page must capture roots again after yield.
+                    walk_start_witness = None
                     continue_drain = True
                 else:
                     continue_drain = False
@@ -450,6 +465,8 @@ async def _maintenance_async(service):
                 stage = 'durable-roots-unavailable'
                 saved = await settle_worker(durable_roots, final_snapshot)
                 snapshot = final_snapshot
+                snapshot_witness = db_witness
+                walk_start_witness = None
             pending = list((current | saved) - sources.keys())
             if time.monotonic() >= catchup_deadline:
                 valid, reason = False, 'root-catchup-budget'

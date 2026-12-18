@@ -7,6 +7,12 @@ import pytest
 from amplifier_web import execution_records as records, resource_files
 
 
+@pytest.fixture(autouse=True)
+def _legacy_v2_execution_store(monkeypatch):
+    """This file specifically tests legacy v2 immutable $resource execution pages."""
+    monkeypatch.setenv('AMPLIFIER_EXECUTION_STORE', 'json')
+
+
 @pytest.fixture
 def db(tmp_path):
     connection = sqlite3.connect(tmp_path / 'app.sqlite3')

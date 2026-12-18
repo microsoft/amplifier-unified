@@ -81,6 +81,7 @@ on:
       - tests/test_stage2c_effective_index.py
       - tests/test_stage2d_suspension_and_rss.py
       - tests/test_stage3_eventloop_probes.py
+      - tests/test_stage3_gc_and_sqlite_defaults.py
       - tests/test_tool_source_proof.py
       - tests/test_updates_cache.py
       - tests/test_windowless_subprocesses.py
@@ -185,6 +186,7 @@ jobs:
           tests/test_stage2c_effective_index.py
           tests/test_stage2d_suspension_and_rss.py
           tests/test_stage3_eventloop_probes.py
+          tests/test_stage3_gc_and_sqlite_defaults.py
           tests/test_tool_source_proof.py
           tests/test_updates_cache.py
           tests/test_windowless_subprocesses.py

@@ -29,13 +29,14 @@ ACTIVE_WORKER_STATUSES = frozenset({'working', 'running', 'starting', 'queued', 
 EXTERNALIZE_MIN_ROWS = 8
 EXTERNALIZE_MIN_BYTES = 8192
 
+_DISABLED_VALUES = frozenset({'json', '0', 'false', 'off', 'legacy', 'disabled'})
 _ENABLED_OVERRIDE: bool | None = None
 
 
 def use_sqlite_workers() -> bool:
     if _ENABLED_OVERRIDE is not None:
         return _ENABLED_OVERRIDE
-    return os.environ.get('AMPLIFIER_WORKER_STORE', '').strip().lower() == 'sqlite'
+    return os.environ.get('AMPLIFIER_WORKER_STORE', 'sqlite').strip().lower() not in _DISABLED_VALUES
 
 
 def set_enabled(value: bool | None) -> None:

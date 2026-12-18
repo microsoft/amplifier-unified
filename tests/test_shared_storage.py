@@ -16,6 +16,7 @@ from amplifier_web.session_files import append_event, capture_dir, project_slug,
 
 @pytest.mark.parametrize('worker_count', [1, 504])
 async def test_presentation_encodes_once_and_keeps_exact_resource_and_borrowed_edits(tmp_path, monkeypatch, worker_count):
+    monkeypatch.setenv('AMPLIFIER_WORKER_STORE', 'json')
     from amplifier_web.session_projection import view_path
     from amplifier_web.state_records import load_owner
     from amplifier_web.resource_files import prepare

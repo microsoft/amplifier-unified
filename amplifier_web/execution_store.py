@@ -31,17 +31,18 @@ from . import resource_files
 COLLECTIONS = ('nodes', 'turns', 'retiredUsageNodes')
 PAGE_ROWS = 128
 
-# Opt-in switch until a tagged release containing the Stage 2A.0 storage_layout
-# downgrade fence has shipped. Reading executionProjection == 3 is always active,
-# and existing v3 owners continue updating in v3 even if the opt-in env var is
-# later unset; only new v1/v2 -> v3 migrations require AMPLIFIER_EXECUTION_STORE=sqlite.
+# Keyed SQLite execution store is enabled by default now that the Stage 2A.0
+# storage_layout downgrade fence has shipped in tagged releases. Set
+# AMPLIFIER_EXECUTION_STORE=json (or 0/false/off/legacy/disabled) to opt out
+# for new v1/v2 owners; existing v3 owners continue updating in v3 safely.
+_DISABLED_VALUES = frozenset({'json', '0', 'false', 'off', 'legacy', 'disabled'})
 _ENABLED_OVERRIDE: bool | None = None
 
 
 def use_sqlite_execution() -> bool:
     if _ENABLED_OVERRIDE is not None:
         return _ENABLED_OVERRIDE
-    return os.environ.get('AMPLIFIER_EXECUTION_STORE', '').strip().lower() == 'sqlite'
+    return os.environ.get('AMPLIFIER_EXECUTION_STORE', 'sqlite').strip().lower() not in _DISABLED_VALUES
 
 
 def set_enabled(value: bool | None) -> None:
