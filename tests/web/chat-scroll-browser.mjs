@@ -122,7 +122,7 @@ try{
  vite=await createServer({configFile:false,root,server:{host:'127.0.0.1',port:0,hmr:false,proxy:{'/api':{target,changeOrigin:true,ws:true,configure(proxy){for(const event of ['proxyReq','proxyReqWs'])proxy.on(event,request=>request.setHeader('Origin',target))}},'/branding':target}},optimizeDeps:{include:['react','react-dom/client','react/jsx-dev-runtime']}});
  await vite.listen();
  browser=await chromium.launch({headless:true,args:process.env.DTU_CHROMIUM_SINGLE_PROCESS?['--no-zygote','--single-process','--disable-gpu']:[]});
- page=await browser.newPage({viewport:{width:1280,height:900},extraHTTPHeaders:{Authorization:'Bearer fixture-browser-control-token'}});const errors=[];
+ page=await browser.newPage({viewport:{width:1360,height:900},extraHTTPHeaders:{Authorization:'Bearer fixture-browser-control-token'}});const errors=[];
  page.on('pageerror',error=>errors.push(error.message));
  page.on('websocket',socket=>{if(transports.length<4)transports.push({kind:'websocket',path:new URL(socket.url()).pathname})});
  page.on('response',response=>{if(response.headers()['content-type']?.includes('text/event-stream')&&transports.length<4)
@@ -217,17 +217,19 @@ try{
   }).toBeLessThan(2);
   await expect(marks.last()).toHaveAttribute('data-visible','true');
  }
- await page.setViewportSize({width:1280,height:600});
+ await page.setViewportSize({width:1360,height:600});
  await marks.last().hover();
  await expect.poll(async()=>{const box=await page.locator('.a-rail-preview').boundingBox();return box.y>=8&&box.y+box.height<=592}).toBe(true);
- await page.setViewportSize({width:1280,height:900});
+ await page.setViewportSize({width:1360,height:900});
  await marks.nth(3).hover();await page.locator('.a-rail-preview').waitFor();
  assert.match(await page.locator('.a-rail-preview').innerText(),/History 6[\s\S]*History 7/);
  assert.equal(await page.locator('.a-rail-preview-jump').evaluate(node=>{const style=getComputedStyle(node);return style.whiteSpace==='nowrap'&&style.textOverflow==='ellipsis'&&node.scrollWidth>node.clientWidth}),true);
  await page.getByRole('button',{name:'Bookmark message',exact:true}).click();
  assert.equal(await marks.nth(3).getAttribute('data-bookmarked'),'true');
  await marks.nth(3).focus();await marks.nth(3).press('ArrowDown');
- assert.equal(await marks.nth(4).evaluate(n=>n===document.activeElement),true);
+ // The rail focuses its next mark from a requestAnimationFrame callback; poll
+ // for that focus instead of racing the animation frame.
+ await expect.poll(()=>marks.nth(4).evaluate(n=>n===document.activeElement)).toBe(true);
  await marks.nth(4).press('ArrowUp');
  await marks.nth(3).click();
  const targetMessage=pane.locator('[data-message-id="history-6"]');
@@ -252,9 +254,11 @@ try{
  await expect(copyButton).not.toHaveAttribute('title');
  assert.ok(await copyButton.getAttribute('aria-describedby'));
  assert.equal(await page.getByRole('tooltip').evaluate(node=>{const probe=document.createElement('span');probe.style.background='var(--a-surface)';node.parentElement.append(probe);const expected=getComputedStyle(probe).backgroundColor;probe.remove();return getComputedStyle(node).backgroundColor===expected}),true);
- await page.keyboard.press('Escape');await expect(page.getByRole('tooltip')).toHaveCount(0);await expect(copyButton).not.toHaveAttribute('title');
+ // Escape dismisses the tooltip but leaves the native title in place so the
+ // unstyled fallback survives (tooltips.jsx clear() restores it deliberately).
+ await page.keyboard.press('Escape');await expect(page.getByRole('tooltip')).toHaveCount(0);
  await copyButton.focus();await expect(page.getByRole('tooltip')).toHaveText('Copy as Markdown');
- await page.keyboard.press('Escape');await expect(page.getByRole('tooltip')).toHaveCount(0);await expect(copyButton).not.toHaveAttribute('title');
+ await page.keyboard.press('Escape');await expect(page.getByRole('tooltip')).toHaveCount(0);
  await targetMessage.locator('time').hover();await expect(page.getByRole('tooltip')).toHaveCount(0);
  assert.match(await targetMessage.locator('time').getAttribute('datetime'),/^1970-/);
  await page.evaluate(()=>document.querySelector('#amp-one').dataset.interfaceDetail='detailed');
