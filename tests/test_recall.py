@@ -274,3 +274,67 @@ async def test_missing_durable_owner_preserves_previous_recall_evidence(tmp_path
         assert [row['id'] for row in app.state['sessions']] == [caller]
     finally:
         await app.close()
+
+
+async def test_recall_v011_source_count_and_managed_deletion_uses_delete_sources(tmp_path):
+    """Verify vendored recall-v0.1.1 exposes O(1) source_count() and delete_sources() wired through managed_deletion."""
+    from amplifier_web.managed_deletion import _cleanup_aux
+
+    app = AppService(tmp_path / 'app', workspace=tmp_path, runtime=Runtime())
+    try:
+        doomed = await make(app, 'Doomed chat', 'Unique cobalt-v011-deleted token')
+        kept = await make(app, 'Kept chat', 'Unique amber-v011-retained token')
+        app._save()
+        await app.recall.refresh()
+
+        assert hasattr(app.recall.store, 'source_count')
+        assert hasattr(app.recall.store, 'delete_sources')
+        assert app.recall.store.source_count() == 2
+        assert app.recall.store.search('cobalt-v011-deleted', {doomed, kept})['items']
+
+        # Delete via managed_deletion._cleanup_aux: must prune sources, message_rows, AND message_fts.
+        _cleanup_aux(app.data_dir, {'ids': [doomed], 'workspace': str(tmp_path), 'preserveWorkspace': True, 'paths': []})
+        assert app.recall.store.source_count() == 1
+        assert app.recall.store.search('cobalt-v011-deleted', {doomed, kept})['items'] == []
+        assert len(app.recall.store.search('amber-v011-retained', {doomed, kept})['items']) == 1
+        assert app.recall.store.db.execute(
+            'SELECT COUNT(*) FROM message_rows WHERE session_id=?', (doomed,)
+        ).fetchone()[0] == 0
+    finally:
+        await app.close()
+
+
+def test_managed_deletion_cleanup_aux_handles_legacy_v010_recall_db(tmp_path):
+    """A legacy v0.1.0 recall.sqlite3 with the old messages FTS5 table migrates and deletes cleanly."""
+    import sqlite3
+
+    from amplifier_web.managed_deletion import _cleanup_aux
+
+    home = tmp_path / 'app'
+    home.mkdir()
+    db_path = home / 'recall.sqlite3'
+    conn = sqlite3.connect(db_path)
+    conn.executescript('''
+        CREATE TABLE sources(id TEXT PRIMARY KEY, signature TEXT, revision TEXT, value TEXT);
+        CREATE VIRTUAL TABLE messages USING fts5(session_id UNINDEXED, identity UNINDEXED, text, metadata UNINDEXED, tokenize='unicode61');
+        CREATE TABLE memories(id TEXT PRIMARY KEY, scope TEXT, target TEXT, revision INTEGER, value TEXT);
+        CREATE TABLE memory_versions(id TEXT, revision INTEGER, value TEXT, PRIMARY KEY(id,revision));
+        CREATE TABLE memory_receipts(id TEXT PRIMARY KEY, fingerprint TEXT, result TEXT);
+    ''')
+    conn.execute("INSERT INTO sources VALUES ('s-del', 'sig1', '1', '{\"id\":\"s-del\"}')")
+    conn.execute("INSERT INTO sources VALUES ('s-keep', 'sig2', '1', '{\"id\":\"s-keep\"}')")
+    conn.execute("INSERT INTO messages VALUES ('s-del', 'm1', 'legacy-doomed-token', '{}')")
+    conn.execute("INSERT INTO messages VALUES ('s-keep', 'm2', 'legacy-kept-token', '{}')")
+    conn.commit()
+    conn.close()
+
+    _cleanup_aux(home, {'ids': ['s-del'], 'workspace': str(tmp_path), 'preserveWorkspace': True, 'paths': []})
+
+    from amplifier_recall import RecallStore
+    store = RecallStore(db_path)
+    try:
+        assert store.source_count() == 1
+        assert store.search('legacy-doomed-token', {'s-del', 's-keep'})['items'] == []
+        assert len(store.search('legacy-kept-token', {'s-del', 's-keep'})['items']) == 1
+    finally:
+        store.close()

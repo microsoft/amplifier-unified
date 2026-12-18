@@ -1144,16 +1144,22 @@ def _cleanup_aux(home, plan):
                 db.execute('DELETE FROM operation_requests WHERE session_id IN (' + marks + ')', ids)
     recall = home / 'recall.sqlite3'
     if recall.exists():
-        with connect(recall) as db:
-            db.execute('DELETE FROM sources WHERE id IN (' + marks + ')', ids)
-            db.execute('DELETE FROM messages WHERE session_id IN (' + marks + ')', ids)
-            memories = [row[0] for row in db.execute("SELECT id FROM memories WHERE (scope='task' AND target IN (" + marks + ")) OR (scope='workspace' AND target=?)", [*ids, None if plan.get('preserveWorkspace') else plan['workspace']])]
-            for identity in memories:
-                db.execute('DELETE FROM memory_versions WHERE id=?', (identity,))
-                db.execute('DELETE FROM memories WHERE id=?', (identity,))
-            for identity, encoded in db.execute('SELECT id,result FROM memory_receipts').fetchall():
-                if _mentions(json.loads(encoded), set(ids + memories)):
-                    db.execute('UPDATE memory_receipts SET result=? WHERE id=?', (_json({'deleted': True}), identity))
+        _safe(recall)
+        from amplifier_recall import RecallStore
+        store = RecallStore(recall)
+        try:
+            store.db.execute('PRAGMA busy_timeout=10000')
+            store.delete_sources(ids)
+            with store.lock, store.db:
+                memories = [row[0] for row in store.db.execute("SELECT id FROM memories WHERE (scope='task' AND target IN (" + marks + ")) OR (scope='workspace' AND target=?)", [*ids, None if plan.get('preserveWorkspace') else plan['workspace']])]
+                for identity in memories:
+                    store.db.execute('DELETE FROM memory_versions WHERE id=?', (identity,))
+                    store.db.execute('DELETE FROM memories WHERE id=?', (identity,))
+                for identity, encoded in store.db.execute('SELECT id,result FROM memory_receipts').fetchall():
+                    if _mentions(json.loads(encoded), set(ids + memories)):
+                        store.db.execute('UPDATE memory_receipts SET result=? WHERE id=?', (_json({'deleted': True}), identity))
+        finally:
+            store.close()
     schedules = home / 'schedules.sqlite3'
     if schedules.exists():
         with connect(schedules) as db:

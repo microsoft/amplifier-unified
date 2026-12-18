@@ -4,11 +4,11 @@
     "schema": 1,
     "component": "recall",
     "repository": "bkrabach/amplifier-platform-recall",
-    "revision": "ce7eb8f878ef455c66c93cf9b37e2a0c501a67d5",
+    "revision": "2ec071e68b63e11398e5a8e51949e10812b270b1",
     "subdirectory": ".",
-    "tree": "8eeb19e5c3c4e3fbcd1a8de9fee446ad8d01c7d0",
-    "version": "0.1.0",
-    "tag": "recall-v0.1.0",
+    "tree": "38e747b529f64aba9d7919f08d67c786c0b9bd60",
+    "version": "0.1.1",
+    "tag": "recall-v0.1.1",
     "sourceFiles": {
       "CODE_OF_CONDUCT.md": "9d45a586fce701502d173a7c10c71c8bd4f23e23d5a4a06e9d00eb57a9c11205",
       "LICENSE": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
@@ -19,32 +19,32 @@
       "SUPPORT.md": "bc29be057576bc9576acb59335d95fe6dfef948c1c056e7ad5758cf97e9caa68",
       "amplifier_recall/__init__.py": "3cdf8988875076c89e82c77e1b7e56410cfcb92fde3f9014210f48211cb873f1",
       "amplifier_recall/personalization.py": "802272db1fcd057aee2457c7c689cef363333d430b95210c2b1d5a6307122eab",
-      "amplifier_recall/store.py": "1e56f1654de0a520c7a177fdd1fd76a45ffe2b72126fad11b43443f2bfa3d636",
-      "pyproject.toml": "0dd51e0bdfcd509ab667835d442edb0c16d5b5f3d9654821d9a5eae1b3d740ae",
-      "tests/test_recall_store.py": "668ddbe395fc8872d5bb74faab7e23dea9805b5fabdeda16f66948db7ae17692"
+      "amplifier_recall/store.py": "c47c5fc8f03cd821b4c2e4e04385be8a3fba6a204fbaf2d733877f98449bcdbc",
+      "pyproject.toml": "d459ecc73a133d0c1de7b054d03864cc733c6c17b17b1e802d52b7d1be5c846f",
+      "tests/test_recall_store.py": "e1acf68aed6888514dce0d7f8540c8b23cc2203675c4fee389e9c1d856494596"
     },
     "artifacts": {
-      "amplifier_recall-0.1.0-py3-none-any.whl": {
-        "sha256": "913cfb744eeed33ef70b4761673965788760d3d85a763492cefce6cc3c7a238a",
-        "bytes": 11008
+      "amplifier_recall-0.1.1-py3-none-any.whl": {
+        "sha256": "cb132c31cee4bc47e447a8671a1c892bd6ca9c026855519be8f81e18600fe29c",
+        "bytes": 12380
       },
-      "amplifier_recall-0.1.0.tar.gz": {
-        "sha256": "fdbd4c9d46c5a9c2241cf296b4b5f3d1df28fc4158030a24e9c58bde48ee9cac",
-        "bytes": 17076
+      "amplifier_recall-0.1.1.tar.gz": {
+        "sha256": "77d16db2aedf76bceaad8fb614c9383adb50e57d718a56c594949e5258e6e295",
+        "bytes": 19584
       }
     }
   },
   "artifact": {
-    "url": "https://github.com/bkrabach/amplifier-platform-recall/releases/download/recall-v0.1.0/amplifier_recall-0.1.0-py3-none-any.whl",
-    "sha256": "913cfb744eeed33ef70b4761673965788760d3d85a763492cefce6cc3c7a238a",
-    "bytes": 11008
+    "url": "https://github.com/bkrabach/amplifier-platform-recall/releases/download/recall-v0.1.1/amplifier_recall-0.1.1-py3-none-any.whl",
+    "sha256": "cb132c31cee4bc47e447a8671a1c892bd6ca9c026855519be8f81e18600fe29c",
+    "bytes": 12380
   },
-  "sourceReceiptSha256": "39200bb9279de5341e413c0a507665be015fd87128b3a7b83f4ac761a872429d",
+  "sourceReceiptSha256": "9280f2018ff13103bc77759125e3eb8a58da4b15974737e28dc06695dd6f9cf8",
   "runtimeRequirements": [],
   "files": {
     "amplifier_recall/__init__.py": "3cdf8988875076c89e82c77e1b7e56410cfcb92fde3f9014210f48211cb873f1",
     "amplifier_recall/personalization.py": "802272db1fcd057aee2457c7c689cef363333d430b95210c2b1d5a6307122eab",
-    "amplifier_recall/store.py": "1e56f1654de0a520c7a177fdd1fd76a45ffe2b72126fad11b43443f2bfa3d636",
+    "amplifier_recall/store.py": "c47c5fc8f03cd821b4c2e4e04385be8a3fba6a204fbaf2d733877f98449bcdbc",
     "LICENSE": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
   }
 }
