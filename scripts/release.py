@@ -135,6 +135,51 @@ def source_runtime_contract(root):
     return contract
 
 
+def _git_output(root, *args):
+    try:
+        with subprocess.Popen(
+            ['git', *args],
+            cwd=root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        ) as proc:
+            stdout, _ = proc.communicate()
+            return stdout if proc.returncode == 0 else None
+    except OSError:
+        return None
+
+
+def _git_show_bytes(root, ref, relpath):
+    return _git_output(root, 'show', f'{ref}:{relpath}')
+
+
+def source_runtime_contract_at(root, ref):
+    """Compute the preliminary runtime-compatibility contract at an exact git ref."""
+    pyproject_raw = _git_show_bytes(root, ref, 'pyproject.toml')
+    if pyproject_raw is None:
+        raise ValueError(f'Could not read pyproject.toml at {ref}')
+    contract = _project_contract_from_pyproject(pyproject_raw.decode('utf-8'))
+    for key, relpath in (
+        ('workerSha256', 'amplifier_web/runtime_deps/pyproject.toml'),
+        ('reachSelectionSha256', 'components/reach.source.json'),
+        ('sandboxEnginesSelectionSha256', 'components/sandbox-engines.source.json'),
+    ):
+        raw = _git_show_bytes(root, ref, relpath)
+        if raw is not None:
+            contract[key] = hashlib.sha256(raw).hexdigest()
+    return contract
+
+
+def detect_runtime_refresh_reasons(root, previous_version):
+    """Return runtime contract mismatches vs local tag v<previous_version>, or None if unavailable."""
+    if not (Path(root) / '.git').exists():
+        return None
+    ref = f'refs/tags/v{previous_version}'
+    if _git_output(root, 'rev-parse', '--verify', '--quiet', ref) is None:
+        return None
+    return runtime_contract_mismatches(source_runtime_contract(root), source_runtime_contract_at(root, ref))
+
+
 def manifest_runtime_contract(manifest, *, pyproject_text, target=None):
     """Extract the promoted runtime's contract from its verified manifest and exact source pyproject."""
     if not isinstance(manifest, dict):
@@ -233,7 +278,9 @@ def prepare(root, version, notes_file, build=False, *, defer_runtime_refresh=Fal
     updated = dict(original)
     for name, block in ((names[0], project), ('uv.lock', roots[0])):
         updated[name] = original[name][:block.start()] + replace_version(block[0], 'version', old, version) + original[name][block.end():]
-    updated[names[0]] = replace_runtime_refresh(updated[names[0]], version, defer=defer_runtime_refresh)
+    detected_reasons = [] if defer_runtime_refresh else (detect_runtime_refresh_reasons(root, old) or [])
+    effective_defer = defer_runtime_refresh or bool(detected_reasons)
+    updated[names[0]] = replace_runtime_refresh(updated[names[0]], version, defer=effective_defer)
     updated[names[1]] = replace_version(original[names[1]], '__version__', old, version)
 
     validator = notes_module(root)
@@ -265,6 +312,13 @@ def prepare(root, version, notes_file, build=False, *, defer_runtime_refresh=Fal
     for name in changed:
         (root / name).write_text(updated[name])
     result = {'version': version, 'changedFiles': changed, 'buildCommand': command, 'buildStatus': 'not-run'}
+    if detected_reasons:
+        result['runtimeRefresh'] = {
+            'required': True,
+            'autoDetected': True,
+            'comparedTo': f'v{old}',
+            'reasons': detected_reasons,
+        }
     if build:
         started = time.monotonic()
         completed = subprocess.run(command, cwd=root)
@@ -281,7 +335,11 @@ def prepare(root, version, notes_file, build=False, *, defer_runtime_refresh=Fal
         result.update(buildStatus='passed', build=identity, buildSeconds=round(time.monotonic() - started, 3))
     result['nextSteps'] = ([] if build else [
         'Run buildCommand once in the owned prepared test environment; retain its generated assets.'
-    ]) + [
+    ]) + ([
+        f'Runtime contract changed relative to v{old} ({", ".join(detected_reasons)}); '
+        f'recorded runtime_refresh = {{ "{version}" = "required" }} automatically. '
+        'After release.yml publishes the source release, run scripts/refresh_runtimes.py to build and promote fresh native runtimes.'
+    ] if detected_reasons else []) + [
         'Run uv sync --locked --dry-run --group dev --group artifacts in that environment; '
         'this checks lock consistency, not that all optional packages are installed.',
         'Commit the prepared metadata and generated assets in the change PR where practical; push early. '

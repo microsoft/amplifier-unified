@@ -115,7 +115,7 @@ def run_host(prior_installer: Path, thin_installer: Path, channel: str) -> int:
             "upgrade",
             stage,
             exchange,
-            timeout=25 * 60,
+            timeout=38 * 60,
             fixture=SELF,
         )
         report["upgrade"] = result
@@ -187,6 +187,45 @@ def _task_state_snapshot(root: Path) -> dict:
         return json.loads(proc.stdout.strip().splitlines()[-1])
     except Exception:
         return {"available": False, "stdout": proc.stdout[-500:]}
+
+
+def _disable_prior_auto_updates(root: Path) -> dict:
+    """Seed updates.autoCheck=False via the prior host's Service before first launch.
+
+    Prevents the running prior host from starting a competing background self-update
+    while thin Setup is downloading the target release, so CI tests a real steady-state
+    running-app upgrade instead of racing an in-flight self-update handoff.
+    """
+    host_python = root / "host" / "python" / "python.exe"
+    if not host_python.is_file():
+        return {"ok": False, "error": f"Missing {host_python}"}
+    proc = subprocess.run(
+        [
+            str(host_python),
+            "-I",
+            "-B",
+            "-c",
+            (
+                "import json, sys; from pathlib import Path; "
+                "from amplifier_web.service import AppService; "
+                "svc = AppService(Path(sys.argv[1])); "
+                "svc.state['settings'].setdefault('updates', {}).update({'autoCheck': False, 'autoInstall': False}); "
+                "svc._save(); "
+                "svc.db.close(); "
+                "print(json.dumps(svc.state['settings']['updates']))"
+            ),
+            str(root / "app"),
+        ],
+        timeout=120,
+        capture_output=True,
+        text=True,
+    )
+    out: dict = {"ok": proc.returncode == 0, "returncode": proc.returncode}
+    if proc.stdout.strip():
+        out["stdoutTail"] = proc.stdout.strip()[-500:]
+    if proc.stderr.strip():
+        out["stderrTail"] = proc.stderr.strip()[-500:]
+    return out
 
 
 def _launch_installed_host(root: Path) -> dict:
@@ -266,7 +305,43 @@ def _collect_temp_failures(root: Path) -> dict[str, str]:
     }
 
 
-def _execute_upgrade(account, stage: Path, exchange: Path, report: dict) -> None:
+def _collect_failure_diagnostics(root: Path, install_receipt: Path, setup_log: Path) -> dict:
+    updates_dir = root / "app" / "updates"
+    setup_markers = (
+        [
+            line
+            for line in setup_log.read_text(encoding="utf-8", errors="replace").splitlines()
+            if any(tok in line for tok in ("AmplifierSetup", "Refused", "Exception", "maintenance", "stop", "Stop"))
+        ][-40:]
+        if setup_log.is_file()
+        else []
+    )
+    updates_json = {}
+    if updates_dir.is_dir():
+        for p in sorted(updates_dir.iterdir()):
+            if p.is_file() and p.suffix == ".json":
+                updates_json[p.name] = p.read_text(encoding="utf-8", errors="replace")[:1000]
+    return {
+        "taskStateAfterFailure": _task_state_snapshot(root),
+        "installReceiptAfterFailure": (
+            json.loads(install_receipt.read_text(encoding="utf-8"))
+            if install_receipt.is_file()
+            else None
+        ),
+        "updatesDirEntries": (
+            sorted(p.name for p in updates_dir.iterdir())
+            if updates_dir.is_dir()
+            else []
+        ),
+        "updatesJson": updates_json,
+        "setupLogMarkers": setup_markers,
+    }
+
+
+def _execute_upgrade(account, stage: Path, exchange: Path, report: dict, report_path: Path) -> None:
+    def checkpoint() -> None:
+        _write_report(report_path, report)
+
     spec = json.loads((stage / "upgrade-spec.json").read_text(encoding="utf-8"))
     prior, thin, channel = Path(spec["prior"]), Path(spec["thin"]), spec["channel"]
     account.need(_sha256(prior) == spec["priorSha256"], "Staged prior installer hash changed")
@@ -274,36 +349,51 @@ def _execute_upgrade(account, stage: Path, exchange: Path, report: dict) -> None
 
     prior_res = _run_installer(prior, exchange / "prior-setup.log")
     report["priorInstall"] = prior_res
+    checkpoint()
     account.need(prior_res["exitCode"] == 0, f"Prior fat installer failed with exit code {prior_res['exitCode']}")
 
     root = account.installation_folder()
     install_receipt = root / "consumer-install.json"
     account.need(install_receipt.is_file(), f"Missing {install_receipt} after prior install")
+    disable_res = _disable_prior_auto_updates(root)
+    report["priorDisableAutoUpdates"] = disable_res
+    checkpoint()
+    account.need(disable_res["ok"], f"Disabling prior host auto-updates failed: {disable_res}")
     launch_res = _launch_installed_host(root)
     report["priorLaunch"] = launch_res
+    checkpoint()
     account.need(launch_res["ok"], f"Prior host first launch failed: {launch_res}")
 
-    stop_res = _stop_installed_host(root)
-    report["priorStop"] = stop_res
-    account.need(stop_res["ok"], f"Prior host clean stop failed: {stop_res}")
-
+    before_task = _task_state_snapshot(root)
     before = json.loads(install_receipt.read_text(encoding="utf-8"))
     report["beforeInstall"] = {
         "version": before.get("version"),
         "deliveryKind": (before.get("delivery") or {}).get("kind"),
-        "taskState": _task_state_snapshot(root),
+        "taskState": before_task,
     }
+    checkpoint()
+    account.need(
+        before_task.get("state") == "running",
+        f"Expected prior host scheduled task to remain running before thin upgrade, got {before_task}",
+    )
     canary = root / "canary-chat.txt"
     canary.write_text(CANARY_TEXT + "\n", encoding="utf-8")
 
+    # Upgrade directly over the live running prior host (no manual pre-stop) so CI
+    # exercises the real consumer path including _wait_for_stopped and launcher settle.
     upgrade_res = _run_installer(thin, exchange / "thin-upgrade-setup.log", [f"/CHANNEL={channel}"])
     report["thinUpgrade"] = upgrade_res
     failures = _collect_temp_failures(root)
     if failures:
         report["tempFailures"] = failures
+    if upgrade_res["exitCode"] != 0:
+        report["failureDiagnostics"] = _collect_failure_diagnostics(
+            root, install_receipt, exchange / "thin-upgrade-setup.log"
+        )
+    checkpoint()
     account.need(
         upgrade_res["exitCode"] == 0,
-        f"Thin upgrade over prior fat install failed with exit code {upgrade_res['exitCode']}",
+        f"Thin upgrade over running prior fat install failed with exit code {upgrade_res['exitCode']}",
     )
 
     after = json.loads(install_receipt.read_text(encoding="utf-8"))
@@ -314,6 +404,7 @@ def _execute_upgrade(account, stage: Path, exchange: Path, report: dict) -> None
         "hasComplete": (root / "unified-setup-complete.json").is_file(),
         "taskState": _task_state_snapshot(root),
     }
+    checkpoint()
     account.need(
         after.get("version") != before.get("version"),
         f"Version did not advance from {before.get('version')}",
@@ -326,6 +417,20 @@ def _execute_upgrade(account, stage: Path, exchange: Path, report: dict) -> None
     actual_canary = canary.read_text(encoding="utf-8").strip()
     account.need(actual_canary == CANARY_TEXT, f"Canary file altered: {actual_canary!r}")
     report["canaryPreserved"] = True
+
+    post_launch = _launch_installed_host(root)
+    report["postUpgradeLaunch"] = post_launch
+    checkpoint()
+    account.need(post_launch["ok"], f"Upgraded host launch failed: {post_launch}")
+    post_task = _task_state_snapshot(root)
+    report["postUpgradeTaskState"] = post_task
+    checkpoint()
+    account.need(
+        post_task.get("state") == "running",
+        f"Expected upgraded host scheduled task to be running after launch, got {post_task}",
+    )
+    report["postUpgradeStop"] = _stop_installed_host(root)
+    checkpoint()
 
 
 def run_standard(stage: Path, exchange: Path, phase: str) -> int:
@@ -352,7 +457,7 @@ def run_standard(stage: Path, exchange: Path, phase: str) -> int:
             "memberOfAdministrators": token["memberOfAdministrators"],
             "elevated": token.get("elevated"),
         }
-        _execute_upgrade(account, stage, exchange, report)
+        _execute_upgrade(account, stage, exchange, report, report_path)
         report["ok"] = True
     except BaseException as error:
         report["error"] = f"{type(error).__name__}: {error}"
