@@ -820,3 +820,257 @@ def test_packaged_worker_command_and_environment_exclude_user_site_packages(tmp_
     )
     observed = json.loads(result.stdout)
     assert observed == {"enable_user_site": False, "found": False}
+
+
+def _packaged_sub_module_payload(payload_dir, *, revision="a" * 40, source_id="b" * 24,
+                                 uri="git+https://github.com/example/packaged-example@main"):
+    """Build a sealed consumer payload with a subdirectory module package."""
+    payload = Path(payload_dir)
+    root = payload / f"runtime/sources/{source_id}"
+    mod_dir = root / "modules/tool-demo"
+    mod_dir.mkdir(parents=True)
+    (mod_dir / "pyproject.toml").write_text(
+        '[project]\nname="packaged-tool-demo"\nversion="1.0.0"\ndependencies=[]\n')
+    (mod_dir / "__init__.py").write_text('VALUE = "packaged"\n')
+    wheel = {"name": "packaged-tool-demo", "version": "1.0.0", "sha256": "c" * 64}
+    (payload / "runtime/sources.json").write_text(json.dumps({
+        "schema_version": 1,
+        "sources": [{
+            "uri": uri,
+            "revision": "b" * 40,
+            "root": root.relative_to(payload).as_posix(),
+            "packages": [{
+                "path": "modules/tool-demo",
+                "name": wheel["name"],
+                "version": wheel["version"],
+                "wheel_sha256": wheel["sha256"],
+            }],
+        }],
+    }))
+    python = payload / "python/bin/python3.13"
+    python.parent.mkdir(parents=True)
+    python.write_text("private interpreter fixture, never invoked\n")
+    python.chmod(0o755)
+    site = payload / "python/lib/python3.13/site-packages"
+    site.mkdir(parents=True)
+    (site / "host_component").mkdir()
+    (site / "host_component/__init__.py").write_text("# host-selected component fixture\n")
+    files = []
+    for path in sorted(payload.rglob("*")):
+        if path.is_file():
+            mode = 0o755 if path.stat().st_mode & 0o111 else 0o644
+            path.chmod(mode)
+            files.append({
+                "path": path.relative_to(payload).as_posix(),
+                "size": path.stat().st_size,
+                "mode": mode,
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            })
+    manifest = {
+        "schema_version": 1,
+        "product": "amplifier-unified",
+        "version": "1.0.0",
+        "source": revision,
+        "target": "linux-aarch64",
+        "python": "python/bin/python3.13",
+        "files": files,
+        "runtime": {
+            "schema_version": 1,
+            "sources": "runtime/sources.json",
+            "profiles": ["work"],
+            "local_roots": [site.relative_to(payload).as_posix()],
+        },
+        "build_inputs": {"wheels": [wheel]},
+    }
+    (payload / "bundle.json").write_text(json.dumps(manifest))
+    return payload, root, mod_dir, site / "host_component", manifest_digest(payload), uri
+
+
+def _write_validated(gen_dir, *, revision, generation, manifest_sha):
+    (Path(gen_dir) / "validated.json").write_text(json.dumps({
+        "revision": revision,
+        "generation": generation,
+        "version": "1.0.0",
+        "consumerBundle": {"manifestSha256": manifest_sha, "target": "linux-aarch64"},
+    }))
+
+
+@pytest.mark.parametrize("layout", ["env", "applications", "compact"])
+def test_portable_module_sources_normalizes_packaged_runtime_layouts(tmp_path, monkeypatch, layout):
+    """Packaged runtime source paths convert to canonical git+ URIs across all layouts."""
+    from amplifier_web import consumer_runtime
+    from amplifier_web.host.components import portable_module_sources
+
+    home = tmp_path / "home"
+    home.mkdir()
+    rev, gen = "a" * 40, "1" * 32
+    if layout == "env":
+        payload_dir = tmp_path / "standalone-payload"
+    elif layout == "applications":
+        payload_dir = home / "updates/applications" / rev / gen / "payload"
+    else:
+        payload_dir = home / "updates/a" / gen / "payload"
+
+    payload, root, mod_dir, host_pkg, sha, uri = _packaged_sub_module_payload(payload_dir, revision=rev)
+    if layout == "env":
+        monkeypatch.setenv("AMPLIFIER_CONSUMER_BUNDLE", str(payload))
+        monkeypatch.setenv("AMPLIFIER_CONSUMER_BUNDLE_SHA256", sha)
+    else:
+        monkeypatch.delenv("AMPLIFIER_CONSUMER_BUNDLE", raising=False)
+        monkeypatch.delenv("AMPLIFIER_CONSUMER_BUNDLE_SHA256", raising=False)
+        _write_validated(payload.parent, revision=rev, generation=gen, manifest_sha=sha)
+
+    loads = []
+    original_load = consumer_runtime._load_runtime_for_worker
+
+    def counted_load(*args, **kwargs):
+        loads.append(args[0])
+        return original_load(*args, **kwargs)
+
+    monkeypatch.setattr(consumer_runtime, "_load_runtime_for_worker", counted_load)
+    plan = {
+        "tools": [
+            {"module": "tool-demo", "source": str(mod_dir)},
+            {"module": "tool-demo-file-uri", "source": root.as_uri() + "#subdirectory=modules/tool-demo"},
+            {"module": "tool-root", "source": str(root)},
+            {"module": "tool-host", "source": str(host_pkg)},
+        ],
+        "agents": {
+            "specialist": {
+                "tools": [{"module": "tool-demo", "source": str(mod_dir)}],
+            },
+        },
+    }
+    converted = portable_module_sources(plan, home)
+    assert converted["tools"][0]["source"] == uri + "#subdirectory=modules/tool-demo"
+    assert converted["tools"][1]["source"] == uri + "#subdirectory=modules/tool-demo"
+    assert converted["tools"][2]["source"] == uri
+    assert converted["tools"][3]["source"] == str(host_pkg)
+    assert converted["agents"]["specialist"]["tools"][0]["source"] == uri + "#subdirectory=modules/tool-demo"
+    assert loads == [payload.resolve()]
+
+
+@pytest.mark.parametrize("tamper", [
+    "tampered-file", "extra-file", "empty-untracked-dir",
+    "missing-validated", "sha-mismatch", "revision-mismatch", "symlink",
+])
+def test_portable_module_sources_never_guesses_on_unverified_packaged_sources(tmp_path, monkeypatch, tamper):
+    """Unverified, modified, or symlinked packaged paths stay verbatim with no cross-call cache."""
+    from amplifier_web.host.components import portable_module_sources
+
+    monkeypatch.delenv("AMPLIFIER_CONSUMER_BUNDLE", raising=False)
+    monkeypatch.delenv("AMPLIFIER_CONSUMER_BUNDLE_SHA256", raising=False)
+    home = tmp_path / "home"
+    rev, gen = "a" * 40, "1" * 32
+    payload_dir = home / "updates/applications" / rev / gen / "payload"
+    payload, root, mod_dir, _host_pkg, sha, uri = _packaged_sub_module_payload(payload_dir, revision=rev)
+    _write_validated(payload.parent, revision=rev, generation=gen, manifest_sha=sha)
+
+    # Confirm clean baseline converts first (and that no cross-call cache hides later tampering).
+    baseline = {"tools": [{"module": "tool-demo", "source": str(mod_dir)}]}
+    assert portable_module_sources(baseline, home)["tools"][0]["source"] == uri + "#subdirectory=modules/tool-demo"
+
+    source = str(mod_dir)
+    if tamper == "tampered-file":
+        (mod_dir / "__init__.py").write_text('VALUE = "tampered"\n')
+    elif tamper == "extra-file":
+        (mod_dir / "extra.py").write_text("EXTRA = True\n")
+    elif tamper == "empty-untracked-dir":
+        untracked = root / "modules/untracked"
+        untracked.mkdir()
+        source = str(untracked)
+    elif tamper == "missing-validated":
+        (payload.parent / "validated.json").unlink()
+    elif tamper == "sha-mismatch":
+        _write_validated(payload.parent, revision=rev, generation=gen, manifest_sha="0" * 64)
+    elif tamper == "revision-mismatch":
+        _write_validated(payload.parent, revision="f" * 40, generation=gen, manifest_sha=sha)
+    elif tamper == "symlink":
+        alias = root.parent / "alias"
+        alias.symlink_to(root, target_is_directory=True)
+        source = str(alias / "modules/tool-demo")
+
+    plan = {"tools": [{"module": "tool-demo", "source": source}]}
+    assert portable_module_sources(plan, home) == plan
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+async def test_fork_and_recovery_from_packaged_release_survive_app_update(tmp_path, monkeypatch, recovery):
+    """Recovered/forked chats store portable git+ URIs and prepare cleanly after updating releases."""
+    import shutil
+    from amplifier_foundation import Bundle
+    from amplifier_web.host.components import prepare_bundle
+    from amplifier_web.host.storage import SessionStore
+    from amplifier_web.session_store import fork_session
+
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    rev1, gen1 = "a" * 40, "1" * 32
+    rev2, gen2 = "e" * 40, "2" * 32
+    payload1, _r1, mod1, _h1, sha1, uri = _packaged_sub_module_payload(
+        home / "updates/applications" / rev1 / gen1 / "payload", revision=rev1, source_id="b" * 24)
+    _write_validated(payload1.parent, revision=rev1, generation=gen1, manifest_sha=sha1)
+    payload2, _r2, _mod2, _h2, sha2, _uri2 = _packaged_sub_module_payload(
+        home / "updates/applications" / rev2 / gen2 / "payload", revision=rev2, source_id="d" * 24)
+    _write_validated(payload2.parent, revision=rev2, generation=gen2, manifest_sha=sha2)
+
+    store = SessionStore.for_app(home, workspace)
+    store.save("origin", [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}],
+               {"bundle_name": "work"}, preserve_system=True)
+    origin_dir = home / "sessions/origin"
+    origin_dir.mkdir(parents=True)
+    (origin_dir / "effective-configuration.json").write_text(json.dumps({
+        "tools": [{"module": "tool-demo", "source": str(mod1)}],
+    }))
+    src = {
+        "id": "origin", "status": "idle", "workspace": str(workspace), "bundle": "work",
+        "messages": [{"role": "user", "text": "hi"}, {"role": "assistant", "text": "hello"}],
+    }
+    monkeypatch.delenv("AMPLIFIER_CONSUMER_BUNDLE", raising=False)
+    monkeypatch.delenv("AMPLIFIER_CONSUMER_BUNDLE_SHA256", raising=False)
+    fork_session(home, src, "child", recovery=recovery)
+
+    saved = json.loads((home / "sessions/child/configuration.json").read_text())
+    assert saved["tools"][0]["source"] == uri + "#subdirectory=modules/tool-demo"
+    assert "updates/applications/" not in json.dumps(saved)
+
+    # Remove Release 1 entirely and prepare the recovered/forked plan under Release 2.
+    shutil.rmtree(home / "updates/applications" / rev1)
+    monkeypatch.setenv("AMPLIFIER_CONSUMER_BUNDLE", str(payload2))
+    monkeypatch.setenv("AMPLIFIER_CONSUMER_BUNDLE_SHA256", sha2)
+    monkeypatch.setenv("AMPLIFIER_RUNTIME_IMMUTABLE", "1")
+    with source_scope():
+        prepared = await prepare_bundle(
+            Bundle(name="work", version="1.0.0", tools=saved["tools"]),
+            source_home=home,
+            install_deps=False,
+        )
+    assert prepared.mount_plan["tools"][0]["source"] == uri + "#subdirectory=modules/tool-demo"
+
+
+async def test_prepare_bundle_migrates_retired_packaged_source_on_new_release(tmp_path, monkeypatch):
+    """A pre-existing configuration.json pointing at a retained old release still prepares on the new release."""
+    from amplifier_foundation import Bundle
+    from amplifier_web.host.components import prepare_bundle
+
+    home = tmp_path / "home"
+    rev1, gen1 = "a" * 40, "1" * 32
+    rev2, gen2 = "e" * 40, "2" * 32
+    payload1, _r1, mod1, _h1, sha1, uri = _packaged_sub_module_payload(
+        home / "updates/applications" / rev1 / gen1 / "payload", revision=rev1, source_id="b" * 24)
+    _write_validated(payload1.parent, revision=rev1, generation=gen1, manifest_sha=sha1)
+    payload2, _r2, _mod2, _h2, sha2, _uri2 = _packaged_sub_module_payload(
+        home / "updates/applications" / rev2 / gen2 / "payload", revision=rev2, source_id="d" * 24)
+    _write_validated(payload2.parent, revision=rev2, generation=gen2, manifest_sha=sha2)
+
+    monkeypatch.setenv("AMPLIFIER_CONSUMER_BUNDLE", str(payload2))
+    monkeypatch.setenv("AMPLIFIER_CONSUMER_BUNDLE_SHA256", sha2)
+    monkeypatch.setenv("AMPLIFIER_RUNTIME_IMMUTABLE", "1")
+    with source_scope():
+        prepared = await prepare_bundle(
+            Bundle(name="work", version="1.0.0", tools=[{"module": "tool-demo", "source": str(mod1)}]),
+            source_home=home,
+            install_deps=False,
+        )
+    assert prepared.mount_plan["tools"][0]["source"] == uri + "#subdirectory=modules/tool-demo"

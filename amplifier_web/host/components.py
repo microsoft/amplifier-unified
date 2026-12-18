@@ -77,6 +77,7 @@ async def prepare_bundle(bundle, *, source_home=None, **kwargs):
     walk assumes every nested agents value is a mapping. Flatten an activation-
     only copy, then retain the exact executable plan and original bundle.
     """
+    from amplifier_foundation.sources.policy import SourceResolutionDenied, admitted_source, source_resolution_restricted
     physical = {}
     if source_home is not None:
         # Canonicalize before Foundation records source-qualified provider
@@ -87,13 +88,24 @@ async def prepare_bundle(bundle, *, source_home=None, **kwargs):
         # Keep the exact physical activation and source-policy observation.
         # Foundation already retains original/effective provider hints; this
         # translation exists only during this preparation, not at checkpoints.
-        physical = {(after['module'], after.get('source')): before['source']
-                    for before, after in zip(declarations(original), declarations(plan))
-                    if before.get('source') != after.get('source')}
+        # Under a restricted packaged runtime, do not pin a converted source
+        # back to a retired release path outside the active consumer bundle.
+        restricted_bundle = None
+        if source_resolution_restricted():
+            bundle_env = os.environ.get('AMPLIFIER_CONSUMER_BUNDLE')
+            if bundle_env:
+                restricted_bundle = Path(bundle_env).expanduser().resolve()
+        for before, after in zip(declarations(original), declarations(plan)):
+            if before.get('source') == after.get('source'):
+                continue
+            if restricted_bundle is not None:
+                local = _normalized_local_path(before.get('source'))
+                if local is not None and not local.resolve().is_relative_to(restricted_bundle):
+                    continue
+            physical[(after['module'], after.get('source'))] = before['source']
         for key in ('providers', 'tools', 'hooks', 'session', 'spawn', 'agents'):
             if key in plan:
                 setattr(bundle, key, plan[key])
-    from amplifier_foundation.sources.policy import SourceResolutionDenied, admitted_source, source_resolution_restricted
     if physical or source_resolution_restricted():
         resolve = kwargs.get('source_resolver')
         def source_resolver(module, source):
@@ -160,14 +172,113 @@ def git_source(source):
     return repository.removesuffix('.git'), base, fragment
 
 
-def portable_module_sources(plan, home):
-    """Replace verified managed checkout locations, not user source choices.
+def _normalized_local_path(source):
+    if not isinstance(source, str):
+        return None
+    path = Path(source)
+    if source.startswith('file:'):
+        from amplifier_foundation.paths.resolution import parse_uri
+        parsed = parse_uri(source)
+        path = Path(parsed.path)
+        if parsed.subpath:
+            path /= parsed.subpath
+    if not path.is_absolute():
+        return None
+    return Path(os.path.normpath(path))
 
-    A saved mount plan outlives reset's generation directories. Retain its exact
-    repository/commit/subdirectory instead of that disposable location. Unknown,
-    changed or external local sources stay verbatim; this is not a repair or a
-    fallback to the current bundle. Inspect only roots used by this plan, once
-    per call, never the cache inventory or other conversations.
+
+def _packaged_source_descriptor(path, home, consumer_payload, consumer_sha):
+    if consumer_payload is not None and consumer_sha:
+        consumer_sources = consumer_payload / 'runtime' / 'sources'
+        if path.is_relative_to(consumer_sources):
+            rel = path.relative_to(consumer_sources).parts
+            if rel and re.fullmatch(r'[a-f0-9]{24}', rel[0]):
+                return consumer_payload, consumer_payload, rel[0], consumer_sha, None
+    parts = path.relative_to(home).parts if path.is_relative_to(home) else ()
+    if (len(parts) >= 8 and parts[:2] == ('updates', 'applications')
+            and re.fullmatch(r'[a-f0-9]{40}', parts[2])
+            and re.fullmatch(r'[a-f0-9]{32}', parts[3])
+            and parts[4:7] == ('payload', 'runtime', 'sources')
+            and re.fullmatch(r'[a-f0-9]{24}', parts[7])):
+        return home.joinpath(*parts[:5]), home, parts[7], None, (parts[2], parts[3])
+    if (len(parts) >= 7 and parts[:2] == ('updates', 'a')
+            and re.fullmatch(r'[a-f0-9]{32}', parts[2])
+            and parts[3:6] == ('payload', 'runtime', 'sources')
+            and re.fullmatch(r'[a-f0-9]{24}', parts[6])):
+        return home.joinpath(*parts[:4]), home, parts[6], None, (None, parts[2])
+    return None
+
+
+def _load_packaged_payload(payload, owner, expected_sha, generation_identity, home):
+    from ..consumer_runtime import _load_runtime_for_worker
+    from ..staged_sources import owned_path
+
+    owned_path(payload, owner)
+    expected_rev = None
+    if expected_sha is None:
+        expected_rev, expected_gen = generation_identity
+        validated_path = owned_path(payload.parent / 'validated.json', home)
+        validated = json.loads(validated_path.read_text())
+        selection = validated.get('consumerBundle') if isinstance(validated, dict) else None
+        expected_sha = selection.get('manifestSha256') if isinstance(selection, dict) else None
+        if (not isinstance(validated, dict) or validated.get('generation') != expected_gen
+                or (expected_rev is not None and validated.get('revision') != expected_rev)
+                or not isinstance(expected_sha, str)
+                or not re.fullmatch(r'[a-f0-9]{64}', expected_sha)):
+            return None
+    runtime = _load_runtime_for_worker(payload, expected_sha256=expected_sha)
+    if expected_rev is not None and runtime.manifest.get('source') != expected_rev:
+        return None
+    roots_by_rel = {row['root']: row['uri'] for row in runtime.sources}
+    files_by_path = {row['path']: row for row in runtime.manifest['files']}
+    return runtime, roots_by_rel, files_by_path
+
+
+def _packaged_portable_source(path, descriptor, payloads, home):
+    from ..consumer_bundles import _verify_member
+    from ..staged_sources import owned_path
+
+    payload, owner, source_id, expected_sha, generation_identity = descriptor
+    if payload not in payloads:
+        payloads[payload] = None
+        payloads[payload] = _load_packaged_payload(payload, owner, expected_sha, generation_identity, home)
+    loaded = payloads[payload]
+    if loaded is None:
+        return None
+    runtime, roots_by_rel, files_by_path = loaded
+    owned_path(path, payload)
+    if not path.exists():
+        return None
+    root_rel = f'runtime/sources/{source_id}'
+    uri = roots_by_rel.get(root_rel)
+    if uri is None:
+        return None
+    rel_to_payload = path.relative_to(payload).as_posix()
+    if path.is_dir():
+        prefix = rel_to_payload + '/'
+        if not any(member.startswith(prefix) for member in files_by_path):
+            return None
+        runtime._verify_tree(path)
+    elif path.is_file():
+        entry = files_by_path.get(rel_to_payload)
+        if entry is None:
+            return None
+        _verify_member(path, entry)
+    else:
+        return None
+    suffix = path.relative_to(payload / root_rel).as_posix()
+    return uri + ('#subdirectory=' + suffix if suffix != '.' else '')
+
+
+def portable_module_sources(plan, home):
+    """Replace verified managed checkout and packaged locations, not user choices.
+
+    A saved mount plan outlives reset's generation directories and packaged app
+    updates. Retain its exact repository/ref/subdirectory instead of that
+    disposable location. Unknown, changed or external local sources stay
+    verbatim; this is not a repair or a fallback to the current bundle. Inspect
+    only roots used by this plan, once per call, never the cache inventory or
+    other conversations.
     """
     result = copy.deepcopy(plan)
     if home is None or not isinstance(result, dict):
@@ -177,7 +288,12 @@ def portable_module_sources(plan, home):
     # shared store. Do not infer ownership from an arbitrary ancestor.
     shared = os.environ.get('AMPLIFIER_SOURCE_STORE')
     shared_objects = Path(shared).expanduser().resolve() / 'objects' if shared else None
-    inspected, converted = {}, {}
+    consumer_bundle = os.environ.get('AMPLIFIER_CONSUMER_BUNDLE')
+    consumer_sha = os.environ.get('AMPLIFIER_CONSUMER_BUNDLE_SHA256')
+    consumer_payload = (Path(consumer_bundle).expanduser().resolve()
+                        if consumer_bundle and consumer_sha and re.fullmatch(r'[a-f0-9]{64}', consumer_sha)
+                        else None)
+    inspected, converted, payloads = {}, {}, {}
 
     def git(root, *args):
         return subprocess.check_output(
@@ -194,16 +310,15 @@ def portable_module_sources(plan, home):
             continue
         converted[source] = source
         try:
-            path = Path(source)
-            if source.startswith('file:'):
-                from amplifier_foundation.paths.resolution import parse_uri
-                parsed = parse_uri(source)
-                path = Path(parsed.path)
-                if parsed.subpath:
-                    path /= parsed.subpath
-            if not path.is_absolute():
+            path = _normalized_local_path(source)
+            if path is None:
                 continue
-            path = Path(os.path.normpath(path))
+            packaged = _packaged_source_descriptor(path, home, consumer_payload, consumer_sha)
+            if packaged is not None:
+                portable = _packaged_portable_source(path, packaged, payloads, home)
+                if portable is not None:
+                    row['source'] = converted[source] = portable
+                continue
             parts = path.relative_to(home).parts if path.is_relative_to(home) else ()
             if shared_objects is not None and path.is_relative_to(shared_objects):
                 base = shared_objects
