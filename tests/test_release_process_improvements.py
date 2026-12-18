@@ -643,3 +643,100 @@ def test_stale_work_media_modes_seed_does_not_override_collected_modes_revision(
     overrides = generated['tool']['uv']['override-dependencies']
     assert any(f'amplifier-bundle-modes@{fresh_sha}#subdirectory=modules/hooks-mode' in item for item in overrides)
     assert not any(stale_sha in item for item in overrides)
+
+
+def test_request_exits_green_on_403_with_allow_deferred_pr_and_fails_on_non_403(req_candidate):
+    chosen = req_prepare(req_candidate)
+    _, output, event, env, api = req_candidate
+    env['GITHUB_STEP_SUMMARY'] = str(output / 'summary.md')
+
+    # Simulate HTTP 403 policy refusal with allow_deferred_pr=True -> returns green deferred receipt.
+    orig_call = api.call
+
+    def refuse_403(path, *, method='GET', value=None):
+        if path == 'pulls' and method == 'POST':
+            raise ValueError('gh api failed (HTTP 403)')
+        return orig_call(path, method=method, value=value)
+
+    api.call = refuse_403
+    deferred = request.request(
+        clean_writer(req_candidate), output, event, env, api, sleep=lambda _: None, allow_deferred_pr=True
+    )
+    assert deferred['status'] == 'branch-prepared-awaiting-open-pr'
+    assert deferred['branch'] == chosen['branch']
+    assert (output / 'pr-creation-failure.json').is_file()
+    assert json.loads((output / 'request-result.json').read_text())['status'] == 'branch-prepared-awaiting-open-pr'
+
+    # Non-403 failures must still fail closed even when allow_deferred_pr=True.
+    def refuse_500(path, *, method='GET', value=None):
+        if path == 'pulls' and method == 'POST':
+            raise ValueError('gh api failed (HTTP 500)')
+        return orig_call(path, method=method, value=value)
+
+    api.call = refuse_500
+    with pytest.raises(ValueError, match='PR creation was not confirmed'):
+        request.request(
+            clean_writer(req_candidate, 'second'), output, event, env, api, sleep=lambda _: None, allow_deferred_pr=True
+        )
+
+    wf_text = (ROOT / '.github/workflows/release-request.yml').read_text(encoding='utf-8')
+    assert '--allow-deferred-pr' in wf_text
+
+
+def test_cut_dispatches_waits_and_opens_draft_pr_end_to_end():
+    dispatched = []
+    opened = []
+
+    class FakeCutAPI:
+        repository = 'microsoft/amplifier-unified'
+
+        def __init__(self, *, conclusion='success', existing_pr=None):
+            self.polls = 0
+            self.conclusion = conclusion
+            self.existing_pr = existing_pr
+
+        def call(self, path, *, method='GET', value=None):
+            if path.startswith('actions/workflows/release-request.yml/runs'):
+                self.polls += 1
+                if self.polls == 1:
+                    return {'workflow_runs': [{'id': 100}]}
+                return {'workflow_runs': [{'id': 101, 'status': 'in_progress', 'run_attempt': 1, 'html_url': 'https://example/runs/101'}]}
+            if path == 'actions/runs/101':
+                return {'id': 101, 'status': 'completed', 'conclusion': self.conclusion, 'run_attempt': 1, 'html_url': 'https://example/runs/101'}
+            raise AssertionError(f'Unexpected call: {method} {path}')
+
+        def pages(self, path):
+            return [self.existing_pr] if (self.existing_pr and path.startswith('pulls?state=all')) else []
+
+    def fake_dispatch(repo, **kwargs):
+        dispatched.append((repo, kwargs))
+
+    def fake_open_pr(run_id, *, repository, attempt, api):
+        opened.append((run_id, repository, attempt))
+        return {'status': 'draft-pr-created', 'pr': 'https://example/pull/42', 'number': 42, 'branch': f'codex/release-request-{run_id}'}
+
+    # 1. Green run with deferred PR -> automatically calls open_pr.
+    res = request.cut(
+        version='patch',
+        notes='Title\nChange 1',
+        api=FakeCutAPI(conclusion='success'),
+        dispatch_fn=fake_dispatch,
+        open_pr_fn=fake_open_pr,
+        sleep=lambda _: None,
+    )
+    assert res['status'] == 'draft-pr-created' and res['number'] == 42 and res['runId'] == 101
+    assert opened == [(101, 'microsoft/amplifier-unified', 1)]
+    assert dispatched[0][1]['delivery_mode'] == 'auto-retain-runtime'
+
+    # 2. Failed workflow run -> stops loud without calling open_pr.
+    opened.clear()
+    with pytest.raises(ValueError, match="conclusion='failure'"):
+        request.cut(
+            version='patch',
+            notes='Title\nChange 1',
+            api=FakeCutAPI(conclusion='failure'),
+            dispatch_fn=fake_dispatch,
+            open_pr_fn=fake_open_pr,
+            sleep=lambda _: None,
+        )
+    assert opened == []

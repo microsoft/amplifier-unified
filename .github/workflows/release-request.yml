@@ -124,10 +124,10 @@ jobs:
         with:
           name: release-request-prepared-${{ github.run_attempt }}
           path: ${{ runner.temp }}/release-request
-      - name: Create the draft PR and request its ordinary Fast check
+      - name: Publish prepared branch and open draft PR (or retain for open-pr)
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python scripts/release_request.py request --directory "$RUNNER_TEMP/release-request"
+        run: python scripts/release_request.py request --directory "$RUNNER_TEMP/release-request" --allow-deferred-pr
       - name: Retain original branch, PR and check identities
         id: request-artifact
         if: always()
