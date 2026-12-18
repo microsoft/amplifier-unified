@@ -529,6 +529,10 @@ async def test_at1_hangup_pauses_unfinished_work_and_durable_platter_survives_ca
     delegated_prompt, cmd_id, _ = service.calls[0]
     assert "ink.upsert" in delegated_prompt
     assert "clipboard_capture" in delegated_prompt
+    for term in ("desktop.displays", "desktop.observe", "accessibility: false", "browser.observe",
+                 "other display", "second monitor", "display 2", "display_id", "displayID",
+                 "high-contrast", "source URLs", "marker", "clipboard_read", "user takeover"):
+        assert term in delegated_prompt
     assert "pauses unfinished work" in delegated_prompt
     decoded = decode_voice_input(delegated_prompt, cmd_id)
     assert decoded is not None and "Stranger Things" in decoded["text"]

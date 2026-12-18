@@ -38,6 +38,8 @@ def test_desktop_copilot_is_packaged_local_and_strictly_opt_in():
     assert 'Before the first desktop observation or action' in context
     assert 'At session start' not in context
     assert 50 <= len(context.splitlines()) <= 70
+    for term in ('reobserve_required', 'browser.observe', 'display_id', 'displayID'):
+        assert term in context
     for term in ('deterministicOnly: true', 'desktop.displays', 'desktop.observe',
                  'ink.upsert', 'ink.status', 'operations.batch', 'jitter_tolerance_px',
                  '50–5000', 'observe-only', 'denylists'):

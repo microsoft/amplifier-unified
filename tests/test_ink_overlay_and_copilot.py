@@ -112,7 +112,7 @@ async def test_marker_explicit_style_and_opacity_round_trip(opacity):
     assert listed['result']['items'] == [item]
     assert manager.reconciliation(queue) == [
         lease(False, 0), {'type': 'ink.clear'}, {'type': 'ink.upsert', 'item': item},
-        {'type': 'ink.status', 'status': None}]
+        {'type': 'ink.status', 'status': None}, {'type': 'ink.approval', 'approval': None}]
     # Returned snapshots must not alias the authoritative item.
     result['result']['items'][0]['kind']['opacity'] = 0.9
     assert manager.project('chat-a')['items'][0]['kind']['opacity'] == opacity
@@ -302,7 +302,7 @@ async def test_broadcast_is_dedicated_nonblocking_session_scoped_and_self_healin
     assert replay[0] == lease(False, 0)
     assert replay[1] == {'type': 'ink.clear'}
     assert len([event for event in replay if event['type'] == 'ink.upsert']) == 65
-    assert replay[-1] == {'type': 'ink.status', 'status': None}
+    assert replay[-2:] == [{'type': 'ink.status', 'status': None}, {'type': 'ink.approval', 'approval': None}]
 
 
 def test_control_leases_reference_count_and_stale_releases():
@@ -757,8 +757,9 @@ async def test_delayed_native_http_ack_gates_actual_computer_dispatch(wired, mon
                                 json={'deviceId': 'local', 'windowIds': [55]})
     assert response.status == 200
     stream = await client.get('/api/ink/events', headers=headers)
-    assert [await read_ink_frame(stream) for _ in range(3)] == [
-        lease(False, 0), {'type': 'ink.clear'}, {'type': 'ink.status', 'status': None}]
+    assert [await read_ink_frame(stream) for _ in range(4)] == [
+        lease(False, 0), {'type': 'ink.clear'}, {'type': 'ink.status', 'status': None},
+        {'type': 'ink.approval', 'approval': None}]
     dispatched, finish = asyncio.Event(), asyncio.Event()
 
     async def tool(identity, name, arguments, **kwargs):
@@ -950,6 +951,7 @@ async def test_unscoped_subscribers_follow_active_ink_with_clean_switch_reconcil
         replay = manager.reconciliation(queue)
         assert replay[:2] == [lease(False, 0), {'type': 'ink.clear'}]
         assert (replay[2]['item']['id'] if action == 'ink.upsert' else replay[2]['status']['text']) == sid
+        assert replay[-1] == {'type': 'ink.approval', 'approval': None}
     assert [event['type'] for event in events(fixed)] == [action]
     await upsert(manager, sessionId='chat-b', id='live')
     assert events(queue)[0]['type'] == 'ink.upsert'
@@ -1090,8 +1092,8 @@ async def test_stream_resync_replays_authoritative_state_heartbeat_and_finally_c
     await handler(SimpleNamespace(headers={'X-Amplifier-Client': 'native'}, query={}, get=lambda key: None))
     frames = [json.loads(line[6:]) for chunk in chunks for line in chunk.decode().splitlines()
               if line.startswith('data: ')]
-    assert [event['type'] for event in frames] == ['ink.lease', 'ink.clear', 'ink.upsert', 'ink.status'] * 2
-    assert frames[:4] == frames[4:]
+    assert [event['type'] for event in frames] == ['ink.lease', 'ink.clear', 'ink.upsert', 'ink.status', 'ink.approval'] * 2
+    assert frames[:5] == frames[5:]
     assert frames[3]['status']['text'] == 'Working'
     assert frames[0]['active'] is True
     assert chunks[-1] == b': heartbeat\n\n'
@@ -1192,17 +1194,17 @@ async def test_paired_native_ink_auth_loopback_and_remote_device_binding(aiohttp
     stream = await client.get('/api/ink/events', headers=headers)
     try:
         assert stream.status == 200
-        assert [await read_ink_frame(stream) for _ in range(3)] == [
+        assert [await read_ink_frame(stream) for _ in range(4)] == [
             lease(False, 0), {'type': 'ink.clear'},
-            {'type': 'ink.status', 'status': None}]
+            {'type': 'ink.status', 'status': None}, {'type': 'ink.approval', 'approval': None}]
         response = await client.post('/api/ink/lease-ack', headers=headers, json={'generation': 0})
         assert response.status == 200 and (await response.json())['acknowledged']
         assert all(row['ack_generation'] == 0 for row in service.ink_overlay._subscribers.values())
         sid = str(uuid.uuid4())
         await service.dispatch('session.create', {'id': sid, 'select': False})
         await upsert(service.ink_overlay, sessionId=sid)
-        replay = [await read_ink_frame(stream) for _ in range(4)]
-        assert [frame['type'] for frame in replay] == ['ink.lease', 'ink.clear', 'ink.upsert', 'ink.status']
+        replay = [await read_ink_frame(stream) for _ in range(5)]
+        assert [frame['type'] for frame in replay] == ['ink.lease', 'ink.clear', 'ink.upsert', 'ink.status', 'ink.approval']
         assert replay[2]['item']['id'] == 'answer'
         assert sid != old_sid
         for address in ('::1', 'localhost', '::ffff:127.0.0.1', '127.0.0.2'):
@@ -1215,7 +1217,7 @@ async def test_paired_native_ink_auth_loopback_and_remote_device_binding(aiohttp
             json={'deviceId': 'local', 'windowIds': [99]})
         assert response.status == 403
         assert service.ink_overlay.overlay_windows['paired-native'][1] == [55]
-        service.computers.rows = lambda: [{'id': 'remote'}]
+        service.computers.rows = lambda: [{'id': 'remote', 'name': 'Remote fixture'}]
         response = await client.post('/api/ink/windows', headers=headers,
             json={'deviceId': 'remote', 'windowIds': [99]})
         assert response.status == 403
@@ -1228,11 +1230,25 @@ async def test_paired_native_ink_auth_loopback_and_remote_device_binding(aiohttp
         service.clients.attach('not-native', kind='web', device=credential['deviceID'])
         for identity in ('foreign', 'not-native', 'missing'):
             for method, path in (('GET', '/api/ink/events'), ('POST', '/api/ink/windows'),
-                                 ('POST', '/api/ink/lease-ack')):
+                                 ('POST', '/api/ink/lease-ack'), ('POST', '/api/ink/approval-respond')):
                 refused = await client.request(method, path,
                     headers={**headers, 'X-Amplifier-Client': identity},
                     json={'deviceId': 'remote', 'windowIds': [123]})
                 assert refused.status == 403
+        # The paired native can answer an exact approval through the narrow
+        # route, without gaining generic /api/actions permission.
+        from unittest.mock import AsyncMock
+        service.runtime.approval = AsyncMock()
+        await service.on_runtime_event('approval.requested', {
+            'sessionId': sid, 'id': 'paired-approval', 'prompt': 'Run this check?',
+            'options': ['allow', 'deny']})
+        approval = service.ink_overlay.pending_approval_payload(sid)
+        response = await client.post('/api/ink/approval-respond', headers=headers, json={
+            'sessionId': sid, 'id': approval['id'], 'decision': 'allow',
+            'expectedRequestHash': approval['requestHash']})
+        result = await response.json()
+        assert response.status == 200 and result.get('accepted'), result
+        assert service.ink_overlay.pending_approval_payload(sid) is None
         # This narrow allowance must not unlock generic actions.
         assert (await client.post('/api/actions', headers=headers,
             json={'id': 'forbidden', 'action': 'ink.clear', 'args': {'sessionId': sid}})).status == 403
@@ -1269,7 +1285,7 @@ async def test_real_dedicated_stream_initial_live_switch_fixed_session_and_disco
             'agent', caller_session_id=sid)
         item = initial['result']['items'][0]
     headers = {'X-Amplifier-Client': identity}
-    for path in ('/api/ink/windows', '/api/ink/events', '/api/ink/lease-ack'):
+    for path in ('/api/ink/windows', '/api/ink/events', '/api/ink/lease-ack', '/api/ink/approval-respond'):
         response = await client.request('GET' if path.endswith('events') else 'POST', path,
             headers={'Authorization': 'Bearer invalid'}, json={})
         assert response.status == 401
@@ -1286,8 +1302,8 @@ async def test_real_dedicated_stream_initial_live_switch_fixed_session_and_disco
     fixed = await client.get('/api/ink/events?sessionId=' + sid, headers=headers)
     try:
         for current in (stream, fixed):
-            frames = [await read_ink_frame(current) for _ in range(4)]
-            assert [frame['type'] for frame in frames] == ['ink.lease', 'ink.clear', 'ink.upsert', 'ink.status']
+            frames = [await read_ink_frame(current) for _ in range(5)]
+            assert [frame['type'] for frame in frames] == ['ink.lease', 'ink.clear', 'ink.upsert', 'ink.status', 'ink.approval']
             assert frames[2]['item'] == item
             assert frames[0]['active'] is False
         live = await upsert(service.ink_overlay, sessionId=sid, id='live', kind=kind)
@@ -1298,11 +1314,12 @@ async def test_real_dedicated_stream_initial_live_switch_fixed_session_and_disco
         with service.clients.bind(identity):
             await service.dispatch('session.select', {'id': other_sid})
         await upsert(service.ink_overlay, sessionId=other_sid, id='other-chat')
-        frames = [await read_ink_frame(stream) for _ in range(4)]
+        frames = [await read_ink_frame(stream) for _ in range(5)]
         assert frames[0] == lease(False, 0)
         assert frames[1] == {'type': 'ink.clear'}
         assert frames[2]['item']['id'] == 'other-chat'
         assert frames[3] == {'type': 'ink.status', 'status': None}
+        assert frames[4] == {'type': 'ink.approval', 'approval': None}
         service.ink_overlay.acquire_control_lease('fixture', 'background-chat')
         assert await read_ink_frame(stream) == lease(True, 1)
         # The fixed-session stream did not switch, but still receives device leases.

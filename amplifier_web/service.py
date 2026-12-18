@@ -4409,6 +4409,7 @@ class AppService:
                 if selected is None:
                     raise AppError("This permission request does not offer that decision.", 409)
                 approval["status"] = decision
+                self.ink_overlay.notify_approval(session["id"])
                 comment = args.get('comment', '').strip()
                 if comment:
                     approval['comment'] = comment
@@ -6597,10 +6598,13 @@ class AppService:
                 self._activity(session, "approval", "Waiting for your approval")
                 if self.access_mode.full(session):
                     self._task(self.access_mode.settle(session["id"]))
+                else:
+                    self.ink_overlay.notify_approval(session["id"])
             elif kind == "approval.resolved":
                 for approval in session["approvals"]:
                     if approval["id"] == payload.get("id"):
                         approval["status"] = payload.get("decision", "expired")
+                self.ink_overlay.notify_approval(session["id"])
             else:
                 event = {"type": kind, **payload, "at": time.time()}
                 if kind == "runtime.tool":
