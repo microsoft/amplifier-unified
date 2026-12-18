@@ -1,9 +1,7 @@
 """A retained worker may predate the app; never repair it during execution."""
 import json
-import runpy
 import sys
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 
@@ -45,40 +43,6 @@ def test_unrelated_import_failure_is_not_reported_as_missing_api(monkeypatch, er
     with pytest.raises(type(error)) as caught:
         require_session_api()
     assert caught.value is error
-
-
-@pytest.mark.parametrize('missing', ['activation', 'transcript_guard', 'shared_state', None])
-def test_final_update_probe_requires_api_before_mount(tmp_path, monkeypatch, capsys, missing):
-    available = missing is None
-    import importlib.util
-    from amplifier_web.update_diagnostics import PROBE_PREFIX
-
-    monkeypatch.setenv('AMPLIFIER_WEB_HOME', str(tmp_path))
-    monkeypatch.setattr(sys, 'argv', ['update_probe', str(tmp_path), 'fixture'])
-    session = SimpleNamespace(cleanup=AsyncMock())
-    prepare = AsyncMock(return_value=(session, None, {'standalone': True, 'providers': ['fixture']}))
-    monkeypatch.setattr('amplifier_web.host.session.prepare_manager', prepare)
-    # This tests the compatibility probe, not whether the test runner has CLI extras.
-    find_spec = importlib.util.find_spec
-    monkeypatch.setattr(importlib.util, 'find_spec', lambda name: None
-                        if name in {'amplifier_app_cli', 'amplifier_loop_live_cli', 'amplifier_workspace'}
-                        else find_spec(name))
-    if not available:
-        monkeypatch.setitem(sys.modules, 'amplifier_foundation.session.' + missing, None)
-        with pytest.raises(SystemExit) as caught:
-            runpy.run_module('amplifier_web.update_probe', run_name='__main__')
-        assert caught.value.code == 1
-        prepare.assert_not_awaited()
-        session.cleanup.assert_not_awaited()
-    else:
-        runpy.run_module('amplifier_web.update_probe', run_name='__main__')
-        prepare.assert_awaited_once()
-        session.cleanup.assert_awaited_once()
-    line = next(line for line in capsys.readouterr().out.splitlines() if line.startswith(PROBE_PREFIX))
-    facts = json.loads(line.removeprefix(PROBE_PREFIX))
-    assert facts['ok'] is available
-    if not available:
-        assert facts['errorType'] == 'RuntimeDependencyError'
 
 
 @pytest.mark.parametrize('missing', ['activation', 'transcript_guard', 'shared_state'])

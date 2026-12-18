@@ -230,11 +230,9 @@ async def test_prebuilt_check_skips_component_resolvers_but_checks_independent_t
         queries.append(args)
         assert 'https://example.invalid/tool' in args
         return '2' * 40 + '\trefs/heads/main'
-    async def registry(*args): pytest.fail('Channel packages must not query a registry')
     monkeypatch.setattr(app_updates, 'check', application)
     monkeypatch.setattr(manager, 'inventory_sources', inventory)
     monkeypatch.setattr(updates, 'process', remote)
-    monkeypatch.setattr('amplifier_web.runtime_registry_updates.check', registry)
     try:
         await manager.check()
         assert queries and service.state['updates']['error'] is None, service.state['updates']

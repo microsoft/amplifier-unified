@@ -139,6 +139,27 @@ begin
   Result := CodeLocation(Line);
 end;
 
+function FailureMessage(Line: String): String;
+var Prefix, Phase, ErrorType, OSCode: String;
+begin
+  // Return only fixed, closed-vocabulary guidance derived from an already
+  // validated FailureLine projection. Never surface raw stderr or paths.
+  Result := 'Amplifier setup did not finish. For help, share the Setup log.';
+  if (Line = '') or (not FailureLine(Line)) then Exit;
+  if not TakeField(Line, Prefix, '|') then Exit;
+  if not TakeField(Line, Phase, '|') then Exit;
+  if not TakeField(Line, ErrorType, '|') then Exit;
+  if not TakeField(Line, OSCode, '|') then Exit;
+  if ErrorType = 'Refused' then
+    Result := 'Amplifier setup could not continue in the current state. Close Amplifier, make sure you are running the latest installer directly, and try again. For help, share the Setup log.'
+  else if (ErrorType = 'PermissionError') or (OSCode = 'EACCES') or (OSCode = 'EPERM') then
+    Result := 'Amplifier setup could not access the installation folder. Close Amplifier and any open files in that folder, then run Setup again. For help, share the Setup log.'
+  else if ErrorType = 'TimeoutError' then
+    Result := 'Amplifier setup timed out waiting for a download or background step. Check your connection and run Setup again. For help, share the Setup log.'
+  else if (Phase = 'resolve') or (ErrorType = 'URLError') or (ErrorType = 'ConnectionError') then
+    Result := 'Amplifier setup could not reach the download server. Check your internet connection and run Setup again. For help, share the Setup log.';
+end;
+
 function GetCustomSetupExitCode: Integer;
 begin
   Result := 0;
@@ -316,7 +337,7 @@ end;
 #endif
 
 procedure CurStepChanged(CurStep: TSetupStep);
-var ExitCode, Index: Integer; Output: TExecOutput; Started, CaptureError: Boolean; Phase: String;
+var ExitCode, Index: Integer; Output: TExecOutput; Started, CaptureError: Boolean; Phase, Failure: String;
 begin
   if CurStep <> ssPostInstall then Exit;
   if NativeStage <> '' then begin
@@ -330,6 +351,7 @@ begin
   CaptureError := False;
   ExitCode := 0;
   Phase := 'prepare-python';
+  Failure := '';
   try
     WizardForm.StatusLabel.Caption := 'Preparing Amplifier setup...';
     // The complete package uses its included interpreter. Online setup keeps
@@ -355,11 +377,12 @@ begin
       if Started and (not CaptureError) then
         for Index := 0 to GetArrayLength(Output.StdErr) - 1 do
           if FailureLine(Output.StdErr[Index]) then begin
-            Log(Output.StdErr[Index]);
+            Failure := Output.StdErr[Index];
+            Log(Failure);
             Break;
           end;
       // Inno also logs message-box text, including suppressed messages.
-      SuppressibleMsgBox('Amplifier setup did not finish. For help, share the Setup log.', mbError, MB_OK, IDOK);
+      SuppressibleMsgBox(FailureMessage(Failure), mbError, MB_OK, IDOK);
       RaiseException('Amplifier setup did not complete.');
     end;
     SetupFailed := False;
