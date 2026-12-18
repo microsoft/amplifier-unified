@@ -125,29 +125,27 @@ class RecallStore:
                         )
             elif legacy_row is not None:
                 # A downgraded older binary recreated legacy `messages` and wrote to it.
-                # Any source whose raw signature lacks the v2: prefix was written by the
-                # legacy writer (even if it replaced with zero indexable messages).
+                # Only sources whose current raw signature lacks the v2: prefix are
+                # owned by the legacy writer; never let stale rows in legacy `messages`
+                # overwrite a source that a newer writer has already updated with v2:.
                 if "content='message_rows'" not in (legacy_row[0] or ''):
-                    touched_sids = {
-                        row[0] for row in self.db.execute('SELECT DISTINCT session_id FROM messages').fetchall()
-                    }
                     legacy_sources = [
                         (sid, sig)
                         for sid, sig in self.db.execute('SELECT id, signature FROM sources').fetchall()
-                        if isinstance(sig, str) and not sig.startswith(_SIGNATURE_PREFIX)
+                        if not (isinstance(sig, str) and sig.startswith(_SIGNATURE_PREFIX))
                     ]
-                    touched_sids.update(sid for sid, _ in legacy_sources)
-                    for sid in touched_sids:
-                        self.db.execute('DELETE FROM message_rows WHERE session_id=?', (sid,))
-                    self.db.execute(
-                        'INSERT INTO message_rows(session_id, identity, text, metadata) '
-                        'SELECT session_id, identity, text, metadata FROM messages'
-                    )
                     for sid, sig in legacy_sources:
+                        self.db.execute('DELETE FROM message_rows WHERE session_id=?', (sid,))
                         self.db.execute(
-                            'UPDATE sources SET signature=? WHERE id=?',
-                            (_encode_signature(sig), sid),
+                            'INSERT INTO message_rows(session_id, identity, text, metadata) '
+                            'SELECT session_id, identity, text, metadata FROM messages WHERE session_id=?',
+                            (sid,),
                         )
+                        if isinstance(sig, str):
+                            self.db.execute(
+                                'UPDATE sources SET signature=? WHERE id=?',
+                                (_encode_signature(sig), sid),
+                            )
                     # Drop message_rows for any sessions deleted by the legacy writer from `sources`.
                     self.db.execute(
                         'DELETE FROM message_rows WHERE session_id NOT IN (SELECT id FROM sources)'
@@ -178,6 +176,7 @@ class RecallStore:
 
     def signatures(self):
         with self.lock:
+            self._ensure_fts_schema()
             return {sid: _decode_signature(sig) for sid, sig in self.db.execute('SELECT id,signature FROM sources')}
 
     def source_count(self):
@@ -186,6 +185,7 @@ class RecallStore:
 
     def signature(self, sid):
         with self.lock:
+            self._ensure_fts_schema()
             row = self.db.execute('SELECT signature FROM sources WHERE id=?', (sid,)).fetchone()
             return _decode_signature(row[0]) if row is not None else None
 
@@ -229,6 +229,8 @@ class RecallStore:
         if not terms:
             return {'items': [], 'nextOffset': None}
         match = ' AND '.join('"'+term.replace('"', '""')+'"' for term in terms)
+        with self.lock:
+            self._ensure_fts_schema()
         with self.lock, self.db:
             self.db.execute('CREATE TEMP TABLE IF NOT EXISTS allowed_sources(id TEXT PRIMARY KEY)')
             self.db.execute('DELETE FROM allowed_sources')
@@ -247,6 +249,7 @@ class RecallStore:
 
     def message(self, sid, identity, offset=0, limit=4000):
         with self.lock:
+            self._ensure_fts_schema()
             row = self.db.execute('''SELECT message_rows.text,message_rows.metadata,sources.revision
                 FROM message_rows JOIN sources ON sources.id=message_rows.session_id
                 WHERE message_rows.session_id=? AND message_rows.identity=?''', (sid, identity)).fetchone()
