@@ -24,6 +24,7 @@ class Management:
         self.catalog_limit=asyncio.Semaphore(3)
         self.catalog_rosters={}
         self._warm_generations={}
+        self._evicted_roster_generations={}
         self.catalog_refresh_task=None
         self.catalog_refresh_requested=False
         self.catalog_refresh_silent=True
@@ -326,7 +327,8 @@ class Management:
                     scopes.add((workspace, False))
                     break
         for stale in self.catalog_rosters.keys() - scopes:
-            self._advance_roster_generation(stale)
+            evicted_gen = self._advance_roster_generation(stale)
+            self._evicted_roster_generations[stale] = evicted_gen
             self.catalog_rosters.pop(stale, None)
         await asyncio.gather(*(self.warm_providers(SetupManager(self.service.data_dir,
             catalog=self.provider_catalog, global_only=global_only, allow_missing_workspace=True), workspace, silent=silent)
@@ -364,11 +366,13 @@ class Management:
         rows, enabled, revisions = await asyncio.to_thread(_inspect)
         entries, pending = {}, []
         async with self.service.lock:
+            if getattr(self, '_evicted_roster_generations', {}).get(scope, 0) > generation:
+                return  # Scope was evicted while inspecting off-thread; do not resurrect it.
             if getattr(self, '_warm_generations', {}).get(scope) != generation:
-                # A competing warm, roster read, browse, or scope eviction
-                # occurred while inspecting off-thread. Re-read fresh under the
-                # lock so a stale roster is never published AND explicit
-                # refresh/probe work is never silently dropped.
+                # A competing warm, roster read, or browse occurred while
+                # inspecting off-thread. Re-read fresh under the lock so a
+                # stale roster is never published AND explicit refresh/probe
+                # work is never silently dropped.
                 rows, enabled, revisions = _inspect()
                 self._advance_roster_generation(scope)
             self.catalog_rosters[scope] = {row['sharedCatalogKey'] for row in enabled}

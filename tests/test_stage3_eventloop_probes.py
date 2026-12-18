@@ -203,11 +203,11 @@ class _FakeWarmManager:
         self._performed = performed
 
     def config(self, _ws):
+        rid = self._current_row[0]  # Capture BEFORE blocking so stale pre-switch state is truly observed!
         if self._entered is not None and self._release is not None and not self._blocked_once:
             self._blocked_once = True
             self._entered.set()
             self._release.wait(timeout=5.0)
-        rid = self._current_row[0]
         return SimpleNamespace(
             configured_connections=[{"id": rid, "module": "provider-openai", "config": {}}]
         )
@@ -264,6 +264,7 @@ async def test_warm_providers_rereads_fresh_when_superseded_and_preserves_refres
     mgmt.provider_catalog = _FakeWarmCatalog()
     mgmt.catalog_rosters = {}
     mgmt._warm_generations = {}
+    mgmt._evicted_roster_generations = {}
     mgmt.catalog_limit = asyncio.Semaphore(3)
     mgmt.publish_catalog_roster = lambda _mgr, _w, rows: (published_rosters.append([r["id"] for r in rows]) or True)
 
@@ -289,6 +290,25 @@ async def test_warm_providers_rereads_fresh_when_superseded_and_preserves_refres
     assert set(state["modelCatalogs"]) == {"key:new-conn"}
     assert performed == [("providers.models", {"id": "new-conn", "workspace": ws, "refresh": True})]
 
+    # Eviction while warm is off-thread MUST NOT resurrect the evicted scope!
+    evict_entered = threading.Event()
+    evict_release = threading.Event()
+    evict_ws = str(tmp_path / "evicted-ws")
+    evict_task = asyncio.create_task(
+        mgmt.warm_providers(
+            _FakeWarmManager(["stale-evicted"], entered=evict_entered, release=evict_release, performed=performed),
+            evict_ws,
+            refresh=False,
+        )
+    )
+    assert await asyncio.to_thread(evict_entered.wait, 5.0)
+    evicted_gen = mgmt._advance_roster_generation((evict_ws, False))
+    mgmt._evicted_roster_generations[(evict_ws, False)] = evicted_gen
+    mgmt.catalog_rosters.pop((evict_ws, False), None)
+    evict_release.set()
+    await evict_task
+    assert (evict_ws, False) not in mgmt.catalog_rosters
+
 
 def test_key_env_lock_serializes_readers_and_load_keys(tmp_path: Path, monkeypatch):
     from amplifier_web.host import config as host_config
@@ -312,25 +332,29 @@ def test_key_env_lock_serializes_readers_and_load_keys(tmp_path: Path, monkeypat
     monkeypatch.setattr(host_config, "_read_keys", slow_read_keys)
 
     writer = threading.Thread(target=host_config._load_keys, args=(keys_file,))
-    writer.start()
-    assert entered.wait(timeout=5.0)
+    try:
+        writer.start()
+        assert entered.wait(timeout=5.0)
 
-    reader_done = threading.Event()
-    observed_source: list[str] = []
+        reader_done = threading.Event()
+        observed_source: list[str] = []
 
-    def reader():
-        observed_source.append(host_config.credential_environment_source("STAGE3_LOCK_TEST_KEY"))
-        reader_done.set()
+        def reader():
+            observed_source.append(host_config.credential_environment_source("STAGE3_LOCK_TEST_KEY"))
+            reader_done.set()
 
-    t_read = threading.Thread(target=reader)
-    t_read.start()
-    # Reader MUST block on _KEY_ENV_LOCK until writer completes (cannot observe mid-update state).
-    assert not reader_done.wait(timeout=0.08)
-    release.set()
-    writer.join(timeout=5.0)
-    t_read.join(timeout=5.0)
-    assert observed_source == ["key-file"]
-    assert "STAGE3_LOCK_TEST_KEY" not in host_config.worker_environment()
+        t_read = threading.Thread(target=reader)
+        t_read.start()
+        # Reader MUST block on _KEY_ENV_LOCK until writer completes (cannot observe mid-update state).
+        assert not reader_done.wait(timeout=0.08)
+        release.set()
+        writer.join(timeout=5.0)
+        t_read.join(timeout=5.0)
+        assert observed_source == ["key-file"]
+        assert "STAGE3_LOCK_TEST_KEY" not in host_config.worker_environment()
+    finally:
+        release.set()
+        os.environ.pop("STAGE3_LOCK_TEST_KEY", None)
 
 
 def test_read_yaml_content_hash_cache_same_size_same_mtime_and_error_parity(tmp_path: Path):
