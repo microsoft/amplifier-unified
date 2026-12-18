@@ -444,3 +444,71 @@ def test_refresh_runtimes_windows_installed_acceptance_toggle_and_legacy_resume(
     assert dispatched['windows-x86_64']['windows_installed_acceptance'] == 'false'
     assert 'windows_installed_acceptance' not in dispatched['windows-aarch64']
     assert 'windows_installed_acceptance' not in dispatched['linux-x86_64']
+
+
+def _init_release_repo(root: Path, *, deps: tuple[str, ...]) -> None:
+    import shutil
+    import subprocess
+
+    def git(*args: str) -> None:
+        subprocess.run(['git', *args], cwd=root, check=True, capture_output=True)
+
+    _write_contract_checkout(root, deps=deps)
+    pyproject = (root / 'pyproject.toml').read_text(encoding='utf-8')
+    (root / 'pyproject.toml').write_text(
+        pyproject
+        + '\n[tool.amplifier.release]\nnative_delivery = true\nruntime_refresh = {}\n',
+        encoding='utf-8',
+    )
+    (root / 'amplifier_web/__init__.py').write_text('__version__ = "0.145.6"\n', encoding='utf-8')
+    shutil.copy2(ROOT / 'amplifier_web/release_notes.py', root / 'amplifier_web/release_notes.py')
+    (root / 'amplifier_web/release-notes.json').write_text(
+        json.dumps({'schemaVersion': 1, 'releases': [{'version': '0.145.6', 'date': '2026-12-17', 'title': 'Prior', 'changes': ['prior']}]}, indent=2) + '\n',
+        encoding='utf-8',
+    )
+    (root / 'uv.lock').write_text(
+        'version = 1\n\n[[package]]\nname = "amplifier-unified"\nversion = "0.145.6"\nsource = { editable = "." }\n',
+        encoding='utf-8',
+    )
+    (root / 'amplifier_web/static').mkdir(parents=True, exist_ok=True)
+    (root / 'amplifier_web/static/build.json').write_text(json.dumps({'version': '0.145.6'}) + '\n', encoding='utf-8')
+    (root / 'components/web-client.source.json').write_text(json.dumps({'schemaVersion': 1}) + '\n', encoding='utf-8')
+    (root / 'tests/web').mkdir(parents=True, exist_ok=True)
+    (root / 'tests/web/package.json').write_text('{}\n', encoding='utf-8')
+    (root / 'scripts').mkdir(parents=True, exist_ok=True)
+    (root / 'scripts/web_client_build.py').write_text('\n', encoding='utf-8')
+    git('init')
+    git('config', 'user.email', 'test@example.com')
+    git('config', 'user.name', 'Test')
+    git('add', '.')
+    git('commit', '-m', 'v0.145.6')
+    git('tag', 'v0.145.6')
+
+
+def test_release_prepare_auto_detects_runtime_contract_changes_against_previous_tag(tmp_path, monkeypatch):
+    monkeypatch.setattr(release.public_client_guard, 'source', lambda *a, **kw: None)
+    _init_release_repo(tmp_path, deps=('Pillow>=13,<14', 'httpx>=0.28'))
+    notes = tmp_path / 'notes.json'
+    notes.write_text(json.dumps({'version': '0.145.7', 'title': 'Next', 'changes': ['change']}), encoding='utf-8')
+
+    # 1. Unchanged runtime contract -> runtime_refresh stays empty.
+    unchanged = release.prepare(tmp_path, '0.145.7', notes, build=False)
+    assert 'runtimeRefresh' not in unchanged
+    assert release.runtime_refresh_required((tmp_path / 'pyproject.toml').read_text(encoding='utf-8'), '0.145.7') is False
+
+    # 2. Mutate pyproject dependencies relative to v0.145.6 -> prepare auto-marks runtime_refresh without flag.
+    repo2 = tmp_path / 'changed'
+    repo2.mkdir()
+    _init_release_repo(repo2, deps=('Pillow>=13,<14', 'httpx>=0.28'))
+    py = (repo2 / 'pyproject.toml').read_text(encoding='utf-8')
+    (repo2 / 'pyproject.toml').write_text(py.replace('httpx>=0.28', 'httpx>=0.28", "newdep>=1.0'), encoding='utf-8')
+    notes2 = repo2 / 'notes.json'
+    notes2.write_text(json.dumps({'version': '0.145.7', 'title': 'Next', 'changes': ['dep bump']}), encoding='utf-8')
+
+    detected = release.prepare(repo2, '0.145.7', notes2, build=False)
+    assert detected['runtimeRefresh']['required'] is True
+    assert detected['runtimeRefresh']['autoDetected'] is True
+    assert detected['runtimeRefresh']['comparedTo'] == 'v0.145.6'
+    assert any('dependencies' in reason for reason in detected['runtimeRefresh']['reasons'])
+    assert release.runtime_refresh_required((repo2 / 'pyproject.toml').read_text(encoding='utf-8'), '0.145.7') is True
+    assert any('refresh_runtimes.py' in step for step in detected['nextSteps'])

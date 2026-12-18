@@ -283,19 +283,22 @@ def _execute_upgrade(account, stage: Path, exchange: Path, report: dict) -> None
     report["priorLaunch"] = launch_res
     account.need(launch_res["ok"], f"Prior host first launch failed: {launch_res}")
 
-    stop_res = _stop_installed_host(root)
-    report["priorStop"] = stop_res
-    account.need(stop_res["ok"], f"Prior host clean stop failed: {stop_res}")
-
+    before_task = _task_state_snapshot(root)
     before = json.loads(install_receipt.read_text(encoding="utf-8"))
     report["beforeInstall"] = {
         "version": before.get("version"),
         "deliveryKind": (before.get("delivery") or {}).get("kind"),
-        "taskState": _task_state_snapshot(root),
+        "taskState": before_task,
     }
+    account.need(
+        before_task.get("state") == "running",
+        f"Expected prior host scheduled task to remain running before thin upgrade, got {before_task}",
+    )
     canary = root / "canary-chat.txt"
     canary.write_text(CANARY_TEXT + "\n", encoding="utf-8")
 
+    # Upgrade directly over the live running prior host (no manual pre-stop) so CI
+    # exercises the real consumer path including _wait_for_stopped and launcher settle.
     upgrade_res = _run_installer(thin, exchange / "thin-upgrade-setup.log", [f"/CHANNEL={channel}"])
     report["thinUpgrade"] = upgrade_res
     failures = _collect_temp_failures(root)
@@ -303,7 +306,7 @@ def _execute_upgrade(account, stage: Path, exchange: Path, report: dict) -> None
         report["tempFailures"] = failures
     account.need(
         upgrade_res["exitCode"] == 0,
-        f"Thin upgrade over prior fat install failed with exit code {upgrade_res['exitCode']}",
+        f"Thin upgrade over running prior fat install failed with exit code {upgrade_res['exitCode']}",
     )
 
     after = json.loads(install_receipt.read_text(encoding="utf-8"))
@@ -326,6 +329,17 @@ def _execute_upgrade(account, stage: Path, exchange: Path, report: dict) -> None
     actual_canary = canary.read_text(encoding="utf-8").strip()
     account.need(actual_canary == CANARY_TEXT, f"Canary file altered: {actual_canary!r}")
     report["canaryPreserved"] = True
+
+    post_launch = _launch_installed_host(root)
+    report["postUpgradeLaunch"] = post_launch
+    account.need(post_launch["ok"], f"Upgraded host launch failed: {post_launch}")
+    post_task = _task_state_snapshot(root)
+    report["postUpgradeTaskState"] = post_task
+    account.need(
+        post_task.get("state") == "running",
+        f"Expected upgraded host scheduled task to be running after launch, got {post_task}",
+    )
+    report["postUpgradeStop"] = _stop_installed_host(root)
 
 
 def run_standard(stage: Path, exchange: Path, phase: str) -> int:

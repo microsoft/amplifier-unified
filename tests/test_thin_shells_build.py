@@ -218,7 +218,11 @@ class ThinShellBuildTests(unittest.TestCase):
         self.assertIn("scripts/verify_windows_thin_upgrade.py", workflow)
         script = ROOT / "scripts/verify_windows_thin_upgrade.py"
         self.assertTrue(script.is_file())
-        compile(script.read_text(encoding="utf-8"), str(script), "exec")
+        source = script.read_text(encoding="utf-8")
+        compile(source, str(script), "exec")
+        # Ensure the harness upgrades over a live running prior host (no pre-upgrade stop).
+        self.assertIn('before_task.get("state") == "running"', source)
+        self.assertNotIn("priorStop", source)
 
 
 if __name__ == "__main__":
