@@ -674,7 +674,7 @@ def fork_session(home, source, target_id, *, turn=None, after_message_id=None, b
     if "configuration.json" in copied:
         from .host.components import can_fallback_garbage_collected_packaged_plan, portable_module_sources
         normalized = portable_module_sources(json.loads(copied["configuration.json"]), home)
-        if not bundle and not has_explicit_configuration and can_fallback_garbage_collected_packaged_plan(normalized, home):
+        if not has_explicit_configuration and can_fallback_garbage_collected_packaged_plan(normalized, home):
             copied.pop("configuration.json", None)
             if "control-state.json" in copied:
                 control_data = json.loads(copied["control-state.json"])
@@ -682,6 +682,16 @@ def fork_session(home, source, target_id, *, turn=None, after_message_id=None, b
                     control_data["configurationCheckpoint"] = None
                     copied["control-state.json"] = json.dumps(control_data, indent=2)
             metadata["preserve_system"] = False
+            if not prepare_only:
+                retained = [(index, row) for index, row in enumerate(messages) if row.get('role') not in {'system', 'developer'}]
+                remap = {old: new for new, (old, _) in enumerate(retained)}
+                for row in visible:
+                    if type(row.get('nativeIndex')) is int:
+                        old = row.pop('nativeIndex')
+                        if old in remap:
+                            row['nativeIndex'] = remap[old]
+                index_map = {original: remap[index] for original, index in index_map.items() if index in remap}
+                messages = [row for _, row in retained]
             configuration_fallback = True
         else:
             copied["configuration.json"] = json.dumps(normalized, indent=2)

@@ -4050,7 +4050,8 @@ class AppService:
                 self.state["selectedSessionId"] = session["id"]
                 self.state['view']['messageEdit']=None
                 if action == 'session.recover':
-                    diagnostic_result = {'sessionId': session['id'], 'sourceSessionId': source['id'], 'workReplayed': False, 'status': 'idle'}
+                    diagnostic_result = {'sessionId': session['id'], 'sourceSessionId': source['id'], 'workReplayed': False, 'status': 'idle',
+                                         **({'configurationFallback': session['configurationFallback']} if session.get('configurationFallback') else {})}
                 from .workspace_selection import select_session_workspace
                 select_session_workspace(self.state,session)
             elif action == 'session.export' and args.get('format') == 'markdown':

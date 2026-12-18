@@ -313,21 +313,34 @@ _PORTABLE_REMOTE_PREFIXES = (
 
 
 def _is_garbage_collected_packaged_source(path, home):
-    """True only when path is under an owned home packaged-release layout whose generation dir is absent."""
-    from ..staged_sources import owned_path
+    """True only when path is under an owned home packaged-release layout whose payload is absent."""
+    import stat
 
     descriptor = _packaged_source_descriptor(path, home, None, None)
     if descriptor is None:
         return False
-    generation = descriptor[0].parent
+    payload = descriptor[0]
+    reparse_flag = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)
     try:
-        owned_path(generation, home)
-        if generation.exists():
-            return False
-        return not any(parent.exists() and not parent.is_dir()
-                       for parent in generation.parents if parent != home and parent.is_relative_to(home))
-    except (OSError, ValueError):
+        rel_parts = payload.relative_to(home).parts
+    except ValueError:
         return False
+    current = home
+    for index, part in enumerate(rel_parts):
+        current = current / part
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        if (stat.S_ISLNK(info.st_mode)
+                or (reparse_flag and (getattr(info, 'st_file_attributes', 0) & reparse_flag))
+                or not stat.S_ISDIR(info.st_mode)):
+            return False
+        if index == len(rel_parts) - 1:
+            return False
+    return False
 
 
 def can_fallback_garbage_collected_packaged_plan(plan, home):
@@ -342,7 +355,10 @@ def can_fallback_garbage_collected_packaged_plan(plan, home):
             continue
         if source.startswith(_PORTABLE_REMOTE_PREFIXES):
             continue
-        strict_path = _normalized_local_path(source, reject_traversal=True)
+        try:
+            strict_path = _normalized_local_path(source, reject_traversal=True)
+        except (ValueError, TypeError):
+            return False
         if strict_path is not None and _is_garbage_collected_packaged_source(strict_path, home):
             saw_gc_packaged = True
             continue
