@@ -131,6 +131,9 @@ def _stopped(root, expected=None, *, home=None):
     return observed, spec
 
 
+_HANDOFF_SETTLE_SECONDS = 15.0
+
+
 def _wait_for_stopped(root, *, home, timeout=10.0):
     """Wait briefly when Task Scheduler reports 0 instances while flipping state from Running (4) to Ready (3)."""
     deadline = time.monotonic() + max(0.0, timeout)
@@ -142,6 +145,25 @@ def _wait_for_stopped(root, *, home, timeout=10.0):
             if spec is None or observed.get("instances") != 0 or time.monotonic() >= deadline:
                 raise
             time.sleep(0.1)
+
+
+def _wait_for_live_handoff(owner, *, home, timeout=None, poll=0.25):
+    """Wait briefly for an active background app-update handoff to finish while the task is running.
+
+    Returns True if the handoff cleared during the bounded wait; False if it is still active
+    (or if the task is already stopped, in which case callers should proceed directly to
+    stopped-handoff recovery without waiting).
+    """
+    budget = _HANDOFF_SETTLE_SECONDS if timeout is None else max(0.0, timeout)
+    deadline = time.monotonic() + budget
+    while owner.handoff_in_flight():
+        observed, spec = service._read(home)
+        if spec is None or (observed.get("instances") == 0 and observed.get("state") == 3):
+            return False
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(min(poll, max(0.0, deadline - time.monotonic())))
+    return True
 
 
 def _maintenance_source(root, selection, folder):
@@ -395,16 +417,38 @@ async def maintain(root, selection, folder, *, stop=False, process=None, retry_c
         if owner.handoff_in_flight():
             if not stop:
                 raise refresh.Refused("Run Setup's normal maintenance step to recover the unfinished app update first.")
-            # An already-ended supervisor cannot consume its old handoff.
-            # Explicit Setup may recover it, but never stop a live successor
-            # or treat a task listing alone as proof that its hosts ended.
-            observed, spec = _stopped(root, home=home)
-            from .windows_app_recovery import recover_stopped
-            try:
-                recovered = await asyncio.to_thread(recover_stopped, spec, observed["xml"])
-            except ValueError as error:
-                raise refresh.Refused(str(error)) from error
-            return {"ok": True, "stopped": True, "running": False, **recovered}
+            # If the app is currently running through a background self-update handoff,
+            # give it a brief bounded window to finish cleanly before refusing.
+            settled = await asyncio.to_thread(_wait_for_live_handoff, owner, home=home)
+            if settled:
+                target = generations.active(home)
+                if target is not None and (
+                    target["bootstrap"] != old["identity"]
+                    or not _same_or_forward(
+                        selected,
+                        version=target["version"],
+                        revision=target["revision"],
+                        delivery=target.get("consumerBundle"),
+                    )
+                ):
+                    raise ValueError("The active app differs from this Setup's update selection.")
+            else:
+                # An already-ended supervisor cannot consume its old handoff.
+                # Explicit Setup may recover it, but never stop a live successor
+                # or treat a task listing alone as proof that its hosts ended.
+                observed, spec = service._read(home)
+                if spec is not None and (observed.get("instances") != 0 or observed.get("state") != 3):
+                    raise refresh.Refused(
+                        "Amplifier is finishing an automatic update in the background. "
+                        "Wait a minute for it to finish, then run Setup again—your chats and settings are kept."
+                    )
+                observed, spec = _stopped(root, home=home)
+                from .windows_app_recovery import recover_stopped
+                try:
+                    recovered = await asyncio.to_thread(recover_stopped, spec, observed["xml"])
+                except ValueError as error:
+                    raise refresh.Refused(str(error)) from error
+                return {"ok": True, "stopped": True, "running": False, **recovered}
         if stop:
             # This is the same normal owned Stop as the product command. It
             # waits for the exact process; it never uses Task.Stop or a kill.

@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 sys.path.insert(1, str(ROOT))
 from collect_consumer_inputs import freeze_sources, git_spec, prepare_project, read_configuration, validate_overrides
-from materialize_consumer_inputs import build_environment, materialize
+from materialize_consumer_inputs import _run_uv_with_retry, build_environment, materialize
 from package_consumer_archive import seal
 from package_consumer_host import application_source, build, digest, native_target, read_wheel, worker_declaration, selected_reach, python_support
 from consumer_native_qualification import qualify
@@ -242,10 +242,10 @@ def prepare_collection(*, distributions, host_resolution, source, output, frozen
         wheel, graph, seed_lock=runtime_lock, runtime_manifest=runtime_manifest))
     if runtime_lock is not None:
         shutil.copyfile(runtime_lock, collector / 'uv.lock')
-    run([uv, '--no-config', '--no-python-downloads', 'lock', '--python', sys.executable,
-         '--project', collector], cwd=output, env=env)
-    run([uv, '--no-config', '--no-python-downloads', 'sync', '--locked', '--no-dev',
-         '--no-install-project', '--python', sys.executable, '--project', collector], cwd=output, env=env)
+    _run_uv_with_retry([uv, '--no-config', '--no-python-downloads', 'lock', '--python', sys.executable,
+                        '--project', collector], cwd=output, env=env)
+    _run_uv_with_retry([uv, '--no-config', '--no-python-downloads', 'sync', '--locked', '--no-dev',
+                        '--no-install-project', '--python', sys.executable, '--project', collector], cwd=output, env=env)
     python = collector / ('.venv/Scripts/python.exe' if os.name == 'nt' else '.venv/bin/python')
     command = [python, '-B', '-I', ROOT / 'scripts/collect_consumer_inputs.py', 'collect',
                '--app-wheel', wheel.path, '--source', source, '--target', native_target(),

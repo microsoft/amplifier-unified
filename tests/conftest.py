@@ -111,6 +111,7 @@ HOMES = {
     'AMPLIFIER_HOME': 'amplifier-home',  # session_files.amplifier_home
     'AMPLIFIER_SESSION_STATE_HOME': 'shared-session-state',  # shared_state.shared_state_home
     'AMPLIFIER_TERMINAL_HOME': 'terminal-home',  # terminal_cli.root
+    'AMPLIFIER_UNIFIED_IMPORT_HOME': 'legacy-import-home',  # host.storage.legacy_home
 }
 for _name, _folder in HOMES.items():
     os.environ[_name] = os.path.join(SESSION_HOME, _folder)

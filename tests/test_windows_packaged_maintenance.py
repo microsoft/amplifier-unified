@@ -699,6 +699,45 @@ async def test_another_maintenance_owner_is_never_taken_over(maintenance, monkey
     unchanged(t, before)
 
 
+async def test_stop_waits_for_live_handoff_to_settle_then_stops_cleanly(maintenance, monkeypatch):
+    t = maintenance
+    t.task.update(instances=1, state=4)
+    polls = {"count": 0}
+
+    def handoff():
+        polls["count"] += 1
+        return polls["count"] <= 2
+
+    stopped_called = []
+
+    def fake_command(op, home, timeout=180):
+        assert op == "stop"
+        stopped_called.append(op)
+        t.task.update(instances=0, state=3)
+
+    monkeypatch.setattr(t.service, "handoff_in_flight", handoff)
+    monkeypatch.setattr(upgrade, "_HANDOFF_SETTLE_SECONDS", 2.0)
+    monkeypatch.setattr(upgrade.time, "sleep", lambda _: None)
+    monkeypatch.setattr(upgrade.service, "command", fake_command)
+
+    result = await run(t, stop=True)
+    assert result["ok"] is True and result["stopped"] is True and result["stopPreserved"] is True
+    assert stopped_called == ["stop"]
+    assert polls["count"] >= 3
+
+
+async def test_stop_refuses_with_clear_message_when_live_handoff_stays_active(maintenance, monkeypatch):
+    t = maintenance
+    before = originals(t)
+    t.task.update(instances=1, state=4)
+    monkeypatch.setattr(t.service, "handoff_in_flight", lambda: True)
+    monkeypatch.setattr(upgrade, "_HANDOFF_SETTLE_SECONDS", 0.0)
+
+    with pytest.raises(refresh.Refused, match=r"automatic update in the background"):
+        await run(t, stop=True)
+    unchanged(t, before)
+
+
 @pytest.mark.parametrize("change", ["pointer", "new-run"])
 async def test_late_superseding_work_is_kept_and_recovery_remains_open(maintenance, change):
     t = maintenance

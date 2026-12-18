@@ -589,6 +589,12 @@ guidance until its relevant source or scope changes. Validate actual composed
 requests and installed companion discovery; fewer bytes alone do not establish
 better model behavior or authorize removing user-selected capabilities.
 
+## Running focused tests and merging PRs
+
+- Run focused Python tests with `uv run --no-sync pytest -q <test_file>` (or the repo's `.venv/bin/pytest -q <test_file>`). Do not pass `--noconftest` or invent ad-hoc `pytest` shims—`tests/conftest.py` isolates all product home directories and credentials automatically.
+- For standalone `python -c` probes outside `pytest`, always set `AMPLIFIER_HOME="$(mktemp -d)"` so scratch sessions never pollute `~/.amplifier/projects`.
+- `allow_auto_merge`, `delete_branch_on_merge`, and `allow_update_branch` are enabled on `microsoft/amplifier-unified`. After review approval, use `gh pr merge --auto --squash` instead of polling `gh pr checks` in a loop.
+
 ## Ecosystem maps
 
 Keep this repository's README and product-page maps aligned with the
