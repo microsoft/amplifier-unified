@@ -146,8 +146,32 @@ def user_boundaries(messages, visible_messages, *, source=None):
     return boundaries
 
 
-def visible_reference(messages, visible):
-    """Preserve UI-only conversation as labelled history, never invented tool work."""
+_VISIBLE_REFERENCE_HEADER = (
+    'Historical conversation reference from the visible chat, not a new request. '
+    'These entries are not separately represented in the saved Amplifier context. '
+    'Spoken exchanges may not have required delegation; a typed submission may not have executed. '
+    'Do not replay any work or infer tool results from this reference.\n'
+)
+
+
+def _parse_visible_reference_entries(row):
+    """Return structured entries of a generated visible-reference wrapper, or None."""
+    if not (row.get('metadata') or {}).get('amplifier_visible_reference'):
+        return None
+    content = text_content(row)
+    if not content.startswith(_VISIBLE_REFERENCE_HEADER):
+        return None
+    try:
+        entries = json.loads(content[len(_VISIBLE_REFERENCE_HEADER):])
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(entries, list) or not entries or not all(isinstance(item, dict) for item in entries):
+        return None
+    return entries
+
+
+def _missing_visible_entries(messages, visible):
+    """Return retained visible entries not yet represented in ``messages``."""
     represented = {(row.get('role'), text_content(row)) for row in messages}
     for row in messages:
         content = text_content(row)
@@ -178,13 +202,15 @@ def visible_reference(messages, visible):
         if row.get('role') == 'user' and any(matches_user(m, row) for m in messages):
             continue
         missing.append({k: row[k] for k in ('role', 'text', 'via', 'attachments') if k in row})
+    return missing
+
+
+def visible_reference(messages, visible):
+    """Preserve UI-only conversation as labelled history, never invented tool work."""
+    missing = _missing_visible_entries(messages, visible)
     if not missing:
         return []
-    return [{'role': 'user', 'content':
-             'Historical conversation reference from the visible chat, not a new request. '
-             'These entries are not separately represented in the saved Amplifier context. '
-             'Spoken exchanges may not have required delegation; a typed submission may not have executed. '
-             'Do not replay any work or infer tool results from this reference.\n' + json.dumps(missing, ensure_ascii=False),
+    return [{'role': 'user', 'content': _VISIBLE_REFERENCE_HEADER + json.dumps(missing, ensure_ascii=False),
              'metadata': {'amplifier_visible_reference': True}}]
 
 
@@ -526,11 +552,35 @@ def fork_session(home, source, target_id, *, turn=None, after_message_id=None, b
         from .response_completion import invalidate_removed
         invalidate_removed({"messages": visible}, removed_ids)
     # A full copy retains historical references even when their UI copies are
-    # hidden. Partial edits rebuild references only from their retained prefix,
-    # because an old wrapper may also describe messages after the edit boundary.
-    retained = [(index, row) for index, row in enumerate(messages)
-                if (turn is None and after_message_id is None and before_message_id is None)
-                or not (row.get('metadata') or {}).get('amplifier_visible_reference')]
+    # hidden. Partial edits strip legacy/broad wrappers that could describe
+    # removed future messages, while keeping structured wrappers in-place when
+    # every entry matches an unrepresented message strictly inside the retained
+    # prefix (preserving canonical prefix hashes for compaction checkpoints).
+    partial = turn is not None or after_message_id is not None or before_message_id is not None
+    if not partial or not any((row.get('metadata') or {}).get('amplifier_visible_reference') for row in messages):
+        retained = list(enumerate(messages))
+    else:
+        base_messages = [row for row in messages if not (row.get('metadata') or {}).get('amplifier_visible_reference')]
+        remaining_missing = _missing_visible_entries(base_messages, visible)
+        retained = []
+        for index, row in enumerate(messages):
+            if not (row.get('metadata') or {}).get('amplifier_visible_reference'):
+                retained.append((index, row))
+                continue
+            entries = _parse_visible_reference_entries(row)
+            if entries is None:
+                continue
+            pool = list(remaining_missing)
+            matched = True
+            for entry in entries:
+                try:
+                    pool.remove(entry)
+                except ValueError:
+                    matched = False
+                    break
+            if matched:
+                remaining_missing = pool
+                retained.append((index, row))
     target_positions = {}
     if recovery:
         from .session_health import recovery_context

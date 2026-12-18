@@ -785,3 +785,89 @@ def test_media_origin_map_does_not_promote_new_equal_text_native_index_to_alias_
     assert store.load('unbound-media-target')[0] == rows
     assert item == original
     assert (store.directory(item['id']) / 'transcript.jsonl').read_bytes() == raw
+
+
+def test_tail_edit_preserves_earlier_structured_visible_reference_in_place_for_checkpoint_prefix(tmp_path):
+    from amplifier_web.automatic_history import display_message, revision
+    from amplifier_web.session_files import project_slug
+    from amplifier_web.session_store import _VISIBLE_REFERENCE_HEADER
+    workspace = tmp_path / 'workspace'; workspace.mkdir()
+    store = SessionStore.for_app(tmp_path, workspace)
+    ui_only = {'id': 'u-missed', 'role': 'user', 'text': 'Earlier unexecuted submission', 'via': 'chat'}
+    ref_row = {
+        'role': 'user',
+        'content': _VISIBLE_REFERENCE_HEADER + json.dumps(
+            [{'role': 'user', 'text': 'Earlier unexecuted submission', 'via': 'chat'}],
+            ensure_ascii=False,
+        ),
+        'metadata': {'amplifier_visible_reference': True},
+    }
+    rows = [
+        {'role': 'user', 'content': 'Turn 1'},
+        {'role': 'assistant', 'content': 'Reply 1'},
+        ref_row,
+        {'role': 'user', 'content': 'Turn 2'},
+        {'role': 'assistant', 'content': 'Reply 2'},
+        {'role': 'user', 'content': 'Turn 3 to edit'},
+    ]
+    store.save('checkpointed-source', rows, {'bundle': 'anchors'}, preserve_system=True)
+    item = {
+        'id': 'checkpointed-source',
+        'runtimeSessionId': 'checkpointed-source',
+        'nativeIdentity': 'checkpointed-source',
+        'nativeProject': project_slug(workspace),
+        'workspace': str(workspace),
+        'bundle': 'anchors',
+        'status': 'idle',
+    }
+    item['nativeRevision'] = revision(item)
+    item['messages'] = [
+        display_message(rows[0], 0, item),
+        display_message(rows[1], 1, item),
+        ui_only,
+        display_message(rows[3], 3, item),
+        display_message(rows[4], 4, item),
+        display_message(rows[5], 5, item),
+    ]
+    # Editing Turn 3 (index 5) must keep the earlier structured reference at
+    # index 2 in-place so canonical prefix rows[:5] (and any compaction
+    # checkpoint covering it) remain byte-for-byte unchanged.
+    prepared = fork_session(
+        tmp_path, item, 'checkpointed-source',
+        before_message_id=item['messages'][5]['id'],
+        prepare_only=True,
+    )
+    assert prepared['context'] == rows[:5]
+    assert prepared['context'][2] == ref_row
+    assert sum(1 for r in prepared['context'] if (r.get('metadata') or {}).get('amplifier_visible_reference')) == 1
+
+    # By contrast, if a structured wrapper also describes a removed future entry,
+    # it must be stripped and rebuilt strictly from the retained prefix.
+    broad_ref = {
+        'role': 'user',
+        'content': _VISIBLE_REFERENCE_HEADER + json.dumps([
+            {'role': 'user', 'text': 'Earlier unexecuted submission', 'via': 'chat'},
+            {'role': 'user', 'text': 'Removed future submission', 'via': 'chat'},
+        ], ensure_ascii=False),
+        'metadata': {'amplifier_visible_reference': True},
+    }
+    broad_rows = [rows[0], rows[1], broad_ref, rows[3], rows[4], rows[5]]
+    store.save('broad-source', broad_rows, {'bundle': 'anchors'}, preserve_system=True)
+    broad_item = {**item, 'id': 'broad-source', 'runtimeSessionId': 'broad-source', 'nativeIdentity': 'broad-source'}
+    broad_item['nativeRevision'] = revision(broad_item)
+    broad_item['messages'] = [
+        display_message(broad_rows[0], 0, broad_item),
+        display_message(broad_rows[1], 1, broad_item),
+        ui_only,
+        display_message(broad_rows[3], 3, broad_item),
+        display_message(broad_rows[4], 4, broad_item),
+        display_message(broad_rows[5], 5, broad_item),
+        {'id': 'u-future', 'role': 'user', 'text': 'Removed future submission', 'via': 'chat'},
+    ]
+    broad_prepared = fork_session(
+        tmp_path, broad_item, 'broad-source',
+        before_message_id=broad_item['messages'][5]['id'],
+        prepare_only=True,
+    )
+    assert 'Removed future submission' not in json.dumps(broad_prepared['context'])
+    assert broad_prepared['context'][-1] == ref_row
