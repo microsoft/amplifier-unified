@@ -151,6 +151,11 @@ class Fixture:
             return PromptResponse(stop_reason='refusal')
         if text == 'stop-end-turn-empty':
             return PromptResponse(stop_reason='end_turn')
+        if text.startswith('[Requested return '):
+            if (self.home / 'return-silent').exists():
+                return PromptResponse(stop_reason='end_turn')
+            if (self.home / 'return-fail').exists():
+                os._exit(7)
         if text == 'stop-cancelled-empty':
             return PromptResponse(stop_reason='cancelled')
         if text.startswith('permission'):

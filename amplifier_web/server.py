@@ -179,6 +179,7 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
     if background_work:
         service.diagnostics.start()
         service.schedules.start()
+        service.external_returns.start()
         service.collaboration.start()
         service.worktrees.start()
         service.test_queue.start()

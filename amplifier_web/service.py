@@ -370,6 +370,8 @@ for _peer_action in ("conversation.send", "coordination.followup"):
     })
 from .schedules import definitions as schedule_definitions
 ACTION_DEFINITIONS.update(schedule_definitions(schema, string))
+from .external_returns import definitions as requested_return_definitions
+ACTION_DEFINITIONS.update(requested_return_definitions(schema, string))
 from .observations import definitions as observation_definitions
 ACTION_DEFINITIONS.update(observation_definitions(schema, string))
 from .voice_visual import VoiceVisual, definitions as visual_definitions
@@ -451,6 +453,7 @@ for _access, _actions in {
         "sources.save", "sources.remove", "sources.validate",
         "worktree.remove", "worktree.archive", "worktree.restore", "worktree.reconcile",
         "coordination.intent",
+        "requestedReturn.cancel",
     },
     "presentation": {
         *SETTINGS_NAVIGATION,
@@ -467,6 +470,7 @@ for _access, _actions in {
         "permissions.get", "providers.credentials", "providers.schema", "providers.list", "providers.decisionModels", "providers.chatHelpers",
         "diagnostics.records", "task.get", "task.history", "task.detail", "task.receipt",
         "capacity.read", "modelCapacity.read", "question.list", "question.read",
+        "requestedReturn.list",
         "context.inspect", "context.maintenance.status",
         "schedule.list", "schedule.read", "schedule.overview", "session.plans", "storage.inspect", "workspace.deleteFilesPreview", "feedback.destination",
         "worktree.inspect", "worktree.list", "worktree.status", "worktree.check",
@@ -857,6 +861,8 @@ class AppService:
         self.projections.resolver = self.peer_attribution.resolve
         from .schedules import Schedules
         self.schedules = Schedules(self)
+        from .external_returns import ExternalReturns
+        self.external_returns = ExternalReturns(self)
         from .observations import Observations
         self.observations = Observations(self)
         from .worktrees import Worktrees
@@ -1126,6 +1132,7 @@ class AppService:
         if not detail_only and not record_only:
             self.questions.sync()
             self.schedules.sync()
+            self.external_returns.sync()
             self.worktrees.sync()
             self.portability.sync()
             from .canvas_apps import sync
@@ -2963,6 +2970,12 @@ class AppService:
             async with self.lock:
                 return {'accepted': True, 'result': self.questions.read(action, args),
                         **({'state': self.browser_state()} if include_state else {})}
+        if action == 'requestedReturn.list':
+            async with self.lock:
+                if admission_check is not None:
+                    admission_check()
+                return {'accepted': True, 'result': self.external_returns.list_for_host(args['sessionId']),
+                        **({'state': self.browser_state()} if include_state else {})}
         if action in {'question.attachment.list', 'question.attachment.status'}:
             async with self.lock:
                 return {'accepted': True, 'result': self.questions.attachment_command(action, args, origin)}
@@ -4120,6 +4133,15 @@ class AppService:
                 draft[:]=[row for row in draft if row['id']!=args['id']]
             elif action.startswith('question.'):
                 diagnostic_result = self.questions.dispatch(action, args, origin, client_id, pending)
+            elif action == 'requestedReturn.cancel':
+                cancelled_by = 'human' if origin in {'ui', 'user'} else 'agent'
+                diagnostic_result = self.external_returns.cancel_by_host(
+                    args['sessionId'],
+                    args['id'],
+                    expected_revision=args.get('expectedRevision'),
+                    cancelled_by=cancelled_by,
+                    publish=False,
+                )
             elif action == 'conversation.configure':
                 from .next_message_configuration import save
                 diagnostic_result = save(self, args, configuration_authority)
@@ -4322,6 +4344,7 @@ class AppService:
                 if session.get('externalAgent'):
                     from .external_queue import clear
                     clear(self, session)
+                    self.external_returns.cancel_pending_on_stop(session)
                 if session.get('externalAgent', {}).get('status') not in {'unknown', 'error'}:
                     session["status"] = "stopping"
                 from .input_status import interrupt as interrupt_input_status
@@ -7440,6 +7463,7 @@ class AppService:
         self._close_started = True
         self.begin_shutdown()
         await self.prompt_suggestions.close()
+        await self.external_returns.close()
         await self.external_conversations.close()
         lifecycle_tasks = [task for task in self._runtime_lifecycle_tasks
                            if task is not asyncio.current_task()]

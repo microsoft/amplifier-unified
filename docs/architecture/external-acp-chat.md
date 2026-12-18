@@ -145,15 +145,15 @@ their existing revisioned actions. Per-item native Send now and native execution
 Pause/Resume are not implemented for ACP; clients must not infer them from FIFO
 support. Shared rooms retain their separate existing public-input semantics.
 
-## Scoped experience desk: Outputs and Questions
+## Scoped experience desk: Outputs, Questions and Requested Returns
 
 The existing `amplifier-canvas` HTTP MCP descriptor remains the single desk.
 No global `app_control`, administrator API, filesystem callback or provider
-registry is exposed. Two opt-in booleans in a saved external-agent entry
-enable additional tools: `externalOutputs` and `externalQuestions`. They
-default off and participate in the saved endpoint fingerprint; configure them
-before creating a chat. Capability receipts require the peer's HTTP MCP
-support and successful descriptor attachment.
+registry is exposed. Three opt-in booleans in a saved external-agent entry
+enable additional tools: `externalOutputs`, `externalQuestions` and
+`externalReturns`. They default off and participate in the saved endpoint
+fingerprint; configure them before creating a chat. Capability receipts require
+the peer's HTTP MCP support and successful descriptor attachment.
 
 - `outputs_write(requestId, title, content, variant, subject?)` saves a typed
   writing/document/email/chat/social output through the existing Outputs owner.
@@ -169,6 +169,25 @@ support and successful descriptor attachment.
   queue admission alone does not. Stop retains the immutable answer and a rejected
   delivery receipt. Question-file answers and shared-room decision delivery remain
   unavailable; a decision never grants tool permission.
+- `requested_return_schedule(requestId, purpose, afterSeconds?, returnAt?)`,
+  `requested_return_list()` and `requested_return_cancel(id)` let a direct-chat
+  external agent ask the Connection for a bounded future return to the **same
+  conversation**. Bounds advertised in every response are `minDelaySeconds: 10`,
+  `maxDelaySeconds: 604800` (7 days), `maxPendingPerConversation: 8` and
+  `maxPurposeLength: 1000`. Exactly one of `afterSeconds` or `returnAt`
+  (timezone-aware ISO-8601 or epoch seconds) is required; retries with the same
+  `requestId` and identical parameters are idempotent while changed parameters
+  conflict. Pending and recent settled returns are projected onto
+  `session.requestedReturns` and exposed through host actions
+  `requestedReturn.list` and `requestedReturn.cancel`. Clicking **Stop**
+  (`conversation.stop`) cancels pending returns (`cancelledBy: "stop"`) so
+  stopped work does not wake later. When a pending return comes due on an idle
+  conversation, the Connection runs one turn on the same ACP session without
+  injecting a synthetic user message: if the agent speaks, its reply appears in
+  that conversation; if it ends with no reply, the conversation stays silent
+  with no message, unread badge or error. Busy conversations defer delivery
+  until idle, and failed or host-interrupted deliveries are recorded without
+  automatic replay.
 
 All tools revalidate the current source binding. Other chats, removed endpoints,
 archived/read-only chats and changed credentials cannot read or mutate this desk.

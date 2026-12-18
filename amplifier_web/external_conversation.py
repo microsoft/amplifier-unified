@@ -207,6 +207,7 @@ class Turn:
     tool_labels: dict[str, str] = field(default_factory=dict)
     llm_starts: dict[str, float] = field(default_factory=dict)
     llm_nodes_ingested: bool = False
+    requested_return_id: str | None = None
 
 
 class ExternalConversations:
@@ -454,6 +455,175 @@ class ExternalConversations:
             turn.task = self.service._task(self._run(sid, text, turn))
         # The host has accepted the message; ACP has no early prompt acknowledgement.
         return {'delivery': 'sending', 'inputId': input_id}
+
+    def begin_requested_return(self, session, row):
+        """Register one agent-requested return turn on the same conversation. Caller holds service.lock."""
+        sid = session['id']
+        binding, selected, source = self.selected(session, row['participant_id'])
+        key = (sid, binding['id'])
+        participant = self.participants.get(key)
+        if participant is None:
+            participant = ACPParticipant(selected, source['cwd'], project=source.get('projectDirectory'),
+                update=lambda update: self._update(sid, binding['id'], update),
+                permission=lambda tool, options: self._permission(sid, binding['id'], options, tool))
+            self.participants[key] = participant
+            self.watch_retirement(sid, binding['id'], participant)
+        input_id = f"requested-return:{row['id']}"
+        turn = Turn(input_id, row['interruption_revision'], participant, binding['id'],
+                    requested_return_id=row['id'])
+        self.turns[sid] = turn
+        binding.pop('error', None)
+        binding['status'] = 'connecting'
+        session['externalAgent'].pop('error', None)
+        session['externalAgent'].update(status='connecting', activeInputId=input_id, activeAgentId=binding['id'])
+        session['status'] = 'working'
+        return turn
+
+    async def run_requested_return(self, sid, prompt_text, turn):
+        """Execute one requested return turn without appending a synthetic user message."""
+        retirement = self.retirements.get((sid, turn.agent_id))
+        try:
+            if retirement is not None:
+                await asyncio.shield(retirement)
+            session = self.service._session(sid)
+            binding = addressed(session, turn.agent_id)
+            from .agent_instance import room_source
+            origins = getattr(self.service, 'server_config', {}).get('public_origins', [])
+            source_ref = copy.deepcopy(binding.get('instanceSource') or room_source(sid, origins[0] if origins else None))
+            providers = self._mcp_providers(sid, turn.agent_id)
+            await asyncio.wait_for(turn.participant.connect(
+                dict(binding), lambda value: self._binding(sid, turn.agent_id, value),
+                mcp_providers=providers or None, source=source_ref), 30)
+            async with self.service.lock:
+                session = self.service._session(sid)
+                if turn.stop or session.get('interruptionRevision', 0) != turn.revision:
+                    raise asyncio.CancelledError()
+                _, selected, _ = self.selected(session, turn.agent_id)
+                if selected.get('externalReturns') is not True:
+                    raise ValueError('External requested returns are no longer enabled.')
+                ensure_turn(session, turn.input_id, 'Requested return')
+                session['externalAgent']['status'] = 'working'
+                addressed(session, turn.agent_id)['status'] = 'working'
+                self.service._publish_changes(sessions={sid})
+                turn.dispatched = True
+            response = await turn.participant.prompt(
+                prompt_text,
+                metadata=turn.participant.source_metadata(
+                    turn.input_id, {'kind': 'system', 'id': 'requested-return'}, sid,
+                ),
+            )
+            return await self._settle_requested_return(sid, turn, response=response)
+        except asyncio.CancelledError:
+            turn.stop = True
+            await self._settle_requested_return(sid, turn, cancelled=True, uncertain=turn.dispatched)
+            if (turn.dispatched or retirement is None
+                    and not getattr(turn.participant, '_retirement_uncertain', False)):
+                await turn.participant.close()
+            raise
+        except Exception as error:
+            turn.stop = True
+            message = 'The external agent could not connect or resume. Its binding was preserved.'
+            if turn.dispatched:
+                message = 'External delivery could not be confirmed. Work was not replayed.'
+            elif isinstance(error, (ProjectWorkspaceError, ValueError)):
+                message = str(error)
+            outcome = await self._settle_requested_return(sid, turn, error=message, uncertain=turn.dispatched)
+            if not getattr(turn.participant, '_retirement_uncertain', False):
+                await turn.participant.close()
+            return outcome
+        finally:
+            async with self.service.lock:
+                session = self.service._session(sid)
+                self.approvals.expire(session, turn=turn, terminal=True)
+                if self.turns.get(sid) is turn:
+                    self.turns.pop(sid)
+                if session.get('status') == 'idle' and session.get('queuedMessages', {}).get('items'):
+                    from .external_queue import drain
+                    self.service._task(drain(self.service, sid))
+
+    async def _settle_requested_return(self, sid, turn, *, response=None, cancelled=False, error=None, uncertain=False):
+        from .chat_navigation import settle_activity
+        async with self.service.lock:
+            session = self.service._session(sid)
+            self.approvals.expire(session, turn=turn, terminal=True)
+            binding = addressed(session, turn.agent_id)
+            self._ingest_fallback_llm(session, sid, turn, response)
+            stop_reason = getattr(response, 'stop_reason', None) if response is not None else None
+            meta = runtime_meta(response)
+            raw_cause = meta.get('stopCause')
+            stop_cause = raw_cause.strip() if isinstance(raw_cause, str) and raw_cause.strip() else None
+            notice = stop_reason_notice(stop_reason, stop_cause)
+            streamed = session.get('streaming') or ''
+            streaming_id = session.get('streamingId')
+            for key in ('streaming', 'streamingId', 'streamingInputId'):
+                session.pop(key, None)
+            self.service.stream_buffers.clear(sid)
+            session['externalAgent'].pop('activeInputId', None)
+            session['externalAgent'].pop('activeAgentId', None)
+            if stop_reason:
+                session['externalAgent']['stopReason'] = stop_reason
+            if stop_cause:
+                session['externalAgent']['stopCause'] = stop_cause
+            else:
+                session['externalAgent'].pop('stopCause', None)
+
+            if cancelled or stop_reason == 'cancelled':
+                ext_status = 'unknown' if uncertain else 'stopped'
+                session['status'] = 'error' if ext_status == 'unknown' else 'stopped'
+                session['externalAgent']['status'] = binding['status'] = ext_status
+                finish(session, 'error' if ext_status == 'unknown' else 'stopped')
+                settle_activity(session)
+                self.service._publish_changes(sessions={sid})
+                if uncertain:
+                    return {'status': 'failed', 'error': 'Delivery was interrupted before confirmation; it was not replayed.'}
+                return {'status': 'cancelled', 'cancelledBy': 'stop'}
+
+            if error:
+                ext_status = 'unknown' if uncertain else 'error'
+                session['status'] = 'error'
+                session['externalAgent']['status'] = binding['status'] = ext_status
+                session['error'] = error
+                session['errorAt'] = time.time()
+                finish(session, 'error')
+                settle_activity(session)
+                self.service._publish_changes(sessions={sid})
+                return {'status': 'failed', 'error': error}
+
+            if streamed.strip():
+                extra = {'stopReason': stop_reason} if notice else {}
+                if streaming_id:
+                    extra['streamId'] = streaming_id
+                assistant_message = self.service._message(
+                    session, 'assistant', streamed, inputId=turn.input_id,
+                    source='external', agentId=binding['id'], agentLabel=binding['label'],
+                    requestedReturnId=turn.requested_return_id, **extra,
+                )
+                session['status'] = session['externalAgent']['status'] = binding['status'] = 'idle'
+                if notice:
+                    session['error'] = notice
+                    session['errorAt'] = time.time()
+                finish(session, 'completed')
+                if not notice:
+                    self._record_completion(session, assistant_message, [turn.input_id])
+                settle_activity(session)
+                self.service._publish_changes(sessions={sid})
+                return {'status': 'delivered', 'outcome': 'spoke', 'messageId': assistant_message['id']}
+
+            if notice:
+                session['status'] = session['externalAgent']['status'] = binding['status'] = 'error'
+                session['error'] = notice
+                session['errorAt'] = time.time()
+                finish(session, 'error')
+                settle_activity(session)
+                self.service._publish_changes(sessions={sid})
+                return {'status': 'failed', 'error': notice}
+
+            # Silence by default: no message, no unread completion, no error.
+            session['status'] = session['externalAgent']['status'] = binding['status'] = 'idle'
+            finish(session, 'completed')
+            settle_activity(session)
+            self.service._publish_changes(sessions={sid})
+            return {'status': 'delivered', 'outcome': 'silent', 'messageId': None}
 
     async def configure_participant(self, args, origin, admission_check):
         from .participant_options import require_choice, revision, visible_options
@@ -904,8 +1074,11 @@ class ExternalConversations:
             # A task cancelled before its coroutine enters cannot run its own
             # exception/finally settlement. Stop still owns that admitted input.
             if self.turns.get(sid) is turn:
-                await self._settle(sid, turn, 'unknown' if turn.prior_uncertain else 'failed',
-                                   'unknown' if turn.prior_uncertain else 'stopped')
+                if turn.requested_return_id:
+                    await self._settle_requested_return(sid, turn, cancelled=True, uncertain=False)
+                else:
+                    await self._settle(sid, turn, 'unknown' if turn.prior_uncertain else 'failed',
+                                       'unknown' if turn.prior_uncertain else 'stopped')
                 self.turns.pop(sid)
             return
         try:

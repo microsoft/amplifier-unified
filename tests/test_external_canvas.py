@@ -49,6 +49,7 @@ MANIFEST = {
 
 EXPECTED_TOOLS = [
     'outputs_write', 'outputs_read', 'questions_ask', 'questions_read',
+    'requested_return_schedule', 'requested_return_list', 'requested_return_cancel',
     'canvas_show',
     'canvas_apps_create',
     'canvas_apps_revise',

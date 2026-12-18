@@ -41,3 +41,33 @@ def register_tools(mcp, owner):
     async def questions_read(id: str) -> dict[str, Any]:
         """Read a question and its human answer receipt, only in this conversation."""
         return await owner.dispatch('question.read', {'id': id})
+
+    @mcp.tool(structured_output=True)
+    async def requested_return_schedule(
+        requestId: str,
+        purpose: str,
+        afterSeconds: int | None = None,
+        returnAt: str | float | None = None,
+    ) -> dict[str, Any]:
+        """Schedule one bounded future return to this conversation. Requires externalReturns.
+
+        Provide exactly one of afterSeconds (10..604800) or returnAt (ISO-8601 with timezone or epoch seconds within 10s..7d).
+        Keep requestId stable for idempotent retries. Returns execute in this same conversation without adding a user message;
+        ending the turn with no reply stays silent.
+        """
+        return await owner.requested_return('schedule', {
+            'requestId': requestId,
+            'purpose': purpose,
+            'afterSeconds': afterSeconds,
+            'returnAt': returnAt,
+        })
+
+    @mcp.tool(structured_output=True)
+    async def requested_return_list() -> dict[str, Any]:
+        """List pending and recent settled requested returns in this conversation. Requires externalReturns."""
+        return await owner.requested_return('list', {})
+
+    @mcp.tool(structured_output=True)
+    async def requested_return_cancel(id: str) -> dict[str, Any]:
+        """Cancel one pending requested return in this conversation. Requires externalReturns."""
+        return await owner.requested_return('cancel', {'id': id})

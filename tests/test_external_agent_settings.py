@@ -256,6 +256,7 @@ async def test_legacy_server_yaml_outbox_keys_are_ignored_on_load_and_omitted_on
         **peer(tmp_path),
         'externalOutputs': True,
         'externalQuestions': True,
+        'externalReturns': True,
         'externalOutbox': True,
         'outbox': {
             'enabled': True,
@@ -274,13 +275,15 @@ async def test_legacy_server_yaml_outbox_keys_are_ignored_on_load_and_omitted_on
     service.server_config = loaded
     resolved = endpoint(loaded, 'fixture')
     assert 'externalOutbox' not in resolved and 'outbox' not in resolved
-    assert resolved['externalOutputs'] is True and resolved['externalQuestions'] is True
+    assert (resolved['externalOutputs'] is True and resolved['externalQuestions'] is True
+            and resolved['externalReturns'] is True)
 
     listed = (await service.dispatch('externalAgents.list'))['result']
     assert len(listed['agents']) == 1 and listed['agents'][0]['id'] == 'fixture'
     inspected = await detail(service, 'fixture')
     assert 'externalOutbox' not in inspected['agent'] and 'outbox' not in inspected['agent']
-    assert inspected['agent']['externalOutputs'] is True and inspected['agent']['externalQuestions'] is True
+    assert (inspected['agent']['externalOutputs'] is True and inspected['agent']['externalQuestions'] is True
+            and inspected['agent']['externalReturns'] is True)
     assert '/private/secrets/outbox-token' not in json.dumps(service.browser_state())
 
     # Existing chats work cleanly and saving omits the retired keys while preserving unknown extensions.
@@ -293,5 +296,6 @@ async def test_legacy_server_yaml_outbox_keys_are_ignored_on_load_and_omitted_on
     persisted = load_server_config(service.data_dir)['externalAgents'][0]
     assert 'externalOutbox' not in persisted and 'outbox' not in persisted
     assert persisted['label'] == 'Migrated Peer'
-    assert persisted['externalOutputs'] is True and persisted['externalQuestions'] is True
+    assert (persisted['externalOutputs'] is True and persisted['externalQuestions'] is True
+            and persisted['externalReturns'] is True)
     assert persisted['futureKey'] == {'keep': True}

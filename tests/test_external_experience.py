@@ -277,7 +277,14 @@ async def test_scoped_desk_disabled_by_default(loopback_host):
     async with mcp_client(service, session['id'], 'canvas-peer') as (client, _, _):
         assert (await call_tool(client, 'outputs_write', requestId='disabled', title='No', content='No'))['isError']
         assert (await call_tool(client, 'questions_ask', requestId='disabled', prompt='No?', dependency='No'))['isError']
+        assert (await call_tool(client, 'requested_return_schedule', requestId='disabled',
+                                purpose='No return', afterSeconds=60))['isError']
+        assert (await call_tool(client, 'requested_return_list'))['isError']
+        assert (await call_tool(client, 'requested_return_cancel', id='missing'))['isError']
     assert service.questions.store.all(session['id']) == []
+    assert service.db.execute(
+        'SELECT count(*) FROM external_requested_returns WHERE session_id=?', (session['id'],),
+    ).fetchone()[0] == 0
 
 
 async def test_busy_question_answer_queues_for_issuer_and_stop_retains_answer(loopback_host, tmp_path):

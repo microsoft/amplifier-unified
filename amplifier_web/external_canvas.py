@@ -350,6 +350,33 @@ class ExternalCanvas:
         except (ValueError, KeyError, TypeError, OSError):
             raise ToolError('Canvas operation could not be completed.') from None
 
+    async def requested_return(self, op: str, payload: dict[str, Any]) -> dict[str, Any]:
+        from mcp.server.mcpserver.exceptions import ToolError
+        access = ACCESS.get()
+        try:
+            async with self.service.lock:
+                self.require(access, 'externalReturns')
+                returns = self.service.external_returns
+                if op == 'schedule':
+                    result = returns.schedule(self, access, payload)
+                elif op == 'list':
+                    result = returns.list_for_agent(self, access)
+                elif op == 'cancel':
+                    result = returns.cancel_by_agent(self, access, payload.get('id'))
+                else:
+                    raise PermissionError('Unsupported requested return operation.')
+            if len(json.dumps(result, ensure_ascii=False).encode()) > RESPONSE_LIMIT // 3:
+                raise ValueError('External canvas response exceeds its response budget.')
+            return result
+        except PermissionError:
+            raise ToolError('External canvas authorization changed or is unavailable.') from None
+        except AppError as exc:
+            raise ToolError(str(exc)) from None
+        except ValueError as exc:
+            raise ToolError(str(exc)) from None
+        except (KeyError, TypeError, OSError):
+            raise ToolError('Requested return operation could not be completed.') from None
+
     async def _revise_tab(self, tab_id: str, *, kind: str | None, title: str | None,
                           content: str | None, surface: dict[str, Any] | None,
                           expected_revision: int | None) -> dict[str, Any]:
