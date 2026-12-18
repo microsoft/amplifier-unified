@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 
 from aiohttp import web
-import httpx2
 from PIL import Image
 import pytest
 
@@ -133,7 +132,7 @@ async def test_negotiated_steering_has_exact_durable_receipt(app_factory, tmp_pa
 
 async def scoped_session(service, workspace):
     service.server_config['externalAgents'][0].update(
-        externalOutputs=True, externalQuestions=True, externalOutbox=True)
+        externalOutputs=True, externalQuestions=True)
     result = await service.dispatch('session.create', {'workspace': workspace,
         'externalAgentId': 'canvas-peer'}, command_id='experience-session')
     return service._session(result['result']['sessionId'])
@@ -167,31 +166,6 @@ async def test_scoped_mcp_outputs_questions_and_answer_delivery(loopback_host, t
     async with mcp_client(service, other['result']['sessionId'], 'canvas-peer') as (client, _, _):
         assert (await call_tool(client, 'questions_read', id=record['id']))['isError']
         assert (await call_tool(client, 'outputs_read', id=result['id']))['isError']
-
-
-async def test_outbox_authentication_idempotency_and_attention(loopback_host, tmp_path):
-    _, service, _, server = loopback_host
-    session = await scoped_session(service, str(tmp_path))
-    descriptor = service.external_canvas.descriptor(session['id'], 'canvas-peer')
-    url = descriptor['url'] + '/outbox'
-    headers = {row['name']: row['value'] for row in descriptor['headers']}
-    value = {'requestId': 'morning-1', 'kind': 'briefing', 'title': 'Morning brief',
-             'content': 'Your preparation is ready.'}
-    async with httpx2.AsyncClient() as client:
-        assert (await client.post(url, json=value)).status_code in {401, 403}
-        response = await client.post(url, headers=headers, json=value)
-        assert response.status_code == 200, response.text
-        saved = response.json()
-        assert (await client.post(url, headers=headers, json=value)).json() == saved
-        assert len(session['ownerOutbox']) == 1
-        assert any(item['id'] == 'owner-outbox:' + saved['id'] for item in service.browser_state()['attention']['items'])
-        question = await client.post(url, headers=headers, json={**value, 'requestId': 'decision-1', 'kind': 'decision'})
-        assert question.status_code == 200, question.text
-        assert service.questions.store.get(session['id'], question.json()['questionId'])['status'] == 'pending'
-        conflict = await client.post(url, headers=headers, json={**value, 'content': 'changed'})
-        assert conflict.status_code == 400
-        service.server_config['externalAgents'][0]['externalOutbox'] = False
-        assert (await client.post(url, headers=headers, json=value)).status_code in {401, 403}
 
 
 async def test_instance_discovery_validates_real_identity_and_redacts_credentials(tmp_path, aiohttp_server, monkeypatch):
@@ -303,8 +277,6 @@ async def test_scoped_desk_disabled_by_default(loopback_host):
     async with mcp_client(service, session['id'], 'canvas-peer') as (client, _, _):
         assert (await call_tool(client, 'outputs_write', requestId='disabled', title='No', content='No'))['isError']
         assert (await call_tool(client, 'questions_ask', requestId='disabled', prompt='No?', dependency='No'))['isError']
-        assert (await call_tool(client, 'owner_outbox_submit', requestId='disabled', kind='briefing',
-                                title='No', content='No'))['isError']
     assert service.questions.store.all(session['id']) == []
 
 
@@ -386,31 +358,6 @@ async def test_verified_proposal_saved_idempotently_without_shared_private_recei
     assert len(config['externalAgents']) == 1
     assert token.read_text() not in json.dumps(config)
     assert app.db.execute('SELECT receipt FROM commands WHERE id=?', ('private-enroll',)).fetchone() is None
-
-
-async def test_outbox_retained_once_across_restart(loopback_host, tmp_path, app_factory):
-    import copy
-    from amplifier_web.external_outbox import ingest
-    _, service, _, _ = loopback_host
-    session = await scoped_session(service, str(tmp_path))
-    owner = service.external_canvas
-    owner.descriptor(session['id'], 'canvas-peer')
-    access = owner.tokens[owner.bindings[(session['id'], 'canvas-peer')]]
-    value = {'requestId': 'restart-notice', 'kind': 'fyi', 'title': 'Saved update', 'content': 'Retain exactly once.'}
-    receipt = await ingest(owner, access, value)
-    config = copy.deepcopy(service.server_config)
-    await service.close()
-    reopened = app_factory(home=tmp_path)
-    reopened.server_config = config
-    from amplifier_web.external_canvas import ExternalCanvas
-    reopened.external_canvas = ExternalCanvas(reopened)
-    new_owner = reopened.external_canvas
-    new_owner.descriptor(session['id'], 'canvas-peer')
-    current = new_owner.tokens[new_owner.bindings[(session['id'], 'canvas-peer')]]
-    assert await ingest(new_owner, current, value) == receipt
-    restored = reopened._session(session['id'])
-    assert len([m for m in restored['messages'] if m.get('ownerOutboxId') == receipt['id']]) == 1
-    assert len(restored['ownerOutbox']) == 1
 
 
 @pytest.mark.parametrize('tool,payload', [

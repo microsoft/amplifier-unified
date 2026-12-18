@@ -145,15 +145,15 @@ their existing revisioned actions. Per-item native Send now and native execution
 Pause/Resume are not implemented for ACP; clients must not infer them from FIFO
 support. Shared rooms retain their separate existing public-input semantics.
 
-## Scoped experience desk: Outputs, Questions and Owner Outbox
+## Scoped experience desk: Outputs and Questions
 
 The existing `amplifier-canvas` HTTP MCP descriptor remains the single desk.
 No global `app_control`, administrator API, filesystem callback or provider
-registry is exposed. Three opt-in booleans in a saved external-agent entry
-enable additional tools: `externalOutputs`, `externalQuestions`,
-`externalOutbox`. They default off and participate in the saved endpoint
-fingerprint; configure them before creating a chat. Capability receipts require
-the peer's HTTP MCP support and successful descriptor attachment.
+registry is exposed. Two opt-in booleans in a saved external-agent entry
+enable additional tools: `externalOutputs` and `externalQuestions`. They
+default off and participate in the saved endpoint fingerprint; configure them
+before creating a chat. Capability receipts require the peer's HTTP MCP
+support and successful descriptor attachment.
 
 - `outputs_write(requestId, title, content, variant, subject?)` saves a typed
   writing/document/email/chat/social output through the existing Outputs owner.
@@ -169,23 +169,11 @@ the peer's HTTP MCP support and successful descriptor attachment.
   queue admission alone does not. Stop retains the immutable answer and a rejected
   delivery receipt. Question-file answers and shared-room decision delivery remain
   unavailable; a decision never grants tool permission.
-- `owner_outbox_submit(requestId, kind, title, content, options?)` retains an
-  explicitly configured personal assistant's `briefing`, `decision`, `interrupt`
-  or `fyi`. Decisions also require `externalQuestions`. The same operation is
-  available at `POST <descriptor.url>/outbox` with that exact descriptor's bearer
-  credential. Its payload cannot supply a conversation or participant identity.
-  Notices use the existing transcript/Attention projection; decisions use the
-  existing Question store. Intake never starts a prompt or marks work completed.
-  Receipts are durable and payload-bound: exact retries are idempotent; changed
-  content with the same request ID conflicts. Retention is not human review or
-  notification delivery. This bounded slice retains up to 32 items per chat.
 
 All tools revalidate the current source binding. Other chats, removed endpoints,
 archived/read-only chats and changed credentials cannot read or mutate this desk.
-Outbox transport credentials are ephemeral and cleared on host shutdown like
-Canvas credentials; an assistant must acquire the current descriptor after
-reconnection. No background polling of Vigil, shared secret installation, remote
-service reconfiguration or bypass of quiet-hour policy is performed here.
+Legacy `externalOutbox` and `outbox` keys in older `server.yaml` entries are
+ignored on load and omitted when saved.
 
 ## Shared conversations
 

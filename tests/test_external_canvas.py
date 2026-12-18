@@ -48,7 +48,6 @@ MANIFEST = {
 }
 
 EXPECTED_TOOLS = [
-    'owner_outbox_submit',
     'outputs_write', 'outputs_read', 'questions_ask', 'questions_read',
     'canvas_show',
     'canvas_apps_create',

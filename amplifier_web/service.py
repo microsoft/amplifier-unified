@@ -834,8 +834,6 @@ class AppService:
         self._snapshot_copies = SnapshotCopies()
         from .questions import Questions
         self.questions = Questions(self)
-        from .external_outbox import OutboxPoller
-        self.external_outbox = OutboxPoller(self)
         from .coordination import Coordination
         self.coordination = Coordination(self)
         from .collaboration import Collaboration
@@ -4415,9 +4413,6 @@ class AppService:
                 for identity in args['ids']:
                     if 'fingerprints' not in args or args['fingerprints'].get(identity)==current[identity]['fingerprint']:
                         receipts[identity] = current[identity]['fingerprint']
-                        if origin in {'ui', 'user'} and identity.startswith('owner-outbox:'):
-                            from .external_outbox import acknowledge
-                            acknowledge(self, current[identity]['sessionId'], identity[len('owner-outbox:'):])
                 self.state['attentionRead'] = {key:value for key,value in receipts.items() if key in current}
             elif action == "view.update":
                 patch = dict(args["patch"])
@@ -7444,7 +7439,6 @@ class AppService:
             return
         self._close_started = True
         self.begin_shutdown()
-        await self.external_outbox.close()
         await self.prompt_suggestions.close()
         await self.external_conversations.close()
         lifecycle_tasks = [task for task in self._runtime_lifecycle_tasks
