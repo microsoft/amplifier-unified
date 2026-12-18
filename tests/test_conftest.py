@@ -60,8 +60,9 @@ CREDENTIALS = (
     'CHAT_COMPLETIONS_API_KEY', 'ANTHROPIC_API_KEY', 'GOOGLE_API_KEY', 'GEMINI_API_KEY',
     'GITHUB_TOKEN', 'COPILOT_AGENT_TOKEN', 'COPILOT_GITHUB_TOKEN', 'GH_TOKEN',
 )
-# Four folder variables of the product: a folder of the run outside a test, a folder of the test inside one.
-HOMES = ('AMPLIFIER_WEB_HOME', 'AMPLIFIER_HOME', 'AMPLIFIER_SESSION_STATE_HOME', 'AMPLIFIER_TERMINAL_HOME')
+# Five folder variables of the product: a folder of the run outside a test, a folder of the test inside one.
+HOMES = ('AMPLIFIER_WEB_HOME', 'AMPLIFIER_HOME', 'AMPLIFIER_SESSION_STATE_HOME',
+         'AMPLIFIER_TERMINAL_HOME', 'AMPLIFIER_UNIFIED_IMPORT_HOME')
 # A test must never get these from outside.
 REMOVED = sorted({*SERVICE_FOLDERS, *SERVICE_VALUES, *CREDENTIALS} - set(HOMES))
 # The product sets this one for its own process and does not take it back (host.session).

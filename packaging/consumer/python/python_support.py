@@ -12,6 +12,8 @@ import posixpath
 import shutil
 import tarfile
 import tempfile
+import time
+import urllib.error
 import urllib.request
 import uuid
 
@@ -80,7 +82,7 @@ def unpack_python(archive, destination):
                 target.chmod(0o755 if resolved.mode & 0o111 else 0o644)
 
 
-def download(asset, cache):
+def download(asset, cache, *, attempts=3, backoff=2.0, sleep=time.sleep):
     cache.mkdir(parents=True, exist_ok=True)
     if Path(asset['filename']).name != asset['filename'] or '\\' in asset['filename']:
         raise ValueError('Invalid private Python archive filename')
@@ -89,20 +91,26 @@ def download(asset, cache):
         raise ValueError('Private Python cache archive must be an ordinary file')
     if not target.exists():
         request = urllib.request.Request(asset['url'], headers={'User-Agent': 'Constellation-release'})
-        temporary = cache / ('.download-' + uuid.uuid4().hex)
-        try:
-            with urllib.request.urlopen(request, timeout=120) as incoming, temporary.open('xb') as out:
-                count = 0
-                while block := incoming.read(1024 * 1024):
-                    count += len(block)
-                    if count > asset['size']:
-                        raise ValueError('Python archive exceeds the pinned size')
-                    out.write(block)
-            if digest(temporary) != asset['sha256']:
-                raise ValueError('Python distributor checksum mismatch')
-            os.replace(temporary, target)
-        finally:
-            temporary.unlink(missing_ok=True)
+        for attempt in range(1, max(1, attempts) + 1):
+            temporary = cache / ('.download-' + uuid.uuid4().hex)
+            try:
+                with urllib.request.urlopen(request, timeout=120) as incoming, temporary.open('xb') as out:
+                    count = 0
+                    while block := incoming.read(1024 * 1024):
+                        count += len(block)
+                        if count > asset['size']:
+                            raise ValueError('Python archive exceeds the pinned size')
+                        out.write(block)
+                if digest(temporary) != asset['sha256']:
+                    raise ValueError('Python distributor checksum mismatch')
+                os.replace(temporary, target)
+                break
+            except (urllib.error.URLError, TimeoutError, OSError):
+                if attempt >= max(1, attempts):
+                    raise
+                sleep(backoff * (2 ** (attempt - 1)))
+            finally:
+                temporary.unlink(missing_ok=True)
     if target.stat().st_size != asset['size'] or digest(target) != asset['sha256']:
         raise ValueError('Python distributor checksum mismatch')
     return target

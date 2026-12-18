@@ -512,3 +512,64 @@ def test_release_prepare_auto_detects_runtime_contract_changes_against_previous_
     assert any('dependencies' in reason for reason in detected['runtimeRefresh']['reasons'])
     assert release.runtime_refresh_required((repo2 / 'pyproject.toml').read_text(encoding='utf-8'), '0.145.7') is True
     assert any('refresh_runtimes.py' in step for step in detected['nextSteps'])
+
+
+def test_python_support_download_retries_transient_network_errors_only(tmp_path, monkeypatch):
+    import hashlib
+    import io
+    import urllib.error
+    from packaging.consumer.python import python_support
+
+    body = b'pinned-python-archive-bytes'
+    asset = {
+        'filename': 'cpython-test.tar.gz',
+        'url': 'https://example.invalid/cpython-test.tar.gz',
+        'sha256': hashlib.sha256(body).hexdigest(),
+        'size': len(body),
+    }
+    calls = []
+    sleeps = []
+
+    def flaky_open(request, timeout=120):
+        calls.append(request.full_url)
+        if len(calls) < 3:
+            raise urllib.error.URLError('transient timeout')
+        return io.BytesIO(body)
+
+    monkeypatch.setattr(python_support.urllib.request, 'urlopen', flaky_open)
+    out = python_support.download(asset, tmp_path / 'cache', attempts=3, backoff=1.0, sleep=sleeps.append)
+    assert out.read_bytes() == body
+    assert len(calls) == 3
+    assert sleeps == [1.0, 2.0]
+
+    # Checksum mismatch must fail immediately without retrying.
+    bad_calls = []
+
+    def bad_body(request, timeout=120):
+        bad_calls.append(request.full_url)
+        return io.BytesIO(b'corrupted-bytes')
+
+    monkeypatch.setattr(python_support.urllib.request, 'urlopen', bad_body)
+    with pytest.raises(ValueError, match='checksum mismatch'):
+        python_support.download(asset, tmp_path / 'cache-bad', attempts=3, backoff=1.0, sleep=sleeps.append)
+    assert len(bad_calls) == 1
+
+
+def test_materialize_uv_retry_recovers_after_transient_subprocess_failure(tmp_path, monkeypatch):
+    import subprocess
+    from scripts import materialize_consumer_inputs as mat
+
+    calls = []
+    sleeps = []
+
+    def flaky_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        if len(calls) < 2:
+            raise subprocess.CalledProcessError(1, cmd)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(mat.subprocess, 'run', flaky_run)
+    result = mat._run_uv_with_retry(['uv', 'sync'], cwd=tmp_path, env={}, attempts=3, backoff=2.0, sleep=sleeps.append)
+    assert result.returncode == 0
+    assert len(calls) == 2
+    assert sleeps == [2.0]

@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
 import zipfile
 from urllib.parse import unquote, urlsplit
@@ -351,6 +352,17 @@ def binding_inputs(collection, receipts, wheels, roots, checkouts):
     return bindings, {'schema_version': 1, 'profiles': collection['profiles'], 'sources': list(sources.values())}
 
 
+def _run_uv_with_retry(cmd, *, cwd, env, attempts=3, backoff=5.0, sleep=time.sleep):
+    """Run an online uv lock/sync command with bounded retries for transient network/git blips."""
+    for attempt in range(1, max(1, attempts) + 1):
+        try:
+            return subprocess.run(cmd, check=True, cwd=cwd, env=env, stdout=sys.stderr)
+        except subprocess.CalledProcessError:
+            if attempt >= max(1, attempts):
+                raise
+            sleep(backoff * (2 ** (attempt - 1)))
+
+
 def materialize(*, project, output, uv='uv', wheel_cache=None, resolve=False):
     from packaging.requirements import Requirement
     project, output = Path(project).resolve(), Path(output).resolve()
@@ -371,13 +383,13 @@ def materialize(*, project, output, uv='uv', wheel_cache=None, resolve=False):
         raise ValueError('The release builder requires uv')
     command = [tool, '--no-config', '--no-python-downloads']
     if resolve:
-        subprocess.run([*command, 'lock', '--project', str(project), '--python', sys.executable],
-                       check=True, cwd=project, env=build_environment(), stdout=sys.stderr)
+        _run_uv_with_retry([*command, 'lock', '--project', str(project), '--python', sys.executable],
+                           cwd=project, env=build_environment())
     locked_digest = sha256(project / 'uv.lock')
     locked = tomllib.loads((project / 'uv.lock').read_text())
-    subprocess.run([*command, 'sync', '--locked', '--no-dev', '--no-install-project', '--no-editable',
-                    '--no-build-package', 'amplifier-core', '--project', str(project), '--python', sys.executable],
-                   check=True, cwd=project, env=build_environment(), stdout=sys.stderr)
+    _run_uv_with_retry([*command, 'sync', '--locked', '--no-dev', '--no-install-project', '--no-editable',
+                        '--no-build-package', 'amplifier-core', '--project', str(project), '--python', sys.executable],
+                       cwd=project, env=build_environment())
     if sha256(project / 'uv.lock') != locked_digest:
         raise ValueError('Locked preparation changed the resolution')
     python = project / ('.venv/Scripts/python.exe' if os.name == 'nt' else '.venv/bin/python')
