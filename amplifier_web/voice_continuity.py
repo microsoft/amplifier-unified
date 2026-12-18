@@ -115,13 +115,17 @@ _MATH_WRAPPER_RE = re.compile(
 )
 _WHAT_IS_SUFFIX_RE = re.compile(r"^what\s+(.+?)\s+is$", re.I)
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{1,2}-\d{1,2}$")
+_US_DATE_RE = re.compile(r"^\d{1,2}/\d{1,2}/\d{2,4}$")
+_PHONE_RE = re.compile(r"^(?:\d{3}-\d{4}|\d{3}-\d{3}-\d{4})$")
 _SHORT_RATIO_RE = re.compile(r"^\d{1,2}/\d{1,2}$")
 _THOUSANDS_COMMA_RE = re.compile(r"(?<=\d),(?=\d{3}(?:\D|$))")
 _NUM_TOKEN = r"\d+(?:\.\d+)?"
 _PCT_OF_RE = re.compile(rf"({_NUM_TOKEN})\s*(?:%|percent)\s+of\s+({_NUM_TOKEN})", re.I)
 _PCT_OFF_RE = re.compile(rf"({_NUM_TOKEN})\s*(?:%|percent)\s+off(?:\s+of)?\s+({_NUM_TOKEN})", re.I)
 _REL_PCT_RE = re.compile(rf"([+-])\s*({_NUM_TOKEN})\s*%")
-_SAFE_MATH_CHARS_RE = re.compile(r"^[0-9.+\-*/()\s]+$")
+_SAFE_MATH_CHARS_RE = re.compile(
+    r"^(?:\s|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?|[+\-*/()])+$"
+)
 
 _MAX_AST_NODES = 64
 _MAX_POW_BASE = Decimal("1e9")
@@ -401,7 +405,12 @@ def evaluate_inline_side_task(text: str) -> SideTaskResult | None:
         stripped = m_what.group(1).strip()
     if not stripped:
         return None
-    if not had_math_prefix and (_ISO_DATE_RE.fullmatch(stripped) or _SHORT_RATIO_RE.fullmatch(stripped)):
+    if not had_math_prefix and (
+        _ISO_DATE_RE.fullmatch(stripped)
+        or _US_DATE_RE.fullmatch(stripped)
+        or _PHONE_RE.fullmatch(stripped)
+        or _SHORT_RATIO_RE.fullmatch(stripped)
+    ):
         return None
 
     display_expr = _format_display_expression(stripped)
@@ -464,23 +473,27 @@ def active_pause_marker(session: dict[str, Any] | None) -> dict[str, Any] | None
     marker_gen = marker.get("generationId")
     if marker_gen is not None:
         collab_gen = session.get("collaborationGeneration")
-        if isinstance(collab_gen, dict) and collab_gen:
-            if collab_gen.get("id") != marker_gen or collab_gen.get("terminal") is True:
-                return None
+        if (
+            not isinstance(collab_gen, dict)
+            or not collab_gen
+            or collab_gen.get("id") != marker_gen
+            or collab_gen.get("terminal") is True
+        ):
+            return None
     return marker
 
 
-def is_session_paused(session: dict[str, Any] | None) -> bool:
-    """Return True only when the session has a confirmed, non-stale paused state."""
-    if not isinstance(session, dict):
-        return False
+def active_suspension_state(session: dict[str, Any] | None) -> str | None:
+    """Return 'pausing', 'paused', or 'resuming' for a valid active suspension marker, else None."""
     marker = active_pause_marker(session)
-    if marker is not None:
-        return str(marker.get("state") or "").strip().lower() == "paused"
-    if str(session.get("status") or "").strip().lower() == "paused":
-        if not isinstance(session.get("executionSuspension"), dict):
-            return True
-    return False
+    if marker is None:
+        return None
+    return str(marker.get("state") or "").strip().lower() or None
+
+
+def is_session_paused(session: dict[str, Any] | None) -> bool:
+    """Return True only when the session has a confirmed, non-stale paused marker."""
+    return active_suspension_state(session) == "paused"
 
 
 def _concise_work_label(session: dict[str, Any]) -> str:

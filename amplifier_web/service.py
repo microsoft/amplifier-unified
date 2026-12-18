@@ -7353,6 +7353,13 @@ class AppService:
                 if previous[0] != fingerprint:
                     raise AppError("This voice command ID was already used with different contents.", 409)
                 return {**json.loads(previous[1]), "duplicate": True}
+            from .voice_continuity import active_pause_marker
+            if active_pause_marker(session) is not None:
+                raise AppError(
+                    "Primary task is paused — say 'resume' to continue or 'cancel' to discard it before starting a new task.",
+                    409,
+                    code="task_paused",
+                )
             from .update_drain import held
             if held(self):
                 # A typed message is saved and sent after the update. A NEW voice

@@ -19,6 +19,7 @@ from amplifier_web.voice import setup_routes, spoken_reference
 from amplifier_web.voice_continuity import (
     ContinuityIntent,
     active_pause_marker,
+    active_suspension_state,
     classify_continuity_intent,
     evaluate_inline_side_task,
     format_task_status_platter,
@@ -483,8 +484,8 @@ async def test_at5_full_silent_voice_pause_side_task_resume_cancel_flow(continui
         if act == "ink.upsert" and args["id"] == "voice-task-status-main"
     ]
     assert "Task paused" in status_upserts[-1]["kind"]["text"]
-    # Side-task platter (right column) must not overlap top-left task-status platter.
-    assert side_upserts[0]["bounds"]["x"] > status_upserts[-1]["bounds"]["x"] + status_upserts[-1]["bounds"]["width"]
+    # Side-task platter (left column below status) must not overlap top-left task-status platter.
+    assert side_upserts[0]["bounds"]["y"] >= status_upserts[-1]["bounds"]["y"] + status_upserts[-1]["bounds"]["height"]
 
     # Saved executionSuspension stays completely intact.
     assert session["executionSuspension"]["state"] == "paused"
@@ -884,7 +885,8 @@ async def test_observe_syncs_task_status_platter_without_spam_clears_idle_and_su
         args for act, args in service.ink_overlay.calls
         if act == "ink.upsert" and args["id"] == "voice-task-status-main"
     ]
-    assert "Task paused — reconnect voice or click Resume to continue" in status_upserts[-1]["kind"]["text"]
+    assert "Task paused — reconnect voice and say 'resume' to continue, or cancel to discard" in status_upserts[-1]["kind"]["text"]
+    assert "click Resume" not in status_upserts[-1]["kind"]["text"]
     assert not any(
         act == "ink.remove" and args["id"] == "voice-task-status-main"
         for act, args in service.ink_overlay.calls
@@ -1365,13 +1367,23 @@ async def test_status_platter_lifecycle_on_close_mode_switch_next_call_and_side_
     assert sw_back.status == 200
     assert any(act == "ink.upsert" and args["id"] == "voice-task-status-main" for act, args in service.ink_overlay.calls)
 
-    # 3. Side-task platter drawn FIRST must not overlap a subsequent reply platter!
+    # 3. Side-task platter drawn FIRST must not overlap a subsequent long reply platter or task-status platter!
     service.ink_overlay.calls.clear()
     await call._surface_silent_platter("12,000 × 0.9 = 10,800", level="info", title="Quick answer", platter_id="voice-side-task-main")
-    await call._surface_silent_platter("Done with the check.", level="info")
+    long_reply = "\n".join(f"Line {idx}: detailed verification summary." for idx in range(1, 15))
+    await call._surface_silent_platter(long_reply, level="info")
     side_bounds = next(args["bounds"] for act, args in service.ink_overlay.calls if act == "ink.upsert" and args["id"] == "voice-side-task-main")
     reply_bounds = next(args["bounds"] for act, args in service.ink_overlay.calls if act == "ink.upsert" and args["id"] == "voice-reply-main")
-    assert side_bounds["y"] >= reply_bounds["y"] + reply_bounds["height"]
+    # Disjoint horizontally (left column vs right column) or vertically on narrow displays.
+    horiz_disjoint = (
+        side_bounds["x"] + side_bounds["width"] <= reply_bounds["x"]
+        or reply_bounds["x"] + reply_bounds["width"] <= side_bounds["x"]
+    )
+    vert_disjoint = (
+        side_bounds["y"] + side_bounds["height"] <= reply_bounds["y"]
+        or reply_bounds["y"] + reply_bounds["height"] <= side_bounds["y"]
+    )
+    assert horiz_disjoint or vert_disjoint
 
     # 4. Non-paused close (e.g. passive disconnect while working) clears task-status platter so "Working…" never freezes.
     service.ink_overlay.calls.clear()
@@ -1389,3 +1401,432 @@ async def test_status_platter_lifecycle_on_close_mode_switch_next_call_and_side_
     await call2._sync_task_status_platter()
     removes = [args for act, args in service.ink_overlay.calls if act == "ink.remove" and args["id"] == "voice-task-status-main"]
     assert len(removes) == 1
+
+
+# ---------------------------------------------------------------------------
+# Final sign-off regression tests
+# ---------------------------------------------------------------------------
+
+def test_generation_bound_marker_requires_matching_non_terminal_collaboration_generation():
+    base_marker = {
+        "state": "paused",
+        "epoch": "ep-gen-strict",
+        "generationId": "gen-1",
+        "interruptionRevision": 3,
+    }
+    # Missing collaborationGeneration -> rejected
+    missing = {"id": "main", "status": "paused", "interruptionRevision": 3, "executionSuspension": dict(base_marker)}
+    assert active_pause_marker(missing) is None
+    assert active_suspension_state(missing) is None
+    assert is_session_paused(missing) is False
+
+    # Empty collaborationGeneration -> rejected
+    empty = {**missing, "collaborationGeneration": {}}
+    assert active_pause_marker(empty) is None
+    assert is_session_paused(empty) is False
+
+    # Mismatched generation ID -> rejected
+    mismatch = {**missing, "collaborationGeneration": {"id": "gen-2", "interruptionRevision": 3}}
+    assert active_pause_marker(mismatch) is None
+    assert is_session_paused(mismatch) is False
+
+    # Terminal generation -> rejected
+    terminal = {**missing, "collaborationGeneration": {"id": "gen-1", "interruptionRevision": 3, "terminal": True}}
+    assert active_pause_marker(terminal) is None
+    assert is_session_paused(terminal) is False
+
+    # Bare status="paused" with no valid executionSuspension marker -> rejected
+    bare_paused = {"id": "main", "status": "paused", "interruptionRevision": 3}
+    assert active_pause_marker(bare_paused) is None
+    assert is_session_paused(bare_paused) is False
+
+    # Matching non-terminal collaborationGeneration -> accepted
+    valid = {**missing, "collaborationGeneration": {"id": "gen-1", "interruptionRevision": 3}}
+    assert active_pause_marker(valid) is not None
+    assert active_suspension_state(valid) == "paused"
+    assert is_session_paused(valid) is True
+
+
+def test_inline_math_rejects_us_dates_and_phone_numbers_and_handles_scientific_notation():
+    # US dates and phone numbers without math prefixes must not be evaluated as arithmetic.
+    assert evaluate_inline_side_task("12/25/2026") is None
+    assert evaluate_inline_side_task("1/5/26") is None
+    assert evaluate_inline_side_task("555-1234") is None
+    assert evaluate_inline_side_task("555-867-5309") is None
+    # With explicit math prefix, subtraction still works cleanly.
+    res_sub = evaluate_inline_side_task("what is 555 - 1234?")
+    assert res_sub is not None and res_sub.answer == "-679"
+    # Bare scientific literal without operator returns None cleanly (no crash).
+    assert evaluate_inline_side_task("1e18") is None
+    assert evaluate_inline_side_task("calculate 1e18") is None
+    # Scientific notation with an operator evaluates cleanly up to 1e18.
+    res_sci = evaluate_inline_side_task("1e18 * 1")
+    assert res_sci is not None and res_sci.answer == "1,000,000,000,000,000,000"
+    res_sci_add = evaluate_inline_side_task("1e6 + 500")
+    assert res_sci_add is not None and res_sci_add.answer == "1,000,500"
+    # Overflow / infinity return None cleanly without raising.
+    assert evaluate_inline_side_task("2e300 * 2") is None
+    assert evaluate_inline_side_task("1e400 * 2") is None
+
+
+async def test_live_supplement_for_and_execute_and_service_voice_delegate_gate_paused(
+    continuity_voice_http, tmp_path
+):
+    from amplifier_web.service import AppError, AppService
+    from amplifier_web.voice import VoiceError
+
+    client, manager, socket, service = continuity_voice_http
+    session = service.state["sessions"][0]
+
+    # 1. Live supplement_for right after pause must be gated and never call voice_delegate.
+    resp = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "live"})
+    assert resp.status == 200
+    call = manager.call
+    paused_marker = {
+        "state": "paused",
+        "epoch": "ep-supp-1",
+        "generationId": "gen-supp-1",
+        "interruptionRevision": 2,
+    }
+    session.update(
+        status="paused",
+        interruptionRevision=2,
+        collaborationGeneration={"id": "gen-supp-1", "interruptionRevision": 2},
+        executionSuspension=dict(paused_marker),
+    )
+    call.pending_delegations["orig-1"] = {
+        "id": "orig-1",
+        "provider_id": "orig-1",
+        "status": "completed",
+        "offset_ms": 1000,
+        "capture_version": 0,
+        "continuation_anchor_ms": 1000,
+        "continuation_end_ms": 1000,
+    }
+    late_frag = {
+        "sequence": 1,
+        "item_id": "live-supp-u1",
+        "text": "and add extra slides about pricing",
+        "start_ms": 1200,
+        "end_ms": 1800,
+        "consumed": False,
+        "reserved_by": None,
+    }
+    call.transcript_fragments.append(late_frag)
+    supp_did = call.supplement_fragment(late_frag)
+    assert supp_did is not None
+    call.pending_delegations[supp_did]["settle"] = False
+    await call.delegate_live(supp_did)
+    assert service.calls == []
+    assert session["executionSuspension"] == paused_marker
+    assert call.pending_delegations[supp_did]["status"] == "completed"
+    assert any(
+        ev.get("type") == "session.commentary.append" and "paused" in ev.get("content", "").lower()
+        for ev in socket.sent
+    )
+
+    # 2. Direct call.execute() refuses while paused without calling voice_delegate.
+    with pytest.raises(VoiceError) as exc_info:
+        await call.execute("Start a new task anyway", "direct-1")
+    assert "paused" in str(exc_info.value).lower()
+    assert service.calls == []
+
+    # 3. Real AppService.voice_delegate() refuses with 409 task_paused under service.lock
+    #    before mutating session["status"] or executionSuspension.
+    real_service = AppService(data_dir=tmp_path / "data", workspace=tmp_path)
+    try:
+        created = await real_service.dispatch("session.create", {"title": "Paused Gate Test"})
+        assert created["accepted"] is True
+        sid = real_service.state["selectedSessionId"]
+        real_session = next(s for s in real_service.state["sessions"] if s["id"] == sid)
+        real_session.update(
+            status="paused",
+            interruptionRevision=4,
+            collaborationGeneration={"id": "gen-real-pause", "interruptionRevision": 4},
+            executionSuspension={
+                "state": "paused",
+                "epoch": "ep-real-pause",
+                "generationId": "gen-real-pause",
+                "interruptionRevision": 4,
+            },
+        )
+        with pytest.raises(AppError) as app_exc:
+            await real_service.voice_delegate("Overwrite paused work", "cmd-paused-block", session_id=sid)
+        assert app_exc.value.status == 409
+        assert app_exc.value.code == "task_paused"
+        assert real_session["status"] == "paused"
+        assert real_session["executionSuspension"]["epoch"] == "ep-real-pause"
+    finally:
+        await real_service.close()
+
+
+async def test_pausing_and_resuming_windows_handle_math_reflex_and_controls_truthfully(continuity_voice_http):
+    client, manager, _, service = continuity_voice_http
+    session = service.state["sessions"][0]
+    dispatched: list[tuple[str, dict]] = []
+
+    async def fake_dispatch(action, args, **kwargs):
+        dispatched.append((action, dict(args)))
+        if action == "conversation.stop":
+            session["status"] = "stopped"
+            session["interruptionRevision"] = session.get("interruptionRevision", 0) + 1
+            session["lastInterruption"] = {"commandId": kwargs.get("command_id")}
+            return {"accepted": True, "result": {"state": "stopped"}}
+        raise AssertionError(f"Unexpected dispatch: {action}")
+
+    service.dispatch = fake_dispatch
+    resp = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp.status == 200
+    call = manager.call
+
+    # --- PAUSING window ---
+    session.update(
+        status="working",
+        interruptionRevision=2,
+        collaborationGeneration={"id": "gen-win-1", "interruptionRevision": 2},
+        executionSuspension={"state": "pausing", "epoch": "ep-win-1", "generationId": "gen-win-1", "interruptionRevision": 2},
+    )
+
+    # Inline math still works while pausing.
+    await call.handle({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item-pausing-math",
+        "transcript": "What is 20 * 5?",
+    })
+    if call.tasks:
+        await asyncio.gather(*list(call.tasks))
+    assert service.calls == []
+    assert any("100" in args["kind"]["text"] for act, args in service.ink_overlay.calls if act == "ink.upsert" and args["id"] == "voice-side-task-main")
+
+    # Spoken "pause" during pausing reports already requested (never "No active task to pause.").
+    await call.handle({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item-pausing-pause",
+        "transcript": "Pause that",
+    })
+    if call.tasks:
+        await asyncio.gather(*list(call.tasks))
+    assert dispatched == []
+    assert service.calls == []
+    pause_receipt = next(m for m in reversed(session["messages"]) if m.get("source") == "voice_continuity")
+    assert "already requested" in pause_receipt["text"].lower()
+
+    # Spoken "resume" during pausing is NEVER forwarded as literal chat text!
+    await call.handle({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item-pausing-resume",
+        "transcript": "Resume",
+    })
+    if call.tasks:
+        await asyncio.gather(*list(call.tasks))
+    assert dispatched == []
+    assert service.calls == []
+    resume_receipt = next(m for m in reversed(session["messages"]) if m.get("source") == "voice_continuity")
+    assert "still pausing" in resume_receipt["text"].lower()
+
+    # Ordinary request during pausing is gated, never delegated.
+    await call.handle({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item-pausing-other",
+        "transcript": "Draft a brand new blog post",
+    })
+    if call.tasks:
+        await asyncio.gather(*list(call.tasks))
+    assert service.calls == []
+
+    # --- RESUMING window ---
+    session.update(
+        status="paused",
+        executionSuspension={"state": "resuming", "epoch": "ep-win-1", "generationId": "gen-win-1", "interruptionRevision": 2},
+    )
+
+    # Spoken "resume" during resuming reports already resuming (never forwarded as chat text).
+    await call.handle({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item-resuming-resume",
+        "transcript": "Resume",
+    })
+    if call.tasks:
+        await asyncio.gather(*list(call.tasks))
+    assert dispatched == []
+    assert service.calls == []
+    resuming_receipt = next(m for m in reversed(session["messages"]) if m.get("source") == "voice_continuity")
+    assert "already resuming" in resuming_receipt["text"].lower()
+
+    # Inline math still works while resuming.
+    await call.handle({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item-resuming-math",
+        "transcript": "What is 7 * 6?",
+    })
+    if call.tasks:
+        await asyncio.gather(*list(call.tasks))
+    assert service.calls == []
+    assert any("42" in args["kind"]["text"] for act, args in service.ink_overlay.calls if act == "ink.upsert" and args["id"] == "voice-side-task-main")
+
+    # Spoken "cancel" during resuming dispatches conversation.stop cleanly.
+    await call.handle({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item-resuming-cancel",
+        "transcript": "Cancel that",
+    })
+    if call.tasks:
+        await asyncio.gather(*list(call.tasks))
+    assert [a for a, _ in dispatched] == ["conversation.stop"]
+
+
+async def test_stop_settlement_checks_live_session_and_rejects_superseded_queued_snapshot(continuity_voice_http):
+    client, manager, _, service = continuity_voice_http
+    session = service.state["sessions"][0]
+
+    async def superseded_stop_dispatch(action, args, **kwargs):
+        assert action == "conversation.stop"
+        session["interruptionRevision"] = session.get("interruptionRevision", 0) + 1
+        session["lastInterruption"] = {"commandId": kwargs.get("command_id")}
+        session["status"] = "stopping"
+
+        async def _stale_snapshot_then_supersede():
+            await asyncio.sleep(0.02)
+            # Push a stale/older snapshot claiming status="stopped", while the LIVE session
+            # has ALREADY been superseded by a newer interruption / working turn!
+            stale_snap = {
+                "sessions": [
+                    {
+                        "id": "main",
+                        "status": "stopped",
+                        "interruptionRevision": session["interruptionRevision"],
+                        "lastInterruption": {"commandId": kwargs.get("command_id")},
+                    }
+                ]
+            }
+            session["interruptionRevision"] += 1
+            session["lastInterruption"] = {"commandId": "foreign-stop-cmd"}
+            session["status"] = "stopped"
+            for q in list(service.subscribers):
+                q.put_nowait(stale_snap)
+
+        asyncio.create_task(_stale_snapshot_then_supersede())
+        return {"accepted": True, "result": {}}
+
+    service.dispatch = superseded_stop_dispatch
+    resp = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp.status == 200
+    call = manager.call
+    session.update(
+        status="paused",
+        interruptionRevision=5,
+        collaborationGeneration={"id": "gen-sup-stop", "interruptionRevision": 5},
+        executionSuspension={"state": "paused", "epoch": "ep-sup-stop", "generationId": "gen-sup-stop", "interruptionRevision": 5},
+    )
+
+    await call.handle({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item-sup-discard",
+        "transcript": "Cancel that, discard the TextEdit draft",
+    })
+    if call.tasks:
+        await asyncio.gather(*list(call.tasks))
+
+    # Superseded stop MUST NOT delegate discard_target!
+    assert service.calls == []
+    receipt = next(m for m in reversed(session["messages"]) if m.get("source") == "voice_continuity")
+    assert receipt["voiceContinuity"]["outcome"] == "superseded"
+
+
+async def test_hangup_after_spoken_pause_reports_work_paused_true_and_truthful_platter(continuity_voice_http):
+    client, manager, _, service = continuity_voice_http
+    session = service.state["sessions"][0]
+    dispatched: list[str] = []
+
+    async def fake_dispatch(action, args, **kwargs):
+        dispatched.append(action)
+        if action == "conversation.pause":
+            session["status"] = "paused"
+            session["executionSuspension"] = {
+                "state": "paused",
+                "epoch": "ep-hangup-1",
+                "generationId": args["generationId"],
+                "interruptionRevision": args["interruptionRevision"],
+            }
+            return {"accepted": True, "result": {"state": "paused", "completed": True}}
+        raise AssertionError(f"Unexpected dispatch: {action}")
+
+    service.dispatch = fake_dispatch
+    resp = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp.status == 200
+    call_id = (await resp.json())["id"]
+    call = manager.call
+
+    session.update(
+        status="working",
+        interruptionRevision=2,
+        collaborationGeneration={"id": "gen-hu-1", "interruptionRevision": 2},
+    )
+    # 1. Spoken pause during the call.
+    await call.handle({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item-spoken-pause-hu",
+        "transcript": "Pause that",
+    })
+    if call.tasks:
+        await asyncio.gather(*list(call.tasks))
+    assert dispatched == ["conversation.pause"]
+
+    # 2. Hang up while ALREADY paused -> must report workPaused=True, workContinues=False,
+    #    pauseStatus="paused", without issuing a redundant conversation.pause, and update platter truthfully.
+    end_resp = await client.post("/api/voice/end", json={"id": call_id})
+    assert end_resp.status == 200
+    end_body = await end_resp.json()
+    assert end_body["workPaused"] is True
+    assert end_body["workContinues"] is False
+    assert end_body["pauseStatus"] == "paused"
+    assert dispatched == ["conversation.pause"]
+
+    status_upserts = [
+        args for act, args in service.ink_overlay.calls
+        if act == "ink.upsert" and args["id"] == "voice-task-status-main"
+    ]
+    assert status_upserts
+    assert "Task paused — reconnect voice and say 'resume' to continue, or cancel to discard" in status_upserts[-1]["kind"]["text"]
+    assert "click Resume" not in status_upserts[-1]["kind"]["text"]
+
+    # 3. Hang up while in 'pausing' state -> reports pauseStatus="requested" without redundant pause dispatch.
+    resp2 = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp2.status == 200
+    call_id2 = (await resp2.json())["id"]
+    session.update(
+        status="working",
+        interruptionRevision=3,
+        collaborationGeneration={"id": "gen-hu-2", "interruptionRevision": 3},
+        executionSuspension={"state": "pausing", "epoch": "ep-hu-2", "generationId": "gen-hu-2", "interruptionRevision": 3},
+    )
+    end_resp2 = await client.post("/api/voice/end", json={"id": call_id2})
+    assert end_resp2.status == 200
+    end_body2 = await end_resp2.json()
+    assert end_body2["pauseStatus"] == "requested"
+    assert end_body2["workPaused"] is False
+    assert end_body2["workContinues"] is True
+    assert dispatched == ["conversation.pause"]
+
+
+async def test_empty_shell_control_frame_does_not_clear_paused_status_platter(continuity_voice_http):
+    client, manager, _, service = continuity_voice_http
+    session = service.state["sessions"][0]
+
+    resp = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp.status == 200
+    call = manager.call
+    session.update(
+        status="paused",
+        interruptionRevision=1,
+        collaborationGeneration={"id": "gen-shell-1", "interruptionRevision": 1},
+        executionSuspension={"state": "paused", "epoch": "ep-shell-1", "generationId": "gen-shell-1", "interruptionRevision": 1},
+    )
+    await call._sync_task_status_platter()
+    assert call._task_status_platter_active is True
+
+    service.ink_overlay.calls.clear()
+    # Non-session control frame (e.g. {shellClientId}) must be ignored and never clear the active platter.
+    await call._sync_task_status_platter({"shellClientId": "shell-1"})
+    assert call._task_status_platter_active is True
+    assert service.ink_overlay.calls == []

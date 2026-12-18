@@ -22,6 +22,7 @@ from aiohttp import web
 from .updates import new_work_paused, work_paused
 from .voice_continuity import (
     active_pause_marker,
+    active_suspension_state,
     classify_continuity_intent,
     evaluate_inline_side_task,
     format_task_status_platter,
@@ -434,6 +435,7 @@ class VoiceCall:
         self._cached_display: tuple[int, dict[str, float], float] | None = None
         self._last_reply_platter_bottom: float | None = None
         self._last_side_task_platter_bottom: float | None = None
+        self._last_task_status_platter_bottom: float | None = None
         self._last_task_status_signature: tuple[str, str] | None = None
         self._task_status_platter_active: bool = False
         self._task_status_synced_once: bool = False
@@ -1033,25 +1035,29 @@ class VoiceCall:
                     await self.append('commentary', 'The added speech exceeded reliable continuation pairing. '
                         'Please restate the added request; no added work was submitted. The transcript remains in the shared chat.', provider_id)
                     return
-                text = ''.join(row['text'] for row in fragments).strip()
-                if not text:
+                raw_text = ''.join(row['text'] for row in fragments).strip()
+                if not raw_text:
                     pending['status'] = 'waiting'
                     return
+                text = raw_text
                 pending.update(status='submitting', wait_expired=False, fragments=[row['sequence'] for row in fragments], text=text)
                 for row in fragments:
                     row['reserved_by'] = did
                 item_ids = {row['item_id'] for row in fragments}
                 item_id = next(iter(item_ids)) if len(item_ids) == 1 else None
-                if pending.get('supplement_for'):
+                is_supplement = bool(pending.get('supplement_for'))
+                if is_supplement:
                     text = ('Late transcript continuation for the already accepted input ' + pending['supplement_for']
                             + '. Reconcile this detail with that ongoing request; do not repeat completed actions. '
-                            'Continuation: ' + text)
+                            'Continuation: ' + raw_text)
                     item_id = None
-            if not pending.get('supplement_for'):
+            susp_active = self._active_suspension_state() is not None
+            if not is_supplement or susp_active:
                 timing = VoiceTurnTiming(meta={"provider": self.provider, "replyMode": self.reply_mode})
                 timing.mark("transcript.ready")
+                continuity_text = raw_text if is_supplement else text
                 continuity = await self._handle_continuity_utterance(
-                    text, did, spoken_item_id=item_id, timing=timing
+                    continuity_text, did, spoken_item_id=item_id, timing=timing
                 )
                 if continuity is not None:
                     if continuity.get("handled"):
@@ -1075,7 +1081,7 @@ class VoiceCall:
                         return
                     if continuity.get("delegate_text"):
                         text = continuity["delegate_text"]
-                else:
+                elif not is_supplement:
                     reflex, cancelled, superseded = await self._run_tracked_reflex(
                         text, did, spoken_item_id=item_id, timing=timing
                     )
@@ -1151,6 +1157,9 @@ class VoiceCall:
             raise VoiceError("The call is ending; no new work was submitted.")
         state = self.service.state
         session = next((s for s in state.get("sessions", []) if s.get("id") == self.session_id), {})
+        susp_state = active_suspension_state(session)
+        if susp_state is not None:
+            raise VoiceError(self._suspension_gate_message(susp_state))
         current_items = self.user_item_ids | ({spoken_item_id} if spoken_item_id else set())
         reference = json.dumps(spoken_reference(session, current_items), ensure_ascii=False)
         # Keep the persisted voice-input projection envelope stable.
@@ -1572,25 +1581,35 @@ class VoiceCall:
         approx_lines = sum(max(1, math.ceil(len(line) / 42)) for line in formatted.splitlines())
         height = min(360.0, max(88.0, 36.0 + approx_lines * 22.0))
         # Display-anchored bounds are display-local (0..width, 0..height) in InkCanvasView.
-        x = max(24.0, float(frame["width"]) - width - 24.0)
+        frame_w = float(frame["width"])
+        frame_h = float(frame["height"])
+        x = max(24.0, frame_w - width - 24.0)
         resolved_id = (platter_id or f"voice-reply-{self.session_id}")[:200]
         top_y = 88.0
-        max_y = max(top_y, float(frame["height"]) - height - 24.0)
+        max_y = max(top_y, frame_h - height - 24.0)
         if resolved_id.startswith("voice-pause-"):
             anchors = [248.0]
             if self._last_reply_platter_bottom is not None:
                 anchors.append(self._last_reply_platter_bottom + 16.0)
-            if self._last_side_task_platter_bottom is not None:
+            if frame_w < 820.0 and self._last_side_task_platter_bottom is not None:
                 anchors.append(self._last_side_task_platter_bottom + 16.0)
             y = min(max_y, max(top_y, max(anchors)))
         elif resolved_id.startswith("voice-side-task-"):
-            desired_y = max(
-                248.0,
-                (self._last_reply_platter_bottom + 16.0)
-                if self._last_reply_platter_bottom is not None
-                else 248.0,
-            )
-            y = min(max_y, max(top_y, desired_y))
+            if frame_w >= 820.0:
+                # Place quick side-task answers in the left column below voice-task-status-*
+                # so they never overlap right-column voice-reply-* or voice-pause-* platters.
+                width = min(360.0, width)
+                x = 24.0
+                status_bottom = self._last_task_status_platter_bottom or 144.0
+                y = min(max(top_y, frame_h - height - 24.0), max(160.0, status_bottom + 16.0))
+            else:
+                desired_y = max(
+                    248.0,
+                    (self._last_reply_platter_bottom + 16.0)
+                    if self._last_reply_platter_bottom is not None
+                    else 248.0,
+                )
+                y = min(max_y, max(top_y, desired_y))
             self._last_side_task_platter_bottom = y + height
         else:
             y = top_y
@@ -1618,6 +1637,18 @@ class VoiceCall:
             None,
         )
         return session if isinstance(session, dict) else None
+
+    def _active_suspension_state(self, session: dict[str, Any] | None = None) -> str | None:
+        target = session if isinstance(session, dict) else self._current_session()
+        return active_suspension_state(target)
+
+    @staticmethod
+    def _suspension_gate_message(susp_state: str) -> str:
+        if susp_state == "pausing":
+            return "Primary task is pausing — wait a moment, then say 'resume' to continue or 'cancel' to discard it."
+        if susp_state == "resuming":
+            return "Primary task is resuming — wait a moment before starting a new task, or say 'cancel' to stop it."
+        return "Primary task is paused — say 'resume' to continue or 'cancel' to discard it before starting a new task."
 
     def _is_session_paused(self, session: dict[str, Any] | None = None) -> bool:
         target = session if isinstance(session, dict) else self._current_session()
@@ -1654,6 +1685,7 @@ class VoiceCall:
                 pass
         self._task_status_platter_active = False
         self._last_task_status_signature = None
+        self._last_task_status_platter_bottom = None
         self._task_status_synced_once = True
 
     async def _sync_task_status_platter(
@@ -1666,6 +1698,8 @@ class VoiceCall:
     ) -> None:
         """Keep the persistent top-left task-status platter synced in Silent mode."""
         if self.reply_mode != "silent" or not self.session_id:
+            return
+        if isinstance(snapshot, dict) and "sessions" not in snapshot:
             return
         ink = getattr(self.service, "ink_overlay", None)
         if ink is None:
@@ -1706,6 +1740,7 @@ class VoiceCall:
             })
             self._task_status_platter_active = True
             self._last_task_status_signature = (level, text)
+            self._last_task_status_platter_bottom = 24.0 + height
             self._task_status_synced_once = True
         except Exception:
             pass
@@ -1806,18 +1841,26 @@ class VoiceCall:
         self._reflex_generation += 1
         await self._cancel_active_reflex()
         command_id = f"voice-spoken-pause:{self.id or 'call'}:{did}"
-        if self._is_session_paused():
+        susp_state = self._active_suspension_state()
+        if susp_state == "paused":
             pause_status = "paused"
+            pause_notice = "Paused task."
+        elif susp_state == "pausing":
+            pause_status = "requested"
+            pause_notice = "Pause already requested — waiting for the current step to checkpoint."
+        elif susp_state == "resuming":
+            pause_status = "resuming"
+            pause_notice = "Task is currently resuming — wait a moment to pause, or say 'cancel' to stop it."
         else:
             pause_status = await self._pause_active_work(command_id=command_id, origin="ui")
-        pause_notice = {
-            "paused": "Paused task.",
-            "requested": "Pause requested.",
-            "idle": "No active task to pause.",
-            "superseded": "Task changed before it could pause.",
-            "failed": "Could not confirm pause — check Amplifier.",
-            "unknown": "Could not confirm pause — check Amplifier.",
-        }.get(pause_status, "Could not confirm pause — check Amplifier.")
+            pause_notice = {
+                "paused": "Paused task.",
+                "requested": "Pause requested.",
+                "idle": "No active task to pause.",
+                "superseded": "Task changed before it could pause.",
+                "failed": "Could not confirm pause — check Amplifier.",
+                "unknown": "Could not confirm pause — check Amplifier.",
+            }.get(pause_status, "Could not confirm pause — check Amplifier.")
 
         if intent.side_task:
             side = evaluate_inline_side_task(intent.side_task)
@@ -1949,11 +1992,19 @@ class VoiceCall:
                     intent, did, spoken_item_id=spoken_item_id, timing=timing
                 )
             if intent.kind == "resume":
-                # Never swallow ordinary replies ("Yes, continue", "Okay, keep going") when nothing is paused.
-                if not self._is_session_paused():
+                susp_state = self._active_suspension_state()
+                # Never swallow ordinary replies ("Yes, continue", "Okay, keep going") when nothing is suspended.
+                if susp_state is None:
                     return None
                 command_id = f"voice-spoken-resume:{self.id or 'call'}:{did}"
-                outcome, summary = await self._resume_paused_work(command_id=command_id, origin="ui")
+                if susp_state == "pausing":
+                    outcome = "pausing"
+                    summary = "Task is still pausing — say 'resume' once it finishes pausing."
+                elif susp_state == "resuming":
+                    outcome = "resuming"
+                    summary = "Already resuming task…"
+                else:
+                    outcome, summary = await self._resume_paused_work(command_id=command_id, origin="ui")
                 await self._record_voice_continuity_receipt(
                     command_id,
                     spoken_item_id=spoken_item_id,
@@ -1963,7 +2014,7 @@ class VoiceCall:
                 )
                 if self.reply_mode == "silent":
                     await self._sync_task_status_platter()
-                    if outcome in {"none", "superseded", "failed", "unknown"}:
+                    if outcome in {"none", "superseded", "failed", "unknown", "pausing"}:
                         await self._surface_silent_platter(
                             summary,
                             level="error" if outcome == "failed" else "info" if outcome == "none" else "attention",
@@ -1983,7 +2034,15 @@ class VoiceCall:
                 command_id = f"voice-spoken-stop:{self.id or 'call'}:{did}"
                 outcome, summary = await self._cancel_active_or_paused_work(command_id=command_id, origin="ui")
                 if intent.discard_target:
-                    if outcome in {"stopped", "idle"} and not (self.closed or self.closing):
+                    live_session = self._current_session()
+                    stop_cmd_bound = (
+                        isinstance(live_session, dict)
+                        and isinstance(live_session.get("lastInterruption"), dict)
+                        and live_session["lastInterruption"].get("commandId") == command_id
+                    )
+                    expected_cmd = command_id if stop_cmd_bound else None
+                    live_settled = self._is_stop_settled(live_session, command_id=expected_cmd)
+                    if outcome in {"stopped", "idle"} and live_settled and not (self.closed or self.closing):
                         if outcome != "idle":
                             await self._record_voice_continuity_receipt(
                                 command_id,
@@ -1994,17 +2053,39 @@ class VoiceCall:
                             )
                         else:
                             await self._mark_spoken_item_handled(spoken_item_id, command_id)
+                        live_after = self._current_session()
+                        if (
+                            not (self.closed or self.closing)
+                            and self._is_stop_settled(live_after, command_id=expected_cmd)
+                        ):
+                            if self.reply_mode == "silent":
+                                await self._sync_task_status_platter()
+                            return {
+                                "handled": False,
+                                "delegate_text": intent.discard_target,
+                                "action": "cancel",
+                                "outcome": outcome,
+                                "summary": summary,
+                            }
+                        refusal = (
+                            "Call is ending; cleanup was not started."
+                            if (self.closed or self.closing)
+                            else "Task state changed before cleanup could start."
+                        )
                         if self.reply_mode == "silent":
                             await self._sync_task_status_platter()
+                            await self._surface_silent_platter(refusal, level="attention", title="Stop unconfirmed")
                         return {
-                            "handled": False,
-                            "delegate_text": intent.discard_target,
+                            "handled": True,
                             "action": "cancel",
-                            "outcome": outcome,
-                            "summary": summary,
+                            "outcome": outcome if (self.closed or self.closing) else "superseded",
+                            "summary": refusal,
+                            "text": refusal,
                         }
                     refusal = (
                         "Call is ending; cleanup was not started."
+                        if outcome in {"stopped", "idle"} and (self.closed or self.closing)
+                        else "Task state changed before cleanup could start."
                         if outcome in {"stopped", "idle"}
                         else f"{summary} Cleanup skipped because stop was not confirmed."
                     )
@@ -2012,7 +2093,7 @@ class VoiceCall:
                         command_id,
                         spoken_item_id=spoken_item_id,
                         action="cancel",
-                        outcome=outcome,
+                        outcome="superseded" if outcome in {"stopped", "idle"} and not (self.closed or self.closing) else outcome,
                         summary=refusal,
                     )
                     if self.reply_mode == "silent":
@@ -2025,7 +2106,7 @@ class VoiceCall:
                     return {
                         "handled": True,
                         "action": "cancel",
-                        "outcome": outcome,
+                        "outcome": "superseded" if outcome in {"stopped", "idle"} and not (self.closed or self.closing) else outcome,
                         "summary": refusal,
                         "text": refusal,
                     }
@@ -2051,9 +2132,11 @@ class VoiceCall:
                     "text": summary,
                 }
 
-        # While paused, permit only safe inline side-tasks and fast reflexes; gate ordinary
-        # delegation across all provider paths so executionSuspension is never overwritten.
-        if self._is_session_paused():
+        # While suspended (pausing/paused/resuming), permit only safe inline side-tasks and fast
+        # reflexes; gate ordinary delegation across all provider paths so executionSuspension is
+        # never overwritten.
+        susp_state = self._active_suspension_state()
+        if susp_state is not None:
             side = evaluate_inline_side_task(transcript)
             if side is not None:
                 command_id = f"voice-side-task:{self.id or 'call'}:{did}"
@@ -2109,21 +2192,28 @@ class VoiceCall:
                     }
 
             gate_command_id = f"voice-paused-gate:{self.id or 'call'}:{did}"
-            gate_msg = "Primary task is paused — say 'resume' to continue or 'cancel' to discard it before starting a new task."
+            gate_msg = self._suspension_gate_message(susp_state)
+            gate_title = (
+                "Pausing task"
+                if susp_state == "pausing"
+                else "Resuming task"
+                if susp_state == "resuming"
+                else "Task paused"
+            )
             await self._record_voice_continuity_receipt(
                 gate_command_id,
                 spoken_item_id=spoken_item_id,
                 action="paused_gate",
-                outcome="paused",
+                outcome=susp_state,
                 summary=gate_msg,
             )
             if self.reply_mode == "silent":
-                await self._surface_silent_platter(gate_msg, level="attention", title="Task paused")
+                await self._surface_silent_platter(gate_msg, level="attention", title=gate_title)
                 await self._sync_task_status_platter()
             return {
                 "handled": True,
                 "action": "paused_gate",
-                "outcome": "paused",
+                "outcome": susp_state,
                 "summary": gate_msg,
                 "text": gate_msg,
             }
@@ -2566,6 +2656,11 @@ class VoiceCall:
 
     async def _pause_active_work_on_hangup(self, *, origin: str = "ui", caller: str | None = None) -> str:
         """Pause an active unfinished turn on this call's session when hangup stops listening."""
+        susp_state = self._active_suspension_state()
+        if susp_state == "paused":
+            return "paused"
+        if susp_state == "pausing":
+            return "requested"
         return await self._pause_active_work(command_id=None, origin=origin, caller=caller)
 
     async def _resume_paused_work(self, *, command_id: str, origin: str = "ui") -> tuple[str, str]:
@@ -2621,11 +2716,86 @@ class VoiceCall:
         return "unknown", "Resume could not be confirmed."
 
     @staticmethod
-    def _is_stop_settled(session: dict[str, Any] | None) -> bool:
+    def _is_stop_settled(
+        session: dict[str, Any] | None,
+        *,
+        min_rev: int | None = None,
+        command_id: str | None = None,
+    ) -> bool:
         if not isinstance(session, dict):
             return False
         st = str(session.get("status") or "").strip().lower()
-        return st in {"stopped", "interrupted", "idle"} and active_pause_marker(session) is None
+        if st not in {"stopped", "interrupted", "idle"} or active_pause_marker(session) is not None:
+            return False
+        if min_rev is not None:
+            cur_rev = session.get("interruptionRevision", 0)
+            if type(cur_rev) is not int or cur_rev < min_rev:
+                return False
+        if command_id is not None:
+            last_int = session.get("lastInterruption")
+            if isinstance(last_int, dict) and last_int.get("commandId") is not None:
+                if last_int.get("commandId") != command_id:
+                    return False
+        return True
+
+    async def _wait_for_stop_settlement(
+        self,
+        queue: Any,
+        *,
+        pre_rev: int,
+        stop_rev: int,
+        command_id: str,
+        timeout: float,
+    ) -> tuple[str, str]:
+        """Wait for conversation.stop to settle by inspecting LIVE session state only."""
+        bumped = stop_rev > pre_rev
+
+        def _check_live() -> tuple[str, str] | None:
+            live = self._current_session()
+            if not isinstance(live, dict):
+                return None
+            last_int = live.get("lastInterruption")
+            if isinstance(last_int, dict) and last_int.get("commandId") is not None:
+                if last_int.get("commandId") != command_id:
+                    return "superseded", "New input or another interruption superseded stop."
+            cur_rev = live.get("interruptionRevision", 0)
+            if type(cur_rev) is int and bumped and cur_rev > stop_rev:
+                return "superseded", "New input or another interruption superseded stop."
+            cur_status = str(live.get("status") or "").strip().lower()
+            if cur_status == "error":
+                return "failed", "Stop could not be confirmed."
+            if cur_status in {"working", "running", "starting"}:
+                return "superseded", "Task state changed before stop settled."
+            if self._is_stop_settled(live, min_rev=stop_rev, command_id=command_id):
+                return "stopped", "Task stopped."
+            return None
+
+        checked = _check_live()
+        if checked is not None:
+            return checked
+
+        if queue is not None and timeout > 0:
+            deadline = time.monotonic() + timeout
+            while not self.closed and not self.closing:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    # Use subscription events strictly as wake-ups; always verify live session state.
+                    await asyncio.wait_for(queue.get(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    break
+                checked = _check_live()
+                if checked is not None:
+                    return checked
+
+        checked = _check_live()
+        if checked is not None:
+            return checked
+        live = self._current_session()
+        if isinstance(live, dict) and str(live.get("status") or "").strip().lower() == "stopping":
+            return "stopping", "Stop requested — still stopping."
+        return "unknown", "Stop could not be confirmed."
 
     async def _cancel_active_or_paused_work(
         self,
@@ -2637,6 +2807,8 @@ class VoiceCall:
         """Cancel active reflexes and stop active or paused work via fenced conversation.stop."""
         effective_timeout = _STOP_SETTLE_TIMEOUT_SECONDS if wait_timeout is None else wait_timeout
         session_before = self._current_session()
+        pre_rev_raw = session_before.get("interruptionRevision", 0) if isinstance(session_before, dict) else 0
+        pre_rev = pre_rev_raw if type(pre_rev_raw) is int and pre_rev_raw >= 0 else 0
         stop_args: dict[str, Any] = {"sessionId": self.session_id} if self.session_id else {}
         if isinstance(session_before, dict):
             from .message_delivery import execution_boundary
@@ -2706,37 +2878,17 @@ class VoiceCall:
             if state_val == "unknown":
                 return "unknown", "Stop could not be confirmed."
 
-            if self._is_stop_settled(self._current_session()):
-                return "stopped", "Task stopped."
-
-            if queue is not None and effective_timeout > 0:
-                deadline = time.monotonic() + effective_timeout
-                while not self.closed and not self.closing:
-                    current = self._current_session()
-                    if self._is_stop_settled(current):
-                        return "stopped", "Task stopped."
-                    cur_status = str(current.get("status") or "").strip().lower() if isinstance(current, dict) else ""
-                    if cur_status == "error":
-                        return "failed", "Stop could not be confirmed."
-                    if cur_status in {"working", "running", "starting"}:
-                        return "superseded", "Task state changed before stop settled."
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    try:
-                        snap = await asyncio.wait_for(queue.get(), timeout=remaining)
-                    except asyncio.TimeoutError:
-                        break
-                    snap_session = self._current_session(snap) if isinstance(snap, dict) else None
-                    if self._is_stop_settled(snap_session) or self._is_stop_settled(self._current_session()):
-                        return "stopped", "Task stopped."
-
-            current = self._current_session()
-            if self._is_stop_settled(current):
-                return "stopped", "Task stopped."
-            if isinstance(current, dict) and str(current.get("status") or "").strip().lower() == "stopping":
-                return "stopping", "Stop requested — still stopping."
-            return "unknown", "Stop could not be confirmed."
+            post_session = self._current_session()
+            post_rev_raw = post_session.get("interruptionRevision", pre_rev) if isinstance(post_session, dict) else pre_rev
+            post_rev = post_rev_raw if type(post_rev_raw) is int and post_rev_raw >= 0 else pre_rev
+            stop_rev = post_rev if post_rev > pre_rev else pre_rev
+            return await self._wait_for_stop_settlement(
+                queue,
+                pre_rev=pre_rev,
+                stop_rev=stop_rev,
+                command_id=command_id,
+                timeout=effective_timeout,
+            )
         finally:
             if queue is not None:
                 try:
@@ -2826,7 +2978,7 @@ class VoiceCall:
                     if pause_status == "paused" or self._is_session_paused():
                         await self._sync_task_status_platter(
                             force=True,
-                            paused_text="Task paused — reconnect voice or click Resume to continue",
+                            paused_text="Task paused — reconnect voice and say 'resume' to continue, or cancel to discard",
                             force_paused=True,
                         )
                     else:
