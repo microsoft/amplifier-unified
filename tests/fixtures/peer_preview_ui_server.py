@@ -40,7 +40,7 @@ async def main():
     renderer_validations = []
     spawn = asyncio.create_subprocess_exec
     async def query_only(*args, **kwargs):
-        if args[:3] == (sys.executable, '-m', 'amplifier_web.shell_query_worker') or args[:4] == (sys.executable, '-s', '-m', 'amplifier_web.shell_query_worker') or args[:5] == (sys.executable, '-B', '-s', '-m', 'amplifier_web.shell_query_worker'):
+        if args[:5] == (sys.executable, '-B', '-s', '-m', 'amplifier_web.shell_query_worker'):
             return await spawn(*args, **kwargs)
         # The synthetic editor uses the same isolated native-renderer validator
         # as production. This is not a source-chat worker or provider execution.

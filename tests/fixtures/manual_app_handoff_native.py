@@ -385,9 +385,9 @@ async def exercise(root, wheel, report):
         report['dependencyCount'] = len(binding['graph'])
         passed('actualWheelRecordAndPinnedPayload')
         report['stage'] = 'isolated-probes'
-        output = await app_updates.process(target[2], '-I', '-c', app_updates.PROBE, *binding['extras'], timeout=30)
+        output = await app_updates.process(target[2], '-B', '-I', '-c', app_updates.PROBE, *binding['extras'], timeout=30)
         assert probe_record(output)['ok']
-        await app_updates.process(target[2], '-I', '-c', DEPENDENCY_PROBE, *binding['extras'], timeout=30)
+        await app_updates.process(target[2], '-B', '-I', '-c', DEPENDENCY_PROBE, *binding['extras'], timeout=30)
         passed('actualIsolatedAppAndDependencyProbes')
         assert await handoff._health(manager, binding)
         passed('actualPinnedListener')

@@ -859,7 +859,7 @@ async def setup_incus(base, selected, owned, record, step):
     await settled_thread(command, [uv, 'venv', '--python', sys.executable, str(venv)], timeout=120)
     python = venv / 'bin/python'
     await settled_thread(command, [uv, 'pip', 'install', '--python', str(python), 'git+' + LEGACY_REPOSITORY + '@' + LEGACY_COMMIT], timeout=600)
-    package = json.loads(await settled_thread(command, [str(python), '-I', '-c', 'import importlib.util,importlib.metadata,json; print(json.dumps({"directory":next(iter(importlib.util.find_spec("amplifier_bundle_digital_twin_universe").submodule_search_locations)),"version":importlib.metadata.version("amplifier-bundle-digital-twin-universe")}))']))
+    package = json.loads(await settled_thread(command, [str(python), '-B', '-I', '-c', 'import importlib.util,importlib.metadata,json; print(json.dumps({"directory":next(iter(importlib.util.find_spec("amplifier_bundle_digital_twin_universe").submodule_search_locations)),"version":importlib.metadata.version("amplifier-bundle-digital-twin-universe")}))']))
     if package.get('version') != CURRENT_QUALIFIED_VERSION or package_digest(package['directory']) != QUALIFIED_PACKAGES[CURRENT_QUALIFIED_VERSION]:
         raise ValueError('The installed Incus adapter did not match the approved package bytes.')
     client, admission = owned / 'client', owned / 'admission'
