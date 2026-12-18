@@ -36,6 +36,23 @@ PLATFORM_SMART_TOOLS = {
         "internalRole": "platform-builder",
     },
 }
+
+
+def _venv_python(install_dir: Path, *, is_windows: bool | None = None) -> Path:
+    win = (os.name == "nt") if is_windows is None else is_windows
+    if win:
+        return install_dir / "venv" / "Scripts" / "python.exe"
+    return install_dir / "venv" / "bin" / "python"
+
+
+def _venv_interpreter() -> str:
+    """Return the host Python executable suitable for creating Smart Tool venvs."""
+    exe = Path(sys.executable)
+    if os.name == "nt" and exe.name.lower() == "pythonw.exe":
+        console_exe = exe.with_name("python.exe")
+        if console_exe.is_file():
+            return str(console_exe)
+    return sys.executable
 APP_MIME = "text/html;profile=mcp-app"
 MAX_RESULT_BYTES = 2_000_000
 MAX_HTML_BYTES = 2_000_000
@@ -795,8 +812,9 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
                     identity_parts.append('managed-runner-qualification-v1')
                 identity = hashlib.sha256(json.dumps(identity_parts).encode()).hexdigest()[:24]
                 install_dir = self.root / "installs" / identity
+                python = _venv_python(install_dir)
                 previous = next((row for row in self.state["installations"] if row["id"] == identity), None)
-                if previous and (install_dir / "venv" / "bin" / "python").exists():
+                if previous and python.exists():
                     return copy.deepcopy(previous)
                 if install_dir.exists():
                     from .task_environments import remove_installation
@@ -804,15 +822,24 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
                 install_dir.mkdir(parents=True, mode=0o700)
                 source = install_dir / "source"
                 shutil.move(str(checkout), source)
-                python = install_dir / "venv" / "bin" / "python"
-                uv = shutil.which("uv")
-                if not uv:
-                    raise ValueError("uv is required to install Smart Tools.")
+                from .host_dependencies import MissingHostDependency, require_uv
+
+                try:
+                    uv = require_uv()
+                except MissingHostDependency as exc:
+                    raise ValueError(str(exc)) from exc
                 environment = _install_environment()
                 if args.get('_runner_qualification') is True:
                     environment['UV_LINK_MODE'] = 'copy'
-                interpreter = ["--python", sys.executable] if args.get('_runner_qualification') is True else []
-                await self._run([uv, "venv", *interpreter, str(install_dir / "venv")], timeout=120, env=environment)
+                venv_path = str(install_dir / "venv")
+                if args.get('_runner_qualification') is True:
+                    await self._run([uv, "venv", "--python", _venv_interpreter(), venv_path], timeout=120, env=environment)
+                else:
+                    version_spec = f"{sys.version_info.major}.{sys.version_info.minor}"
+                    try:
+                        await self._run([uv, "venv", "--python", version_spec, venv_path], timeout=120, env=environment)
+                    except ValueError:
+                        await self._run([uv, "venv", "--python", _venv_interpreter(), venv_path], timeout=120, env=environment)
                 package = str(_inside(source, info["path"])) + ("[" + ",".join(extras) + "]" if extras else "")
                 await self._run([uv, "pip", "install", "--python", str(python), package], timeout=600, env=environment)
                 row = {**info, "id": identity, "status": "installed", "extras": extras, "installedAt": time.time(), "binDir": str(python.parent), "python": str(python), "sourceDir": str(_inside(source, info["path"])), "cliReady": bool(info.get("descriptor", {}).get("cli_argv")), "nextStep": "Register the tool's documented MCP executable from this bin folder. Installation does not start a server or configure model credentials."}

@@ -38,7 +38,7 @@ class _Service:
         self.db.commit()
 
 
-def _make_fake_install(manager: SmartToolsManager, tmp_path: Path, name: str, repo: str, cli_name: str):
+def _make_fake_install(manager: SmartToolsManager, tmp_path: Path, name: str, repo: str, cli_name: str, *, extras=()):
     identity = f"{name}-id".encode().hex()[:24].ljust(24, "a")
     install_dir = manager.root / "installs" / identity
     bin_dir = install_dir / "venv" / "bin"
@@ -55,7 +55,7 @@ def _make_fake_install(manager: SmartToolsManager, tmp_path: Path, name: str, re
         "path": ".",
         "commit": "1" * 40,
         "status": "installed",
-        "extras": [],
+        "extras": list(extras),
         "binDir": str(bin_dir),
         "python": str(python),
         "sourceDir": str(install_dir / "source"),
@@ -82,6 +82,7 @@ async def test_smart_tools_ensure_platform_tool_installs_once_and_reuses(tmp_pat
                 "reality-check",
                 args["repository"],
                 "reality-check",
+                extras=args.get("extras", ()),
             )
             await manager._change(lambda state: state.update(installations=[*state["installations"], row]))
             return row
@@ -91,9 +92,11 @@ async def test_smart_tools_ensure_platform_tool_installs_once_and_reuses(tmp_pat
         first = await manager.command("smartTools.ensure", {"tool": "reality-check"}, "cmd-1", origin="agent")
         assert first["alreadyInstalled"] is False
         assert first["installation"]["internalRole"] == "platform-verifier"
+        assert first["installation"]["extras"] == []
         assert first["cliPath"].endswith("/reality-check")
         assert len(install_calls) == 1
         assert install_calls[0]["repository"] == PLATFORM_SMART_TOOLS["reality-check"]["repository"]
+        assert install_calls[0]["extras"] == []
 
         second = await manager.command("smartTools.ensure", {"tool": "reality-check"}, "cmd-2", origin="agent")
         assert second["alreadyInstalled"] is True
@@ -620,7 +623,14 @@ async def test_smart_tools_ensure_honors_explicit_ref_and_coalesces_concurrent_c
                 await release.wait()
             ref = args.get("ref", "main")
             commit = ("2" * 40) if ref.startswith("2222") else ("3" * 40) if ref == "v2.0.0" else ("1" * 40)
-            row = _make_fake_install(manager, tmp_path, "reality-check", args["repository"], "reality-check")
+            row = _make_fake_install(
+                manager,
+                tmp_path,
+                "reality-check",
+                args["repository"],
+                "reality-check",
+                extras=args.get("extras", ()),
+            )
             row["id"] = f"{len(install_calls):024x}"
             row["ref"] = ref
             row["commit"] = commit
@@ -731,7 +741,14 @@ async def test_smart_tools_ensure_coalesces_mixed_ref_and_matches_hex_named_ref(
                 entered.set()
                 await release.wait()
             ref = args.get("ref", "main")
-            row = _make_fake_install(manager, tmp_path, "reality-check", args["repository"], "reality-check")
+            row = _make_fake_install(
+                manager,
+                tmp_path,
+                "reality-check",
+                args["repository"],
+                "reality-check",
+                extras=args.get("extras", ()),
+            )
             row["id"] = f"{len(install_calls):024x}"
             row["ref"] = ref
             row["commit"] = "9" * 40
@@ -758,3 +775,167 @@ async def test_smart_tools_ensure_coalesces_mixed_ref_and_matches_hex_named_ref(
         assert len(install_calls) == 2
     finally:
         await manager.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX private files")
+@pytest.mark.asyncio
+async def test_default_bootstrap_sandbox_enables_with_unmocked_validate_configuration(tmp_path, monkeypatch):
+    """Regression: real sandbox.validate_configuration() returns 'configured', not 'ready'."""
+    svc = _Service(tmp_path)
+    svc.smart_tools = SmartToolsManager(svc)
+    try:
+        state_root = tmp_path / "sb-real-root"
+        state_root.mkdir(mode=0o700)
+        monkeypatch.setattr(owner, "SUPPORTED_HOST", False)
+        monkeypatch.setattr(
+            sandbox,
+            "check_setup",
+            lambda: {
+                "stateRoot": str(state_root),
+                "choices": [
+                    {
+                        "id": "ubuntu-2404",
+                        "label": "Ubuntu 24.04",
+                        "available": True,
+                        "baselineId": "ubuntu",
+                        "baselineRevision": 1,
+                    }
+                ],
+            },
+        )
+        # Do NOT monkeypatch sandbox.installed_package or sandbox.validate_configuration — exercise the real path!
+        res = await bootstrap.ensure_default_test_environments(svc)
+        assert res["sandbox"] is True
+        saved = setup.read_json(tmp_path / "test-environments.json")
+        assert saved["enabled"] is True
+        assert saved["backend"] == "sandbox"
+        assert saved["sandbox"]["baselineId"] == "ubuntu"
+        # Confirm real validate_configuration accepts the persisted config as 'configured'
+        normalized, status, _ = sandbox.validate_configuration(svc, saved)
+        assert status == "configured"
+        assert normalized["sandbox"]["stateRoot"] == str(state_root)
+    finally:
+        await svc.smart_tools.close()
+
+
+@pytest.mark.asyncio
+async def test_smart_tools_install_real_offline_fixture_uses_host_python_and_cross_platform_paths(tmp_path, monkeypatch):
+    """Unmocked regression: real local git + real uv venv/pip install pins host Python (>=3.13) and runs installed CLI."""
+    import subprocess
+    import sys
+    from pathlib import PureWindowsPath
+    from amplifier_web import host_dependencies, smart_tools as st_mod
+
+    # 1. Cross-platform venv python path helper
+    assert st_mod._venv_python(PureWindowsPath(r"C:\inst"), is_windows=True) == PureWindowsPath(r"C:\inst\venv\Scripts\python.exe")
+    assert st_mod._venv_python(Path("/tmp/inst"), is_windows=False) == Path("/tmp/inst/venv/bin/python")
+
+    # 2. Build a real local git Smart Tool repository with an in-tree PEP 517 backend (zero network / PyPI)
+    repo_dir = tmp_path / "demo-smart-tool-repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").write_text(
+        '[build-system]\n'
+        'requires = []\n'
+        'build-backend = "_build"\n'
+        'backend-path = ["."]\n\n'
+        '[project]\n'
+        'name = "demo-tool"\n'
+        'version = "0.1.0"\n'
+        'requires-python = ">=3.12"\n',
+        encoding="utf-8",
+    )
+    (repo_dir / "_build.py").write_text(
+        'import base64, hashlib, zipfile\n'
+        'from pathlib import Path\n\n'
+        'def _record(files):\n'
+        '    rows = []\n'
+        '    for name, data in files:\n'
+        '        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()\n'
+        '        rows.append(f"{name},sha256={digest},{len(data)}")\n'
+        '    rows.append("demo_tool-0.1.0.dist-info/RECORD,,")\n'
+        '    return ("\\n".join(rows) + "\\n").encode()\n\n'
+        'def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):\n'
+        '    whl = "demo_tool-0.1.0-py3-none-any.whl"\n'
+        '    files = [\n'
+        '        ("demo_tool/__init__.py", b"import sys\\ndef main(): print(f\\\"ok:{sys.version_info[0]}.{sys.version_info[1]}\\\")\\n"),\n'
+        '        ("demo_tool-0.1.0.dist-info/METADATA", b"Metadata-Version: 2.1\\nName: demo-tool\\nVersion: 0.1.0\\nRequires-Python: >=3.12\\n"),\n'
+        '        ("demo_tool-0.1.0.dist-info/WHEEL", b"Wheel-Version: 1.0\\nGenerator: in-tree\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n"),\n'
+        '        ("demo_tool-0.1.0.dist-info/entry_points.txt", b"[console_scripts]\\ndemo-tool = demo_tool:main\\n"),\n'
+        '    ]\n'
+        '    with zipfile.ZipFile(Path(wheel_directory) / whl, "w") as zf:\n'
+        '        for name, data in files:\n'
+        '            zf.writestr(name, data)\n'
+        '        zf.writestr("demo_tool-0.1.0.dist-info/RECORD", _record(files))\n'
+        '    return whl\n',
+        encoding="utf-8",
+    )
+    (repo_dir / "SMART_TOOL.md").write_text(
+        '---\nsmart_tool_format: 1\nname: demo-tool\nversion: "0.1.0"\ndescription: Offline fixture Smart Tool\n---\n# Demo\n',
+        encoding="utf-8",
+    )
+    (repo_dir / "smart-tool.json").write_text(
+        '{"name":"demo-tool","manifest":"SMART_TOOL.md","cli_argv":["demo-tool"]}',
+        encoding="utf-8",
+    )
+    env_git = {**os.environ, "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@example.com"}
+    subprocess.run(["git", "init", "-b", "main", str(repo_dir)], check=True, env=env_git, capture_output=True)
+    subprocess.run(["git", "-C", str(repo_dir), "add", "."], check=True, env=env_git, capture_output=True)
+    subprocess.run(["git", "-C", str(repo_dir), "commit", "-m", "fixture"], check=True, env=env_git, capture_output=True)
+
+    # Allow local file:// URL for this offline fixture only (real _run, real git, real uv!)
+    monkeypatch.setattr(st_mod, "_repository", lambda url: url)
+    monkeypatch.setattr(st_mod, "_canonical_repository", lambda url: url)
+    # Confirm host_dependencies.require_uv() resolves real uv
+    assert host_dependencies.require_uv()
+
+    manager = SmartToolsManager(_Service(tmp_path / "app-data"))
+    try:
+        row = await manager.install({"repository": repo_dir.as_uri(), "ref": "main", "path": ".", "extras": []})
+        assert row["status"] == "installed"
+        cli = manager._cli_path(row)
+        assert cli and Path(cli).is_file()
+        run = subprocess.run([cli], check=True, capture_output=True, text=True)
+        assert run.stdout.strip() == f"ok:{sys.version_info[0]}.{sys.version_info[1]}"
+        # Second install reuses the existing venv without rebuilding
+        again = await manager.install({"repository": repo_dir.as_uri(), "ref": "main", "path": ".", "extras": []})
+        assert again["id"] == row["id"]
+    finally:
+        await manager.close()
+
+
+def test_bootstrap_skips_macos_clt_git_stub(monkeypatch):
+    """Regression: on stock macOS without CLT, /usr/bin/git must not be invoked by background bootstrap."""
+    monkeypatch.setattr(bootstrap.sys, "platform", "darwin")
+    monkeypatch.setattr(bootstrap.shutil, "which", lambda cmd: "/usr/bin/git" if cmd == "git" else "/opt/bin/uv")
+    monkeypatch.setattr(bootstrap.os.path, "realpath", lambda p: "/usr/bin/git" if p == "/usr/bin/git" else p)
+
+    class _Fail:
+        returncode = 2
+
+    monkeypatch.setattr(bootstrap.subprocess, "run", lambda *a, **kw: _Fail())
+    assert bootstrap._has_usable_git() is False
+    assert bootstrap._has_uv_and_git() is False
+
+
+def test_settings_navigation_includes_parent_breadcrumbs_and_preserves_top_category():
+    """Regression: pages with parent='advanced' include 'Advanced', inherit top ancestor category, and keep AI connections."""
+    from amplifier_web import settings_navigation
+
+    settings_navigation._load_catalog.cache_clear()
+    cat = settings_navigation.settings_catalog()
+    by_id = {row["id"]: row for row in cat["entries"]}
+    assert by_id["testing"]["breadcrumbs"] == ["Settings", "Connected apps", "Advanced", "Environments"]
+    assert by_id["ai-connections"]["breadcrumbs"] == ["Settings", "AI connections", "AI connections"]
+    assert by_id["automation"]["breadcrumbs"][:3] == ["Settings", "Connected apps", "Advanced"]
+    assert by_id["install-app"]["breadcrumbs"][:3] == ["Settings", "Connected apps", "Advanced"]
+    sandbox_ctrl = next((row for row in cat["entries"] if row["pageId"] == "testing" and row["label"] == "Sandbox"), None)
+    assert sandbox_ctrl is not None
+    assert sandbox_ctrl["breadcrumbs"] == [
+        "Settings",
+        "Connected apps",
+        "Advanced",
+        "Environments",
+        "Development environments",
+        "Sandbox",
+    ]
+    assert settings_navigation.resolve_breadcrumb("testing") == "Settings \u2192 Connected apps \u2192 Advanced \u2192 Environments"
