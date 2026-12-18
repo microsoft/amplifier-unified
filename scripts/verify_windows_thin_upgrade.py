@@ -207,8 +207,8 @@ def _disable_prior_auto_updates(root: Path) -> dict:
             "-c",
             (
                 "import json, sys; from pathlib import Path; "
-                "from amplifier_web.service import Service; "
-                "svc = Service(Path(sys.argv[1])); "
+                "from amplifier_web.service import AppService; "
+                "svc = AppService(Path(sys.argv[1])); "
                 "svc.state['settings'].setdefault('updates', {}).update({'autoCheck': False, 'autoInstall': False}); "
                 "svc._save(); "
                 "svc.db.close(); "
