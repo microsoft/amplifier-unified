@@ -972,3 +972,31 @@ def test_tail_edit_preserves_multiset_same_text_entries_and_rejects_noncanonical
     assert 'unvalidated-payload' not in json.dumps(bad_prepared['context'])
     refs = [r for r in bad_prepared['context'] if (r.get('metadata') or {}).get('amplifier_visible_reference')]
     assert refs == [first_ref]
+
+    # 3. Duplicate JSON keys smuggling removed text inside a headed wrapper must
+    #    be rejected by canonical serialization verification and rebuilt cleanly.
+    dup_key_ref = {
+        'role': 'user',
+        'content': _VISIBLE_REFERENCE_HEADER
+        + '[{"role":"user","text":"removed future submission","text":"again","via":"chat"}]',
+        'metadata': {'amplifier_visible_reference': True},
+    }
+    dup_rows = [rows[0], rows[1], dup_key_ref, rows[3], rows[4], rows[5]]
+    store.save('dupkey-source', dup_rows, {'bundle': 'anchors'}, preserve_system=True)
+    dup_item = {**item, 'id': 'dupkey-source', 'runtimeSessionId': 'dupkey-source', 'nativeIdentity': 'dupkey-source'}
+    dup_item['nativeRevision'] = revision(dup_item)
+    dup_item['messages'] = [
+        display_message(dup_rows[0], 0, dup_item),
+        display_message(dup_rows[1], 1, dup_item),
+        first_ui,
+        display_message(dup_rows[3], 3, dup_item),
+        display_message(dup_rows[4], 4, dup_item),
+        display_message(dup_rows[5], 5, dup_item),
+    ]
+    dup_prepared = fork_session(
+        tmp_path, dup_item, 'dupkey-source',
+        before_message_id=dup_item['messages'][5]['id'],
+        prepare_only=True,
+    )
+    assert 'removed future submission' not in json.dumps(dup_prepared['context'])
+    assert dup_prepared['context'][-1] == first_ref

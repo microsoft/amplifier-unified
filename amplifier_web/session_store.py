@@ -174,6 +174,10 @@ def _parse_visible_reference_entries(row):
                        and set(item.keys()).issubset({'role', 'text', 'via', 'attachments'})
                        for item in entries)):
         return None
+    # Require exact canonical serialization equality so duplicate JSON keys or
+    # non-canonical text cannot smuggle removed content past json.loads().
+    if content != _VISIBLE_REFERENCE_HEADER + json.dumps(entries, ensure_ascii=False):
+        return None
     return entries
 
 
