@@ -648,6 +648,8 @@ def fork_session(home, source, target_id, *, turn=None, after_message_id=None, b
         messages = [row for _, row in retained]
     # Carry only host configuration, not job ownership or child session files.
     copied = {}
+    config_override = source_dir / "configuration.json"
+    has_explicit_configuration = config_override.exists() or config_override.is_symlink()
     for name in ("configuration.json","control-state.json"):
         path = source_dir / name
         if path.is_file() and not (bundle and name == "configuration.json"):
@@ -668,11 +670,36 @@ def fork_session(home, source, target_id, *, turn=None, after_message_id=None, b
     effective = source_dir / "effective-configuration.json"
     if effective.is_file() and not bundle:
         copied["configuration.json"] = effective.read_text()
+    configuration_fallback = False
+    if "configuration.json" in copied:
+        from .host.components import can_fallback_garbage_collected_packaged_plan, portable_module_sources
+        normalized = portable_module_sources(json.loads(copied["configuration.json"]), home)
+        if not has_explicit_configuration and can_fallback_garbage_collected_packaged_plan(normalized, home):
+            copied.pop("configuration.json", None)
+            if "control-state.json" in copied:
+                control_data = json.loads(copied["control-state.json"])
+                if isinstance(control_data, dict) and "configurationCheckpoint" in control_data:
+                    control_data["configurationCheckpoint"] = None
+                    copied["control-state.json"] = json.dumps(control_data, indent=2)
+            metadata["preserve_system"] = False
+            if not prepare_only:
+                retained = [(index, row) for index, row in enumerate(messages) if row.get('role') not in {'system', 'developer'}]
+                remap = {old: new for new, (old, _) in enumerate(retained)}
+                for row in visible:
+                    if type(row.get('nativeIndex')) is int:
+                        old = row.pop('nativeIndex')
+                        if old in remap:
+                            row['nativeIndex'] = remap[old]
+                index_map = {original: remap[index] for original, index in index_map.items() if index in remap}
+                messages = [row for _, row in retained]
+            configuration_fallback = True
+        else:
+            copied["configuration.json"] = json.dumps(normalized, indent=2)
     # A full, unchanged fork may retain derived context, never the source's
     # execution transaction or uncertain provider/install ownership. Context
     # still validates identity/configuration on the target's first request.
-    if (not bundle and not recovery and cut == len(visible) and before_turn is None
-            and _source_digest(messages) == full_context_digest):
+    if (not bundle and not recovery and not configuration_fallback and cut == len(visible)
+            and before_turn is None and _source_digest(messages) == full_context_digest):
         path = source_dir / "context-checkpoint.json"
         journal = source_dir / "context-recovery.json"
         try:
@@ -705,10 +732,6 @@ def fork_session(home, source, target_id, *, turn=None, after_message_id=None, b
                 copied["context-checkpoint.json"] = checkpoint_text
         except (FileNotFoundError, OSError, ValueError, TypeError, KeyError, AttributeError, ImportError):
             pass  # Originals-only is explicit in the fork result below.
-    if "configuration.json" in copied:
-        from .host.components import portable_module_sources
-        copied["configuration.json"] = json.dumps(
-            portable_module_sources(json.loads(copied["configuration.json"]), home), indent=2)
     # UI message IDs remain stable, while canonical content bindings belong to
     # the independent target and its remapped native indices.
     from .automatic_history import display_identity
@@ -733,7 +756,7 @@ def fork_session(home, source, target_id, *, turn=None, after_message_id=None, b
         # chat's files, tools, jobs, or interpreter state.
         store = SessionStore.for_app(home, target_workspace)
         metadata['working_dir'] = target_workspace
-    store.save(target_id,messages,metadata,preserve_system=not bool(bundle or recovery))
+    store.save(target_id,messages,metadata,preserve_system=not bool(bundle or recovery or configuration_fallback))
     for name,value in copied.items():
         write_private(target_dir / name,value)
     if source.get('sharedHistoryOffset', 0) or user_offset:
@@ -751,6 +774,7 @@ def fork_session(home, source, target_id, *, turn=None, after_message_id=None, b
             "forkTranscript":{"sourceSessionId":source_id,"messageCount":len(messages),"turn":through_turn,"jobsReplayed":False},
             "forkContinuity": {"status": "checkpoint-retained" if "context-checkpoint.json" in copied else "originals-only",
                                "providerWork": False},
+            **({"configurationFallback": "current-bundle"} if configuration_fallback else {}),
             **({"selection":copy.deepcopy(source["selection"])} if source.get("selection") and not reset_model else {})}
 
     from .message_interactions import fork_annotations
