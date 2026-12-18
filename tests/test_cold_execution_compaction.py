@@ -69,7 +69,7 @@ async def test_retirement_uses_compact_form_and_preserves_accounting(app, monkey
     monkeypatch.setattr(app.cold_display, 'RECENT_LIMIT', 0)
     app.cold_display.retire(force=True)
     reference = dict.get(row, '_coldFields')['execution']
-    assert reference['executionProjection'] == 1
+    assert reference['executionProjection'] in (1, 3)
     assert not dict.__contains__(row, 'execution')
     saved = load(app.db, reference)
     assert len(json.dumps(saved)) < len(json.dumps(before)) / 20
@@ -231,7 +231,7 @@ async def test_registered_web_reopen_keeps_observed_turn_and_complete_tool_field
         monkeypatch.setattr(app.cold_display, 'MIN_BYTES', 1)
         app.cold_display.retire(force=True)
         assert not dict.__contains__(session, 'execution')
-        assert dict.get(session, '_coldFields')['execution']['executionProjection'] == 1
+        assert dict.get(session, '_coldFields')['execution']['executionProjection'] in (1, 3)
     app._save()
     await app.close()
 

@@ -202,14 +202,50 @@ class Detached:
     indexed: str
 
 
+_HEX64 = re.compile(r'[a-f0-9]{64}')
+_DETACH_BATCH = 500
+
+
 def detach(db, identity):
     """Capture an indexed read on the database owner thread, without file I/O."""
-    if not isinstance(identity, str) or not re.fullmatch('[a-f0-9]{64}', identity):
+    if not isinstance(identity, str) or not _HEX64.fullmatch(identity):
         raise ValueError('Invalid state resource.')
     row = db.execute('SELECT value FROM state_resources WHERE id=?', (identity,)).fetchone()
     if row is None:
         raise ValueError('State resource is unavailable.')
     return Detached(root(db), identity, row[0])
+
+
+def detach_many(db, identities):
+    """Batched equivalent of {i: detach(db, i) for i in identities}.
+
+    Resolves root(db) once and fetches state_resources in bounded IN(...) chunks
+    so background storage GC does not execute thousands of PRAGMA database_list
+    and single-row SELECT calls while holding app.lock / BEGIN IMMEDIATE.
+    """
+    unique = []
+    seen = set()
+    for identity in identities:
+        if not isinstance(identity, str) or not _HEX64.fullmatch(identity):
+            raise ValueError('Invalid state resource.')
+        if identity not in seen:
+            seen.add(identity)
+            unique.append(identity)
+    if not unique:
+        return {}
+    directory = root(db)
+    found = {}
+    for start in range(0, len(unique), _DETACH_BATCH):
+        chunk = unique[start:start + _DETACH_BATCH]
+        placeholders = ','.join('?' * len(chunk))
+        for key, value in db.execute(
+            f'SELECT id, value FROM state_resources WHERE id IN ({placeholders})',
+            chunk,
+        ):
+            found[key] = value
+    if len(found) != len(unique):
+        raise ValueError('State resource is unavailable.')
+    return {identity: Detached(directory, identity, found[identity]) for identity in unique}
 
 
 def read_detached(source, *, max_bytes=None):

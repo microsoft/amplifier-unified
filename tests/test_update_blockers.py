@@ -390,6 +390,7 @@ def test_update_metadata_keeps_plain_mutable_execution_semantics(path):
 
 @pytest.mark.parametrize('path', ['ready', 'held-idle', 'held-error'])
 def test_update_metadata_then_changed_save_keeps_paged_history(cold_execution, monkeypatch, path):
+    monkeypatch.setenv('AMPLIFIER_EXECUTION_STORE', 'json')
     from amplifier_web import execution_records as records, resource_files, session_projection
     from amplifier_web.cold_display import MARKER, load
     from amplifier_web.execution_preparation import ExecutionPreparation

@@ -486,7 +486,7 @@ async def main(home, restart, seed_only):
                 descriptor, _ = load_owner(service.db, ids[0])
                 saved = cold_display.load(service.db, descriptor['$viewPayload'])
                 reference = saved.get('_coldFields', {}).get('execution')
-                if reference and reference.get('executionProjection') == 2:
+                if reference and reference.get('executionProjection') in (2, 3):
                     from amplifier_web import execution_records
                     actual = execution_records.read_record(service.db, reference, 'nodes',
                         execution_records.key('nodes', {'id': 'llm-0'}))

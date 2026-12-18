@@ -259,7 +259,11 @@ async def cold_fence_task(tmp_path, monkeypatch):
         assert cold_display.load(app.db, references['messages']) == [
             {'id': 'fence-assistant', 'role': 'assistant', 'text': 'Exact saved body ' + 'm' * 20000}]
         reference_bytes = json.dumps(references, sort_keys=True).encode()
-        bodies = {resource_files.root(app.db) / (ref['$resource'] + '.json') for ref in references.values()}
+        bodies = {
+            resource_files.root(app.db) / (ref['$resource'] + '.json')
+            for ref in references.values()
+            if '$resource' in ref
+        }
         saved_bytes = {path: path.read_bytes() for path in bodies}
         touches = []
         original_touch, original_open = session.touch, Path.open

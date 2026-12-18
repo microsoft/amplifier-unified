@@ -21,21 +21,32 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 
 from . import resource_files
 
+_LOG = logging.getLogger(__name__)
 ACTIVE_WORKER_STATUSES = frozenset({'working', 'running', 'starting', 'queued', 'pending', 'stopping'})
 EXTERNALIZE_MIN_ROWS = 8
 EXTERNALIZE_MIN_BYTES = 8192
 
+# Keyed SQLite worker store is enabled by default (supported rollback floor:
+# >= 0.145.5, which supports both execution v3 and worker v1 on layout 2).
+_ENABLED_VALUES = frozenset({'', 'sqlite', '1', 'true', 'on', 'enabled'})
+_DISABLED_VALUES = frozenset({'json', '0', 'false', 'off', 'legacy', 'disabled'})
 _ENABLED_OVERRIDE: bool | None = None
 
 
 def use_sqlite_workers() -> bool:
     if _ENABLED_OVERRIDE is not None:
         return _ENABLED_OVERRIDE
-    return os.environ.get('AMPLIFIER_WORKER_STORE', '').strip().lower() == 'sqlite'
+    raw = os.environ.get('AMPLIFIER_WORKER_STORE', '').strip().lower()
+    if raw in _DISABLED_VALUES:
+        return False
+    if raw not in _ENABLED_VALUES:
+        _LOG.warning("Unrecognized AMPLIFIER_WORKER_STORE=%r; defaulting to 'sqlite'.", raw)
+    return True
 
 
 def set_enabled(value: bool | None) -> None:
