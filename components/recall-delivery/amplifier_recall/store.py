@@ -2,13 +2,13 @@
 import copy
 import hashlib
 import json
-from pathlib import Path
 import re
 import sqlite3
 import threading
 import time
 import uuid
 from contextlib import contextmanager
+from pathlib import Path
 
 
 _SIGNATURE_PREFIX = 'v2:'
@@ -174,20 +174,68 @@ class RecallStore:
                 self.db.execute('RELEASE SAVEPOINT '+name)
                 raise
 
-    def signatures(self):
+    def _consistent_read(self, reader):
+        """Run `reader()` inside one SQLite read snapshot guaranteed free of legacy `messages`."""
         with self.lock:
+            for _ in range(3):
+                self._ensure_fts_schema()
+                in_outer = self.db.in_transaction
+                if not in_outer:
+                    self.db.execute('BEGIN')
+                try:
+                    # First SELECT pins the WAL snapshot on `main`; if legacy `messages`
+                    # is absent in this snapshot, no concurrent legacy commit can become
+                    # visible to `reader()` within the same transaction.
+                    legacy = self.db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'"
+                    ).fetchone()
+                    if legacy is None:
+                        result = reader()
+                        if not in_outer:
+                            self.db.commit()
+                        return result
+                except BaseException:
+                    if not in_outer and self.db.in_transaction:
+                        self.db.rollback()
+                    raise
+                if not in_outer and self.db.in_transaction:
+                    self.db.rollback()
+            # Under continuous legacy contention, reconcile and read inside one
+            # writer-exclusive snapshot so no interleaved legacy commit can slip in.
             self._ensure_fts_schema()
-            return {sid: _decode_signature(sig) for sid, sig in self.db.execute('SELECT id,signature FROM sources')}
+            in_outer = self.db.in_transaction
+            if not in_outer:
+                self.db.execute('BEGIN IMMEDIATE')
+            try:
+                if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'").fetchone() is not None:
+                    if not in_outer and self.db.in_transaction:
+                        self.db.rollback()
+                    self._ensure_fts_schema()
+                    if not in_outer:
+                        self.db.execute('BEGIN IMMEDIATE')
+                result = reader()
+                if not in_outer:
+                    self.db.commit()
+                return result
+            except BaseException:
+                if not in_outer and self.db.in_transaction:
+                    self.db.rollback()
+                raise
+
+    def signatures(self):
+        return self._consistent_read(
+            lambda: {sid: _decode_signature(sig) for sid, sig in self.db.execute('SELECT id,signature FROM sources')}
+        )
 
     def source_count(self):
         with self.lock:
             return int(self.db.execute('SELECT COUNT(*) FROM sources').fetchone()[0])
 
     def signature(self, sid):
-        with self.lock:
-            self._ensure_fts_schema()
+        def _read():
             row = self.db.execute('SELECT signature FROM sources WHERE id=?', (sid,)).fetchone()
             return _decode_signature(row[0]) if row is not None else None
+        return self._consistent_read(_read)
 
     def replace(self, session, signature, revision, rows):
         sid = session['id']
@@ -229,18 +277,17 @@ class RecallStore:
         if not terms:
             return {'items': [], 'nextOffset': None}
         match = ' AND '.join('"'+term.replace('"', '""')+'"' for term in terms)
-        with self.lock:
-            self._ensure_fts_schema()
-        with self.lock, self.db:
+        def _run_search():
             self.db.execute('CREATE TEMP TABLE IF NOT EXISTS allowed_sources(id TEXT PRIMARY KEY)')
             self.db.execute('DELETE FROM allowed_sources')
             self.db.executemany('INSERT INTO allowed_sources VALUES (?)', ((sid,) for sid in allowed))
-            values = self.db.execute('''SELECT message_fts.session_id,message_fts.identity,message_fts.metadata,
+            return self.db.execute('''SELECT message_fts.session_id,message_fts.identity,message_fts.metadata,
               snippet(message_fts,0,'','',' … ',48),sources.value,sources.revision,bm25(message_fts)
               FROM message_fts JOIN allowed_sources ON allowed_sources.id=message_fts.session_id
               JOIN sources ON sources.id=message_fts.session_id WHERE message_fts MATCH ?
               ORDER BY bm25(message_fts),message_fts.session_id,message_fts.identity LIMIT ? OFFSET ?''',
                 (match, limit+1, offset)).fetchall()
+        values = self._consistent_read(_run_search)
         items = [{'sessionId': sid, 'messageId': identity, **json.loads(metadata), 'snippet': snippet[:1000],
             'session': json.loads(session), 'sourceRevision': json.loads(revision), 'rank': score,
             'reference': {'sessionId': sid, 'messageId': identity, 'sourceRevision': json.loads(revision)}}
@@ -248,11 +295,11 @@ class RecallStore:
         return {'items': items, 'nextOffset': offset+limit if len(values)>limit else None}
 
     def message(self, sid, identity, offset=0, limit=4000):
-        with self.lock:
-            self._ensure_fts_schema()
-            row = self.db.execute('''SELECT message_rows.text,message_rows.metadata,sources.revision
+        row = self._consistent_read(
+            lambda: self.db.execute('''SELECT message_rows.text,message_rows.metadata,sources.revision
                 FROM message_rows JOIN sources ON sources.id=message_rows.session_id
                 WHERE message_rows.session_id=? AND message_rows.identity=?''', (sid, identity)).fetchone()
+        )
         if row is None:
             raise ValueError('This indexed source is unavailable; refresh the index and search again.')
         text, metadata, revision = row
