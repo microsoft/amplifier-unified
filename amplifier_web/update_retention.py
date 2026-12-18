@@ -50,7 +50,7 @@ async def _probe_process(operation, payload, timeout):
     from .probe_process import spawn, stop
 
     proc = await spawn(
-        sys.executable, '-m', __name__, operation,
+        sys.executable, '-B', '-m', __name__, operation,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
     )

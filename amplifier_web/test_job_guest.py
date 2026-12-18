@@ -121,7 +121,7 @@ def start(payload):
     publish(root / 'admission.json', {'binding': expected, 'createdAt': time.time()})
     # Exclusive directory and fsynced admission precede process creation. A lost
     # response or crash in this gap remains unknown, even for the same request.
-    subprocess.Popen([sys.executable, '-I', '-c', 'SCRIPT='+repr(SCRIPT)+'; exec(SCRIPT)', 'supervise', json.dumps(payload)],
+    subprocess.Popen([sys.executable, '-B', '-I', '-c', 'SCRIPT='+repr(SCRIPT)+'; exec(SCRIPT)', 'supervise', json.dumps(payload)],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         close_fds=True, start_new_session=True)
     deadline = time.monotonic() + 2

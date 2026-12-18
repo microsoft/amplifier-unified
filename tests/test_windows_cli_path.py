@@ -366,6 +366,8 @@ def legacy_commands(model):
     for old, current in commands.LEGACY_NAMES.items():
         (folder / current).rename(folder / old)
     helper = commands.DISPATCH.replace(
+        "'-B', '-I', '-c'", "'-I', '-c'"
+    ).replace(
         "executable = prefix / 'Scripts/amplifier.exe'\n"
         "if not executable.is_file():\n"
         "    # A retained bootstrap or generation keeps its original installed command.\n"

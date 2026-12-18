@@ -91,7 +91,7 @@ class WorkWindows:
         if self.projector is None:
             from .history_projection_process import ProcessProjector
             self.projector = ProcessProjector(self.service.data_dir,
-                _command=(sys.executable, '-s', '-m', 'amplifier_web.event_window_worker'),
+                _command=(sys.executable, '-B', '-s', '-m', 'amplifier_web.event_window_worker'),
                 _input_limit=64 * 1024, _output_limit=4 * 1024 * 1024,
                 _spool_limit=20 * 1024 * 1024, _max_jobs=MAX_JOBS, _timeout=20)
         return self.projector

@@ -739,7 +739,7 @@ async def _stage(manager, *, selected=None, extras):
             delivery=selected['hostApp']['delivery'] if selected else None)
     await manager.diagnostics.run('candidate-install',process,uv,'tool','install','--force',*resolution_args,install_requirement(revision,extras,artifact),env=env,timeout=900)
     python=folder/'tools/amplifier-unified'/('Scripts/python.exe' if os.name=='nt' else 'bin/python')
-    output=await manager.diagnostics.run('candidate-probe',process,python,'-I','-c',PROBE,*extras,timeout=30)
+    output=await manager.diagnostics.run('candidate-probe',process,python,'-B','-I','-c',PROBE,*extras,timeout=30)
     installed=verified_version(manager,output,release['latest'],'candidate-version')
     graph=await manager.diagnostics.run('candidate-components',components.read_graph,process,python,
         **({'artifact': artifact} if artifact is not None else {}))
@@ -752,7 +752,7 @@ async def _stage(manager, *, selected=None, extras):
         from .app_features import require_preserved_components
         require_preserved_components(graph, host_graph)
         from .app_feature_probe import DEPENDENCY_PROBE
-        await manager.diagnostics.run('candidate-dependencies',process,python,'-I','-c',DEPENDENCY_PROBE,*extras,timeout=30)
+        await manager.diagnostics.run('candidate-dependencies',process,python,'-B','-I','-c',DEPENDENCY_PROBE,*extras,timeout=30)
     manager.diagnostics.sync('candidate-components-record',write_private,folder/'components.txt',components.requirements(graph))
     artifact_proof = {}
     if artifact is not None:
@@ -1361,7 +1361,7 @@ with open(logpath,'a') as log:
 ''')
     from .host.config import worker_environment
     try:
-        await manager.diagnostics.run('restart-helper',asyncio.create_subprocess_exec,str(helper_python),str(helper),str(os.getpid()),json.dumps(options),str(manager.directory/'restart.log'),start_new_session=True,stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.DEVNULL,env=worker_environment())
+        await manager.diagnostics.run('restart-helper',asyncio.create_subprocess_exec,str(helper_python),'-B',str(helper),str(os.getpid()),json.dumps(options),str(manager.directory/'restart.log'),start_new_session=True,stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.DEVNULL,env=worker_environment())
     except (OSError,ValueError):
         await manager.publish(phase='activating',error='The update installed, but its restart helper could not start. Restart Amplifier from the terminal.',
                               detail='Waiting for a healthy restarted host. New work remains paused.')

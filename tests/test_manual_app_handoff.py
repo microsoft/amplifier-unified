@@ -432,8 +432,8 @@ def native_observations(manager, monkeypatch, tmp_path):
         calls.append(('official-wheel', version, revision))
         return {'url': artifacts.SOURCE + '/releases/download/v' + version + '/' + artifacts.filename(version),
                 'sha256': 'f' * 64, 'path': str(folder / artifacts.filename(version))}
-    async def process(python, isolated, code_arg, script, *args, **kwargs):
-        assert isolated == '-I' and code_arg == '-c'
+    async def process(python, no_bytecode, isolated, code_arg, script, *args, **kwargs):
+        assert no_bytecode == '-B' and isolated == '-I' and code_arg == '-c'
         calls.append('probe' if script == app_updates.PROBE else 'dependencies')
         return 'AMPLIFIER_UPDATE_PROBE=' + json.dumps({'ok': True, 'isolated': True,
                 'stage': 'complete', 'version': binding['version']})
@@ -503,7 +503,7 @@ async def test_failed_or_mutated_current_proof_remains_failure(manager, native_o
     original_process, original_health = app_updates.process, handoff._health
     if boundary in {'probe', 'dependencies'}:
         async def failing(*args, **kwargs):
-            is_probe = args[3] == app_updates.PROBE
+            is_probe = args[4] == app_updates.PROBE
             if is_probe == (boundary == 'probe'):
                 raise ValueError('fixture failed')
             return await original_process(*args, **kwargs)

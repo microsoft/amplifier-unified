@@ -117,7 +117,7 @@ class ProcessProjector:
                  _input_limit=INPUT_LIMIT, _output_limit=OUTPUT_LIMIT,
                  _spool_limit=256 * 1024 * 1024, _max_jobs=8):
         self.cache_home = Path(cache_home)
-        self._command = tuple(_command) if _command else (sys.executable, '-s', '-m',
+        self._command = tuple(_command) if _command else (sys.executable, '-B', '-s', '-m',
             'amplifier_web.history_projection_worker')
         self._timeout, self._close_timeout = _timeout, _close_timeout
         self._input_limit, self._output_limit = _input_limit, _output_limit
