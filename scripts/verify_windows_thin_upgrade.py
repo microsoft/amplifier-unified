@@ -266,6 +266,39 @@ def _collect_temp_failures(root: Path) -> dict[str, str]:
     }
 
 
+def _collect_failure_diagnostics(root: Path, install_receipt: Path, setup_log: Path) -> dict:
+    updates_dir = root / "app" / "updates"
+    setup_markers = (
+        [
+            line
+            for line in setup_log.read_text(encoding="utf-8", errors="replace").splitlines()
+            if any(tok in line for tok in ("AmplifierSetup", "Refused", "Exception", "maintenance", "stop", "Stop"))
+        ][-40:]
+        if setup_log.is_file()
+        else []
+    )
+    updates_json = {}
+    if updates_dir.is_dir():
+        for p in sorted(updates_dir.iterdir()):
+            if p.is_file() and p.suffix == ".json":
+                updates_json[p.name] = p.read_text(encoding="utf-8", errors="replace")[:1000]
+    return {
+        "taskStateAfterFailure": _task_state_snapshot(root),
+        "installReceiptAfterFailure": (
+            json.loads(install_receipt.read_text(encoding="utf-8"))
+            if install_receipt.is_file()
+            else None
+        ),
+        "updatesDirEntries": (
+            sorted(p.name for p in updates_dir.iterdir())
+            if updates_dir.is_dir()
+            else []
+        ),
+        "updatesJson": updates_json,
+        "setupLogMarkers": setup_markers,
+    }
+
+
 def _execute_upgrade(account, stage: Path, exchange: Path, report: dict) -> None:
     spec = json.loads((stage / "upgrade-spec.json").read_text(encoding="utf-8"))
     prior, thin, channel = Path(spec["prior"]), Path(spec["thin"]), spec["channel"]
@@ -304,6 +337,10 @@ def _execute_upgrade(account, stage: Path, exchange: Path, report: dict) -> None
     failures = _collect_temp_failures(root)
     if failures:
         report["tempFailures"] = failures
+    if upgrade_res["exitCode"] != 0:
+        report["failureDiagnostics"] = _collect_failure_diagnostics(
+            root, install_receipt, exchange / "thin-upgrade-setup.log"
+        )
     account.need(
         upgrade_res["exitCode"] == 0,
         f"Thin upgrade over running prior fat install failed with exit code {upgrade_res['exitCode']}",
