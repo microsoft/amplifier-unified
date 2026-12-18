@@ -12,7 +12,7 @@ import math
 import operator
 import re
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 from typing import Any
 
 # Polite "no" phrases that must never trigger correction or cancel intents.
@@ -36,8 +36,11 @@ _NEUTRAL_PREFIX_RE = re.compile(
     re.I,
 )
 
+_DURATION_SUFFIX = r"(?:for\s+(?:a\s+(?:second|sec|moment|bit|minute)|now)|a\s+(?:second|sec|moment|bit))"
+
 _CORRECTION_PREFIX_RE = re.compile(
-    r"^(?:(?:actually(?:\s*,?\s*no)?|wait(?:\s*,?\s*no)?|hold\s+on(?:\s*,?\s*no)?|"
+    rf"^(?:(?:actually(?:\s*,?\s*no)?|wait(?:\s*,?\s*no)?|"
+    rf"hold\s+on(?!\s+{_DURATION_SUFFIX}\b)(?:\s*,?\s*no)?|"
     r"sorry(?:\s*,?\s*no)?|never\s*mind)"
     r"(?:[,\s.;:—–-]+|$))+",
     re.I,
@@ -49,21 +52,27 @@ _BARE_NO_CORRECTION_RE = re.compile(
     re.I,
 )
 
-_TRAILING_POLITE_RE = re.compile(
-    r"(?:[,\s]+(?:please|for\s+me|for\s+a\s+(?:second|sec|moment)|for\s+now|right\s+now|now))+[.!]*$",
+_TRAILING_POLITE_GENERAL_RE = re.compile(
+    r"(?:[,\s]+(?:please|for\s+me|right\s+now|(?<!\bfor )now))+[.!?]*$",
+    re.I,
+)
+_TRAILING_POLITE_PAUSE_RE = re.compile(
+    rf"(?:[,\s]+(?:please|for\s+me|{_DURATION_SUFFIX}|right\s+now|now))+[.!?]*$",
     re.I,
 )
 
 _TASK_OBJ = r"(?:that|it|this|the\s+task|the\s+run|the\s+work|work|working|current\s+task|everything)"
 
-# Pause patterns
+# Pause patterns (includes temporary-stop phrases like "stop for a second" / "hold on for a second").
+_TEMP_STOP_PAUSE_HEAD = rf"(?:stop(?:\s+{_TASK_OBJ})?|hold\s+on)\s+{_DURATION_SUFFIX}"
 _PAUSE_HEAD = (
+    rf"(?:{_TEMP_STOP_PAUSE_HEAD}|"
     rf"(?:pause(?:\s+{_TASK_OBJ})?|"
     r"hold\s+(?:that|the\s+task|the\s+run|work)|"
     r"put\s+(?:that|it|this|the\s+task|the\s+run|work)\s+on\s+hold)"
-    r"(?:\s+for\s+(?:a\s+(?:second|sec|moment)|now))?"
+    rf"(?:\s+{_DURATION_SUFFIX})?)"
 )
-_PAUSE_STANDALONE_RE = re.compile(rf"^{_PAUSE_HEAD}[.!]*$", re.I)
+_PAUSE_STANDALONE_RE = re.compile(rf"^{_PAUSE_HEAD}[.!?]*$", re.I)
 _PAUSE_COMPOUND_RE = re.compile(
     rf"^{_PAUSE_HEAD}(?:\s*(?:[.;:—–-]+|,(?:\s*(?:and(?:\s+then)?|then))?)\s*|"
     r"\s+(?:and(?:\s+then)?|then)\s+)(.+)$",
@@ -74,16 +83,16 @@ _PAUSE_COMPOUND_RE = re.compile(
 _RESUME_STANDALONE_RE = re.compile(
     rf"^(?:(?:resume|unpause|continue)(?:\s+{_TASK_OBJ})?|"
     rf"(?:keep\s+going|carry\s+on)(?:\s+with\s+{_TASK_OBJ})?|"
-    r"pick\s+(?:back\s+up|(?:it|that)\s+back\s+up|up\s+where\s+(?:we|you)\s+left\s+off))[.!]*$",
+    r"pick\s+(?:back\s+up|(?:it|that)\s+back\s+up|up\s+where\s+(?:we|you)\s+left\s+off))[.!?]*$",
     re.I,
 )
 
 # Cancel / discard patterns
 _CANCEL_HEAD = rf"(?:cancel|stop|abort|scrap|kill|discard)(?:\s+{_TASK_OBJ})?"
-_CANCEL_STANDALONE_RE = re.compile(rf"^{_CANCEL_HEAD}[.!]*$", re.I)
+_CANCEL_STANDALONE_RE = re.compile(rf"^{_CANCEL_HEAD}[.!?]*$", re.I)
 _CANCEL_GENERIC_TAIL_RE = re.compile(
     r"^(?:(?:discard|cancel|stop|abort|scrap|kill|delete|drop|clear|undo)(?:\s+(?:that|it|this|them|everything|all\s+of\s+it))?|"
-    r"throw\s+(?:that|it|this)\s+(?:away|out)|never\s*mind|forget\s+(?:that|it|about\s+it))[.!]*$",
+    r"throw\s+(?:that|it|this)\s+(?:away|out)|never\s*mind|forget\s+(?:that|it|about\s+it))[.!?]*$",
     re.I,
 )
 _CANCEL_COMPOUND_RE = re.compile(
@@ -105,19 +114,14 @@ _MATH_WRAPPER_RE = re.compile(
     re.I,
 )
 _WHAT_IS_SUFFIX_RE = re.compile(r"^what\s+(.+?)\s+is$", re.I)
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{1,2}-\d{1,2}$")
+_SHORT_RATIO_RE = re.compile(r"^\d{1,2}/\d{1,2}$")
 _THOUSANDS_COMMA_RE = re.compile(r"(?<=\d),(?=\d{3}(?:\D|$))")
 _NUM_TOKEN = r"\d+(?:\.\d+)?"
 _PCT_OF_RE = re.compile(rf"({_NUM_TOKEN})\s*(?:%|percent)\s+of\s+({_NUM_TOKEN})", re.I)
 _PCT_OFF_RE = re.compile(rf"({_NUM_TOKEN})\s*(?:%|percent)\s+off(?:\s+of)?\s+({_NUM_TOKEN})", re.I)
-_PCT_MINUS_RE = re.compile(
-    rf"({_NUM_TOKEN})\s*(?:minus|less|[-−–—])\s*({_NUM_TOKEN})\s*(?:%|percent\b)",
-    re.I,
-)
-_PCT_PLUS_RE = re.compile(
-    rf"({_NUM_TOKEN})\s*(?:plus|\+)\s*({_NUM_TOKEN})\s*(?:%|percent\b)",
-    re.I,
-)
-_SAFE_MATH_CHARS_RE = re.compile(r"^[0-9.+\-*/%()\s]+$")
+_REL_PCT_RE = re.compile(rf"([+-])\s*({_NUM_TOKEN})\s*%")
+_SAFE_MATH_CHARS_RE = re.compile(r"^[0-9.+\-*/()\s]+$")
 
 _MAX_AST_NODES = 64
 _MAX_POW_BASE = Decimal("1e9")
@@ -126,6 +130,8 @@ _MAX_RESULT_ABS = Decimal("1e18")
 
 _ACTIVE_STATUSES = frozenset({"working", "running", "starting"})
 _ACTIVE_WORKER_STATUSES = frozenset({"working", "running", "starting", "queued", "pending"})
+_SUSPENSION_ACTIVE_STATES = frozenset({"pausing", "paused", "resuming"})
+_NON_SUSPENDED_SESSION_STATUSES = frozenset({"stopped", "stopping", "idle", "error"})
 
 
 @dataclass(frozen=True)
@@ -182,16 +188,19 @@ def classify_continuity_intent(text: str) -> ContinuityIntent | None:
     if not body or _POLITE_NO_PREFIX_RE.match(body) or _META_QUESTION_PREFIX_RE.match(body):
         return None
 
-    # Standalone checks first (with trailing polite fillers stripped).
-    stripped = _TRAILING_POLITE_RE.sub("", body).strip()
+    # Standalone checks first.
+    # Duration suffixes ("for a second", "for now") apply to pause (and turn
+    # "stop for a second" / "hold on for a second" into pause), NEVER to cancel/resume.
+    stripped_general = _TRAILING_POLITE_GENERAL_RE.sub("", body).strip()
+    stripped_pause = _TRAILING_POLITE_PAUSE_RE.sub("", body).strip()
 
-    if _PAUSE_STANDALONE_RE.fullmatch(stripped):
+    if _PAUSE_STANDALONE_RE.fullmatch(stripped_general) or _PAUSE_STANDALONE_RE.fullmatch(stripped_pause):
         return ContinuityIntent(kind="pause", correction=correction)
 
-    if _RESUME_STANDALONE_RE.fullmatch(stripped):
+    if _RESUME_STANDALONE_RE.fullmatch(stripped_general):
         return ContinuityIntent(kind="resume", correction=correction)
 
-    if _CANCEL_STANDALONE_RE.fullmatch(stripped):
+    if _CANCEL_STANDALONE_RE.fullmatch(stripped_general):
         return ContinuityIntent(kind="cancel", correction=correction)
 
     # Compound pause + side-task (e.g. "pause that. Calculate 12,000 times 0.9").
@@ -205,11 +214,11 @@ def classify_continuity_intent(text: str) -> ContinuityIntent | None:
     m_cancel = _CANCEL_COMPOUND_RE.match(body)
     if m_cancel:
         tail = m_cancel.group(1).strip()
-        tail_clean = _TRAILING_POLITE_RE.sub("", tail).strip()
+        tail_clean = _TRAILING_POLITE_GENERAL_RE.sub("", tail).strip()
         if _CANCEL_GENERIC_TAIL_RE.fullmatch(tail_clean):
             return ContinuityIntent(kind="cancel", correction=correction)
         if _CLEANUP_CLAUSE_RE.match(tail_clean):
-            target = tail_clean.rstrip(".!")
+            target = tail_clean.rstrip(".!?")
             return ContinuityIntent(kind="cancel", discard_target=target, correction=correction)
 
     return None
@@ -237,25 +246,55 @@ def _format_display_expression(raw: str) -> str:
     return display
 
 
+def _expand_relative_percentages(expr: str) -> str | None:
+    """Expand trailing/chained '(+|-) <pct>%' across the whole enclosing left-hand sub-expression."""
+    out = expr
+    for _ in range(16):
+        m = _REL_PCT_RE.search(out)
+        if not m:
+            return out
+        depth = 0
+        lhs_start = 0
+        for idx in range(m.start() - 1, -1, -1):
+            ch = out[idx]
+            if ch == ")":
+                depth += 1
+            elif ch == "(":
+                if depth == 0:
+                    lhs_start = idx + 1
+                    break
+                depth -= 1
+        lhs = out[lhs_start:m.start()].strip()
+        if not lhs:
+            return None
+        op, pct = m.group(1), m.group(2)
+        replacement = f"(({lhs}) * (1 {op} ({pct} / 100)))"
+        out = out[:lhs_start] + replacement + out[m.end():]
+    return None
+
+
 def _normalize_math_expression(raw: str) -> str | None:
     expr = _strip_thousands_commas(raw)
     expr = _PCT_OF_RE.sub(r"((\1 / 100) * \2)", expr)
     expr = _PCT_OFF_RE.sub(r"(\2 * (1 - (\1 / 100)))", expr)
-    expr = _PCT_MINUS_RE.sub(r"(\1 * (1 - (\2 / 100)))", expr)
-    expr = _PCT_PLUS_RE.sub(r"(\1 * (1 + (\2 / 100)))", expr)
     expr = expr.replace("×", "*").replace("÷", "/")
     expr = re.sub(r"[−–—]", "-", expr)
     expr = re.sub(r"\b(?:multiplied\s+by|times)\b", "*", expr, flags=re.I)
     expr = re.sub(r"\b(?:divided\s+by|over)\b", "/", expr, flags=re.I)
     expr = re.sub(r"\bplus\b", "+", expr, flags=re.I)
-    expr = re.sub(r"\bminus\b", "-", expr, flags=re.I)
+    expr = re.sub(r"\b(?:minus|less)\b", "-", expr, flags=re.I)
+    expr = re.sub(r"\bpercent\b", "%", expr, flags=re.I)
     expr = re.sub(r"\b(?:to\s+the\s+power\s+of|raised\s+to(?:\s+the\s+power\s+of)?)\b", "**", expr, flags=re.I)
     expr = re.sub(r"\bsquared\b", "** 2", expr, flags=re.I)
     expr = re.sub(r"\bcubed\b", "** 3", expr, flags=re.I)
     expr = expr.replace("^", "**")
     expr = re.sub(r"(?<=\d)\s*[xX]\s*(?=\d)", " * ", expr)
-    expr = expr.strip()
-    if not expr or not _SAFE_MATH_CHARS_RE.fullmatch(expr):
+    expanded = _expand_relative_percentages(expr)
+    if expanded is None:
+        return None
+    expr = expanded.strip()
+    # Never reinterpret unconsumed '%' (e.g. "15% 200") as Python modulo.
+    if not expr or "%" in expr or not _SAFE_MATH_CHARS_RE.fullmatch(expr):
         return None
     return expr
 
@@ -348,16 +387,21 @@ def evaluate_inline_side_task(text: str) -> SideTaskResult | None:
         return None
 
     stripped = cleaned
+    had_math_prefix = False
     for _ in range(4):
         updated = _MATH_WRAPPER_RE.sub("", stripped).strip()
         if updated == stripped:
             break
+        had_math_prefix = True
         stripped = updated
     stripped = stripped.rstrip("?!.").strip()
     m_what = _WHAT_IS_SUFFIX_RE.match(stripped)
     if m_what:
+        had_math_prefix = True
         stripped = m_what.group(1).strip()
     if not stripped:
+        return None
+    if not had_math_prefix and (_ISO_DATE_RE.fullmatch(stripped) or _SHORT_RATIO_RE.fullmatch(stripped)):
         return None
 
     display_expr = _format_display_expression(stripped)
@@ -377,11 +421,13 @@ def evaluate_inline_side_task(text: str) -> SideTaskResult | None:
         return None
 
     try:
-        result = _eval_decimal_node(tree.body)
+        with localcontext() as ctx:
+            ctx.prec = 40
+            result = _eval_decimal_node(tree.body)
+            answer = _format_decimal_answer(result)
     except (ValueError, ZeroDivisionError, OverflowError, InvalidOperation, ArithmeticError):
         return None
 
-    answer = _format_decimal_answer(result)
     return SideTaskResult(
         expression=display_expr,
         answer=answer,
@@ -389,12 +435,62 @@ def evaluate_inline_side_task(text: str) -> SideTaskResult | None:
     )
 
 
+def active_pause_marker(session: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Return the active executionSuspension marker only when it matches live session state.
+
+    Guards against stale executionSuspension dicts left behind after conversation.stop
+    bumps interruptionRevision or after the paused generation terminates.
+    """
+    if not isinstance(session, dict):
+        return None
+    status = str(session.get("status") or "").strip().lower()
+    if status in _NON_SUSPENDED_SESSION_STATUSES:
+        return None
+    marker = session.get("executionSuspension")
+    if not isinstance(marker, dict):
+        return None
+    state = str(marker.get("state") or "").strip().lower()
+    if state not in _SUSPENSION_ACTIVE_STATES:
+        return None
+    epoch = marker.get("epoch")
+    if not isinstance(epoch, str) or not epoch.strip():
+        return None
+    session_rev = session.get("interruptionRevision", 0)
+    if type(session_rev) is not int or session_rev < 0:
+        session_rev = 0
+    marker_rev = marker.get("interruptionRevision")
+    if type(marker_rev) is not int or marker_rev != session_rev:
+        return None
+    marker_gen = marker.get("generationId")
+    if marker_gen is not None:
+        collab_gen = session.get("collaborationGeneration")
+        if isinstance(collab_gen, dict) and collab_gen:
+            if collab_gen.get("id") != marker_gen or collab_gen.get("terminal") is True:
+                return None
+    return marker
+
+
+def is_session_paused(session: dict[str, Any] | None) -> bool:
+    """Return True only when the session has a confirmed, non-stale paused state."""
+    if not isinstance(session, dict):
+        return False
+    marker = active_pause_marker(session)
+    if marker is not None:
+        return str(marker.get("state") or "").strip().lower() == "paused"
+    if str(session.get("status") or "").strip().lower() == "paused":
+        if not isinstance(session.get("executionSuspension"), dict):
+            return True
+    return False
+
+
 def _concise_work_label(session: dict[str, Any]) -> str:
     activity = session.get("activity")
     if isinstance(activity, dict):
-        label = re.sub(r"\s+", " ", str(activity.get("label") or "").strip())
-        if label:
-            return label[:57].rstrip() + "…" if len(label) > 60 else label
+        phase = str(activity.get("phase") or "").strip().lower()
+        if not phase or phase in _ACTIVE_STATUSES:
+            label = re.sub(r"\s+", " ", str(activity.get("label") or "").strip())
+            if label and label.lower() not in {"stopped", "idle", "ready", "completed", "working"}:
+                return label[:57].rstrip() + "…" if len(label) > 60 else label
     execution = session.get("execution")
     if isinstance(execution, dict):
         current_id = execution.get("currentTurnId")
@@ -408,18 +504,23 @@ def _concise_work_label(session: dict[str, Any]) -> str:
     return ""
 
 
-def format_task_status_platter(session: dict[str, Any] | None) -> tuple[str, str] | None:
+def format_task_status_platter(
+    session: dict[str, Any] | None,
+    *,
+    paused_text: str | None = None,
+    force_paused: bool = False,
+) -> tuple[str, str] | None:
     """Build (level, text) for the compact persistent on-screen task-status platter.
 
-    Returns None when the session is completely idle with no pause marker,
+    Returns None when the session is completely idle with no active pause marker,
     no active workers, and no queued messages.
     """
     if not isinstance(session, dict):
         return None
 
     status = str(session.get("status") or "").strip().lower()
-    suspension = session.get("executionSuspension")
-    susp_state = str(suspension.get("state") or "").strip().lower() if isinstance(suspension, dict) else ""
+    marker = active_pause_marker(session)
+    susp_state = str(marker.get("state") or "").strip().lower() if isinstance(marker, dict) else ""
 
     workers = session.get("workers") if isinstance(session.get("workers"), list) else []
     active_workers = [
@@ -451,8 +552,9 @@ def format_task_status_platter(session: dict[str, Any] | None) -> tuple[str, str
     if status == "pausing" or susp_state == "pausing":
         return "working", f"Pausing task…{queued_suffix}"
 
-    if status == "paused" or susp_state == "paused":
-        return "attention", f"Task paused — say 'resume' or 'cancel'{queued_suffix}"
+    if force_paused or is_session_paused(session):
+        base_paused = paused_text or "Task paused — say 'resume' or 'cancel'"
+        return "attention", f"{base_paused}{queued_suffix}"
 
     if status in _ACTIVE_STATUSES:
         label = _concise_work_label(session)
