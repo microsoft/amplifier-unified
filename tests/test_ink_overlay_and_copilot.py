@@ -27,6 +27,7 @@ KINDS = [
      'nodes': [{'id': 'a', 'label': 'A', 'frame': RECT}],
      'edges': [{'fromNodeID': 'a', 'toNodeID': 'a', 'label': 'again'}]},
 ]
+MARKER = {'type': 'marker', 'points': [{'x': 1, 'y': 2}, {'x': 40, 'y': 50}]}
 
 
 def ink_service(service=None):
@@ -70,7 +71,7 @@ async def upsert(manager, **patch):
         'sessionId': 'chat-a', 'id': 'answer', 'kind': KINDS[0], 'bounds': RECT, **patch})
 
 
-@pytest.mark.parametrize('kind', KINDS)
+@pytest.mark.parametrize('kind', [*KINDS, MARKER])
 async def test_ink_kinds_exact_wire_timestamps_and_persistence(kind):
     service = ink_service()
     manager = service.ink_overlay
@@ -80,6 +81,8 @@ async def test_ink_kinds_exact_wire_timestamps_and_persistence(kind):
     assert set(item) == {'id', 'kind', 'bounds', 'colorHex', 'strokeWidth', 'anchor',
                          'anchorStatus', 'createdAt', 'updatedAt', 'ephemeral'}
     assert item['ephemeral'] is False and item['kind'] == kind
+    assert item['colorHex'] == ('#FACC15' if kind['type'] == 'marker' else '#38BDF8')
+    assert item['strokeWidth'] == (18.0 if kind['type'] == 'marker' else 2.5)
     assert item['anchor'] == {'type': 'display', 'displayID': 0}
     assert item['createdAt'].endswith('Z') and item['updatedAt'].endswith('Z')
     assert datetime.fromisoformat(item['createdAt']).utcoffset() == timedelta(0)
@@ -93,6 +96,86 @@ async def test_ink_kinds_exact_wire_timestamps_and_persistence(kind):
     assert manager.project('chat-b')['items'] == []
     listed['result']['items'].clear()
     assert len(manager.project('chat-a')['items']) == 1
+
+
+@pytest.mark.parametrize('opacity', [0.000001, 0.35, 1])
+async def test_marker_explicit_style_and_opacity_round_trip(opacity):
+    service = ink_service()
+    manager, queue = service.ink_overlay, subscribe(service)
+    kind = {**MARKER, 'opacity': opacity}
+    result = await upsert(manager, kind=kind, colorHex='#FF00FF80', strokeWidth=24.0)
+    item = result['result']['items'][0]
+    assert item['kind'] == kind
+    assert item['colorHex'] == '#FF00FF80' and item['strokeWidth'] == 24.0
+    assert events(queue) == [{'type': 'ink.upsert', 'item': item}]
+    listed = await manager.dispatch('ink.list', {'sessionId': 'chat-a'})
+    assert listed['result']['items'] == [item]
+    assert manager.reconciliation(queue) == [
+        lease(False, 0), {'type': 'ink.clear'}, {'type': 'ink.upsert', 'item': item},
+        {'type': 'ink.status', 'status': None}]
+    # Returned snapshots must not alias the authoritative item.
+    result['result']['items'][0]['kind']['opacity'] = 0.9
+    assert manager.project('chat-a')['items'][0]['kind']['opacity'] == opacity
+
+
+async def test_marker_replacement_resets_kind_defaults_and_clamps_points():
+    manager = ink_service().ink_overlay
+    await upsert(manager, colorHex='#FF0000', strokeWidth=3)
+    result = await upsert(manager, kind={'type': 'marker', 'points': [
+        {'x': -99999, 'y': 99999}], 'opacity': 0.4})
+    item = result['result']['items'][0]
+    assert item['kind'] == {'type': 'marker', 'points': [{'x': -32768, 'y': 32768}],
+                            'opacity': 0.4}
+    assert item['colorHex'] == '#FACC15' and item['strokeWidth'] == 18.0
+    # Changing the same ID back must not retain marker defaults or opacity.
+    result = await upsert(manager)
+    item = result['result']['items'][0]
+    assert item['kind'] == KINDS[0]
+    assert item['colorHex'] == '#38BDF8' and item['strokeWidth'] == 2.5
+
+
+@pytest.mark.parametrize('opacity', [0, -0.2, 1.5, True, '0.5', None,
+                                    float('nan'), float('inf'), -float('inf')])
+async def test_invalid_marker_opacity_never_mutates_or_broadcasts(opacity):
+    service = ink_service()
+    manager, queue = service.ink_overlay, subscribe(service)
+    await upsert(manager, kind=MARKER)
+    before = manager.project('chat-a')
+    events(queue)
+    with pytest.raises(AppError):
+        await upsert(manager, kind={**MARKER, 'opacity': opacity})
+    assert queue.empty() and manager.project('chat-a') == before
+
+
+@pytest.mark.parametrize('kind', [
+    {}, {'type': 'marker'}, {'points': MARKER['points']},
+    {'type': 'marker', 'points': None}, {'type': 'marker', 'points': {}},
+    {'type': 'marker', 'points': [{}]}, {'type': 'marker', 'points': [{'x': 1}]},
+    {'type': 'marker', 'points': [{'x': True, 'y': 2}]},
+    {'type': 'marker', 'points': [{'x': '1', 'y': 2}]},
+    {'type': 'marker', 'points': [{'x': 1, 'y': float('nan')}]},
+    {'type': 'marker', 'points': [{'x': float('inf'), 'y': 2}]},
+    {'type': 'marker', 'points': [{'x': 1, 'y': 2, 'z': 3}]},
+    pytest.param({'type': 'marker', 'points': [{'x': 0, 'y': 0}] * 16385}, id='too-many-points'),
+    {**MARKER, 'text': 'unexpected'},
+])
+async def test_invalid_marker_kind_never_allocates_or_broadcasts(kind):
+    service = ink_service()
+    manager, queue = service.ink_overlay, subscribe(service)
+    with pytest.raises(AppError):
+        await upsert(manager, kind=kind)
+    assert not manager.sessions and queue.empty()
+
+
+@pytest.mark.parametrize('field', ['sessionId', 'id', 'kind', 'bounds'])
+async def test_marker_upsert_requires_all_request_fields(field):
+    service = ink_service()
+    manager, queue = service.ink_overlay, subscribe(service)
+    args = {'sessionId': 'chat-a', 'id': 'highlight', 'kind': MARKER, 'bounds': RECT}
+    del args[field]
+    with pytest.raises(AppError):
+        await manager.dispatch('ink.upsert', args)
+    assert not manager.sessions and queue.empty()
 
 
 async def test_all_drawable_points_clamp_but_sizes_and_nonfinite_values_fail():
@@ -1157,7 +1240,8 @@ async def test_paired_native_ink_auth_loopback_and_remote_device_binding(aiohttp
         stream.close()
 
 
-async def test_real_dedicated_stream_initial_live_switch_fixed_session_and_disconnect(authenticated_client, tmp_path, monkeypatch):
+@pytest.mark.parametrize('kind', [KINDS[0], {**MARKER, 'opacity': 0.4}])
+async def test_real_dedicated_stream_initial_live_switch_fixed_session_and_disconnect(authenticated_client, tmp_path, monkeypatch, kind):
     import uuid
     from amplifier_web.server import create_app
     from test_service import Runtime
@@ -1180,7 +1264,10 @@ async def test_real_dedicated_stream_initial_live_switch_fixed_session_and_disco
         other_sid = service.state['selectedSessionId']
         await upsert(service.ink_overlay, sessionId=other_sid, id='other-chat')
         await service.dispatch('session.select', {'id': sid})
-        await upsert(service.ink_overlay, sessionId=sid)
+        initial = await service.dispatch('ink.upsert', {
+            'sessionId': sid, 'id': 'answer', 'kind': kind, 'bounds': RECT},
+            'agent', caller_session_id=sid)
+        item = initial['result']['items'][0]
     headers = {'X-Amplifier-Client': identity}
     for path in ('/api/ink/windows', '/api/ink/events', '/api/ink/lease-ack'):
         response = await client.request('GET' if path.endswith('events') else 'POST', path,
@@ -1201,11 +1288,13 @@ async def test_real_dedicated_stream_initial_live_switch_fixed_session_and_disco
         for current in (stream, fixed):
             frames = [await read_ink_frame(current) for _ in range(4)]
             assert [frame['type'] for frame in frames] == ['ink.lease', 'ink.clear', 'ink.upsert', 'ink.status']
-            assert frames[2]['item']['id'] == 'answer'
+            assert frames[2]['item'] == item
             assert frames[0]['active'] is False
-        await upsert(service.ink_overlay, sessionId=sid, id='live')
-        assert (await read_ink_frame(stream))['item']['id'] == 'live'
-        assert (await read_ink_frame(fixed))['item']['id'] == 'live'
+        live = await upsert(service.ink_overlay, sessionId=sid, id='live', kind=kind)
+        live_item = next(row for row in live['result']['items'] if row['id'] == 'live')
+        assert live_item['kind'] == kind
+        assert await read_ink_frame(stream) == {'type': 'ink.upsert', 'item': live_item}
+        assert await read_ink_frame(fixed) == {'type': 'ink.upsert', 'item': live_item}
         with service.clients.bind(identity):
             await service.dispatch('session.select', {'id': other_sid})
         await upsert(service.ink_overlay, sessionId=other_sid, id='other-chat')
