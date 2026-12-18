@@ -189,6 +189,45 @@ def _task_state_snapshot(root: Path) -> dict:
         return {"available": False, "stdout": proc.stdout[-500:]}
 
 
+def _disable_prior_auto_updates(root: Path) -> dict:
+    """Seed updates.autoCheck=False via the prior host's Service before first launch.
+
+    Prevents the running prior host from starting a competing background self-update
+    while thin Setup is downloading the target release, so CI tests a real steady-state
+    running-app upgrade instead of racing an in-flight self-update handoff.
+    """
+    host_python = root / "host" / "python" / "python.exe"
+    if not host_python.is_file():
+        return {"ok": False, "error": f"Missing {host_python}"}
+    proc = subprocess.run(
+        [
+            str(host_python),
+            "-I",
+            "-B",
+            "-c",
+            (
+                "import json, sys; from pathlib import Path; "
+                "from amplifier_web.service import Service; "
+                "svc = Service(Path(sys.argv[1])); "
+                "svc.state['settings'].setdefault('updates', {}).update({'autoCheck': False, 'autoInstall': False}); "
+                "svc._save(); "
+                "svc.db.close(); "
+                "print(json.dumps(svc.state['settings']['updates']))"
+            ),
+            str(root / "app"),
+        ],
+        timeout=120,
+        capture_output=True,
+        text=True,
+    )
+    out: dict = {"ok": proc.returncode == 0, "returncode": proc.returncode}
+    if proc.stdout.strip():
+        out["stdoutTail"] = proc.stdout.strip()[-500:]
+    if proc.stderr.strip():
+        out["stderrTail"] = proc.stderr.strip()[-500:]
+    return out
+
+
 def _launch_installed_host(root: Path) -> dict:
     """Run the installed host's first ordinary launch so its scheduled task is registered and listening."""
     host_python = root / "host" / "python" / "python.exe"
@@ -312,6 +351,9 @@ def _execute_upgrade(account, stage: Path, exchange: Path, report: dict) -> None
     root = account.installation_folder()
     install_receipt = root / "consumer-install.json"
     account.need(install_receipt.is_file(), f"Missing {install_receipt} after prior install")
+    disable_res = _disable_prior_auto_updates(root)
+    report["priorDisableAutoUpdates"] = disable_res
+    account.need(disable_res["ok"], f"Disabling prior host auto-updates failed: {disable_res}")
     launch_res = _launch_installed_host(root)
     report["priorLaunch"] = launch_res
     account.need(launch_res["ok"], f"Prior host first launch failed: {launch_res}")
