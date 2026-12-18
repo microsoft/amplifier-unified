@@ -494,7 +494,7 @@ def installed_extras(prefix):
 
 def verify(prefix, env, extras=()):
     python = prefix / "bin/python"
-    command(python, "-I", "-c", "from amplifier_web.app_updates import PROBE; exec(PROBE)", *extras,
+    command(python, "-B", "-I", "-c", "from amplifier_web.app_updates import PROBE; exec(PROBE)", *extras,
             env=env, timeout=120)
 
 
@@ -512,7 +512,7 @@ def prepare_saved_configurations(prefix, home, backup, env, moves):
     destination = backup / "portable-configurations"
     progress("Preserving saved conversation sources")
     try:
-        command(prefix / "bin/python", "-I", "-c",
+        command(prefix / "bin/python", "-B", "-I", "-c",
                 "import json,sys; from amplifier_web.recovery import stage_reset_configurations; "
                 "stage_reset_configurations(sys.argv[1], json.loads(sys.argv[2]), sys.argv[3])",
                 home, json.dumps(REGENERABLE), destination, env=env, timeout=300)
@@ -612,7 +612,7 @@ def post_checks(prefix, home, *, wait=60):
                        ("service status", ["service", "status", "--json", "--wait", str(wait)])):
         progress("Checking installation" if name == "doctor" else "Checking that Amplifier is responding")
         try:
-            result = command(prefix / "bin/python", "-I", "-m", "amplifier_web", "--data-dir", home,
+            result = command(prefix / "bin/python", "-B", "-I", "-m", "amplifier_web", "--data-dir", home,
                              *args, env=environment(), capture=True, check=False, timeout=120)
         except (OSError, subprocess.SubprocessError):
             results[name] = {"ok": False, "message": f"The {name} check could not finish. See the repair report for details."}
@@ -872,7 +872,7 @@ def _repair(home, uv, tool_root, bin_root, source, env, service, no_start, opera
             if service:
                 start_service(service)
             else:
-                command(prefix / "bin/python", "-I", "-m", "amplifier_web",
+                command(prefix / "bin/python", "-B", "-I", "-m", "amplifier_web",
                         "--data-dir", home, "service", "install",
                         env=environment(), timeout=120)
         except (OSError, subprocess.SubprocessError) as error:

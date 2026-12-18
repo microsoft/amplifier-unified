@@ -258,12 +258,12 @@ async def _verify_installation(manager, binding, target, proof):
     from .app_feature_probe import DEPENDENCY_PROBE
     from .update_diagnostics import probe_record
     proof['payload'] = await _offloop(_payload, proof)
-    output = await app_updates.process(target[2], '-I', '-c', app_updates.PROBE,
+    output = await app_updates.process(target[2], '-B', '-I', '-c', app_updates.PROBE,
         *binding['extras'], timeout=30)
     report = probe_record(output)
     _require(report and report.get('ok') is True and report.get('isolated') is True
              and report.get('stage') == 'complete' and report.get('version') == binding['version'])
-    await app_updates.process(target[2], '-I', '-c', DEPENDENCY_PROBE, *binding['extras'], timeout=30)
+    await app_updates.process(target[2], '-B', '-I', '-c', DEPENDENCY_PROBE, *binding['extras'], timeout=30)
     proof['tlsPin'] = await _health(manager, binding)
     _require(await app_updates.installed_target() == target)
     _require(await asyncio.to_thread(_native_binding, manager) == binding)

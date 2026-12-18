@@ -66,6 +66,7 @@ path = "scripts/scheduling_build_hook.py"
 packages = ["amplifier_web", "amplifier_operations", "amplifier_kernels", "components/scheduling-delivery/amplifier_scheduling", "components/recall-delivery/amplifier_recall", "components/outputs-delivery/amplifier_outputs", "components/workspace-metadata-delivery/amplifier_workspace_metadata", "components/worktrees-delivery/amplifier_worktrees", "components/publishing-delivery/amplifier_publishing", "components/portability-delivery/amplifier_portability"]
 # Test/build inputs do not ship; selected component provenance is included below.
 exclude = [
+    "/amplifier_web/_amplifier_no_bytecode.pth", # Force-included at site-packages root below.
     "/amplifier_web/status_protocol/LICENSE", # Selected license ships with app provenance.
     "/amplifier_kernels/LICENSE",
     "/amplifier_operations/LICENSE", # Selected license ships with app provenance.
@@ -77,6 +78,7 @@ exclude = [
 ]
 
 [tool.hatch.build.targets.wheel.force-include]
+"amplifier_web/_amplifier_no_bytecode.pth" = "_amplifier_no_bytecode.pth"
 "components/sandbox-engines.source.json" = "amplifier_web/component_delivery/sandbox-engines.json"
 "components/web-client.source.json" = "amplifier_web/component_delivery/web-client.json"
 "components/reach.source.json" = "amplifier_web/component_delivery/reach.json"

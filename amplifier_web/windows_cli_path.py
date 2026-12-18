@@ -54,7 +54,7 @@ if (target and target.get('bootstrap') == generations.bootstrap_identity(prefix)
     else:
         # The graph check was inline in the first generation-aware launchers.
         from amplifier_web.app_component_graph import GRAPH_PROBE, digest, normalized
-        result = subprocess.run([str(target['prefix'] / 'Scripts/python.exe'), '-I', '-c', GRAPH_PROBE],
+        result = subprocess.run([str(target['prefix'] / 'Scripts/python.exe'), '-B', '-I', '-c', GRAPH_PROBE],
                                 capture_output=True, text=True, timeout=30, check=False,
                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         if result.returncode or digest(normalized(json.loads(result.stdout))) != target['componentDigest']:

@@ -60,7 +60,7 @@ def create_terminal_command(root, environment):
     # removes its candidate, while the command must still open the old default.
     python = (environment / 'bin/python').resolve(strict=True)
     write(command, '#!/bin/sh\n' + COMMAND_MARKER + '\nexec ' +
-          shlex.join([str(python), '-I', '-c', COMMAND_SOURCE, str(root)]) + ' "$@"\n', 0o700)
+          shlex.join([str(python), '-B', '-I', '-c', COMMAND_SOURCE, str(root)]) + ' "$@"\n', 0o700)
     directory = Path.home() / '.local/bin' if root == Path.home() / '.local/share/amplifier-terminal' else root / 'bin'
     alias = directory / 'amplifier-terminal'
     try:

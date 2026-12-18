@@ -76,7 +76,7 @@ def audit(root):
     # Existing native payload verifier owns RECORD/archive/member checks.
     _payload({"artifact": artifact, "binding": {
         "version": value["version"], "revision": value["revision"]}})
-    result = subprocess.run([sys.executable, "-I", "-c", GRAPH_PROBE],
+    result = subprocess.run([sys.executable, "-B", "-I", "-c", GRAPH_PROBE],
                             capture_output=True, text=True, timeout=30, check=False,
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     graph = normalized(json.loads(result.stdout), artifact=artifact) if result.returncode == 0 else None

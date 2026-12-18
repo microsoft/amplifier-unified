@@ -354,7 +354,7 @@ async def test_feature_staging_uses_current_revision_and_pins_complete_host_grap
     assert receipt["extras"] == ["decisions-openai", "tui"]
     assert receipt["featureSelection"]["hostApp"] == HOST_APP
     dependency_probe = managed.calls[2][0]
-    assert dependency_probe == (str(folder / "tools/amplifier-unified/bin/python"), "-I", "-c", DEPENDENCY_PROBE, "decisions-openai", "tui")
+    assert dependency_probe == (str(folder / "tools/amplifier-unified/bin/python"), "-B", "-I", "-c", DEPENDENCY_PROBE, "decisions-openai", "tui")
     assert service.state["updates"]["application"] == newer
     assert service.state["updates"]["featureResults"]["request-one"]["phase"] == "qualified"
     assert not (manager.directory / "previous-app.json").exists()

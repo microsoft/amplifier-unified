@@ -282,7 +282,7 @@ class ShellQueryOwner:
 
     def _new_projector(self):
         return self.factory(self.service.data_dir,
-            _command=(sys.executable, '-s', '-m', 'amplifier_web.shell_query_worker'),
+            _command=(sys.executable, '-B', '-s', '-m', 'amplifier_web.shell_query_worker'),
             _timeout=12, _input_limit=INPUT_LIMIT, _output_limit=OUTPUT_LIMIT,
             _spool_limit=64*1024*1024, _max_jobs=1)
 

@@ -46,7 +46,7 @@ assert Path(d.locate_file('amplifier_web')).resolve().is_relative_to(Path(sys.pr
 a={'url':'https://github.com/microsoft/amplifier-unified/releases/download/v'+version+'/'+Path(wheel).name,
    'sha256':digest,'path':wheel}
 _payload({'artifact':a,'binding':{'version':version,'revision':revision}})
-p=subprocess.run([sys.executable,'-I','-c',GRAPH_PROBE],capture_output=True,text=True,check=True,timeout=30,
+p=subprocess.run([sys.executable,'-B','-I','-c',GRAPH_PROBE],capture_output=True,text=True,check=True,timeout=30,
                  creationflags=subprocess.CREATE_NO_WINDOW)
 graph=normalized(json.loads(p.stdout),artifact=a)
 assert sys.platform=='win32' and sys.version_info[:2]==(3,13) and platform.machine().lower() in ('amd64','x86_64')

@@ -738,7 +738,7 @@ async def _refresh_wheel(service, home, selected, previous, root, receipts, proc
     python = _python(prefix)
     if not python.is_file() or not _python(prefix, windowless=True).is_file():
         raise ValueError("The new launcher has no Python entry.")
-    probe = probe_record(await process(python, "-I", "-c", PROBE, env=environment, timeout=120))
+    probe = probe_record(await process(python, "-B", "-I", "-c", PROBE, env=environment, timeout=120))
     if not probe or probe.get("ok") is not True or probe.get("version") != selected["new"]["version"]:
         raise ValueError("The new launcher does not start as the expected version.")
     if await components.read_graph(process, python, artifact=artifact) != selected["graph"]:

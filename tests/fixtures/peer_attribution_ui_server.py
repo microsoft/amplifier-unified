@@ -137,7 +137,7 @@ async def main():
     async def query_only_subprocess(*args, **kwargs):
         # Bounded shell reads use a real isolated query helper. It neither
         # discovers providers nor admits chat work; retain this production path.
-        if args[:3] == (sys.executable, "-m", "amplifier_web.shell_query_worker") or args[:4] == (sys.executable, "-s", "-m", "amplifier_web.shell_query_worker"):
+        if args[:5] == (sys.executable, "-B", "-s", "-m", "amplifier_web.shell_query_worker"):
             query_workers.append("shell-query")
             return await spawn_exec(*args, **kwargs)
         return await forbidden_subprocess(*args, **kwargs)

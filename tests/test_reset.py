@@ -56,11 +56,11 @@ def fake_install(monkeypatch, *, fail=False, probe_fail=False):
             (prefix.parent.parent / "bin/amplifier").symlink_to(prefix / "bin/amplifier")
             if fail:
                 raise subprocess.CalledProcessError(1, args)
-        elif len(args) > 3 and "stage_reset_configurations" in str(args[3]):
+        elif len(args) > 4 and "stage_reset_configurations" in str(args[4]):
             from amplifier_web.recovery import stage_reset_configurations
             assert args[0] == Path(os.environ["TEST_RESET_TOOLS"]) / "amplifier-unified/bin/python"
-            assert args[1:3] == ("-I", "-c")
-            stage_reset_configurations(args[4], json.loads(args[5]), args[6])
+            assert args[1:4] == ("-B", "-I", "-c")
+            stage_reset_configurations(args[5], json.loads(args[6]), args[7])
         return SimpleNamespace(returncode=0)
     def probe(*args):
         if probe_fail:
@@ -145,7 +145,7 @@ def test_verify_passes_preserved_extras_to_probe(monkeypatch, tmp_path):
     monkeypatch.setattr(reset, "command", lambda *args, **kwargs: calls.append(args))
     reset.verify(tmp_path, {}, ["decisions-openai"])
     assert calls[0][-1] == "decisions-openai"
-    assert calls[0][1:3] == ("-I", "-c")
+    assert calls[0][1:4] == ("-B", "-I", "-c")
 
 
 def test_success_retires_only_owned_caches_and_update_fences(repair_tree, monkeypatch):
@@ -1182,7 +1182,7 @@ def test_cli_reset_preserves_a_plan_changed_after_preparation(repair_tree, monke
     concurrent = b'{"tools":[],"instruction":"keep the newer edit"}\n'
     def change_after_preparation(*args, **kwargs):
         result = command(*args, **kwargs)
-        if len(args) > 3 and "stage_reset_configurations" in str(args[3]):
+        if len(args) > 4 and "stage_reset_configurations" in str(args[4]):
             saved.paths[1].write_bytes(concurrent)
         return result
     monkeypatch.setattr(reset, "command", change_after_preparation)
