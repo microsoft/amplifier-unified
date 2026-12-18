@@ -88,19 +88,22 @@ async def prepare_bundle(bundle, *, source_home=None, **kwargs):
         # Keep the exact physical activation and source-policy observation.
         # Foundation already retains original/effective provider hints; this
         # translation exists only during this preparation, not at checkpoints.
-        # Under a restricted packaged runtime, do not pin a converted source
-        # back to a retired release path outside the active consumer bundle.
+        # Under a restricted packaged runtime, do not pin a converted retired
+        # packaged-release source back to the old path outside the active bundle.
         restricted_bundle = None
         if source_resolution_restricted():
             bundle_env = os.environ.get('AMPLIFIER_CONSUMER_BUNDLE')
             if bundle_env:
                 restricted_bundle = Path(bundle_env).expanduser().resolve()
+        resolved_home = Path(source_home).resolve()
         for before, after in zip(declarations(original), declarations(plan)):
             if before.get('source') == after.get('source'):
                 continue
             if restricted_bundle is not None:
                 local = _normalized_local_path(before.get('source'))
-                if local is not None and not local.resolve().is_relative_to(restricted_bundle):
+                if (local is not None
+                        and _packaged_source_descriptor(local, resolved_home, None, None) is not None
+                        and not local.resolve().is_relative_to(restricted_bundle)):
                     continue
             physical[(after['module'], after.get('source'))] = before['source']
         for key in ('providers', 'tools', 'hooks', 'session', 'spawn', 'agents'):
@@ -172,23 +175,37 @@ def git_source(source):
     return repository.removesuffix('.git'), base, fragment
 
 
-def _normalized_local_path(source):
+def _normalized_local_path(source, *, reject_traversal=False):
     if not isinstance(source, str):
         return None
-    path = Path(source)
     if source.startswith('file:'):
-        from amplifier_foundation.paths.resolution import parse_uri
+        from amplifier_foundation.paths.resolution import parse_uri, strip_uri_drive_prefix
         parsed = parse_uri(source)
-        path = Path(parsed.path)
+        path_text = parsed.path
+        if source.startswith('file://'):
+            address = urlsplit(source)
+            if address.netloc not in {'', 'localhost'}:
+                return None
+            path_text = unquote(address.path)
+        else:
+            path_text = unquote(path_text)
+        path = Path(strip_uri_drive_prefix(path_text))
         if parsed.subpath:
-            path /= parsed.subpath
+            subpath = unquote(parsed.subpath)
+            if reject_traversal and '..' in Path(subpath).parts:
+                return None
+            path /= subpath
+    else:
+        path = Path(source)
     if not path.is_absolute():
+        return None
+    if reject_traversal and '..' in path.parts:
         return None
     return Path(os.path.normpath(path))
 
 
 def _packaged_source_descriptor(path, home, consumer_payload, consumer_sha):
-    if consumer_payload is not None and consumer_sha:
+    if consumer_payload is not None:
         consumer_sources = consumer_payload / 'runtime' / 'sources'
         if path.is_relative_to(consumer_sources):
             rel = path.relative_to(consumer_sources).parts
@@ -210,34 +227,51 @@ def _packaged_source_descriptor(path, home, consumer_payload, consumer_sha):
 
 
 def _load_packaged_payload(payload, owner, expected_sha, generation_identity, home):
+    from ..consumer_bundles import _regular
     from ..consumer_runtime import _load_runtime_for_worker
     from ..staged_sources import owned_path
 
     owned_path(payload, owner)
-    expected_rev = None
+    validated_meta = None
     if expected_sha is None:
         expected_rev, expected_gen = generation_identity
         validated_path = owned_path(payload.parent / 'validated.json', home)
-        validated = json.loads(validated_path.read_text())
+        if _regular(validated_path).st_size > 4 * 1024 * 1024:
+            return None
+        validated = json.loads(validated_path.read_bytes())
         selection = validated.get('consumerBundle') if isinstance(validated, dict) else None
         expected_sha = selection.get('manifestSha256') if isinstance(selection, dict) else None
+        revision = validated.get('revision') if isinstance(validated, dict) else None
+        version = validated.get('version') if isinstance(validated, dict) else None
+        target = selection.get('target') if isinstance(selection, dict) else None
         if (not isinstance(validated, dict) or validated.get('generation') != expected_gen
-                or (expected_rev is not None and validated.get('revision') != expected_rev)
+                or not isinstance(revision, str) or not re.fullmatch(r'[a-f0-9]{40}', revision)
+                or (expected_rev is not None and revision != expected_rev)
+                or not isinstance(version, str) or not version
+                or not isinstance(target, str) or not target
                 or not isinstance(expected_sha, str)
                 or not re.fullmatch(r'[a-f0-9]{64}', expected_sha)):
             return None
+        validated_meta = (revision, version, target)
     runtime = _load_runtime_for_worker(payload, expected_sha256=expected_sha)
-    if expected_rev is not None and runtime.manifest.get('source') != expected_rev:
-        return None
+    if validated_meta is not None:
+        revision, version, target = validated_meta
+        if (runtime.manifest.get('source') != revision
+                or runtime.manifest.get('version') != version
+                or runtime.manifest.get('target') != target):
+            return None
     roots_by_rel = {row['root']: row['uri'] for row in runtime.sources}
     files_by_path = {row['path']: row for row in runtime.manifest['files']}
     return runtime, roots_by_rel, files_by_path
 
 
-def _packaged_portable_source(path, descriptor, payloads, home):
+def _packaged_portable_source(path, descriptor, payloads, verified_paths, home):
     from ..consumer_bundles import _verify_member
     from ..staged_sources import owned_path
 
+    if path in verified_paths:
+        return verified_paths[path]
+    verified_paths[path] = None
     payload, owner, source_id, expected_sha, generation_identity = descriptor
     if payload not in payloads:
         payloads[payload] = None
@@ -267,7 +301,9 @@ def _packaged_portable_source(path, descriptor, payloads, home):
     else:
         return None
     suffix = path.relative_to(payload / root_rel).as_posix()
-    return uri + ('#subdirectory=' + suffix if suffix != '.' else '')
+    portable = uri + ('#subdirectory=' + suffix if suffix != '.' else '')
+    verified_paths[path] = portable
+    return portable
 
 
 def portable_module_sources(plan, home):
@@ -293,7 +329,7 @@ def portable_module_sources(plan, home):
     consumer_payload = (Path(consumer_bundle).expanduser().resolve()
                         if consumer_bundle and consumer_sha and re.fullmatch(r'[a-f0-9]{64}', consumer_sha)
                         else None)
-    inspected, converted, payloads = {}, {}, {}
+    inspected, converted, payloads, verified_paths = {}, {}, {}, {}
 
     def git(root, *args):
         return subprocess.check_output(
@@ -310,14 +346,16 @@ def portable_module_sources(plan, home):
             continue
         converted[source] = source
         try:
-            path = _normalized_local_path(source)
+            strict_path = _normalized_local_path(source, reject_traversal=True)
+            if strict_path is not None:
+                packaged = _packaged_source_descriptor(strict_path, home, consumer_payload, consumer_sha)
+                if packaged is not None:
+                    portable = _packaged_portable_source(strict_path, packaged, payloads, verified_paths, home)
+                    if portable is not None:
+                        row['source'] = converted[source] = portable
+                    continue
+            path = strict_path if strict_path is not None else _normalized_local_path(source)
             if path is None:
-                continue
-            packaged = _packaged_source_descriptor(path, home, consumer_payload, consumer_sha)
-            if packaged is not None:
-                portable = _packaged_portable_source(path, packaged, payloads, home)
-                if portable is not None:
-                    row['source'] = converted[source] = portable
                 continue
             parts = path.relative_to(home).parts if path.is_relative_to(home) else ()
             if shared_objects is not None and path.is_relative_to(shared_objects):

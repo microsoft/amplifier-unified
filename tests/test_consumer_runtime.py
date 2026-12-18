@@ -901,11 +901,12 @@ def test_portable_module_sources_normalizes_packaged_runtime_layouts(tmp_path, m
     from amplifier_web import consumer_runtime
     from amplifier_web.host.components import portable_module_sources
 
-    home = tmp_path / "home"
+    # Include a space in the home path to verify percent-encoded file:// URIs work.
+    home = tmp_path / "my app home"
     home.mkdir()
     rev, gen = "a" * 40, "1" * 32
     if layout == "env":
-        payload_dir = tmp_path / "standalone-payload"
+        payload_dir = tmp_path / "standalone payload"
     elif layout == "applications":
         payload_dir = home / "updates/applications" / rev / gen / "payload"
     else:
@@ -920,14 +921,20 @@ def test_portable_module_sources_normalizes_packaged_runtime_layouts(tmp_path, m
         monkeypatch.delenv("AMPLIFIER_CONSUMER_BUNDLE_SHA256", raising=False)
         _write_validated(payload.parent, revision=rev, generation=gen, manifest_sha=sha)
 
-    loads = []
+    loads, verified = [], []
     original_load = consumer_runtime._load_runtime_for_worker
+    original_verify = consumer_runtime.PackagedRuntime._verify_tree
 
     def counted_load(*args, **kwargs):
         loads.append(args[0])
         return original_load(*args, **kwargs)
 
+    def counted_verify(self, target):
+        verified.append(target)
+        return original_verify(self, target)
+
     monkeypatch.setattr(consumer_runtime, "_load_runtime_for_worker", counted_load)
+    monkeypatch.setattr(consumer_runtime.PackagedRuntime, "_verify_tree", counted_verify)
     plan = {
         "tools": [
             {"module": "tool-demo", "source": str(mod_dir)},
@@ -948,21 +955,41 @@ def test_portable_module_sources_normalizes_packaged_runtime_layouts(tmp_path, m
     assert converted["tools"][3]["source"] == str(host_pkg)
     assert converted["agents"]["specialist"]["tools"][0]["source"] == uri + "#subdirectory=modules/tool-demo"
     assert loads == [payload.resolve()]
+    # Native path and file:// URI spellings for mod_dir share one subtree verification.
+    assert verified == [mod_dir, root]
+
+
+def test_normalized_local_path_handles_file_uris_encoding_and_rejects_remote_or_traversal():
+    """file:// URIs unquote paths, strip Windows drive slashes, and reject remote hosts or traversal."""
+    from amplifier_web.host.components import _normalized_local_path
+
+    assert _normalized_local_path("file://evil.invalid/tmp/x") is None
+    assert _normalized_local_path("file:///tmp/my%20app/a/../b", reject_traversal=True) is None
+    assert _normalized_local_path("file:///tmp/my%20app#subdirectory=a/../b", reject_traversal=True) is None
+    parsed = _normalized_local_path("file:///tmp/my%20app#subdirectory=modules/tool%20demo", reject_traversal=True)
+    assert parsed is not None and parsed.as_posix().endswith("/tmp/my app/modules/tool demo")
+    # Windows drive-letter stripping is handled via Foundation's strip_uri_drive_prefix.
+    from amplifier_foundation.paths.resolution import strip_uri_drive_prefix
+    assert strip_uri_drive_prefix("/C:/Users/me/my app") == "C:/Users/me/my app"
 
 
 @pytest.mark.parametrize("tamper", [
-    "tampered-file", "extra-file", "empty-untracked-dir",
-    "missing-validated", "sha-mismatch", "revision-mismatch", "symlink",
+    "tampered-file", "extra-file", "missing-file", "hardlink", "empty-untracked-dir",
+    "missing-validated", "sha-mismatch", "revision-mismatch",
+    "compact-revision-mismatch", "compact-version-mismatch", "compact-target-mismatch",
+    "symlink-in-root", "symlink-valid-id", "parent-traversal",
 ])
 def test_portable_module_sources_never_guesses_on_unverified_packaged_sources(tmp_path, monkeypatch, tamper):
-    """Unverified, modified, or symlinked packaged paths stay verbatim with no cross-call cache."""
+    """Unverified, modified, hardlinked, or symlinked packaged paths stay verbatim with no cross-call cache."""
     from amplifier_web.host.components import portable_module_sources
 
     monkeypatch.delenv("AMPLIFIER_CONSUMER_BUNDLE", raising=False)
     monkeypatch.delenv("AMPLIFIER_CONSUMER_BUNDLE_SHA256", raising=False)
     home = tmp_path / "home"
     rev, gen = "a" * 40, "1" * 32
-    payload_dir = home / "updates/applications" / rev / gen / "payload"
+    is_compact = tamper.startswith("compact-")
+    payload_dir = (home / "updates/a" / gen / "payload" if is_compact
+                   else home / "updates/applications" / rev / gen / "payload")
     payload, root, mod_dir, _host_pkg, sha, uri = _packaged_sub_module_payload(payload_dir, revision=rev)
     _write_validated(payload.parent, revision=rev, generation=gen, manifest_sha=sha)
 
@@ -975,6 +1002,10 @@ def test_portable_module_sources_never_guesses_on_unverified_packaged_sources(tm
         (mod_dir / "__init__.py").write_text('VALUE = "tampered"\n')
     elif tamper == "extra-file":
         (mod_dir / "extra.py").write_text("EXTRA = True\n")
+    elif tamper == "missing-file":
+        (mod_dir / "__init__.py").unlink()
+    elif tamper == "hardlink":
+        os.link(mod_dir / "__init__.py", tmp_path / "outside-hardlink.py")
     elif tamper == "empty-untracked-dir":
         untracked = root / "modules/untracked"
         untracked.mkdir()
@@ -983,12 +1014,28 @@ def test_portable_module_sources_never_guesses_on_unverified_packaged_sources(tm
         (payload.parent / "validated.json").unlink()
     elif tamper == "sha-mismatch":
         _write_validated(payload.parent, revision=rev, generation=gen, manifest_sha="0" * 64)
-    elif tamper == "revision-mismatch":
+    elif tamper in {"revision-mismatch", "compact-revision-mismatch"}:
         _write_validated(payload.parent, revision="f" * 40, generation=gen, manifest_sha=sha)
-    elif tamper == "symlink":
-        alias = root.parent / "alias"
+    elif tamper == "compact-version-mismatch":
+        receipt = json.loads((payload.parent / "validated.json").read_text())
+        receipt["version"] = "9.9.9"
+        (payload.parent / "validated.json").write_text(json.dumps(receipt))
+    elif tamper == "compact-target-mismatch":
+        receipt = json.loads((payload.parent / "validated.json").read_text())
+        receipt["consumerBundle"]["target"] = "windows-x86_64"
+        (payload.parent / "validated.json").write_text(json.dumps(receipt))
+    elif tamper == "symlink-in-root":
+        link = root / "modules/link-demo"
+        link.symlink_to(mod_dir, target_is_directory=True)
+        source = str(link)
+    elif tamper == "symlink-valid-id":
+        alias = root.parent / ("f" * 24)
         alias.symlink_to(root, target_is_directory=True)
         source = str(alias / "modules/tool-demo")
+    elif tamper == "parent-traversal":
+        alias = root.parent / "alias"
+        alias.symlink_to(root, target_is_directory=True)
+        source = f"{alias}/../{root.name}/modules/tool-demo"
 
     plan = {"tools": [{"module": "tool-demo", "source": source}]}
     assert portable_module_sources(plan, home) == plan
@@ -1049,9 +1096,11 @@ async def test_fork_and_recovery_from_packaged_release_survive_app_update(tmp_pa
     assert prepared.mount_plan["tools"][0]["source"] == uri + "#subdirectory=modules/tool-demo"
 
 
-async def test_prepare_bundle_migrates_retired_packaged_source_on_new_release(tmp_path, monkeypatch):
-    """A pre-existing configuration.json pointing at a retained old release still prepares on the new release."""
+async def test_prepare_bundle_active_retired_and_deleted_packaged_sources(tmp_path, monkeypatch):
+    """Active paths stay physically pinned; retained retired paths migrate; deleted paths fail closed."""
+    import shutil
     from amplifier_foundation import Bundle
+    from amplifier_foundation.sources.policy import SourceResolutionDenied
     from amplifier_web.host.components import prepare_bundle
 
     home = tmp_path / "home"
@@ -1060,17 +1109,45 @@ async def test_prepare_bundle_migrates_retired_packaged_source_on_new_release(tm
     payload1, _r1, mod1, _h1, sha1, uri = _packaged_sub_module_payload(
         home / "updates/applications" / rev1 / gen1 / "payload", revision=rev1, source_id="b" * 24)
     _write_validated(payload1.parent, revision=rev1, generation=gen1, manifest_sha=sha1)
-    payload2, _r2, _mod2, _h2, sha2, _uri2 = _packaged_sub_module_payload(
+    payload2, _r2, mod2, _h2, sha2, _uri2 = _packaged_sub_module_payload(
         home / "updates/applications" / rev2 / gen2 / "payload", revision=rev2, source_id="d" * 24)
     _write_validated(payload2.parent, revision=rev2, generation=gen2, manifest_sha=sha2)
 
     monkeypatch.setenv("AMPLIFIER_CONSUMER_BUNDLE", str(payload2))
     monkeypatch.setenv("AMPLIFIER_CONSUMER_BUNDLE_SHA256", sha2)
     monkeypatch.setenv("AMPLIFIER_RUNTIME_IMMUTABLE", "1")
+    expected_uri = uri + "#subdirectory=modules/tool-demo"
+
+    # 1. Active-release path: mount_plan stores portable URI, resolver receives physical path.
+    seen_active = []
     with source_scope():
-        prepared = await prepare_bundle(
+        prepared_active = await prepare_bundle(
+            Bundle(name="work", version="1.0.0", tools=[{"module": "tool-demo", "source": str(mod2)}]),
+            source_home=home,
+            install_deps=False,
+            source_resolver=lambda module, src: (seen_active.append((module, src)), src)[1],
+        )
+    assert prepared_active.mount_plan["tools"][0]["source"] == expected_uri
+    assert seen_active == [("tool-demo", str(mod2))]
+
+    # 2. Retained retired-release path: not pinned back to Release 1; resolver receives portable URI.
+    seen_retired = []
+    with source_scope():
+        prepared_retired = await prepare_bundle(
             Bundle(name="work", version="1.0.0", tools=[{"module": "tool-demo", "source": str(mod1)}]),
             source_home=home,
             install_deps=False,
+            source_resolver=lambda module, src: (seen_retired.append((module, src)), src)[1],
         )
-    assert prepared.mount_plan["tools"][0]["source"] == uri + "#subdirectory=modules/tool-demo"
+    assert prepared_retired.mount_plan["tools"][0]["source"] == expected_uri
+    assert seen_retired == [("tool-demo", expected_uri)]
+
+    # 3. Deleted retired-release path: cannot verify provenance, fails closed with SourceResolutionDenied.
+    shutil.rmtree(home / "updates/applications" / rev1)
+    with source_scope():
+        with pytest.raises(SourceResolutionDenied, match="outside the selected release"):
+            await prepare_bundle(
+                Bundle(name="work", version="1.0.0", tools=[{"module": "tool-demo", "source": str(mod1)}]),
+                source_home=home,
+                install_deps=False,
+            )
