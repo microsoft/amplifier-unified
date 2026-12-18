@@ -30,6 +30,9 @@ def definitions(schema, string):
         schema({'type': {'const': 'box'}, 'label': string(2000)}, ['type']),
         schema({'type': {'const': 'arrow'}, 'from': point, 'to': point, 'label': string(2000)}, ['type', 'from', 'to']),
         schema({'type': {'const': 'freehand'}, 'points': {'type': 'array', 'maxItems': 16384, 'items': point}}),
+        schema({'type': {'const': 'marker'},
+                'points': {'type': 'array', 'maxItems': 16384, 'items': point},
+                'opacity': {'type': 'number', 'exclusiveMinimum': 0, 'maximum': 1}}, ['type', 'points']),
         schema({'type': {'const': 'diagram'}, 'title': string(2000),
                 'nodes': {'type': 'array', 'maxItems': 256, 'items': schema({
                     'id': string(200), 'label': string(2000), 'frame': rect, 'colorHex': color},
@@ -48,7 +51,7 @@ def definitions(schema, string):
     session = {'sessionId': string(200), 'nativeProject': string(4000)}
     return {
         'ink.list': ('Read this conversation’s answer ink, status and host control lease.', schema(session, ['sessionId'])),
-        'ink.upsert': ('Add or replace persistent answer ink in global display points. kind and anchor use InkOverlayKit tagged objects; ink never expires.', schema({
+        'ink.upsert': ('Add or replace persistent answer ink in global display points: callout, box, arrow, freehand, marker or diagram. kind and anchor use InkOverlayKit tagged objects; ink never expires.', schema({
             **session, 'id': string(200), 'kind': kind, 'bounds': rect,
             'colorHex': color, 'strokeWidth': {'type': 'number', 'exclusiveMinimum': 0, 'maximum': 256},
             'anchor': anchor, 'anchorStatus': {'enum': ['active', 'stale']}},
@@ -341,7 +344,9 @@ class InkOverlayManager:
                 raise AppError('A conversation can contain at most 200 ink items.', 409)
             old = state['items'].get(args['id'], {})
             item = {key: args[key] for key in ('id', 'kind', 'bounds')}
-            item.update(colorHex=args.get('colorHex', '#38BDF8'), strokeWidth=args.get('strokeWidth', 2.5),
+            marker = args['kind']['type'] == 'marker'
+            item.update(colorHex=args.get('colorHex', '#FACC15' if marker else '#38BDF8'),
+                        strokeWidth=args.get('strokeWidth', 18.0 if marker else 2.5),
                         anchor=args.get('anchor', {'type': 'display', 'displayID': 0}),
                         anchorStatus=args.get('anchorStatus', 'active'), createdAt=old.get('createdAt', _iso(now)),
                         updatedAt=_iso(now), ephemeral=False)

@@ -30,8 +30,11 @@ Keep display points, screenshot pixels, and window coordinates distinct.
 ## Explain with persistent answer ink
 
 Use `ink.upsert` for persistent vector annotations: boxes, arrows, callouts,
-freehand paths, or diagrams, with stable IDs and this conversation's sessionId.
+freehand paths, marker highlights, or diagrams, with stable IDs and this
+conversation's sessionId.
 Discover the schema for tagged `kind`, `bounds`, and `anchor` objects.
+Markers default to yellow (`#FACC15`) and an 18-point stroke; optional
+`kind.opacity` must be greater than 0 and at most 1.
 Choose display- or window-anchored ink from the observed display/window IDs.
 Update an existing ID rather than repeatedly drawing the same annotation.
 Answer ink stays visible until explicitly updated or cleared; it never expires.
