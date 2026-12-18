@@ -24,17 +24,21 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import os
 
 from . import resource_files
 
+_LOG = logging.getLogger(__name__)
 COLLECTIONS = ('nodes', 'turns', 'retiredUsageNodes')
 PAGE_ROWS = 128
 
 # Keyed SQLite execution store is enabled by default now that the Stage 2A.0
-# storage_layout downgrade fence has shipped in tagged releases. Set
+# storage_layout downgrade fence has shipped in tagged releases (>= 0.145.5
+# supports both execution v3 and worker v1 cleanly). Set
 # AMPLIFIER_EXECUTION_STORE=json (or 0/false/off/legacy/disabled) to opt out
 # for new v1/v2 owners; existing v3 owners continue updating in v3 safely.
+_ENABLED_VALUES = frozenset({'', 'sqlite', '1', 'true', 'on', 'enabled'})
 _DISABLED_VALUES = frozenset({'json', '0', 'false', 'off', 'legacy', 'disabled'})
 _ENABLED_OVERRIDE: bool | None = None
 
@@ -42,7 +46,12 @@ _ENABLED_OVERRIDE: bool | None = None
 def use_sqlite_execution() -> bool:
     if _ENABLED_OVERRIDE is not None:
         return _ENABLED_OVERRIDE
-    return os.environ.get('AMPLIFIER_EXECUTION_STORE', 'sqlite').strip().lower() not in _DISABLED_VALUES
+    raw = os.environ.get('AMPLIFIER_EXECUTION_STORE', '').strip().lower()
+    if raw in _DISABLED_VALUES:
+        return False
+    if raw not in _ENABLED_VALUES:
+        _LOG.warning("Unrecognized AMPLIFIER_EXECUTION_STORE=%r; defaulting to 'sqlite'.", raw)
+    return True
 
 
 def set_enabled(value: bool | None) -> None:

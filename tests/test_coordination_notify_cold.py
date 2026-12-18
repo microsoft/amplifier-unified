@@ -54,7 +54,7 @@ def record_loads(monkeypatch):
     calls = []
     original = cold_display.load
     def load(db, ref):
-        calls.append(ref['$resource'])
+        calls.append(ref.get('$resource') or ref.get('$sqliteExecution') or ref.get('$sqliteWorkers'))
         return original(db, ref)
     monkeypatch.setattr(cold_display, 'load', load)
     return calls

@@ -80,6 +80,8 @@ async def test_storage_migration_skips_redundant_capture_and_revalidates_on_conc
         monkeypatch.setattr(resource_files, "detach_many", counted_detach_many)
         await storage_migration._maintenance_async(app)
         assert capture_calls == 1
+        # Only the walk batch called detach_many (NOT a redundant full re-detach inside finish()).
+        assert len(detach_many_calls) == 1
         assert app.db.execute("SELECT 1 FROM state_resources WHERE id=?", (kept["$resource"],)).fetchone() is not None
         assert app.db.execute("SELECT 1 FROM state_resources WHERE id=?", (orphan["$resource"],)).fetchone() is None
 
@@ -109,8 +111,46 @@ async def test_storage_migration_skips_redundant_capture_and_revalidates_on_conc
         monkeypatch.setattr(resource_files, "detach_many", mutating_detach_many)
         await storage_migration._maintenance_async(app)
         assert injected is True
+        assert app._resource_scan_status.get("reason") == "resource-index-changed"
         # Because revalidation failed closed on resource-index-changed, orphan2 was NOT deleted!
         assert app.db.execute("SELECT 1 FROM state_resources WHERE id=?", (orphan2["$resource"],)).fetchone() is not None
+    finally:
+        await app.close()
+
+
+async def test_storage_migration_witness_catches_same_connection_ddl(tmp_path: Path, monkeypatch):
+    """Same-connection DROP+RENAME of a durable root table bumps schema_version and preserves newly rooted resources."""
+    monkeypatch.setattr(storage_migration, "maintenance", lambda _service: None)
+    app = AppService(tmp_path / "app", workspace=tmp_path)
+    try:
+        await app.dispatch("session.create", {})
+        session = app._session()
+        sid = session["id"]
+        kept = resource_files.put(app.db, {"keep": True})
+        ddl_target = resource_files.put(app.db, {"ddl-protected": True})
+        session["customAttachment"] = kept
+        app._save_changes(sessions={sid})
+        app.db.execute("CREATE TABLE IF NOT EXISTS client_views (id TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        app.db.execute("CREATE TABLE _ddl_staging (id TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        app.db.execute("INSERT INTO _ddl_staging VALUES (?, ?)", ("ddl-root", json.dumps({"ref": ddl_target})))
+        app.db.commit()
+
+        real_detach_many = resource_files.detach_many
+        ddl_injected = False
+
+        def ddl_detach_many(conn, ids):
+            nonlocal ddl_injected
+            res = real_detach_many(conn, ids)
+            if not ddl_injected and kept["$resource"] in res:
+                ddl_injected = True
+                conn.execute("DROP TABLE client_views")
+                conn.execute("ALTER TABLE _ddl_staging RENAME TO client_views")
+            return res
+
+        monkeypatch.setattr(resource_files, "detach_many", ddl_detach_many)
+        await storage_migration._maintenance_async(app)
+        assert ddl_injected is True
+        assert app.db.execute("SELECT 1 FROM state_resources WHERE id=?", (ddl_target["$resource"],)).fetchone() is not None
     finally:
         await app.close()
 

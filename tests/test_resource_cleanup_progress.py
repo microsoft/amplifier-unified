@@ -187,28 +187,30 @@ async def test_stable_live_capture_still_rechecks_external_writes_before_pruning
     app, keep, garbage = setup(tmp_path)
     app._state['keep'] = keep
     competitor = sqlite3.connect(tmp_path / 'app.sqlite3', timeout=0)
-    capture = resource_roots.capture
-    calls = 0
+    injected = 0
 
-    def capture_then_external_write(db):
-        nonlocal calls
-        snapshot = capture(db)
-        calls += 1
-        if calls == 2:
-            # An external writer can commit after the unchanged live capture
-            # but before this connection acquires its writer transaction.
-            if change == 'durable':
-                competitor.execute('INSERT INTO client_views VALUES(?,?)',
-                                   ('late', json.dumps({'keep': garbage})))
-            else:
-                competitor.execute('UPDATE state_resources SET value=? WHERE id=?',
-                                   (json.dumps({'keep': garbage}), keep['$resource']))
-            competitor.commit()
-        return snapshot
+    class InterceptingConnection(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            nonlocal injected
+            if not injected and isinstance(sql, str) and sql.strip().upper() == 'BEGIN IMMEDIATE':
+                injected += 1
+                # An external writer can commit after the unchanged live capture
+                # but before this connection acquires its writer transaction.
+                if change == 'durable':
+                    competitor.execute('INSERT INTO client_views VALUES(?,?)',
+                                       ('late', json.dumps({'keep': garbage})))
+                else:
+                    competitor.execute('UPDATE state_resources SET value=? WHERE id=?',
+                                       (json.dumps({'keep': garbage}), keep['$resource']))
+                competitor.commit()
+            return super().execute(sql, *args, **kwargs)
 
-    monkeypatch.setattr(resource_roots, 'capture', capture_then_external_write)
+    old_db = app.db
+    app.db = sqlite3.connect(tmp_path / 'app.sqlite3', factory=InterceptingConnection)
+    old_db.close()
     try:
         await storage_migration._maintenance_async(app)
+        assert injected == 1
         assert app._resource_scan_status['blocked']
         assert app._resource_scan_status['reason'] == {
             'durable': 'durable-roots-changed', 'index': 'resource-index-changed'}[change]
