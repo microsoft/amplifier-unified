@@ -871,3 +871,104 @@ def test_tail_edit_preserves_earlier_structured_visible_reference_in_place_for_c
     )
     assert 'Removed future submission' not in json.dumps(broad_prepared['context'])
     assert broad_prepared['context'][-1] == ref_row
+
+
+def test_tail_edit_preserves_multiset_same_text_entries_and_rejects_noncanonical_wrappers(tmp_path):
+    from amplifier_web.automatic_history import display_message, revision
+    from amplifier_web.session_files import project_slug
+    from amplifier_web.session_store import _VISIBLE_REFERENCE_HEADER
+    workspace = tmp_path / 'workspace'; workspace.mkdir()
+    store = SessionStore.for_app(tmp_path, workspace)
+
+    # 1. Two distinct retained UI-only entries with identical text (different via/attachments)
+    #    where an earlier canonical wrapper only covers the first entry: keeping the
+    #    earlier wrapper in-place MUST NOT drop the second entry on final reconstruction.
+    first_ui = {'id': 'u-chat', 'role': 'user', 'text': 'again', 'via': 'chat'}
+    second_ui = {'id': 'u-call', 'role': 'user', 'text': 'again', 'via': 'call', 'voiceId': 'v-2'}
+    first_ref = {
+        'role': 'user',
+        'content': _VISIBLE_REFERENCE_HEADER + json.dumps(
+            [{'role': 'user', 'text': 'again', 'via': 'chat'}], ensure_ascii=False
+        ),
+        'metadata': {'amplifier_visible_reference': True},
+    }
+    rows = [
+        {'role': 'user', 'content': 'Turn 1'},
+        {'role': 'assistant', 'content': 'Reply 1'},
+        first_ref,
+        {'role': 'user', 'content': 'Turn 2'},
+        {'role': 'assistant', 'content': 'Reply 2'},
+        {'role': 'user', 'content': 'Turn 3 to edit'},
+    ]
+    store.save('multiset-source', rows, {'bundle': 'anchors'}, preserve_system=True)
+    item = {
+        'id': 'multiset-source',
+        'runtimeSessionId': 'multiset-source',
+        'nativeIdentity': 'multiset-source',
+        'nativeProject': project_slug(workspace),
+        'workspace': str(workspace),
+        'bundle': 'anchors',
+        'status': 'idle',
+    }
+    item['nativeRevision'] = revision(item)
+    item['messages'] = [
+        display_message(rows[0], 0, item),
+        display_message(rows[1], 1, item),
+        first_ui,
+        display_message(rows[3], 3, item),
+        display_message(rows[4], 4, item),
+        second_ui,
+        display_message(rows[5], 5, item),
+    ]
+    prepared = fork_session(
+        tmp_path, item, 'multiset-source',
+        before_message_id=item['messages'][6]['id'],
+        prepare_only=True,
+    )
+    assert prepared['context'][:5] == rows[:5]
+    assert prepared['context'][2] == first_ref
+    tail_ref = prepared['context'][-1]
+    assert tail_ref['metadata'] == {'amplifier_visible_reference': True}
+    tail_entries = json.loads(tail_ref['content'][len(_VISIBLE_REFERENCE_HEADER):])
+    assert tail_entries == [{'role': 'user', 'text': 'again', 'via': 'call'}]
+
+    # 2. Mixed-content wrapper (e.g. list content with an unvalidated image block)
+    #    and duplicate overlapping wrapper claiming an already-consumed entry must
+    #    both be stripped rather than preserved in-place.
+    mixed_ref = {
+        'role': 'user',
+        'content': [
+            {'type': 'text', 'text': first_ref['content']},
+            {'type': 'image', 'data': 'unvalidated-payload'},
+        ],
+        'metadata': {'amplifier_visible_reference': True},
+    }
+    bad_rows = [
+        rows[0],
+        rows[1],
+        mixed_ref,
+        first_ref,
+        copy.deepcopy(first_ref),  # overlapping duplicate claiming already-consumed entry
+        rows[3],
+        rows[4],
+        rows[5],
+    ]
+    store.save('mixed-source', bad_rows, {'bundle': 'anchors'}, preserve_system=True)
+    bad_item = {**item, 'id': 'mixed-source', 'runtimeSessionId': 'mixed-source', 'nativeIdentity': 'mixed-source'}
+    bad_item['nativeRevision'] = revision(bad_item)
+    bad_item['messages'] = [
+        display_message(bad_rows[0], 0, bad_item),
+        display_message(bad_rows[1], 1, bad_item),
+        first_ui,
+        display_message(bad_rows[5], 5, bad_item),
+        display_message(bad_rows[6], 6, bad_item),
+        display_message(bad_rows[7], 7, bad_item),
+    ]
+    bad_prepared = fork_session(
+        tmp_path, bad_item, 'mixed-source',
+        before_message_id=bad_item['messages'][5]['id'],
+        prepare_only=True,
+    )
+    assert 'unvalidated-payload' not in json.dumps(bad_prepared['context'])
+    refs = [r for r in bad_prepared['context'] if (r.get('metadata') or {}).get('amplifier_visible_reference')]
+    assert refs == [first_ref]
