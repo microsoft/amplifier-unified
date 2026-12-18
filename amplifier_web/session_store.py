@@ -146,8 +146,50 @@ def user_boundaries(messages, visible_messages, *, source=None):
     return boundaries
 
 
-def visible_reference(messages, visible):
-    """Preserve UI-only conversation as labelled history, never invented tool work."""
+_VISIBLE_REFERENCE_HEADER = (
+    'Historical conversation reference from the visible chat, not a new request. '
+    'These entries are not separately represented in the saved Amplifier context. '
+    'Spoken exchanges may not have required delegation; a typed submission may not have executed. '
+    'Do not replay any work or infer tool results from this reference.\n'
+)
+
+
+def _parse_visible_reference_entries(row):
+    """Return entries only for a canonical generated visible-reference user row."""
+    if (not isinstance(row, dict)
+            or set(row.keys()) != {'role', 'content', 'metadata'}
+            or row.get('role') != 'user'
+            or type(row.get('content')) is not str
+            or row.get('metadata') != {'amplifier_visible_reference': True}):
+        return None
+    content = row['content']
+    if not content.startswith(_VISIBLE_REFERENCE_HEADER):
+        return None
+    try:
+        entries = json.loads(content[len(_VISIBLE_REFERENCE_HEADER):])
+    except (ValueError, TypeError):
+        return None
+    if (not isinstance(entries, list) or not entries
+            or not all(isinstance(item, dict)
+                       and set(item.keys()).issubset({'role', 'text', 'via', 'attachments'})
+                       for item in entries)):
+        return None
+    # Require exact canonical serialization equality so duplicate JSON keys or
+    # non-canonical text cannot smuggle removed content past json.loads().
+    if content != _VISIBLE_REFERENCE_HEADER + json.dumps(entries, ensure_ascii=False):
+        return None
+    return entries
+
+
+def _format_visible_reference(entries):
+    if not entries:
+        return []
+    return [{'role': 'user', 'content': _VISIBLE_REFERENCE_HEADER + json.dumps(entries, ensure_ascii=False),
+             'metadata': {'amplifier_visible_reference': True}}]
+
+
+def _missing_visible_entries(messages, visible):
+    """Return retained visible entries not yet represented in ``messages``."""
     represented = {(row.get('role'), text_content(row)) for row in messages}
     for row in messages:
         content = text_content(row)
@@ -178,14 +220,12 @@ def visible_reference(messages, visible):
         if row.get('role') == 'user' and any(matches_user(m, row) for m in messages):
             continue
         missing.append({k: row[k] for k in ('role', 'text', 'via', 'attachments') if k in row})
-    if not missing:
-        return []
-    return [{'role': 'user', 'content':
-             'Historical conversation reference from the visible chat, not a new request. '
-             'These entries are not separately represented in the saved Amplifier context. '
-             'Spoken exchanges may not have required delegation; a typed submission may not have executed. '
-             'Do not replay any work or infer tool results from this reference.\n' + json.dumps(missing, ensure_ascii=False),
-             'metadata': {'amplifier_visible_reference': True}}]
+    return missing
+
+
+def visible_reference(messages, visible):
+    """Preserve UI-only conversation as labelled history, never invented tool work."""
+    return _format_visible_reference(_missing_visible_entries(messages, visible))
 
 
 def complete_tool_exchanges(messages, *, positions=None):
@@ -526,11 +566,45 @@ def fork_session(home, source, target_id, *, turn=None, after_message_id=None, b
         from .response_completion import invalidate_removed
         invalidate_removed({"messages": visible}, removed_ids)
     # A full copy retains historical references even when their UI copies are
-    # hidden. Partial edits rebuild references only from their retained prefix,
-    # because an old wrapper may also describe messages after the edit boundary.
-    retained = [(index, row) for index, row in enumerate(messages)
-                if (turn is None and after_message_id is None and before_message_id is None)
-                or not (row.get('metadata') or {}).get('amplifier_visible_reference')]
+    # hidden. Partial edits strip legacy/broad/non-canonical wrappers that could
+    # describe removed future messages, while keeping canonical structured
+    # wrappers in-place when every entry matches an unrepresented entry strictly
+    # inside the retained prefix (preserving canonical prefix hashes for
+    # compaction checkpoints). Preserve multiset accounting through final
+    # reconstruction so distinct same-text retained entries are never dropped.
+    partial = turn is not None or after_message_id is not None or before_message_id is not None
+    partial_remaining_missing = None
+    if not partial or not any((row.get('metadata') or {}).get('amplifier_visible_reference') for row in messages):
+        retained = list(enumerate(messages))
+    elif recovery:
+        retained = [(index, row) for index, row in enumerate(messages)
+                    if not (row.get('metadata') or {}).get('amplifier_visible_reference')]
+    else:
+        from collections import Counter
+        base_messages = [row for row in messages if not (row.get('metadata') or {}).get('amplifier_visible_reference')]
+        initial_missing = _missing_visible_entries(base_messages, visible)
+        entry_key = lambda item: json.dumps(item, sort_keys=True, ensure_ascii=False)
+        missing_keys = [entry_key(item) for item in initial_missing]
+        available = Counter(missing_keys)
+        retained = []
+        for index, row in enumerate(messages):
+            if not (row.get('metadata') or {}).get('amplifier_visible_reference'):
+                retained.append((index, row))
+                continue
+            entries = _parse_visible_reference_entries(row)
+            if entries is None:
+                continue
+            needed = Counter(entry_key(item) for item in entries)
+            if all(available[k] >= count for k, count in needed.items()):
+                available.subtract(needed)
+                retained.append((index, row))
+        # Preserve original order for any retained entries not covered by kept wrappers.
+        leftover_counts = Counter(available)
+        partial_remaining_missing = []
+        for item, key in zip(initial_missing, missing_keys):
+            if leftover_counts[key] > 0:
+                partial_remaining_missing.append(item)
+                leftover_counts[key] -= 1
     target_positions = {}
     if recovery:
         from .session_health import recovery_context
@@ -547,7 +621,11 @@ def fork_session(home, source, target_id, *, turn=None, after_message_id=None, b
     if not prepare_only and source.get('composerImageReferences') is True:
         from .composer_handoff import inline_composer_uploads
         messages = inline_composer_uploads(store.directory(source_id), messages, saved=saved[0] if saved else [])
-    references = visible_reference(messages, visible)
+    references = (
+        _format_visible_reference(partial_remaining_missing)
+        if partial_remaining_missing is not None
+        else visible_reference(messages, visible)
+    )
     messages.extend(references)
     through_turn = user_offset + sum(row.get('role') == 'user' for row in visible)
     now = datetime.now(UTC).isoformat()
