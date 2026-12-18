@@ -420,6 +420,8 @@ async def test_at5_full_silent_voice_pause_side_task_resume_cancel_flow(continui
             return {"accepted": True, "result": {"state": "working", "completed": True}}
         if action == "conversation.stop":
             session["status"] = "stopped"
+            session["interruptionRevision"] = session.get("interruptionRevision", 0) + 1
+            session["lastInterruption"] = {"commandId": kwargs.get("command_id")}
             session.pop("executionSuspension", None)
             return {"accepted": True, "result": {"state": "stopped"}}
         raise AssertionError(f"Unexpected dispatch: {action}")
@@ -579,6 +581,8 @@ async def test_spoken_cancel_with_explicit_discard_target_stops_then_delegates(c
         order.append(action)
         if action == "conversation.stop":
             session["status"] = "stopped"
+            session["interruptionRevision"] = session.get("interruptionRevision", 0) + 1
+            session["lastInterruption"] = {"commandId": kwargs.get("command_id")}
             session.pop("executionSuspension", None)
             return {"accepted": True, "result": {"state": "stopped"}}
         raise AssertionError(f"Unexpected dispatch: {action}")
@@ -709,6 +713,8 @@ async def test_spoken_mode_realtime_tool_routes_pause_resume_cancel_keeping_call
             return {"accepted": True, "result": {"state": "working", "completed": True}}
         if action == "conversation.stop":
             session["status"] = "stopped"
+            session["interruptionRevision"] = session.get("interruptionRevision", 0) + 1
+            session["lastInterruption"] = {"commandId": kwargs.get("command_id")}
             session.pop("executionSuspension", None)
             return {"accepted": True, "result": {"state": "stopped"}}
         raise AssertionError(f"Unexpected dispatch: {action}")
@@ -915,6 +921,8 @@ async def test_live_delegate_routes_pause_resume_cancel_keeping_call_live(contin
             return {"accepted": True, "result": {"state": "working", "completed": True}}
         if action == "conversation.stop":
             session["status"] = "stopped"
+            session["interruptionRevision"] = session.get("interruptionRevision", 0) + 1
+            session["lastInterruption"] = {"commandId": kwargs.get("command_id")}
             session.pop("executionSuspension", None)
             return {"accepted": True, "result": {"state": "stopped"}}
         raise AssertionError(f"Unexpected dispatch: {action}")
@@ -1027,6 +1035,7 @@ async def test_async_stop_settlement_waits_before_discard_target_and_refuses_unc
         captured_stop_args.append(dict(args))
         timeline.append("stop_dispatched")
         session["interruptionRevision"] = session.get("interruptionRevision", 0) + 1
+        session["lastInterruption"] = {"commandId": kwargs.get("command_id")}
         session["status"] = "stopping"
         service.push_snapshot()
 
@@ -1830,3 +1839,138 @@ async def test_empty_shell_control_frame_does_not_clear_paused_status_platter(co
     await call._sync_task_status_platter({"shellClientId": "shell-1"})
     assert call._task_status_platter_active is True
     assert service.ink_overlay.calls == []
+
+
+async def test_stop_settlement_requires_revision_increment_and_matching_command_id(continuity_voice_http):
+    """Dispatched conversation.stop must NOT settle on unchanged revision or missing lastInterruption.commandId."""
+    client, manager, _, service = continuity_voice_http
+    session = service.state["sessions"][0]
+
+    resp = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp.status == 200
+    call = manager.call
+
+    # 1. Idle session with unchanged revision (pre_rev == stop_rev == 5) and no lastInterruption -> NOT settled.
+    session.update(status="idle", interruptionRevision=5)
+    session.pop("lastInterruption", None)
+    outcome, _ = await call._wait_for_stop_settlement(
+        None,
+        pre_rev=5,
+        stop_rev=5,
+        command_id="voice-spoken-stop:test:1",
+        timeout=0.0,
+    )
+    assert outcome == "unknown"
+
+    # 2. Incremented revision (6) but missing lastInterruption.commandId -> NOT settled.
+    session.update(status="stopped", interruptionRevision=6)
+    session.pop("lastInterruption", None)
+    outcome2, _ = await call._wait_for_stop_settlement(
+        None,
+        pre_rev=5,
+        stop_rev=6,
+        command_id="voice-spoken-stop:test:1",
+        timeout=0.0,
+    )
+    assert outcome2 == "unknown"
+
+    # 3. Incremented revision (6) AND exact matching commandId -> settled!
+    session["lastInterruption"] = {"commandId": "voice-spoken-stop:test:1"}
+    outcome3, _ = await call._wait_for_stop_settlement(
+        None,
+        pre_rev=5,
+        stop_rev=6,
+        command_id="voice-spoken-stop:test:1",
+        timeout=0.0,
+    )
+    assert outcome3 == "stopped"
+
+
+async def test_cancel_discard_refused_if_superseded_during_receipt_persistence(continuity_voice_http):
+    """If a newer interruption lands while persisting the cancel receipt, discard_target must be refused."""
+    client, manager, _, service = continuity_voice_http
+    session = service.state["sessions"][0]
+
+    async def stop_dispatch(action, args, **kwargs):
+        assert action == "conversation.stop"
+        session["status"] = "stopped"
+        session["interruptionRevision"] = session.get("interruptionRevision", 0) + 1
+        session["lastInterruption"] = {"commandId": kwargs.get("command_id")}
+        return {"accepted": True, "result": {"state": "stopped"}}
+
+    service.dispatch = stop_dispatch
+    resp = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp.status == 200
+    call = manager.call
+    session.update(
+        status="working",
+        interruptionRevision=3,
+        collaborationGeneration={"id": "gen-race-rec", "interruptionRevision": 3},
+    )
+
+    orig_record = call._record_voice_continuity_receipt
+
+    async def supersede_during_receipt(*args, **kwargs):
+        await orig_record(*args, **kwargs)
+        # Simulate another interruption landing while receipt persistence held/yielded.
+        session["interruptionRevision"] += 1
+        session["lastInterruption"] = {"commandId": "other-stop-during-receipt"}
+
+    call._record_voice_continuity_receipt = supersede_during_receipt
+
+    await call.handle({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item-sup-during-rec",
+        "transcript": "Cancel that, discard the TextEdit draft",
+    })
+    if call.tasks:
+        await asyncio.gather(*list(call.tasks))
+
+    # Cleanup MUST NOT be delegated because revision & commandId changed during receipt persistence.
+    assert service.calls == []
+    assert any(
+        c[0] == "ink.upsert" and "Stop unconfirmed" in c[1]["kind"]["text"]
+        for c in service.ink_overlay.calls
+    )
+
+
+@pytest.mark.parametrize("resting_status", ["ready", "error"])
+async def test_cancel_with_discard_target_delegates_when_resting_in_ready_or_error(continuity_voice_http, resting_status):
+    """When nothing is running and status is 'ready' or 'error', 'Cancel that, <cleanup>' must delegate cleanup."""
+    client, manager, _, service = continuity_voice_http
+    session = service.state["sessions"][0]
+    dispatched: list[str] = []
+
+    async def unexpected_dispatch(action, args, **kwargs):
+        dispatched.append(action)
+        raise AssertionError(f"Should not dispatch {action} when no cancellable work exists")
+
+    service.dispatch = unexpected_dispatch
+    service.result.set()
+
+    resp = await client.post("/api/voice/connect", json={"sdp": "v=0", "provider": "auto", "replyMode": "silent"})
+    assert resp.status == 200
+    call = manager.call
+    session.update(status=resting_status, interruptionRevision=1)
+    session.pop("executionSuspension", None)
+
+    await call.handle({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": f"item-rest-{resting_status}",
+        "transcript": "Cancel that, discard the TextEdit draft",
+    })
+    if call.tasks:
+        await asyncio.gather(*list(call.tasks))
+
+    assert dispatched == []
+    assert len(service.calls) == 1
+    assert "discard the TextEdit draft" in service.calls[0][0]
+    assert not any(
+        m.get("source") == "voice_continuity" and (m.get("voiceContinuity") or {}).get("outcome") == "superseded"
+        for m in session["messages"]
+    )
+
+
+def test_more_date_and_phone_patterns_rejected_without_math_prefix():
+    assert evaluate_inline_side_task("12-25-2026") is None
+    assert evaluate_inline_side_task("1-800-555-1234") is None

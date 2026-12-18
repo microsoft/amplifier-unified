@@ -1939,7 +1939,14 @@ class VoiceCall:
                 summary=msg,
             )
             if self.reply_mode == "silent":
-                await self._surface_silent_platter(msg, level="attention", title="Task paused")
+                platter_title = (
+                    "Task paused"
+                    if pause_status in {"paused", "requested"}
+                    else "Pause failed"
+                    if pause_status == "failed"
+                    else "Pause"
+                )
+                await self._surface_silent_platter(msg, level="attention", title=platter_title)
                 await self._sync_task_status_platter()
             return {
                 "handled": True,
@@ -2034,15 +2041,24 @@ class VoiceCall:
                 command_id = f"voice-spoken-stop:{self.id or 'call'}:{did}"
                 outcome, summary = await self._cancel_active_or_paused_work(command_id=command_id, origin="ui")
                 if intent.discard_target:
-                    live_session = self._current_session()
-                    stop_cmd_bound = (
-                        isinstance(live_session, dict)
-                        and isinstance(live_session.get("lastInterruption"), dict)
-                        and live_session["lastInterruption"].get("commandId") == command_id
+                    last_stop = getattr(self, "_last_dispatched_stop", None)
+                    dispatched_stop_rev = (
+                        last_stop[1]
+                        if isinstance(last_stop, tuple) and len(last_stop) == 2 and last_stop[0] == command_id
+                        else None
                     )
-                    expected_cmd = command_id if stop_cmd_bound else None
-                    live_settled = self._is_stop_settled(live_session, command_id=expected_cmd)
-                    if outcome in {"stopped", "idle"} and live_settled and not (self.closed or self.closing):
+
+                    def _cleanup_admissible(live: dict[str, Any] | None) -> bool:
+                        if dispatched_stop_rev is not None:
+                            return self._is_stop_settled(
+                                live,
+                                expected_rev=dispatched_stop_rev,
+                                command_id=command_id,
+                            )
+                        return isinstance(live, dict) and not self._has_cancellable_work(live)
+
+                    live_session = self._current_session()
+                    if outcome in {"stopped", "idle"} and _cleanup_admissible(live_session) and not (self.closed or self.closing):
                         if outcome != "idle":
                             await self._record_voice_continuity_receipt(
                                 command_id,
@@ -2056,7 +2072,7 @@ class VoiceCall:
                         live_after = self._current_session()
                         if (
                             not (self.closed or self.closing)
-                            and self._is_stop_settled(live_after, command_id=expected_cmd)
+                            and _cleanup_admissible(live_after)
                         ):
                             if self.reply_mode == "silent":
                                 await self._sync_task_status_platter()
@@ -2719,23 +2735,21 @@ class VoiceCall:
     def _is_stop_settled(
         session: dict[str, Any] | None,
         *,
-        min_rev: int | None = None,
-        command_id: str | None = None,
+        expected_rev: int,
+        command_id: str,
     ) -> bool:
+        """Confirm a dispatched conversation.stop settled on the exact expected revision and command ID."""
         if not isinstance(session, dict):
             return False
         st = str(session.get("status") or "").strip().lower()
         if st not in {"stopped", "interrupted", "idle"} or active_pause_marker(session) is not None:
             return False
-        if min_rev is not None:
-            cur_rev = session.get("interruptionRevision", 0)
-            if type(cur_rev) is not int or cur_rev < min_rev:
-                return False
-        if command_id is not None:
-            last_int = session.get("lastInterruption")
-            if isinstance(last_int, dict) and last_int.get("commandId") is not None:
-                if last_int.get("commandId") != command_id:
-                    return False
+        cur_rev = session.get("interruptionRevision", 0)
+        if type(cur_rev) is not int or cur_rev != expected_rev:
+            return False
+        last_int = session.get("lastInterruption")
+        if not isinstance(last_int, dict) or last_int.get("commandId") != command_id:
+            return False
         return True
 
     async def _wait_for_stop_settlement(
@@ -2748,7 +2762,7 @@ class VoiceCall:
         timeout: float,
     ) -> tuple[str, str]:
         """Wait for conversation.stop to settle by inspecting LIVE session state only."""
-        bumped = stop_rev > pre_rev
+        expected_rev = stop_rev if stop_rev > pre_rev else pre_rev + 1
 
         def _check_live() -> tuple[str, str] | None:
             live = self._current_session()
@@ -2759,14 +2773,14 @@ class VoiceCall:
                 if last_int.get("commandId") != command_id:
                     return "superseded", "New input or another interruption superseded stop."
             cur_rev = live.get("interruptionRevision", 0)
-            if type(cur_rev) is int and bumped and cur_rev > stop_rev:
+            if type(cur_rev) is int and cur_rev > expected_rev:
                 return "superseded", "New input or another interruption superseded stop."
             cur_status = str(live.get("status") or "").strip().lower()
             if cur_status == "error":
                 return "failed", "Stop could not be confirmed."
             if cur_status in {"working", "running", "starting"}:
                 return "superseded", "Task state changed before stop settled."
-            if self._is_stop_settled(live, min_rev=stop_rev, command_id=command_id):
+            if self._is_stop_settled(live, expected_rev=expected_rev, command_id=command_id):
                 return "stopped", "Task stopped."
             return None
 
@@ -2806,6 +2820,7 @@ class VoiceCall:
     ) -> tuple[str, str]:
         """Cancel active reflexes and stop active or paused work via fenced conversation.stop."""
         effective_timeout = _STOP_SETTLE_TIMEOUT_SECONDS if wait_timeout is None else wait_timeout
+        self._last_dispatched_stop: tuple[str, int] | None = None
         session_before = self._current_session()
         pre_rev_raw = session_before.get("interruptionRevision", 0) if isinstance(session_before, dict) else 0
         pre_rev = pre_rev_raw if type(pre_rev_raw) is int and pre_rev_raw >= 0 else 0
@@ -2881,7 +2896,9 @@ class VoiceCall:
             post_session = self._current_session()
             post_rev_raw = post_session.get("interruptionRevision", pre_rev) if isinstance(post_session, dict) else pre_rev
             post_rev = post_rev_raw if type(post_rev_raw) is int and post_rev_raw >= 0 else pre_rev
-            stop_rev = post_rev if post_rev > pre_rev else pre_rev
+            expected_rev = pre_rev + 1
+            stop_rev = post_rev if post_rev > pre_rev else expected_rev
+            self._last_dispatched_stop = (command_id, expected_rev)
             return await self._wait_for_stop_settlement(
                 queue,
                 pre_rev=pre_rev,

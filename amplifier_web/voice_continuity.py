@@ -115,8 +115,8 @@ _MATH_WRAPPER_RE = re.compile(
 )
 _WHAT_IS_SUFFIX_RE = re.compile(r"^what\s+(.+?)\s+is$", re.I)
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{1,2}-\d{1,2}$")
-_US_DATE_RE = re.compile(r"^\d{1,2}/\d{1,2}/\d{2,4}$")
-_PHONE_RE = re.compile(r"^(?:\d{3}-\d{4}|\d{3}-\d{3}-\d{4})$")
+_US_DATE_RE = re.compile(r"^\d{1,2}[/-]\d{1,2}[/-]\d{2,4}$")
+_PHONE_RE = re.compile(r"^(?:1-)?(?:\d{3}-\d{4}|\d{3}-\d{3}-\d{4})$")
 _SHORT_RATIO_RE = re.compile(r"^\d{1,2}/\d{1,2}$")
 _THOUSANDS_COMMA_RE = re.compile(r"(?<=\d),(?=\d{3}(?:\D|$))")
 _NUM_TOKEN = r"\d+(?:\.\d+)?"
