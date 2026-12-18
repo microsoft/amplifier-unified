@@ -259,7 +259,7 @@ def fast_runs(api, chosen, head):
             and row['path'] == '.github/workflows/' + FAST]
 
 
-def request(root, directory, event, env, api, *, sleep=time.sleep):
+def request(root, directory, event, env, api, *, sleep=time.sleep, allow_deferred_pr=False):
     chosen = json.loads((directory / 'plan.json').read_text())
     prepared = json.loads((directory / 'prepared.json').read_text())
     patch = (directory / 'source.patch').read_bytes()
@@ -343,6 +343,18 @@ def request(root, directory, event, env, api, *, sleep=time.sleep):
                         f"or run locally with your `gh` auth: `python scripts/release_request.py open-pr --run-id {chosen['requestRun']}`. "
                         'Its ordinary PR checks start normally; do not repeat preparation.\n\n'
                         f'Exact prepared head: `{head}`. No token or protection was changed.\n')
+            if allow_deferred_pr and 'HTTP 403' in str(error):
+                deferred = {
+                    'status': 'branch-prepared-awaiting-open-pr',
+                    'branch': chosen['branch'],
+                    'head': head,
+                    'tree': prepared['tree'],
+                    'version': chosen['version'],
+                    'compareUrl': compare,
+                    'runId': chosen['requestRun'],
+                }
+                write(directory / 'request-result.json', deferred)
+                return deferred
             raise ValueError(f"Branch {chosen['branch']} is preserved, but PR creation was not confirmed: {error}. "
                              'Inspect the run summary and retained result before retrying. '
                              'A policy refusal may require an administrator to allow Actions to create PRs; '
@@ -725,6 +737,91 @@ def open_pr(run_id, *, repository='microsoft/amplifier-unified', attempt=None,
             'head': head, 'version': chosen['version'], 'branch': expected_branch}
 
 
+def _dispatch_release_request(repository, *, version, notes, delivery_mode, notice_assessment, notices):
+    cmd = [
+        'gh', 'workflow', 'run', 'release-request.yml',
+        '--repo', repository, '--ref', 'main',
+        '-f', f'version={version}',
+        '-f', f'notes={notes}',
+        '-f', f'notice_assessment={notice_assessment}',
+        '-f', f'delivery_mode={delivery_mode}',
+    ]
+    if notices:
+        cmd.extend(['-f', f'notices={notices}'])
+    run(*cmd)
+
+
+def cut(*, version='patch', notes, delivery_mode='auto-retain-runtime',
+        notice_assessment='none', notices='', repository='microsoft/amplifier-unified',
+        api=None, dispatch_fn=_dispatch_release_request, open_pr_fn=open_pr,
+        sleep=time.sleep, timeout=15 * 60, poll=5):
+    """Dispatch release-request.yml on main, wait for completion, and open the draft PR with local gh auth."""
+    if not isinstance(notes, str) or not notes.strip():
+        raise ValueError('Release notes text must be non-empty')
+    if delivery_mode not in ('auto-retain-runtime', 'defer-for-runtime-refresh'):
+        raise ValueError(f'Unsupported delivery_mode: {delivery_mode!r}')
+    if notice_assessment not in ('none', 'structured-entry'):
+        raise ValueError(f'Unsupported notice_assessment: {notice_assessment!r}')
+    api = api or GitHub(repository)
+    runs_path = 'actions/workflows/release-request.yml/runs?event=workflow_dispatch&branch=main&per_page=10'
+    existing_runs = api.call(runs_path).get('workflow_runs') or []
+    before_id = max((int(row['id']) for row in existing_runs if row.get('id')), default=0)
+
+    dispatch_fn(
+        repository,
+        version=version,
+        notes=notes,
+        delivery_mode=delivery_mode,
+        notice_assessment=notice_assessment,
+        notices=notices,
+    )
+
+    deadline = time.monotonic() + max(1.0, timeout)
+    run_info = None
+    while time.monotonic() < deadline:
+        candidates = [
+            row for row in (api.call(runs_path).get('workflow_runs') or [])
+            if int(row.get('id') or 0) > before_id
+        ]
+        if candidates:
+            run_info = min(candidates, key=lambda row: int(row['id']))
+            break
+        sleep(min(poll, max(0.0, deadline - time.monotonic())))
+    if run_info is None:
+        raise ValueError('Dispatched release-request.yml run did not appear before timeout')
+
+    run_id = int(run_info['id'])
+    while run_info.get('status') != 'completed':
+        if time.monotonic() >= deadline:
+            raise ValueError(f'Timed out waiting for release-request.yml run {run_id} ({run_info.get("html_url")})')
+        sleep(min(poll, max(0.0, deadline - time.monotonic())))
+        run_info = api.call(f'actions/runs/{run_id}')
+
+    if run_info.get('conclusion') != 'success':
+        raise ValueError(
+            f'release-request.yml run {run_id} ended with conclusion={run_info.get("conclusion")!r} '
+            f'({run_info.get("html_url")}); inspect the run before retrying'
+        )
+
+    owner = repository.split('/', 1)[0]
+    branch = f'codex/release-request-{run_id}'
+    existing_prs = api.pages(f'pulls?state=all&head={owner}:{branch}')
+    if existing_prs:
+        pr = existing_prs[0]
+        return {
+            'status': 'draft-pr-created' if pr.get('state') == 'open' else 'existing-closed-request',
+            'pr': pr['html_url'],
+            'number': pr['number'],
+            'branch': branch,
+            'head': pr['head']['sha'],
+            'runId': run_id,
+            'runUrl': run_info.get('html_url'),
+        }
+
+    opened = open_pr_fn(run_id, repository=repository, attempt=int(run_info.get('run_attempt') or 1), api=api)
+    return {**opened, 'runId': run_id, 'runUrl': run_info.get('html_url')}
+
+
 def _fetch_repo_pyproject(api, revision):
     if not re.fullmatch(r'[a-f0-9]{40}', str(revision)):
         raise ValueError(f'Invalid promoted source revision: {revision!r}')
@@ -826,11 +923,22 @@ def check_runtime_contract(root, api, *, delivery_mode='auto-retain-runtime',
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['plan', 'check-runtime-contract', 'drift', 'seal', 'request', 'open-pr'])
+    parser.add_argument('command', choices=['plan', 'check-runtime-contract', 'drift', 'seal', 'request', 'open-pr', 'cut'])
     parser.add_argument('--directory', type=Path)
     parser.add_argument('--run-id', help='Release-request workflow run ID (open-pr only)')
     parser.add_argument('--attempt', type=int, help='Exact workflow run attempt (open-pr only)')
-    parser.add_argument('--repository', default='microsoft/amplifier-unified', help='GitHub owner/repo (open-pr only)')
+    parser.add_argument('--repository', default='microsoft/amplifier-unified', help='GitHub owner/repo (open-pr / cut)')
+    parser.add_argument('--allow-deferred-pr', action='store_true',
+                        help='Return green branch-prepared-awaiting-open-pr when Actions PR creation is policy-blocked (HTTP 403)')
+    parser.add_argument('--version', default='patch', help='Version bump or explicit X.Y.Z (cut only)')
+    parser.add_argument('--notes', default='', help='Inline release notes text (cut only)')
+    parser.add_argument('--notes-file', type=Path, help='UTF-8 release notes file (cut only)')
+    parser.add_argument('--delivery-mode', default='auto-retain-runtime',
+                        choices=['auto-retain-runtime', 'defer-for-runtime-refresh'],
+                        help='Delivery mode for release-request.yml (cut only)')
+    parser.add_argument('--notice-assessment', default='none', choices=['none', 'structured-entry'],
+                        help='Notice assessment for release-request.yml (cut only)')
+    parser.add_argument('--notices', default='', help='High-impact notice JSON array (cut only)')
     args = parser.parse_args()
     root = Path.cwd()
     if args.command == 'open-pr':
@@ -840,6 +948,24 @@ def main():
             result = open_pr(args.run_id, repository=args.repository, attempt=args.attempt)
         except (ValueError, KeyError, OSError, subprocess.TimeoutExpired) as error:
             parser.exit(1, f'Release open-pr stopped: {error}\n')
+        print(json.dumps(result))
+        return
+
+    if args.command == 'cut':
+        notes_text = args.notes_file.read_text(encoding='utf-8') if args.notes_file else args.notes
+        if not notes_text.strip():
+            parser.error('cut requires --notes-file or non-empty --notes')
+        try:
+            result = cut(
+                version=args.version,
+                notes=notes_text,
+                delivery_mode=args.delivery_mode,
+                notice_assessment=args.notice_assessment,
+                notices=args.notices,
+                repository=args.repository,
+            )
+        except (ValueError, KeyError, OSError, subprocess.TimeoutExpired) as error:
+            parser.exit(1, f'Release cut stopped: {error}\n')
         print(json.dumps(result))
         return
 
@@ -877,13 +1003,14 @@ def main():
                 with open(env['GITHUB_OUTPUT'], 'a') as output:
                     output.write(f"version={result['version']}\nbase={result['base']}\ndelivery_mode={result['deliveryMode']}\n")
             else:
-                result = request(root, directory, event, env, api)
-                with open(env['GITHUB_STEP_SUMMARY'], 'a') as summary:
-                    summary.write(f"Release request: {result['pr']}\n\nHead: `{result['head']}`\n\n"
-                                  'Inspect the ordinary Fast result, mark the draft ready, and merge '
-                                  'through existing repository rules. Publication follows the merge.\n')
-                    for check in result.get('checks', []):
-                        summary.write(f"\n- [Fast run {check['id']}]({check['html_url']}): {check['status']} / {check['conclusion'] or 'pending'}\n")
+                result = request(root, directory, event, env, api, allow_deferred_pr=args.allow_deferred_pr)
+                if result.get('status') != 'branch-prepared-awaiting-open-pr':
+                    with open(env['GITHUB_STEP_SUMMARY'], 'a') as summary:
+                        summary.write(f"Release request: {result['pr']}\n\nHead: `{result['head']}`\n\n"
+                                      'Inspect the ordinary Fast result, mark the draft ready, and merge '
+                                      'through existing repository rules. Publication follows the merge.\n')
+                        for check in result.get('checks', []):
+                            summary.write(f"\n- [Fast run {check['id']}]({check['html_url']}): {check['status']} / {check['conclusion'] or 'pending'}\n")
         print(json.dumps(result))
     except (ValueError, KeyError, OSError, TypeError, AttributeError, zipfile.BadZipFile, subprocess.TimeoutExpired) as error:
         if args.command != 'drift':

@@ -31,43 +31,46 @@ application releases that reuse compatible public runtimes.
 
 1. Merge the intended changes (and any component updates) into `main`. Make sure
    no other release request or delivery run is already in progress.
-2. Start **Actions → Request release → Run workflow** on `main`:
+2. **Cut the release PR in one command** (save notes to a UTF-8 file with real
+   newlines — first line is the title, remaining lines are bullet changes):
 
-   | Input | What to enter |
+   ```sh
+   python scripts/release_request.py cut \
+     --version patch \
+     --notes-file release-notes.txt
+   ```
+
+   This dispatches `release-request.yml` on `main`, waits for preparation and
+   branch publication (~2 min), and automatically opens the draft PR with your
+   `gh` auth (Microsoft org policy blocks `github-actions[bot]` from creating
+   PRs directly, so `release-request.yml` finishes green with
+   `branch-prepared-awaiting-open-pr` and `cut` invokes `open-pr` for you).
+
+   | Input / flag | What to enter |
    | --- | --- |
-   | **Version** | `patch` normally, or `minor` / explicit `X.Y.Z` when needed |
-   | **Notes** | One user-facing summary, or a title line followed by one change per line |
-   | **Notice assessment** | `none`, or `structured-entry` for a high-impact user notice |
-   | **Notices** | Empty for `none`; otherwise the notice JSON described in the [release guide](validation/release-qualification.md) |
-   | **Delivery mode** | `auto-retain-runtime` (default Track 1) or `defer-for-runtime-refresh` (Track 1.5; required whenever upstream providers, foundation, bundles, or worker declarations must be rebuilt before promotion) |
+   | `--version` / **Version** | `patch` normally, or `minor` / explicit `X.Y.Z` when needed |
+   | `--notes-file` / **Notes** | One user-facing summary, or a title line followed by one change per line |
+   | `--notice-assessment` | `none` (default), or `structured-entry` for a high-impact user notice |
+   | `--notices` | Empty for `none`; otherwise the notice JSON described in the [release guide](validation/release-qualification.md) |
+   | `--delivery-mode` | `auto-retain-runtime` (default Track 1) or `defer-for-runtime-refresh` (Track 1.5; required whenever upstream providers, foundation, bundles, or worker declarations must be rebuilt before promotion) |
 
    Review the **Advisory: Packaged runtime vs. upstream `main`** table in the
    `release-request.yml` step summary — it highlights any upstream repo ahead of
    the currently promoted runtime and any authored commit pin in `pyproject.toml`
    that lags upstream `main`.
 
-   Or from the CLI (save notes to a UTF-8 file with real newlines):
-
-   ```sh
-   gh workflow run release-request.yml \
-     --repo microsoft/amplifier-unified --ref main \
-     -f version=patch \
-     -F notes=@release-notes.txt \
-     -f notice_assessment=none \
-     -f delivery_mode=auto-retain-runtime
-   ```
-
-3. Open the draft PR linked in the run summary. If repository policy prevents
-   `github-actions[bot]` from opening the PR, run the standalone local helper
-   with your `gh` auth (it verifies the retained artifact, remote commit, and
-   body marker before creating the draft PR — do not repeat preparation):
+   If you triggered **Actions → Request release → Run workflow** manually in the
+   web UI instead of `cut`, open the draft PR afterward from its retained
+   artifact (do not repeat preparation):
 
    ```sh
    python scripts/release_request.py open-pr --run-id RELEASE_REQUEST_RUN_ID
    ```
 
-   Review the version, notes, bundled web assets, and **Fast release checks**,
-   then mark ready and merge through normal repository rules.
+3. Review the draft PR's version, notes, bundled web assets, and **Fast release
+   checks**, then mark ready, get approval, and merge (or enable auto-merge via
+   `gh pr merge --auto --squash` once approved so GitHub merges automatically
+   when `Fast release checks` finishes).
 4. Watch the three automatic workflows complete:
    - **Publish application release** (`release.yml`) — tags and uploads immutable assets.
    - **Release smoke and nightly verification** (`post-release.yml`) — verifies installed packages.
@@ -100,10 +103,19 @@ refresh is needed.
    lagging upstream `main`, bump it in **both** `pyproject.toml` and
    `amplifier_web/runtime_deps/pyproject.toml` plus `uv.lock`, and merge that PR
    before cutting the release.
-2. **Cut the release with deferral enabled:** Run `release-request.yml` with
-   `-f delivery_mode=defer-for-runtime-refresh`. This stamps
-   `runtime_refresh = { "<version>" = "required" }` in `[tool.amplifier.release]`
-   in `pyproject.toml` so that after merge:
+2. **Cut the release with deferral enabled:** Run `cut` with
+   `--delivery-mode defer-for-runtime-refresh` (or run `release-request.yml`
+   with `-f delivery_mode=defer-for-runtime-refresh`):
+
+   ```sh
+   python scripts/release_request.py cut \
+     --version patch \
+     --notes-file release-notes.txt \
+     --delivery-mode defer-for-runtime-refresh
+   ```
+
+   This stamps `runtime_refresh = { "<version>" = "required" }` in
+   `[tool.amplifier.release]` in `pyproject.toml` so that after merge:
    - `release.yml` publishes the tag and immutable application assets normally.
    - Automatic `workflow_run` `release-delivery.yml` exits green with
      `status=deferred-for-runtime-refresh` without freezing a stale-runtime plan
