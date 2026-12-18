@@ -187,7 +187,7 @@ def shared_context(session, input_id):
 
 
 def source_identity(selected):
-    source = {key: value for key, value in selected.items() if key not in {'label', 'includeChatWorkspace', 'outbox'}}
+    source = {key: value for key, value in selected.items() if key not in {'label', 'includeChatWorkspace'}}
     return hashlib.sha256(json.dumps(source, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 

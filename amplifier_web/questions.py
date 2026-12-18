@@ -516,15 +516,6 @@ class Questions:
             # IDs/revisions/provenance live in metadata; the conversation keeps
             # a readable user answer, using the same content delivered to runtime.
             prompt = f'Answer to “{record["prompt"]}”:\n{text}\n\nFor: {record["dependency"]}'
-            if record.get('outboxBridge'):
-                from .external_outbox import queue_callback
-                queue_callback(app, record['outboxBridge'], 'resolve', {'choice': text}, record['id'])
-                record['delivery']['status'] = 'queued'
-                record.update(revision=record['revision'] + 1, updatedAt=time.time())
-                self.store.put(record)
-                # Durable callback is retried by the poller. No ACP turn and no
-                # M365 action; the local answer is already saved for the human.
-                return copy.deepcopy(record)
             if session.get('externalAgent'):
                 from .message_queue import enqueue
                 from .external_queue import drain

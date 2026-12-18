@@ -204,7 +204,7 @@ class ACPParticipant:
                 audio=bool(prompts and prompts.audio),
                 embeddedContext=bool(prompts and prompts.embedded_context))
             servers = await self._mcp_servers(initialized, room_context, mcp_providers)
-            for capability in ('externalOutputs', 'externalQuestions', 'externalOutbox'):
+            for capability in ('externalOutputs', 'externalQuestions'):
                 self.capabilities[capability] = bool(
                     self.capabilities.get('externalCanvas') and self.endpoint.get(capability))
             identity = binding.get('sessionId')
@@ -398,14 +398,12 @@ def endpoint(config, identity):
     if 'includeChatWorkspace' in selected and (type(selected['includeChatWorkspace']) is not bool
             or (selected['includeChatWorkspace'] and not selected.get('sessionCwd'))):
         raise ValueError('Sharing the selected project requires a configured agent workspace.')
-    for key in ('externalOutputs', 'externalQuestions', 'externalOutbox'):
+    for key in ('externalOutputs', 'externalQuestions'):
         if key in selected and type(selected[key]) is not bool:
             raise ValueError('External experience capabilities must be explicit booleans.')
     if 'instanceId' in selected and (not isinstance(selected['instanceId'], str)
                                      or not re.fullmatch(r'[A-Za-z0-9_.-]{1,100}', selected['instanceId'])):
         raise ValueError('Choose an exact Instance identity.')
-    if 'outbox' in selected:
-        from .external_outbox import outbox_config
-        outbox_config(selected['outbox'])
+    # Legacy externalOutbox/outbox keys in older server.yaml files are ignored and omitted.
     return {key: selected[key] for key in ('id', 'label', 'command', 'args', 'cwd', 'sessionCwd', 'includeChatWorkspace',
-                                          'externalOutputs', 'externalQuestions', 'externalOutbox', 'instanceId', 'outbox') if key in selected}
+                                          'externalOutputs', 'externalQuestions', 'instanceId') if key in selected}

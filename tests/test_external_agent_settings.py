@@ -248,19 +248,50 @@ async def test_external_settings_page_is_discoverable_and_opens_on_its_browser(a
     assert not service.runtime.started and not load_server_config(service.data_dir).get('externalAgents')
 
 
-async def test_outbox_settings_private_persistent_and_do_not_rebind_acp(app_factory, tmp_path):
+async def test_legacy_server_yaml_outbox_keys_are_ignored_on_load_and_omitted_on_save(app_factory, tmp_path):
+    from amplifier_web.acp_participant import endpoint
+
     service = app_factory()
-    row = {**peer(tmp_path), 'externalOutbox': True, 'externalQuestions': True,
-           'outbox': {'enabled': True, 'url': 'http://127.0.0.1:47821',
-                      'tokenFile': '/private/secrets/outbox-token', 'pollIntervalSeconds': 15}}
-    await save(service, row)
+    legacy_row = {
+        **peer(tmp_path),
+        'externalOutputs': True,
+        'externalQuestions': True,
+        'externalOutbox': True,
+        'outbox': {
+            'enabled': True,
+            'url': 'http://127.0.0.1:47821',
+            'tokenFile': '/private/secrets/outbox-token',
+            'pollIntervalSeconds': 15,
+        },
+        'futureKey': {'keep': True},
+    }
+    config = load_server_config(service.data_dir)
+    config['externalAgents'] = [legacy_row]
+    save_server_config(service.data_dir, config)
+
+    # Loading a legacy server.yaml with retired externalOutbox/outbox keys succeeds cleanly.
+    loaded = load_server_config(service.data_dir)
+    service.server_config = loaded
+    resolved = endpoint(loaded, 'fixture')
+    assert 'externalOutbox' not in resolved and 'outbox' not in resolved
+    assert resolved['externalOutputs'] is True and resolved['externalQuestions'] is True
+
+    listed = (await service.dispatch('externalAgents.list'))['result']
+    assert len(listed['agents']) == 1 and listed['agents'][0]['id'] == 'fixture'
     inspected = await detail(service, 'fixture')
-    assert inspected['agent']['outbox'] == row['outbox']
-    assert load_server_config(service.data_dir)['externalAgents'][0]['outbox'] == row['outbox']
+    assert 'externalOutbox' not in inspected['agent'] and 'outbox' not in inspected['agent']
+    assert inspected['agent']['externalOutputs'] is True and inspected['agent']['externalQuestions'] is True
+    assert '/private/secrets/outbox-token' not in json.dumps(service.browser_state())
+
+    # Existing chats work cleanly and saving omits the retired keys while preserving unknown extensions.
     created = await service.dispatch('session.create', {
         'externalAgentId': 'fixture', 'workspace': service.default_workspace})
     session = service._session(created['sessionId'])
-    row['outbox']['pollIntervalSeconds'] = 30
-    await save(service, row, expectedRevision=inspected['revision'])
-    service.external_conversations.selected(session)  # polling cadence is not ACP identity
-    assert '/private/secrets/outbox-token' not in json.dumps(service.browser_state())
+    service.external_conversations.selected(session)
+
+    await save(service, {**inspected['agent'], 'label': 'Migrated Peer'}, expectedRevision=inspected['revision'])
+    persisted = load_server_config(service.data_dir)['externalAgents'][0]
+    assert 'externalOutbox' not in persisted and 'outbox' not in persisted
+    assert persisted['label'] == 'Migrated Peer'
+    assert persisted['externalOutputs'] is True and persisted['externalQuestions'] is True
+    assert persisted['futureKey'] == {'keep': True}

@@ -11,6 +11,14 @@ from .deployment import load_server_config, save_server_config
 from .errors import AppError
 
 
+_AGENT_FIELDS = (
+    'id', 'label', 'command', 'args', 'cwd', 'sessionCwd', 'includeChatWorkspace',
+    'externalOutputs', 'externalQuestions', 'instanceId',
+)
+# Retired keys from older server.yaml files are ignored on load and omitted on save.
+_LEGACY_IGNORED_FIELDS = frozenset({'externalOutbox', 'outbox'})
+
+
 def definitions(schema, string):
     identity = {**string(100), 'minLength': 1}
     agent = schema({
@@ -19,12 +27,7 @@ def definitions(schema, string):
         'args': {'type': 'array', 'maxItems': 256, 'items': string(4000)},
         'cwd': string(4000), 'sessionCwd': string(4000), 'includeChatWorkspace': {'type': 'boolean'},
         'externalOutputs': {'type': 'boolean'}, 'externalQuestions': {'type': 'boolean'},
-        'externalOutbox': {'type': 'boolean'},
         'instanceId': string(100),
-        'outbox': schema({
-            'enabled': {'type': 'boolean'}, 'url': string(4000), 'tokenFile': string(4000),
-            'pollIntervalSeconds': {'type': 'integer', 'minimum': 1, 'maximum': 3600},
-            'conversationId': string(200)}, []),
     }, ['label', 'command'])
     return {
         'externalAgents.discoverInstance': (
@@ -71,9 +74,7 @@ def read(service, identity):
                 if isinstance(row, dict) and row.get('id') == identity), None)
     if row is None:
         raise AppError('This external agent is not configured on this host.', 404)
-    return {'revision': revision(row), 'agent': copy.deepcopy({key: row[key] for key in
-            ('id', 'label', 'command', 'args', 'cwd', 'sessionCwd', 'includeChatWorkspace',
-             'externalOutputs', 'externalQuestions', 'externalOutbox', 'instanceId', 'outbox') if key in row})}
+    return {'revision': revision(row), 'agent': copy.deepcopy({key: row[key] for key in _AGENT_FIELDS if key in row})}
 
 
 def mutate(service, action, args, command_id=None):
@@ -121,8 +122,7 @@ def mutate(service, action, args, command_id=None):
         if 'args' not in previous and selected.get('args') == []:
             selected.pop('args')
         unknown = {key: value for key, value in previous.items()
-                   if key not in {'id', 'label', 'command', 'args', 'cwd', 'sessionCwd', 'includeChatWorkspace',
-                                  'externalOutputs', 'externalQuestions', 'externalOutbox', 'instanceId', 'outbox'}}
+                   if key not in _AGENT_FIELDS and key not in _LEGACY_IGNORED_FIELDS}
         rows[index] = {**unknown, **selected}
     try:
         saved = config if recovered else save_server_config(service.data_dir, {**config, 'externalAgents': rows})

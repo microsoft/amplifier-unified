@@ -593,10 +593,6 @@ def _build_loopback_app(manager, owner: ExternalCanvas, expected_host: str) -> w
         return await _post(request, manager, owner)
 
     loopback_app.router.add_post(PATH, handler)
-    from .external_outbox import post as outbox_post
-    async def outbox(request):
-        return await outbox_post(request, owner)
-    loopback_app.router.add_post(PATH + '/outbox', outbox)
     return loopback_app
 
 
@@ -663,7 +659,3 @@ def setup_routes(app: web.Application) -> None:
     app.cleanup_ctx.append(lifetime)
     app.on_shutdown.append(shutdown)
     app.router.add_post(PATH, handler)
-    from .external_outbox import post as outbox_post
-    async def outbox(request):
-        return await outbox_post(request, owner)
-    app.router.add_post(PATH + '/outbox', outbox)
