@@ -199,12 +199,14 @@ def _replace_work_in_value(value, mint):
 def payload(result):
     """Read MCP structured output without flattening its separately typed images."""
     if result.get('isError'):
-        detail = result.get('structuredContent') or {}
+        detail = result.get('structuredContent')
+        detail = detail if isinstance(detail, dict) else {}
         raise AppError(detail.get('message') or 'Amplifier Reach could not complete this request. Inspect its result before retrying.', 409, code=detail.get('code', 'computer_unavailable'), receipt=result)
     value = result.get('structuredContent')
     if value is None:
         value = next((json.loads(row['text']) for row in result.get('content', [])
-                      if row.get('type') == 'text' and row.get('text', '').startswith(('{', '['))), {})
+                      if isinstance(row, dict) and row.get('type') == 'text'
+                      and isinstance(row.get('text'), str) and row['text'].startswith(('{', '['))), {})
     return value
 
 
@@ -216,27 +218,42 @@ def _is_visual_observe_call(name, arguments, operation=None):
 def _extract_takeover_signal(result):
     """Read structured control outcomes, never screen text or arbitrary tool data."""
     codes = {'user_takeover', 'human_activity', 'control_interrupted',
-             'interrupted_by_user', 'reobserve_required'}
+             'interrupted_by_user', 'activity_interrupted', 'user_active', 'yielded', 'human_requested'}
     if not isinstance(result, dict):
         return None
     try:
         value = payload({**result, 'isError': False})
     except (ValueError, TypeError, KeyError):
         value = None
-    pending = [(result, None), (value, None)]
+    pending = [(result, None, True), (value, None, True)]
     for _ in range(64):
         if not pending:
             break
-        row, display = pending.pop()
+        row, display, envelope = pending.pop()
         if not isinstance(row, dict):
             continue
         display = row.get('display_id', row.get('displayID', display))
         code = next((row[key] for key in ('code', 'reason', 'state')
                      if isinstance(row.get(key), str) and row[key] in codes), None)
-        if (code or row.get('reobserve_required') is True or row.get('user_activity') is True
+        # reobserve_required alone is a no-effect work-reference handshake,
+        # not evidence of human input. voice_reflex may safely bind its work ref.
+        if (code or row.get('user_activity') is True
                 or row.get('interrupted_by') == 'user'):
             return {'code': code or 'user_takeover', 'displayID': display}
-        pending.extend((row.get(key), display) for key in ('error', 'result', 'structuredContent'))
+        pending.append((row.get('error'), display, False))
+        if envelope:
+            # Unwrap the operation envelope once, never descend into arbitrary
+            # page/DOM data returned inside an operation's result.
+            pending.append((row.get('result'), display, False))
+        steps = row.get('steps')
+        if isinstance(steps, list):
+            for step in steps:
+                if not isinstance(step, dict):
+                    continue
+                pending.append((step.get('error'), display, False))
+                outcome = step.get('result')
+                if isinstance(outcome, dict) and 'request_id' in outcome:
+                    pending.append((outcome, display, True))
     return None
 
 
@@ -1427,7 +1444,8 @@ class Computers:
                     result = await self.tool(identity, name, arguments, guard=current)
                     signal = _extract_takeover_signal(result)
                     if signal:
-                        target_display = record['target'] or {}
+                        raw_target = record['target']
+                        target_display = raw_target if isinstance(raw_target, dict) else {}
                         display_id = signal.get('displayID')
                         if display_id is None:
                             display_id = target_display.get('display_id', target_display.get('displayID',
@@ -1471,7 +1489,8 @@ class Computers:
                     # raced with the response; dispatch guards fence queued work.
                     if operation == 'preview' and not signal:
                         observed = payload(result)
-                        image = next((item for item in result.get('content', []) if item.get('type') == 'image'), None)
+                        image = next((item for item in result.get('content', [])
+                                      if isinstance(item, dict) and item.get('type') == 'image'), None)
                         result = {'sessionId': sid, 'deviceId': identity, 'target': target,
                                   'image': image, 'capturedAt': time.time(),
                                   'observation': observed}

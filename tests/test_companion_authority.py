@@ -8,6 +8,8 @@ import uuid
 
 import pytest
 from aiohttp import ClientConnectionError
+from aiohttp import web
+from unittest.mock import AsyncMock
 
 from amplifier_web.device_pairing import challenge
 from amplifier_web.server import create_app
@@ -15,9 +17,14 @@ from amplifier_web.runtime import SessionInUseError
 from test_service import Runtime
 
 
-async def fixture(aiohttp_client, tmp_path, runtime=None):
+async def fixture(aiohttp_client, tmp_path, runtime=None, peer=None):
     app = await create_app(tmp_path, workspace=tmp_path, runtime=runtime or Runtime(),
                            voice=False, background_updates=False, preload_providers=False)
+    if peer is not None:
+        @web.middleware
+        async def peer_address(request, handler):
+            return await handler(request.clone(remote=peer))
+        app.middlewares.insert(0, peer_address)
     client = await aiohttp_client(app)
     manager = app['device_pairing']
     verifier = secrets.token_urlsafe(32)
@@ -212,3 +219,73 @@ async def test_successful_send_only_returns_receipt(aiohttp_client, tmp_path):
     payload = await result.json()
     assert result.status == 200 and payload['accepted'] is True
     assert set(payload) <= {'accepted', 'revision', 'sessionId', 'hostInstanceId', 'stateRevision', 'delivery', 'code'}
+
+
+@pytest.mark.parametrize('peer,status', [('127.0.0.1', 200), ('::1', 200),
+                                        ('::ffff:127.0.0.1', 200), ('192.0.2.10', 403)])
+async def test_native_overlay_approval_is_loopback_only_and_receipt_only(aiohttp_client, tmp_path, peer, status):
+    app, client, headers, _ = await fixture(aiohttp_client, tmp_path, peer=peer)
+    assert (await attach(client, headers)).status == 200
+    native = {**headers, 'X-Amplifier-Client': 'native-review'}
+    service = app['service']
+    await service.dispatch('session.create', {'title': 'PRIVATE OTHER CHAT'})
+    await service.dispatch('session.create', {'title': 'Approval target'})
+    sid = service.state['selectedSessionId']
+    service.runtime.approval = AsyncMock()
+    await service.on_runtime_event('approval.requested', {
+        'sessionId': sid, 'id': 'ordinary', 'prompt': 'Run check?', 'options': ['allow', 'deny']})
+    payload = service.ink_overlay.pending_approval_payload(sid)
+    response = await client.post('/api/ink/approval-respond', headers=native, json={
+        'sessionId': sid, 'id': 'ordinary', 'decision': 'allow', 'expectedRequestHash': payload['requestHash']})
+    data = await response.json()
+    assert response.status == status, data
+    assert 'state' not in data
+    assert 'PRIVATE OTHER CHAT' not in json.dumps(data)
+    if status == 200:
+        assert data['accepted'] is True
+        assert set(data) <= {'accepted', 'revision', 'sessionId', 'hostInstanceId', 'stateRevision', 'delivery', 'code'}
+        service.runtime.approval.assert_awaited_once()
+    else:
+        service.runtime.approval.assert_not_awaited()
+
+
+async def test_overlay_approval_checks_revocation_after_waiting_for_lock(aiohttp_client, tmp_path, monkeypatch):
+    import amplifier_web.device_pairing as pairing
+    app, client, headers, device = await fixture(aiohttp_client, tmp_path)
+    assert (await attach(client, headers)).status == 200
+    native = {**headers, 'X-Amplifier-Client': 'native-review'}
+    service = app['service']
+    await service.dispatch('session.create', {})
+    sid = service.state['selectedSessionId']
+    service.runtime.approval = AsyncMock()
+    await service.on_runtime_event('approval.requested', {
+        'sessionId': sid, 'id': 'ordinary', 'prompt': 'Run check?', 'options': ['allow', 'deny']})
+    approval = service.ink_overlay.pending_approval_payload(sid)
+    admitted = asyncio.Event()
+    denied = asyncio.Event()
+    original = pairing.command_admission
+    def observed(request):
+        admitted.set()
+        check = original(request)
+        def run():
+            try:
+                check()
+            except Exception:
+                denied.set()
+                raise
+        return run
+    monkeypatch.setattr(pairing, 'command_admission', observed)
+    async with service.lock:
+        task = asyncio.create_task(client.post('/api/ink/approval-respond', headers=native, json={
+            'sessionId': sid, 'id': 'ordinary', 'decision': 'allow',
+            'expectedRequestHash': approval['requestHash']}))
+        await asyncio.wait_for(admitted.wait(), 3)
+        app['terminal_setup'].devices.revoke(device['deviceID'])
+    try:
+        response = await asyncio.wait_for(task, 3)
+        assert response.status == 403
+    except ClientConnectionError:
+        pass  # The revocation owner may close this request before its 403 arrives.
+    await asyncio.wait_for(denied.wait(), 3)
+    assert service._session(sid)['approvals'][0]['status'] == 'pending'
+    service.runtime.approval.assert_not_awaited()

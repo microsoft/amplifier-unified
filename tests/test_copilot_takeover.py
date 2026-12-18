@@ -12,7 +12,8 @@ from tests.test_ink_overlay_and_copilot import computer_service, ink_service
 SIGNALS = [
     {'code': 'user_takeover'}, {'reason': 'human_activity'},
     {'state': 'control_interrupted'}, {'code': 'interrupted_by_user'},
-    {'reason': 'reobserve_required'}, {'reobserve_required': True},
+    {'code': 'activity_interrupted'}, {'code': 'user_active'},
+    {'code': 'yielded'}, {'code': 'human_requested'},
     {'user_activity': True}, {'interrupted_by': 'user'},
 ]
 
@@ -24,12 +25,14 @@ def test_takeover_signal_from_success_and_error_envelopes(signal, error, wrapper
     import json
     if wrapper == 'content':
         result = {'content': [{'type': 'text', 'text': json.dumps({'result': {'error': signal}})}]}
+    elif wrapper == 'error':
+        result = {'error': signal}
     else:
         result = {wrapper: {'result': {'error': signal}}}
     result['isError'] = error
     assert _extract_takeover_signal(result)['code'] in {
         'user_takeover', 'human_activity', 'control_interrupted',
-        'interrupted_by_user', 'reobserve_required'}
+        'interrupted_by_user', 'activity_interrupted', 'user_active', 'yielded', 'human_requested'}
 
 
 @pytest.mark.parametrize('value', [
@@ -37,6 +40,10 @@ def test_takeover_signal_from_success_and_error_envelopes(signal, error, wrapper
     {'structuredContent': {'screen': {'state': 'user_takeover'}}},
     {'structuredContent': {'code': [], 'user_activity': 'true'}},
     {'isError': True, 'content': [{'type': 'text', 'text': '{invalid json'}]},
+    {'isError': True, 'content': [None, 'malformed', 4, {'type': 'text', 'text': None}]},
+    {'structuredContent': {'error': {'code': 'reobserve_required', 'details': {'effect': 'none', 'reobserve': True}}}},
+    {'structuredContent': {'reobserve_required': True}},
+    {'structuredContent': {'request_id': 'eval', 'result': {'result': {'code': 'user_active'}}}},
 ])
 def test_unstructured_screen_text_or_malformed_outcomes_are_not_takeover(value):
     assert _extract_takeover_signal(value) is None
@@ -154,3 +161,64 @@ async def test_dispatch_guard_rechecks_gate_after_lease_wait(computer_service, m
         await invoke(manager, 'desktop.action')
     assert caught.value.code == 'reobserve_required'
     assert not tool.called and not ink.lease_holders
+
+
+@pytest.mark.parametrize('code', ['activity_interrupted', 'user_active', 'yielded', 'human_requested'])
+@pytest.mark.parametrize('shape', ['error', 'result', 'batch', 'batch-result', 'malformed-content'])
+async def test_real_reach_069_takeover_envelopes_create_gate_and_platter(computer_service, monkeypatch, code, shape):
+    import json
+    service = ink_service(computer_service)
+    failure = {'code': code, 'message': 'Observe before any further input',
+               'details': {'effect': 'none' if code in {'yielded', 'user_active'} else 'unknown',
+                           'reobserve': True}}
+    if shape == 'error':
+        value = {'error': failure}
+    elif shape == 'result':
+        value = {'request_id': 'request', 'result': failure}
+    elif shape == 'batch':
+        value = {'request_id': 'batch', 'status': 'partial', 'steps': [
+            {'index': 0, 'status': 'uncertain', 'error': failure},
+            {'index': 1, 'status': 'not_started', 'effect': 'none'}]}
+    elif shape == 'batch-result':
+        value = {'request_id': 'batch', 'steps': [{'index': 0, 'result': {
+            'request_id': 'step', 'result': {'error': failure}}}]}
+    else:
+        value = {'error': failure}
+    response = ({'content': [None, 'bad', {'type': 'text', 'text': json.dumps(value)}]}
+                if shape == 'malformed-content' else {'structuredContent': value})
+    tool = AsyncMock(return_value=response)
+    monkeypatch.setattr(service.computers, 'tool', tool)
+    # Reach may return/accept string targets; never call dict.get on one.
+    await invoke(service.computers, 'operations.batch', target='desktop')
+    assert service.computers.reobserve_required[('chat-a', 'fixture')]['code'] == code
+    assert service.ink_overlay.project('chat-a')['items'][0]['id'] == 'desktop-copilot-takeover'
+    with pytest.raises(AppError, match='re-observe'):
+        await invoke(service.computers, 'desktop.action')
+    assert tool.await_count == 1
+
+
+async def test_voice_reflex_work_reference_handshake_still_completes_in_two_calls(computer_service, monkeypatch):
+    import json
+    from amplifier_web.voice_reflex import _reach_action_fast
+    service = ink_service(computer_service)
+    raw_work = {'incarnation': 'fresh', 'generations': {'device': 1}}
+    failure = {'error': {'code': 'reobserve_required', 'details': {
+        'effect': 'none', 'work': raw_work, 'reobserve': True}}}
+    tool = AsyncMock(side_effect=[
+        {'isError': True, 'content': [{'type': 'text', 'text': json.dumps(failure)}]},
+        {'content': [{'type': 'text', 'text': json.dumps({'result': {'status': 'completed'}})}]},
+    ])
+    monkeypatch.setattr(service.computers, 'tool', tool)
+    result = await _reach_action_fast(service.computers, 'chat-a', 'desktop.action',
+                                     {'action': 'scroll'}, command_id='reflex-handshake')
+    assert tool.await_count == 2
+    assert tool.await_args_list[1].args[2]['params']['work'] == raw_work
+    assert not service.computers.reobserve_required
+    assert not service.ink_overlay.project('chat-a')['items']
+    assert result['result'].get('isError') is not True
+
+
+def test_desktop_copilot_context_stays_bounded():
+    from pathlib import Path
+    guide = Path(__file__).resolve().parents[1] / 'context' / 'desktop-copilot.md'
+    assert 50 <= len(guide.read_text().splitlines()) <= 70

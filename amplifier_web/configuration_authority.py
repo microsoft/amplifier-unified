@@ -194,8 +194,6 @@ class ConfigurationAuthority:
                                  resolvedAt=time.time(), resolutionReason=reason)
                     self.save(grant)
                 changed = True
-        if changed:
-            self.service.ink_overlay.notify_approval(session['id'])
         return changed
 
     @staticmethod
@@ -714,7 +712,6 @@ class ConfigurationAuthority:
                 receipt = {'accepted': True, 'commandAction': action, 'result': grant}
                 self.service.db.execute('INSERT INTO commands VALUES(?,?,?)', (identity, digest, json.dumps(receipt)))
                 self.service._publish_changes(sessions={source['id']})
-                self.service.ink_overlay.notify_approval(source['id'])
                 self.service._task(self.notify_waiter(grant))
                 return receipt
             except BaseException:
@@ -774,7 +771,6 @@ class ConfigurationAuthority:
                                'decisionApplied': False, 'result': grant}
                     self.service.db.execute('INSERT INTO commands VALUES(?,?,?)', (identity, digest, json.dumps(receipt)))
                     self.service._publish_changes(sessions={sid})
-                    self.service.ink_overlay.notify_approval(sid)
                 except BaseException:
                     self.service.db.rollback()
                     if not self.service.db.execute('SELECT 1 FROM commands WHERE id=?', (identity,)).fetchone():
@@ -809,7 +805,6 @@ class ConfigurationAuthority:
                 receipt = {'accepted': True, 'commandAction': 'approval.respond', 'result': grant}
                 self.service.db.execute('INSERT INTO commands VALUES(?,?,?)', (identity, digest, json.dumps(receipt)))
                 self.service._publish_changes(sessions={sid})
-                self.service.ink_overlay.notify_approval(sid)
                 self.service._task(self.notify_waiter(grant))
             except BaseException:
                 self.service.db.rollback()

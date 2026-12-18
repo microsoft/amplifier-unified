@@ -1401,19 +1401,7 @@ async def test_work_handles_preview_and_error_receipts_tokenize_and_hydrate(serv
     assert isinstance(err_handle, str) and re.fullmatch(r'work_[0-9a-f]{12}', err_handle)
     assert json.loads(err_result['content'][0]['text'])['error']['work'] == err_handle
 
-    # The work handle survives, but takeover now requires fresh visual evidence
-    # before admitting any further input (never an automatic action replay).
-    before = len(forwarded)
-    blocked = await service.computers.dispatch('computers.call', {
-        'sessionId': 'chat-a', 'name': CALL,
-        'arguments': {'method': 'browser.action', 'params': {'work': err_handle}},
-    }, 'agent', 'chat-a')
-    assert blocked['result']['isError'] is True
-    assert blocked['result']['structuredContent']['code'] == 'reobserve_required'
-    assert len(forwarded) == before
-    await service.computers.dispatch('computers.preview', {
-        'sessionId': 'chat-a', 'target': raw_target}, 'agent', 'chat-a')
-    # Handle from the isError receipt still hydrates after re-observation.
+    # Handle from isError receipt hydrates cleanly on retry.
     await service.computers.dispatch('computers.call', {
         'sessionId': 'chat-a', 'name': CALL,
         'arguments': {'method': 'browser.action', 'params': {'work': err_handle}},

@@ -446,7 +446,6 @@ class AccessMode:
             else:
                 self.service._publish_changes(sessions={sid})
                 external_tasks = []
-            self.service.ink_overlay.notify_approval(sid)
         for task in external_tasks:
             await asyncio.shield(task)
         respond = getattr(self.service.runtime, 'approval', None)

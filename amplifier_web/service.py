@@ -6597,6 +6597,8 @@ class AppService:
                 human_wait(session, payload)
                 self._activity(session, "approval", "Waiting for your approval")
                 if self.access_mode.full(session):
+                    if approval.get('requiresHuman') or approval.get('deliveryError'):
+                        self.ink_overlay.notify_approval(session["id"])
                     self._task(self.access_mode.settle(session["id"]))
                 else:
                     self.ink_overlay.notify_approval(session["id"])
