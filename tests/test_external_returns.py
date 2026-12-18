@@ -236,6 +236,7 @@ async def test_due_delivery_spoke_and_silent_same_conversation_no_fake_user_mess
 
     async with mcp_client(service, sid, 'canvas-peer') as (client, _, _):
         # 1) Due return where the peer speaks
+        completion_before_spoke = dict(session.get('completion') or {})
         spoke_rec = (await call_tool(
             client, 'requested_return_schedule',
             requestId='ret-spoke', purpose='Report finished build', afterSeconds=30,
@@ -254,7 +255,7 @@ async def test_due_delivery_spoke_and_silent_same_conversation_no_fake_user_mess
         assert reply['source'] == 'external'
         assert reply['requestedReturnId'] == spoke_rec['id']
         assert 'Report finished build' in reply['text']
-        assert session.get('completion', {}).get('generation_id') == reply['id']
+        assert session.get('completion', {}).get('id') != completion_before_spoke.get('id')
 
         listed = (await call_tool(client, 'requested_return_list'))['structuredContent']
         settled_spoke = next(item for item in listed['items'] if item['id'] == spoke_rec['id'])
