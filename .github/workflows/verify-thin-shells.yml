@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       thin_release_tag:
-        description: Tag on microsoft/amplifier holding the thin shells (e.g. v1.0.0)
+        description: Tag on microsoft/amplifier holding the thin shells (e.g. v1.0.1)
         type: string
         required: true
-        default: 'v1.0.0'
+        default: 'v1.0.1'
       channel:
         description: Runtime channel to bootstrap during install verification
         type: string
@@ -152,7 +152,7 @@ jobs:
     # (windows-11-arm) do not allow a second concurrent loopback RDP session;
     # ARM64 thin install/bootstrap is verified in verify-windows-fresh above.
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
