@@ -47,7 +47,7 @@ SAFE_ACTIONS = frozenset({
     'operations.list', 'operations.read', 'operations.wait',
     'workspace.tests.read', 'workspace.tests.result', 'workspace.tests.cancel',
     'workspace.environments.read', 'workspace.environments.reconcile',
-    'question.list', 'question.read', 'capacity.read',
+    'question.list', 'question.read', 'requestedReturn.list', 'capacity.read',
     'outputs.list', 'outputs.read', 'outputs.image', 'outputs.images',
     'coordination.recap', 'workspace.resources.list', 'workspace.resources.read',
     'workspace.resources.managed', 'session.inspect', 'session.selection', 'access.get',

@@ -13,7 +13,7 @@ from .errors import AppError
 
 _AGENT_FIELDS = (
     'id', 'label', 'command', 'args', 'cwd', 'sessionCwd', 'includeChatWorkspace',
-    'externalOutputs', 'externalQuestions', 'instanceId',
+    'externalOutputs', 'externalQuestions', 'externalReturns', 'instanceId',
 )
 # Retired keys from older server.yaml files are ignored on load and omitted on save.
 _LEGACY_IGNORED_FIELDS = frozenset({'externalOutbox', 'outbox'})
@@ -27,6 +27,7 @@ def definitions(schema, string):
         'args': {'type': 'array', 'maxItems': 256, 'items': string(4000)},
         'cwd': string(4000), 'sessionCwd': string(4000), 'includeChatWorkspace': {'type': 'boolean'},
         'externalOutputs': {'type': 'boolean'}, 'externalQuestions': {'type': 'boolean'},
+        'externalReturns': {'type': 'boolean'},
         'instanceId': string(100),
     }, ['label', 'command'])
     return {
