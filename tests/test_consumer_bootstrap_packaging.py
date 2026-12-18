@@ -78,9 +78,21 @@ def test_inno_keeps_failure_exit_and_logs_only_validated_closed_facts(tmp_path):
     assert step.index("RaiseException('Amplifier setup did not complete.');") < step.index('SetupFailed := False;')
     assert step.count('SetupFailed := False;') == 1
     assert "finally\n    Log('AmplifierSetupWrapper|'" in step
-    assert 'if FailureLine(Output.StdErr[Index]) then begin\n            Log(Output.StdErr[Index]);\n            Break;' in step
+    assert ('if FailureLine(Output.StdErr[Index]) then begin\n'
+            '            Failure := Output.StdErr[Index];\n'
+            '            Log(Failure);\n'
+            '            Break;') in step
     assert step.count('Log(') == 2 and 'Output.StdOut' not in step
-    assert "SuppressibleMsgBox('Amplifier setup did not finish. For help, share the Setup log.'" in step
+    assert 'SuppressibleMsgBox(FailureMessage(Failure), mbError, MB_OK, IDOK);' in step
+    message_fn = source.split('function FailureMessage(Line: String): String;', 1)[1].split('function GetCustomSetupExitCode', 1)[0]
+    assert "Result := 'Amplifier setup did not finish. For help, share the Setup log.';" in message_fn
+    assert "if (Line = '') or (not FailureLine(Line)) then Exit;" in message_fn
+    assert "if ErrorType = 'Refused' then" in message_fn
+    assert "(ErrorType = 'PermissionError') or (OSCode = 'EACCES') or (OSCode = 'EPERM')" in message_fn
+    assert "else if ErrorType = 'TimeoutError' then" in message_fn
+    assert "(Phase = 'resolve') or (ErrorType = 'URLError') or (ErrorType = 'ConnectionError')" in message_fn
+    # FailureMessage must only emit fixed static strings, never interpolate Line or stderr.
+    assert 'Output.StdErr' not in message_fn and '+ Line' not in message_fn and '+ ErrorType' not in message_fn
     assert "if Length(Line) > 384 then Exit;" in source
     assert "if Length(Value) > 240 then Exit;" in source
     assert "(Length(Value) > 7)" in source

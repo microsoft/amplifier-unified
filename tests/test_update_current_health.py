@@ -962,73 +962,6 @@ async def test_inspection_fence_quietly_waits_through_ten_actual_automatic_ticks
     assert m.service.state==before
 
 
-async def interrupted_copy_fixture(tmp_path,monkeypatch, *, boundary='copy-only'):
-    """Cancel a real copy thread in the actual install orchestration."""
-    import threading
-    from amplifier_web import updates, update_storage, update_plan, session_files
-    from amplifier_web.update_sequence import app_selection
-    from amplifier_web.host import config as host_config
-    m,_,_,_=mounted_fixture(tmp_path,monkeypatch)
-    m.service.instance_id = 'preparing-host'
-    m.lock=asyncio.Lock();m.closed=False;m.awaiting_restart=lambda:False
-    m.independent_tool_results=lambda s:False
-    m.service.lock=asyncio.Lock()
-    u=m.service.state['updates'];u.update(phase='available',available=1,sequence={'stage':'included'})
-    m.inventory=[{'id':'fixture','kind':'runtime environment','status':'update','eligible':True,'latest':'A'}]
-    calls={'validate':0}
-    async def publish(**kw):u.update(kw)
-    async def build(*a):return {'mode':'worker','reason':'fixture','activation':'per-worker'}
-    async def validate(stage,release):
-        assert stage.is_dir() and stage.name==release
-        calls['validate']+=1
-        raise RuntimeError('fresh candidate stopped during validation')
-    m.publish=publish;m.validate=validate
-    monkeypatch.setattr(update_plan,'build',build)
-    monkeypatch.setattr(health,'preparation_key',lambda m,rows:'A')
-    source=tmp_path/'copy-source';source.mkdir();(source/'keep').write_text('unchanged')
-    monkeypatch.setattr(updates,'foundation_home',lambda h:source)
-    monkeypatch.setattr(session_files,'amplifier_home',lambda:tmp_path/'empty-shared')
-    monkeypatch.setattr(host_config,'amplifier_home',lambda:tmp_path/'empty-shared')
-    m.inventory[0]['appSelection']=app_selection(m.home)['witness']
-    releases=m.directory/'releases';existing=set(releases.iterdir())
-    started=threading.Event();release=threading.Event();finished=threading.Event()
-    copy_snapshot=update_storage.copy_snapshot
-    def copy_with_gate(source,target):
-        if boundary == 'copy-only':
-            started.set()
-            assert release.wait(3), 'test did not release its owned copy'
-        result=copy_snapshot(source,target);finished.set()
-        return result
-    monkeypatch.setattr(update_storage,'copy_snapshot',copy_with_gate)
-    if boundary == 'preparing':
-        from amplifier_web import update_partial
-        original_stage_sources = update_partial.stage_sources
-        async def source_policy(manager, stage, candidates):
-            # An unvalidated plan is inert; it must never be resumed or promoted.
-            (stage/'plan.json').write_text('{"inert": true}')
-            started.set()
-            await asyncio.Event().wait()
-        monkeypatch.setattr(update_partial, 'stage_sources', source_policy)
-    task=asyncio.create_task(updates.UpdateManager.install(m))
-    assert await asyncio.to_thread(started.wait,3)
-    task.cancel()
-    await asyncio.sleep(0)  # Give cancellation the blocked owned copy to settle.
-    if boundary == 'copy-only': assert not task.done()
-    release.set()
-    with pytest.raises(asyncio.CancelledError):await task
-    if boundary == 'preparing':
-        monkeypatch.setattr(update_partial, 'stage_sources', original_stage_sources)
-    assert finished.is_set()
-    assert calls=={'validate':0}
-    proof=m.diagnostics.state['batch']['preparation']
-    assert proof['boundary']==boundary and proof['copySettled']
-    assert proof['host'] == m.service.instance_id
-    assert proof['hostPid'] == __import__('os').getpid()
-    assert set(releases.iterdir())-existing=={releases/proof['candidate']}
-    assert (source/'keep').read_text()=='unchanged'
-    return m,calls,copy.deepcopy(proof),copy.deepcopy(m.diagnostics.state['lastFailure'])
-
-
 async def test_component_fence_allows_health_storage_adoption_and_independent_app(tmp_path,monkeypatch):
     from amplifier_web.updates import UpdateManager
     m,_,_,_=mounted_fixture(tmp_path,monkeypatch)
@@ -1240,19 +1173,4 @@ def incomplete(c):
     status = c.state['currentStatus']
     return (status['status'], status['title'], status['detail'], status['actionRequired']) == (
         'unverified', 'Component verification is incomplete', INCOMPLETE, True)
-
-
-async def stopped_preparation_fixture(tmp_path, monkeypatch):
-    """Actual later-phase cancellation, then a successor with exited PID evidence."""
-    import subprocess
-    import sys
-    m, calls, proof, failure = await interrupted_copy_fixture(tmp_path, monkeypatch, boundary='preparing')
-    # Real passive process-exit observation (not a liveness stub).
-    owner = subprocess.Popen([sys.executable, '-c', 'pass'])
-    owner.wait(timeout=5)
-    pending = health.pending_preparation(m.diagnostics.state)
-    pending['preparation']['hostPid'] = owner.pid
-    m.service.instance_id = 'successor-host'
-    return m, calls, proof, failure
-
 

@@ -78,7 +78,6 @@ async def test_legacy_sealed_check_does_not_query_component_branches_or_registri
     monkeypatch.setattr(app_updates, 'check', application)
     monkeypatch.setattr(manager, 'inventory_sources', inventory)
     monkeypatch.setattr(updates, 'process', forbidden)
-    monkeypatch.setattr('amplifier_web.runtime_registry_updates.check', forbidden)
     try:
         await manager.check()
         assert service.state['updates']['error'] is None
@@ -459,7 +458,6 @@ async def test_channel_check_reports_extension_limit_without_freezing_base(chann
     monkeypatch.setattr(app_updates, 'check', application)
     monkeypatch.setattr(manager, 'inventory_sources', inventory)
     monkeypatch.setattr(updates, 'process', forbidden)
-    monkeypatch.setattr('amplifier_web.runtime_registry_updates.check', forbidden)
     try:
         await manager.check()
         state = service.state['updates']
