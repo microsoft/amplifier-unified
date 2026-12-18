@@ -56,6 +56,89 @@ class RecallStore:
         ''')
         self._ensure_fts_schema()
 
+    def _reconcile_fts_schema_in_tx(self):
+        """Migrate or reconcile legacy `messages` inside the caller's open SQLite transaction."""
+        fts_row = self.db.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='message_fts'"
+        ).fetchone()
+        legacy_row = self.db.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='messages'"
+        ).fetchone()
+        if fts_row is None:
+            if legacy_row is not None and "content='message_rows'" not in (legacy_row[0] or ''):
+                self.db.execute('DELETE FROM message_rows')
+                self.db.execute(
+                    'INSERT INTO message_rows(session_id, identity, text, metadata) '
+                    'SELECT session_id, identity, text, metadata FROM messages'
+                )
+            if legacy_row is not None:
+                self.db.execute('DROP TABLE messages')
+                legacy_row = None
+            self.db.execute('DROP TRIGGER IF EXISTS message_rows_ai')
+            self.db.execute('DROP TRIGGER IF EXISTS message_rows_ad')
+            self.db.execute('DROP TRIGGER IF EXISTS message_rows_au')
+            self.db.execute(
+                "CREATE VIRTUAL TABLE message_fts USING fts5("
+                "text, session_id UNINDEXED, identity UNINDEXED, metadata UNINDEXED, "
+                "content='message_rows', content_rowid='id', tokenize='unicode61')"
+            )
+            self.db.execute(
+                'CREATE TRIGGER message_rows_ai AFTER INSERT ON message_rows BEGIN '
+                'INSERT INTO message_fts(rowid, text, session_id, identity, metadata) '
+                'VALUES (new.id, new.text, new.session_id, new.identity, new.metadata); END'
+            )
+            self.db.execute(
+                'CREATE TRIGGER message_rows_ad AFTER DELETE ON message_rows BEGIN '
+                "INSERT INTO message_fts(message_fts, rowid, text, session_id, identity, metadata) "
+                "VALUES ('delete', old.id, old.text, old.session_id, old.identity, old.metadata); END"
+            )
+            self.db.execute(
+                'CREATE TRIGGER message_rows_au AFTER UPDATE ON message_rows BEGIN '
+                "INSERT INTO message_fts(message_fts, rowid, text, session_id, identity, metadata) "
+                "VALUES ('delete', old.id, old.text, old.session_id, old.identity, old.metadata); "
+                'INSERT INTO message_fts(rowid, text, session_id, identity, metadata) '
+                'VALUES (new.id, new.text, new.session_id, new.identity, new.metadata); END'
+            )
+            if self.db.execute('SELECT 1 FROM message_rows LIMIT 1').fetchone() is not None:
+                self.db.execute("INSERT INTO message_fts(message_fts) VALUES('rebuild')")
+            # Mark migrated source signatures with v2: prefix so a rolled-back
+            # legacy binary sees a signature mismatch and re-indexes instead of
+            # returning silent empty search results.
+            for sid, sig in self.db.execute('SELECT id, signature FROM sources').fetchall():
+                if isinstance(sig, str) and not sig.startswith(_SIGNATURE_PREFIX):
+                    self.db.execute(
+                        'UPDATE sources SET signature=? WHERE id=?',
+                        (_encode_signature(sig), sid),
+                    )
+        elif legacy_row is not None:
+            # A downgraded older binary recreated legacy `messages` and wrote to it.
+            # Only sources whose current raw signature lacks the v2: prefix are
+            # owned by the legacy writer; never let stale rows in legacy `messages`
+            # overwrite a source that a newer writer has already updated with v2:.
+            if "content='message_rows'" not in (legacy_row[0] or ''):
+                legacy_sources = [
+                    (sid, sig)
+                    for sid, sig in self.db.execute('SELECT id, signature FROM sources').fetchall()
+                    if not (isinstance(sig, str) and sig.startswith(_SIGNATURE_PREFIX))
+                ]
+                for sid, sig in legacy_sources:
+                    self.db.execute('DELETE FROM message_rows WHERE session_id=?', (sid,))
+                    self.db.execute(
+                        'INSERT INTO message_rows(session_id, identity, text, metadata) '
+                        'SELECT session_id, identity, text, metadata FROM messages WHERE session_id=?',
+                        (sid,),
+                    )
+                    if isinstance(sig, str):
+                        self.db.execute(
+                            'UPDATE sources SET signature=? WHERE id=?',
+                            (_encode_signature(sig), sid),
+                        )
+                # Drop message_rows for any sessions deleted by the legacy writer from `sources`.
+                self.db.execute(
+                    'DELETE FROM message_rows WHERE session_id NOT IN (SELECT id FROM sources)'
+                )
+            self.db.execute('DROP TABLE messages')
+
     def _ensure_fts_schema(self):
         # Fast-path read without acquiring a SQLite write lock on ordinary opens.
         fts_row = self.db.execute(
@@ -66,91 +149,15 @@ class RecallStore:
         ).fetchone()
         if fts_row is not None and legacy_row is None:
             return
+        if self.db.in_transaction:
+            self._reconcile_fts_schema_in_tx()
+            return
         # Use explicit BEGIN IMMEDIATE + individual execute() statements (never
         # executescript, which implicitly commits) so legacy migration or
         # mixed-version reconciliation is atomic.
         self.db.execute('BEGIN IMMEDIATE')
         try:
-            fts_row = self.db.execute(
-                "SELECT sql FROM sqlite_master WHERE type='table' AND name='message_fts'"
-            ).fetchone()
-            legacy_row = self.db.execute(
-                "SELECT sql FROM sqlite_master WHERE type='table' AND name='messages'"
-            ).fetchone()
-            if fts_row is None:
-                if legacy_row is not None and "content='message_rows'" not in (legacy_row[0] or ''):
-                    self.db.execute('DELETE FROM message_rows')
-                    self.db.execute(
-                        'INSERT INTO message_rows(session_id, identity, text, metadata) '
-                        'SELECT session_id, identity, text, metadata FROM messages'
-                    )
-                if legacy_row is not None:
-                    self.db.execute('DROP TABLE messages')
-                    legacy_row = None
-                self.db.execute('DROP TRIGGER IF EXISTS message_rows_ai')
-                self.db.execute('DROP TRIGGER IF EXISTS message_rows_ad')
-                self.db.execute('DROP TRIGGER IF EXISTS message_rows_au')
-                self.db.execute(
-                    "CREATE VIRTUAL TABLE message_fts USING fts5("
-                    "text, session_id UNINDEXED, identity UNINDEXED, metadata UNINDEXED, "
-                    "content='message_rows', content_rowid='id', tokenize='unicode61')"
-                )
-                self.db.execute(
-                    'CREATE TRIGGER message_rows_ai AFTER INSERT ON message_rows BEGIN '
-                    'INSERT INTO message_fts(rowid, text, session_id, identity, metadata) '
-                    'VALUES (new.id, new.text, new.session_id, new.identity, new.metadata); END'
-                )
-                self.db.execute(
-                    'CREATE TRIGGER message_rows_ad AFTER DELETE ON message_rows BEGIN '
-                    "INSERT INTO message_fts(message_fts, rowid, text, session_id, identity, metadata) "
-                    "VALUES ('delete', old.id, old.text, old.session_id, old.identity, old.metadata); END"
-                )
-                self.db.execute(
-                    'CREATE TRIGGER message_rows_au AFTER UPDATE ON message_rows BEGIN '
-                    "INSERT INTO message_fts(message_fts, rowid, text, session_id, identity, metadata) "
-                    "VALUES ('delete', old.id, old.text, old.session_id, old.identity, old.metadata); "
-                    'INSERT INTO message_fts(rowid, text, session_id, identity, metadata) '
-                    'VALUES (new.id, new.text, new.session_id, new.identity, new.metadata); END'
-                )
-                if self.db.execute('SELECT 1 FROM message_rows LIMIT 1').fetchone() is not None:
-                    self.db.execute("INSERT INTO message_fts(message_fts) VALUES('rebuild')")
-                # Mark migrated source signatures with v2: prefix so a rolled-back
-                # legacy binary sees a signature mismatch and re-indexes instead of
-                # returning silent empty search results.
-                for sid, sig in self.db.execute('SELECT id, signature FROM sources').fetchall():
-                    if isinstance(sig, str) and not sig.startswith(_SIGNATURE_PREFIX):
-                        self.db.execute(
-                            'UPDATE sources SET signature=? WHERE id=?',
-                            (_encode_signature(sig), sid),
-                        )
-            elif legacy_row is not None:
-                # A downgraded older binary recreated legacy `messages` and wrote to it.
-                # Only sources whose current raw signature lacks the v2: prefix are
-                # owned by the legacy writer; never let stale rows in legacy `messages`
-                # overwrite a source that a newer writer has already updated with v2:.
-                if "content='message_rows'" not in (legacy_row[0] or ''):
-                    legacy_sources = [
-                        (sid, sig)
-                        for sid, sig in self.db.execute('SELECT id, signature FROM sources').fetchall()
-                        if not (isinstance(sig, str) and sig.startswith(_SIGNATURE_PREFIX))
-                    ]
-                    for sid, sig in legacy_sources:
-                        self.db.execute('DELETE FROM message_rows WHERE session_id=?', (sid,))
-                        self.db.execute(
-                            'INSERT INTO message_rows(session_id, identity, text, metadata) '
-                            'SELECT session_id, identity, text, metadata FROM messages WHERE session_id=?',
-                            (sid,),
-                        )
-                        if isinstance(sig, str):
-                            self.db.execute(
-                                'UPDATE sources SET signature=? WHERE id=?',
-                                (_encode_signature(sig), sid),
-                            )
-                    # Drop message_rows for any sessions deleted by the legacy writer from `sources`.
-                    self.db.execute(
-                        'DELETE FROM message_rows WHERE session_id NOT IN (SELECT id FROM sources)'
-                    )
-                self.db.execute('DROP TABLE messages')
+            self._reconcile_fts_schema_in_tx()
             self.db.commit()
         except BaseException:
             self.db.rollback()
@@ -175,50 +182,43 @@ class RecallStore:
                 raise
 
     def _consistent_read(self, reader):
-        """Run `reader()` inside one SQLite read snapshot guaranteed free of legacy `messages`."""
+        """Run `reader()` inside one SQLite snapshot free of unreconciled legacy `messages`."""
         with self.lock:
-            for _ in range(3):
-                self._ensure_fts_schema()
-                in_outer = self.db.in_transaction
-                if not in_outer:
-                    self.db.execute('BEGIN')
-                try:
-                    # First SELECT pins the WAL snapshot on `main`; if legacy `messages`
-                    # is absent in this snapshot, no concurrent legacy commit can become
-                    # visible to `reader()` within the same transaction.
-                    legacy = self.db.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'"
-                    ).fetchone()
-                    if legacy is None:
-                        result = reader()
-                        if not in_outer:
-                            self.db.commit()
-                        return result
-                except BaseException:
-                    if not in_outer and self.db.in_transaction:
-                        self.db.rollback()
-                    raise
-                if not in_outer and self.db.in_transaction:
-                    self.db.rollback()
-            # Under continuous legacy contention, reconcile and read inside one
-            # writer-exclusive snapshot so no interleaved legacy commit can slip in.
-            self._ensure_fts_schema()
-            in_outer = self.db.in_transaction
-            if not in_outer:
-                self.db.execute('BEGIN IMMEDIATE')
+            if self.db.in_transaction:
+                self._reconcile_fts_schema_in_tx()
+                return reader()
+            # Normal fast path: pin a read-only WAL snapshot on `main`; if `message_fts`
+            # exists and legacy `messages` is absent in this snapshot, no concurrent legacy
+            # commit can become visible to `reader()` inside the same transaction.
+            self.db.execute('BEGIN')
             try:
-                if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'").fetchone() is not None:
-                    if not in_outer and self.db.in_transaction:
-                        self.db.rollback()
-                    self._ensure_fts_schema()
-                    if not in_outer:
-                        self.db.execute('BEGIN IMMEDIATE')
-                result = reader()
-                if not in_outer:
+                fts_row = self.db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_fts'"
+                ).fetchone()
+                legacy_row = self.db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'"
+                ).fetchone()
+                if fts_row is not None and legacy_row is None:
+                    result = reader()
                     self.db.commit()
+                    return result
+            except BaseException:
+                if self.db.in_transaction:
+                    self.db.rollback()
+                raise
+            if self.db.in_transaction:
+                self.db.rollback()
+            # Legacy `messages` detected: reconcile and execute `reader()` inside one
+            # uninterrupted BEGIN IMMEDIATE transaction so no interleaved legacy commit
+            # can land between reconciliation and the read.
+            self.db.execute('BEGIN IMMEDIATE')
+            try:
+                self._reconcile_fts_schema_in_tx()
+                result = reader()
+                self.db.commit()
                 return result
             except BaseException:
-                if not in_outer and self.db.in_transaction:
+                if self.db.in_transaction:
                     self.db.rollback()
                 raise
 
