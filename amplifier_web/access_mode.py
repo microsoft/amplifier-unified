@@ -6,6 +6,7 @@ Mode changes never start a turn or replay an old operation.
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 import copy
 import hashlib
 import json
@@ -186,7 +187,7 @@ def read_mode(home, workspace, session_id, *, owner_session_id=None):
     path = Path(home) / 'app.sqlite3'
     if not path.exists():
         return 'ask'
-    with sqlite3.connect(path.as_uri() + '?mode=ro', uri=True) as db:
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
         from .storage_layout import check_storage_layout
         check_storage_layout(db)
         return policy(db, workspace, session_id, owner_session_id=owner_session_id)['mode']

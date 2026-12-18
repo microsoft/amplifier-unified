@@ -23,6 +23,8 @@ class Management:
         self.catalog_refresh_interval=CATALOG_REFRESH_INTERVAL_SECONDS
         self.catalog_limit=asyncio.Semaphore(3)
         self.catalog_rosters={}
+        self._warm_generations={}
+        self._evicted_roster_generations={}
         self.catalog_refresh_task=None
         self.catalog_refresh_requested=False
         self.catalog_refresh_silent=True
@@ -109,17 +111,31 @@ class Management:
         self.service.tasks.add(task)
         task.add_done_callback(self.service.tasks.discard)
 
+    def _read_catalog_roster(self, manager, workspace):
+        from .decision_settings import row_id
+        chat_ids = {row_id(row) for row in manager.config(workspace).configured_connections}
+        rows = manager.provider_rows(workspace)
+        for row in rows:
+            if row['id'] in chat_ids:
+                row['sharedCatalogKey'] = manager.catalog_key({'id': row['id']}, workspace)
+        enabled = [row for row in rows if row.get('enabled', True) and row['id'] in chat_ids]
+        return rows, enabled
+
+    def _advance_roster_generation(self, scope):
+        gens = getattr(self, '_warm_generations', None)
+        if gens is None:
+            gens = {}
+            self._warm_generations = gens
+        gen = gens.get(scope, 0) + 1
+        gens[scope] = gen
+        return gen
+
     def catalog_roster(self, manager, workspace):
         """Connection references only; model bodies have one service owner."""
         with manager.read_snapshot(workspace):
-            from .decision_settings import row_id
-            chat_ids = {row_id(row) for row in manager.config(workspace).configured_connections}
-            rows = manager.provider_rows(workspace)
-            for row in rows:
-                if row['id'] in chat_ids:
-                    row['sharedCatalogKey'] = manager.catalog_key({'id': row['id']}, workspace)
-            enabled = [row for row in rows if row.get('enabled', True) and row['id'] in chat_ids]
+            rows, enabled = self._read_catalog_roster(manager, workspace)
         scope = (workspace, bool(manager.global_only))
+        self._advance_roster_generation(scope)
         self.catalog_rosters[scope] = {row['sharedCatalogKey'] for row in enabled}
         return rows, enabled
 
@@ -311,6 +327,8 @@ class Management:
                     scopes.add((workspace, False))
                     break
         for stale in self.catalog_rosters.keys() - scopes:
+            evicted_gen = self._advance_roster_generation(stale)
+            self._evicted_roster_generations[stale] = evicted_gen
             self.catalog_rosters.pop(stale, None)
         await asyncio.gather(*(self.warm_providers(SetupManager(self.service.data_dir,
             catalog=self.provider_catalog, global_only=global_only, allow_missing_workspace=True), workspace, silent=silent)
@@ -331,14 +349,33 @@ class Management:
 
     async def warm_providers(self, manager, workspace, *, refresh=False, silent=False, _retry=True):
         """One service inventory, refreshed by startup/periodic/configuration/explicit action."""
+        from contextlib import nullcontext
         from .provider_catalog import model_key
         from .conversation_models import publish_catalogs
-        rows, enabled = self.catalog_roster(manager, workspace)
-        # The implementation witness reads the configuration and a receipt: it
-        # stays outside the lock.
-        revisions = [(row, manager.catalog_revision({'id': row['id']}, workspace)) for row in enabled]
+        scope = (workspace, bool(manager.global_only))
+        generation = self._advance_roster_generation(scope)
+        def _inspect():
+            # Keep roster AND all per-provider revision lookups inside one
+            # config snapshot, off the event loop, so load_config / SQLite /
+            # YAML reads run once instead of (1 + N_providers) times on main.
+            snap = manager.read_snapshot(workspace) if hasattr(manager, 'read_snapshot') else nullcontext()
+            with snap:
+                rows, enabled = self._read_catalog_roster(manager, workspace)
+                revisions = [(row, manager.catalog_revision({'id': row['id']}, workspace)) for row in enabled]
+            return rows, enabled, revisions
+        rows, enabled, revisions = await asyncio.to_thread(_inspect)
         entries, pending = {}, []
         async with self.service.lock:
+            if getattr(self, '_evicted_roster_generations', {}).get(scope, 0) > generation:
+                return  # Scope was evicted while inspecting off-thread; do not resurrect it.
+            if getattr(self, '_warm_generations', {}).get(scope) != generation:
+                # A competing warm, roster read, or browse occurred while
+                # inspecting off-thread. Re-read fresh under the lock so a
+                # stale roster is never published AND explicit refresh/probe
+                # work is never silently dropped.
+                rows, enabled, revisions = _inspect()
+                self._advance_roster_generation(scope)
+            self.catalog_rosters[scope] = {row['sharedCatalogKey'] for row in enabled}
             # The shared cache is read here, just before publication, and only
             # from memory. A copy made before the wait for the lock would
             # replace a list that another owner published during the wait, and

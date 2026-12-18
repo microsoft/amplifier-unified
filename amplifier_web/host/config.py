@@ -8,6 +8,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
+import threading
 
 
 from ..deployment import write_private as _write_private
@@ -23,6 +24,7 @@ PRECONFIGURED_BUNDLES = {
     "work-amp-dev": "git+https://github.com/microsoft/amplifier-bundle-work@main#subdirectory=bundles/work-amp-dev.md",
 }
 _KEY_FILE_VALUES = {}
+_KEY_ENV_LOCK = threading.RLock()
 _KNOWN_PROVIDER_SOURCES = json.loads((Path(__file__).parents[1] / 'provider_sources.json').read_text())
 
 
@@ -188,18 +190,19 @@ def _read_keys(path):
 
 def _load_keys(path):
     """Load keys.env from the caller's declared shared home, never create it."""
-    values = _read_keys(path)
-    # Keep explicitly supplied process environment authoritative, while values
-    # this loader previously installed are refreshed (or removed) on remount.
-    for name, previous in tuple(_KEY_FILE_VALUES.items()):
-        if name not in values and os.environ.get(name) == previous:
-            os.environ.pop(name, None)
-            _KEY_FILE_VALUES.pop(name, None)
-    for name, value in values.items():
-        previous = _KEY_FILE_VALUES.get(name)
-        if name not in os.environ or (previous is not None and os.environ.get(name) == previous):
-            os.environ[name] = value
-            _KEY_FILE_VALUES[name] = value
+    with _KEY_ENV_LOCK:
+        values = _read_keys(path)
+        # Keep explicitly supplied process environment authoritative, while values
+        # this loader previously installed are refreshed (or removed) on remount.
+        for name, previous in tuple(_KEY_FILE_VALUES.items()):
+            if name not in values and os.environ.get(name) == previous:
+                os.environ.pop(name, None)
+                _KEY_FILE_VALUES.pop(name, None)
+        for name, value in values.items():
+            previous = _KEY_FILE_VALUES.get(name)
+            if name not in os.environ or (previous is not None and os.environ.get(name) == previous):
+                os.environ[name] = value
+                _KEY_FILE_VALUES[name] = value
 
 
 def validate_key_environment(values):
@@ -222,16 +225,18 @@ def worker_environment():
     because a worker inherited the server's environment.
     """
     from ..update_sources import store_environment
-    return {**{name: value for name, value in os.environ.items()
-            if name not in _KEY_FILE_VALUES or value != _KEY_FILE_VALUES[name]},
-            **store_environment(app_home())}
+    with _KEY_ENV_LOCK:
+        env = {name: value for name, value in os.environ.items()
+               if name not in _KEY_FILE_VALUES or value != _KEY_FILE_VALUES[name]}
+    return {**env, **store_environment(app_home())}
 
 
 def credential_environment_source(name):
     """Describe the effective environment value without returning its contents."""
-    if name in _KEY_FILE_VALUES and os.environ.get(name) == _KEY_FILE_VALUES[name]:
-        return "key-file"
-    return "environment"
+    with _KEY_ENV_LOCK:
+        if name in _KEY_FILE_VALUES and os.environ.get(name) == _KEY_FILE_VALUES[name]:
+            return "key-file"
+        return "environment"
 
 
 _ENVIRONMENT_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::([^}]*))?\}")
@@ -248,9 +253,10 @@ def missing_environment_available(name):
     """Passive recovery check for one actually encountered missing reference."""
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,255}", name):
         return False
-    values = _read_keys(declared_shared_home() / "keys.env")
-    if name in os.environ and (name not in _KEY_FILE_VALUES or os.environ[name] != _KEY_FILE_VALUES[name]):
-        values[name] = os.environ[name]
+    with _KEY_ENV_LOCK:
+        values = _read_keys(declared_shared_home() / "keys.env")
+        if name in os.environ and (name not in _KEY_FILE_VALUES or os.environ[name] != _KEY_FILE_VALUES[name]):
+            values[name] = os.environ[name]
     # A no-fallback ${NAME} accepts an empty but present value too.
     return name in values
 

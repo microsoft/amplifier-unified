@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import signal
+import threading
 import unicodedata
 import uuid
 import time
@@ -241,6 +242,7 @@ class SetupManager:
         self.home=Path(home); self.store=store or SettingsStore(home)
         self.runtime_operation=runtime_operation
         self.progress=progress; self.auth_command=auth_command; self.probe_command=probe_command; self.logins={}
+        self._config_snapshot_tls=threading.local()
 
     def clean_start_snapshot(self):
         """Only declared global settings owners; never traverse workspace settings."""
@@ -329,7 +331,8 @@ class SetupManager:
             _sync_directory(root)
 
     def config(self,workspace):
-        snapshot=getattr(self,'_config_snapshot',None)
+        tls=getattr(self,'_config_snapshot_tls',None)
+        snapshot=getattr(tls,'current',None) if tls is not None else getattr(self,'_config_snapshot',None)
         if snapshot and snapshot[0]==workspace:return snapshot[1]
         if self.allow_missing_workspace:
             workspace=Path(workspace).expanduser().resolve()
@@ -338,12 +341,28 @@ class SetupManager:
         return load_config(workspace,home=self.home,global_only=self.global_only)
 
     @contextmanager
-    def read_snapshot(self,workspace):
-        """Reuse one config only within a synchronous inventory computation."""
-        previous=getattr(self,'_config_snapshot',None)
-        self._config_snapshot=(workspace,self.config(workspace))
+    def read_snapshot(self, workspace, *, config=None):
+        """Reuse one config only within a synchronous inventory computation (thread-local)."""
+        tls=getattr(self,'_config_snapshot_tls',None)
+        if tls is None:
+            tls=threading.local()
+            self._config_snapshot_tls=tls
+        previous=getattr(tls,'current',None)
+        tls.current=(workspace, self.config(workspace) if config is None else config)
         try:yield
-        finally:self._config_snapshot=previous
+        finally:tls.current=previous
+
+    @contextmanager
+    def suspend_snapshot(self):
+        """Temporarily clear any active thread-local config snapshot."""
+        tls=getattr(self,'_config_snapshot_tls',None)
+        if tls is None:
+            tls=threading.local()
+            self._config_snapshot_tls=tls
+        previous=getattr(tls,'current',None)
+        tls.current=None
+        try:yield
+        finally:tls.current=previous
 
     def provider_rows(self,workspace,*,ordinary_only=False):
         config=self.config(workspace)
@@ -466,13 +485,17 @@ class SetupManager:
     async def cached_probe(self,action,args,workspace,*,_rotation_retry=True):
         from .provider_catalog import model_key, CatalogInvalidated, public_failure
         from .probe_diagnostics import ProbeProcessFailure, HostProbeFailure
-        identity=self.catalog_key(args,workspace)
-        implementation=self.catalog_revision(args,workspace)
-        binding=self.catalog_key(args,workspace,binding=True)
         def configured_row():
             return next((row for row in self.config(workspace).configured_connections
                          if (row.get('id') or row.get('instance_id') or row['module'].removeprefix('provider-'))==args.get('id')), {})
-        captured_row=copy.deepcopy(configured_row())
+        with self.read_snapshot(workspace):
+            identity=self.catalog_key(args,workspace)
+            implementation=self.catalog_revision(args,workspace)
+            binding=self.catalog_key(args,workspace,binding=True)
+            captured_row=copy.deepcopy(configured_row())
+        def _unchanged():
+            with self.read_snapshot(workspace):
+                return identity==self.catalog_key(args,workspace) and implementation==self.catalog_revision(args,workspace)
         key=model_key(identity) if action=='providers.models' else (action,identity)
         if action=='providers.schema' and not args.get('refresh') and self.catalog.fresh(model_key(identity), revision=implementation):
             cached=self.catalog.peek(model_key(identity))
@@ -480,12 +503,12 @@ class SetupManager:
                 return {'providerMetadata':cached['providerMetadata']}
         async def load():
             try:
-                if identity!=self.catalog_key(args,workspace) or implementation!=self.catalog_revision(args,workspace):
+                if not _unchanged():
                     raise CatalogInvalidated('Provider configuration changed before discovery.')
                 # No await between rechecking identity and probe's synchronous
                 # request/environment capture. Queued A→B→A cannot probe B as A.
                 result=await self.probe(action,args,workspace)
-                if identity!=self.catalog_key(args,workspace) or implementation!=self.catalog_revision(args,workspace):
+                if not _unchanged():
                     raise CatalogInvalidated('Provider configuration changed during discovery.')
                 return result
             except (CatalogInvalidated, ProbeProcessFailure, HostProbeFailure):
@@ -501,12 +524,14 @@ class SetupManager:
             # One new observation after same-account credential renewal. Never
             # reuse a response across accounts or loop on continuously changing
             # credentials; ordinary failure/cancellation does not retry.
-            if (_rotation_retry and captured_row.get('module')=='provider-openai-chatgpt'
-                    and captured_row==configured_row() and identity!=self.catalog_key(args,workspace)
-                    and binding==self.catalog_key(args,workspace,binding=True)):
-                return await self.cached_probe(action,args,workspace,_rotation_retry=False)
+            if _rotation_retry and captured_row.get('module')=='provider-openai-chatgpt':
+                with self.read_snapshot(workspace):
+                    can_retry=(captured_row==configured_row() and identity!=self.catalog_key(args,workspace)
+                               and binding==self.catalog_key(args,workspace,binding=True))
+                if can_retry:
+                    return await self.cached_probe(action,args,workspace,_rotation_retry=False)
             raise
-        if identity!=self.catalog_key(args,workspace) or implementation!=self.catalog_revision(args,workspace):
+        if not _unchanged():
             self.catalog.discard(key)
             raise ValueError('Provider configuration changed during discovery. The new configuration is being refreshed.')
         if action=='providers.models':
@@ -546,12 +571,12 @@ class SetupManager:
                 'registryHome':str(getattr(configured,'registry_home',self.home/'foundation'))}
 
     async def probe(self,action,args,workspace):
-        from .runtime import RuntimeManager
+        from .runtime import probe_command
         from .provider_health import generation, record
         snapshot=self.probe_snapshot(action,args,workspace)
         module,raw,config,env=(snapshot[name] for name in ('module','raw','config','env'))
         credential_generation=snapshot['credentialGeneration']
-        command=self.probe_command or RuntimeManager()._command()[:-1]+[str(Path(__file__).with_name('provider_probe.py'))]
+        command=self.probe_command or await asyncio.to_thread(probe_command, Path(__file__).with_name('provider_probe.py'))
         probe_workspace=Path(workspace)
         while not probe_workspace.is_dir() and probe_workspace.parent!=probe_workspace:
             probe_workspace=probe_workspace.parent
@@ -651,15 +676,16 @@ class SetupManager:
             lines=[line for line in lines if line.removeprefix('export ').split('=',1)[0].strip() not in names]
             lines.extend(name+'='+shlex.quote(value) for name,value in updates.items())
             text='\n'.join(lines)+'\n'
-            if _WINDOWS:
-                pinned.publish_private(path.name,text.encode('utf-8'),replace=True)
-            else:
-                atomic_write(path,text,private=True)
-        from .host.config import _KEY_FILE_VALUES
-        _KEY_FILE_VALUES.update(updates)
-        # A long-running backend must see edited keys immediately. Child host
-        # generations inherit these values; no browser state includes them.
-        os.environ.update(updates)
+            from .host.config import _KEY_ENV_LOCK, _KEY_FILE_VALUES
+            with _KEY_ENV_LOCK:
+                if _WINDOWS:
+                    pinned.publish_private(path.name,text.encode('utf-8'),replace=True)
+                else:
+                    atomic_write(path,text,private=True)
+                _KEY_FILE_VALUES.update(updates)
+                # A long-running backend must see edited keys immediately. Child host
+                # generations inherit these values; no browser state includes them.
+                os.environ.update(updates)
 
     def _scopes_through(self, scope):
         if self.global_only or scope == 'global':
@@ -1183,53 +1209,50 @@ class SetupManager:
         A bundle can choose its own default. Never guess balanced for an
         already-mounted owner whose effective hook is unavailable.
         """
-        previous = getattr(self, '_config_snapshot', None)
         try:
             config = load_config(workspace, home=self.home, session_id=session_id) if session_id else self.config(workspace)
-            self._config_snapshot = (workspace, config)
-            routing = copy.deepcopy(config.settings.get('routing', {}))
-            name = routing.get('matrix')
-            if session_id:
-                override = self.home / 'sessions' / session_id / 'configuration.json'
-                if override.exists():
-                    plan = json.loads(override.read_text())
-                    hook = next((row for row in plan.get('hooks', []) if row.get('module') == 'hooks-routing'), None)
-                    if 'hooks' in plan and hook is None:
-                        return {'routing': None, 'matrix': None}
-                    if hook and (hook.get('config', {}).get('default_matrix', 'balanced') != (name or 'balanced')
-                                 or hook.get('config', {}).get('custom_routing_dirs') !=
-                                 [str(path) for path in routing_dirs(workspace, shared_home=self.store.shared_home)]):
-                        # Saved runtime plans replace the normal merged hook.
-                        # Do not misclassify that independently selected source
-                        # as an unused preset; conservatively refresh its owner.
+            with self.read_snapshot(workspace, config=config):
+                routing = copy.deepcopy(config.settings.get('routing', {}))
+                name = routing.get('matrix')
+                if session_id:
+                    override = self.home / 'sessions' / session_id / 'configuration.json'
+                    if override.exists():
+                        plan = json.loads(override.read_text())
+                        hook = next((row for row in plan.get('hooks', []) if row.get('module') == 'hooks-routing'), None)
+                        if 'hooks' in plan and hook is None:
+                            return {'routing': None, 'matrix': None}
+                        if hook and (hook.get('config', {}).get('default_matrix', 'balanced') != (name or 'balanced')
+                                     or hook.get('config', {}).get('custom_routing_dirs') !=
+                                     [str(path) for path in routing_dirs(workspace, shared_home=self.store.shared_home)]):
+                            # Saved runtime plans replace the normal merged hook.
+                            # Do not misclassify that independently selected source
+                            # as an unused preset; conservatively refresh its owner.
+                            return None
+                if not name and session_id:
+                    path = self.home / 'sessions' / session_id / 'effective-configuration.json'
+                    if path.exists():
+                        plan = json.loads(path.read_text())
+                        hook = next((row for row in plan.get('hooks', []) if row.get('module') == 'hooks-routing'), None)
+                        if hook is None:
+                            return {'routing': routing, 'matrix': None}
+                        name = hook.get('config', {}).get('default_matrix', 'balanced')
+                    elif require_mounted:
                         return None
-            if not name and session_id:
-                path = self.home / 'sessions' / session_id / 'effective-configuration.json'
-                if path.exists():
-                    plan = json.loads(path.read_text())
-                    hook = next((row for row in plan.get('hooks', []) if row.get('module') == 'hooks-routing'), None)
-                    if hook is None:
-                        return {'routing': routing, 'matrix': None}
-                    name = hook.get('config', {}).get('default_matrix', 'balanced')
-                elif require_mounted:
-                    return None
-            if not name:
-                hooks = config.settings.get('modules', {}).get('hooks', []) + config.settings.get('config', {}).get('hooks', [])
-                name = next((row.get('config', {}).get('default_matrix') for row in reversed(hooks)
-                             if row.get('module') == 'hooks-routing' and row.get('config', {}).get('default_matrix')), 'balanced')
-            try:
-                matrix = self.matrix(workspace, name)
-            except ValueError:
-                matrix = None
-            if matrix is not None:
-                matrix.pop('description', None)
-            return {'routing': routing, 'matrix': matrix}
+                if not name:
+                    hooks = config.settings.get('modules', {}).get('hooks', []) + config.settings.get('config', {}).get('hooks', [])
+                    name = next((row.get('config', {}).get('default_matrix') for row in reversed(hooks)
+                                 if row.get('module') == 'hooks-routing' and row.get('config', {}).get('default_matrix')), 'balanced')
+                try:
+                    matrix = self.matrix(workspace, name)
+                except ValueError:
+                    matrix = None
+                if matrix is not None:
+                    matrix.pop('description', None)
+                return {'routing': routing, 'matrix': matrix}
         except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError):
             # A missing unrelated workspace or broken local preset must not
             # prevent saving valid settings. Retire only this uncertain owner.
             return None
-        finally:
-            self._config_snapshot = previous
 
     async def perform(self,action,args):
         workspace=args.get('workspace') or str(Path.cwd());scope=args.get('scope','global')
@@ -1464,8 +1487,8 @@ class SetupManager:
             try:
                 if self.auth_command:command=list(self.auth_command)
                 else:
-                    from .runtime import RuntimeManager
-                    command=RuntimeManager()._command()[:-1]+[str(Path(__file__).with_name('provider_auth.py'))]
+                    from .runtime import probe_command
+                    command=await asyncio.to_thread(probe_command, Path(__file__).with_name('provider_auth.py'))
                 process=await asyncio.create_subprocess_exec(*command,stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL,start_new_session=True,env={**os.environ,'AMPLIFIER_WEB_HOME':str(self.home)})
                 row['process']=process
                 process.stdin.write((json.dumps({'module':provider['module'],'tokenFile':str(path),'authMode':mode,
