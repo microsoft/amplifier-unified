@@ -135,11 +135,22 @@ def source_runtime_contract(root):
     return contract
 
 
-def _git_show_bytes(root, ref, relpath):
+def _git_output(root, *args):
     try:
-        return subprocess.check_output(['git', 'show', f'{ref}:{relpath}'], cwd=root, stderr=subprocess.DEVNULL)
-    except (OSError, subprocess.CalledProcessError):
+        with subprocess.Popen(
+            ['git', *args],
+            cwd=root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        ) as proc:
+            stdout, _ = proc.communicate()
+            return stdout if proc.returncode == 0 else None
+    except OSError:
         return None
+
+
+def _git_show_bytes(root, ref, relpath):
+    return _git_output(root, 'show', f'{ref}:{relpath}')
 
 
 def source_runtime_contract_at(root, ref):
@@ -164,9 +175,7 @@ def detect_runtime_refresh_reasons(root, previous_version):
     if not (Path(root) / '.git').exists():
         return None
     ref = f'refs/tags/v{previous_version}'
-    try:
-        subprocess.check_output(['git', 'rev-parse', '--verify', '--quiet', ref], cwd=root, stderr=subprocess.DEVNULL)
-    except (OSError, subprocess.CalledProcessError):
+    if _git_output(root, 'rev-parse', '--verify', '--quiet', ref) is None:
         return None
     return runtime_contract_mismatches(source_runtime_contract(root), source_runtime_contract_at(root, ref))
 
