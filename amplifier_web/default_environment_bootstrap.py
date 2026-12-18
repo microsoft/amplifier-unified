@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import shutil
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -54,6 +57,37 @@ def _sandbox_explicitly_disabled(app) -> bool:
     return False
 
 
+def _has_usable_git() -> bool:
+    """Return True if git can run without triggering macOS's developer-tools dialog."""
+    git_path = shutil.which("git")
+    if not git_path:
+        return False
+    if sys.platform == "darwin" and os.path.realpath(git_path) == "/usr/bin/git":
+        try:
+            probe = subprocess.run(
+                ["xcode-select", "-p"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+            return probe.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    return True
+
+
+def _has_uv_and_git() -> bool:
+    from .host_dependencies import MissingHostDependency, require_uv
+
+    if not _has_usable_git():
+        return False
+    try:
+        return bool(shutil.which("uv") or require_uv())
+    except MissingHostDependency:
+        return False
+
+
 async def _try_auto_enable_docker(app, test_path: Path) -> str:
     """Return 'enabled', 'lock_busy', or 'skipped'."""
     from . import task_environments as owner
@@ -78,7 +112,7 @@ async def _try_auto_enable_docker(app, test_path: Path) -> str:
             return "skipped"
         installed = app.smart_tools.find_active_installation(owner.REPOSITORY, path=".", extras=())
         if installed is None:
-            if not shutil.which("uv"):
+            if not await setup.settled_thread(_has_uv_and_git):
                 return "skipped"
             installed = await app.smart_tools.install(
                 {"repository": owner.REPOSITORY, "ref": "main", "path": ".", "extras": []}
@@ -185,7 +219,7 @@ async def _try_auto_enable_sandbox(app, target_path: Path, *, require_enabled_pr
             }
         config = {"enabled": True, "backend": "sandbox", "sandboxPackage": included_contract(), "sandbox": settings}
         normalized, status, _ = await setup.settled_thread(sandbox.validate_configuration, app, config)
-        if status != "ready" or not normalized or not _can_write():
+        if status not in {"ready", "configured"} or not normalized or not _can_write():
             return "skipped"
         setup.write_json(target_path, config)
         return "enabled"
@@ -281,7 +315,7 @@ async def ensure_default_test_environments(app) -> dict:
 async def ensure_default_platform_tools(app, *, tools=DEFAULT_PLATFORM_TOOLS) -> dict:
     """Idempotently pre-warm core platform Smart Tools in the background."""
     manager = getattr(app, "smart_tools", None)
-    if manager is None or manager.closed or not shutil.which("uv"):
+    if manager is None or manager.closed or not await asyncio.to_thread(_has_uv_and_git):
         return {"status": "skipped", "installed": [], "present": []}
     installed = []
     present = []

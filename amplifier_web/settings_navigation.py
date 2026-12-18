@@ -66,6 +66,37 @@ def _entries_from_categories(value):
         raise ValueError('Invalid settings catalog categories')
     entries = []
     seen = set()
+    page_meta = {}
+    for category in categories:
+        if not isinstance(category, dict):
+            raise ValueError('Invalid settings catalog category')
+        cat_title = category.get('title')
+        pages = category.get('pages')
+        if not isinstance(cat_title, str) or not cat_title or not isinstance(pages, list):
+            raise ValueError('Invalid settings catalog category')
+        for page in pages:
+            if isinstance(page, dict) and isinstance(page.get('id'), str) and isinstance(page.get('title'), str):
+                page_meta[page['id']] = (
+                    cat_title,
+                    page['title'],
+                    page.get('parent') if isinstance(page.get('parent'), str) else None,
+                )
+
+    def _page_breadcrumbs(cat_title, page):
+        ancestors = []
+        top_cat = cat_title
+        cursor = page.get('parent') if isinstance(page.get('parent'), str) else None
+        visited = {page.get('id')}
+        while cursor and cursor not in visited and cursor in page_meta:
+            visited.add(cursor)
+            parent_cat, title, next_parent = page_meta[cursor]
+            top_cat = parent_cat
+            if title:
+                ancestors.append(title)
+            cursor = next_parent
+        ancestors.reverse()
+        return ['Settings', top_cat, *ancestors, page['title']]
+
     for category in categories:
         if not isinstance(category, dict):
             raise ValueError('Invalid settings catalog category')
@@ -80,12 +111,13 @@ def _entries_from_categories(value):
             page_title = page.get('title')
             if not isinstance(page_id, str) or not page_id or not isinstance(page_title, str) or not page_title:
                 raise ValueError('Invalid settings catalog page')
+            page_crumbs = _page_breadcrumbs(cat_title, page)
             if page_id not in seen:
                 seen.add(page_id)
                 entries.append({
                     'id': page_id,
                     'label': page_title,
-                    'breadcrumbs': ['Settings', cat_title, page_title],
+                    'breadcrumbs': list(page_crumbs),
                     'pageId': page_id,
                     'scope': page.get('scope') if isinstance(page.get('scope'), str) and page.get('scope') else 'app',
                     'keywords': list(page.get('keywords') or []),
@@ -109,7 +141,7 @@ def _entries_from_categories(value):
                         cid = f'{base_id}-{n}'
                         n += 1
                     seen.add(cid)
-                    crumbs = ['Settings', cat_title, page_title]
+                    crumbs = list(page_crumbs)
                     if sec_title and sec_title != page_title:
                         crumbs.append(sec_title)
                     crumbs.append(label)
