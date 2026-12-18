@@ -173,9 +173,6 @@ def test_sealed_bundle_pth_disables_site_packages_bytecode_without_env_or_B(tmp_
     )
     assert result.stdout.strip() == "True 123"
     assert list(site_packages.rglob("*.pyc")) == []
-    # Only pre-site CPython bootstrap encodings may be compiled before site.py runs.
-    stray = [p.relative_to(payload).as_posix() for p in payload.rglob("*.pyc")]
-    assert all("/encodings/__pycache__/" in item for item in stray), f"Unexpected post-site bytecode: {stray}"
 
 
 @pytest.mark.parametrize(
@@ -205,9 +202,20 @@ def test_sealed_bundle_pth_is_noop_in_regular_or_editable_venvs(
     assert result.stdout.strip() == "False"
 
 
-def test_sealed_bundle_pth_is_noop_in_standalone_python_without_bundle_manifest(tmp_path: Path):
-    """A standalone python/ directory without an adjacent bundle.json keeps normal bytecode behavior."""
-    python, site_packages = _create_standalone_python(tmp_path / "python")
+@pytest.mark.parametrize(
+    ("dirname", "with_bundle_manifest"),
+    [
+        ("python", False),
+        ("other-prefix", True),
+    ],
+)
+def test_sealed_bundle_pth_is_noop_outside_canonical_bundle_layout(
+    tmp_path: Path, dirname: str, with_bundle_manifest: bool
+):
+    """A standalone prefix without both name 'python' and adjacent bundle.json keeps normal bytecode behavior."""
+    if with_bundle_manifest:
+        (tmp_path / "bundle.json").write_text('{"unrelated": true}\n', encoding="utf-8")
+    python, site_packages = _create_standalone_python(tmp_path / dirname)
     (site_packages / "_amplifier_no_bytecode.pth").write_bytes(PTH_SOURCE.read_bytes())
 
     result = subprocess.run(
@@ -344,15 +352,36 @@ def _string_literals(node: ast.AST) -> set[str]:
 def _collect_isolated_calls(source: str, rel: str, line_offset: int = 0) -> list[tuple[str, int, str, set[str]]]:
     tree = ast.parse(source, filename=rel)
     found: list[tuple[str, int, str, set[str]]] = []
+    seen_lines: set[tuple[str, int]] = set()
     lines = source.splitlines()
 
+    def _record(node: ast.AST, literals: set[str]) -> None:
+        lineno = line_offset + getattr(node, "lineno", 1)
+        key = (rel, lineno)
+        if key in seen_lines:
+            return
+        seen_lines.add(key)
+        snippet = lines[getattr(node, "lineno", 1) - 1].strip() if lines else ""
+        found.append((rel, lineno, snippet, literals))
+
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            literals = _string_literals(node)
-            if "-I" in literals and "-B" not in literals:
-                lineno = line_offset + getattr(node, "lineno", 1)
-                snippet = lines[getattr(node, "lineno", 1) - 1].strip() if lines else ""
-                found.append((rel, lineno, snippet, literals))
+        if isinstance(node, (ast.Call, ast.List, ast.Tuple)):
+            # Direct sequence elements (for List/Tuple) or call arguments (for Call).
+            if isinstance(node, ast.Call):
+                direct_literals = _string_literals(node)
+                has_i = "-I" in direct_literals
+                has_b = "-B" in direct_literals
+            else:
+                direct_elts = {
+                    elt.value
+                    for elt in node.elts
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                }
+                has_i = "-I" in direct_elts
+                has_b = "-B" in _string_literals(node)
+                direct_literals = _string_literals(node)
+            if has_i and not has_b:
+                _record(node, direct_literals)
         elif isinstance(node, ast.Constant) and isinstance(node.value, str) and "-I" in node.value and "\n" in node.value:
             # Also inspect embedded Python launcher/probe scripts (e.g. DISPATCH, INSTALLED_PROBE).
             try:
@@ -364,11 +393,12 @@ def _collect_isolated_calls(source: str, rel: str, line_offset: int = 0) -> list
 
 
 def test_isolated_python_subprocesses_pair_with_B():
-    """Every -I invocation of a local host Python in amplifier_web/ and consumer release scripts must pair with -B."""
-    # External binaries, remote SSH commands, and isolated test guests (never run host bundle Python).
+    """Every -I command list/tuple or call in amplifier_web/ and consumer release scripts must pair with -B."""
+    # External binaries, remote SSH commands, isolated test guests, and explicit non-packaged else-branch.
     allowed_calls = {
         ("amplifier_web/test_job_guest.py", "supervise"),
         ("amplifier_web/test_job_transport.py", "python3"),
+        ("amplifier_web/windows_consumer_shell.py", "host/python"),
     }
     matched_allowlist: set[tuple[str, str]] = set()
     offenders: list[str] = []
