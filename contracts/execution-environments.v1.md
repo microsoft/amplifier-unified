@@ -1,12 +1,13 @@
 # Execution environments — v1 (DRAFT)
 
-- **Status:** `DRAFT` (candidate scope — **not** requesting `FROZEN` promotion yet; see [Conformance and Freeze Bar](#conformance-and-freeze-bar))
+- **Status:** `DRAFT` (DRAFT scope ratified `2026-12-18` via PR `#3164`; **not** `FROZEN` — awaiting [Converge §5 Freeze Bar](#conformance-and-freeze-bar) satisfaction before `FROZEN` promotion)
 - **Clause prefix:** **EE**
 - **Owner:** `amplifier-unified`
 - **Parent:** [Unified family vision](../docs/architecture/VISION.md)
 - **Subordinate to:** [Component boundaries](component-boundaries.v1.md), [Client experience (CX8)](client-experience.v1.md), and [Computers through Amplifier Reach](computers.v1.md)
+- **Provenance:** Published from `contracts/execution-environments.v1-candidate.md` upon intent-steward DRAFT scope ratification on `2026-12-18` (`microsoft/amplifier-unified#3164`).
 
-Proposed obligations only; no locked contract has been modified and no `amplifier-core` change is required.
+DRAFT scope obligations only (not yet `FROZEN`); no `amplifier-core` change is required.
 
 ## Evidence motivating this draft
 
@@ -131,7 +132,7 @@ Explicitly out of v1 scope (require a separate proposal):
 
 ## Conformance and Freeze Bar
 
-This document is **`DRAFT`** and does **not** request promotion to `FROZEN`. Per Converge Protocol §5 (*From draft to locked: the lock bar (Freeze Bar)*), all four conditions below must hold — nothing substitutes for any of them — and only the intent steward marks a document locked (`FROZEN`):
+This document is **`DRAFT`** and is **not** `FROZEN`. Per Converge Protocol §5 (*From draft to locked: the lock bar (Freeze Bar)*), all four conditions below must hold — nothing substitutes for any of them — and only the intent steward marks a document locked (`FROZEN`):
 
 1. **The spec is written.**
 2. **A machine-checkable conformance kit exists, with at least one discriminating good/bad fixture pair.** *(Covering every `EE1`–`EE5` clause and every `REQUIRED`/`EXCLUDED` cell in the surface conformance matrix, with subjective tie-breakers explicitly marked `NOT-ASSERTABLE`.)*
@@ -154,8 +155,8 @@ Existing `workspace.tests.submit` scheduling, durability, physical capacity acco
 
 ## Decision
 
-- **Decision requested from intent steward (DRAFT review):** **ratify DRAFT scope**, **ratify as edited**, or **decline (with reason)**.
-- **Publication gate:** Candidate draft only; remains `DRAFT` until all four Freeze Bar conditions above are demonstrated and promoted separately.
+- **DRAFT scope decision:** **Ratified as `DRAFT`** by intent steward on `2026-12-18` (PR `#3164`).
+- **Freeze Bar gate:** Remains **`DRAFT`** (not `FROZEN`) until all four Converge §5 Freeze Bar conditions above are satisfied and the intent steward issues an explicit `FROZEN` promotion decision.
 
 ## Changelog
 
@@ -164,3 +165,4 @@ Existing `workspace.tests.submit` scheduling, durability, physical capacity acco
 | 2026-12-18 | Initial `EE1`–`EE5` candidate proposal. | Live `0.145.9` fresh-Mac OOTB audit and Apple Silicon HVF check; proposed checks are acceptance obligations, not yet full-fleet release evidence. |
 | 2026-12-18 | Reworked to full Converge §3.2 `DRAFT` anatomy (not requesting `FROZEN` promotion); separated measured-live vs source-inspected-feasible evidence; added `REQUIRED`/`IDIOM`/`EXCLUDED` surface conformance matrix, **Backlogged** (moving linked-device placement behind Constellation `execution-capabilities.v1`), **Reserved**, and 4-condition **Freeze Bar**; split disposable offline clean-room vs disposable internet-only room vs resumable own-computer vs non-VM separate browser; replaced hypervisor CLI flags in `EE3` with observable fail-closed IPv4/IPv6/DNS/post-connect outcomes; preserved `unknown-owner` retention in `EE4` and moved Incus notes to non-normative migration note; formalized 5-state verification receipts and deep-check spend/trigger rules in `EE5`. | Protocol-authority, Astra 6.3, and Fable 5.2 review findings against Converge §3.2/§3.3/§5, `docs/QUEUED-TESTS.md`, `contracts/client-experience.v1.md` (CX8), and `contracts/component-boundaries.v1.md` (CB3). |
 | 2026-12-18 | Restored verbatim Converge §5 four-condition Freeze Bar (moving multi-platform qualification checks into an additive `Additional release qualification` subsection), replaced vague `EE5` fast-check trigger with an explicit falsifiable trigger and `not checked` rule, updated evidence citations with exact repo commits/PRs/test receipts (`microsoft/amplifier-unified#3162` / `0286d3e54`, `microsoft/amplifier-client-web#275` / `e23d279`, `bkrabach/amplifier-smart-tool-sandbox` `116fce7` `test_live_apple_silicon_hvf_boot_suspend_and_resume`, `bkrabach/amplifier-smart-tool-reach` `25e3b2f`), and removed draft-delegation wording from the `computers.v1` seam note. | Protocol-authority final polish review on `microsoft/amplifier-unified#3164` against Converge §5. |
+| 2026-12-18 | Published `contracts/execution-environments.v1.md` from `contracts/execution-environments.v1-candidate.md` upon intent-steward DRAFT scope ratification (`microsoft/amplifier-unified#3164`); status remains `DRAFT` pending Converge §5 Freeze Bar satisfaction. | Intent-steward ratification authorization following `converge:protocol-authority` PASS on `microsoft/amplifier-unified#3164`. |

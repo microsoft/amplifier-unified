@@ -1,11 +1,11 @@
-# Computers through Amplifier Reach — v1 amendment (CANDIDATE)
+# Computers through Amplifier Reach — v1 amendment (RATIFIED DECISION RECORD)
 
-- **Status:** CANDIDATE AMENDMENT (sibling proposal; locked target untouched)
-- **Target locked contract:** [Computers through Amplifier Reach — v1](computers.v1.md) pinned at commit `3a3bafaa1` (`3a3bafaa1b2f1001a7414478d87881018c8f18da`)
-- **Non-normative companion DRAFT cross-reference (pending ratification):** [Execution environments — v1 (DRAFT)](execution-environments.v1-candidate.md) — informative reference only; this amendment carries self-contained baseline obligations inside `contracts/computers.v1.md` and does not normatively delegate locked obligations to an unratified `DRAFT`
+- **Status:** RATIFIED on `2026-12-18` (PR `#3164`; applied to [contracts/computers.v1.md](computers.v1.md) and retained as the amendment decision record)
+- **Target locked contract:** [Computers through Amplifier Reach — v1](computers.v1.md) (baseline pinned at commit `3a3bafaa1`, `3a3bafaa1b2f1001a7414478d87881018c8f18da`)
+- **Non-normative companion DRAFT cross-reference:** [Execution environments — v1 (DRAFT)](execution-environments.v1.md) — informative reference only; this amendment carries self-contained baseline obligations inside `contracts/computers.v1.md` and does not normatively delegate locked obligations to a `DRAFT`
 - **Parent:** [Unified family vision](../docs/architecture/VISION.md) and [Client experience (CX8)](client-experience.v1.md)
 
-No locked contract has been modified and no `amplifier-core` change is required.
+Ratified and published to `contracts/computers.v1.md` on `2026-12-18` (PR `#3164`); no `amplifier-core` change is required.
 
 ## Evidence motivating this amendment
 
@@ -163,8 +163,8 @@ peer-linking or physical-desktop grants.
 
 ## Ratification decision
 
-- **Decision requested from intent steward:** **ratified**, **ratified as edited**, or **declined (with reason)**.
-- **Publication gate:** Sibling candidate only; `contracts/computers.v1.md` remains locked and unmodified at `3a3bafaa1` until explicit ratification and publication authorization. Because all private-computer isolation, credential, and destructive-reset obligations are self-contained inside the replacement blocks above, this amendment may be ratified independently of the companion `execution-environments` draft.
+- **Decision:** **Ratified** by intent steward on `2026-12-18` (PR `#3164`).
+- **Publication record:** Applied verbatim to [contracts/computers.v1.md](computers.v1.md) on `2026-12-18` with dated changelog entry; this file is retained as the historical decision record. Because all private-computer isolation, credential, and destructive-reset obligations are self-contained inside the replacement blocks above, this amendment was ratified independently of `FROZEN` promotion of the companion `execution-environments` draft.
 
 ## Changelog
 
@@ -173,3 +173,4 @@ peer-linking or physical-desktop grants.
 | 2026-12-18 | Initial narrow amendment candidate adding self-provisioned private computers and inline personal-computer escalation. | Live `0.145.9` fresh-Mac OOTB audit and Apple Silicon HVF check; acceptance checks are proposed obligations, not yet release evidence. |
 | 2026-12-18 | Revised to Converge §5 exact fenced `Current text` / `Replacement text` diffs pinned to `3a3bafaa1`; separated measured-live vs source-inspected-feasible evidence; distinguished separate browser (non-VM) vs private computer (VM-isolated); excluded disposable clean-rooms and internal jargon from user-facing picker; required explicit confirmation + recovery state on **Forget this computer**; scoped inline escalation to one Amplifier action guiding OS consent with post-readiness target revalidation; referenced `execution-environments` as single canonical owner. | Protocol-authority, Astra 6.3, and Fable 5.2 review findings against `contracts/computers.v1.md` (`3a3bafaa1`), `contracts/client-experience.v1.md` (CX8), and `contracts/component-boundaries.v1.md` (CB3). |
 | 2026-12-18 | Removed normative delegation from locked `computers.v1` replacement blocks to the mutable `execution-environments.v1-candidate.md` draft; inlined self-contained private-computer isolation, credential, and destructive-reset obligations directly into Changes 1–3 with `execution-environments` kept strictly as a non-normative cross-reference pending ratification; updated evidence citations with exact repo commits, PRs, and test receipts (`microsoft/amplifier-unified#3162` / `0286d3e54`, `microsoft/amplifier-client-web#275` / `e23d279`, `bkrabach/amplifier-smart-tool-sandbox` `116fce7`, `bkrabach/amplifier-smart-tool-reach` `25e3b2f`). | Protocol-authority final polish review on `microsoft/amplifier-unified#3164` against Converge §5. |
+| 2026-12-18 | Ratified and applied verbatim to `contracts/computers.v1.md` (PR `#3164`); retained as decision record and updated cross-reference to published `contracts/execution-environments.v1.md` (`DRAFT`). | Intent-steward ratification authorization following `converge:protocol-authority` PASS on `microsoft/amplifier-unified#3164`. |
