@@ -220,5 +220,8 @@
       "efi-virtio.rom"
     ],
     "disclosure": "The selected QEMU archive supplies prebuilt EDK2 firmware. Its pc-bios/README records edk2-stable202302 and OpenSSL_1_1_1s, not a current rebuilt firmware. Preserve that README and edk2-licenses.txt with the distribution."
-  }
+  },
+  "keymaps": [
+    "en-us"
+  ]
 }

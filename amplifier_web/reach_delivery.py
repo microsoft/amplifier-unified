@@ -76,6 +76,56 @@ def prepared_caller():
         return None
 
 
+async def has_packaged_caller() -> bool:
+    """Return True when running from a packaged consumer runtime with bundled Reach.
+
+    Fails closed (returns True) if a packaged consumer runtime receipt/archive
+    exists but fails verification, so startup never falls back to unprompted
+    full-computer adoption on a packaged installation.
+    """
+    from .consumer_updates import running_runtime
+    try:
+        release, selection_sha256 = _selected()
+    except AppError:
+        try:
+            return await asyncio.to_thread(running_runtime) is not None
+        except Exception:
+            return True
+    try:
+        asset = await asyncio.to_thread(_packaged_asset, release, selection_sha256)
+        return asset is not None
+    except AppError:
+        return True
+    except (OSError, ValueError):
+        try:
+            return await asyncio.to_thread(running_runtime) is not None
+        except Exception:
+            return True
+
+
+async def ensure_packaged_caller():
+    """Extract the already-bundled Amplifier Reach caller offline, never downloading.
+
+    Strictly gated to packaged consumer runtimes; source/developer checkouts
+    return None even if a cached caller happens to exist on disk.
+    """
+    try:
+        release, selection_sha256 = _selected()
+    except AppError:
+        return None
+    try:
+        asset = await asyncio.to_thread(_packaged_asset, release, selection_sha256)
+        if asset is None:
+            return None
+        installed = await asyncio.to_thread(reach_bootstrap.inspect, release)
+        if installed:
+            return installed['executable']
+        installed = await asyncio.to_thread(reach_bootstrap.install, release, asset=asset)
+        return installed['executable']
+    except (AppError, reach_bootstrap.BootstrapError, OSError, ValueError):
+        return None
+
+
 async def ensure_caller():
     """Install the selected frozen package; its owner starts/reuses helpers separately."""
     release, selection_sha256 = _selected()

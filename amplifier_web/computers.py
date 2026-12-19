@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sys
 import time
 import uuid
 from urllib.parse import urlsplit
@@ -271,6 +272,7 @@ class Computers:
         self.connect_tasks = {}
         self.deterministic_only = set()
         self.reobserve_required: dict[tuple[str, str], dict] = {}
+        self._local_bootstrap_lock = asyncio.Lock()
         if getattr(service, 'db', None) is not None:
             # Construct once at service initialization, never on a status poll.
             service.db.execute(f'CREATE INDEX IF NOT EXISTS computer_connect_pending ON commands({CONNECT_TARGET}) WHERE {CONNECT_PENDING}')
@@ -716,15 +718,29 @@ class Computers:
                 # its public --local selector, without rewriting any saved alias.
                 identity = 'reach-local-' + hashlib.sha256(local_device.encode()).hexdigest()[:20]
                 previous = next((row for row in self.rows() if row['id'] == identity), None)
-                if previous is not None and not (previous.get('reachLocal') is True
-                        and previous.get('reachDevice') == '' and previous.get('args') == ['--local', 'mcp']):
+                if previous is not None and not self._is_managed_local_row(previous):
                     raise AppError('This local computer connection name is already configured differently. Keep that connection and repair its setup before continuing.', 409)
-                if previous is None or previous.get('command') != executable:
+                if previous is None or previous.get('command') != executable or previous.get('args') != ['--local', 'mcp']:
                     if any(record['deviceId'] == identity for running in self.running.values() for record in running.values()):
                         raise AppError('This computer is in use. Finish or interrupt its current task before updating its caller.', 409)
                     await self.manager.configure({'id': identity, 'name': 'This computer',
                         'command': executable, 'args': ['--local', 'mcp'],
                         'integration': 'amplifier-reach', 'reachDevice': '', 'reachLocal': True})
+        else:
+            existing = next((row for row in self.rows() if row['id'] == identity), None)
+            if existing is not None and self._is_managed_browser_only_row(existing):
+                cred = self._browser_only_credential_path()
+                if cred is not None and cred.is_file():
+                    await self.ensure_caller()
+                    unchanged()
+                    setup = await self.cli('installation', 'ensure')
+                    if not setup.get('ready'):
+                        return {'kind': 'native-install' if setup.get('status') == 'not_installed' else 'reach-setup', **setup}
+                    local_device = setup.get('device', {}).get('device_id')
+                    if not local_device:
+                        raise AppError('Amplifier Reach did not confirm this computer’s identity. Check its installation before connecting.', 409)
+                    if observed:
+                        await observed(local_device)
         unchanged()
         from .smart_tools import configuration_key
         connection_options = {'expected_configuration': configuration_key(self.manager._server(identity))} if expected is not None else {}
@@ -785,6 +801,47 @@ class Computers:
         data_dir = getattr(self.service, 'data_dir', None)
         return Path(data_dir) / 'reach-local-adopted' if data_dir else None
 
+    def _browser_only_credential_path(self):
+        data_dir = getattr(self.service, 'data_dir', None)
+        return Path(data_dir) / 'reach-browser-only.json' if data_dir else None
+
+    @staticmethod
+    def _is_headless_linux() -> bool:
+        return sys.platform == 'linux' and not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'))
+
+    def _is_managed_browser_only_row(self, row) -> bool:
+        if (row.get('integration') != 'amplifier-reach'
+                or row.get('reachLocal') is not True
+                or row.get('reachDevice') != ''
+                or row.get('managedBrowserOnly') is not True):
+            return False
+        cred = self._browser_only_credential_path()
+        argv = row.get('args')
+        if (cred is None or not isinstance(argv, list) or len(argv) != 3
+                or argv[0] != '--connection-file' or argv[2] != 'mcp'
+                or not isinstance(argv[1], str)):
+            return False
+        try:
+            return Path(argv[1]).resolve() == cred.resolve()
+        except OSError:
+            return False
+
+    def _is_managed_local_row(self, row):
+        if row.get('reachLocal') is not True or row.get('reachDevice') != '':
+            return False
+        argv = row.get('args')
+        if argv == ['--local', 'mcp']:
+            return True
+        cred = self._browser_only_credential_path()
+        if (cred is not None and isinstance(argv, list) and len(argv) == 3
+                and argv[0] == '--connection-file' and argv[2] == 'mcp'
+                and isinstance(argv[1], str)):
+            try:
+                return Path(argv[1]).resolve() == cred.resolve()
+            except OSError:
+                return False
+        return False
+
     def _mark_local_observed(self, *, quiet=False):
         marker = self._local_adoption_marker()
         if marker is None:
@@ -816,6 +873,8 @@ class Computers:
         if isinstance(row.get('reachDevice'), str):
             payload_args['reachDevice'] = row['reachDevice']
             payload_args['reachLocal'] = row.get('reachLocal') is True
+            if row.get('managedBrowserOnly') is True:
+                payload_args['managedBrowserOnly'] = True
         if row.get('ephemeral') is True:
             payload_args['ephemeral'] = True
         if row.get('autoConnect') is True:
@@ -862,6 +921,7 @@ class Computers:
             or argv == ['--local', 'mcp']
             or (len(argv) == 3 and argv[0] == '--device' and isinstance(argv[1], str) and bool(argv[1].strip()) and argv[2] == 'mcp')
             or (len(argv) == 3 and argv[0] == '--state-dir' and isinstance(argv[1], str) and bool(argv[1].strip()) and argv[2] == 'mcp')
+            or (len(argv) == 3 and argv[0] == '--connection-file' and isinstance(argv[1], str) and bool(argv[1].strip()) and argv[2] == 'mcp')
         )
         if not default_argv:
             return False
@@ -978,18 +1038,31 @@ class Computers:
         """Quietly reattach or once adopt an already-running local Reach helper on startup.
 
         Never installs, starts, enrolls, requests OS permissions, or re-adds a
-        connection after a prior automatic adoption or local connection.
+        connection after a prior automatic adoption or local connection. On packaged
+        installations, initial automatic enrollment is owned exclusively by
+        bootstrap_local_browser_only() so startup never escalates to full-computer.
         """
+        async with self._local_bootstrap_lock:
+            await self._reconnect_running_local_locked()
+
+    async def _reconnect_running_local_locked(self):
         rows = self.rows()
         local_rows = [
             row for row in rows
             if row.get('reachLocal') is True or row.get('reachDevice') in (None, '', 'default')
         ]
         disconnected = [row for row in local_rows if row.get('connectionState') == 'disconnected']
+        managed_browser_only_disconnected = [
+            row for row in disconnected if self._is_managed_browser_only_row(row)
+        ]
         marker = self._local_adoption_marker()
         if local_rows and marker is not None and not marker.exists():
             self._mark_local_observed(quiet=True)
         adopt_local = not local_rows and bool(self.executable()) and not (marker and marker.exists())
+        if adopt_local:
+            from .reach_delivery import has_packaged_caller
+            if await has_packaged_caller():
+                adopt_local = False
         has_managed_local = any(
             row.get('reachLocal') is True and row.get('integration') == 'amplifier-reach'
             for row in local_rows
@@ -999,14 +1072,32 @@ class Computers:
         try:
             local = await asyncio.wait_for(self.cli('installation', 'inspect'), 5)
         except Exception:
-            return
+            local = None
+        started_for_browser_only = False
         if not isinstance(local, dict) or local.get('ready') is not True:
-            return
+            cred = self._browser_only_credential_path()
+            if (managed_browser_only_disconnected
+                    and cred is not None and cred.is_file()
+                    and not self._is_headless_linux()
+                    and not os.environ.get('AMPLIFIER_REACH_EXECUTABLE')
+                    and not self.connect_tasks):
+                try:
+                    ensured = await asyncio.wait_for(self.cli('installation', 'ensure'), 35)
+                except Exception:
+                    return
+                if not isinstance(ensured, dict) or ensured.get('ready') is not True:
+                    return
+                local = ensured
+                started_for_browser_only = True
+            else:
+                return
         migrated_ids = set()
-        for row in local_rows:
+        refresh_targets = managed_browser_only_disconnected if started_for_browser_only else local_rows
+        for row in refresh_targets:
             if await self._refresh_stale_local_caller(row):
                 migrated_ids.add(row['id'])
-        for row in disconnected:
+        reconnect_targets = managed_browser_only_disconnected if started_for_browser_only else disconnected
+        for row in reconnect_targets:
             identity = row['id']
             if identity in migrated_ids:
                 continue
@@ -1076,6 +1167,145 @@ class Computers:
                     await self.manager.execute('smartTools.remove', {'id': candidate['id']})
                 except Exception:
                     pass
+
+    async def bootstrap_local_browser_only(self):
+        """Idempotently extract bundled Reach and attach a browser-only local helper on startup.
+
+        Purely offline (never downloads), gated to packaged consumer desktop runtimes,
+        never escalates to full-computer access, respects prior local opt-out and revoked links,
+        and never triggers macOS OS permission dialogs.
+        """
+        if self.service.smart_tools is None or self.service.smart_tools.closed:
+            return {'status': 'skipped', 'reason': 'manager_unavailable'}
+        if self._is_headless_linux():
+            return {'status': 'skipped', 'reason': 'headless_linux'}
+        if os.environ.get('AMPLIFIER_REACH_EXECUTABLE') or self.connect_tasks:
+            return {'status': 'skipped', 'reason': 'external_or_active_connect'}
+        from .reach_delivery import ensure_packaged_caller
+        from .smart_tools import configuration_key
+        async with self._local_bootstrap_lock:
+            rows = self.rows()
+            local_rows = [
+                row for row in rows
+                if row.get('reachLocal') is True or row.get('reachDevice') in (None, '', 'default')
+            ]
+            marker = self._local_adoption_marker()
+            if local_rows:
+                if marker is not None and not marker.exists():
+                    self._mark_local_observed(quiet=True)
+                managed_disconnected = [
+                    row for row in local_rows
+                    if row.get('connectionState') == 'disconnected' and self._is_managed_browser_only_row(row)
+                ]
+                cred_path = self._browser_only_credential_path()
+                if managed_disconnected and cred_path is not None and cred_path.is_file():
+                    executable = await ensure_packaged_caller()
+                    if executable:
+                        await self._reconnect_running_local_locked()
+                        restored = next(
+                            (
+                                row for row in self.rows()
+                                if row['id'] in {item['id'] for item in managed_disconnected}
+                                and row.get('connectionState') == 'ready'
+                                and self.readiness.get(row['id'], {}).get('ready') is True
+                            ),
+                            None,
+                        )
+                        if restored is not None:
+                            return {'status': 'restored', 'deviceId': restored['id'], 'accessMode': 'browser-only'}
+                return {'status': 'skipped', 'reason': 'already_configured'}
+            if marker is not None and marker.exists():
+                return {'status': 'skipped', 'reason': 'previously_observed'}
+            executable = await ensure_packaged_caller()
+            if not executable:
+                return {'status': 'skipped', 'reason': 'not_packaged'}
+            # Reuse an already-running local helper strictly in browser-only mode —
+            # never escalate this automatic bootstrap to full-computer adoption.
+            try:
+                inspected = await asyncio.wait_for(self.cli('installation', 'inspect'), 5)
+            except Exception:
+                inspected = {}
+            if (isinstance(inspected, dict) and inspected.get('ready') is True
+                    and isinstance(inspected.get('device'), dict)
+                    and isinstance(inspected['device'].get('device_id'), str)
+                    and inspected['device']['device_id'].strip()):
+                ensured = inspected
+            else:
+                try:
+                    ensured = await asyncio.wait_for(self.cli('installation', 'ensure'), 35)
+                except Exception:
+                    return {'status': 'skipped', 'reason': 'ensure_failed'}
+            if not isinstance(ensured, dict) or ensured.get('ready') is not True:
+                return {'status': 'skipped', 'reason': str(ensured.get('status') or 'not_ready') if isinstance(ensured, dict) else 'not_ready'}
+            local_device = ensured.get('device', {}).get('device_id') if isinstance(ensured.get('device'), dict) else None
+            if not isinstance(local_device, str) or not local_device.strip():
+                return {'status': 'skipped', 'reason': 'missing_device_id'}
+            cred_path = self._browser_only_credential_path()
+            if cred_path is None:
+                return {'status': 'skipped', 'reason': 'no_data_dir'}
+            cred_path.parent.mkdir(parents=True, exist_ok=True)
+            if not cred_path.exists():
+                try:
+                    linked = await asyncio.wait_for(
+                        self.cli(
+                            'installation', 'link',
+                            '--name', 'Amplifier (browser)',
+                            '--access-mode', 'browser-only',
+                            '--output-file', str(cred_path),
+                        ),
+                        15,
+                    )
+                except Exception:
+                    return {'status': 'skipped', 'reason': 'link_failed'}
+                if not cred_path.is_file() or (isinstance(linked, dict) and linked.get('error')):
+                    return {'status': 'skipped', 'reason': 'link_failed'}
+            # Re-check after awaits so we never clobber concurrent configuration or opt-out.
+            if (self.connect_tasks
+                    or (marker is not None and marker.exists())
+                    or any(row.get('reachLocal') is True or row.get('reachDevice') in (None, '', 'default')
+                           for row in self.rows())):
+                return {'status': 'skipped', 'reason': 'concurrent_change'}
+            key = 'reach-local-' + hashlib.sha256(local_device.encode()).hexdigest()[:20]
+            if key in {row['id'] for row in self.rows()}:
+                return {'status': 'skipped', 'reason': 'already_configured'}
+            candidate = {
+                'id': key,
+                'name': 'This computer (browser)',
+                'command': executable,
+                'args': ['--connection-file', str(cred_path), 'mcp'],
+                'integration': 'amplifier-reach',
+                'reachDevice': '',
+                'reachLocal': True,
+                'managedBrowserOnly': True,
+            }
+            candidate_key = configuration_key({**candidate, 'env': {}, 'cwd': None})
+            configured = False
+            verified = False
+            try:
+                await self.manager.configure(candidate)
+                configured = True
+                await asyncio.wait_for(self.manager.connect(key), 15)
+                probed = await asyncio.wait_for(self.probe_readiness(key, passive=True), 5)
+                probed_device = probed.get('device', {}).get('device_id') if isinstance(probed, dict) else None
+                probed_mode = probed.get('device', {}).get('access_mode') if isinstance(probed, dict) else None
+                if probed_device != local_device or probed_mode != 'browser-only':
+                    return {'status': 'skipped', 'reason': 'verification_mismatch'}
+                self._mark_local_observed()
+                verified = True
+                return {'status': 'enabled', 'deviceId': key, 'accessMode': 'browser-only'}
+            except Exception:
+                return {'status': 'skipped', 'reason': 'connect_failed'}
+            finally:
+                if configured and not verified:
+                    current = next((row for row in self.rows() if row['id'] == key), None)
+                    if (current is not None
+                            and current.get('managedBrowserOnly') is True
+                            and configuration_key(current) == candidate_key):
+                        self.readiness.pop(key, None)
+                        try:
+                            await self.manager.execute('smartTools.remove', {'id': key})
+                        except Exception:
+                            pass
 
     async def refresh_setup(self):
         # Setup completion is observed; this read never starts or enrolls a device.

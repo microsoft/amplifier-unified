@@ -1,0 +1,196 @@
+"""Read-only local execution placement resolver.
+
+Reports which local execution surfaces are currently available without starting
+VMs, probing daemons, mutating configuration, or duplicating state owned by
+Computers or Task Environments.
+"""
+from __future__ import annotations
+
+PLACE_KINDS = ("separate_browser", "host_docker", "sandbox_vm", "personal_computer")
+
+_INTENT_PREFERENCES: dict[str, tuple[str, ...]] = {
+    "verify_web": ("separate_browser", "personal_computer"),
+    "untrusted_file": ("sandbox_vm",),
+    "clean_install": ("sandbox_vm",),
+    "app_preview": ("host_docker", "sandbox_vm"),
+    "container_build": ("host_docker", "sandbox_vm"),
+    "desktop_control": ("personal_computer",),
+}
+
+
+def _resolve_computers(app, session_id: str | None) -> tuple[dict, dict]:
+    computers = getattr(app, "computers", None)
+    project = getattr(computers, "project", None)
+    devices: list[dict] = []
+    if callable(project):
+        try:
+            projected = project(session_id)
+            if isinstance(projected, dict) and isinstance(projected.get("devices"), list):
+                devices = [d for d in projected["devices"] if isinstance(d, dict)]
+        except Exception:
+            devices = []
+
+    browser_only = next(
+        (
+            d
+            for d in devices
+            if d.get("state") == "ready"
+            and d.get("accessMode") == "browser-only"
+            and d.get("browserReady") is True
+        ),
+        None,
+    )
+    any_browser = browser_only or next(
+        (d for d in devices if d.get("state") == "ready" and d.get("browserReady") is True),
+        None,
+    )
+    if any_browser is not None:
+        separate_browser = {
+            "available": True,
+            "status": "ready",
+            "deviceId": any_browser.get("id"),
+            "accessMode": any_browser.get("accessMode"),
+            "reason": "Ready local browser automation is available.",
+        }
+    else:
+        configured_browser = next(
+            (
+                d
+                for d in devices
+                if d.get("accessMode") == "browser-only" or d.get("browserReady") is False
+            ),
+            None,
+        )
+        separate_browser = {
+            "available": False,
+            "status": "configured" if configured_browser is not None else "unavailable",
+            "deviceId": configured_browser.get("id") if configured_browser is not None else None,
+            "accessMode": configured_browser.get("accessMode") if configured_browser is not None else None,
+            "reason": (
+                "A local browser controller is configured, but browser automation is not ready."
+                if configured_browser is not None
+                else "No ready local browser controller is connected."
+            ),
+        }
+
+    personal = next(
+        (
+            d
+            for d in devices
+            if d.get("state") == "ready"
+            and d.get("accessMode") == "full-computer"
+            and (d.get("desktopReady") is True or d.get("browserReady") is True)
+        ),
+        None,
+    )
+    if personal is not None:
+        personal_computer = {
+            "available": True,
+            "status": "ready",
+            "deviceId": personal.get("id"),
+            "desktopReady": personal.get("desktopReady") is True,
+            "browserReady": personal.get("browserReady") is True,
+            "reason": "Authorized personal computer access is ready.",
+        }
+    else:
+        configured_personal = next(
+            (d for d in devices if d.get("accessMode") == "full-computer"),
+            None,
+        )
+        personal_computer = {
+            "available": False,
+            "status": "configured" if configured_personal is not None else "unavailable",
+            "deviceId": configured_personal.get("id") if configured_personal is not None else None,
+            "desktopReady": False,
+            "browserReady": False,
+            "reason": (
+                "Full computer access is configured, but not ready."
+                if configured_personal is not None
+                else "Full computer access is not connected or ready."
+            ),
+        }
+
+    return separate_browser, personal_computer
+
+
+def _resolve_environments(app) -> tuple[dict, dict]:
+    from . import task_environments as owner
+
+    if getattr(app, "data_dir", None) is None:
+        unavailable = {"available": False, "status": "unavailable", "reason": "App data directory is unavailable."}
+        return dict(unavailable), {**unavailable, "guestKind": None}
+
+    try:
+        local_cfg, local_status, local_reason = owner.local_configuration(app)
+    except Exception:
+        local_cfg, local_status, local_reason = None, "unavailable", "Local container environment status is unavailable."
+
+    is_docker = bool(local_cfg and local_cfg.get("backend", "docker") == "docker")
+    docker_ready = is_docker and local_status == "ready"
+    docker_status = (
+        "ready"
+        if docker_ready
+        else ("configured" if (is_docker and local_status == "configured") else "unavailable")
+    )
+    host_docker = {
+        "available": docker_ready,
+        "status": docker_status,
+        "reason": local_reason if is_docker else "Local Docker environment is not enabled.",
+    }
+
+    try:
+        sb_cfg, sb_status, sb_reason = owner.sandbox_configuration(app)
+    except Exception:
+        sb_cfg, sb_status, sb_reason = None, "unavailable", "Sandbox environment status is unavailable."
+
+    is_sandbox = bool(sb_cfg and sb_cfg.get("backend") == "sandbox")
+    sandbox_ready = is_sandbox and sb_status == "ready"
+    sandbox_status = (
+        "ready"
+        if sandbox_ready
+        else ("configured" if (is_sandbox and sb_status == "configured") else "unavailable")
+    )
+    sb_settings = sb_cfg.get("sandbox") if isinstance(sb_cfg, dict) and isinstance(sb_cfg.get("sandbox"), dict) else {}
+    sb_kind = (
+        "windows-desktop"
+        if (is_sandbox and sb_settings.get("kind") == "windows-desktop")
+        else ("linux-vm" if is_sandbox else None)
+    )
+    sandbox_vm = {
+        "available": sandbox_ready,
+        "status": sandbox_status,
+        "guestKind": sb_kind,
+        "reason": sb_reason,
+    }
+    return host_docker, sandbox_vm
+
+
+def resolve_local_surfaces(app, *, session_id: str | None = None) -> dict:
+    """Return a read-only snapshot of available local execution surfaces."""
+    separate_browser, personal_computer = _resolve_computers(app, session_id)
+    host_docker, sandbox_vm = _resolve_environments(app)
+    surfaces = {
+        "separate_browser": separate_browser,
+        "host_docker": host_docker,
+        "sandbox_vm": sandbox_vm,
+        "personal_computer": personal_computer,
+    }
+    return {
+        "surfaces": surfaces,
+        "available": [kind for kind in PLACE_KINDS if surfaces[kind]["available"]],
+    }
+
+
+def recommend_surface(intent: str, inventory: dict) -> dict | None:
+    """Pick the best already-ready local surface for a task intent, or None."""
+    surfaces = inventory.get("surfaces") if isinstance(inventory, dict) else None
+    if not isinstance(surfaces, dict):
+        return None
+    for kind in _INTENT_PREFERENCES.get(intent, ()):
+        entry = surfaces.get(kind)
+        if not isinstance(entry, dict) or not entry.get("available") or entry.get("status") != "ready":
+            continue
+        if intent == "verify_web" and kind == "personal_computer" and not entry.get("browserReady"):
+            continue
+        return {**entry, "surface": kind}
+    return None

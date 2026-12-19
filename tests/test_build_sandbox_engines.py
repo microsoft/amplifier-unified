@@ -148,6 +148,7 @@ def test_selection_pins_tools_sources_firmware_and_license_disclosure():
         assert type(row['size']) is int and row['size'] > 0
         assert row['licenses']
     assert value['firmware']['aarch64'] == ['edk2-aarch64-code.fd', 'edk2-arm-vars.fd']
+    assert 'en-us' in value['keymaps']
     assert 'edk2-stable202302' in value['firmware']['disclosure']
     assert 'OpenSSL_1_1_1s' in value['firmware']['disclosure']
     assert len(value['excludedSourceLinks']) == 1
