@@ -28,8 +28,9 @@ from .session_files import amplifier_home, project_slug
 
 _MAX_METADATA = 8 * 1024 * 1024
 _METADATA_FIELDS_VERSION = 2
+# Logical keys are platform independent; construct native paths only at I/O.
 _STAMP_FILES = ('metadata.json', 'metadata.json.backup', 'transcript.jsonl',
-                'transcript.jsonl.backup', 'naming.json', os.path.join('context-intelligence', 'metadata.json'))
+                'transcript.jsonl.backup', 'naming.json', 'context-intelligence/metadata.json')
 _FIELDS = (
     'name', 'title', 'description', 'name_source', 'name_revision', 'name_policy_revision',
     'name_auto', 'name_auto_revision', 'bundle', 'bundle_name',
@@ -573,10 +574,8 @@ class NativeHistory:
         except FileNotFoundError:
             directories = []
         for directory in directories:
-            # Stamps need only a string prefix. Keep the normalized scandir
-            # path instead of constructing and converting a temporary Path.
-            prefix = directory.path + os.sep
-            paths.extend(prefix + name for name in _STAMP_FILES)
+            # Keep logical keys separate from native filesystem path spellings.
+            paths.extend(os.path.join(directory.path, *name.split('/')) for name in _STAMP_FILES)
         result = [tuple(sorted(known.get(project.name, ())))]
         result.append(tuple((path, str(Path(path).resolve()))
                             for path in sorted(self._project_paths.get(project.name, ()))))
@@ -621,9 +620,8 @@ class NativeHistory:
             if not stat.S_ISDIR(os.stat(str(directory), follow_symlinks=False).st_mode):
                 raise OSError('Native session changed during reconciliation')
             values = []
-            prefix = str(directory) + os.sep
             for name in _STAMP_FILES:
-                path = prefix + name
+                path = os.path.join(directory, *name.split('/'))
                 try:
                     info = os.stat(path, follow_symlinks=False)
                     values.append((path, info.st_dev, info.st_ino, info.st_mode,
@@ -1048,8 +1046,7 @@ class NativeHistory:
         files = facts['files']
         sources = {'metadata.json': (signatures['metadata.json'], signatures['metadata.json.backup']),
                    'naming.json': signatures['naming.json'],
-                   os.path.join('context-intelligence', 'metadata.json'):
-                       signatures[os.path.join('context-intelligence', 'metadata.json')]}
+                   'context-intelligence/metadata.json': signatures['context-intelligence/metadata.json']}
         from .native_catalog import tuples
         for name, signature in sources.items():
             cached, valid = files[name]
@@ -1107,7 +1104,7 @@ class NativeHistory:
                     signatures = {}
                     for name in _STAMP_FILES:
                         try:
-                            signatures[name] = _signature(directory / name)
+                            signatures[name] = _signature(directory.joinpath(*name.split('/')))
                         except FileNotFoundError:
                             signatures[name] = None
                 except (OSError, ValueError):

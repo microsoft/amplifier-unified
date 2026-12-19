@@ -2,6 +2,7 @@
 from pathlib import Path
 import hashlib
 import json
+import os
 import sqlite3
 from contextlib import contextmanager
 import fnmatch
@@ -348,7 +349,7 @@ class NativeCatalog:
             db.execute('DELETE FROM native_recovery_stages WHERE namespace=? AND token=?', (self.namespace, token))
 
     def recovery_facts(self, project, identities):
-        """Small source stamps only; unchanged cached summaries are never decoded."""
+        """Small source stamps keyed by logical names, not native path spellings."""
         identities = self._recovery_ids(identities)
         if not identities:
             return {}
@@ -363,7 +364,9 @@ class NativeCatalog:
                                'transcriptAvailable': bool(available),
                                'files': {name: (None, name != 'metadata.json') for name in names}}
                      for identity, mtime, size, available in rows}
-            paths = {str(self.home / 'projects' / project / 'sessions' / identity / name): (identity, name)
+            # SQLite retains native absolute paths, including existing Windows
+            # backslash rows. Only the returned dictionary uses logical '/' keys.
+            paths = {str(Path(self.home, 'projects', project, 'sessions', identity, *name.split('/'))): (identity, name)
                      for identity in facts for name in names}
             if paths:
                 rows = db.execute('SELECT path,signature,valid '
@@ -442,7 +445,7 @@ class NativeCatalog:
                            (self.namespace, self.namespace, name))
                 db.execute('DELETE FROM native_recovery_stages WHERE namespace=? AND project=?',
                            (self.namespace, name))
-                prefix = str(self.home / 'projects' / name) + '/'
+                prefix = str(self.home / 'projects' / name) + os.sep
                 db.execute('DELETE FROM native_files WHERE namespace=? AND substr(path,1,?)=?',
                            (self.namespace, len(prefix), prefix))
                 db.execute('DELETE FROM native_file_sources WHERE namespace=? AND substr(path,1,?)=?',

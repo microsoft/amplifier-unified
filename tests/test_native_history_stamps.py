@@ -4,11 +4,16 @@ from pathlib import Path
 
 import pytest
 
-from amplifier_web.native_history import NativeHistory
+from amplifier_web.native_history import _STAMP_FILES, NativeHistory
 
 
 FILES = ('metadata.json', 'metadata.json.backup', 'transcript.jsonl',
          'transcript.jsonl.backup', 'naming.json', 'context-intelligence/metadata.json')
+
+
+def test_stamp_names_are_platform_independent_logical_keys():
+    assert _STAMP_FILES == FILES
+    assert all('\\' not in name for name in _STAMP_FILES)
 
 
 @pytest.mark.parametrize('relative', [False, True])

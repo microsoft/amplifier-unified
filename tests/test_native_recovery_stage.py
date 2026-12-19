@@ -2,6 +2,8 @@
 import json
 import sqlite3
 from contextlib import contextmanager
+from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
 
 import pytest
 
@@ -115,6 +117,69 @@ def test_old_layout_migrates_source_facts_once_then_warm_queries_cannot_read_bod
         assert facts['saved-00000']['transcriptRevision'] == [19, 23]
         assert facts['saved-00000']['files']['metadata.json'] == (((1, 2, 3), None), True)
     assert not any('json_extract' in sql.lower() for sql in statements)
+
+
+@pytest.mark.parametrize('capture', [False, True])
+def test_existing_windows_file_rows_keep_native_paths_and_return_logical_keys(tmp_path, monkeypatch, capture):
+    catalog = NativeCatalog(tmp_path / 'catalog.sqlite3', tmp_path / 'home')
+    project, _ = seed(catalog, tmp_path / 'workspace', 1)
+    windows_home = PureWindowsPath('C:/Users/Charlie/.amplifier')
+    directory = windows_home / 'projects' / project / 'sessions' / 'saved-00000'
+    # This is the pre-fix Windows writer's path spelling. Neither table stores
+    # relative logical names, so an upgrade must reuse these rows without a reset.
+    metadata_stamp, capture_stamp = ((1, 2, 3), None), (4, 5, 6)
+    files = {directory / 'metadata.json': (metadata_stamp, {'_nativeFieldsVersion': 2}, False)}
+    if capture:
+        files[directory / 'context-intelligence' / 'metadata.json'] = (
+            capture_stamp, {'_nativeFieldsVersion': 2}, False)
+    catalog.save({}, {}, files, set(files))
+    with catalog.connect() as db:
+        db.execute('UPDATE native_rows SET transcript_mtime=13,transcript_size=29,transcript_available=1')
+        before = {table: db.execute('SELECT * FROM ' + table).fetchall()
+                  for table in ('native_rows', 'native_files', 'native_file_sources', 'native_revisions')}
+    upgraded = NativeCatalog(catalog.path, catalog.home)
+    upgraded.home = windows_home
+    import amplifier_web.native_catalog as owner
+    monkeypatch.setattr(owner, 'Path', PureWindowsPath)
+    facts = upgraded.recovery_facts(project, ['saved-00000'])['saved-00000']
+    assert set(facts['files']) == {'metadata.json', 'naming.json', 'context-intelligence/metadata.json'}
+    assert facts['files']['metadata.json'] == (metadata_stamp, True)
+    assert facts['files']['context-intelligence/metadata.json'] == (
+        capture_stamp if capture else None, True)
+    assert upgraded.file(directory / 'metadata.json')[0] == metadata_stamp
+    if capture:
+        assert upgraded.file(directory / 'context-intelligence' / 'metadata.json')[0] == capture_stamp
+    with upgraded.connect() as db:
+        for table, rows in before.items():
+            assert db.execute('SELECT * FROM ' + table).fetchall() == rows
+        assert all('\\' in path for (path,) in db.execute('SELECT path FROM native_file_sources'))
+
+
+@pytest.mark.parametrize('windows', [False, True])
+def test_project_removal_prunes_native_paths_only_below_its_separator(tmp_path, monkeypatch, windows):
+    catalog = NativeCatalog(tmp_path / 'catalog.sqlite3', tmp_path / 'home')
+    project, workspace = seed(catalog, tmp_path / 'workspace', 1)
+    other, other_workspace = seed(catalog, tmp_path / 'workspace-other', 1)
+    path_type = PureWindowsPath if windows else Path
+    if windows:
+        catalog.home = path_type('C:/Users/Charlie/.amplifier')
+    files = {catalog.home / 'projects' / name / 'sessions' / 'saved-00000' /
+             'context-intelligence' / 'metadata.json': ((1, 2, 3), {'_nativeFieldsVersion': 2}, False)
+             for name in (project, other)}
+    catalog.save({}, {}, files, set(files))
+    prior = {project: {'workspace': workspace, 'sessions': CatalogRows(catalog, project)},
+             other: {'workspace': other_workspace, 'sessions': CatalogRows(catalog, other)}}
+    if windows:
+        import amplifier_web.native_catalog as owner
+        monkeypatch.setattr(owner, 'os', SimpleNamespace(sep='\\'), raising=False)
+    catalog.save({other: prior[other]}, prior, {}, set())
+    retained = str(catalog.home / 'projects' / other / 'sessions' / 'saved-00000' /
+                   'context-intelligence' / 'metadata.json')
+    with catalog.connect() as db:
+        for table in ('native_files', 'native_file_sources'):
+            assert db.execute('SELECT path FROM ' + table).fetchall() == [(retained,)]
+    assert catalog.get(project, 'saved-00000') is None
+    assert catalog.get(other, 'saved-00000') is not None
 
 
 def test_project_removal_reclaims_only_its_membership_stage(tmp_path):

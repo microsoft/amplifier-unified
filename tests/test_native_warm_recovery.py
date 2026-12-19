@@ -1,7 +1,9 @@
 """Warm canonical reconciliation probes stamps, not dormant metadata payloads."""
 import json
+import ntpath
 import shutil
 import uuid
+from types import SimpleNamespace
 
 import pytest
 
@@ -66,6 +68,57 @@ def suspended_frame(index, name):
             return generator.gi_frame.f_locals
         generator = generator.gi_yieldfrom
     return {}
+
+
+@pytest.mark.parametrize('capture', [False, True])
+def test_cached_discovery_uses_logical_keys_even_with_windows_path_join(tmp_path, monkeypatch, capture):
+    from amplifier_web import native_history
+    home, workspace = tmp_path / 'home', tmp_path / 'workspace'
+    workspace.mkdir()
+    directory = session(home, workspace, 'saved', {
+        'working_dir': str(workspace), 'bundle': 'work', 'name': 'Keep this conversation'})
+    if capture:
+        write_json(directory / 'context-intelligence' / 'metadata.json', {
+            'description': 'Keep this capture metadata', 'working_dir': str(workspace)})
+    initial = NativeHistory(home, cache_path=tmp_path / 'catalog.sqlite3', directory=True)
+    try:
+        first = initial.scan()
+        assert first['issues'] == [] and first['sessionCount'] == 1
+        catalog = initial._catalog
+        generations = catalog.generations()
+    finally:
+        initial.close()
+    before = {path: (path.read_bytes(), path.stat().st_mtime_ns)
+              for path in home.rglob('*') if path.is_file()}
+    original = NativeHistory._cached_source_matches
+    comparisons = []
+    def windows_match(facts, signatures):
+        comparisons.append(set(signatures))
+        # Simulate the Windows join at the logical-key comparison boundary,
+        # while keeping real filesystem I/O native to the test runner.
+        with monkeypatch.context() as context:
+            context.setattr(native_history, 'os', SimpleNamespace(path=ntpath))
+            return original(facts, signatures)
+    monkeypatch.setattr(NativeHistory, '_cached_source_matches', staticmethod(windows_match))
+    index = warm(home, catalog, monkeypatch)
+    monkeypatch.setattr(index, '_scan_project', lambda *args, **kwargs:
+                        pytest.fail('Unchanged cached metadata must not be reindexed'))
+    try:
+        token = None
+        # Reopen the persisted catalog, then complete a second periodic pass.
+        for _ in range(2):
+            index._reconcile_at = 0
+            token, result = complete(index, token=token)
+            assert result['issues'] == [] and result['sessionCount'] == 1
+            assert result['sessions'] == result['removed'] == []
+            assert catalog.page() == first['sessions']
+            assert catalog.generations() == generations
+        assert len(comparisons) == 2
+        assert all('context-intelligence/metadata.json' in keys for keys in comparisons)
+        assert {path: (path.read_bytes(), path.stat().st_mtime_ns)
+                for path in home.rglob('*') if path.is_file()} == before
+    finally:
+        index.close()
 
 
 def test_warm_27000_first_and_periodic_recovery_decode_only_changed_owner(tmp_path, monkeypatch):
