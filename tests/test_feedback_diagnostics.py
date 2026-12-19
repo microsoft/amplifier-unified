@@ -124,6 +124,7 @@ async def test_on_demand_preview_and_saved_receipt_share_action_without_broadcas
     app = AppService(tmp_path, workspace=tmp_path)
     create = AsyncMock(return_value=feedback.ISSUES_URL + '/42')
     monkeypatch.setattr(feedback, 'create_issue', create)
+    monkeypatch.setattr(feedback, 'github_readiness', AsyncMock(return_value={'available': True, 'reason': 'ready'}))
     monkeypatch.setattr(feedback.shutil, 'which', lambda _: '/fixture/gh')
     try:
         await app.dispatch('session.create', {'title': 'PRIVATE title'})

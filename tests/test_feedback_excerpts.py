@@ -23,6 +23,7 @@ def github(monkeypatch):
     issue = AsyncMock(return_value=feedback.ISSUES_URL+'/999')
     monkeypatch.setattr(feedback, 'github_api', api)
     monkeypatch.setattr(feedback, 'create_issue', issue)
+    monkeypatch.setattr(feedback, 'github_readiness', AsyncMock(return_value={'available': True, 'reason': 'ready'}))
     monkeypatch.setattr(feedback.shutil, 'which', lambda _: '/fixture/gh')
     return target, writes, issue
 

@@ -2762,6 +2762,17 @@ class AppService:
             except Exception:
                 raise AppError('The excerpt destination could not be checked. Nothing was sent.', 409) from None
             return {'accepted': True, 'revision': self.state['revision'], 'effects': [], 'result': result}
+        if action in {'feedback.readiness', 'feedback.submission'}:
+            if admission_check is not None:
+                admission_check()
+            if action == 'feedback.readiness':
+                from .feedback import github_readiness
+                result = await github_readiness()
+            else:
+                result = self.feedback.submission(args['requestId'], origin, caller_session_id)
+            if admission_check is not None:
+                admission_check()
+            return {'accepted': True, 'revision': self.state['revision'], 'effects': [], 'result': result}
         if action == 'feedback.destination':
             from . import feedback as feedback_module
             from . import feedback_context
