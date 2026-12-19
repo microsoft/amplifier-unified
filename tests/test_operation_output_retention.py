@@ -42,13 +42,14 @@ async def enable(app, identity='enable'):
         'preset': 'temporary-operation-output'}, command_id=identity))['result']['policy']
 
 
-async def test_policy_is_opt_in_prospective_and_preserves_other_choices(app, monkeypatch):
+async def test_policy_defaults_prospective_disableable_and_preserves_other_choices(app, monkeypatch):
     clock = [1000]
     monkeypatch.setattr('amplifier_operations.journal.time.time', lambda: clock[0])
-    assert storage_cleanup.policy(app)['operationOutputKeepDays'] is None
-    await admit_output(app, 'old')
+    assert storage_cleanup.policy(app)['operationOutputKeepDays'] == 30
     storage_cleanup.store(app, storage_cleanup.POLICY,
-        {**storage_cleanup.DEFAULTS, 'keepDays': 11, 'maxUnusedBytes': 123, 'workspaceArchiveKeepDays': 19})
+        {**storage_cleanup.DEFAULTS, 'keepDays': 11, 'maxUnusedBytes': 123,
+         'workspaceArchiveKeepDays': 19, 'operationOutputKeepDays': None})
+    await admit_output(app, 'old')
     settings = await enable(app)
     assert settings['operationOutputKeepDays'] == 30 and settings['workspaceArchiveKeepDays'] == 19
     assert settings['keepDays'] == 11 and settings['maxUnusedBytes'] == 123

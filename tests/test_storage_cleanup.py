@@ -26,6 +26,7 @@ def app(tmp_path, monkeypatch):
     value.db.execute('CREATE TABLE commands(id TEXT PRIMARY KEY,fingerprint TEXT,receipt TEXT)')
     value.lock = asyncio.Lock()
     value.smart_tools = SimpleNamespace(state={'installations': [], 'servers': []})
+    value.operations = SimpleNamespace(expire_outputs=AsyncMock(return_value={'expired': 0, 'nextCursor': None}))
     manager.wakeup = asyncio.Event()
     value.names, value.project = names, project
     return value
@@ -416,17 +417,25 @@ async def test_retention_reason_survives_policy_receipt_without_exception_text(a
     assert result['effects'] == []
 
 
-async def test_workspace_retention_is_opt_in_validated_and_preserved_by_old_clients(app):
-    assert cleanup.policy(app)['workspaceArchiveKeepDays'] is None
+async def test_workspace_retention_defaults_validated_legacy_preserved_and_disableable(app):
+    assert cleanup.policy(app)['workspaceArchiveKeepDays'] == 7
+    assert cleanup.policy(app)['operationOutputKeepDays'] == 30
     base = {'expectedRevision': 0, 'enabled': True, 'keepDays': 7, 'maxUnusedBytes': 0}
     for value in (0, -1, True, 3651, '7'):
         with pytest.raises(AppError):
             await cleanup.dispatch(app, 'storage.cleanup.save', {**base, 'workspaceArchiveKeepDays': value}, 'ui', 'bad-'+str(value))
-    await cleanup.dispatch(app, 'storage.cleanup.save', {**base, 'workspaceArchiveKeepDays': 7}, 'ui', 'opt-in')
+    await cleanup.dispatch(app, 'storage.cleanup.save', {**base, 'workspaceArchiveKeepDays': 14}, 'ui', 'custom-days')
     await cleanup.dispatch(app, 'storage.cleanup.save', {**base, 'expectedRevision': 1}, 'ui', 'old-client')
-    assert cleanup.policy(app)['workspaceArchiveKeepDays'] == 7
-    await cleanup.dispatch(app, 'storage.cleanup.save', {**base, 'expectedRevision': 2, 'workspaceArchiveKeepDays': None}, 'ui', 'disable')
+    assert cleanup.policy(app)['workspaceArchiveKeepDays'] == 14
+    assert cleanup.policy(app)['operationOutputKeepDays'] == 30
+    await cleanup.dispatch(app, 'storage.cleanup.save', {**base, 'expectedRevision': 2, 'workspaceArchiveKeepDays': None, 'operationOutputKeepDays': None}, 'ui', 'disable')
     assert cleanup.policy(app)['workspaceArchiveKeepDays'] is None
+    assert cleanup.policy(app)['operationOutputKeepDays'] is None
+    # A previously saved legacy policy lacking the new duration keys (even an empty mapping) stays disabled.
+    for legacy in ({'revision': 3, 'enabled': True, 'keepDays': 7, 'maxUnusedBytes': 0}, {}):
+        cleanup.store(app, cleanup.POLICY, legacy)
+        assert cleanup.policy(app)['workspaceArchiveKeepDays'] is None
+        assert cleanup.policy(app)['operationOutputKeepDays'] is None
 
 
 @pytest.mark.parametrize('days', [None, 30])

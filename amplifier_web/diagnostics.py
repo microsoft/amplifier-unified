@@ -514,8 +514,16 @@ class Diagnostics:
         for row in rows[:limit]:
             item=dict(row);value=json.loads(item['data'])
             from .session_files import read_event
-            item['data']=read_event(value)['data'] if '$event' in value else value
-            if item['id'].startswith('capture-'):
+            unavailable=False
+            if '$event' in value:
+                try:
+                    item['data']=read_event(value)['data']
+                except (OSError,ValueError,KeyError,TypeError):
+                    item['data']={'unavailable':True,'reason':'capture_unavailable'}
+                    unavailable=True
+            else:
+                item['data']=value
+            if item['id'].startswith('capture-') and not unavailable:
                 # Local CLI capture may contain full tool arguments/results.
                 # Inspect only the user's chosen metadata/content projection.
                 item['data']=clean(item['data'] if item['stream']=='conversation' else metadata_fields(item['data']))

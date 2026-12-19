@@ -430,7 +430,7 @@ requires inspection.
 
 ### Temporary workspace retention
 
-New queued checks can inherit Storage's optional temporary-workspace expiry.
+New queued checks inherit Storage's prospective temporary-workspace expiry (7 days by default on unconfigured installations while automatic cleanup is enabled; disable or adjust in Storage settings).
 The returned `workspaceArchivePolicy` is captured at submission and survives
 restart; later policy changes do not shorten that promise. Export useful patches,
 reports and generated results to `/artifacts` before finishing, or submit

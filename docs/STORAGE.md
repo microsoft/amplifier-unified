@@ -110,9 +110,9 @@ The read does not reset retention, change policy, or delete anything.
 | Owner | Existing retention | What remains protected |
 | --- | --- | --- |
 | Smart Tools | 30 days / 200 full results / 32,000,000 bytes; qualifying writes and bounded periodic expiry | Execution identities; active/uncertain bodies |
-| Process/cell operations | Bounded output ring; optional prospective 30-day terminal output expiry, at most eight due operations per pass | Admission/retry identities, outcomes, kernel results/errors, live/uncertain work and unresolved Work references |
+| Process/cell operations | Bounded output ring; prospective 30-day terminal output expiry (on by default for unconfigured installs; preserves legacy saved policies), at most eight due operations per pass | Admission/retry identities, outcomes, kernel results/errors, live/uncertain work and unresolved Work references |
 | Schedules | 100 terminal runs per schedule | Current schedule, active/unknown runs and command identities |
-| Saved tests | Optional prospective final-workspace expiry | Original source, results, legacy/manual/unknown custody |
+| Saved tests | Prospective 7-day final-workspace expiry (on by default for unconfigured installs; preserves legacy saved policies) | Original source, results, legacy/manual/unknown custody |
 | Publishing and outputs | No general age expiry | Current/pinned/referenced content; unlink/remove does not imply content deletion |
 | Diagnostics | 30 days / 25,000 records by default | Native transcripts and event files are separate owners |
 
@@ -429,10 +429,12 @@ Incomplete inspection is labeled; uninspected
 copies stay put. File-content measurements are not physical disk-allocation
 promises: hard links, shared runtimes and copy-on-write blocks can retain storage.
 Storage subprocess I/O and deadlines run independently of the app event loop;
-caller cancellation still waits for owned process cleanup. Initial inspection
-accepts a completed reference check after delayed delivery. Final removal checks
-also bound preparation, queueing and delivery within their existing two-second
-budget; an expired check defers removal without retrying. Failed initial reference
+caller cancellation still waits for owned process cleanup. Initial off-lock
+reference inspection uses a 10-second budget and accepts a completed check after
+delayed delivery, caching unchanged saved session plan parses within that pass
+while re-resolving declared local module sources on every probe. Final removal
+checks under the lifecycle lock bound preparation, queueing and delivery within
+their existing two-second budget; an expired check defers removal without retrying. Failed initial reference
 checks retain a bounded stage, category and elapsed time in the preview and
 cleanup receipt, without settings, paths, process arguments or raw error output.
 The size target uses the existing observation ledger's latest measured sizes
@@ -539,24 +541,9 @@ of reclaimable storage. Source and result archives stay protected. An explicitly
 
 ### Temporary queued-test workspace copies
 
-**Expire temporary test workspace copies** is an optional Storage policy, off
-until enabled. **Use seven-day temporary test cleanup** enables automatic cleanup
-and this seven-day choice in one action. It preserves custom unused-code age/size
-settings; merely reading Storage or upgrading never replaces saved disabled/custom
-choices. Full agent and system callers can use `storage.cleanup.applyPreset` with
-`preset: "temporary-test-workspaces"` and the current `expectedRevision` under
-the same standing authority as other Storage changes, without human interaction.
-The request keeps an exact retry receipt. `storage.cleanup.save` and the duration
-field remain available for other durations or disabling expiry.
+**Expire temporary test workspace copies** defaults to **7 days** (and **Expire saved operation output** defaults to **30 days**) prospectively on new and unconfigured installations. Previously saved policies that omitted these keys, or explicitly saved `null` / custom durations, are preserved unchanged. **Use seven-day temporary test cleanup** enables automatic cleanup and this seven-day choice in one action. It preserves custom unused-code age/size settings; merely reading Storage or upgrading never replaces saved disabled/custom choices. Full agent and system callers can use `storage.cleanup.applyPreset` with `preset: "temporary-test-workspaces"` and the current `expectedRevision` under the same standing authority as other Storage changes, without human interaction. The request keeps an exact retry receipt. `storage.cleanup.save` and the duration field remain available for other durations or disabling expiry.
 
-The choice applies only to checks newly
-submitted through `workspace.tests.submit`; the duration is captured in the
-existing job/allocation receipt. `keepWorkspace: true` preserves a check's full
-workspace, for example when it contains final edits not exported as results.
-Manual environments and existing records without that explicit temporary
-choice remain protected. This is one standing policy, not a model approval per
-archive. Disabling it pauses expiry; extending the duration also extends earlier
-promises, while shortening it applies only to new checks.
+The choice applies only to checks newly submitted through `workspace.tests.submit` while automatic cleanup is enabled; the duration is captured in the existing job/allocation receipt. `keepWorkspace: true` preserves a check's full workspace, for example when it contains final edits not exported as results. Manual environments and existing records without that explicit temporary choice remain protected. This is one standing policy, not a model approval per archive. Disabling automatic cleanup or this policy stops new expiry admissions and pauses expiry; extending the duration also extends earlier promises, while shortening it applies only to new checks.
 
 The existing Storage maintenance pass inspects at most eight allocation records
 and expires at most two exact local `workspace.tar` copies per pass after the

@@ -23,6 +23,7 @@ from pathlib import Path
 MAX_CANDIDATES = 4
 PASS_SECONDS = 30
 INSPECTION_SECONDS = 5
+INITIAL_REFERENCE_SECONDS = 10
 REFERENCE_SECONDS = 2
 
 
@@ -102,7 +103,17 @@ def workspace_paths(manager):
 async def inspect_references(manager, *, timeout):
     # Copy only placement metadata; never load conversation bodies or events.
     workspaces = workspace_paths(manager)
-    return await _probe('references', {'home': str(manager.home), 'workspaces': workspaces}, timeout=timeout)
+    plan_cache = getattr(manager, '_reference_plan_cache', None)
+    payload = {'home': str(manager.home), 'workspaces': workspaces}
+    if isinstance(plan_cache, dict):
+        payload['planCache'] = plan_cache
+    result = await _probe('references', payload, timeout=timeout)
+    if isinstance(result, dict):
+        if isinstance(plan_cache, dict) and isinstance(result.get('planCache'), dict):
+            plan_cache.clear()
+            plan_cache.update(result['planCache'])
+        return result['references']
+    return result
 
 
 async def fresh_references(manager, *, timeout):
@@ -169,44 +180,14 @@ def configuration_references(manager):
     return "\n".join(path.read_text() for path in configuration_paths(manager) if path.exists())
 
 
-def saved_configuration_references(manager):
-    from .host.components import declarations
-    from .runtime_environment_retention import stat_witness
-
-    sessions = Path(manager.home) / 'sessions'
-    if stat_witness(sessions) is None:
-        return
-    workspaces = workspace_paths(manager)
-    inspected = set()  # A later admission gets a fresh probe and resolves links again.
-    # Resume reads the saved plan. A same-bundle fork may inherit the last
-    # effective plan, including explicit module directories in an old release.
-    plans = (session / name for session in sessions.iterdir()
-             if stat_witness(session) is not None and session.is_dir()
-             for name in ('configuration.json', 'effective-configuration.json'))
-    for path in plans:
-        if stat_witness(path) is None:
-            continue
-        # Decode JSON escapes before comparing paths. An unreadable or partial
-        # plan must fail inspection before any storage can be detached.
-        plan = json.loads(path.read_text())
-        if not isinstance(plan, dict):
-            raise ValueError('Saved session configuration could not be verified')
-        pending = [plan]
-        while pending:
-            value = pending.pop()
-            if isinstance(value, list):
-                pending.extend(value)
-            elif isinstance(value, dict):
-                pending.extend(value.values())
-            elif isinstance(value, str):
-                yield value
-        # The loader follows local module sources through symlinks. Only
-        # declarations may cause filesystem lookups; other settings are data.
-        for row in declarations(plan):
-            source = row.get('source') if isinstance(row, dict) else None
-            if isinstance(source, str) and source not in inspected:
-                inspected.add(source)
-                yield from local_source_paths(source, workspaces)
+def _is_local_source(source):
+    if source.startswith('file://'):
+        return True
+    folded = os.path.normcase(source)
+    return (
+        os.path.isabs(source)
+        or folded.startswith(('.' + os.sep, '..' + os.sep, '~' + os.sep))
+    )
 
 
 def local_source_paths(source, workspaces):
@@ -244,9 +225,82 @@ def local_source_paths(source, workspaces):
             yield str(physical)
 
 
-def storage_references(manager):
+def _scan_text_for_roots(text, by_root, found):
+    folded = os.path.normcase(text)
+    for root, names in by_root.items():
+        start = folded.find(root)
+        while start >= 0:
+            leaf = start + len(root)
+            # Preserve the original substring guard, including a legacy
+            # project name that is a prefix of a qualified replacement.
+            found.update(path for name, path in names.items() if folded.startswith(name, leaf))
+            start = folded.find(root, leaf)
+
+
+def _saved_plan_references(manager, by_root, found, plan_cache, candidates_key):
+    from .host.components import declarations
+    from .runtime_environment_retention import stat_witness
+
+    sessions = Path(manager.home) / 'sessions'
+    if stat_witness(sessions) is None:
+        return {}
+    workspaces = workspace_paths(manager)
+    inspected = set()
+    next_cache = {}
+    plans = (session / name for session in sessions.iterdir()
+             if stat_witness(session) is not None and session.is_dir()
+             for name in ('configuration.json', 'effective-configuration.json'))
+    for path in plans:
+        stamp = stat_witness(path)
+        if stamp is None:
+            continue
+        key = str(path)
+        stamp_list = list(stamp)
+        cached = plan_cache.get(key)
+        if (isinstance(cached, dict) and cached.get('stamp') == stamp_list
+                and cached.get('candidates') == candidates_key):
+            found.update(cached.get('matched', ()))
+            sources = cached.get('sources', ())
+            next_cache[key] = cached
+        else:
+            plan = json.loads(path.read_text())
+            if not isinstance(plan, dict):
+                raise ValueError('Saved session configuration could not be verified')
+            plan_matched = set()
+            pending = [plan]
+            while pending:
+                value = pending.pop()
+                if isinstance(value, list):
+                    pending.extend(value)
+                elif isinstance(value, dict):
+                    pending.extend(value.values())
+                elif isinstance(value, str):
+                    _scan_text_for_roots(value, by_root, plan_matched)
+            found.update(plan_matched)
+            sources = sorted({
+                row['source'] for row in declarations(plan)
+                if isinstance(row, dict) and isinstance(row.get('source'), str)
+                and _is_local_source(row['source'])
+            })
+            next_cache[key] = {
+                'stamp': stamp_list,
+                'candidates': candidates_key,
+                'matched': sorted(plan_matched),
+                'sources': sources,
+            }
+        # Always re-resolve local module sources on every probe so symlink
+        # redirects created between initial inspection and final admission
+        # are never missed.
+        for source in sources:
+            if source not in inspected:
+                inspected.add(source)
+                for resolved in local_source_paths(source, workspaces):
+                    _scan_text_for_roots(resolved, by_root, found)
+    return next_cache
+
+
+def storage_references(manager, plan_cache=None):
     """Return only storage paths that the existing removal guards can query."""
-    from itertools import chain
     from .runtime_environment import project_path
 
     home = Path(manager.home)
@@ -272,18 +326,13 @@ def storage_references(manager):
         root = os.path.normcase(str(path.parent) + os.sep)
         by_root.setdefault(root, {})[os.path.normcase(path.name)] = str(path)
     found = set()
-    for text in chain((process_references(home), configuration_references(manager)),
-                      saved_configuration_references(manager)):
-        text = os.path.normcase(text)
-        for root, names in by_root.items():
-            start = text.find(root)
-            while start >= 0:
-                leaf = start + len(root)
-                # Preserve the original substring guard, including a legacy
-                # project name that is a prefix of a qualified replacement.
-                found.update(path for name, path in names.items() if text.startswith(name, leaf))
-                start = text.find(root, leaf)
-    return sorted(found)
+    for text in (process_references(home), configuration_references(manager)):
+        _scan_text_for_roots(text, by_root, found)
+    candidates_key = hashlib.sha256('\n'.join(sorted(str(p) for p in candidates)).encode()).hexdigest()
+    next_cache = _saved_plan_references(manager, by_root, found, plan_cache or {}, candidates_key)
+    if plan_cache is None:
+        return sorted(found)
+    return {'references': sorted(found), 'planCache': next_cache}
 
 
 def protected_generations(manager):
@@ -702,177 +751,181 @@ async def reclaim(manager, *, inspect_only=False, selected=None, evidence=None):
             removed += 1
         except (OSError, ValueError, TypeError, TimeoutError):
             retained += 1
-    reference_stage = 'inspection'
-    reference_started = time.monotonic()
+    manager._reference_plan_cache = {}
     try:
-        references = await inspect_references(manager, timeout=remaining(REFERENCE_SECONDS))
-        reference_stage = 'protected-generations'
-        protected = protected_generations(manager)
-    except (OSError, ValueError, KeyError, TypeError, TimeoutError, subprocess.SubprocessError) as exc:
-        reason = ('timeout' if isinstance(exc, TimeoutError) else
-                  exc.reason if isinstance(exc, ProbeFailure) else 'unavailable')
-        return result('References could not be verified; all storage was kept.', {
-            'stage': reference_stage, 'reason': reason,
-            'elapsedMs': round((time.monotonic() - reference_started) * 1000, 2)})
-    folders = _folders(manager)
-    cursor = getattr(manager, '_retention_cursor', prior.get('generationCursor', ''))
-    folders = [p for p in folders if p.name > cursor] + [p for p in folders if p.name <= cursor]
-    for folder in folders:
-        if maintenance_blocked(manager):
-            return result('Storage maintenance deferred while an update is pending.')
-        if checked >= MAX_CANDIDATES or time.monotonic() >= deadline:
-            return result('Storage maintenance reached its batch limit; remaining storage was kept.')
-        if selected is None:
-            manager._retention_cursor = folder.name
-        if selected is not None and folder.name not in selected:
-            continue
-        marker = folder / "validated.json"
-        if (
-            folder.name in protected
-            or str(folder) in references
-            or not marker.is_file()
-        ):
-            retained += 1
-            inspected_protected.add(folder.name)
-            continue
-        reason_code = 'unverified_generation'
+        reference_stage = 'inspection'
+        reference_started = time.monotonic()
         try:
-            marker_text = marker.read_text()
-            data = json.loads(marker_text)
-            if not isinstance(data.get("hostVersion"), str) or not isinstance(
-                data.get("sources"), int
-            ):
-                raise TypeError("Unknown generation receipt")
-            project = project_path(manager.home, folder.name)
-            modern = data.get("generationSchema") == 1
-            if (not modern and manager.busy()) or str(project) in references or project.is_symlink():
-                raise ValueError("Runtime remains referenced")
-            # Exact qualification still has to hold before retiring its files.
-            graph = folder / 'runtime-installed.json'
-            if not graph.exists():
-                raise ValueError("No installed graph proof")
-            graph_text = graph.read_text()
-            checked += 1
-            # Qualification must describe this inventory, not a later tree
-            # that acquired unknown work after its source/cache proof passed.
-            paths = _retirement_paths(manager, folder, project)
-            measured = await _probe('measure', {'paths': paths}, timeout=remaining(INSPECTION_SECONDS))
-            await verify_generation(project, folder, timeout=remaining(INSPECTION_SECONDS))
-            verified_graph = json.loads(graph_text)
-            reason_code = 'unverified_source'
-            caches = []
-            for meta in (folder / "foundation/cache").rglob(
-                ".amplifier_cache_meta.json"
-            ):
-                source = meta.parent
-                if source.is_symlink() or not source.resolve().is_relative_to(
-                    folder.resolve()
-                ):
-                    raise ValueError("External source reference")
-                changes = await process(
-                    "git",
-                    "--no-optional-locks",
-                    "status",
-                    "--porcelain",
-                    "--untracked-files=no",
-                    cwd=source,
-                    timeout=remaining(INSPECTION_SECONDS),
-                )
-                extras = await process(
-                    "git", "ls-files", "--others", '-z', cwd=source,
-                    timeout=remaining(INSPECTION_SECONDS), raw=True,
-                )
-                local_commits = await process(
-                    'git', 'rev-list', '--max-count=1', '--all', '--not', 'HEAD', '--remotes',
-                    cwd=source, timeout=remaining(INSPECTION_SECONDS))
-                extra_names = [os.fsdecode(name) for name in extras.split(b'\0')
-                               if name and name != b'.amplifier_cache_meta.json']
-                if local_commits or changes:
-                    reason_code = 'local_source_changes'
-                    raise ValueError("Local changes retained")
-                if extra_names:
-                    tracked_paths = await process('git', 'ls-files', '-z', cwd=source,
-                                                  timeout=remaining(INSPECTION_SECONDS), raw=True)
-                    tracked = [os.fsdecode(name) for name in tracked_paths.split(b'\0') if name]
-                    caches.append({'source': str(source), 'names': extra_names, 'tracked': tracked,
-                                   'installed': _verified_cache(source, verified_graph)})
-            if caches:
-                proof = await _probe('bytecode', {'caches': caches}, timeout=remaining(INSPECTION_SECONDS))
-                if proof is not True:
-                    reason_code = (proof.get('reasonCode') if isinstance(proof, dict) else None)
-                    if reason_code not in {'unverified_source', 'unverified_generated_files'}:
-                        reason_code = 'unverified_generated_files'
-                    raise ValueError("Unknown generated files retained")
-            reason_code = 'changed_during_inspection'
-            # Activation may have won while inspection yielded. No cleanup
-            # lock is held during qualification, Git inspection or hashing.
+            references = await inspect_references(manager, timeout=remaining(INITIAL_REFERENCE_SECONDS))
+            reference_stage = 'protected-generations'
+            protected = protected_generations(manager)
+        except (OSError, ValueError, KeyError, TypeError, TimeoutError, subprocess.SubprocessError) as exc:
+            reason = ('timeout' if isinstance(exc, TimeoutError) else
+                      exc.reason if isinstance(exc, ProbeFailure) else 'unavailable')
+            return result('References could not be verified; all storage was kept.', {
+                'stage': reference_stage, 'reason': reason,
+                'elapsedMs': round((time.monotonic() - reference_started) * 1000, 2)})
+        folders = _folders(manager)
+        cursor = getattr(manager, '_retention_cursor', prior.get('generationCursor', ''))
+        folders = [p for p in folders if p.name > cursor] + [p for p in folders if p.name <= cursor]
+        for folder in folders:
             if maintenance_blocked(manager):
                 return result('Storage maintenance deferred while an update is pending.')
-            if inspect_only:
-                # A preview is an inspection snapshot, not removal authority.
-                # Reclaim repeats qualification and admission if selected later.
-                candidates.append({'kind': 'ecosystem', 'id': folder.name,
-                    'label': 'Unused component version', 'paths': paths, **measured})
+            if checked >= MAX_CANDIDATES or time.monotonic() >= deadline:
+                return result('Storage maintenance reached its batch limit; remaining storage was kept.')
+            if selected is None:
+                manager._retention_cursor = folder.name
+            if selected is not None and folder.name not in selected:
                 continue
-            async with manager.service.runtime_lifecycle():
+            marker = folder / "validated.json"
+            if (
+                folder.name in protected
+                or str(folder) in references
+                or not marker.is_file()
+            ):
+                retained += 1
+                inspected_protected.add(folder.name)
+                continue
+            reason_code = 'unverified_generation'
+            try:
+                marker_text = marker.read_text()
+                data = json.loads(marker_text)
+                if not isinstance(data.get("hostVersion"), str) or not isinstance(
+                    data.get("sources"), int
+                ):
+                    raise TypeError("Unknown generation receipt")
+                project = project_path(manager.home, folder.name)
+                modern = data.get("generationSchema") == 1
+                if (not modern and manager.busy()) or str(project) in references or project.is_symlink():
+                    raise ValueError("Runtime remains referenced")
+                # Exact qualification still has to hold before retiring its files.
+                graph = folder / 'runtime-installed.json'
+                if not graph.exists():
+                    raise ValueError("No installed graph proof")
+                graph_text = graph.read_text()
+                checked += 1
+                # Qualification must describe this inventory, not a later tree
+                # that acquired unknown work after its source/cache proof passed.
+                paths = _retirement_paths(manager, folder, project)
+                measured = await _probe('measure', {'paths': paths}, timeout=remaining(INSPECTION_SECONDS))
+                await verify_generation(project, folder, timeout=remaining(INSPECTION_SECONDS))
+                verified_graph = json.loads(graph_text)
+                reason_code = 'unverified_source'
+                caches = []
+                for meta in (folder / "foundation/cache").rglob(
+                    ".amplifier_cache_meta.json"
+                ):
+                    source = meta.parent
+                    if source.is_symlink() or not source.resolve().is_relative_to(
+                        folder.resolve()
+                    ):
+                        raise ValueError("External source reference")
+                    changes = await process(
+                        "git",
+                        "--no-optional-locks",
+                        "status",
+                        "--porcelain",
+                        "--untracked-files=no",
+                        cwd=source,
+                        timeout=remaining(INSPECTION_SECONDS),
+                    )
+                    extras = await process(
+                        "git", "ls-files", "--others", '-z', cwd=source,
+                        timeout=remaining(INSPECTION_SECONDS), raw=True,
+                    )
+                    local_commits = await process(
+                        'git', 'rev-list', '--max-count=1', '--all', '--not', 'HEAD', '--remotes',
+                        cwd=source, timeout=remaining(INSPECTION_SECONDS))
+                    extra_names = [os.fsdecode(name) for name in extras.split(b'\0')
+                                   if name and name != b'.amplifier_cache_meta.json']
+                    if local_commits or changes:
+                        reason_code = 'local_source_changes'
+                        raise ValueError("Local changes retained")
+                    if extra_names:
+                        tracked_paths = await process('git', 'ls-files', '-z', cwd=source,
+                                                      timeout=remaining(INSPECTION_SECONDS), raw=True)
+                        tracked = [os.fsdecode(name) for name in tracked_paths.split(b'\0') if name]
+                        caches.append({'source': str(source), 'names': extra_names, 'tracked': tracked,
+                                       'installed': _verified_cache(source, verified_graph)})
+                if caches:
+                    proof = await _probe('bytecode', {'caches': caches}, timeout=remaining(INSPECTION_SECONDS))
+                    if proof is not True:
+                        reason_code = (proof.get('reasonCode') if isinstance(proof, dict) else None)
+                        if reason_code not in {'unverified_source', 'unverified_generated_files'}:
+                            reason_code = 'unverified_generated_files'
+                        raise ValueError("Unknown generated files retained")
+                reason_code = 'changed_during_inspection'
+                # Activation may have won while inspection yielded. No cleanup
+                # lock is held during qualification, Git inspection or hashing.
                 if maintenance_blocked(manager):
                     return result('Storage maintenance deferred while an update is pending.')
-                # Refresh external process/configuration references at the
-                # deletion boundary. This read-only probe has a short timeout;
-                # incomplete inspection always retains the candidate.
-                fresh = await fresh_references(manager, timeout=remaining(REFERENCE_SECONDS))
+                if inspect_only:
+                    # A preview is an inspection snapshot, not removal authority.
+                    # Reclaim repeats qualification and admission if selected later.
+                    candidates.append({'kind': 'ecosystem', 'id': folder.name,
+                        'label': 'Unused component version', 'paths': paths, **measured})
+                    continue
+                async with manager.service.runtime_lifecycle():
+                    if maintenance_blocked(manager):
+                        return result('Storage maintenance deferred while an update is pending.')
+                    # Refresh external process/configuration references at the
+                    # deletion boundary. This read-only probe has a short timeout;
+                    # incomplete inspection always retains the candidate.
+                    fresh = await fresh_references(manager, timeout=remaining(REFERENCE_SECONDS))
+                    if maintenance_blocked(manager):
+                        return result('Storage maintenance deferred while an update is pending.')
+                    if (folder.name in protected_generations(manager)
+                            or str(folder) in fresh or str(project) in fresh or (not modern and manager.busy())
+                            or folder.is_symlink() or project.is_symlink()
+                            or project_path(manager.home, folder.name) != project
+                            or marker.read_text() != marker_text or graph.read_text() != graph_text):
+                        retained += 1
+                        inspected_protected.add(folder.name)
+                        continue
+                    # Never replace the pre-proof baseline. Changed sharing also
+                    # changes the deletion set, so defer the whole candidate.
+                    if _retirement_paths(manager, folder, project) != paths:
+                        raise ValueError('Runtime sharing changed during inspection')
+                    admission = await _probe('measure', {'paths': paths}, timeout=remaining(INSPECTION_SECONDS))
+                    if admission['stamp'] != measured['stamp']:
+                        raise ValueError('Files changed during qualification')
+                    # Measuring yielded; preserve newly active work, settings and
+                    # receipts before retiring.
+                    latest_references = await fresh_references(manager, timeout=remaining(REFERENCE_SECONDS))
+                    if (maintenance_blocked(manager) or folder.name in protected_generations(manager)
+                            or str(folder) in latest_references or str(project) in latest_references
+                            or (not modern and manager.busy()) or folder.is_symlink() or project.is_symlink()
+                            or project_path(manager.home, folder.name) != project
+                            or marker.read_text() != marker_text or graph.read_text() != graph_text
+                            or _retirement_paths(manager, folder, project) != paths):
+                        inspected_protected.add(folder.name)
+                        continue
+                    if evidence:
+                        evidence('attempting', {'kind': 'ecosystem', 'id': folder.name, **measured})
+                    entry = retire(manager, folder, project, remove_project=len(paths) == 2, measurement=measured)
+                # Recursive deletion may be slow or cancelled. The generation is
+                # already detached, so it cannot delay activation or shutdown.
                 if maintenance_blocked(manager):
-                    return result('Storage maintenance deferred while an update is pending.')
-                if (folder.name in protected_generations(manager)
-                        or str(folder) in fresh or str(project) in fresh or (not modern and manager.busy())
-                        or folder.is_symlink() or project.is_symlink()
-                        or project_path(manager.home, folder.name) != project
-                        or marker.read_text() != marker_text or graph.read_text() != graph_text):
-                    retained += 1
-                    inspected_protected.add(folder.name)
-                    continue
-                # Never replace the pre-proof baseline. Changed sharing also
-                # changes the deletion set, so defer the whole candidate.
-                if _retirement_paths(manager, folder, project) != paths:
-                    raise ValueError('Runtime sharing changed during inspection')
-                admission = await _probe('measure', {'paths': paths}, timeout=remaining(INSPECTION_SECONDS))
-                if admission['stamp'] != measured['stamp']:
-                    raise ValueError('Files changed during qualification')
-                # Measuring yielded; preserve newly active work, settings and
-                # receipts before retiring.
-                latest_references = await fresh_references(manager, timeout=remaining(REFERENCE_SECONDS))
-                if (maintenance_blocked(manager) or folder.name in protected_generations(manager)
-                        or str(folder) in latest_references or str(project) in latest_references
-                        or (not modern and manager.busy()) or folder.is_symlink() or project.is_symlink()
-                        or project_path(manager.home, folder.name) != project
-                        or marker.read_text() != marker_text or graph.read_text() != graph_text
-                        or _retirement_paths(manager, folder, project) != paths):
-                    inspected_protected.add(folder.name)
-                    continue
+                    return result('Retired storage was kept while an update is pending.')
+                await remove_retired(manager, entry, timeout=remaining(INSPECTION_SECONDS))
+                removed += 1
                 if evidence:
-                    evidence('attempting', {'kind': 'ecosystem', 'id': folder.name, **measured})
-                entry = retire(manager, folder, project, remove_project=len(paths) == 2, measurement=measured)
-            # Recursive deletion may be slow or cancelled. The generation is
-            # already detached, so it cannot delay activation or shutdown.
-            if maintenance_blocked(manager):
-                return result('Retired storage was kept while an update is pending.')
-            await remove_retired(manager, entry, timeout=remaining(INSPECTION_SECONDS))
-            removed += 1
-            if evidence:
-                evidence('completed', {'kind': 'ecosystem', 'id': folder.name})
-        except (
-            OSError,
-            ValueError,
-            KeyError,
-            TypeError,
-            RuntimeError,
-            TimeoutError,
-            subprocess.SubprocessError,
-        ):
-            retained += 1
-            inspected_protected.add(folder.name)
-            retention_reasons[folder.name] = reason_code
-    return result()
+                    evidence('completed', {'kind': 'ecosystem', 'id': folder.name})
+            except (
+                OSError,
+                ValueError,
+                KeyError,
+                TypeError,
+                RuntimeError,
+                TimeoutError,
+                subprocess.SubprocessError,
+            ):
+                retained += 1
+                inspected_protected.add(folder.name)
+                retention_reasons[folder.name] = reason_code
+        return result()
+    finally:
+        manager._reference_plan_cache = None
 
 
 if __name__ == '__main__':
@@ -881,7 +934,7 @@ if __name__ == '__main__':
         from types import SimpleNamespace
         manager = SimpleNamespace(home=values['home'], service=SimpleNamespace(state={
             'sessions': [{'workspace': value} for value in values['workspaces']]}))
-        print(json.dumps(storage_references(manager)))
+        print(json.dumps(storage_references(manager, plan_cache=values.get('planCache'))))
     elif sys.argv[1] == 'runtime-references':
         from .runtime_environment_retention import reference_snapshot
         print(json.dumps(reference_snapshot(values['home'], values['workspaces'])))

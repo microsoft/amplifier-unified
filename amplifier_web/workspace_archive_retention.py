@@ -27,8 +27,10 @@ MAX_BYTES = 8 * 1024**3
 
 
 def capture(settings, keep=False):
+    if keep or not settings.get('enabled', True):
+        return None
     days = settings.get('workspaceArchiveKeepDays')
-    if keep or type(days) is not int or not 1 <= days <= 3650:
+    if type(days) is not int or not 1 <= days <= 3650:
         return None
     return {'version': 1, 'disposition': 'temporary', 'keepDays': days,
             'policyRevision': settings['revision']}
@@ -70,7 +72,8 @@ def candidate(home, row, settings, now, *, verify=False):
     if not isinstance(disposition, dict):
         raise ValueError('No temporary workspace disposition')
     days, retired = disposition.get('keepDays'), row.get('workspaceArchiveRetiredAt')
-    if (disposition.get('version') != 1 or disposition.get('disposition') != 'temporary'
+    if (not settings.get('enabled', True)
+            or disposition.get('version') != 1 or disposition.get('disposition') != 'temporary'
             or type(days) is not int or not 1 <= days <= 3650
             or type(settings.get('workspaceArchiveKeepDays')) is not int
             or row.get('workspaceArchiveExpiry') or row.get('testMachine') or row.get('storageRoot')
@@ -122,7 +125,7 @@ def candidate(home, row, settings, now, *, verify=False):
 def inspect(home, settings, after=0):
     """One small allocation page; no archive contents, filesystem walk or effects."""
     empty = {'candidates': [], 'complete': True, 'workspaceArchiveCursor': 0}
-    if settings.get('workspaceArchiveKeepDays') is None:
+    if not settings.get('enabled', True) or settings.get('workspaceArchiveKeepDays') is None:
         return empty
     path = Path(home) / 'workspace-resources' / 'reservations.sqlite3'
     if not path.exists():
