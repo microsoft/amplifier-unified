@@ -227,6 +227,7 @@ supported approaches. Retire the workarounds their replacements make unnecessary
 
 | Date | Change | Evidence |
 | --- | --- | --- |
+| 2026-12-19 | Abstract the computer-control owner in the vision to one selected independent component while preserving single ownership, assembled distribution and legacy-stack retirement. | Modularity cleanup matching [Component boundaries](../../contracts/component-boundaries.v1.md); current default delivery recorded in [Component projects](../../components/README.md). |
 | 2026-11-07 | Separate experience conversations, agent participation and native execution; package independently released components with configurable alternatives. | Product-owner clarification; [ownership design](state-and-storage.md#conversation-participation-and-execution) and [incremental delivery](delivery-plan.md#next-bounded-batches). No runtime adoption claimed. |
 | 2026-11-06 | Keep context task-relevant, discoverable and subordinate to canonical controls. | User-approved audit and simplification of instructions, scratch and memory. |
 | 2026-10-30 | Use resource-based throughput instead of arbitrary default work-count ceilings. | User-requested removal of artificial limits and optional adjustable controls. |
@@ -236,11 +237,12 @@ supported approaches. Retire the workarounds their replacements make unnecessary
 
 ## Computer control direction
 
-Amplifier Reach is the single browser and desktop capability owner. Unified provides
-a computer choice in chat, compact activity with Interrupt, optional preview, and a
-Computers list that hands setup to Amplifier Reach. Already-ready installations are
-reused. Native distribution assembles the selected independent component instead of
-reimplementing its installer, controller or permissions. View-only browser sharing
-remains available without a helper. The old UI-use/control-extension stack is retired.
-The [Computers contract](../../contracts/computers.v1.md) owns this approved direction;
-platform and release receipts establish implemented coverage.
+One selected independent computer-control component is the single browser and desktop
+capability owner. Unified provides a computer choice in chat, compact activity with
+Interrupt, optional preview, and a Computers list that hands setup to that selected
+component. Already-ready installations are reused. Native distribution assembles the
+selected independent component instead of reimplementing its installer, controller or
+permissions; [Component projects](../../components/README.md) records the current
+selected default. View-only browser sharing remains available without a helper. The old
+UI-use/control-extension stack is retired. The [Computers contract](../../contracts/computers.v1.md)
+owns this approved direction; platform and release receipts establish implemented coverage.

@@ -168,10 +168,16 @@ vision through the shared desktop contract. The Mac companion preview is release
 the integrated workspace and Windows implementation remain future work. This
 consumer record does not change the AHP/ACP destination or claim current parity.
 
-[Computers through Amplifier Reach](../../contracts/computers.v1.md) provides browser
-and desktop control through one independent capability owner. The composer selects a
-computer; Settings lists connections and integrates Amplifier Reach's setup in
-the same local setup or Link computer journey. The independent approval owners
-remain authoritative. Existing ready installations need no additional dashboard. Browser screen sharing remains
-an optional view-only alternative. This replaces the old control extension and
-UI-use settings rather than adding another control stack beside them.
+[Computers](../../contracts/computers.v1.md) provides browser and desktop control
+through one selected independent capability owner. The composer selects a computer;
+Settings lists connections and integrates the selected component's setup in the same
+local setup or Link computer journey. The independent approval owners remain
+authoritative. Existing ready installations need no additional dashboard. Browser screen
+sharing remains an optional view-only alternative. This replaces the old control
+extension and UI-use settings rather than adding another control stack beside them.
+
+## Changelog
+
+| Date | Change | Evidence |
+| --- | --- | --- |
+| 2026-12-19 | Abstract the computer-control reference in client vision to one selected independent capability owner matching [Computers](../../contracts/computers.v1.md); current default delivery remains recorded in [Component projects](../../components/README.md). | Modularity cleanup aligning vision with [Component boundaries](../../contracts/component-boundaries.v1.md). |

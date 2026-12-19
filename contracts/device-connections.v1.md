@@ -1,7 +1,7 @@
 # Optional capability connections — v1
 
 This experimental API retains generic client enrollment, identity and ping delivery.
-It is not the computer-control interface. [Computers through Amplifier Reach](computers.v1.md)
+It is not the computer-control interface. [Computers](computers.v1.md)
 replaces the former browser execution domain and bundled extension. Native chat-client
 pairing is separate from both APIs.
 
@@ -19,15 +19,16 @@ connection setup. Session-bound CSRF proof protects cookie-authenticated changes
 Scoped `amd_` credentials address only the connection's own endpoints; they cannot
 read chats, owner settings or credentials and do not fall through to an owner cookie.
 Only credential hashes persist. Revocation removes access; credentials and grants
-are never translated into Amplifier Reach authority.
+are never translated into computer-control authority.
 
 ## Capability and availability
 
 `connection.ping` is the remaining built-in capability: a bounded connectivity check
 with no local file, browser, desktop or chat access. Unsupported grants/actions are
 rejected. Old `browser.observe`, `browser.act` and `browser.task` enrollments do not
-execute browser work, advertise ready control targets or grant access to Amplifier
-Reach. The bundled old control extension and its installation route are retired.
+execute browser work, advertise ready control targets or grant access to the selected
+computer-control component. The bundled old control extension and its installation
+route are retired.
 
 A client heartbeat names its instance and bounded target inventory. Admission checks
 the actual published grants/capabilities and exact target revision. Readiness expires
@@ -71,7 +72,12 @@ Qualify the independent ping client, proof-bound enrollment, lost-response recov
 rotation/revocation, heartbeat expiry, instance replacement and credential isolation.
 Explicitly test rejection of old browser grants/actions and preservation of existing
 receipts without replay. Computer actions and their platform evidence belong to the
-Amplifier Reach integration, not this legacy generic transport.
+selected computer-control integration ([Computers](computers.v1.md)), not this legacy
+generic transport.
 
 The original browser PoC and its acceptance remain historical evidence in
 [the pre-retirement contract](https://github.com/microsoft/amplifier-unified/blob/8054cfe27b15feb3b824292e559f5a3827461634/contracts/device-connections.v1.md).
+
+## Changelog
+
+- **2026-12-19:** Abstracted specific computer-control implementation references into the selected computer-control component governed by [Computers](computers.v1.md); all enrollment, non-translation, retirement and acceptance guarantees are unchanged.
