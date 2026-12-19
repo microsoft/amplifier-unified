@@ -1,11 +1,16 @@
 # Component projects
 
-[Amplifier Reach](https://github.com/bkrabach/amplifier-smart-tool-reach) owns
-browser and desktop control. Unified uses its public caller over the existing MCP
-connection, without importing its model runtime or copying its controller. The
-selected frozen packages and public bootstrap are recorded in `reach.source.json`.
-See [caller selection](#select-an-amplifier-reach-caller); independent Amplifier
-Reach releases do not silently replace this packaged default.
+[Amplifier Reach](https://github.com/bkrabach/amplifier-smart-tool-reach) is
+Unified's current selected default computer-control component implementing
+[Computers](../contracts/computers.v1.md); it owns the standalone caller, helpers,
+browser extension, actions and optional intelligence. Unified consumes its public
+interfaces over the existing MCP connection, without importing its optional
+agent/model runtime or copying its controller; native packaging reuses its
+installation identity and owner, and Unified keeps only conversation selection,
+presentation and thin tool/setup wiring. The selected frozen packages, helper
+compatibility and public bootstrap are recorded in `reach.source.json` independently
+of source publication. See [caller selection](#select-an-amplifier-reach-caller);
+independent Amplifier Reach releases do not silently replace this packaged default.
 
 [amplifier-platform-operations](https://github.com/bkrabach/amplifier-platform-operations)
 owns operation observations, delivery cursors and their direct tests. Unified
@@ -25,11 +30,12 @@ edits and publication do not refresh the app's selected bytes or enable emission
 owns conversation search, versioned-memory storage and its direct SQLite tests.
 Unified consumes the published artifact selected into `recall-delivery/`, recorded
 by `recall.source.json`; author edits and publication do not refresh this generated
-copy. Source access, authorization, opt-ins, context assembly, model execution and
-Stop stay in the host. Existing imports and database formats are unchanged,
-including durable explicit notes, versions, settings and receipts. Unified is the
-sole installed owner; do not coinstall the standalone distribution or restore an
-author copy here. Follow the [selection instructions](#select-a-recall-artifact).
+copy. Source access, scope, authorization, opt-ins, context assembly, model execution
+and Stop stay in the host. Existing imports and database formats are unchanged,
+including durable explicit notes, versions, settings, command receipts and suppression
+records. Unified is the sole installed owner; do not coinstall the standalone
+distribution or restore an author copy here. Follow the
+[selection instructions](#select-a-recall-artifact).
 
 [amplifier-platform-workspaces](https://github.com/bkrabach/amplifier-platform-workspaces)
 owns the independently buildable workspace registration metadata package and its
@@ -54,7 +60,8 @@ installed owner; do not coinstall the standalone distribution.
 authors the independently buildable output
 relationship, saved-body decoder and read-only Git evidence package. Its existing
 Git/SQLite mechanism tests run without Unified or Core; host authorization,
-transactions, resource storage and retention stay in Unified. Unified consumes the
+transactions, source access, content storage, integrity and retention stay in Unified.
+This does not extract the broader resource/media lifecycle. Unified consumes the
 published artifact selected into `outputs-delivery/`, recorded by
 `outputs.source.json`. Author edits and publication do not refresh this generated
 copy; Unified remains the sole installed owner. Follow the
@@ -62,12 +69,13 @@ copy; Unified remains the sole installed owner. Follow the
 copy here or coinstall the standalone distribution.
 
 [microsoft/amplifier-portability](https://github.com/microsoft/amplifier-portability)
-owns signed handoff receipts, workspace capsules, indexed selected reads and
-historical payload/evidence APIs. Its standalone recovery and mechanism tests
-remain there; Unified retains admission, native fencing, data projection and
-host policy. Generated `portability-delivery/` and `worktrees-delivery/` selections
-preserve the exact published dependency receipt. Source changes and publication
-do not refresh either app selection. See the
+owns signed handoff receipts, workspace capsules, retained JSON recovery, indexed
+selected reads and historical payload/evidence APIs. Its standalone recovery and
+mechanism tests remain there; Unified retains admission, native writer fencing,
+execution authority, transport, data projection and host policy. Generated
+`portability-delivery/` and `worktrees-delivery/` selections preserve the exact
+published dependency receipt. Source changes and publication do not refresh either
+app selection. See the
 [paired selection instructions](#select-worktrees-and-portability-artifacts).
 
 [amplifier-platform-worktrees](https://github.com/bkrabach/amplifier-platform-worktrees)
@@ -75,8 +83,9 @@ is the public authoring owner for the managed Git worktree mechanism and its
 real-Git tests. Unified consumes the exact published artifact selected into
 `worktrees-delivery/`, recorded by `worktrees.source.json`. Follow the
 [paired selection instructions](#select-worktrees-and-portability-artifacts).
-The host retains active-task, permission, handoff and cleanup policy. Do not
-restore an author copy here or coinstall the standalone distribution with Unified.
+The host retains active-task, permission, handoff and cleanup policy; this handoff
+does not extract the whole resource lifecycle domain. Do not restore an author copy
+here or coinstall the standalone distribution with Unified.
 
 [microsoft/amplifier-publishing](https://github.com/microsoft/amplifier-publishing)
 owns the static publishing package, private-service mechanism and their direct
@@ -93,7 +102,18 @@ Unified consumes the explicitly selected published wheel through the generated
 `scheduling-delivery/` snapshot and [`scheduling.source.json`](scheduling.source.json).
 Author changes and component publication do not change that app default. The app
 remains the sole installed distribution owner; this is artifact assembly, not a
-separately updatable pip dependency. Do not restore a second author copy here.
+separately updatable pip dependency. Forward app updates and installation repair
+preserve newer scheduling state. Do not restore a second author copy here.
+
+[amplifier-shell-sdk](https://github.com/bkrabach/amplifier-shell-sdk) owns the
+public JavaScript API, types, direct package tests and controls example. Unified
+selects the original public tarball and qualification receipt, preserving the
+`packages/shell-sdk` and `examples/shell-controls` compatibility paths as generated
+delivery inputs verified offline without requiring Node or npm at install time.
+Unified retains host/browser integration, authority and trusted-component policy;
+client source locks select the same three SDK build inputs with no lock bypass or
+second SDK author. Component publication and app adoption remain separate; see
+[SDK delivery](../docs/shell/sdk-delivery.md).
 
 ## Select an Amplifier Reach caller
 
@@ -166,10 +186,11 @@ installed owner and carries the original license and provenance under
 `amplifier_web/component_delivery/`; do not coinstall the standalone distribution.
 The old Unified Publishing publication workflow is retired.
 
-This handoff preserves store formats, immutable release identities, receipts,
-pins, opted-in retention and unknown-outcome recovery. It does not move user data,
-activate expiry, restart listeners or replay work. Host authorization, serving
-policy and remote-target integration stay in Unified. Package publication
+This handoff preserves the existing public Python API, store formats, immutable
+release identities, receipts, pins, opted-in retention, reader settlement,
+expired-body history and unknown-outcome recovery. It does not move user data,
+activate expiry, restart listeners or replay work. Task scope, host authorization,
+serving policy and remote-target integration stay in Unified. Package publication
 controls GitHub artifacts; it does not add GitHub release automation to the
 Publisher domain.
 
@@ -192,9 +213,10 @@ The generated `recall-delivery/` and `recall.source.json` travel together. Quali
 the packaged, editable and source-archive builds before the normal Unified
 release; component publication alone does not change the app's selected code.
 Unified remains the sole installed owner. Historical monorepo receipts remain
-valid for explicit selection and ordinary app rollback, without migrating or
-deleting durable notes, versions, settings, command receipts or suppression
-records. This handoff does not replace Foundation's separate optional Recall API.
+valid for explicit selection, forward app updates, installation repair and
+ordinary app rollback, without migrating or deleting durable notes, versions,
+settings, command receipts or suppression records. This handoff does not replace
+native history or Foundation's separate optional Recall API.
 
 ## Select an Outputs artifact
 
@@ -266,8 +288,9 @@ offline, without their author checkouts. Unified remains the sole installed owne
 and carries each original provenance record and license under
 `amplifier_web/component_delivery/`. Historical receipts and releases retain their
 original source identities. No worktree files, ownership records, transfer
-journals or active work are moved or migrated; ordinary app rollback restores
-code while preserving newer caller-owned state.
+journals or active work are moved or migrated; forward app updates, installation
+repair and ordinary app rollback restore code while preserving retained receipts
+and newer caller-owned state.
 
 ## Select an Operations artifact
 
@@ -297,8 +320,9 @@ owner and includes the original provenance and license under
 standalone distribution with Unified.
 
 This selection preserves operation receipts, retry identities and delivery
-cursors. Ordinary app rollback restores code while preserving newer caller-owned
-state; it never authorizes replay of effects.
+cursors. Forward app updates, installation repair and ordinary app rollback
+restore code while preserving newer caller-owned state; they never authorize
+replay of effects.
 
 ## Select a Status artifact
 
