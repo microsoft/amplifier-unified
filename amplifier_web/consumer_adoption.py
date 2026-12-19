@@ -148,10 +148,8 @@ def _snapshot(home, *, locations, database_reader=None, file_reader=None, lease_
             held = _configuration_owner(row)
             if ((held and not blocked_configuration_refresh(row)
                  and ((row.get("pendingConfiguration") or {}).get("phase") not in {"error", "ready"}
-                           or (row.get("ownership") or {}).get("status") == "blocked" and row.get("configurationBusy")
                            or row["id"] not in stopped_pauses and configuration_work(row)))
-                    or any(item.get("phase") in {"pending", "unknown"} for item in row.get("worktreeHandoffs", []))
-                    or any(item.get("status") == "pending" for item in row.get("approvals", []))):
+                    or any(item.get("phase") in {"pending", "unknown"} for item in row.get("worktreeHandoffs", []))):
                 work = configuration_work(row)
                 reason = (work["label"] if work else "Configuration is busy" if row.get("configurationBusy")
                           else "Configuration operation has not settled" if "pendingConfiguration" in row

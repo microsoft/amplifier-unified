@@ -94,6 +94,39 @@ def test_blocked_cli_freshness_is_a_saved_hold_not_an_operation_or_an_ownership_
     assert session == expected
 
 
+@pytest.mark.parametrize('approval_status', ['allow', 'deny', 'expired', 'revoked'])
+@pytest.mark.parametrize('handoff_phase', ['applied', 'reconciled', 'rejected'])
+@pytest.mark.parametrize('file_access_pending', [False, True])
+def test_blocked_cli_refresh_clears_only_freshness_and_preserves_settled_history(
+        approval_status, handoff_phase, file_access_pending):
+    from amplifier_web.service import AppService
+    from amplifier_web.update_blockers import blocked_configuration_refresh
+
+    service, session = blocked_refresh_service()
+    session.update(fileAccessPending=file_access_pending,
+        approvals=[{'id': 'retained-approval', 'status': approval_status}],
+        worktreeHandoffs=[{'id': 'retained-handoff', 'phase': handoff_phase}])
+    before = copy.deepcopy(session)
+    assert blocked_configuration_refresh(session)
+    assert AppService._claim_configuration_refresh(service, session) is None
+    expected = {**before, 'configurationPending': False}
+    expected.pop('fileAccessPending')
+    expected.pop('configurationRefresh')
+    assert session == expected
+    assert AppService._claim_configuration_refresh(service, session) is None
+    assert session == expected
+
+
+@pytest.mark.parametrize('phase', ['ready', 'cancelled', 'queued', 'applying', 'error', 'running', 'unknown', '', None])
+def test_only_ready_and_cancelled_configuration_operations_are_settled(phase):
+    from amplifier_web.update_blockers import _configuration_owner
+
+    session = {'pendingConfiguration': {'phase': phase}}
+    assert _configuration_owner(session) == (phase not in {'ready', 'cancelled'})
+    session['configurationOperationFence'] = 'retained-operation'
+    assert _configuration_owner(session), 'A terminal display phase cannot override a retained fence'
+
+
 def unavailable_runtime():
     raise OSError('Unobservable runtime')
 
@@ -106,17 +139,23 @@ def unavailable_runtime():
     ('session', {'status': 'idle'}),
     ('session', {'status': 'working'}),
     ('session', {'approvals': [{'status': 'pending'}]}),
+    *[('session', {'approvals': value}) for value in
+      ([{'status': 'unknown'}], [{'status': 'future-status'}], [{}], [None], ['pending'], [{'status': []}], None, {})],
     ('session', {'worktreeHandoffs': [{'phase': 'pending'}]}),
     ('session', {'worktreeHandoffs': [{'phase': 'unknown'}]}),
+    *[('session', {'worktreeHandoffs': value}) for value in
+      ([{'phase': 'future-phase'}], [{}], [None], ['pending'], [{'phase': []}], None, {})],
     ('session', {'execution': {'turns': [{'phase': 'running'}]}}),
     ('session', {'workers': [{'status': 'working'}]}),
+    ('session', {'workers': [{'status': 'pausing'}]}),
+    ('session', {'workers': [{'status': 'resuming'}]}),
+    ('session', {'collaborationGeneration': {'terminal': False}}),
     ('session', {'workers': [{'status': 'idle', 'persistent': True}]}),
     ('runtime', {'workers': {'blocked-cli-chat': {'process': SimpleNamespace(returncode=None)}}}),
     ('runtime', {'workers': {'blocked-cli-chat': {'process': SimpleNamespace(returncode=0)}}}),
     ('runtime', {'_preparations': {'blocked-cli-chat': {}}}),
     ('session', {'configurationRefresh': {'phase': 'applying'}}),
     ('session', {'configurationRefresh': {'phase': 'error'}}),
-    ('session', {'fileAccessPending': True}),
     ('session', {'executionSuspension': {'state': 'paused'}}),
     ('runtime', {'has_input_admission': lambda sid: True}),
     ('management', {'pending_config_tasks': {'blocked-cli-chat': SimpleNamespace(done=lambda: False)}}),
@@ -131,9 +170,13 @@ def unavailable_runtime():
 ])
 def test_blocked_cli_refresh_never_settles_active_or_unobserved_work(target, changes):
     from amplifier_web.service import AppService
+    from amplifier_web.update_blockers import blocked_configuration_refresh
+
     service, session = blocked_refresh_service()
     (session if target == 'session' else vars(getattr(service, target))).update(copy.deepcopy(changes))
     before = copy.deepcopy(session)
+    if target == 'session':
+        assert not blocked_configuration_refresh(session)
     assert AppService._claim_configuration_refresh(service, session) is None
     assert session == before
 

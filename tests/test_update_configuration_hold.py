@@ -253,7 +253,9 @@ async def test_settled_held_refresh_only_clears_freshness_and_is_idempotent(held
     assert session == expected and path.read_bytes() == payload
 
 
-async def test_blocked_stopped_chat_retires_only_freshness_without_touching_unreadable_history(held, monkeypatch):
+@pytest.mark.parametrize('file_access_pending', [False, True])
+async def test_blocked_stopped_chat_retires_only_freshness_without_touching_unreadable_history(
+        held, monkeypatch, file_access_pending):
     from unittest.mock import AsyncMock
 
     from amplifier_web.automatic_history import merge_web_history
@@ -266,9 +268,19 @@ async def test_blocked_stopped_chat_retires_only_freshness_without_touching_unre
     session.update(status='stopped', configurationBusy=False, configurationPending=True,
         configurationPendingRevision=47, configurationRefresh={'phase': 'pending', 'revision': 47},
         ownership={'source': 'Amplifier CLI', 'status': 'blocked', 'supportsTakeover': True},
-        historyManaged=False, approvals=[], worktreeHandoffs=[],
+        historyManaged=False, fileAccessPending=file_access_pending,
+        approvals=[{'id': 'old-expired', 'status': 'expired'}, {'id': 'old-resolved', 'status': 'allow'}],
         messages=[{'id': 'saved-web-input', 'role': 'user', 'text': 'Original web message',
                    'inputId': 'original-input', 'nativeIndex': 0, 'nativeMessageId': 'original-native-id'}])
+    session.update(workingDirectory=session['workspace'], executionRevision=2)
+    receipt = {'id': '11111111-1111-4111-8111-111111111111', 'sessionId': sid,
+               'phase': 'applied', 'revision': 1, 'createdAt': 1, 'executionRevision': 1,
+               'historyHome': session['workspace'], 'source': str(app.data_dir / 'old-checkout'),
+               'target': session['workspace']}
+    app.worktrees.save(receipt)
+    app.worktrees.sync()
+    receipt_path = app.worktrees.receipt_dir / (receipt['id'] + '.json')
+    receipt_bytes = receipt_path.read_bytes()
     incoming = [{'id': 'rewritten-id', 'nativeIndex': 1, 'nativeInputId': 'original-input',
                  'role': 'user', 'text': 'Expanded native message'}]
     native = sessions_dir(session['workspace']) / sid / 'transcript.jsonl'
@@ -286,8 +298,10 @@ async def test_blocked_stopped_chat_retires_only_freshness_without_touching_unre
     await app.refresh_configuration(sid)
     expected = {**before, 'configurationPending': False}
     expected.pop('configurationRefresh')
+    expected.pop('fileAccessPending')
     assert session == expected
     assert native.read_bytes() == native_bytes and path.read_bytes() == payload
+    assert receipt_path.read_bytes() == receipt_bytes
     stop.assert_not_awaited()
     # Persisted recovery must not depend on repairing the failed merge.
     app._save_changes(sessions={sid})
@@ -299,11 +313,47 @@ async def test_blocked_stopped_chat_retires_only_freshness_without_touching_unre
         assert current['configurationPending'] is False and current['configurationPendingRevision'] == 47
         assert current['ownership'] == before['ownership'] and current['messages'] == before['messages']
         assert current['status'] == 'stopped' and not current.get('configurationBusy')
+        assert current['approvals'] == before['approvals'] and current['worktreeHandoffs'] == before['worktreeHandoffs']
+        assert 'fileAccessPending' not in current
         assert native.read_bytes() == native_bytes
+        assert receipt_path.read_bytes() == receipt_bytes
         with pytest.raises(ValueError, match='saved conversation was rewritten'):
             merge_web_history(current, incoming)
     finally:
         await reopened.close()
+
+
+@pytest.mark.parametrize('changes', [
+    {'workers': [{'id': 'pausing-worker', 'status': 'pausing'}]},
+    {'workers': [{'id': 'resuming-worker', 'status': 'resuming'}]},
+    {'collaborationGeneration': {'id': 'live-generation', 'terminal': False}},
+    {'approvals': [{'id': 'pending-approval', 'status': 'pending'}]},
+    {'approvals': [{'id': 'unknown-approval', 'status': 'unknown'}]},
+    {'worktreeHandoffs': [{'id': 'pending-handoff', 'phase': 'pending'}]},
+    {'worktreeHandoffs': [{'id': 'unknown-handoff', 'phase': 'unknown'}]},
+], ids=['pausing-worker', 'resuming-worker', 'nonterminal-generation',
+        'pending-approval', 'unknown-approval', 'pending-handoff', 'unknown-handoff'])
+async def test_blocked_chat_live_refresh_keeps_active_work_and_unresolved_receipts(held, monkeypatch, changes):
+    from unittest.mock import AsyncMock
+
+    from amplifier_web.update_blockers import blocked_configuration_refresh
+
+    app, sid, path, payload = held
+    session = app._session(sid)
+    session.pop('pendingConfiguration')
+    session.pop('configurationOperationFence', None)
+    session.update({'status': 'stopped', 'configurationBusy': False, 'configurationPending': True,
+        'configurationPendingRevision': 47, 'configurationRefresh': {'phase': 'pending', 'revision': 47},
+        'fileAccessPending': True, 'historyManaged': False, 'ownership': {'status': 'blocked'},
+        'approvals': [], 'worktreeHandoffs': [], **changes})
+    before = copy.deepcopy(session)
+    stop = AsyncMock(side_effect=AssertionError('No runtime retirement'))
+    monkeypatch.setattr(app.runtime, 'stop', stop)
+    monkeypatch.setattr(app.management, 'apply_queued', AsyncMock(side_effect=AssertionError('No settings operation')))
+    assert not blocked_configuration_refresh(session)
+    await app.refresh_configuration(sid)
+    assert session == before and path.read_bytes() == payload
+    stop.assert_not_awaited()
 
 
 @pytest.mark.parametrize('guard', ['settings-task', 'cancelling-task', 'management-lock', 'runtime', 'other-runtime',

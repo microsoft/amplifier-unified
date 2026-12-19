@@ -6841,6 +6841,7 @@ class AppService:
             except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
                 return  # Missing task/runtime evidence cannot settle freshness.
             session['configurationPending'] = False
+            session.pop('fileAccessPending', None)
             session.pop('configurationRefresh', None)
             return
         if session.get('ownership', {}).get('status') in {'yielding', 'yielded', 'yield-failed', 'taking-over'}:return
