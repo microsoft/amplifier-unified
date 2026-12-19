@@ -837,9 +837,16 @@ class EventLogView:
         """Only canonical association/lifecycle inputs, never draft or progress."""
         result = {key: session[key] for key in ('id', 'workspace', 'nativeProject', 'nativeIdentity',
                   'runtimeSessionId', 'status') if key in session}
-        if 'execution' in session:
+        from .cold_display import ColdRecord, MARKER
+        has_execution = (
+            dict.__contains__(session, 'execution')
+            or getattr(session, '_working_execution', None) is not None
+            or (isinstance(session, ColdRecord) and 'execution' in dict.get(session, MARKER, {}))
+        )
+        if has_execution:
             from .session_projection import ACCOUNTING_FIELDS
-            tree = session['execution']
+            from .execution_working_set import readonly as readonly_execution
+            tree = readonly_execution(session)
             fields = ACCOUNTING_FIELDS | {'_canonicalId', 'toolCallId', 'canonicalHistory',
                 'nativeHistory', 'liveObservation', 'label', 'runId', 'routing', 'parentProvider'}
             # Canonical payloads and derived summaries are rebuilt from events.
@@ -1372,7 +1379,8 @@ class EventLogView:
                 if self.projection_input(session) != previous:
                     count(self.service, 'events.projection.superseded')
                     return  # A newer live update won; retry from it next tick.
-                if tree is not None and session.get('execution') != tree:
+                from .execution_working_set import readonly as readonly_execution
+                if tree is not None and readonly_execution(session) != tree:
                     session['execution'] = tree
                     # Only this chat's execution changed. A global publication
                     # also serializes unrelated state and invalidates the native
@@ -1418,11 +1426,12 @@ class EventLogView:
             # Keep their display status, without claiming a current receipt.
             return self._set_work_status(session, 'ready')
         self._work_generation += 1
-        execution = session.get('execution') or {}
+        from .execution_working_set import counts as execution_counts
+        node_count, turn_count = execution_counts(session)
         receipt = {'hostInstanceId': getattr(self.service, 'instance_id', None),
                    'sessionId': session['id'], 'generation': self._work_generation,
-                   'sourceCount': len(revisions), 'nodeCount': len(execution.get('nodes', ())),
-                   'turnCount': len(execution.get('turns', ()))}
+                   'sourceCount': len(revisions), 'nodeCount': node_count,
+                   'turnCount': turn_count}
         return self._set_work_status(session, 'ready', receipt=receipt)
 
     def _notify_work(self, identity):

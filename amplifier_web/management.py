@@ -849,6 +849,7 @@ class Management:
         from .configuration_recovery import terminal_no_effect
         operation = record['id']
         task = self.pending_config_tasks.get(session['id'])
+        from .execution_working_set import has_running_turn
         if (record['state']['phase'] != 'error'
                 or record['state']['effect'] == 'none' and not record['state'].get('recoveryRequired')
                     and not record.get('recoveryNoInputBinding')
@@ -856,7 +857,7 @@ class Management:
                 or self.lock.locked() or task is not None and not task.done()
                 or not self.configuration_idle({**session, 'pendingConfiguration': {}, 'configurationBusy': False})
                 or any(row.get('phase') in {'pending', 'unknown'} for row in session.get('worktreeHandoffs', []))
-                or any(row.get('phase') == 'running' for row in session.get('execution', {}).get('turns', []))):
+                or has_running_turn(session)):
             return record
         try:
             with self.service.runtime.stopped_boundary(session):

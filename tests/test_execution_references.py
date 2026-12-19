@@ -297,6 +297,7 @@ def test_staged_entry_cannot_be_promoted_for_an_invalidated_owner(db, change):
 
 @pytest.mark.parametrize('failure', ['pointer', 'preexisting-corrupt-file'])
 async def test_failed_owner_pointer_commit_preserves_previous_reference_and_retry(tmp_path, monkeypatch, failure):
+    monkeypatch.setenv('AMPLIFIER_EXECUTION_STORE', 'json')
     from amplifier_web.service import AppService
     from amplifier_web.storage_migration import close_maintenance
     from amplifier_web import state_records
@@ -583,6 +584,7 @@ def test_original_content_custom_types_keep_projection_hooks_without_reducers(db
 
 
 async def test_scalar_shortcut_preserves_changed_worker_and_task_view_and_restart(tmp_path, monkeypatch):
+    monkeypatch.setenv('AMPLIFIER_EXECUTION_STORE', 'json')
     from amplifier_web.service import AppService
     from amplifier_web.storage_migration import close_maintenance
     from amplifier_web import state_records, session_projection

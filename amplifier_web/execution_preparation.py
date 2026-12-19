@@ -5,6 +5,7 @@ another source. Custom reducers are rejected before invocation. JSON and its
 content hash remain the existing storage format and authority.
 """
 from collections import OrderedDict
+import copy
 from dataclasses import dataclass, replace
 import hashlib
 import json
@@ -30,6 +31,22 @@ class ReferenceEntry:
     retired_digest: bytes | None = None
     projection: tuple | None = None
     input_charge: int = 0
+
+
+@dataclass(frozen=True)
+class SqliteExecutionEntry:
+    owner: tuple
+    input_digest: bytes | None
+    reference: dict
+    generation: int
+    lossless: bool = False
+    charge: int = 256
+
+
+@dataclass(frozen=True)
+class PendingSqliteExecution:
+    sqlite_entry: SqliteExecutionEntry
+    raw_tree_id: int
 
 
 class _BoundedBytes(io.BytesIO):
@@ -399,20 +416,125 @@ class ExecutionPreparation:
         encoded = b'{' + b','.join(fields) + b'}'
         return Prepared(encoded, hashlib.sha256(encoded).hexdigest(), len(encoded)), signature
 
-    def stored(self, db, session, tree, pending):
+    def _stored_sqlite(self, db, session, tree, pending):
+        """Persist a large or v3-backed plain-dict execution tree into SQLite execution_rows."""
+        from . import execution_store
+        from .cold_display import ColdRecord
+        from .session_projection import stored_execution
+
+        identity = session['id']
+        owner = (id(session), session.get('runtimeSessionId'), session.get('workspace'))
+        eligible_owner = all(type(value) in (str, type(None)) for value in owner[1:])
+        raw_prev = self.references.get(identity) if eligible_owner else None
+        prev_sqlite = raw_prev if isinstance(raw_prev, SqliteExecutionEntry) and raw_prev.owner == owner else None
+        exposed = getattr(session, '_exposed_v3_ref', None)
+        existing_v3 = (
+            prev_sqlite.reference
+            if prev_sqlite is not None
+            else (
+                exposed
+                if execution_store.is_sqlite_reference(exposed) and exposed.get('$sqliteExecution') == identity
+                else None
+            )
+        )
+
+        is_plain = type(tree) is dict and all(type(key) is str for key in tree)
+        large = existing_v3 is not None or (
+            is_plain
+            and (
+                (type(tree.get('retiredUsageNodes')) is list and len(tree['retiredUsageNodes']) >= self.CHUNK)
+                or (type(tree.get('nodes')) is list and len(tree['nodes']) >= self.CHUNK)
+            )
+        )
+        if not large:
+            value = stored_execution(tree)
+            if (
+                len(value.get('retiredUsageNodes', ())) < self.CHUNK
+                and len(value.get('nodes', ())) < self.CHUNK
+            ):
+                if execution_store.has_any_rows(db):
+                    execution_store.delete_session(db, identity)
+                pending[identity] = None
+                return value, None
+        else:
+            value = None
+
+        witnessed = _input_digest(tree) if is_plain else None
+        digest = witnessed[0] if witnessed is not None else None
+        if (
+            digest is not None
+            and prev_sqlite is not None
+            and prev_sqlite.input_digest == digest
+            and execution_store.verify_live_reference(
+                db, prev_sqlite.reference, owner=(identity,), expected_generation=prev_sqlite.generation
+            )
+            is not None
+        ):
+            pending[identity] = PendingSqliteExecution(prev_sqlite, id(tree))
+            return None, copy.deepcopy(prev_sqlite.reference)
+
+        if value is None:
+            value = stored_execution(tree)
+
+        lossless = (
+            is_plain
+            and isinstance(session, ColdRecord)
+            and not session.get('historyManaged')
+            and len(tree.get('nodes', ())) == len(value.get('nodes', ()))
+            and len(tree.get('turns', ())) == len(value.get('turns', ()))
+            and not any(
+                isinstance(row, dict) and (row.get('canonicalHistory') or row.get('nativeHistory'))
+                for row in tree.get('nodes', ())
+            )
+            and tree == value
+        )
+
+        if not db.in_transaction:
+            db.execute('BEGIN')
+        db.execute('SAVEPOINT v3_persist')
+        try:
+            reference = execution_store.sync_tree(db, (identity,), value, existing_ref=existing_v3)
+            generation = execution_store.current_generation(db, reference, owner=(identity,))
+            db.execute('RELEASE SAVEPOINT v3_persist')
+        except ValueError:
+            db.execute('ROLLBACK TO SAVEPOINT v3_persist')
+            db.execute('RELEASE SAVEPOINT v3_persist')
+            return self.stored(db, session, tree, pending, use_sqlite=False)
+        except BaseException:
+            db.execute('ROLLBACK TO SAVEPOINT v3_persist')
+            db.execute('RELEASE SAVEPOINT v3_persist')
+            raise
+
+        if eligible_owner:
+            entry = SqliteExecutionEntry(
+                owner=owner,
+                input_digest=digest,
+                reference=copy.deepcopy(reference),
+                generation=generation,
+                lossless=lossless,
+            )
+            pending[identity] = PendingSqliteExecution(entry, id(tree))
+        else:
+            pending[identity] = None
+        return None, reference
+
+    def stored(self, db, session, tree, pending, *, use_sqlite=False):
         """Prepare or reuse the existing committed execution projection.
 
         Every use witnesses original content before any conversion. Only a
         matching owner, successful pointer commit and verified resource allow
         skipping conversion. Changed input follows the canonical projection.
         """
+        if use_sqlite:
+            return self._stored_sqlite(db, session, tree, pending)
         from .cold_display import execution_reference
         from .session_projection import _stored_execution_fields, _stored_nodes
         from . import resource_files
         identity = session['id']
         owner = (id(session), session.get('runtimeSessionId'), session.get('workspace'))
-        previous = (self.references.get(identity)
-                    if all(type(value) in (str, type(None)) for value in owner[1:]) else None)
+        raw_previous = (self.references.get(identity)
+                        if all(type(value) in (str, type(None)) for value in owner[1:]) else None)
+        previous = raw_previous if isinstance(raw_previous, ReferenceEntry) else None
         # A small ordinary tree cannot produce a resource-sized accounting
         # projection. Do not add a content pass there. Witness before projection
         # otherwise: custom projection hooks may mutate their own source.
@@ -477,7 +599,8 @@ class ExecutionPreparation:
         identity = session['id']
         owner = (id(session), session.get('runtimeSessionId'), session.get('workspace'))
         eligible = all(type(value) in (str, type(None)) for value in owner[1:])
-        previous = self.references.get(identity) if eligible else None
+        raw_previous = self.references.get(identity) if eligible else None
+        previous = raw_previous if isinstance(raw_previous, ReferenceEntry) else None
         if previous is not None and previous.owner != owner:
             previous = None
         prepared, signature = self._prepare(identity, tree,
@@ -513,7 +636,7 @@ class ExecutionPreparation:
 
     def committed(self, pending, owners, deleted=()):
         """Failed transactions never promote or replace reference evidence."""
-        from .cold_display import MARKER
+        from .cold_display import ColdRecord, MARKER, exclusively_owned
         from .execution_working_set import PendingExecution
         def current(identity, entry):
             owner = owners.get(identity)
@@ -532,6 +655,26 @@ class ExecutionPreparation:
                 owner = owners.get(identity)
                 if identity not in deleted and owner is not None:
                     entry.committed(owner)
+            elif isinstance(entry, PendingSqliteExecution):
+                sqlite_entry = entry.sqlite_entry
+                if current(identity, sqlite_entry):
+                    owner = owners.get(identity)
+                    if (
+                        sqlite_entry.lossless
+                        and isinstance(owner, ColdRecord)
+                        and id(dict.get(owner, 'execution')) == entry.raw_tree_id
+                        and exclusively_owned(owner, 'execution')
+                    ):
+                        # Promote exclusively owned lossless executions to cold v3 so
+                        # subsequent turns attach WorkingExecution and write O(changed rows).
+                        dict.setdefault(owner, MARKER, {})['execution'] = copy.deepcopy(sqlite_entry.reference)
+                        dict.pop(owner, 'execution', None)
+                        if hasattr(owner, '_exposed_v3_ref'):
+                            del owner._exposed_v3_ref
+                        if hasattr(owner, '_sqlite_generation'):
+                            del owner._sqlite_generation
+                    else:
+                        self.references[identity] = sqlite_entry
             elif entry is not None and current(identity, entry):
                 self.references[identity] = entry
 
