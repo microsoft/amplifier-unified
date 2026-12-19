@@ -49,14 +49,22 @@ class DirectoryAttention:
         changed = []
         from .attention import make_item
         if correct_approvals:
-            for owner, slot, key, value, title in directory.db.execute(sql + '''
-                    SELECT owner,slot,key,value,title FROM visible_notices
-                    WHERE key GLOB 'approval:*'
-                    AND json_extract(value,'$.title') IS NOT 'Approval requested · ' || title''', params):
-                item = self.decode(value)
-                current = make_item({}, key, 'Approval requested · ' + title,
-                                    'chats', 'chats', item['detail'])
-                changed.append([owner, slot, current['fingerprint']])
+            has_approvals = (
+                any(isinstance(row[2], str) and row[2].startswith('approval:')
+                    for row in getattr(directory, '_live_notices', ()))
+                or directory.db.execute(
+                    "SELECT 1 FROM history_directory_notices WHERE key GLOB 'approval:*' LIMIT 1"
+                ).fetchone() is not None
+            )
+            if has_approvals:
+                for owner, slot, key, value, title in directory.db.execute(sql + '''
+                        SELECT owner,slot,key,value,title FROM visible_notices
+                        WHERE key GLOB 'approval:*'
+                        AND json_extract(value,'$.title') IS NOT 'Approval requested · ' || title''', params):
+                    item = self.decode(value)
+                    current = make_item({}, key, 'Approval requested · ' + title,
+                                        'chats', 'chats', item['detail'])
+                    changed.append([owner, slot, current['fingerprint']])
         # Keep exact review facts scalar and materialize their joins once per
         # SELECT. Older SQLite planners otherwise flatten this through the
         # directory UNION and scan every retained receipt for each notice.

@@ -587,6 +587,89 @@ class TranscriptWindows:
                 self.initial.popitem(last=False)
             self._notify(session_id)
 
+    @staticmethod
+    def _continuation_status(stamp, previous_native):
+        return (
+            'current' if stamp is not None and stamp == previous_native
+            else 'available' if stamp is not None
+            else 'unknown'
+        )
+
+    def _is_legacy_peer_page(self, session, *, managed, has_cold):
+        if managed or has_cold:
+            return False
+        inline = dict.get(session, 'messages', ())
+        return bool(
+            INITIAL_MESSAGES < len(inline) <= 100
+            and self._committed_messages(session) is None
+            and self._peer_wanted(inline[-INITIAL_MESSAGES:])
+        )
+
+    def _inline_entry_current(self, entry, session, *, source, stamp, previous_native, managed, has_cold):
+        if not entry or entry.get('status') != 'ready':
+            return False
+        if entry.get('source') != source or entry.get('stamp') != stamp:
+            return False
+        if managed:
+            return entry.get('key') in self.pages
+        if has_cold or self._is_legacy_peer_page(session, managed=False, has_cold=False):
+            return False
+        continuation = {'status': self._continuation_status(stamp, previous_native)}
+        return (
+            entry.get('key') is None
+            and not entry.get('inlinePeerPage')
+            and entry.get('continuation') == continuation
+        )
+
+    async def is_current_for_refresh(self, session):
+        """Fast lock-free check used by background catalog polls before acquiring load/service locks.
+
+        Cold-resource sessions are intentionally excluded so ``_load()`` always validates
+        their indexed ``state_resources`` record via ``_cold_source()`` / ``detach()``.
+        """
+        if self.closed or not isinstance(session, dict):
+            return False
+        session_id = session.get('id')
+        entry = self.initial.get(session_id)
+        if not entry or entry.get('status') != 'ready':
+            return False
+        source = _source(session)
+        managed = session.get('historyManaged') is True
+        previous_native = session.get('nativeRevision')
+        has_cold = bool(dict.get(session, '_coldFields', {}).get('messages')
+                        and not dict.__contains__(session, 'messages'))
+        if not managed and has_cold:
+            return False
+        if not self._inline_entry_current(
+            entry, session, source=source, stamp=entry.get('stamp'),
+            previous_native=previous_native, managed=managed, has_cold=has_cold,
+        ):
+            return False
+        from .automatic_history import revision
+        stamp = await asyncio.to_thread(revision, source) if source.get('nativeProject') else None
+        if self.closed:
+            return True
+        # Re-verify that neither the entry nor the session's identity/cold state changed during the await.
+        current_entry = self.initial.get(session_id)
+        if current_entry is not entry:
+            return False
+        by_id = (self.service.projections.sessions(self.service.state).by_id
+                 if hasattr(self.service, 'projections') else None)
+        current_session = by_id.get(session_id) if by_id is not None else None
+        if current_session is not session or _source(current_session) != source:
+            return False
+        cur_managed = current_session.get('historyManaged') is True
+        cur_has_cold = bool(dict.get(current_session, '_coldFields', {}).get('messages')
+                            and not dict.__contains__(current_session, 'messages'))
+        if cur_managed != managed or cur_has_cold != has_cold:
+            return False
+        if not managed and current_session.get('nativeRevision') != previous_native:
+            return False
+        return self._inline_entry_current(
+            current_entry, current_session, source=source, stamp=stamp,
+            previous_native=previous_native, managed=cur_managed, has_cold=cur_has_cold,
+        )
+
     async def _load(self, session_id, *, only_if_changed=False):
         # Existing AutomaticHistory per-session lock coalesces initial readers.
         from .automatic_history import revision
@@ -596,10 +679,7 @@ class TranscriptWindows:
             managed = session.get('historyManaged') is True
             previous_native = session.get('nativeRevision')
             cold = self._cold_source(session) if not managed else None
-            inline = dict.get(session, 'messages', ())
-            legacy_peer_page = (not managed and cold is None and INITIAL_MESSAGES < len(inline) <= 100
-                                and self._committed_messages(session) is None
-                                and self._peer_wanted(inline[-INITIAL_MESSAGES:]))
+            legacy_peer_page = self._is_legacy_peer_page(session, managed=managed, has_cold=cold is not None)
             saved_source = [cold.identity if cold is not None else None, self._fence(session_id)]
         stamp = await asyncio.to_thread(revision, source) if source.get('nativeProject') else None
         if self.closed:
@@ -610,6 +690,16 @@ class TranscriptWindows:
                 and (managed or entry.get('savedSource') == saved_source)):
             return
         if not managed:
+            continuation = {'status': self._continuation_status(stamp, previous_native)}
+            if (only_if_changed and cold is None and not legacy_peer_page
+                    and entry and entry.get('status') == 'ready'
+                    and entry.get('stamp') == stamp and entry.get('source') == source
+                    and entry.get('continuation') == continuation
+                    and entry.get('key') is None and not entry.get('inlinePeerPage')):
+                # Active inline web chat: fence bumps do not alter continuation status
+                # or require evicting detail_bodies / firing shell.notify().
+                entry['savedSource'] = saved_source
+                return
             page = await self.read(session_id, limit=INITIAL_MESSAGES) if cold is not None or legacy_peer_page else None
             if self.closed:
                 return
@@ -617,8 +707,7 @@ class TranscriptWindows:
                 'source': source, 'savedSource': saved_source,
                 'inlinePeerPage': bool(legacy_peer_page),
                 **({'key': (session_id, page['windowKey'])} if page else {}),
-                'continuation': {'status': 'current' if stamp is not None and stamp == previous_native else
-                                 'available' if stamp is not None else 'unknown'}}
+                'continuation': continuation}
             while len(self.initial) > MAX_PAGES:
                 self.initial.popitem(last=False)
             self._notify(session_id)
