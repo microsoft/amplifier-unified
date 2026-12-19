@@ -6,11 +6,11 @@ and subprocess spawn: CPython imports a handful of bootstrap stdlib modules
 ``.pyc`` files anywhere inside a stripped-bytecode sealed payload.
 
 ``_amplifier_no_bytecode.pth`` is defense-in-depth at site-packages root: even
-if an older or external launcher invokes a sealed bundle's Python without ``-B``
-or ``PYTHONDONTWRITEBYTECODE=1`` (including under ``-I``, which ignores
-``PYTHON*`` env vars and skips ``sitecustomize.py``), the hook sets
-``sys.dont_write_bytecode = True`` before any application or third-party module
-imports from ``site-packages``.
+if an older or external launcher — or a ``--system-site-packages`` virtualenv
+created from a sealed bundle — invokes the bundle's Python without ``-B`` or
+``PYTHONDONTWRITEBYTECODE=1`` (including under ``-I``), the hook checks
+``sys.base_prefix`` and sets ``sys.dont_write_bytecode = True`` before any
+application, third-party, or post-site stdlib module compiles bytecode.
 """
 from __future__ import annotations
 
@@ -43,8 +43,17 @@ def _clean_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
 
 
-def _create_venv(path: Path) -> tuple[Path, Path]:
-    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(path)], check=True)
+def _create_venv(
+    path: Path,
+    *,
+    base_python: Path | str = sys.executable,
+    system_site_packages: bool = False,
+) -> tuple[Path, Path]:
+    args = [str(base_python), "-B", "-m", "venv", "--without-pip"]
+    if system_site_packages:
+        args.append("--system-site-packages")
+    args.append(str(path))
+    subprocess.run(args, check=True, env=_clean_env())
     site_packages = (
         path / "Lib" / "site-packages"
         if os.name == "nt"
@@ -55,10 +64,12 @@ def _create_venv(path: Path) -> tuple[Path, Path]:
 
 
 def _copy_stdlib(src_stdlib: Path, dst_stdlib: Path) -> None:
-    def _ignore(_directory: str, names: list[str]) -> list[str]:
-        return [name for name in names if name in _SKIP_STDLIB_DIRS]
-
-    shutil.copytree(src_stdlib, dst_stdlib, symlinks=True, ignore=_ignore)
+    shutil.copytree(
+        src_stdlib,
+        dst_stdlib,
+        symlinks=True,
+        ignore=lambda _d, names: [n for n in names if n in _SKIP_STDLIB_DIRS],
+    )
 
 
 def _create_standalone_python(prefix: Path) -> tuple[Path, Path]:
@@ -72,32 +83,35 @@ def _create_standalone_python(prefix: Path) -> tuple[Path, Path]:
         for entry in base.iterdir():
             if entry.is_file() and entry.suffix.lower() in {".exe", ".dll", ".cat"}:
                 shutil.copy2(entry, prefix / entry.name)
-        dlls = base / "DLLs"
-        if dlls.is_dir():
-            shutil.copytree(dlls, prefix / "DLLs")
+        if (base / "DLLs").is_dir():
+            shutil.copytree(base / "DLLs", prefix / "DLLs")
         _copy_stdlib(stdlib_src, prefix / "Lib")
         site_packages = prefix / "Lib" / "site-packages"
         site_packages.mkdir(parents=True, exist_ok=True)
         return prefix / "python.exe", site_packages
 
-    bin_dst = prefix / "bin"
+    bin_dst, lib_dst = prefix / "bin", prefix / "lib"
     bin_dst.mkdir()
+    lib_dst.mkdir()
     src_exe = Path(sys._base_executable)
-    for entry in (base / "bin").glob("python*"):
-        if entry.is_symlink() or entry.is_file():
-            shutil.copy2(entry, bin_dst / entry.name, follow_symlinks=False)
+    for src_dir, dst_dir, pattern in ((base / "bin", bin_dst, "python*"), (base / "lib", lib_dst, "libpython*")):
+        for entry in src_dir.glob(pattern):
+            if entry.is_symlink() or entry.is_file():
+                shutil.copy2(entry, dst_dir / entry.name, follow_symlinks=False)
     if not (bin_dst / src_exe.name).exists():
         shutil.copy2(src_exe, bin_dst / src_exe.name)
-
-    lib_dst = prefix / "lib"
-    lib_dst.mkdir()
-    for entry in (base / "lib").glob("libpython*"):
-        if entry.is_symlink() or entry.is_file():
-            shutil.copy2(entry, lib_dst / entry.name, follow_symlinks=False)
     _copy_stdlib(stdlib_src, lib_dst / ver)
     site_packages = lib_dst / ver / "site-packages"
     site_packages.mkdir(parents=True, exist_ok=True)
     return bin_dst / src_exe.name, site_packages
+
+
+def _prepare_sealed_payload(root: Path) -> tuple[Path, Path]:
+    python, site_packages = _create_standalone_python(root / "python")
+    (root / "bundle.json").write_text('{"schema_version": 1}\n', encoding="utf-8")
+    (site_packages / "_amplifier_no_bytecode.pth").write_bytes(PTH_SOURCE.read_bytes())
+    (site_packages / "probe_target.py").write_text("VALUE = 123\n", encoding="utf-8")
+    return python, site_packages
 
 
 def _add_synthetic_release_source(wheel_in: Path, wheel_out: Path, version: str, revision: str) -> None:
@@ -119,11 +133,9 @@ def _add_synthetic_release_source(wheel_in: Path, wheel_out: Path, version: str,
     with zipfile.ZipFile(wheel_in) as src, zipfile.ZipFile(wheel_out, "w", zipfile.ZIP_DEFLATED) as dst:
         record_name = next(name for name in src.namelist() if name.endswith(".dist-info/RECORD"))
         for info in src.infolist():
-            if info.filename in {record_name, stamp_rel}:
-                continue
-            dst.writestr(info, src.read(info.filename))
+            if info.filename not in {record_name, stamp_rel}:
+                dst.writestr(info, src.read(info.filename))
         dst.writestr(stamp_rel, stamp_bytes)
-
         rows = [
             row
             for row in csv.reader(io.StringIO(src.read(record_name).decode("utf-8")))
@@ -139,31 +151,22 @@ def _add_synthetic_release_source(wheel_in: Path, wheel_out: Path, version: str,
 def test_explicit_B_prevents_all_payload_bytecode_writes_including_stdlib(tmp_path: Path, flags: list[str]):
     """With -B, even a stripped-bytecode standalone payload stays 100% free of .pyc files."""
     payload = tmp_path / "payload"
-    python, site_packages = _create_standalone_python(payload / "python")
-    (payload / "bundle.json").write_text('{"schema_version": 1}\n', encoding="utf-8")
-    (site_packages / "_amplifier_no_bytecode.pth").write_bytes(PTH_SOURCE.read_bytes())
-    (site_packages / "probe_target.py").write_text("VALUE = 123\n", encoding="utf-8")
-
+    python, _ = _prepare_sealed_payload(payload)
     code = (
         "import sys; print(sys.dont_write_bytecode, sys.prefix == sys.base_prefix)"
         if "-S" in flags
         else "import sys, probe_target; print(sys.dont_write_bytecode, sys.prefix == sys.base_prefix, probe_target.VALUE)"
     )
     result = subprocess.run([str(python), *flags, "-c", code], capture_output=True, text=True, env=_clean_env(), check=True)
-    expected = "True True" if "-S" in flags else "True True 123"
-    assert result.stdout.strip() == expected
+    assert result.stdout.strip() == ("True True" if "-S" in flags else "True True 123")
     assert list(payload.rglob("*.pyc")) == []
 
 
 @pytest.mark.parametrize("flags", [[], ["-I"], ["-s"], ["-E"], ["-I", "-s"]])
 def test_sealed_bundle_pth_disables_site_packages_bytecode_without_env_or_B(tmp_path: Path, flags: list[str]):
-    """Inside a standalone sealed bundle (payload/python + payload/bundle.json), .pth prevents site-packages .pyc writes."""
+    """Inside a standalone sealed bundle, .pth prevents site-packages .pyc writes even under -I."""
     payload = tmp_path / "payload"
-    python, site_packages = _create_standalone_python(payload / "python")
-    (payload / "bundle.json").write_text('{"schema_version": 1}\n', encoding="utf-8")
-    (site_packages / "_amplifier_no_bytecode.pth").write_bytes(PTH_SOURCE.read_bytes())
-    (site_packages / "probe_target.py").write_text("VALUE = 123\n", encoding="utf-8")
-
+    python, site_packages = _prepare_sealed_payload(payload)
     result = subprocess.run(
         [str(python), *flags, "-c", "import sys, probe_target; print(sys.dont_write_bytecode, probe_target.VALUE)"],
         capture_output=True,
@@ -173,6 +176,33 @@ def test_sealed_bundle_pth_disables_site_packages_bytecode_without_env_or_B(tmp_
     )
     assert result.stdout.strip() == "True 123"
     assert list(site_packages.rglob("*.pyc")) == []
+
+
+@pytest.mark.parametrize("flags", [[], ["-I"], ["-E"]])
+def test_sealed_bundle_pth_protects_system_site_packages_venv_from_sealed_base(tmp_path: Path, flags: list[str]):
+    """A --system-site-packages venv created from a sealed bundle activates .pth via sys.base_prefix."""
+    payload = tmp_path / "payload"
+    sealed_python, site_packages = _prepare_sealed_payload(payload)
+    venv_python, _ = _create_venv(
+        tmp_path / "dev-venv",
+        base_python=sealed_python,
+        system_site_packages=True,
+    )
+    result = subprocess.run(
+        [
+            str(venv_python),
+            *flags,
+            "-c",
+            "import sys, probe_target, asyncio; print(sys.dont_write_bytecode, sys.prefix != sys.base_prefix, probe_target.VALUE)",
+        ],
+        capture_output=True,
+        text=True,
+        env=_clean_env(),
+        check=True,
+    )
+    assert result.stdout.strip() == "True True 123"
+    assert list(site_packages.rglob("*.pyc")) == []
+    assert [p for p in payload.rglob("*.pyc") if "asyncio" in p.parts] == []
 
 
 @pytest.mark.parametrize(
@@ -186,7 +216,7 @@ def test_sealed_bundle_pth_disables_site_packages_bytecode_without_env_or_B(tmp_
 def test_sealed_bundle_pth_is_noop_in_regular_or_editable_venvs(
     tmp_path: Path, dirname: str, with_sibling_manifest: bool
 ):
-    """Dev/editable venvs (sys.prefix != sys.base_prefix) stay untouched even with a sibling bundle.json."""
+    """Dev/editable venvs built from a normal host Python stay untouched even beside an unrelated bundle.json."""
     if with_sibling_manifest:
         (tmp_path / "bundle.json").write_text('{"unrelated": true}\n', encoding="utf-8")
     python, site_packages = _create_venv(tmp_path / dirname)
@@ -262,46 +292,30 @@ def test_wheel_packages_pth_at_site_packages_root_and_passes_consumer_compositio
 
 def test_worker_commands_pass_no_bytecode_before_module(tmp_path: Path, monkeypatch):
     """Internal worker subprocess commands pass -B before -m at runtime."""
-    from amplifier_web import automatic_naming_query, probe_process, update_retention
+    from amplifier_web import automatic_naming_query, probe_process, update_retention, work_windows as work_windows_mod
     from amplifier_web.history_projection_process import ProcessProjector
     from amplifier_web.shell_query_owner import ShellQueryOwner
-    from amplifier_web.work_windows import WorkWindows
 
     def _assert_b_before_m(argv: tuple[str, ...] | list[str]) -> None:
-        assert "-B" in argv and "-m" in argv, f"Expected -B and -m in {argv!r}"
-        assert argv.index("-B") < argv.index("-m"), f"-B must precede -m in {argv!r}"
-
-    _assert_b_before_m(ProcessProjector(tmp_path)._command)
+        assert "-B" in argv and "-m" in argv and argv.index("-B") < argv.index("-m"), argv
 
     directory = SimpleNamespace(
-        _sync_live=lambda _state: None,
-        _live_values={},
-        _live_notices=[],
-        _native_path="",
-        _native_namespace="",
+        _sync_live=lambda _s: None, _live_values={}, _live_notices=[], _native_path="", _native_namespace=""
     )
     service = SimpleNamespace(
-        data_dir=tmp_path,
-        _native_history_lock=None,
-        db=SimpleNamespace(in_transaction=False),
-        directory=directory,
-        _state={},
-        closed=False,
+        data_dir=tmp_path, _native_history_lock=None, db=SimpleNamespace(in_transaction=False),
+        directory=directory, _state={}, closed=False,
     )
-    shell_owner = ShellQueryOwner(SimpleNamespace(shell=SimpleNamespace(service=service)))
-    _assert_b_before_m(shell_owner._new_projector()._command)
-
-    from amplifier_web import work_windows as work_windows_mod
-
+    _assert_b_before_m(ProcessProjector(tmp_path)._command)
+    _assert_b_before_m(ShellQueryOwner(SimpleNamespace(shell=SimpleNamespace(service=service)))._new_projector()._command)
     monkeypatch.setattr(work_windows_mod.sys, "platform", "linux")
-    work_windows = WorkWindows(service)
-    _assert_b_before_m(work_windows._worker()._command)
+    _assert_b_before_m(work_windows_mod.WorkWindows(service)._worker()._command)
 
-    captured_naming: list[tuple[str, ...]] = []
+    captured: list[tuple[str, ...]] = []
 
     class _CaptureProjector:
         def __init__(self, _data_dir, *, _command, **_kwargs):
-            captured_naming.append(tuple(_command))
+            captured.append(tuple(_command))
 
         async def project(self, _inputs, *, key):
             return {"status": "complete", "durable": {}, "value": []}
@@ -309,36 +323,22 @@ def test_worker_commands_pass_no_bytecode_before_module(tmp_path: Path, monkeypa
         async def close(self):
             return None
 
+    async def _fake_spawn(*argv, **_kwargs):
+        captured.append(tuple(str(part) for part in argv))
+        return SimpleNamespace(returncode=0, communicate=lambda _d: asyncio.sleep(0, (b'{"ok": true}', b"")))
+
     monkeypatch.setattr(automatic_naming_query, "_stamp", lambda *_args: (0, 0, {}, {}))
+    monkeypatch.setattr(probe_process, "spawn", _fake_spawn)
+    monkeypatch.setattr(probe_process, "stop", lambda *_args: asyncio.sleep(0))
 
-    async def _exercise_naming_and_retention():
+    async def _run():
         await automatic_naming_query.read_candidates(service, None, projector_factory=_CaptureProjector)
-
-        captured_retention: list[tuple[str, ...]] = []
-
-        class _FakeProc:
-            returncode = 0
-
-            async def communicate(self, _data):
-                return b'{"ok": true}', b""
-
-        async def _fake_spawn(*argv, **_kwargs):
-            captured_retention.append(tuple(str(part) for part in argv))
-            return _FakeProc()
-
-        async def _fake_stop(*_args):
-            return None
-
-        monkeypatch.setattr(probe_process, "spawn", _fake_spawn)
-        monkeypatch.setattr(probe_process, "stop", _fake_stop)
         await update_retention._probe_process("probe", {}, 5)
-        return captured_retention
 
-    captured_retention = asyncio.run(_exercise_naming_and_retention())
-    assert len(captured_naming) == 1
-    _assert_b_before_m(captured_naming[0])
-    assert len(captured_retention) == 1
-    _assert_b_before_m(captured_retention[0])
+    asyncio.run(_run())
+    assert len(captured) == 2
+    for argv in captured:
+        _assert_b_before_m(argv)
 
 
 def _string_literals(node: ast.AST) -> set[str]:
@@ -350,40 +350,25 @@ def _string_literals(node: ast.AST) -> set[str]:
 
 
 def _collect_isolated_calls(source: str, rel: str, line_offset: int = 0) -> list[tuple[str, int, str, set[str]]]:
-    tree = ast.parse(source, filename=rel)
     found: list[tuple[str, int, str, set[str]]] = []
-    seen_lines: set[tuple[str, int]] = set()
+    seen: set[tuple[str, int]] = set()
     lines = source.splitlines()
 
-    def _record(node: ast.AST, literals: set[str]) -> None:
-        lineno = line_offset + getattr(node, "lineno", 1)
-        key = (rel, lineno)
-        if key in seen_lines:
-            return
-        seen_lines.add(key)
-        snippet = lines[getattr(node, "lineno", 1) - 1].strip() if lines else ""
-        found.append((rel, lineno, snippet, literals))
-
-    for node in ast.walk(tree):
+    for node in ast.walk(ast.parse(source, filename=rel)):
         if isinstance(node, (ast.Call, ast.List, ast.Tuple)):
-            # Direct sequence elements (for List/Tuple) or call arguments (for Call).
-            if isinstance(node, ast.Call):
-                direct_literals = _string_literals(node)
-                has_i = "-I" in direct_literals
-                has_b = "-B" in direct_literals
-            else:
-                direct_elts = {
-                    elt.value
-                    for elt in node.elts
-                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
-                }
-                has_i = "-I" in direct_elts
-                has_b = "-B" in _string_literals(node)
-                direct_literals = _string_literals(node)
-            if has_i and not has_b:
-                _record(node, direct_literals)
+            literals = _string_literals(node)
+            has_i = (
+                "-I" in literals
+                if isinstance(node, ast.Call)
+                else any(isinstance(e, ast.Constant) and e.value == "-I" for e in node.elts)
+            )
+            if has_i and "-B" not in literals:
+                lineno = line_offset + getattr(node, "lineno", 1)
+                if (rel, lineno) not in seen:
+                    seen.add((rel, lineno))
+                    snippet = lines[getattr(node, "lineno", 1) - 1].strip() if lines else ""
+                    found.append((rel, lineno, snippet, literals))
         elif isinstance(node, ast.Constant) and isinstance(node.value, str) and "-I" in node.value and "\n" in node.value:
-            # Also inspect embedded Python launcher/probe scripts (e.g. DISPATCH, INSTALLED_PROBE).
             try:
                 ast.parse(node.value)
             except SyntaxError:
@@ -394,11 +379,10 @@ def _collect_isolated_calls(source: str, rel: str, line_offset: int = 0) -> list
 
 def test_isolated_python_subprocesses_pair_with_B():
     """Every -I command list/tuple or call in amplifier_web/ and consumer release scripts must pair with -B."""
-    # External binaries, remote SSH commands, isolated test guests, and explicit non-packaged else-branch.
+    # Remote SSH commands and isolated test guests (never run host bundle Python).
     allowed_calls = {
         ("amplifier_web/test_job_guest.py", "supervise"),
         ("amplifier_web/test_job_transport.py", "python3"),
-        ("amplifier_web/windows_consumer_shell.py", "host/python"),
     }
     matched_allowlist: set[tuple[str, str]] = set()
     offenders: list[str] = []
@@ -406,18 +390,15 @@ def test_isolated_python_subprocesses_pair_with_B():
     targets = sorted((ROOT / "amplifier_web").rglob("*.py")) + [ROOT / "scripts" / "windows_consumer_release.py"]
     for path in targets:
         rel = path.relative_to(ROOT).as_posix()
-        source = path.read_text(encoding="utf-8")
-        for call_rel, lineno, snippet, literals in _collect_isolated_calls(source, rel):
+        for call_rel, lineno, snippet, literals in _collect_isolated_calls(path.read_text(encoding="utf-8"), rel):
             matched = [
-                entry
-                for entry in allowed_calls
+                entry for entry in allowed_calls
                 if entry[0] == call_rel and (entry[1] in literals or entry[1] in snippet)
             ]
             if matched:
                 matched_allowlist.update(matched)
-                continue
-            offenders.append(f"{call_rel}:{lineno}: {snippet}")
+            else:
+                offenders.append(f"{call_rel}:{lineno}: {snippet}")
 
     assert offenders == [], "Isolated (-I) Python invocations missing -B:\n" + "\n".join(offenders)
-    # Fail if any allowlist entry becomes stale/dead.
     assert matched_allowlist == allowed_calls, f"Stale allowlist entries: {allowed_calls - matched_allowlist}"

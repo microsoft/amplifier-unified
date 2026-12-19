@@ -68,7 +68,7 @@ def entries(root, *, legacy=False):
         from .windows_consumer_payload import read
         read(root)
         python = Path(root) / "host/python/pythonw.exe"
-    flags = ["-B", "-I"] if python.parent == Path(root) / "host/python" else ["-I"]
+    flags = [*(["-B"] if python.parent == Path(root) / "host/python" else []), "-I"]
     args = subprocess.list2cmdline([*flags, "-m", "amplifier_web.windows_consumer", "--root", str(root)])
     return python, {name: args + suffix for name, suffix in (LEGACY_LINKS if legacy else LINKS).items()}
 
