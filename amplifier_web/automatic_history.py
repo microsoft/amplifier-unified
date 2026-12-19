@@ -1012,11 +1012,29 @@ class AutomaticHistory:
                     # A simultaneous web observer needs a display window, but must
                     # not redirect a terminal stream away from canonical messages.
                     # This remains canonical even during a web-bound refresh.
-                    await self.load(selected['id'], only_if_changed=True, canonical=True)
+                    needs_canonical = True
+                    load_lock = self.loads.get(selected['id'])
+                    if (not (load_lock and load_lock.locked())
+                            and selected.get('historyLoaded', True) and not selected.get('historyError')
+                            and not selected.get('historyLoading')):
+                        source = {key: selected.get(key) for key in
+                                  ('id', 'nativeProject', 'nativeIdentity', 'runtimeSessionId')}
+                        stamp = await asyncio.to_thread(revision, source)
+                        cur_by_id = (self.service.projections.sessions(self.service.state).by_id
+                                     if hasattr(self.service, 'projections') else None)
+                        cur = cur_by_id.get(selected['id']) if cur_by_id is not None else selected
+                        if (cur is selected and stamp == cur.get('nativeRevision')
+                                and cur.get('historyLoaded', True) and not cur.get('historyError')
+                                and not cur.get('historyLoading')):
+                            needs_canonical = False
+                    if needs_canonical:
+                        await self.load(selected['id'], only_if_changed=True, canonical=True)
                     if not self.windows.observed(selected['id']):
                         continue
                 if self.windows.observed(selected['id']):
-                    await self.load(selected['id'], only_if_changed=True, display=True)
+                    load_lock = self.loads.get(selected['id'])
+                    if (load_lock and load_lock.locked()) or not await self.windows.is_current_for_refresh(selected):
+                        await self.load(selected['id'], only_if_changed=True, display=True)
                     continue
                 if not selected.get('nativeProject') or selected.get('status') in BUSY or selected.get('configurationBusy'):
                     continue

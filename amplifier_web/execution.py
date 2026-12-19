@@ -1,10 +1,28 @@
 """Deduplicated public execution tree and usage rollups (no reasoning payloads)."""
+import copy
 import math
 import time
+
+from .execution_working_set import (
+    current as current_execution,
+    exact as execution_record,
+    refresh_usage as refresh_session_usage,
+    turns_for_inputs,
+)
 from .token_usage import with_gross_tokens
-from .execution_working_set import current as current_execution, exact as execution_record, refresh_usage as refresh_session_usage, turns_for_inputs
 
 LIVE_PHASES={'running','working','starting','queued','pending','retrying','idle','pausing','paused','resuming'}
+
+
+def _empty_rollup():
+    """Fast copy of canonical rollup([]) for leaf tool/worker nodes."""
+    return {
+        **{key: 0 for key in USAGE_KEYS},
+        'metricKnownCalls': {key: 0 for key in USAGE_KEYS},
+        'calls': 0, 'costUsd': 0.0, 'pricedCalls': 0, 'estimatedCalls': 0,
+        'unknownCalls': 0, 'tokenUnknownCalls': 0, 'tokenPendingCalls': 0,
+        'costPendingCalls': 0, 'costType': 'unavailable',
+    }
 
 def voice_usage_node(node):
     return node.get('lifecycle') == 'voice' or (node.get('kind') == 'llm'
@@ -353,7 +371,6 @@ def _append_rollup(prefix, calls):
         result['metricKnownCalls']={key:0 for key in USAGE_KEYS}
         result.update(calls=0,costUsd=0.0,pricedCalls=0,estimatedCalls=0,unknownCalls=0,tokenUnknownCalls=0,tokenPendingCalls=0,costPendingCalls=0)
     else:
-        import copy
         result=copy.deepcopy(prefix)
     result['calls']+=len(calls)
     voice_calls=[node for node in calls if any(key in (node.get('usage') or {}) for key in ('voiceSeconds','usageFinalized'))]
@@ -466,7 +483,7 @@ def ingest(session,event):
         if (owner is None and prior_topology is None and node.get('turnId')
                 and all(row.get('turnId') and row.get('parentId') != identity
                         for row in tree['nodes'])):
-            node['aggregateUsage'] = rollup([])
+            node['aggregateUsage'] = _empty_rollup()
             return True
     refresh_session_usage(session)
     return True
@@ -494,10 +511,14 @@ def _reduce_usage(tree):
         while cursor and cursor['id'] not in seen:
             seen.add(cursor['id']);descendants[cursor['id']].append(call)
             cursor=lookup.get(cursor.get('parentId'))
-    for candidate in tree['nodes']:candidate['aggregateUsage']=rollup(descendants[candidate['id']])
+    for candidate in tree['nodes']:
+        d_calls = descendants[candidate['id']]
+        candidate['aggregateUsage'] = rollup(d_calls) if d_calls else _empty_rollup()
     # A live event must not rescan every historical call for every old turn.
-    for turn in tree['turns']:turn['aggregateUsage']=rollup(by_turn.get(turn['id'],[]))
-    tree['aggregateUsage']=rollup(calls)
+    for turn in tree['turns']:
+        t_calls = by_turn.get(turn['id'])
+        turn['aggregateUsage'] = rollup(t_calls) if t_calls else _empty_rollup()
+    tree['aggregateUsage']=rollup(calls) if calls else _empty_rollup()
     return calls, descendants, by_turn, lookup
 
 

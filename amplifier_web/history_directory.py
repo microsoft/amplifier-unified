@@ -191,9 +191,10 @@ def ready(db):
                 and db.execute('SELECT 1 FROM history_directory_layout WHERE version=1').fetchone())
 
 
-def summary(row):
+def summary(row, *, copy_values=True):
     """Metadata only; do not touch ColdRecord messages/execution or view bodies."""
-    value = copy.deepcopy({key: item for key, item in dict.items(row) if key in FIELDS})
+    picked = {key: item for key, item in dict.items(row) if key in FIELDS}
+    value = copy.deepcopy(picked) if copy_values else picked
     value['workingDirectory'] = dict.get(row, 'workingDirectory') or dict.get(row, 'workspace')
     value['executionRevision'] = dict.get(row, 'executionRevision', 0)
     value['interruptionRevision'] = dict.get(row, 'interruptionRevision', 0)
@@ -220,28 +221,35 @@ def notices(row, state):
             for slot in range(session_item_count(row)) if (item := session_item_at(row, read, slot)) is not None]
 
 
-def _scalars(row, state, ordinal, *, dormant_task_active=None, db=None):
+def _scalars(row, state, ordinal, *, dormant_task_active=None, db=None, slug_cache=None, return_notices=False):
     from .chat_navigation import navigation_activity, timestamp
-    from .session_identity import native_id, project
+    from .session_files import project_slug
+    from .session_identity import native_id
     from .session_navigation import is_top_level, is_agent_created
     from .session_activity import activity_flags
     from .managed_chats import is_managed
     from .navigation_summary import activity, task_blocked
-    from .attention import reviewed_session_errors
     notice_rows = notices(row, state)
     receipts = state.get('attentionRead', {})
     unread = any(receipts.get(item[2]) != item[3] for item in notice_rows)
-    error_reviewed = any(item[4] and receipts.get(item[2]) == item[3] for item in notice_rows)
+    has_error = any(item[4] for item in notice_rows)
+    error_reviewed = has_error and any(item[4] and receipts.get(item[2]) == item[3] for item in notice_rows)
     from .navigation_waiting import task_for
     task = task_for(state, row)
+    blocked = task_blocked(state, row['id'])
     # Retain the non-error fallback as scalars. The exact error notice/read
     # fingerprint is joined at query time, including for dormant owners.
-    base = activity(row, False, error_reviewed=any(item[4] for item in notice_rows),
-                    blocked=task_blocked(state, row['id']), task=task, db=db)
-    facts = activity(row, unread, error_reviewed=error_reviewed,
-                     blocked=task_blocked(state, row['id']), task=task, db=db)
+    base = activity(row, False, error_reviewed=has_error,
+                    blocked=blocked, task=task, db=db)
+    if not unread and error_reviewed == has_error:
+        facts = base
+    else:
+        facts = activity(row, unread, error_reviewed=error_reviewed,
+                         blocked=blocked, task=task, db=db)
     flags = activity_flags(row)
-    value = summary(row)
+    # summary() output is immediately JSON-serialized below and discarded; avoid
+    # deep-copying every scalar/nested field across all resident sessions.
+    value = summary(row, copy_values=False)
     from .navigation_waiting import input_boundary
     value['_navigationInput'] = input_boundary(row)
     value['_navigationWaiting'] = base.get('waiting')
@@ -252,15 +260,28 @@ def _scalars(row, state, ordinal, *, dormant_task_active=None, db=None):
     value['_coordinationTaskActive'] = (bool(dormant_task_active) if dormant_task_active is not None else
         bool(task.get('id') and task.get('status') in {'active', 'running', 'working'}))
     kind = 'internal' if row.get('sessionKind') == 'internal' else 'root' if is_top_level(row) else 'worker'
-    values = (row['id'], native_id(row), project(row), row.get('parentId'), row.get('nativeParentId'),
+    nid = native_id(row)
+    proj = row.get('nativeProject')
+    if not proj:
+        ws = row.get('workspace')
+        if ws:
+            if slug_cache is not None:
+                if ws not in slug_cache:
+                    slug_cache[ws] = project_slug(ws)
+                proj = slug_cache[ws]
+            else:
+                proj = project_slug(ws)
+        else:
+            proj = None
+    values = (row['id'], nid, proj, row.get('parentId'), row.get('nativeParentId'),
         kind, row.get('sessionPurpose'), row.get('workspace'), row.get('workspaceId'), int(is_managed(row)),
         int(row.get('workspaceAvailable', True) is not False), row.get('title') or 'Untitled conversation',
         row.get('description') or '', timestamp(row.get('createdAt')), navigation_activity(row), str(ordinal),
         row.get('status', 'idle'), int(is_agent_created(row)), facts['kind'], facts['label'], int(unread),
         int(flags['execution']), int(flags['preparing']), int(flags['loading']),
         json.dumps(value, separators=(',', ':'), ensure_ascii=False), 'local',
-        uuid.uuid5(uuid.NAMESPACE_URL, f'amplifier-session:{project(row)}/{native_id(row)}').hex,
-        uuid.uuid5(uuid.NAMESPACE_URL, f'amplifier-native:{project(row)}/{native_id(row)}').hex,
+        uuid.uuid5(uuid.NAMESPACE_URL, f'amplifier-session:{proj}/{nid}').hex,
+        uuid.uuid5(uuid.NAMESPACE_URL, f'amplifier-native:{proj}/{nid}').hex,
         len(notice_rows), base['kind'], base['label'], int(bool(row.get('historyManaged'))),
         row.get('titleSource'), row.get('nativeNameSource'), row.get('autoName'),
         row.get('nativeNameRevision', 0), row.get('nativeNamePolicyRevision', 0))
@@ -275,6 +296,8 @@ def _scalars(row, state, ordinal, *, dormant_task_active=None, db=None):
                    or row.get('pendingConfiguration', {}).get('phase') in {'queued', 'applying'}
                    or row.get('naming', {}).get('status') == 'working'
                    or row.get('bundleChange', {}).get('phase') == 'working')
+    if return_notices:
+        return values, int(pending), notice_rows
     return values, int(pending)
 
 
@@ -558,6 +581,7 @@ class HistoryDirectory:
         changed = False
         membership_changed = False
         resident_ids = {item['id'] for item in state.get('sessions', ())}
+        slug_cache = {}
         for position, row in enumerate(rows):
             prior = self.db.execute("SELECT ordinal, json_extract(summary, '$._coordinationTaskActive') FROM history_local_rows WHERE id=?", (row['id'],)).fetchone()
             if prior:
@@ -583,7 +607,10 @@ class HistoryDirectory:
                     # Metadata does not carry legacy session.task. Preserve its
                     # bounded saved fact until an admitted owner saves authority.
                     dormant_task_active = prior[1]
-            values, startup = _scalars(row, scalar_state, ordinal, dormant_task_active=dormant_task_active, db=self.db)
+            values, startup, notice_rows = _scalars(
+                row, scalar_state, ordinal, dormant_task_active=dormant_task_active,
+                db=self.db, slug_cache=slug_cache, return_notices=True,
+            )
             current = self.db.execute('SELECT ' + ','.join(COLUMNS) + ',startup FROM history_local_rows WHERE id=?', (row['id'],)).fetchone()
             if current == (*values, startup):
                 continue
@@ -593,7 +620,7 @@ class HistoryDirectory:
             observation_sync(self, row, state=state)
             self.db.execute(f'INSERT OR REPLACE INTO history_local_rows VALUES({marks})', (*values, startup))
             self.db.execute('DELETE FROM history_directory_notices WHERE owner=?', (row['id'],))
-            self.db.executemany('INSERT INTO history_directory_notices VALUES(?,?,?,?,?,?)', notices(row, state))
+            self.db.executemany('INSERT INTO history_directory_notices VALUES(?,?,?,?,?,?)', notice_rows)
             changed = True
         for identity in deleted:
             self.db.execute('DELETE FROM history_navigation_tasks WHERE id=?', (identity,))
@@ -614,6 +641,15 @@ class HistoryDirectory:
         if not ready(self.db):
             self.db.execute('INSERT INTO history_directory_layout(version,revision) VALUES(1,1)')
 
+    def _ordinals(self, identities):
+        """Fetch committed ordinals only for resident IDs via one PK-indexed query."""
+        if not identities:
+            return {}
+        return dict(self.db.execute(
+            'SELECT id, ordinal FROM history_local_rows WHERE id IN (SELECT value FROM json_each(?))',
+            (json.dumps(identities, separators=(',', ':')),),
+        ))
+
     def _sync_live(self, state):
         if self.snapshot:
             return
@@ -632,18 +668,27 @@ class HistoryDirectory:
             frame['owner'] = None
         else:
             frame = None
-        values = {}
+        sessions = state.get('sessions', ())
+        ordinals = self._ordinals([row['id'] for row in sessions])
         sequence = self.db.execute('SELECT next FROM history_directory_order WHERE id=1').fetchone()[0]
-        for row in state.get('sessions', ()):
-            prior = self.db.execute('SELECT ordinal FROM history_local_rows WHERE id=?', (row['id'],)).fetchone()
-            ordinal = prior[0] if prior else f'{sequence:020d}'
-            if prior is None:
+        values = {}
+        all_notices = []
+        slug_cache = {}
+        for row in sessions:
+            rid = row['id']
+            ordinal = ordinals.get(rid)
+            if ordinal is None:
+                ordinal = f'{sequence:020d}'
                 sequence += 1
-            record, startup = _scalars(row, state, ordinal, db=self.db)
-            values[row['id']] = (*record, startup)
-        if values != self._live_values:
+            record, startup, notice_rows = _scalars(
+                row, state, ordinal, db=self.db, slug_cache=slug_cache, return_notices=True,
+            )
+            values[rid] = (*record, startup)
+            if notice_rows:
+                all_notices.extend(notice_rows)
+        if values != self._live_values or all_notices != self._live_notices:
             self._live_values = values
-            self._live_notices = [notice for row in state.get('sessions', ()) for notice in notices(row, state)]
+            self._live_notices = all_notices
             self._live_revision += 1
         if frame is not None:
             frame['owner'] = (owner, boundary)

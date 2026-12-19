@@ -1527,8 +1527,8 @@ class AppService:
                                    if key in index.by_id)
             affected_detail.discard(None)
         failed = set()
-        def deliver():
-            for queue in self.queues:
+        def deliver(queues):
+            for queue in queues:
                 key = (self.queue_clients.get(queue), self.queue_sessions.get(queue))
                 if key in failed:
                     continue
@@ -1559,14 +1559,21 @@ class AppService:
                 if queue.full():
                     queue.get_nowait()
                 queue.put_nowait(snapshot)
-        # Full/session readers may hydrate mutable owners. Reuse preparation
-        # only across this uninterrupted batch of bound web projections.
-        if all(self.queue_sessions.get(queue) is None
-               and self.clients.records.get(self.queue_clients.get(queue), {}).get('kind') == 'web'
-               for queue in self.queues):
-            self.directory.read_frame(deliver)
-        else:
-            deliver()
+        # Full/session readers may hydrate mutable owners. Deliver them first,
+        # then share one read_frame across all bound web projections even when
+        # a session/non-web subscriber is also connected.
+        web_queues = []
+        other_queues = []
+        for queue in self.queues:
+            if (self.queue_sessions.get(queue) is None
+                    and self.clients.records.get(self.queue_clients.get(queue), {}).get('kind') == 'web'):
+                web_queues.append(queue)
+            else:
+                other_queues.append(queue)
+        if other_queues:
+            deliver(other_queues)
+        if web_queues:
+            self.directory.read_frame(deliver, web_queues)
         if hasattr(self, "coordination"):
             self.coordination.notify(session_ids)
         if self.update_manager:

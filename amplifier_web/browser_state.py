@@ -250,12 +250,16 @@ def snapshot(state, derived, *, session_id=None, index=None, copies=None, client
                           else directory.child_count(state, selected_row) if directory else len(index.children(selected_row)))
                          if selected_row and count_requested else None)
     detail_project = detail_project or project
-    visible_rows = dict(index.by_id)
-    if directory is not None:
-        visible_rows.update({row['id']:row for row in directory.summary_ids(visible - visible_rows.keys(), state=state)})
+    missing_visible = visible - index.by_id.keys()
+    extra_rows = (
+        {row['id']: row for row in directory.summary_ids(missing_visible, state=state)}
+        if directory is not None and missing_visible else {}
+    )
+    visible_keys = (visible & index.by_id.keys()) | (extra_rows.keys() & visible)
     result['sessions'] = [{**((row if row['id']==session_id else detail_project(row)) if row['id'] in full and row['id'] in index.by_id else summary(row)),
                            **({'subagentCount': selected_children} if row['id'] == selected and count_requested else {})}
-                          for row in (visible_rows[key] for key in sorted(visible & visible_rows.keys(), key=lambda key: (index.positions.get(key, len(index.positions)), key)))]
+                          for row in (index.by_id[key] if key in index.by_id else extra_rows[key]
+                                      for key in sorted(visible_keys, key=lambda key: (index.positions.get(key, len(index.positions)), key)))]
     from .conversation_library import projection as organization_projection
     result['conversationOrganization'] = organization_projection(state, visible, directory=directory)
     # Report history is read through bounded coordination cursors, never copied

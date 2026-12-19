@@ -354,9 +354,13 @@ async def admission(service, session_id, args, *, guard=None, queue_turn=None, o
         if producer and producer != previous:
             # A new worker process cannot prove old provider outcomes. Retain
             # the existing receipts, visibly unknown, without resubmission.
+            settled_prior = False
             for prior in nodes:
                 if prior.get('producerId') and prior.get('producerId') != producer and prior.get('kind') == 'llm' and prior.get('phase') in LIVE:
                     prior['phase'] = 'outcome_unknown'
+                    settled_prior = True
+            if settled_prior:
+                refresh_session_usage(session)
             session['capacityProducerId'] = producer
             service._save_changes(sessions={session_id})
         policy = saved_policy(service, session_id)
