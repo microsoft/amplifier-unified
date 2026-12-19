@@ -84,9 +84,14 @@ def settlement_restart_matches(updates, expected):
 
 def _snapshot(home, *, locations, database_reader=None, file_reader=None, lease_reader=None,
               allow_idle_workers=False, expected_update=None, completed_removal=None):
-    from .update_blockers import working_sessions, configuration_work, _configuration_owner
     from .generation_leases import references
     from .session_projection import hydrate
+    from .update_blockers import (
+        _configuration_owner,
+        blocked_configuration_refresh,
+        configuration_work,
+        working_sessions,
+    )
     database_reader = database_reader or _database
     file_reader = file_reader or (lambda path: path.read_bytes())
     lease_reader = lease_reader or (lambda path: references(path, cleanup=False))
@@ -128,9 +133,11 @@ def _snapshot(home, *, locations, database_reader=None, file_reader=None, lease_
         stopped_pauses = (paused if paused and not live_leases
                           and (removal_stopped or installation_health.service_state(home) == "stopped") else set())
         active = [row for row in sessions if row["id"] not in stopped_pauses]
-        if (working_sessions(SimpleNamespace(state={"sessions": active})) or (live_leases and not allow_idle_workers)
-                or any((row.get("collaborationGeneration") or {}).get("terminal") is False for row in active)):
-            raise ValueError("Wait for existing work and its workers to finish before using this setup.")
+        working = next((row for row in active if working_sessions(SimpleNamespace(state={"sessions": [row]}))
+                        or (row.get("collaborationGeneration") or {}).get("terminal") is False), None)
+        if working or (live_leases and not allow_idle_workers):
+            detail = f" Conversation {working['id']}: active conversation or worker." if working else ""
+            raise ValueError("Wait for existing work and its workers to finish before using this setup." + detail)
         if (any(updates.get(key) for key in ("pendingApp", "pendingRestart", "pendingReplacement",
                                            "pendingRelease", "activation"))
                 or (updates.get("drain") or {}).get("phase") in {"waiting", "draining", "replacing", "releasing"}
@@ -139,10 +146,18 @@ def _snapshot(home, *, locations, database_reader=None, file_reader=None, lease_
         rows = []
         for row in sessions:
             held = _configuration_owner(row)
-            if ((held and ((row.get("pendingConfiguration") or {}).get("phase") not in {"error", "ready"}
+            if ((held and not blocked_configuration_refresh(row)
+                 and ((row.get("pendingConfiguration") or {}).get("phase") not in {"error", "ready"}
+                           or (row.get("ownership") or {}).get("status") == "blocked" and row.get("configurationBusy")
                            or row["id"] not in stopped_pauses and configuration_work(row)))
-                    or any(item.get("phase") in {"pending", "unknown"} for item in row.get("worktreeHandoffs", []))):
-                raise ValueError("Existing configuration work needs its original owner before setup.")
+                    or any(item.get("phase") in {"pending", "unknown"} for item in row.get("worktreeHandoffs", []))
+                    or any(item.get("status") == "pending" for item in row.get("approvals", []))):
+                work = configuration_work(row)
+                reason = (work["label"] if work else "Configuration is busy" if row.get("configurationBusy")
+                          else "Configuration operation has not settled" if "pendingConfiguration" in row
+                          else "Configuration refresh, approval or checkout handoff has not settled")
+                raise ValueError("Existing configuration work needs its original owner before setup."
+                                 f" Conversation {row['id']}: {reason}.")
             task = row.get("task") or {}
             queue = row.get("queuedMessages") or {}
             rows.append({**{key: row.get(key) for key in (

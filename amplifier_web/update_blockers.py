@@ -15,7 +15,28 @@ def _configuration_owner(session):
     """Saved adoption and unresolved operations need writer exclusion, not recovery."""
     return bool(session.get('configurationBusy') or session.get('configurationPending')
         or session.get('configurationOperationFence')
-        or session.get('pendingConfiguration', {}).get('phase') in {'queued', 'applying', 'error'})
+        or 'pendingConfiguration' in session and (session.get('pendingConfiguration') or {}).get('phase') != 'ready')
+
+
+def blocked_configuration_refresh(session):
+    """A stopped read-only chat has no mount to refresh, not a settings operation.
+
+    This row predicate grants neither ownership nor writer exclusion. The live
+    service must also observe its tasks/runtime; Setup keeps its stopped-host
+    lock and native leases. Keep the queued revision and history untouched.
+    """
+    return bool(session.get('status') == 'stopped'
+        and (session.get('ownership') or {}).get('status') == 'blocked'
+        and session.get('configurationPending')
+        and not session.get('configurationBusy')
+        and 'pendingConfiguration' not in session
+        and not session.get('configurationOperationFence')
+        and not session.get('fileAccessPending')
+        and (session.get('configurationRefresh') or {}).get('phase') in {None, 'pending'}
+        and (session.get('executionSuspension') or {}).get('state') not in {'pausing', 'paused', 'resuming'}
+        and not session.get('approvals')
+        and not session.get('worktreeHandoffs')
+        and not configuration_work(session))
 
 
 def _configuration_activity(service, runtime_observation):

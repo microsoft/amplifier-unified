@@ -10,15 +10,17 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from test_smart_tool_update_cleanup import OLD, configure, package
+from test_updates import app as app  # noqa: PLC0414 — pytest fixture
+from test_updates import git, prepare  # noqa: F401 — isolated Git/app fixtures
+from test_updates import repo as repo  # noqa: PLC0414 — pytest fixture
 
 from amplifier_web.management import Management
 from amplifier_web.runtime import RuntimeManager
-from amplifier_web.service import AppService, AppError
+from amplifier_web.service import AppError, AppService
 from amplifier_web.smart_tools import SmartToolsManager
 from amplifier_web.update_blockers import blockers
 from amplifier_web.updates import UpdateManager
-from test_smart_tool_update_cleanup import OLD, configure, package
-from test_updates import app, repo, prepare, git  # noqa: F401 — isolated Git/app fixtures
 
 
 @pytest.fixture
@@ -249,6 +251,59 @@ async def test_settled_held_refresh_only_clears_freshness_and_is_idempotent(held
     assert not app.update_manager.busy()
     await app.refresh_configuration(sid)
     assert session == expected and path.read_bytes() == payload
+
+
+async def test_blocked_stopped_chat_retires_only_freshness_without_touching_unreadable_history(held, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from amplifier_web.automatic_history import merge_web_history
+    from amplifier_web.session_files import sessions_dir
+
+    app, sid, path, payload = held
+    session = app._session(sid)
+    session.pop('pendingConfiguration')
+    session.pop('configurationOperationFence', None)
+    session.update(status='stopped', configurationBusy=False, configurationPending=True,
+        configurationPendingRevision=47, configurationRefresh={'phase': 'pending', 'revision': 47},
+        ownership={'source': 'Amplifier CLI', 'status': 'blocked', 'supportsTakeover': True},
+        historyManaged=False, approvals=[], worktreeHandoffs=[],
+        messages=[{'id': 'saved-web-input', 'role': 'user', 'text': 'Original web message',
+                   'inputId': 'original-input', 'nativeIndex': 0, 'nativeMessageId': 'original-native-id'}])
+    incoming = [{'id': 'rewritten-id', 'nativeIndex': 1, 'nativeInputId': 'original-input',
+                 'role': 'user', 'text': 'Expanded native message'}]
+    native = sessions_dir(session['workspace']) / sid / 'transcript.jsonl'
+    native.parent.mkdir(parents=True, exist_ok=True)
+    native.write_text(json.dumps(incoming[0]) + '\n')
+    native_bytes = native.read_bytes()
+    before = copy.deepcopy(session)
+    with pytest.raises(ValueError, match='saved conversation was rewritten'):
+        merge_web_history(session, incoming)
+    assert session == before
+    stop = AsyncMock(side_effect=AssertionError('No runtime retirement or ownership change'))
+    monkeypatch.setattr(app.runtime, 'stop', stop)
+    monkeypatch.setattr(app.management, 'apply_queued', AsyncMock(side_effect=AssertionError('No settings operation')))
+    monkeypatch.setattr(app.history, 'ensure_loaded', AsyncMock(side_effect=AssertionError('No history read')))
+    await app.refresh_configuration(sid)
+    expected = {**before, 'configurationPending': False}
+    expected.pop('configurationRefresh')
+    assert session == expected
+    assert native.read_bytes() == native_bytes and path.read_bytes() == payload
+    stop.assert_not_awaited()
+    # Persisted recovery must not depend on repairing the failed merge.
+    app._save_changes(sessions={sid})
+    home, workspace = app.data_dir, app.default_workspace
+    await app.close()
+    reopened = AppService(home, RuntimeManager(), workspace=workspace)
+    try:
+        current = reopened._session(sid)
+        assert current['configurationPending'] is False and current['configurationPendingRevision'] == 47
+        assert current['ownership'] == before['ownership'] and current['messages'] == before['messages']
+        assert current['status'] == 'stopped' and not current.get('configurationBusy')
+        assert native.read_bytes() == native_bytes
+        with pytest.raises(ValueError, match='saved conversation was rewritten'):
+            merge_web_history(current, incoming)
+    finally:
+        await reopened.close()
 
 
 @pytest.mark.parametrize('guard', ['settings-task', 'cancelling-task', 'management-lock', 'runtime', 'other-runtime',

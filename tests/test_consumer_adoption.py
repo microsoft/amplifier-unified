@@ -1,18 +1,21 @@
 """Failure boundaries for explicit same-home setup; no host or provider starts."""
+import copy
 import hashlib
 import json
 import os
 import sqlite3
 
 import pytest
+from test_consumer_installation import delivery as delivery  # noqa: PLC0414 — pytest fixture
+from test_consumer_updates import SOURCE, TARGET, VERSION, fake_runner
 
-from amplifier_web import consumer_adoption as adoption, consumer_installation as setup
-from amplifier_web import consumer_updates, deployment_service as services, application_generations as generations
+from amplifier_web import application_generations as generations
+from amplifier_web import consumer_adoption as adoption
+from amplifier_web import consumer_installation as setup
+from amplifier_web import consumer_updates
+from amplifier_web import deployment_service as services
+from amplifier_web.app_component_graph import digest, normalized
 from amplifier_web.consumer_network import prepare_consumer_network
-from amplifier_web.app_component_graph import normalized, digest
-from test_consumer_installation import delivery
-from test_consumer_updates import fake_runner, SOURCE, VERSION, TARGET
-
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="Existing POSIX installation setup")
 
@@ -97,6 +100,123 @@ def held_configuration(legacy, **changes):
     with sqlite3.connect(legacy['home'] / 'app.sqlite3') as db:
         db.execute("update state_records set value=? where kind='session'", (json.dumps(row),))
     return row
+
+
+@pytest.fixture
+def blocked_refresh(legacy):
+    """The #3168 CLI chat: freshness was queued, but no operation was admitted."""
+    row = {**legacy['session'], 'configurationBusy': False,
+           'configurationPending': True, 'configurationPendingRevision': 47,
+           'configurationRefresh': {'phase': 'pending', 'revision': 47},
+           'ownership': {'source': 'Amplifier CLI', 'status': 'blocked', 'supportsTakeover': True},
+           'historyManaged': False, 'approvals': [], 'worktreeHandoffs': [],
+           'title': 'SECRET_CHAT_TITLE',
+           'messages': [{'id': 'web-input', 'role': 'user', 'inputId': 'retained-input',
+                         'nativeIndex': 0, 'nativeMessageId': 'original-native-input',
+                         'text': 'SECRET_WEB_MESSAGE'}]}
+    def save(**changes):
+        value = copy.deepcopy({**row, **changes})
+        with sqlite3.connect(legacy['home'] / 'app.sqlite3') as db:
+            db.execute("update state_records set value=? where kind='session'", (json.dumps(value),))
+        return value
+    save()
+    return save
+
+
+async def test_stopped_blocked_cli_freshness_allows_adoption_without_history_repair(
+        legacy, delivery, blocked_refresh, monkeypatch):
+    from amplifier_web.automatic_history import merge_web_history
+    from amplifier_web.session_files import sessions_dir
+
+    monkeypatch.setenv('AMPLIFIER_HOME', str(legacy['shared']))
+    original = blocked_refresh()
+    native = sessions_dir(legacy['workspace']) / original['id'] / 'transcript.jsonl'
+    native.parent.mkdir(parents=True, mode=0o700)
+    incoming = [{'id': 'rewritten-native-input', 'nativeIndex': 1, 'role': 'user',
+                 'nativeInputId': 'retained-input', 'text': 'SECRET_NATIVE_MESSAGE'}]
+    native.write_text(json.dumps(incoming[0]) + '\n')
+    # Exercise the real integrity guard; this task must not make takeover work.
+    with pytest.raises(ValueError, match='saved conversation was rewritten'):
+        merge_web_history(original, incoming)
+    assert original == blocked_refresh()
+    before = {path: path.read_bytes() for path in (native, legacy['home'] / 'app.sqlite3')}
+    await prepare(legacy, delivery)
+    saved = setup._read(legacy['root'] / setup.RECORD)['adoption']['snapshot']['sessions'][0]
+    assert saved['configurationHoldSha256'] and saved['configurationPendingRevision'] == 47
+    await adoption.activate_existing(legacy['root'], startup=False)
+    assert legacy['state']['installs'] == 1
+    assert all(path.read_bytes() == raw for path, raw in before.items())
+    adoption.rollback_existing(legacy['root'])
+    assert all(path.read_bytes() == raw for path, raw in before.items())
+    with pytest.raises(ValueError, match='saved conversation was rewritten'):
+        merge_web_history(original, incoming)
+
+
+@pytest.mark.parametrize('changes', [
+    {'configurationBusy': True},
+    {'pendingConfiguration': {'phase': 'running'}},
+    {'pendingConfiguration': {'phase': 'unknown'}},
+    {'pendingConfiguration': {'phase': 'applying'}},
+    {'pendingConfiguration': {}},
+    {'configurationOperationFence': 'unsettled-operation'},
+    {'configurationRefresh': {'phase': 'applying'}},
+    {'status': 'working'},
+    {'status': 'idle', 'workers': [{'status': 'running'}]},
+    {'approvals': [{'status': 'pending', 'prompt': 'SECRET_APPROVAL'}]},
+    {'worktreeHandoffs': [{'phase': 'pending', 'path': '/SECRET_CHECKOUT'}]},
+    {'worktreeHandoffs': [{'phase': 'unknown'}]},
+    {'ownership': {'status': 'available'}},
+    {'ownership': {'status': 'available'}, 'configurationPending': False,
+     'pendingConfiguration': {'phase': 'running'}},
+    {'ownership': {'status': 'available'}, 'configurationPending': False,
+     'pendingConfiguration': {'phase': 'unknown'}},
+    {'configurationPending': False, 'pendingConfiguration': {}},
+    {'configurationPending': False, 'pendingConfiguration': None},
+], ids=['busy', 'running-operation', 'unknown-operation', 'applying-operation',
+        'missing-operation-phase', 'operation-fence', 'applying-refresh',
+        'working-chat', 'active-child', 'approval', 'handoff', 'unknown-handoff',
+        'claimable-owner', 'running-without-freshness', 'unknown-without-freshness',
+        'empty-operation-without-freshness', 'null-operation-without-freshness'])
+async def test_blocked_cli_refresh_exception_never_bypasses_work_and_names_only_id_and_reason(
+        legacy, delivery, blocked_refresh, changes):
+    row = blocked_refresh(**changes)
+    before = (legacy['home'] / 'app.sqlite3').read_bytes()
+    with pytest.raises(ValueError, match='existing work|Existing configuration work') as refused:
+        await prepare(legacy, delivery)
+    text = str(refused.value)
+    assert row['id'] in text
+    assert 'Conversation' in text
+    if changes.get('configurationBusy'):
+        assert 'Configuration is busy' in text
+    if 'pendingConfiguration' in changes:
+        assert 'Configuration operation has not settled' in text
+    assert all(secret not in text for secret in
+               ('SECRET_CHAT_TITLE', 'SECRET_WEB_MESSAGE', 'SECRET_APPROVAL', '/SECRET_CHECKOUT', str(legacy['workspace'])))
+    assert (legacy['home'] / 'app.sqlite3').read_bytes() == before
+    assert not legacy['state']['installs'] and not (legacy['root'] / setup.RECORD).exists()
+
+
+async def test_blocked_cli_freshness_keeps_native_writer_exclusion(legacy, delivery, blocked_refresh):
+    from amplifier_foundation.session import SessionBusyError, SharedSessionStore
+    blocked_refresh()
+    await prepare(legacy, delivery)
+    store = SharedSessionStore(legacy['workspace'], legacy['session']['id'], root=legacy['ownership'])
+    writer = store.acquire(app='test-detached-CLI')
+    try:
+        with pytest.raises(SessionBusyError):
+            await adoption.activate_existing(legacy['root'], startup=False)
+    finally:
+        writer.release()
+    assert not legacy['state']['installs'] and not (legacy['home'] / setup.BINDING).exists()
+
+
+async def test_blocked_cli_freshness_still_rechecks_changed_intent(legacy, delivery, blocked_refresh):
+    blocked_refresh()
+    await prepare(legacy, delivery)
+    blocked_refresh(configurationPendingRevision=48, configurationRefresh={'phase': 'pending', 'revision': 48})
+    with pytest.raises(ValueError, match='Work, Stop or settings changed'):
+        await adoption.activate_existing(legacy['root'], startup=False)
+    assert not legacy['state']['installs']
 
 
 @pytest.mark.parametrize('changed', [False, True], ids=['preserve', 'changed-hold'])
