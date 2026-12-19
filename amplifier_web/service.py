@@ -5423,6 +5423,7 @@ class AppService:
             if record and record['delivery']['status'] in {'sending', 'queued'}:
                 record['delivery']['status'] = 'unknown' if status == 'unknown' else 'rejected'
                 questions.store.put(record)
+                questions.sync({session['id']})
         message = next((row for row in session['messages'] if row.get('inputId') == input_id and row.get('role') == 'user'), None)
         row = self.db.execute('SELECT receipt FROM commands WHERE id=?', (input_id,)).fetchone()
         parsed_receipt = receipt_mapping(row[0]) if row else None

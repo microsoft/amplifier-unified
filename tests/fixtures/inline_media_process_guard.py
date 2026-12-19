@@ -14,18 +14,26 @@ def install(cache_home, forbidden, observed):
     expected = ContextVar('inline_media_display_spawn', default=None)
 
     def valid(args, kwargs):
-        if (len(args) != 9 or args[:2] != (sys.executable, '-m')
-                or args[2] not in {'amplifier_web.history_projection_worker',
+        if len(args) < 9 or args[0] != sys.executable:
+            return False
+        index = 1
+        flags = []
+        while index < len(args) and args[index] in {'-B', '-s'} and args[index] not in flags:
+            flags.append(args[index])
+            index += 1
+        tail = args[index:]
+        if (len(tail) != 8 or tail[0] != '-m'
+                or tail[1] not in {'amplifier_web.history_projection_worker',
                                    'amplifier_web.shell_query_worker',
                                    'amplifier_web.event_window_worker'}):
             return False
-        if args[3] != '--spool' or args[5] != '--cache-home' or args[7:] != ('--memory-limit', '805306368'):
+        if tail[2] != '--spool' or tail[4] != '--cache-home' or tail[6:] != ('--memory-limit', '805306368'):
             return False
         if kwargs != dict(stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                           stderr=asyncio.subprocess.DEVNULL, limit=4096):
             return False
         try:
-            spool, cache = Path(args[4]), Path(args[6])
+            spool, cache = Path(tail[3]), Path(tail[5])
             return (cache == home and cache.resolve(strict=True) == home
                     and spool.is_dir() and spool.resolve(strict=True) == spool
                     and spool.parent.parent == home

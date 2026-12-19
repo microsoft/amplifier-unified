@@ -1098,8 +1098,14 @@ class SetupManager:
                 if isinstance(prev_entry, dict):
                     prev_entry.pop('enabled', None)
             if remove:
-                if inherited_remove:disabled.add(identity)
-                else:disabled.discard(identity)
+                # Preserve the disabled tombstone for inherited removals and at
+                # global scope (where a bundle beneath global settings can still
+                # declare the same provider identity). Clearing it on owning
+                # project/local removals lets a later global save take effect.
+                if inherited_remove or scope == 'global':
+                    disabled.add(identity)
+                else:
+                    disabled.discard(identity)
             else:
                 disabled.discard(identity)
             set_disabled_providers(settings, disabled)

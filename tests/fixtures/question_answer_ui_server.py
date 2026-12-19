@@ -224,12 +224,14 @@ async def _install(app):
 class ExternalTextCollector:
     """Replace only the wire participant; host admission/settlement stay real."""
     supports_retirement = False
+    supports_awareness = False
+    capabilities = {'image': False, 'embeddedContext': False, 'audio': False}
 
     def __init__(self, allowed):
         self.allowed, self.sent, self.connections = allowed, [], 0
         self.session_id = 'synthetic-text-participant'
 
-    async def connect(self, binding, save_binding, *, source):
+    async def connect(self, binding, save_binding, *, mcp_providers=None, source=None):
         self.connections += 1
         await save_binding({'sessionId': self.session_id})
 
@@ -237,9 +239,10 @@ class ExternalTextCollector:
         assert input_id in self.allowed, 'Only seeded external question inputs may be sent'
         return {'inputId': input_id, 'sessionId': sid, 'actor': actor}
 
-    async def prompt(self, text, *, context, metadata):
+    async def prompt(self, text, *, context, content=None, metadata):
         assert metadata['inputId'] in self.allowed
         assert context is None
+        assert not content
         self.sent.append({'text': text, **metadata})
         return SimpleNamespace(stop_reason='end_turn')
 

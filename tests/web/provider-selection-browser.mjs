@@ -444,7 +444,7 @@ try{
   await activate(model);
   await expect(dialog).toBeVisible();
  };
- await expect(dialog.getByRole('button',{name:/Refresh/})).toHaveCount(0);
+ await expect(dialog.getByRole('button',{name:'Refresh models',exact:true})).toBeVisible();
  await fault('error');
  await refreshModels();
  // A failed refresh keeps the last list and says so. The connections of this

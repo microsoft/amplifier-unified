@@ -974,7 +974,58 @@ async def test_provider_remove_in_owning_scope_deletes_without_ghost_stub(manage
     assert result['providers']==[]
     stored=manager.store.read(tmp_path,'global')
     assert stored['config']['providers']==[]
-    assert 'temp-conn' not in stored.get('configurator',{}).get('disabled',{}).get('providers',[])
+    # At global scope the disabled tombstone stays recorded so a bundle
+    # declaring the same provider identity stays suppressed, while re-saving
+    # clears it cleanly.
+    assert 'temp-conn' in stored.get('configurator',{}).get('disabled',{}).get('providers',[])
+    recreated=await manager.perform('providers.save',{
+        'workspace':str(tmp_path),'scope':'global','id':'temp-conn',
+        'module':'provider-anthropic','config':{'default_model':'claude-fable-5-2'},
+    })
+    assert [row['id'] for row in recreated['providers'] if row['enabled']]==['temp-conn']
+    assert 'temp-conn' not in manager.store.read(tmp_path,'global').get('configurator',{}).get('disabled',{}).get('providers',[])
+
+
+@pytest.mark.asyncio
+async def test_provider_remove_tombstone_scope_interactions(manager,tmp_path):
+    ws_a=tmp_path/'ws-a'
+    ws_b=tmp_path/'ws-b'
+    ws_a.mkdir()
+    ws_b.mkdir()
+
+    # (a) project-save -> project-remove -> global-save yields enabled: True in ws_a
+    await manager.perform('providers.save',{
+        'workspace':str(ws_a),'scope':'project','id':'scoped-conn',
+        'module':'provider-anthropic','config':{'default_model':'claude-fable-5-2'},
+    })
+    await manager.perform('providers.remove',{
+        'workspace':str(ws_a),'scope':'project','id':'scoped-conn',
+    })
+    assert 'scoped-conn' not in manager.store.read(ws_a,'project').get('configurator',{}).get('disabled',{}).get('providers',[])
+    after_global=await manager.perform('providers.save',{
+        'workspace':str(ws_a),'scope':'global','id':'scoped-conn',
+        'module':'provider-anthropic','config':{'default_model':'claude-fable-5-2'},
+    })
+    scoped_row=next(row for row in after_global['providers'] if row['id']=='scoped-conn')
+    assert scoped_row['enabled'] is True
+
+    # (b) global-remove -> project-save re-enables in ws_a while global suppression stays intact in ws_b
+    await manager.perform('providers.save',{
+        'workspace':str(ws_a),'scope':'global','id':'bundle-conn',
+        'module':'provider-anthropic','config':{'default_model':'claude-fable-5-2'},
+    })
+    await manager.perform('providers.remove',{
+        'workspace':str(ws_a),'scope':'global','id':'bundle-conn',
+    })
+    assert 'bundle-conn' in manager.store.read(ws_a,'global').get('configurator',{}).get('disabled',{}).get('providers',[])
+    after_project=await manager.perform('providers.save',{
+        'workspace':str(ws_a),'scope':'project','id':'bundle-conn',
+        'module':'provider-anthropic','config':{'default_model':'claude-fable-5-2'},
+    })
+    ws_a_row=next(row for row in after_project['providers'] if row['id']=='bundle-conn')
+    assert ws_a_row['enabled'] is True
+    assert 'bundle-conn' in manager.store.read(ws_b,'global').get('configurator',{}).get('disabled',{}).get('providers',[])
+    assert 'bundle-conn' in manager.config(ws_b).settings.get('configurator',{}).get('disabled',{}).get('providers',[])
 
 
 @pytest.mark.asyncio

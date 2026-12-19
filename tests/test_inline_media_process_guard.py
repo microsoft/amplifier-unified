@@ -21,7 +21,7 @@ def denied(kind):
 def command(home):
     spool = home / 'projection-spool-fixture' / ('a' * 32)
     spool.mkdir(parents=True)
-    return (sys.executable, '-m', 'amplifier_web.history_projection_worker',
+    return (sys.executable, '-B', '-s', '-m', 'amplifier_web.history_projection_worker',
             '--spool', str(spool), '--cache-home', str(home), '--memory-limit', '805306368')
 
 
@@ -29,19 +29,23 @@ OPTIONS = dict(stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                stderr=asyncio.subprocess.DEVNULL, limit=4096)
 
 
-@pytest.mark.parametrize('change', ['module', 'script', 'extra', 'cache', 'spool', 'memory', 'env', 'cwd', 'stdio'])
+@pytest.mark.parametrize('change', ['module', 'script', 'flag', 'dup-flag', 'extra', 'cache', 'spool', 'memory', 'env', 'cwd', 'stdio'])
 async def test_rejects_substituted_process_or_boundary(tmp_path, change):
     args, options = list(command(tmp_path)), dict(OPTIONS)
     if change == 'module':
-        args[2] = 'amplifier_web.runtime_worker'
+        args[4] = 'amplifier_web.runtime_worker'
     elif change == 'script':
-        args[1:3] = ['-c', 'print(1)']
+        args[3:5] = ['-c', 'print(1)']
+    elif change == 'flag':
+        args.insert(1, '-u')
+    elif change == 'dup-flag':
+        args.insert(1, '-B')
     elif change == 'extra':
         args.append('--arbitrary')
     elif change == 'cache':
-        args[6] = str(tmp_path.parent)
+        args[8] = str(tmp_path.parent)
     elif change == 'spool':
-        args[4] = str(tmp_path)
+        args[6] = str(tmp_path)
     elif change == 'memory':
         args[-1] = '9999999999'
     elif change == 'stdio':
@@ -132,14 +136,16 @@ assert subprocess.Popen is original
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize('module', ['amplifier_web.history_projection_worker',
+@pytest.mark.parametrize('module', [None,
+                                   'amplifier_web.history_projection_worker',
                                    'amplifier_web.shell_query_worker',
                                    'amplifier_web.event_window_worker'])
 async def test_real_owned_projector_starts_and_closes_without_runtime(tmp_path, module):
     from amplifier_web.history_projection_process import ProcessProjector
     observed = []
     restore = guard.install(tmp_path, denied, lambda: observed.append(True))
-    owner = ProcessProjector(tmp_path, _command=(sys.executable, '-m', module))
+    owner = (ProcessProjector(tmp_path) if module is None
+             else ProcessProjector(tmp_path, _command=(sys.executable, '-B', '-s', '-m', module)))
     process = None
     try:
         await owner._home()

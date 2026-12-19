@@ -119,12 +119,19 @@ async def drain(service, sid, explicit_resume=False):
             if busy(service, session) and not steering:
                 return
             owner.selected(session, captured['queueParticipant'])
+            question = service.questions.for_input(sid, head['id'])
             item, captured = take_for_send(service, session, head['id'], queue['revision'], manual=False)
             revision = session.get('interruptionRevision', 0)
-            message = service._message(session, 'user', item['text'], 'chat',
+            extra = {}
+            if question:
+                extra['questionId'] = question['id']
+                provenance = (question.get('answer') or {}).get('provenance')
+                if provenance:
+                    extra['answerProvenance'] = copy.deepcopy(provenance)
+            message = service._message(session, 'user', item['text'], 'question' if question else 'chat',
                 inputId=item['id'], inputOrigin=captured.get('queueOrigin', 'ui'),
                 attachments=copy.deepcopy(item.get('attachments', [])),
-                delivery={'status': 'sending'}, interruptionRevision=revision)
+                delivery={'status': 'sending'}, interruptionRevision=revision, **extra)
             owner.capture_recipient(session, message, captured['queueParticipant'])
             if steering:
                 message['externalSteering'] = {'activeInputId': turn.input_id, 'status': 'sending'}
@@ -134,10 +141,10 @@ async def drain(service, sid, explicit_resume=False):
                 from .execution import ensure_turn
                 ensure_turn(session, item['id'], item['text'])
             receipt(service, session, item['id'], 'sending')
-            question = service.questions.for_input(sid, item['id'])
             if question:
                 question['delivery'].update(status='sending', updatedAt=time.time())
                 service.questions.store.put(question)
+                service.questions.sync({sid})
             service._publish_changes(sessions={sid})
             snapshot = copy.deepcopy(session)
         if not steering:
