@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 import copy
 import json
@@ -30,6 +31,9 @@ _CURRENT_GENERATION = object()
 _LOG = logging.getLogger(__name__)
 _WINDOWS = os.name == 'nt'
 _WINDOWS_STOP_SECONDS = 15.0
+_CURRENT_INPUT_ADMISSION: ContextVar[tuple[Any, str, object] | None] = ContextVar(
+    'amplifier_web_current_input_admission', default=None
+)
 
 
 @dataclass
@@ -430,6 +434,7 @@ class RuntimeManager:
         self.progress_interval = progress_interval
         self.workers: dict[str, dict] = {}
         self._preparations: dict[str, dict] = {}
+        self._input_admissions: dict[str, set[object]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._closed = False
         self._retired = {}
@@ -496,7 +501,7 @@ class RuntimeManager:
         if lock.locked():
             return 'busy'
         async with lock:
-            if self._closed or guard() or self.retention.protected(session_id):
+            if self._closed or guard() or self.retention.is_protected(session_id):
                 return 'busy'
             self._check_preparation_cleanup(session_id)
             binding = self._ephemeral_mcp.get(session_id)
@@ -522,7 +527,7 @@ class RuntimeManager:
             if result is not True:
                 return 'busy' if result is False else 'unknown'
         async with lock:
-            if (self._closed or guard() or self.retention.protected(session_id)
+            if (self._closed or guard() or self.retention.is_protected(session_id)
                     or self.workers.get(session_id) is not None
                     or self._ephemeral_mcp.get(session_id) != binding):
                 return 'busy'
@@ -537,6 +542,7 @@ class RuntimeManager:
                 return False
             row = self.workers.get(session_id)
             if (not row or row.get('runtimeOwnerId') != owner_id
+                    or self.has_input_admission(session_id)
                     or not self.retention.eligible(row) or session_id in self._ephemeral_mcp):
                 return False
             pending = self.retention.schedule(session_id, row)
@@ -581,6 +587,39 @@ class RuntimeManager:
         ):
             raise ValueError('The task execution folder changed before runtime admission. Retry from the current task state; no input was replayed.')
         return current
+
+    @contextmanager
+    def _admitting_input(self, sid):
+        token = object()
+        tokens = self._input_admissions.setdefault(sid, set())
+        tokens.add(token)
+        try:
+            owner = asyncio.current_task()
+        except RuntimeError:
+            owner = None
+        reset = _CURRENT_INPUT_ADMISSION.set((owner, sid, token))
+        try:
+            yield
+        finally:
+            _CURRENT_INPUT_ADMISSION.reset(reset)
+            tokens.discard(token)
+            if not tokens:
+                self._input_admissions.pop(sid, None)
+
+    def has_input_admission(self, sid, *, exclude_current=False):
+        """True while an input send, retry, or peer admission is in flight for this session."""
+        tokens = self._input_admissions.get(sid)
+        if not tokens:
+            return False
+        if exclude_current:
+            current = _CURRENT_INPUT_ADMISSION.get()
+            try:
+                task = asyncio.current_task()
+            except RuntimeError:
+                task = None
+            if current is not None and current[0] is task and current[1] == sid:
+                return bool(tokens - {current[2]})
+        return True
 
     def pending_session_ids(self):
         return sorted({sid for sid, lock in self._locks.items() if lock.locked()} | {
@@ -735,7 +774,7 @@ class RuntimeManager:
     async def start(self, session: dict, emit: Emitter, *, preserve_emit=False, guard=None, preserve_configuration=False):
         sid = session["id"]
         while True:
-            async with self._admission(sid):
+            async with self._admission(sid, pre_input_start=True):
                 if guard is not None: guard()
                 current = self.workers.get(sid)
                 if (current and current["process"].returncode is None
@@ -747,7 +786,8 @@ class RuntimeManager:
                             current['start_session']['workspace'], current['runtime_id'],
                             self.home or os.environ.get("AMPLIFIER_WEB_HOME", Path.home() / ".amplifier-unified"),
                             extra_paths=current.get('configurationInputs', ())) != baseline:
-                        if (not self.retention.eligible(current) or self.retention.protected(sid)
+                        if (not self.retention.eligible(current)
+                                or self.retention.is_protected(sid, exclude_current=True)
                                 or sid in self._ephemeral_mcp):
                             raise RuntimeStartupError(_PREVIOUS_SETTINGS_IN_USE)
                         pending = self.retention.schedule(sid, current)
@@ -764,7 +804,7 @@ class RuntimeManager:
                 raise RuntimeStartupError(_PREVIOUS_SETTINGS_IN_USE)
 
     @asynccontextmanager
-    async def _admission(self, sid):
+    async def _admission(self, sid, *, pre_input_start=False):
         refused = None
         while True:
             async with self._locks.setdefault(sid, asyncio.Lock()):
@@ -786,8 +826,8 @@ class RuntimeManager:
                 elif retirement is not None and not retirement.done():
                     pending = retirement
                 elif (row and row.get('update_pending') and self.retention.eligible(row)
-                        and row is not refused and not self.retention.protected(sid)
-                        and sid not in self._ephemeral_mcp):
+                        and row is not refused and sid not in self._ephemeral_mcp
+                        and not self.retention.is_protected(sid, exclude_current=pre_input_start)):
                     # Admission wins races with the periodic retirement sweep.
                     # Wait for the same acknowledged handshake before new work.
                     pending = self.retention.schedule(sid, row)
@@ -1877,6 +1917,22 @@ class RuntimeManager:
         with measure(self, 'input.runtime.ack', session_id=sid) if op in {'send', 'retry'} else nullcontext():
             return await self._reply(*pending, op=op, args=args)
 
+    async def _start_and_request_input(self, session, emit, op, *, start_guard, extra_guard=None, fork_choice=None, **arguments):
+        sid = session['id']
+        prepared_guard = await self._start_for_input(
+            session, emit, admission_check=start_guard,
+            **({'fork_choice': fork_choice} if fork_choice else {}),
+        )
+        if fork_choice and fork_choice.get('connection'):
+            arguments['applied_fork_choice'] = fork_choice
+        def request_guard():
+            start_guard()
+            if prepared_guard:
+                prepared_guard()
+            if extra_guard:
+                extra_guard()
+        return await self._request(sid, op, guard=request_guard, **arguments)
+
     async def _request_unlocked(self, sid, op, **args):
         return await self._reply(*await self._admit(sid, op, args), op=op, args=args)
 
@@ -1899,6 +1955,11 @@ class RuntimeManager:
         execution = None if passive else self._check_execution(sid, allow_fenced=safe)
         row = self.workers.get(sid)
         if not row or row["process"].returncode is not None:
+            if op in {"send", "retry"}:
+                raise RuntimeStartupError(
+                    "The conversation worker stopped before accepting your message. "
+                    "This attempt did not send your message."
+                )
             raise RuntimeError("Session is not running")
         if op in {"send", "retry", "resume", "worker.message", "worker.steer"} or (
                 op == "control" and args.get("operation") in INPUT_CONTROLS | {"tool.invoke"}):
@@ -2001,13 +2062,9 @@ class RuntimeManager:
                 admission_check()
             update_gate(session['id'], input_id)
         current_input()
-        configuration_guard = None
-        def guard():
-            current_input()
-            message = next((m for m in session.get('messages', []) if m.get('inputId') == input_id), {})
-            getattr(self, 'update_message_guard', lambda sid, message: None)(session['id'], message)
-            if configuration_guard:
-                configuration_guard()
+        def message_guard():
+            current_message = next((m for m in session.get('messages', []) if m.get('inputId') == input_id), {})
+            getattr(self, 'update_message_guard', lambda sid, message: None)(session['id'], current_message)
         def start_guard():
             current_input()
             update_gate(session['id'], input_id, new_turn=True)
@@ -2016,61 +2073,55 @@ class RuntimeManager:
             reply_context=message.get("replyTo"),
             context_binding=session.get('surfaceInputs', {}).get(input_id, {'clientId': None, 'targets': []}),
             attachments=message.get("attachments", []))
-        if message.get('queuedTurnOnly'):
-            def idle_guard():
-                start_guard()
-                current = self._check_execution(session['id'], session)
-                if current is not None and current.get('activeGenerationId'):
-                    raise QueuedTurnDeferred()
-            try:
-                idle_guard()
-                configuration_guard = await self._start_for_input(session, emit, admission_check=idle_guard)
-                def queued_guard():
+        with self._admitting_input(session['id']):
+            if message.get('queuedTurnOnly'):
+                def idle_guard():
+                    start_guard()
+                    current = self._check_execution(session['id'], session)
+                    if current is not None and current.get('activeGenerationId'):
+                        raise QueuedTurnDeferred()
+                try:
                     idle_guard()
-                    guard()
-                return await self._request(session['id'], 'send', guard=queued_guard,
-                                           idle_only=True, **arguments)
-            except QueuedTurnDeferred:
-                return {'accepted': False, 'effect': 'none', 'queueDeferred': True}
-        if message.get('recoveryAllowance') is not None:
-            if (message.get('inputOrigin') not in {'ui', 'user'} or message.get('role') != 'user'
-                    or message.get('handoffOrigin') or message.get('steering') or message.get('updateAdmission')
-                    or session.get('pendingModelSelection') or session.get('pendingBundleSelection')):
-                raise RuntimeStartupError('This recovery allowance requires a new ordinary message from this chat.')
-            arguments['recovery_allowance'] = message['recoveryAllowance']
-        if message.get('recoveryAllowance') is None:
-            # Every ordinary follow-up belongs with work already in progress.
-            # Ask the actual owner before checking future configuration stamps;
-            # the display snapshot may lag a continuing or newly finished turn.
-            # An idle owner declines without effects so normal preparation can
-            # apply the latest settings. Recovery allowances still need that
-            # preparation path even when a worker exists.
-            pending = None
-            async with self._admission(session['id']):
-                guard()
-                row = self.workers.get(session['id'])
-                if (row and row['process'].returncode is None and not row.get('closing')
-                        and row['ready'].done() and not row['ready'].cancelled() and not row['ready'].exception()):
-                    pending = await self._admit(session['id'], 'send',
-                        {**arguments, 'configuration_if_idle': True})
-            if pending is not None:
-                result = await self._reply(*pending, op='send', args=arguments)
-                if not (isinstance(result, dict) and result.get('accepted') is False
-                        and result.get('effect') == 'none' and result.get('configurationRequired') is True):
-                    return result  # Accepted/unknown/failed input is never resubmitted.
-        if session.get('fileAccessPending'):
-            raise RuntimeStartupError('File permissions are awaiting application. No input was sent.')
-        start_guard()
-        from .next_message_configuration import saved_fork_choice
-        fork_choice = saved_fork_choice(session, message)
-        configuration_guard = await self._start_for_input(session, emit, admission_check=start_guard,
-            **({'fork_choice': fork_choice} if fork_choice else {}))
-        if fork_choice and fork_choice.get('connection'):
-            arguments['applied_fork_choice'] = fork_choice
-        def new_turn_guard():
+                    return await self._start_and_request_input(
+                        session, emit, 'send', start_guard=idle_guard, extra_guard=message_guard,
+                        idle_only=True, **arguments)
+                except QueuedTurnDeferred:
+                    return {'accepted': False, 'effect': 'none', 'queueDeferred': True}
+            if message.get('recoveryAllowance') is not None:
+                if (message.get('inputOrigin') not in {'ui', 'user'} or message.get('role') != 'user'
+                        or message.get('handoffOrigin') or message.get('steering') or message.get('updateAdmission')
+                        or session.get('pendingModelSelection') or session.get('pendingBundleSelection')):
+                    raise RuntimeStartupError('This recovery allowance requires a new ordinary message from this chat.')
+                arguments['recovery_allowance'] = message['recoveryAllowance']
+            if message.get('recoveryAllowance') is None:
+                # Every ordinary follow-up belongs with work already in progress.
+                # Ask the actual owner before checking future configuration stamps;
+                # the display snapshot may lag a continuing or newly finished turn.
+                # An idle owner declines without effects so normal preparation can
+                # apply the latest settings. Recovery allowances still need that
+                # preparation path even when a worker exists.
+                pending = None
+                async with self._admission(session['id'], pre_input_start=True):
+                    current_input()
+                    message_guard()
+                    row = self.workers.get(session['id'])
+                    if (row and row['process'].returncode is None and not row.get('closing')
+                            and row['ready'].done() and not row['ready'].cancelled() and not row['ready'].exception()):
+                        pending = await self._admit(session['id'], 'send',
+                            {**arguments, 'configuration_if_idle': True})
+                if pending is not None:
+                    result = await self._reply(*pending, op='send', args=arguments)
+                    if not (isinstance(result, dict) and result.get('accepted') is False
+                            and result.get('effect') == 'none' and result.get('configurationRequired') is True):
+                        return result  # Accepted/unknown/failed input is never resubmitted.
+            if session.get('fileAccessPending'):
+                raise RuntimeStartupError('File permissions are awaiting application. No input was sent.')
             start_guard()
-            guard()
-        return await self._request(session["id"], "send", guard=new_turn_guard, **arguments)
+            from .next_message_configuration import saved_fork_choice
+            fork_choice = saved_fork_choice(session, message)
+            return await self._start_and_request_input(
+                session, emit, "send", start_guard=start_guard, extra_guard=message_guard,
+                fork_choice=fork_choice, **arguments)
 
     async def steer(self, session, text, input_id, emit):
         """Target the existing worker only; steering can never start a worker."""
@@ -2100,62 +2151,67 @@ class RuntimeManager:
         reason = guard()
         if reason:
             return {"accepted": False, "reason": reason}
-        if arguments.get('automaticDelivery') is True:
-            # Like an ordinary follow-up, automatic peer guidance first belongs
-            # to the running owner and its mounted settings. Only the native
-            # idle refusal permits preparation with future settings. Cached
-            # status/generation hints cannot decide this boundary.
-            pending = None
-            args = {'operation': 'coordination.deliver', 'arguments': arguments,
-                    'configuration_if_idle': True}
-            async with self._admission(session['id']):
-                try:
-                    update_gate()
-                except UpdateDeferred:
-                    return {"accepted": False, "effect": "none", "waitingForUpdate": True}
-                reason = guard()
-                if reason:
-                    return {"accepted": False, "effect": "none", "reason": reason}
-                row = self.workers.get(session['id'])
-                if (row and row['process'].returncode is None and not row.get('closing')
-                        and row['ready'].done() and not row['ready'].cancelled() and not row['ready'].exception()):
-                    self._check_execution(session['id'], session)
-                    pending = await self._admit(session['id'], 'control', args)
-            if pending is not None:
-                result = await self._reply(*pending, op='control', args=args)
-                if not (isinstance(result, dict) and result.get('accepted') is False
-                        and result.get('effect') == 'none' and result.get('configurationRequired') is True):
-                    return result  # Accepted, held and unknown inputs never replay.
-                try:
-                    update_gate()
-                except UpdateDeferred:
-                    return {"accepted": False, "effect": "none", "waitingForUpdate": True}
-                reason = guard()
-                if reason:
-                    return {"accepted": False, "effect": "none", "reason": reason}
-        try:
-            configuration_guard = await self._start_for_input(session, emit)
-        except (RuntimeStartupError, SessionInUseError, asyncio.CancelledError) as exc:
-            # Positive evidence from this attempt's pre-admission boundary.
-            # This is never inferred from worker-row absence after restart.
-            if isinstance(exc, asyncio.CancelledError) and asyncio.current_task().cancelling():
-                raise RuntimePreparationCancelled("Preparation cancelled before input admission.") from exc
-            return {"accepted": False, "delivery": "not_sent",
-                    "reason": str(exc) or "Preparation cancelled before input admission."}
-        async with self._admission(session["id"]):
+        with self._admitting_input(session["id"]):
+            if arguments.get('automaticDelivery') is True:
+                # Like an ordinary follow-up, automatic peer guidance first belongs
+                # to the running owner and its mounted settings. Only the native
+                # idle refusal permits preparation with future settings. Cached
+                # status/generation hints cannot decide this boundary.
+                pending = None
+                args = {'operation': 'coordination.deliver', 'arguments': arguments,
+                        'configuration_if_idle': True}
+                async with self._admission(session['id'], pre_input_start=True):
+                    try:
+                        update_gate()
+                    except UpdateDeferred:
+                        return {"accepted": False, "effect": "none", "waitingForUpdate": True}
+                    reason = guard()
+                    if reason:
+                        return {"accepted": False, "effect": "none", "reason": reason}
+                    row = self.workers.get(session['id'])
+                    if (row and row['process'].returncode is None and not row.get('closing')
+                            and row['ready'].done() and not row['ready'].cancelled() and not row['ready'].exception()):
+                        self._check_execution(session['id'], session)
+                        pending = await self._admit(session['id'], 'control', args)
+                if pending is not None:
+                    result = await self._reply(*pending, op='control', args=args)
+                    if not (isinstance(result, dict) and result.get('accepted') is False
+                            and result.get('effect') == 'none' and result.get('configurationRequired') is True):
+                        return result  # Accepted, held and unknown inputs never replay.
+                    try:
+                        update_gate()
+                    except UpdateDeferred:
+                        return {"accepted": False, "effect": "none", "waitingForUpdate": True}
+                    reason = guard()
+                    if reason:
+                        return {"accepted": False, "effect": "none", "reason": reason}
             try:
-                update_gate()
-            except UpdateDeferred:
-                return {"accepted": False, "effect": "none", "waitingForUpdate": True}
-            reason = guard()
-            if reason:
-                return {"accepted": False, "reason": reason}
-            if configuration_guard:
-                configuration_guard()
-            operation = "coordination.deliver" if arguments.get("automaticDelivery") is True else "coordination.submit"
-            args = {"operation": operation, "arguments": arguments}
-            pending = await self._admit(session["id"], "control", args)
-        return await self._reply(*pending, op="control", args=args)
+                configuration_guard = await self._start_for_input(session, emit)
+            except (RuntimeStartupError, SessionInUseError, asyncio.CancelledError) as exc:
+                # Positive evidence from this attempt's pre-admission boundary.
+                # This is never inferred from worker-row absence after restart.
+                if isinstance(exc, asyncio.CancelledError) and asyncio.current_task().cancelling():
+                    raise RuntimePreparationCancelled("Preparation cancelled before input admission.") from exc
+                return {"accepted": False, "delivery": "not_sent",
+                        "reason": str(exc) or "Preparation cancelled before input admission."}
+            async with self._admission(session["id"]):
+                try:
+                    update_gate()
+                except UpdateDeferred:
+                    return {"accepted": False, "effect": "none", "waitingForUpdate": True}
+                reason = guard()
+                if reason:
+                    return {"accepted": False, "reason": reason}
+                if configuration_guard:
+                    configuration_guard()
+                row = self.workers.get(session["id"])
+                if not row or row["process"].returncode is not None:
+                    return {"accepted": False, "delivery": "not_sent",
+                            "reason": "The recipient worker stopped before accepting the message."}
+                operation = "coordination.deliver" if arguments.get("automaticDelivery") is True else "coordination.submit"
+                args = {"operation": operation, "arguments": arguments}
+                pending = await self._admit(session["id"], "control", args)
+            return await self._reply(*pending, op="control", args=args)
 
     async def collaboration_steer(self, session, arguments, guard, emit):
         """Guard an existing owner's exact generation; never start an idle turn."""
@@ -2304,11 +2360,13 @@ class RuntimeManager:
             if update_gate := getattr(self, 'update_input_gate', None):
                 update_gate(session['id'], input_id)
         retry_admission()
-        guard = await self._start_for_input(session, emit, admission_check=retry_admission)
-        return await self._request(session['id'], 'retry', guard=guard, text=text, input_id=input_id,
-            reply_context=next((m.get('replyTo') for m in session.get('messages',[]) if m.get('inputId')==input_id),None),
-            context_binding=session.get('surfaceInputs', {}).get(input_id, {'clientId': None, 'targets': []}),
-            attachments=next((m.get('attachments', []) for m in session.get('messages', []) if m.get('inputId') == input_id), []))
+        message = next((m for m in session.get('messages', []) if m.get('inputId') == input_id), {})
+        with self._admitting_input(session['id']):
+            return await self._start_and_request_input(
+                session, emit, 'retry', start_guard=retry_admission, text=text, input_id=input_id,
+                reply_context=message.get('replyTo'),
+                context_binding=session.get('surfaceInputs', {}).get(input_id, {'clientId': None, 'targets': []}),
+                attachments=message.get('attachments', []))
 
     async def takeover(self, session, emit, expected_owner=None, timeout=30):
         """One deliberate request; a competing successor is never asked to yield."""

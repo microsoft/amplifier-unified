@@ -5775,7 +5775,15 @@ class AppService:
                 # the existing save guard finds changed status/navigation/attention.
                 self._publish_changes(sessions={session['id']}, detail_only=True,
                                       globals={'view'} if self.clients.record() is None else ())
+                self._maybe_refresh_settled_configuration(current, input_id)
         return send_result
+
+    def _maybe_refresh_settled_configuration(self, session, input_id):
+        """Trigger a deferred configuration refresh if this exact input's generation already finished idle."""
+        gen = session.get('collaborationGeneration') or {}
+        if (session.get('configurationPending') and session.get('status') == 'idle'
+                and gen.get('terminal') and input_id in gen.get('inputIds', ())):
+            self._task(self.refresh_configuration(session['id']))
 
     def _clear_sent_draft(self, current, sent, text, preserve_draft):
         attached = {row['id'] for row in sent.get('attachments', [])}
@@ -6794,6 +6802,8 @@ class AppService:
     def _claim_configuration_refresh(self,session):
         """Reserve an idle runtime under the service lock before deferring it."""
         if (session.get('historyManaged') and not session.get('fileAccessPending')) or not session.get('configurationPending') or session['status'] not in {'idle','stopped','interrupted','error'}:return
+        has_input_admission = getattr(self.runtime, 'has_input_admission', None)
+        if callable(has_input_admission) and has_input_admission(session['id']):return
         if session.get('configurationBusy') and not self._unmounted_held_refresh(session):return
         if session.get('ownership', {}).get('status') in {'blocked', 'yielding', 'yielded', 'yield-failed', 'taking-over'}:return
         workers=getattr(self.runtime,'workers',None)
