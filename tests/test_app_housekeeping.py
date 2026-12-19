@@ -435,16 +435,16 @@ def test_prune_legacy_runtime_content_removes_inactive_and_fails_closed(tmp_path
     (active_content / 'bundle.yaml').write_text('bundle: {name: live}\n')
 
     # Fail closed when active_session_ids or process_text is None.
-    assert app_housekeeping.prune_legacy_runtime_content(tmp_path, None, process_text='') == {
+    assert hk.prune_legacy_runtime_content(tmp_path, None, process_text='') == {
         'removed': 0, 'reclaimedBytes': 0,
     }
-    assert app_housekeeping.prune_legacy_runtime_content(tmp_path, set(), process_text=None) == {
+    assert hk.prune_legacy_runtime_content(tmp_path, set(), process_text=None) == {
         'removed': 0, 'reclaimedBytes': 0,
     }
     assert idle_content.exists() and active_content.exists()
 
     # Inactive session's dead runtime-content is removed; active session's is kept.
-    result = app_housekeeping.prune_legacy_runtime_content(
+    result = hk.prune_legacy_runtime_content(
         tmp_path, {'active-session'}, process_text='python3 runtime_worker.py',
     )
     assert result['removed'] == 1

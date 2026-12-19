@@ -87,17 +87,16 @@ async def test_provider_probe_uses_current_package_with_old_generation_retained(
 async def test_explicit_generation_command_keeps_its_qualified_runtime(channel, monkeypatch):
     from amplifier_web import runtime_environment
 
-    project = channel.home / 'qualified-old-generation'
-    prepared = []
-    monkeypatch.setattr('amplifier_web.host_dependencies.require_uv', lambda: 'fixture-uv')
-    def prepare(home, generation):
-        prepared.append((home, generation))
-        return project
-    monkeypatch.setattr(runtime_environment, 'prepare_project', prepare)
+    monkeypatch.setattr('amplifier_web.host_dependencies.require_uv',
+        lambda: pytest.fail('Packaged runtime command must not invoke uv'))
+    monkeypatch.setattr(runtime_environment, 'prepare_project',
+        lambda *args, **kwargs: pytest.fail('Packaged runtime command must not prepare a uv project'))
     command = RuntimeManager()._command(channel.old, home=channel.home)
-    assert command[0] == 'fixture-uv'
-    assert RuntimeManager.project_path(command) == str(project)
-    assert prepared == [(channel.home, channel.old)]
+    assert command[:3] == [str(channel.runtime.python), '-B', '-s']
+    assert command[3].endswith('runtime_worker.py')
+    non_packaged = RuntimeManager()._command(channel.old, home=channel.home, packaged=None)
+    assert non_packaged[:2] == [sys.executable, '-B']
+    assert non_packaged[2].endswith('runtime_worker.py')
     unchanged(channel)
 
 
@@ -246,7 +245,7 @@ async def test_prebuilt_check_skips_component_resolvers_but_checks_independent_t
 
 @pytest.fixture
 async def worker(channel, monkeypatch):
-    from amplifier_web.runtime_profiles import ensure as real_ensure
+    from amplifier_web import runtime_environment
     manager = RuntimeManager()
     manager.home = channel.home
     manager.retention.wake = lambda: None
@@ -257,10 +256,10 @@ async def worker(channel, monkeypatch):
         return await original_spawn(sys.executable, '-c', SCRIPT, **kwargs)
     monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
     monkeypatch.setattr('amplifier_web.runtime._WINDOWS', False)
-    async def ensure(home, generation, session, **kwargs):
+    def prepare_project(home, generation=None, **kwargs):
         preparations.append(generation)
-        return generation
-    monkeypatch.setattr('amplifier_web.runtime_profiles.ensure', ensure)
+        return runtime_environment.project_path(home, generation)
+    monkeypatch.setattr(runtime_environment, 'prepare_project', prepare_project)
     original_command = manager._command
     def command(generation, **kwargs):
         if kwargs.get('packaged') is not None:
@@ -270,7 +269,7 @@ async def worker(channel, monkeypatch):
     async def emit(*args): pass
     session = {'id': 'chat', 'workspace': str(channel.home), 'bundle': 'work'}
     yield SimpleNamespace(manager=manager, commands=commands, preparations=preparations,
-                          session=session, emit=emit, real_ensure=real_ensure)
+                          session=session, emit=emit)
     await manager.close()
 
 
@@ -321,7 +320,6 @@ async def test_unused_module_alias_never_selects_a_retained_generation(channel, 
     from amplifier_web import runtime_profiles
     from amplifier_web.runtime_environment import project_path, _WINDOWS
     channel.config.settings['sources'] = {'modules': {'custom': 'git+https://example.invalid/custom@main'}}
-    monkeypatch.setattr(runtime_profiles, 'ensure', worker.real_ensure)
     async def no_resolution(*args, **kwargs):
         pytest.fail('An uncovered consumer worker attempted package preparation')
     monkeypatch.setattr(updates, 'process', no_resolution)
@@ -377,10 +375,8 @@ async def test_unused_module_alias_never_selects_a_retained_generation(channel, 
         assert not (channel.home / 'updates/profiles').exists()
 
 
-@pytest.mark.parametrize('operation', ['install', 'validate', 'application'])
+@pytest.mark.parametrize('operation', ['install', 'application'])
 async def test_composed_install_refuses_stale_component_candidate_before_effects(channel, monkeypatch, operation):
-    from amplifier_web import runtime_environment
-    from amplifier_web.consumer_runtime import PrebuiltRuntimeUnavailable
     from amplifier_web.service import AppService
     async def close(): pass
     service = AppService(channel.home, SimpleNamespace(close=close), workspace=channel.home)
@@ -391,25 +387,21 @@ async def test_composed_install_refuses_stale_component_candidate_before_effects
     calls = []
     async def application(): calls.append('application')
     async def forbidden(*args, **kwargs): pytest.fail('Consumer component candidate was prepared')
-    monkeypatch.setattr(runtime_environment, 'stage', forbidden)
     monkeypatch.setattr(updates, 'process', forbidden)
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', forbidden)
     monkeypatch.setattr(manager, 'app', application)
     try:
-        if operation == 'validate':
-            with pytest.raises(PrebuiltRuntimeUnavailable):
-                await manager._validate(channel.home / 'not-created', 'b'*32)
+        service.state['updates'].update(phase='available', available=1,
+            appAvailable=operation == 'application')
+        await manager.install()
+        if operation == 'application':
+            assert calls == ['application']
         else:
-            service.state['updates'].update(phase='available', available=1,
-                appAvailable=operation == 'application')
-            await manager.install()
-            if operation == 'application':
-                assert calls == ['application']
-            else:
-                assert not calls and manager.inventory[0]['status'] == 'unavailable'
-                assert not manager.inventory[0]['eligible']
-                assert 'No packaged update covers' in service.state['updates']['detail']
+            assert not calls and manager.inventory[0]['status'] == 'unavailable'
+            assert not manager.inventory[0]['eligible']
+            assert 'No packaged update covers' in service.state['updates']['detail']
         assert set(path.name for path in (channel.home / 'updates/releases').iterdir()) == {channel.old}
-        assert not (channel.home / 'not-created').exists()
+        assert not (channel.home / 'runtime').exists()
         assert manager.diagnostics.state.get('batch', {}).get('kind') != 'ecosystem'
         unchanged(channel)
     finally:
@@ -418,7 +410,7 @@ async def test_composed_install_refuses_stale_component_candidate_before_effects
 
 @pytest.mark.parametrize('fault', ['checksum', 'immutable', 'interpreter', 'missing-qualification', 'qualification', 'manifest'])
 async def test_invalid_claimed_consumer_evidence_never_authorizes_online_preparation(channel, monkeypatch, fault):
-    from amplifier_web import consumer_runtime, runtime_environment
+    from amplifier_web import consumer_runtime
     if fault == 'checksum':
         monkeypatch.delenv('AMPLIFIER_CONSUMER_BUNDLE_SHA256')
     elif fault == 'immutable':
@@ -432,13 +424,13 @@ async def test_invalid_claimed_consumer_evidence_never_authorizes_online_prepara
     else:
         (channel.runtime.folder / 'bundle.json').write_text('{}')
     async def forbidden(*args, **kwargs): pytest.fail('An invalid serving claim reached package preparation')
-    monkeypatch.setattr(runtime_environment, 'stage', forbidden)
-    manager = SimpleNamespace(home=channel.home)
+    monkeypatch.setattr(updates, 'process', forbidden)
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', forbidden)
     with pytest.raises((ValueError, KeyError, OSError)):
         consumer_runtime.prebuilt_required(channel.home)
     with pytest.raises((ValueError, KeyError, OSError)):
-        await updates.UpdateManager._validate(manager, channel.home / 'not-created', 'b'*32)
-    assert not (channel.home / 'not-created').exists()
+        update_sequence.classify(channel.home, [])
+    assert not (channel.home / 'runtime').exists()
 
 
 @pytest.mark.parametrize('composition', [None, {}, {'schemaVersion': 1}, 'unverified'])

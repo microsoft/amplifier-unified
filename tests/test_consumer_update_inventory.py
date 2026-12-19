@@ -159,17 +159,28 @@ async def test_unrepresented_declarations_refuse_online_preparation(packaged, mo
 
 
 async def test_legacy_packaged_custom_start_and_update_refuse_before_resolver(packaged, monkeypatch):
-    from amplifier_web.consumer_runtime import prebuilt_required, PrebuiltRuntimeUnavailable
+    from amplifier_web.consumer_runtime import PREBUILT_UNAVAILABLE, prebuilt_required
     from amplifier_web.runtime import RuntimeManager, RuntimeStartupError
-    from amplifier_web import runtime_environment
+    from amplifier_web.service import AppService
     packaged.config.settings['sources'] = {'modules': {'custom': 'git+https://example.invalid/custom@main'}}
     assert prebuilt_required(packaged.home)
     async def forbidden(*args, **kwargs): pytest.fail('Packaged runtime attempted preparation or a worker spawn')
     monkeypatch.setattr(updates, 'process', forbidden)
-    monkeypatch.setattr(runtime_environment, 'stage', forbidden)
     monkeypatch.setattr(asyncio, 'create_subprocess_exec', forbidden)
-    with pytest.raises(PrebuiltRuntimeUnavailable):
-        await updates.UpdateManager._validate(SimpleNamespace(home=packaged.home), packaged.home/'absent', 'b'*32)
+    async def close(): pass
+    service = AppService(packaged.home, SimpleNamespace(close=close), workspace=packaged.home)
+    updater = updates.UpdateManager(service)
+    service.update_manager = updater
+    updater.inventory = [{**SOURCES[0], 'id': 'custom', 'kind': 'bundle / module',
+                          'current': 'e' * 40, 'latest': 'f' * 40, 'status': 'update', 'eligible': True}]
+    try:
+        service.state['updates'].update(phase='available', available=1, appAvailable=False)
+        await updater.install()
+        assert updater.inventory[0]['status'] == 'unavailable'
+        assert not updater.inventory[0]['eligible']
+        assert service.state['updates']['detail'] == PREBUILT_UNAVAILABLE
+    finally:
+        await service.close()
     manager = RuntimeManager()
     manager.home = packaged.home
     async def emit(*args): pass
@@ -209,7 +220,7 @@ async def test_repeated_inventory_reuses_payload_proof_across_configuration_chan
 @pytest.mark.parametrize('indexed', [False, True])
 @pytest.mark.parametrize('change', ['unchanged', 'source', 'active-profile'])
 async def test_inventory_fences_changes_while_payload_classification_yields(packaged, monkeypatch, indexed, change):
-    from amplifier_web import runtime_environment, update_sources
+    from amplifier_web import update_sources
     from amplifier_web.service import AppService
 
     async def close():
@@ -223,7 +234,6 @@ async def test_inventory_fences_changes_while_payload_classification_yields(pack
     async def empty(*args):
         return []
     monkeypatch.setattr(update_sources, 'bindings', empty)
-    monkeypatch.setattr(runtime_environment, 'update_inventory', empty)
     started, release = threading.Event(), threading.Event()
     original = update_sequence.classify
     def held(*args, **kwargs):

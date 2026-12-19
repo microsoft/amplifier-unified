@@ -157,6 +157,7 @@ async def test_exact_release_history_includes_skipped_versions_and_failure_does_
     chosen = recipe('99.0.0')
     monkeypatch.setattr(release_channels, 'resolve', lambda name: {
         'channel': name, 'recipe': chosen, 'artifact': artifact('release.json')})
+    monkeypatch.setattr(release_channels, 'resolve_shell', lambda name: None)
     monkeypatch.setattr(consumer_updates, 'current_delivery', lambda: None)
     monkeypatch.setattr(app_updates, '_composed_bootstrap_ready', AsyncMock(return_value=True))
     monkeypatch.setattr(app_updates, 'process', lambda *a, **k: pytest.fail('No Git/resolver'))
@@ -196,6 +197,7 @@ async def test_channel_notes_use_the_notes_budget_during_launcher_wait(monkeypat
     assert release_notes.parse(raw.decode(), chosen['version'])[0]['version'] == chosen['version']
     monkeypatch.setattr(release_channels, 'resolve', lambda name: {
         'channel': name, 'recipe': chosen, 'artifact': artifact('release.json')})
+    monkeypatch.setattr(release_channels, 'resolve_shell', lambda name: None)
     monkeypatch.setattr(consumer_updates, 'current_delivery', lambda: None)
     monkeypatch.setattr(app_updates, '_composed_bootstrap_ready', AsyncMock(return_value=False))
     base = {**app_updates.application_state(), 'canInstall': True}
