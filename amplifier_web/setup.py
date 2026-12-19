@@ -1098,8 +1098,10 @@ class SetupManager:
                 if isinstance(prev_entry, dict):
                     prev_entry.pop('enabled', None)
             if remove:
-                if inherited_remove:disabled.add(identity)
-                else:disabled.discard(identity)
+                # Preserve the disabled tombstone even when deleting the row in
+                # its owning scope: a bundle beneath global settings can still
+                # declare the same provider identity.
+                disabled.add(identity)
             else:
                 disabled.discard(identity)
             set_disabled_providers(settings, disabled)

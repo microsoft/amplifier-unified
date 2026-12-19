@@ -104,7 +104,12 @@ async def query(request):
     except HostProbeFailure:
         raise
     except Exception as exc:
-        raise ProbeFailure(request.get('module'), progress['stage'], exc) from None
+        # Foundation strict activation wraps module preparation failures in
+        # ModuleActivationError with the underlying cause (such as
+        # SourceResolutionDenied) attached via __cause__. Preserve that cause.
+        cause = (exc.__cause__ if type(exc).__name__ == 'ModuleActivationError'
+                 and isinstance(exc.__cause__, Exception) else exc)
+        raise ProbeFailure(request.get('module'), progress['stage'], cause) from None
 
 
 async def _query(request, progress, *, install_deps=True):

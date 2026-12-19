@@ -89,6 +89,10 @@ class Scenario:
         self.original_resolve = draft_defaults.resolve_defaults
         draft_defaults.resolve_defaults = self.resolve
         async def catalog(manager, action, args, workspace):
+            if action in {'helper.complete', 'naming.complete'}:
+                # Background chat-helper inference is outside model discovery;
+                # do not count it as a duplicate provider-catalog probe.
+                raise ValueError('Chat helper inference is disabled in provider-selection fixture')
             row = next(row for row in self.rows if row['id'] == args['id'])
             self.probes[row['id']] += 1
             if self.faults.get(row['id'])=='error':

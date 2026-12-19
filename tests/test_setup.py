@@ -974,7 +974,15 @@ async def test_provider_remove_in_owning_scope_deletes_without_ghost_stub(manage
     assert result['providers']==[]
     stored=manager.store.read(tmp_path,'global')
     assert stored['config']['providers']==[]
-    assert 'temp-conn' not in stored.get('configurator',{}).get('disabled',{}).get('providers',[])
+    # The disabled tombstone stays recorded so a bundle declaring the same
+    # provider identity stays suppressed, while re-saving clears it cleanly.
+    assert 'temp-conn' in stored.get('configurator',{}).get('disabled',{}).get('providers',[])
+    recreated=await manager.perform('providers.save',{
+        'workspace':str(tmp_path),'scope':'global','id':'temp-conn',
+        'module':'provider-anthropic','config':{'default_model':'claude-fable-5-2'},
+    })
+    assert [row['id'] for row in recreated['providers'] if row['enabled']]==['temp-conn']
+    assert 'temp-conn' not in manager.store.read(tmp_path,'global').get('configurator',{}).get('disabled',{}).get('providers',[])
 
 
 @pytest.mark.asyncio

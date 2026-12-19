@@ -610,7 +610,11 @@ class HistoryDirectory:
             return
         frame = self._read_frame.get()
         owner = (state.get('sessions'), state.get('attentionRead'), state.get('runtimeControl'))
-        boundary = (len(owner[0] or ()), self.db.total_changes)
+        # Exclude read-only TEMP-table maintenance from effective_index so
+        # populating nav/root temp tables inside a read_frame does not falsely
+        # invalidate the frame and recopy live rows for each derived section.
+        durable_changes = self.db.total_changes - getattr(self, '_effective_temp_changes', 0)
+        boundary = (len(owner[0] or ()), durable_changes)
         if frame is not None and frame['active'] and frame['thread'] == get_ident():
             prior = frame['owner']
             if (prior is not None and prior[1] == boundary
