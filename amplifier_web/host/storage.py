@@ -9,10 +9,10 @@ import copy
 import inspect
 import json
 import os
-from pathlib import Path
 import re
 import tempfile
 import time
+from pathlib import Path
 
 from amplifier_foundation.session.history import SessionHistoryStore
 
@@ -53,7 +53,7 @@ class SessionStore:
 
     @classmethod
     def for_app(cls, home, workspace):
-        from ..session_files import sessions_dir, amplifier_home
+        from ..session_files import amplifier_home, sessions_dir
         return cls(sessions_dir(workspace), legacy_home=amplifier_home(), shared=True,
                    previous=Path(home) / 'sessions')
 
@@ -115,9 +115,6 @@ class SessionStore:
 
     @staticmethod
     def _atomic(path, text):
-        if _WINDOWS:
-            from ..deployment import write_private
-            return write_private(path, text, owned_root=path.parent)
         fd, temporary = tempfile.mkstemp(prefix=".checkpoint-", dir=path.parent)
         failure = None
         try:
@@ -127,7 +124,18 @@ class SessionStore:
                 stream.write(text)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(temporary, path)
+            # Brief Windows reader pins can deny rename sharing. Retry only
+            # that definite refusal, with the same fully flushed temporary.
+            # Five attempts add at most 300ms of delay; all other errors and
+            # persistent contention retain the existing failure/cleanup path.
+            for attempt in range(5):
+                try:
+                    os.replace(temporary, path)
+                    break
+                except OSError as error:
+                    if os.name != "nt" or getattr(error, "winerror", None) != 32 or attempt == 4:
+                        raise
+                    time.sleep(0.02 * 2 ** attempt)
         except BaseException as error:
             failure = error
             raise
@@ -146,17 +154,28 @@ class SessionStore:
 
     def media(self, session_id, *, policy_verifier=None, request_only_verifier=None):
         """One session-owned original store; its caller closes the lifetime."""
-        from amplifier_foundation.session.media import MediaPolicy, SessionMediaStore
         from amplifier_foundation.session.checkpoint import verified_checkpoint_refs
+        from amplifier_foundation.session.media import MediaPolicy, SessionMediaStore
         return SessionMediaStore(self.directory(session_id).absolute() / 'media', session_id,
             policy=MediaPolicy(), checkpoint_verifier=verified_checkpoint_refs,
             policy_verifier=policy_verifier, request_only_verifier=request_only_verifier)
 
     def acknowledge_media(self, session_id, canonical, media_store):
         """ACK the exact saved primary legacy rows; no second save or migration."""
-        from amplifier_foundation.session.checkpoint import acknowledge_legacy_checkpoint
-        receipt = acknowledge_legacy_checkpoint(self.directory(session_id), session_id=session_id,
-                                                expected_messages=canonical, windows_policy='legacy')
+        from amplifier_foundation.session.checkpoint import (
+            acknowledge_legacy_checkpoint,
+        )
+        # A transient observer can deny the checkpoint's write-capable handle.
+        # Retry only a definite sharing violation, never a checkpoint refusal.
+        for delay in (*_SAVE_RETRY_DELAYS, None):
+            try:
+                receipt = acknowledge_legacy_checkpoint(self.directory(session_id), session_id=session_id,
+                                                        expected_messages=canonical, windows_policy='legacy')
+                break
+            except OSError as error:
+                if delay is None or not _WINDOWS or getattr(error, "winerror", None) != 32:
+                    raise
+                time.sleep(delay)
         media_store.acknowledge_checkpoint(receipt)
         return receipt
 
@@ -222,7 +241,10 @@ class SessionStore:
     def _initial_naming_policy(directory, enabled):
         if enabled is None:
             return
-        from amplifier_foundation.session.metadata import SessionMetadataStore, metadata_lock
+        from amplifier_foundation.session.metadata import (
+            SessionMetadataStore,
+            metadata_lock,
+        )
         store = SessionMetadataStore(directory)
         with metadata_lock(directory):
             current = store.read()

@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from contextlib import contextmanager
-from contextvars import ContextVar
 import hashlib
 import inspect
 import json
+import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 NAMESPACE = "experimental.media.v1"
 _ISSUED = ContextVar("unified_request_only_images", default=None)
@@ -200,13 +201,15 @@ class RequestOnlyRegistry:
         self.requests = {}
         self.uploads = {}
         self.issuance_path = issuance_path
-        if issuance_path is not None and issuance_path.exists():
+        if issuance_path is not None:
             if issuance_path.is_symlink():
                 raise ValueError("Upload issuance owner is unavailable")
-            value = json.loads(issuance_path.read_text(encoding="utf-8"))
-            if type(value) is not dict or set(value) != {"v", "inputs"} or value["v"] != 1:
-                raise ValueError("Invalid private upload issuance")
-            self.uploads = value["inputs"]
+            if issuance_path.exists():
+                value = json.loads(issuance_path.read_text(encoding="utf-8"))
+                if (not isinstance(value, dict) or set(value) != {"v", "inputs"} or value["v"] != 1
+                        or not isinstance(value.get("inputs"), dict)):
+                    raise ValueError("Invalid private upload issuance")
+                self.uploads = value["inputs"]
 
     def issue_upload(self, input_id, content, *, refs=()):
         if not isinstance(input_id, str) or not input_id:
@@ -219,11 +222,17 @@ class RequestOnlyRegistry:
         if input_id in self.uploads and self.uploads[input_id] != entry:
             raise ValueError("Admitted upload input identity cannot be rebound")
         if self.issuance_path is not None:
-            from .config import write_private
-            # Shared native sessions need not live under the app's data home.
-            # Keep the existing private writer, bound to this session directory.
-            write_private(self.issuance_path, json.dumps({"v": 1, "inputs": {**self.uploads, input_id: entry}}),
-                          owned_root=self.issuance_path.parent)
+            if self.issuance_path.is_symlink():
+                raise ValueError("Upload issuance owner is unavailable")
+            text = json.dumps({"v": 1, "inputs": {**self.uploads, input_id: entry}})
+            if os.name == "nt":
+                from .storage import SessionStore
+                # Shared session paths need the ordinary atomic writer's path
+                # budget and bounded sharing-violation retry, not setup policy.
+                SessionStore._atomic(self.issuance_path, text)
+            else:
+                from .config import write_private
+                write_private(self.issuance_path, text, owned_root=self.issuance_path.parent)
         self.uploads[input_id] = entry
 
     def issued_composer_refs(self, input_id, content, refs):
@@ -290,6 +299,7 @@ class SourcePolicy:
 
     async def observe(self, event, data):
         from amplifier_core import HookResult
+
         from ..read_policy import media_read_source
         if data.get("parent_tool_call_id") or data.get("dispatch_source"):
             return HookResult()
@@ -346,6 +356,7 @@ class SourcePolicy:
 
     def validate(self, ref, *, purpose):
         from amplifier_foundation.session.media import MediaRefusal
+
         from ..read_policy import media_read_source
         origin = ref["provenance"]
         if origin["kind"] == "upload" and origin["session_id"] == self.coordinator.session_id:
@@ -376,47 +387,40 @@ def bind_media(session, store):
     coordinator = session.coordinator
     try:
         from amplifier_foundation.session.media import MediaRefusal
+        from amplifier_foundation.session.media_hook_bridge import (
+            participating_module_ids,
+        )
         from amplifier_foundation.session.media_host import SessionMediaBinding
-        from amplifier_foundation.session.media_hook_bridge import participating_module_ids
     except ImportError:
         coordinator.register_capability("web.media.unavailable_reason", "media-import-unavailable")
         return
     policy = SourcePolicy(coordinator)
-    # This receipt is minted ONLY by the existing attachment encoder, not from
-    # loaded inline images. It contains hashes/positions, never pixels or paths.
-    registry = RequestOnlyRegistry(store.directory(session.session_id) / "media-upload-issuance.json")
     media = None
     owner = "unified-host"
-    loader = coordinator.loader
-    bridge = coordinator.get_capability("session.media.tool_post")
-    capability = coordinator.get_capability(NAMESPACE)
-    phase = "store"
     try:
+        # This receipt is minted ONLY by the existing attachment encoder, not
+        # loaded inline images. It contains hashes/positions, never pixels/paths.
+        registry = RequestOnlyRegistry(store.directory(session.session_id) / "media-upload-issuance.json")
         media = store.media(session.session_id, policy_verifier=policy.validate,
                             request_only_verifier=registry.validate)
-        policy.store = media
-        phase = "binding"
+    except ImportError:
+        if media is not None:
+            media.close()
+        coordinator.register_capability("web.media.unavailable_reason", "media-import-unavailable")
+        return
+    except (MediaRefusal, OSError, ValueError):
+        if media is not None:
+            media.close()
+        coordinator.register_capability("web.media.unavailable_reason", "media-store-refused")
+        return
+    policy.store = media
+    try:
+        # Foundation mutates the coordinator here. A constructor failure means
+        # discarding this session, not attempting partial rollback/text fallback.
         binding = SessionMediaBinding(session, store=media, owner=owner,
                                       participants=(owner, *participating_module_ids(session)))
-    except (MediaRefusal, ImportError) as error:
-        # Optional media must not prevent a text-only session on unsupported
-        # storage or an older worker. Revoke partial construction before modules
-        # initialize; never retry installation or certify that partial graph.
-        partial = coordinator.get_capability(NAMESPACE)
-        if partial is not None and partial is not capability:
-            partial.enabled = False
-        coordinator.register_capability(NAMESPACE, capability)
-        coordinator.register_capability("session.media.tool_post", bridge)
-        coordinator.loader = loader
-        if media is not None:
-            media.close()
-        policy.store = None
-        reason = "media-import-unavailable" if isinstance(error, ImportError) else f"media-{phase}-refused"
-        coordinator.register_capability("web.media.unavailable_reason", reason)
-        return
     except BaseException:
-        if media is not None:
-            media.close()
+        media.close()
         raise
     registration = HostRegistrationView(coordinator, binding.registration)
     coordinator.register_capability("web.media.registration", registration)
@@ -472,7 +476,9 @@ def effective_options(request, options):
 
 
 def _support(provider, request, model, options):
-    from amplifier_foundation.session.media_projection import validate_media_request_support
+    from amplifier_foundation.session.media_projection import (
+        validate_media_request_support,
+    )
     indexed = getattr(provider, "get_media_request_support_for_request", None)
     if indexed is not None:
         if not callable(indexed):

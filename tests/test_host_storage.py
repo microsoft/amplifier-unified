@@ -1,10 +1,10 @@
 import json
 import os
-from pathlib import Path
+
 import pytest
 
-from amplifier_web.host.storage import SessionStore
 from amplifier_web.host.approvals import Approvals
+from amplifier_web.host.storage import SessionStore
 
 
 @pytest.mark.parametrize('persistent', [False, True])
@@ -146,8 +146,9 @@ def test_checkpoint_preserves_credential_binding_marker_but_never_a_literal_or_e
 
 @pytest.mark.parametrize("preserve", [False, True])
 def test_save_returns_exact_canonical_rows_for_checkpoint_anchors(tmp_path, preserve):
-    from amplifier_web.collaboration_input import checkpoint_anchors
     from types import SimpleNamespace
+
+    from amplifier_web.collaboration_input import checkpoint_anchors
     store = SessionStore(tmp_path / "sessions")
     rows = [{"role": "system", "content": "Regenerate"},
             {"role": "developer", "content": "Ephemeral guidance"},
@@ -324,6 +325,7 @@ def test_checkpoint_borrows_history_without_mutating_or_caching_it(tmp_path, mon
 def test_new_app_can_checkpoint_with_pre_index_worker_foundation(tmp_path, monkeypatch):
     """An app update may precede the independently pinned worker update."""
     from amplifier_foundation.session.history import SessionHistoryStore
+
     from amplifier_web.host.storage import SessionStore
     store = SessionStore(tmp_path)
     original = SessionHistoryStore.save
@@ -336,3 +338,95 @@ def test_new_app_can_checkpoint_with_pre_index_worker_foundation(tmp_path, monke
     messages = [{'role': 'user', 'content': 'Preserve this across the update'}]
     store.save('legacy-worker', messages, {})
     assert store.load('legacy-worker')[0] == messages
+
+
+@pytest.mark.parametrize('failures', [0, 1, 6])
+def test_media_checkpoint_retries_only_transient_windows_sharing_violation(tmp_path, monkeypatch, failures):
+    from types import SimpleNamespace
+
+    from amplifier_foundation.session import checkpoint
+
+    from amplifier_web.host import storage
+
+    store = SessionStore(tmp_path / 'sessions')
+    canonical, receipt = [], object()
+    calls, acknowledgements, delays = [], [], []
+    error = PermissionError('observer holds the transcript')
+    error.winerror = 32
+
+    def acknowledge(directory, **kwargs):
+        calls.append((directory, kwargs))
+        if len(calls) <= failures:
+            raise error
+        return receipt
+
+    monkeypatch.setattr(storage, '_WINDOWS', True)
+    monkeypatch.setattr(storage.time, 'sleep', delays.append)
+    monkeypatch.setattr(checkpoint, 'acknowledge_legacy_checkpoint', acknowledge)
+    owned = SimpleNamespace(acknowledge_checkpoint=acknowledgements.append)
+    assert store.acknowledge_media('root', canonical, owned) is receipt
+    assert len(calls) == failures + 1
+    assert all(directory == store.directory('root') and kwargs == {
+        'session_id': 'root', 'expected_messages': canonical, 'windows_policy': 'legacy',
+    } for directory, kwargs in calls)
+    assert delays == list(storage._SAVE_RETRY_DELAYS[:failures])
+    assert acknowledgements == [receipt]
+
+
+@pytest.mark.parametrize('failure', ['persistent-32', 'access-denied', 'other-oserror', 'checkpoint', 'posix-32'])
+def test_media_checkpoint_failure_is_bounded_and_never_acknowledges(tmp_path, monkeypatch, failure):
+    from types import SimpleNamespace
+
+    from amplifier_foundation.session import checkpoint
+
+    from amplifier_web.host import storage
+
+    store = SessionStore(tmp_path / 'sessions')
+    calls, delays = [], []
+    error = (checkpoint.CheckpointRefused('checkpoint changed') if failure == 'checkpoint'
+             else OSError('checkpoint file refused'))
+    if failure != 'other-oserror':
+        error.winerror = 5 if failure == 'access-denied' else 32
+
+    def acknowledge(*args, **kwargs):
+        calls.append(True)
+        raise error
+
+    monkeypatch.setattr(storage, '_WINDOWS', failure != 'posix-32')
+    monkeypatch.setattr(storage.time, 'sleep', delays.append)
+    monkeypatch.setattr(checkpoint, 'acknowledge_legacy_checkpoint', acknowledge)
+    owned = SimpleNamespace(acknowledge_checkpoint=lambda *a: pytest.fail('Acknowledged a failed checkpoint'))
+    with pytest.raises(type(error)) as caught:
+        store.acknowledge_media('root', [], owned)
+    assert caught.value is error
+    assert len(calls) == (7 if failure == 'persistent-32' else 1)
+    assert delays == (list(storage._SAVE_RETRY_DELAYS) if failure == 'persistent-32' else [])
+
+
+def test_media_store_ack_failure_is_not_retried(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from amplifier_foundation.session import checkpoint
+
+    from amplifier_web.host import storage
+
+    store = SessionStore(tmp_path / 'sessions')
+    calls = []
+    error = OSError('media publication refused')
+    error.winerror = 32
+
+    def acknowledge(*args, **kwargs):
+        calls.append('checkpoint')
+        return object()
+
+    def refuse(receipt):
+        calls.append('media')
+        raise error
+
+    monkeypatch.setattr(storage, '_WINDOWS', True)
+    monkeypatch.setattr(storage.time, 'sleep', lambda *a: pytest.fail('Retried media publication'))
+    monkeypatch.setattr(checkpoint, 'acknowledge_legacy_checkpoint', acknowledge)
+    with pytest.raises(OSError) as caught:
+        store.acknowledge_media('root', [], SimpleNamespace(acknowledge_checkpoint=refuse))
+    assert caught.value is error
+    assert calls == ['checkpoint', 'media']

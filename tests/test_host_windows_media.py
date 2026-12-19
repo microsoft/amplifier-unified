@@ -22,9 +22,7 @@ def fresh_session(identity):
 
 
 async def test_bind_media_has_no_platform_gate_and_cleanup_releases_session(tmp_path, monkeypatch):
-    # Simulate only this module's former guard; do not change pathlib's or
-    # Foundation's native OS adapter. The same real test runs unmocked on NTFS.
-    monkeypatch.setattr(media, "os", SimpleNamespace(name="nt"), raising=False)
+    # Run against the native OS adapter, including unmocked NTFS on Windows.
     session = fresh_session("windows-media")
     store = SessionStore(tmp_path / "sessions")
     media.bind_media(session, store)
@@ -63,38 +61,23 @@ async def test_bind_media_has_no_platform_gate_and_cleanup_releases_session(tmp_
     moved.rename(directory)
 
 
-@pytest.mark.parametrize("phase", ["store", "binding"])
-@pytest.mark.parametrize("failure", ["refusal", "import"])
-async def test_optional_media_failure_is_text_only_and_closes_partial_store(tmp_path, monkeypatch, phase, failure):
+@pytest.mark.parametrize("phase", ["registry", "store"])
+@pytest.mark.parametrize("failure", [MediaRefusal, ImportError, PermissionError, OSError, ValueError])
+async def test_pre_binding_media_failure_is_text_only(tmp_path, monkeypatch, phase, failure):
     session = fresh_session("unavailable-media")
     coordinator = session.coordinator
     original_loader = coordinator.loader
     store = SessionStore(tmp_path / "sessions")
-    opened = []
-    open_media = store.media
-    original_binding = media_host.SessionMediaBinding
-
     def refuse(*args, **kwargs):
-        if failure == "import":
-            raise ImportError("older Foundation adapter")
-        raise MediaRefusal("unsupported filesystem or non-private path: secret-path")
+        raise failure("unsupported filesystem or non-private path: secret-path")
 
-    def binding(*args, **kwargs):
-        # Exercise cleanup even after Foundation has installed a disabled cap
-        # and its loader facade, not only a pre-construction refusal.
-        original_binding(*args, **kwargs)
-        refuse()
-
-    def tracked(*args, **kwargs):
-        owned = open_media(*args, **kwargs)
-        opened.append(owned)
-        return owned
-
-    monkeypatch.setattr(store, "media", refuse if phase == "store" else tracked)
-    if phase == "binding":
-        monkeypatch.setattr(media_host, "SessionMediaBinding", binding)
+    if phase == "registry":
+        monkeypatch.setattr(media, "RequestOnlyRegistry", refuse)
+        monkeypatch.setattr(store, "media", lambda *a, **k: pytest.fail("Opened store after registry refusal"))
+    else:
+        monkeypatch.setattr(store, "media", refuse)
     media.bind_media(session, store)
-    reason = "media-import-unavailable" if failure == "import" else f"media-{phase}-refused"
+    reason = "media-import-unavailable" if failure is ImportError else "media-store-refused"
     assert media.finish_initial_media_mounts(coordinator) == reason
     assert coordinator.get_capability("web.media.unavailable_reason") == reason
     assert coordinator.get_capability(media.NAMESPACE) is None
@@ -106,15 +89,67 @@ async def test_optional_media_failure_is_text_only_and_closes_partial_store(tmp_
     assert media.registration_coordinator(coordinator) is coordinator
     assert media.seal_hook_graph(coordinator) is False
     assert "secret-path" not in reason
-    assert all(owned._closed for owned in opened)
     await session.initialize()
     context = coordinator.get("context")
     await context.add_message({"role": "user", "content": "Text still works"})
     assert (await context.get_messages())[-1]["content"] == "Text still works"
     await session.cleanup()
-    if opened:
-        directory = store.directory(session.session_id)
-        directory.rename(directory.with_name("released-after-refusal"))
+
+
+@pytest.mark.parametrize("payload", [
+    'not-json', '[]', '{}', '{"v": 1, "inputs": ["not-a-dict"]}',
+    '{"v": 1, "inputs": null}', '{"v": 1, "inputs": "not-a-dict"}',
+])
+async def test_corrupt_upload_issuance_is_refused_before_binding(tmp_path, monkeypatch, payload):
+    session = fresh_session("corrupt-issuance")
+    store = SessionStore(tmp_path / "sessions")
+    directory = store.directory(session.session_id)
+    directory.mkdir()
+    path = directory / "media-upload-issuance.json"
+    path.write_text(payload, encoding="utf-8")
+    with pytest.raises(ValueError):
+        media.RequestOnlyRegistry(path)
+    monkeypatch.setattr(store, "media", lambda *a, **k: pytest.fail("Opened store with corrupt issuance"))
+    media.bind_media(session, store)
+    coordinator = session.coordinator
+    assert media.finish_initial_media_mounts(coordinator) == "media-store-refused"
+    assert coordinator.get_capability(media.NAMESPACE) is None
+    assert coordinator.get_capability("web.media.store") is None
+    await session.initialize()
+    context = coordinator.get("context")
+    await context.add_message({"role": "user", "content": "Text still works"})
+    assert (await context.get_messages())[-1]["content"] == "Text still works"
+    await session.cleanup()
+    assert path.read_text(encoding="utf-8") == payload
+
+
+@pytest.mark.parametrize("failure", [PermissionError, OSError])
+async def test_upload_issuance_read_error_is_text_only(tmp_path, monkeypatch, failure):
+    session = fresh_session("locked-issuance")
+    store = SessionStore(tmp_path / "sessions")
+    directory = store.directory(session.session_id)
+    directory.mkdir()
+    path = directory / "media-upload-issuance.json"
+    path.write_text('{"v": 1, "inputs": {}}', encoding="utf-8")
+    original = type(path).read_text
+
+    def read_text(target, *args, **kwargs):
+        if target == path:
+            assert kwargs["encoding"] == "utf-8"
+            raise failure("locked issuance: private-path")
+        return original(target, *args, **kwargs)
+
+    monkeypatch.setattr(type(path), "read_text", read_text)
+    monkeypatch.setattr(store, "media", lambda *a, **k: pytest.fail("Opened store after registry read error"))
+    media.bind_media(session, store)
+    coordinator = session.coordinator
+    assert media.finish_initial_media_mounts(coordinator) == "media-store-refused"
+    assert coordinator.get_capability(media.NAMESPACE) is None
+    await session.initialize()
+    context = coordinator.get("context")
+    await context.add_message({"role": "user", "content": "Text still works"})
+    assert (await context.get_messages())[-1]["content"] == "Text still works"
+    await session.cleanup()
 
 
 async def test_missing_foundation_media_import_is_reported_without_opening_store(tmp_path, monkeypatch):
@@ -135,35 +170,63 @@ async def test_missing_foundation_media_import_is_reported_without_opening_store
     await session.coordinator.cleanup()
 
 
-async def test_unexpected_binding_errors_still_close_store_and_propagate(tmp_path, monkeypatch):
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("failure", [MediaRefusal, ImportError, PermissionError, OSError, ValueError, RuntimeError])
+async def test_binding_errors_close_store_and_propagate_without_rollback(tmp_path, monkeypatch, failure, partial):
     session = fresh_session("programming-error")
     store = SessionStore(tmp_path / "sessions")
-    opened = store.media(session.session_id)
+    opened = store.media(session.session_id, policy_verifier=lambda *a, **k: False)
     monkeypatch.setattr(store, "media", lambda *a, **k: opened)
+    original_binding = media_host.SessionMediaBinding
+    original_loader = session.coordinator.loader
+    error = failure("construction failure")
 
     def broken(*args, **kwargs):
-        raise RuntimeError("unexpected construction failure")
+        if partial:
+            original_binding(*args, **kwargs)
+        raise error
 
     monkeypatch.setattr(media_host, "SessionMediaBinding", broken)
-    with pytest.raises(RuntimeError, match="unexpected construction failure"):
+    with pytest.raises(failure) as caught:
         media.bind_media(session, store)
+    assert caught.value is error
     assert opened._closed
+    coordinator = session.coordinator
+    assert coordinator.get_capability("web.media.unavailable_reason") is None
+    assert coordinator.get_capability("web.media.construction") is None
+    if partial:
+        # The failed session must be discarded, not presented as text-usable.
+        # Do not silently restore a coordinator whose callbacks were mutated.
+        assert coordinator.get_capability(media.NAMESPACE) is not None
+        assert coordinator.loader is not original_loader
     await session.coordinator.cleanup()
 
 
-def test_upload_issuance_uses_its_session_not_app_home_and_reloads_utf8(tmp_path, monkeypatch):
-    directory = tmp_path / "shared-sessions" / "unicode-session"
+@pytest.mark.parametrize("windows", [False, True])
+def test_upload_issuance_uses_its_session_not_app_home_and_reloads_utf8(tmp_path, monkeypatch, windows):
+    directory = tmp_path / "shared~sessions" / "unicode-session"
     directory.mkdir(parents=True)
     path = directory / "media-upload-issuance.json"
     monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(tmp_path / "different-app"))
     write_private = config.write_private
+    atomic = storage.SessionStore._atomic
     owners = []
 
     def tracked(target, text, *, owned_root=None):
         owners.append(owned_root)
         return write_private(target, text, owned_root=owned_root)
 
-    monkeypatch.setattr(config, "write_private", tracked)
+    def tracked_atomic(target, text):
+        owners.append(target.parent)
+        return atomic(target, text)
+
+    native_windows = windows or storage._WINDOWS
+    monkeypatch.setattr(media, "os", SimpleNamespace(name="nt" if native_windows else "posix"))
+    if native_windows:
+        monkeypatch.setattr(config, "write_private", lambda *a, **k: pytest.fail("Used setup private writer"))
+        monkeypatch.setattr(storage.SessionStore, "_atomic", staticmethod(tracked_atomic))
+    else:
+        monkeypatch.setattr(config, "write_private", tracked)
     registry = media.RequestOnlyRegistry(path)
     content = [{"type": "text", "text": "雪"}, {"type": "image", "source": {
         "type": "base64", "media_type": "image/png", "data": "eA=="}}]
@@ -178,15 +241,35 @@ def test_upload_issuance_uses_its_session_not_app_home_and_reloads_utf8(tmp_path
     assert "eA==" not in path.read_text(encoding="utf-8")
 
 
-def test_windows_legacy_atomic_writer_uses_private_native_boundary(tmp_path, monkeypatch):
-    from amplifier_web import deployment
-    calls = []
-    monkeypatch.setattr(storage, "_WINDOWS", True)
-    monkeypatch.setattr(deployment, "write_private",
-                        lambda path, text, **kwargs: calls.append((path, text, kwargs)))
-    path = tmp_path / "job.json"
-    storage.SessionStore._atomic(path, b"private")
-    assert calls == [(path, b"private", {"owned_root": tmp_path})]
+@pytest.mark.parametrize("dangling", [False, True])
+def test_upload_issuance_reload_refuses_symlinks(tmp_path, dangling):
+    target = tmp_path / "outside.json"
+    if not dangling:
+        target.write_text('{"v": 1, "inputs": {}}', encoding="utf-8")
+    path = tmp_path / "media-upload-issuance.json"
+    try:
+        path.symlink_to(target)
+    except OSError as error:
+        pytest.skip(f"Symlink creation unavailable: {error}")
+    with pytest.raises(ValueError, match="owner is unavailable"):
+        media.RequestOnlyRegistry(path)
+
+
+@pytest.mark.parametrize("windows", [False, True])
+def test_upload_issuance_write_refuses_replaced_symlink(tmp_path, monkeypatch, windows):
+    target = tmp_path / "outside.json"
+    target.write_text("unchanged", encoding="utf-8")
+    path = tmp_path / "media-upload-issuance.json"
+    registry = media.RequestOnlyRegistry(path)
+    try:
+        path.symlink_to(target)
+    except OSError as error:
+        pytest.skip(f"Symlink creation unavailable: {error}")
+    monkeypatch.setattr(media, "os", SimpleNamespace(name="nt" if windows or storage._WINDOWS else "posix"))
+    with pytest.raises(ValueError, match="owner is unavailable"):
+        registry.issue_upload("input", [])
+    assert target.read_text(encoding="utf-8") == "unchanged"
+    assert registry.uploads == {}
 
 
 @pytest.mark.parametrize("tool_name", ["computers", "app_control"])
