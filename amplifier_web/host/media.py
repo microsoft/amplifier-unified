@@ -13,7 +13,6 @@ from contextvars import ContextVar
 import hashlib
 import inspect
 import json
-import os
 
 NAMESPACE = "experimental.media.v1"
 _ISSUED = ContextVar("unified_request_only_images", default=None)
@@ -123,7 +122,7 @@ def finish_initial_media_mounts(coordinator):
     """Keep ordinary host operation available when optional media cannot be certified."""
     binding = coordinator.get_capability("web.media.construction")
     if binding is None:
-        return None
+        return coordinator.get_capability("web.media.unavailable_reason")
     from ..provider_isolation import UnavailableProvider
     if any(isinstance(provider, UnavailableProvider) for provider in
            (coordinator.get("providers") or {}).values()):
@@ -143,6 +142,7 @@ def finish_initial_media_mounts(coordinator):
         raise RuntimeError("Media eligibility must be determined before the first request")
     coordinator.register_capability("web.media.registration", None)
     coordinator.register_capability("web.media.construction", None)
+    coordinator.register_capability("web.media.unavailable_reason", reason)
     return reason
 
 
@@ -203,7 +203,7 @@ class RequestOnlyRegistry:
         if issuance_path is not None and issuance_path.exists():
             if issuance_path.is_symlink():
                 raise ValueError("Upload issuance owner is unavailable")
-            value = json.loads(issuance_path.read_text())
+            value = json.loads(issuance_path.read_text(encoding="utf-8"))
             if type(value) is not dict or set(value) != {"v", "inputs"} or value["v"] != 1:
                 raise ValueError("Invalid private upload issuance")
             self.uploads = value["inputs"]
@@ -220,7 +220,10 @@ class RequestOnlyRegistry:
             raise ValueError("Admitted upload input identity cannot be rebound")
         if self.issuance_path is not None:
             from .config import write_private
-            write_private(self.issuance_path, json.dumps({"v": 1, "inputs": {**self.uploads, input_id: entry}}))
+            # Shared native sessions need not live under the app's data home.
+            # Keep the existing private writer, bound to this session directory.
+            write_private(self.issuance_path, json.dumps({"v": 1, "inputs": {**self.uploads, input_id: entry}}),
+                          owned_root=self.issuance_path.parent)
         self.uploads[input_id] = entry
 
     def issued_composer_refs(self, input_id, content, refs):
@@ -370,27 +373,50 @@ class SourcePolicy:
 
 def bind_media(session, store):
     """Before initialize. Foundation verifies the actual cooperative graph."""
-    if os.name != "posix":
-        return
+    coordinator = session.coordinator
     try:
+        from amplifier_foundation.session.media import MediaRefusal
         from amplifier_foundation.session.media_host import SessionMediaBinding
         from amplifier_foundation.session.media_hook_bridge import participating_module_ids
     except ImportError:
+        coordinator.register_capability("web.media.unavailable_reason", "media-import-unavailable")
         return
-    coordinator = session.coordinator
     policy = SourcePolicy(coordinator)
     # This receipt is minted ONLY by the existing attachment encoder, not from
     # loaded inline images. It contains hashes/positions, never pixels or paths.
     registry = RequestOnlyRegistry(store.directory(session.session_id) / "media-upload-issuance.json")
-    media = store.media(session.session_id, policy_verifier=policy.validate,
-                        request_only_verifier=registry.validate)
-    policy.store = media
+    media = None
     owner = "unified-host"
+    loader = coordinator.loader
+    bridge = coordinator.get_capability("session.media.tool_post")
+    capability = coordinator.get_capability(NAMESPACE)
+    phase = "store"
     try:
+        media = store.media(session.session_id, policy_verifier=policy.validate,
+                            request_only_verifier=registry.validate)
+        policy.store = media
+        phase = "binding"
         binding = SessionMediaBinding(session, store=media, owner=owner,
                                       participants=(owner, *participating_module_ids(session)))
+    except (MediaRefusal, ImportError) as error:
+        # Optional media must not prevent a text-only session on unsupported
+        # storage or an older worker. Revoke partial construction before modules
+        # initialize; never retry installation or certify that partial graph.
+        partial = coordinator.get_capability(NAMESPACE)
+        if partial is not None and partial is not capability:
+            partial.enabled = False
+        coordinator.register_capability(NAMESPACE, capability)
+        coordinator.register_capability("session.media.tool_post", bridge)
+        coordinator.loader = loader
+        if media is not None:
+            media.close()
+        policy.store = None
+        reason = "media-import-unavailable" if isinstance(error, ImportError) else f"media-{phase}-refused"
+        coordinator.register_capability("web.media.unavailable_reason", reason)
+        return
     except BaseException:
-        media.close()
+        if media is not None:
+            media.close()
         raise
     registration = HostRegistrationView(coordinator, binding.registration)
     coordinator.register_capability("web.media.registration", registration)
@@ -403,11 +429,16 @@ def bind_media(session, store):
     registration.hooks.register("tool:error", policy.discard, priority=150, name="unified-media-source-error")
     registration.hooks.register("execution:end", policy.clear_pending, priority=150, name="unified-media-source-end")
     async def close():
-        policy.pending.clear()
-        policy.paths.clear()
-        policy.tools.clear()
-        registry.requests.clear()
-        registry.uploads.clear()
+        try:
+            policy.pending.clear()
+            policy.paths.clear()
+            policy.tools.clear()
+            registry.requests.clear()
+            registry.uploads.clear()
+        finally:
+            # Foundation also closes its binding. Store close is idempotent;
+            # retain an explicit host lifetime even after media is disabled.
+            media.close()
     coordinator.register_cleanup(close)
 
 

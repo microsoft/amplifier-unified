@@ -100,6 +100,25 @@ def test_large_typed_image_does_not_hit_text_json_limit():
     assert bounded_result(result) is result
 
 
+@pytest.mark.parametrize("reason", [None, "media-store-refused", "media-import-unavailable",
+                                   "unavailable-provider", "unobserved-tool-registration"])
+def test_capture_receipt_is_not_model_delivery_confirmation(reason):
+    from tests.test_computer_visual import PNG
+    captured = {'isError': False, 'content': [{'type': 'image', 'mimeType': 'image/png', 'data': PNG}]}
+    converted = tool_result(captured, unavailable_reason=reason)
+    receipt = converted.output['content'][0]
+    assert converted.success is True  # Media refusal is not a failed capture.
+    assert receipt['deliveredAs'] == 'image-content'  # Retain the existing converter contract.
+    assert receipt['deliveryStage'] == 'tool-result'
+    assert receipt['modelDelivery'] == ('unavailable' if reason else 'unconfirmed')
+    assert receipt.get('unavailableReason') == reason
+    assert 'not proof of model delivery' in receipt['note']
+    assert PNG not in converted.content[0].text
+    assert converted.content[-1].type == 'image'
+    assert converted.content[-1].source['data'] == PNG
+    assert captured['content'][0]['data'] == PNG  # No mutation of the capture receipt.
+
+
 def test_partial_failure_retains_image_and_receipt():
     from tests.test_computer_visual import PNG
     converted=tool_result({'isError':True,'content':[{'type':'image','mimeType':'image/png','data':PNG}],

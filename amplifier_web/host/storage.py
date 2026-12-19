@@ -115,6 +115,9 @@ class SessionStore:
 
     @staticmethod
     def _atomic(path, text):
+        if _WINDOWS:
+            from ..deployment import write_private
+            return write_private(path, text, owned_root=path.parent)
         fd, temporary = tempfile.mkstemp(prefix=".checkpoint-", dir=path.parent)
         failure = None
         try:
@@ -124,18 +127,7 @@ class SessionStore:
                 stream.write(text)
                 stream.flush()
                 os.fsync(stream.fileno())
-            # Brief Windows reader pins can deny rename sharing. Retry only
-            # that definite refusal, with the same fully flushed temporary.
-            # Five attempts add at most 300ms of delay; all other errors and
-            # persistent contention retain the existing failure/cleanup path.
-            for attempt in range(5):
-                try:
-                    os.replace(temporary, path)
-                    break
-                except OSError as error:
-                    if os.name != "nt" or getattr(error, "winerror", None) != 32 or attempt == 4:
-                        raise
-                    time.sleep(0.02 * 2 ** attempt)
+            os.replace(temporary, path)
         except BaseException as error:
             failure = error
             raise

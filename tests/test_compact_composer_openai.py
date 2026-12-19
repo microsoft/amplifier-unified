@@ -125,7 +125,7 @@ def test_failed_upload_receipt_does_not_grant_an_in_memory_binding(tmp_path, mon
     registry = RequestOnlyRegistry(path)
     registry.issue_upload("first", [])
     previous = path.read_bytes()
-    def refuse(*args):
+    def refuse(*args, **kwargs):
         raise OSError("storage unavailable")
     monkeypatch.setattr(config, "write_private", refuse)
     with pytest.raises(OSError, match="storage unavailable"):

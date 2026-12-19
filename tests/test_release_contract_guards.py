@@ -514,11 +514,27 @@ def test_release_prepare_auto_detects_runtime_contract_changes_against_previous_
     assert any('refresh_runtimes.py' in step for step in detected['nextSteps'])
 
 
+def test_windows_media_worker_contract_requires_fresh_runtime(tmp_path):
+    """Even unchanged main-tracking host requirements cannot reuse a pre-media worker."""
+    worker = (ROOT / 'amplifier_web/runtime_deps/pyproject.toml').read_bytes()
+    old_worker = worker.replace(b'version = "0.1.2"', b'version = "0.1.1"')
+    assert old_worker != worker
+    _write_contract_checkout(tmp_path, worker=old_worker)
+    promoted = release.source_runtime_contract(tmp_path)
+    (tmp_path / 'amplifier_web/runtime_deps/pyproject.toml').write_bytes(worker)
+    current = release.source_runtime_contract(tmp_path)
+    assert current['workerSha256'] == _sha256(worker)
+    assert release.runtime_contract_mismatches(current, promoted) == [
+        'workerSha256 (amplifier_web/runtime_deps/pyproject.toml)']
+
+
 def test_python_support_download_retries_transient_network_errors_only(tmp_path, monkeypatch):
     import hashlib
     import io
     import urllib.error
-    from packaging.consumer.python import python_support
+    from scripts.package_consumer_host import python_support as load_python_support
+
+    python_support = load_python_support()
 
     body = b'pinned-python-archive-bytes'
     asset = {

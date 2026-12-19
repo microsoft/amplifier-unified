@@ -222,7 +222,7 @@ wheels = [
 [[package]]
 name = "amplifier-foundation"
 version = "1.0.0"
-source = { git = "https://github.com/microsoft/amplifier-foundation?rev=main#ecdc60798f79a70ad1d796ce4d310fc8c123f381" }
+source = { git = "https://github.com/microsoft/amplifier-foundation?rev=main#7888ab26540a0c357b155bfcea03e1a451f7ee58" }
 dependencies = [
     { name = "amplifier-core" },
     { name = "filelock" },
@@ -319,7 +319,7 @@ dependencies = [
 [[package]]
 name = "amplifier-module-hooks-session-naming"
 version = "0.2.0"
-source = { git = "https://github.com/microsoft/amplifier-foundation?subdirectory=modules%2Fhooks-session-naming&rev=main#ecdc60798f79a70ad1d796ce4d310fc8c123f381" }
+source = { git = "https://github.com/microsoft/amplifier-foundation?subdirectory=modules%2Fhooks-session-naming&rev=main#7888ab26540a0c357b155bfcea03e1a451f7ee58" }
 
 [[package]]
 name = "amplifier-module-hooks-ts-check"
@@ -462,7 +462,7 @@ dependencies = [
 [[package]]
 name = "amplifier-module-tool-filesystem"
 version = "1.0.0"
-source = { git = "https://github.com/microsoft/amplifier-module-tool-filesystem?rev=29ab75b32a5a7c066bb366f43d2c0353a87e814b#29ab75b32a5a7c066bb366f43d2c0353a87e814b" }
+source = { git = "https://github.com/microsoft/amplifier-module-tool-filesystem?rev=0445ed4241bff95fa9c57dedfea34316cc050a0f#0445ed4241bff95fa9c57dedfea34316cc050a0f" }
 
 [[package]]
 name = "amplifier-module-tool-image"
@@ -672,7 +672,7 @@ dev = [
     { name = "amplifier-module-tool-apply-patch", git = "https://github.com/microsoft/amplifier-bundle-filesystem?subdirectory=modules%2Ftool-apply-patch&rev=874b09a4a30f22102cd4926cab10b681700c6a8d" },
     { name = "amplifier-module-tool-delegate", git = "https://github.com/microsoft/amplifier-foundation?subdirectory=modules%2Ftool-delegate&rev=1ce10e8f3c5cce6962aeabb49c8957a99c5d1153" },
     { name = "amplifier-module-tool-exec", git = "https://github.com/microsoft/amplifier-module-tool-exec?rev=1a0400af942f4c0c7864b04697678a7375eee592" },
-    { name = "amplifier-module-tool-filesystem", git = "https://github.com/microsoft/amplifier-module-tool-filesystem?rev=29ab75b32a5a7c066bb366f43d2c0353a87e814b" },
+    { name = "amplifier-module-tool-filesystem", git = "https://github.com/microsoft/amplifier-module-tool-filesystem?rev=0445ed4241bff95fa9c57dedfea34316cc050a0f" },
     { name = "amplifier-module-tool-image", git = "https://github.com/microsoft/amplifier-bundle-imagegen?subdirectory=modules%2Ftool-image&rev=8acd3773102b77378c0d46da53a901f8297a38fc" },
     { name = "hatchling", specifier = ">=1.27" },
     { name = "pytest", specifier = ">=8" },
