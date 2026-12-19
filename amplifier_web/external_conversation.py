@@ -540,6 +540,8 @@ class ExternalConversations:
                 if session.get('status') == 'idle' and session.get('queuedMessages', {}).get('items'):
                     from .external_queue import drain
                     self.service._task(drain(self.service, sid))
+                elif session.get('status') in {'idle', 'stopped', 'error'} and getattr(self.service, 'collaboration', None) is not None:
+                    self.service._task(self.service.collaboration.drain(sid))
 
     async def _settle_requested_return(self, sid, turn, *, response=None, cancelled=False, error=None, uncertain=False):
         from .chat_navigation import settle_activity
@@ -785,6 +787,8 @@ class ExternalConversations:
                 if session.get('status') == 'idle' and session.get('queuedMessages', {}).get('items'):
                     from .external_queue import drain
                     self.service._task(drain(self.service, sid))
+                elif session.get('status') in {'idle', 'stopped', 'error'} and getattr(self.service, 'collaboration', None) is not None:
+                    self.service._task(self.service.collaboration.drain(sid))
 
     async def _update(self, sid, identity, update):
         turn = self.turns.get(sid)
