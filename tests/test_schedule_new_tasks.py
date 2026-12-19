@@ -588,7 +588,17 @@ def test_managed_inheritance_rebinds_file_access_paths_and_isolates_source(tmp_p
             },
             {
                 'module': 'tool-search',
-                'config': {'allowed_paths': [str(source_ws)], 'denied_paths': [str(source_ws / 'secret')]},
+                'config': {
+                    'allowed_paths': str(source_ws),
+                    'denied_paths': [str(source_ws / 'secret')],
+                    'grep': {'allowed_paths': [str(source_ws)], 'denied_paths': str(source_ws / 'secret')},
+                    'glob': {'allowed_paths': [str(source_ws), str(external_dir)], 'denied_paths': [str(source_ws / 'secret')]},
+                    '_unified_access_base': [
+                        {'allowed_paths': [str(source_ws)], 'denied_paths': [str(source_ws / 'secret')]},
+                        {'allowed_paths': [str(source_ws)], 'denied_paths': [str(source_ws / 'secret')]},
+                        {'allowed_paths': [str(source_ws)], 'denied_paths': [str(source_ws / 'secret')]},
+                    ],
+                },
             },
             {
                 'module': 'tool-web',
@@ -620,10 +630,43 @@ def test_managed_inheritance_rebinds_file_access_paths_and_isolates_source(tmp_p
     assert fs_cfg['_unified_access_base'] == [{'allowed_write_paths': [str(target_ws.resolve()), str(external_dir)]}]
     assert rebound['tools'][1]['config']['allowed_write_paths'] == []
     assert rebound['tools'][2]['config'] == {
-        'allowed_paths': [str(target_ws.resolve())], 'denied_paths': [str((target_ws / 'secret').resolve())]}
+        'allowed_paths': str(target_ws.resolve()),
+        'denied_paths': [str((target_ws / 'secret').resolve())],
+        'grep': {'allowed_paths': [str(target_ws.resolve())], 'denied_paths': str((target_ws / 'secret').resolve())},
+        'glob': {'allowed_paths': [str(target_ws.resolve()), str(external_dir)], 'denied_paths': [str((target_ws / 'secret').resolve())]},
+        '_unified_access_base': [
+            {'allowed_paths': [str(target_ws.resolve())], 'denied_paths': [str((target_ws / 'secret').resolve())]},
+            {'allowed_paths': [str(target_ws.resolve())], 'denied_paths': [str((target_ws / 'secret').resolve())]},
+            {'allowed_paths': [str(target_ws.resolve())], 'denied_paths': [str((target_ws / 'secret').resolve())]},
+        ],
+    }
     assert rebound['tools'][3]['config']['working_dir'] == str(target_ws.resolve())
     assert rebound['agents']['helper']['tools'][0]['config']['allowed_write_paths'] == [str(target_ws.resolve())]
     assert rebound['agents']['helper']['agents']['nested']['tools'][0]['config']['allowed_write_paths'] == [
         str((target_ws / 'nested').resolve())]
     # Original plan is not mutated in place.
     assert plan['tools'][0]['config']['allowed_write_paths'][0] == str(source_ws)
+
+    # End-to-end round-trip through real _apply_host_policy (including restrict_search grep/glob).
+    from types import SimpleNamespace
+    from amplifier_web.host.session import _apply_host_policy
+
+    src_bundle = SimpleNamespace(
+        tools=[
+            {'module': 'tool-filesystem', 'config': {'allowed_read_paths': [str(source_ws)], 'denied_read_paths': [str(source_ws / 'secret')]}},
+            {'module': 'tool-search', 'config': {'allowed_paths': str(source_ws), 'grep': {'denied_paths': str(source_ws / 'secret')}}},
+        ],
+        agents={},
+    )
+    _apply_host_policy(src_bundle, SimpleNamespace(workspace=str(source_ws), settings={}, access_mode='ask'))
+    rebound_rt = _rebind_managed_workspace({'tools': src_bundle.tools, 'agents': {}}, str(source_ws), str(target_ws))
+    dst_bundle = SimpleNamespace(tools=rebound_rt['tools'], agents={})
+    _apply_host_policy(dst_bundle, SimpleNamespace(workspace=str(target_ws), settings={}, access_mode='ask'))
+    dst_search = dst_bundle.tools[1]['config']
+    assert dst_search['allowed_paths'] == [str(target_ws.resolve())]
+    assert dst_search['denied_paths'] == [str((target_ws / 'secret').resolve())]
+    assert dst_search['grep']['allowed_paths'] == [str(target_ws.resolve())]
+    assert dst_search['grep']['denied_paths'] == [str((target_ws / 'secret').resolve())]
+    assert dst_search['glob']['allowed_paths'] == [str(target_ws.resolve())]
+    assert dst_search['glob']['denied_paths'] == [str((target_ws / 'secret').resolve())]
+    assert str(source_ws.resolve()) not in json.dumps(dst_search)

@@ -134,15 +134,28 @@ def _rebind_managed_workspace(plan, source_workspace, target_workspace):
     def rebind_list(values):
         return list(dict.fromkeys(rebind_path(item) for item in values))
 
+    def rebind_paths(value):
+        if isinstance(value, str):
+            return rebind_path(value)
+        if isinstance(value, list):
+            return rebind_list(value)
+        return value
+
+    def rebind_search_target(target):
+        for key in ('allowed_paths', 'denied_paths'):
+            if key in target:
+                target[key] = rebind_paths(target[key])
+
     def rebind_config(module, cfg):
         if module in {'tool-filesystem', 'tool-apply-patch', 'tool-image'}:
             for key in ('allowed_write_paths', 'denied_write_paths', 'allowed_read_paths', 'denied_read_paths'):
                 if isinstance(cfg.get(key), list):
                     cfg[key] = rebind_list(cfg[key])
         elif module == 'tool-search':
-            for key in ('allowed_paths', 'denied_paths'):
-                if isinstance(cfg.get(key), list):
-                    cfg[key] = rebind_list(cfg[key])
+            rebind_search_target(cfg)
+            for sub in ('grep', 'glob'):
+                if isinstance(cfg.get(sub), dict):
+                    rebind_search_target(cfg[sub])
         elif module == 'tool-web' and isinstance(cfg.get('working_dir'), str):
             cfg['working_dir'] = rebind_path(cfg['working_dir'])
         if isinstance(cfg.get('_unified_access_base'), list):

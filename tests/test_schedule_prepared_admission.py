@@ -989,8 +989,27 @@ async def _file_access_schedule_fixture(tmp_path, monkeypatch, *, managed=False)
     provider = tmp_path / 'provider' / 'amplifier_module_provider_fixture'
     provider.mkdir(parents=True)
     (provider / '__init__.py').write_text(PROVIDER)
+    search_tool = tmp_path / 'tool_search' / 'amplifier_module_tool_search'
+    search_tool.mkdir(parents=True)
+    (search_tool / '__init__.py').write_text(
+        "__amplifier_module_type__ = 'tool'\n"
+        "class SearchTool:\n"
+        "    def __init__(self, name, config):\n"
+        "        self.name = name\n"
+        "        self.description = f'Fixture {name} tool'\n"
+        "        self.config = config\n"
+        "        self.input_schema = {'type': 'object', 'properties': {}}\n"
+        "    async def execute(self, input):\n"
+        "        return {'ok': True}\n"
+        "async def mount(coordinator, config=None):\n"
+        "    cfg = config or {}\n"
+        "    await coordinator.mount('tools', SearchTool('grep', cfg.get('grep', cfg)), name='grep')\n"
+        "    await coordinator.mount('tools', SearchTool('glob', cfg.get('glob', cfg)), name='glob')\n"
+        "    return None\n"
+    )
     calls = tmp_path / 'calls.jsonl'
     fs_decl = {'module': 'tool-filesystem', 'source': modules['tool-filesystem'], 'config': {}}
+    search_decl = {'module': 'tool-search', 'source': str(search_tool.parent), 'config': {}}
     bundle = tmp_path / 'bundle.yaml'
     bundle.write_text(json.dumps({
         'bundle': {'name': 'schedule-file-access-fixture'},
@@ -999,12 +1018,12 @@ async def _file_access_schedule_fixture(tmp_path, monkeypatch, *, managed=False)
             'context': {'module': 'context-simple', 'source': modules['context-simple']},
         },
         'providers': [{'module': 'provider-fixture', 'source': str(provider.parent), 'config': {'calls': str(calls)}}],
-        'tools': [copy.deepcopy(fs_decl)],
+        'tools': [copy.deepcopy(fs_decl), copy.deepcopy(search_decl)],
         'agents': {
             'journal-helper': {
-                'description': 'Journal helper with filesystem access',
+                'description': 'Journal helper with filesystem and search access',
                 'instruction': 'Assist with daily journal entries.',
-                'tools': [copy.deepcopy(fs_decl)],
+                'tools': [copy.deepcopy(fs_decl), copy.deepcopy(search_decl)],
             },
         },
     }))
@@ -1043,7 +1062,14 @@ async def test_destination_file_access_policy_passes_admission(tmp_path, monkeyp
         source_id = app._session()['id']
         source_workspace = Path(app._session(source_id)['workspace']).resolve()
 
-        if scenario == 'source_session_write_override':
+        if scenario == 'managed_default_policy':
+            # Exercise real restrict_search grep/glob allowlist and denial rebinding across managed destinations.
+            update_settings(settings_paths(source_workspace, session_id=source_id, global_only=True)['session'],
+                lambda s: s.setdefault('overrides', {}).setdefault('tool-search', {}).setdefault('config', {}).update(
+                    allowed_paths=str(source_workspace),
+                    grep={'denied_paths': str(source_workspace / 'secret')},
+                    glob={'denied_paths': [str(source_workspace / 'secret')]}))
+        elif scenario == 'source_session_write_override':
             update_settings(settings_paths(workspace, session_id=source_id)['session'], lambda s: s.setdefault(
                 'overrides', {}).setdefault('tool-filesystem', {}).setdefault('config', {}).update(
                 allowed_write_paths=[str(extra_dir)]))
@@ -1064,45 +1090,70 @@ async def test_destination_file_access_policy_passes_admission(tmp_path, monkeyp
             **fields, 'expectedRevision': 0, 'previewHash': preview['previewHash']},
             command_id=f'schedule-{scenario}'))['result']['schedule']
 
-        now[0] = app.schedules.store.get(source_id, schedule['id'])['nextDue']
-        await app.schedules.tick()
-        await app.schedules.tick()
-        run = app.schedules.store.runs(source_id)[0]
-        assert run['phase'] in {'accepted', 'running', 'completed'}, run
-        assert app.schedules.store.get(source_id, schedule['id'])['status'] == 'active'
-        await until(lambda: app.schedules.store.run(source_id, run['id'])['phase'] == 'completed')
-        target_id = run['destinationSessionId']
-        await until(lambda: app._session(target_id)['status'] == 'idle')
-        assert run['creationConfirmed'] and run['taskId']
-        assert any(row.get('text') == 'SCHEDULE_ADMISSION_CONTROL' for row in app._session(target_id)['messages'])
+        destinations = []
+        seen_runs = set()
+        for occurrence in range(2):
+            due = app.schedules.store.get(source_id, schedule['id'])['nextDue']
+            assert due is not None and due > now[0]
+            now[0] = due
+            await app.schedules.tick()
+            await app.schedules.tick()
+            new_runs = [row for row in app.schedules.store.runs(source_id) if row['id'] not in seen_runs]
+            assert len(new_runs) == 1, (occurrence, app.schedules.store.runs(source_id))
+            run = new_runs[0]
+            seen_runs.add(run['id'])
+            assert run['phase'] in {'accepted', 'running', 'completed'}, run
+            assert app.schedules.store.get(source_id, schedule['id'])['status'] == 'active'
+            await until(lambda rid=run['id']: app.schedules.store.run(source_id, rid)['phase'] == 'completed')
+            run = app.schedules.store.run(source_id, run['id'])
+            target_id = run['destinationSessionId']
+            await until(lambda tid=target_id: app._session(tid)['status'] == 'idle')
+            assert run['creationConfirmed'] and run['taskId']
+            assert any(row.get('text') == 'SCHEDULE_ADMISSION_CONTROL' for row in app._session(target_id)['messages'])
+            destinations.append(target_id)
 
-        effective_path = home / 'sessions' / target_id / 'effective-configuration.json'
-        assert effective_path.exists()
-        effective = json.loads(effective_path.read_text())
-        root_fs = next(t for t in effective['tools'] if t.get('module') == 'tool-filesystem')['config']
-        agent_fs = next(t for t in effective['agents']['journal-helper']['tools'] if t.get('module') == 'tool-filesystem')['config']
-        target_workspace = Path(app._session(target_id)['workspace']).resolve()
+            effective_path = home / 'sessions' / target_id / 'effective-configuration.json'
+            assert effective_path.exists()
+            effective = json.loads(effective_path.read_text())
+            root_fs = next(t for t in effective['tools'] if t.get('module') == 'tool-filesystem')['config']
+            agent_fs = next(t for t in effective['agents']['journal-helper']['tools'] if t.get('module') == 'tool-filesystem')['config']
+            root_search = next(t for t in effective['tools'] if t.get('module') == 'tool-search')['config']
+            agent_search = next(t for t in effective['agents']['journal-helper']['tools'] if t.get('module') == 'tool-search')['config']
+            target_workspace = Path(app._session(target_id)['workspace']).resolve()
 
-        if scenario == 'managed_default_policy':
-            assert target_workspace != source_workspace
-            expected_paths = [str(target_workspace)]
-            assert root_fs['allowed_write_paths'] == expected_paths
-            assert agent_fs['allowed_write_paths'] == expected_paths
-            assert str(source_workspace) not in root_fs['allowed_write_paths']
-        elif scenario == 'managed_global_write_policy':
-            assert target_workspace != source_workspace
-            expected_paths = [str(target_workspace), str(extra_dir.resolve())]
-            assert root_fs['allowed_write_paths'] == expected_paths
-            assert agent_fs['allowed_write_paths'] == expected_paths
-            assert str(source_workspace) not in root_fs['allowed_write_paths']
-        elif scenario == 'source_session_write_override':
-            assert root_fs['allowed_write_paths'] == [str(workspace.resolve())]
-            assert agent_fs['allowed_write_paths'] == [str(workspace.resolve())]
-            assert root_fs['denied_write_paths'] == [str(denied_dir.resolve())]
-            assert agent_fs['denied_write_paths'] == [str(denied_dir.resolve())]
-        else:
-            assert root_fs['allowed_write_paths'] == ['/']
-            assert agent_fs['allowed_write_paths'] == ['/']
+            if scenario == 'managed_default_policy':
+                assert target_workspace != source_workspace
+                expected_paths = [str(target_workspace)]
+                expected_secret = [str(target_workspace / 'secret')]
+                assert root_fs['allowed_write_paths'] == expected_paths
+                assert agent_fs['allowed_write_paths'] == expected_paths
+                assert str(source_workspace) not in root_fs['allowed_write_paths']
+                for search_cfg in (root_search, agent_search):
+                    assert search_cfg['allowed_paths'] == expected_paths
+                    assert search_cfg['grep']['allowed_paths'] == expected_paths
+                    assert search_cfg['glob']['allowed_paths'] == expected_paths
+                    assert search_cfg['grep']['denied_paths'] == expected_secret
+                    assert search_cfg['glob']['denied_paths'] == expected_secret
+                    assert str(source_workspace) not in json.dumps(search_cfg)
+            elif scenario == 'managed_global_write_policy':
+                assert target_workspace != source_workspace
+                expected_paths = [str(target_workspace), str(extra_dir.resolve())]
+                assert root_fs['allowed_write_paths'] == expected_paths
+                assert agent_fs['allowed_write_paths'] == expected_paths
+                assert str(source_workspace) not in root_fs['allowed_write_paths']
+            elif scenario == 'source_session_write_override':
+                assert root_fs['allowed_write_paths'] == [str(workspace.resolve())]
+                assert agent_fs['allowed_write_paths'] == [str(workspace.resolve())]
+                assert root_fs['denied_write_paths'] == [str(denied_dir.resolve())]
+                assert agent_fs['denied_write_paths'] == [str(denied_dir.resolve())]
+            else:
+                assert root_fs['allowed_write_paths'] == ['/']
+                assert agent_fs['allowed_write_paths'] == ['/']
+
+        assert len(set(destinations)) == 2
+        if managed:
+            workspaces = {Path(app._session(tid)['workspace']).resolve() for tid in destinations}
+            assert len(workspaces) == 2 and source_workspace not in workspaces
     finally:
         await app.close()
 
