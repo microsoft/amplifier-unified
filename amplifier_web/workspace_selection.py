@@ -156,7 +156,9 @@ def workspace_command(state, action, args):
         row = _registration(path, name or None)
         row['createdAt'] = time.time()
         register(rows, row, name=name)
-        _select_registration(state, row)
+        existing = next((item for item in rows if item["id"] == row["id"]), row)
+        existing.setdefault('createdAt', row['createdAt'])
+        _select_registration(state, existing)
     else:
         try:
             row = edit(rows, action, args)

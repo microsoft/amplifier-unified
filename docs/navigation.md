@@ -171,7 +171,10 @@ across available workspaces and managed chats.
 Workspaces uses the recent-workspace index and existing folder browser, with an
 eight-workspace preview and **More workspaces** in the recent index. Available
 registered folders appear even before their first chat; worker sessions never
-become top-level chats. Selecting a
+become top-level chats. Native history discovery excludes host-owned session
+scratch trees (`<data_dir>/sessions/<UUID>/scratch`), and completed catalog
+reconciliation prunes unreferenced, discovery-only ghost workspace rows whose
+native project is gone without hiding or modifying explicit registrations. Selecting a
 workspace opens its full chat list inside that section; **All workspaces** returns
 to the index. Recent remains independently available. Search is visible; archive,
 sort, location, and activity controls are under **Filters**. Collapse, filters,
@@ -183,10 +186,11 @@ send a message, change recency, or acknowledge an unread response.
 Recent hides agent-created independent roots by default. **Hide agent-created chats**
 (checked by default) controls whether they are hidden for this client's mounted
 chat-list instance; reload retains that instance's choice. Positive host-retained
-evidence establishes this origin: either `collaboration.creatorSessionId` and
-`requestId` (`coordination.create`) or autonomous Full-access
+evidence establishes this origin: `collaboration.creatorSessionId` and
+`requestId` (`coordination.create`), autonomous Full-access
 `session.handoff.start` provenance (`handoffProvenance` with `mode='full'`,
-`origin` in `agent`/`system`, and `intent='autonomous'`). User-directed handoffs —
+`origin` in `agent`/`system`, and `intent='autonomous'`), or an explicit
+`session.create` call with `agentCreated=true`. User-directed handoffs —
 human-confirmed proposals (`review`), Ask-mode starts (`direct`), human UI starts,
 and Full-mode root starts explicitly marked `intent='user_directed'` with an
 admitted human request — remain visible. Pre-upgrade Full-mode agent/system

@@ -392,6 +392,7 @@ def persist(home, state, cache, *, session_ids=None, by_id=None, references=None
                 or bool(session.get('messageAnnotations')) or bool(session.get('messageQuotes'))
                 or '_reportedPlan' in session
                 or session.get('recentActivityAt', 0) > baseline
+                or session.get('agentCreated') is True
                 or bool(session.get('handoffProvenance'))
                 or bool(dict.get(session, MARKER)))
             if customized:

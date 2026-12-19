@@ -15,7 +15,7 @@ LOG = logging.getLogger(__name__)
 
 from .history_read_retry import retry_indexed_read
 from .performance_diagnostics import measured, measure, count, TimedLock
-from .session_files import amplifier_home, project_slug
+from .session_files import amplifier_home, is_session_scratch_project, project_slug, scratch_project_prefix
 from .managed_chats import catalog_locations
 from amplifier_foundation.session.history import SessionHistoryStore
 from .native_message_projection import (
@@ -30,7 +30,12 @@ INDEX_FIELDS = ('location', 'draft', 'id', 'title', 'titleSource', 'nativeNameSo
                 'runtimeSessionId', 'nativeIdentity', 'nativeProject', 'parentId', 'nativeParentId',
                 'nativeRevision', 'nativeBoundary', 'nativeBoundaryId', 'turnCount', 'shared',
                 'historyManaged', 'historyReadOnlyReason', 'draftAttachments', 'sessionKind', 'sessionPurpose',
-                'messageAnnotations', 'messageAnnotationRevision', 'messageReactionOrder', 'messageQuotes', 'nativeAvailable', 'collaboration', 'handoffProvenance', 'coordinationReference')
+                'messageAnnotations', 'messageAnnotationRevision', 'messageReactionOrder', 'messageQuotes', 'nativeAvailable', 'agentCreated', 'collaboration', 'handoffProvenance', 'coordinationReference')
+
+_DISCOVERY_ONLY_WORKSPACE_KEYS = frozenset({
+    'id', 'name', 'path', 'available', 'nativeProject',
+    'sessionCount', 'workerSessionCount', 'internalSessionCount',
+})
 
 
 def resident_catalog_facts(row):
@@ -409,7 +414,10 @@ class AutomaticHistory:
         self.naming = None
         self.index = NativeHistory(watch=True, directory=hasattr(service, 'directory'), cache_path=(
             service.data_dir / 'native-catalog.sqlite3' if hasattr(service, 'data_dir') else None),
-            diagnostics=getattr(service, 'performance_diagnostics', None))
+            diagnostics=getattr(service, 'performance_diagnostics', None),
+            app_data_dir=getattr(service, 'data_dir', None))
+        self._scratch_sessions_root, self._scratch_slug_prefix = scratch_project_prefix(
+            getattr(service, 'data_dir', None))
         self.lock = asyncio.Lock()
         self.loads = {}
         from .transcript_windows import TranscriptWindows
@@ -498,6 +506,78 @@ class AutomaticHistory:
         hidden = self.service.state.setdefault('hiddenNativeWorkspaces', [])
         if workspace['id'] not in hidden:
             hidden.append(workspace['id'])
+
+    def _prune_stale_native_workspaces(self, state, workspaces, active_projects, active_ws_ids):
+        """Drop unreferenced discovery-only ghost registrations absent from the active catalog."""
+        registrations = state.get('workspaces', [])
+        if len(registrations) <= 1:
+            return False
+        protected_ids = set(active_ws_ids)
+        if state.get('selectedWorkspaceId'):
+            protected_ids.add(state['selectedWorkspaceId'])
+        pins = state.get('pinnedWorkspaceIds')
+        if isinstance(pins, list):
+            protected_ids.update(identity for identity in pins if isinstance(identity, str))
+        for session in state.get('sessions', []):
+            if session.get('workspaceId'):
+                protected_ids.add(session['workspaceId'])
+        for scoped in (state.get('canvas'), *(state.get('canvasArtifacts') or ())):
+            if isinstance(scoped, dict) and scoped.get('workspaceId'):
+                protected_ids.add(scoped['workspaceId'])
+        # Cheap in-memory prefilter before touching SQLite; zero filesystem I/O.
+        candidates = []
+        for row in registrations:
+            ws_id = row.get('id')
+            native_proj = row.get('nativeProject')
+            if (ws_id in protected_ids
+                    or not isinstance(native_proj, str) or not native_proj
+                    or native_proj in active_projects
+                    or not (set(row.keys()) <= _DISCOVERY_ONLY_WORKSPACE_KEYS)):
+                continue
+            path = row.get('path')
+            default_name = (Path(path).name or path) if isinstance(path, str) and path else native_proj
+            if row.get('name') not in {native_proj, default_name}:
+                continue
+            if row.get('available') is not False and not is_session_scratch_project(
+                native_proj,
+                resolved_path=path,
+                sessions_root=self._scratch_sessions_root,
+                slug_prefix=self._scratch_slug_prefix,
+            ):
+                continue
+            candidates.append(row)
+        if not candidates:
+            return False
+        protected_projects = set(active_projects)
+        db = getattr(self.service, 'db', None)
+        if db is not None:
+            try:
+                for ws_id, native_proj in db.execute(
+                    'SELECT DISTINCT workspace_id, native_project FROM history_local_rows'
+                ):
+                    if ws_id:
+                        protected_ids.add(ws_id)
+                    if native_proj:
+                        protected_projects.add(native_proj)
+            except sqlite3.Error:
+                return False
+        pruned_set = {
+            row.get('id') for row in candidates
+            if row.get('id') not in protected_ids and row.get('nativeProject') not in protected_projects
+        }
+        if not pruned_set:
+            return False
+        kept = [row for row in registrations if row.get('id') not in pruned_set]
+        if not kept:
+            # Never prune the final remaining workspace registration.
+            pruned_set.discard(registrations[0].get('id'))
+            if not pruned_set:
+                return False
+            kept = [registrations[0]]
+        registrations[:] = kept
+        for ws_id in pruned_set:
+            workspaces.pop(ws_id, None)
+        return True
 
     @measured('catalog.refresh')
     async def refresh(self, *, force=True, _known=None):
@@ -730,6 +810,24 @@ class AutomaticHistory:
                         for key, scoped in canvas_remaps:
                             scoped['workspaceId'] = new_id
                             globals_changed.add(key)
+                    previous_phase = state.get('sharedHistory', {}).get('reconciliation', {}).get('phase')
+                    can_prune = (
+                        (incoming.get('reconciliation', {}).get('phase') == 'complete'
+                         and incoming.get('directoryReady', True) is not False
+                         and (full_merge or previous_phase != 'complete' or bool(incoming.get('removedProjects'))))
+                        if delta_mode else not any(
+                            issue.get('kind') in {'unavailable-root', 'unreadable-root', 'unavailable-catalog-cache'}
+                            for issue in snapshot.get('issues', [])
+                        )
+                    )
+                    if can_prune:
+                        active_ws = (self._catalog_workspaces.values() if delta_mode
+                                     else snapshot['workspaces'])
+                        active_projects = {row['nativeProject'] for row in active_ws if row.get('nativeProject')}
+                        active_ws_ids = {row['id'] for row in active_ws if row.get('id')}
+                        if self._prune_stale_native_workspaces(state, workspaces, active_projects, active_ws_ids):
+                            changed = True
+                            globals_changed.add('workspaces')
                     if not delta_mode or self._existing is None:
                         existing = {(s.get('nativeProject') or (project_slug(s['workspace']) if s.get('workspace') else None),
                                      s.get('nativeIdentity') or s.get('runtimeSessionId') or s['id']): s for s in state['sessions']}
