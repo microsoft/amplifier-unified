@@ -577,3 +577,91 @@ async def test_previous_pointer_and_old_rollback_intent_do_not_retain_unused_gen
     assert (manager.directory / 'releases' / names[0]).exists()
     assert (manager.directory / 'releases' / names[2]).exists()
     assert project.exists()
+
+
+async def test_dormant_native_session_settings_protects_generation(tmp_path, monkeypatch):
+    manager, names, _ = manager_fixture(tmp_path, monkeypatch)
+    old = manager.directory / 'releases' / names[3]
+    shared = tmp_path / 'shared'
+    dormant = shared / 'projects' / '-dormant-cli-workspace' / 'sessions' / 'cli-session-1' / 'settings.yaml'
+    dormant.parent.mkdir(parents=True)
+    dormant.write_text(f'module_source: {old}/foundation/cache/mod\n')
+    monkeypatch.setenv('AMPLIFIER_HOME', str(shared))
+
+    async def actual(mgr, *, timeout):
+        return await retention._probe('references', {'home': str(mgr.home), 'workspaces': []}, timeout=timeout)
+
+    monkeypatch.setattr(retention, 'inspect_references', actual)
+    assert (await retention.reclaim(manager, selected={old.name}))['removed'] == 0
+    assert old.exists()
+
+
+async def test_initial_reference_inspection_uses_initial_budget_and_final_keeps_two_second_budget(tmp_path, monkeypatch):
+    manager, names, _ = manager_fixture(tmp_path, monkeypatch)
+    seen = []
+
+    async def inspect(mgr, *, timeout):
+        seen.append((mgr.service.runtime_lifecycle_lock.locked(), timeout))
+        return mgr.service.state['referenced']
+
+    monkeypatch.setattr(retention, 'inspect_references', inspect)
+    result = await retention.reclaim(manager, selected={names[3]})
+    assert result['removed'] == 1
+    assert len(seen) == 3
+    assert seen[0][0] is False and retention.REFERENCE_SECONDS < seen[0][1] <= retention.INITIAL_REFERENCE_SECONDS
+    assert all(locked and timeout <= retention.REFERENCE_SECONDS for locked, timeout in seen[1:])
+
+
+def test_per_pass_plan_cache_skips_unchanged_json_parses_and_tracks_changes(tmp_path, monkeypatch):
+    home = tmp_path / 'home'
+    old = home / 'updates' / 'releases' / ('a' * 32)
+    old.mkdir(parents=True)
+    link = tmp_path / 'workspace' / 'tool-link'
+    target_a = tmp_path / 'safe-target'
+    target_a.mkdir(parents=True)
+    link.parent.mkdir(parents=True)
+    link.symlink_to(target_a, target_is_directory=True)
+    plan_a = home / 'sessions' / 'chat-1' / 'configuration.json'
+    plan_b = home / 'sessions' / 'chat-2' / 'effective-configuration.json'
+    plan_a.parent.mkdir(parents=True)
+    plan_b.parent.mkdir(parents=True)
+    plan_a.write_text(json.dumps({'tools': [{'module': 't', 'source': str(link)}]}))
+    plan_b.write_text(json.dumps({'bundle': 'work', 'notes': 'no storage refs'}))
+    monkeypatch.setenv('AMPLIFIER_HOME', str(tmp_path / 'shared'))
+    monkeypatch.setattr(retention, 'process_references', lambda _home: '')
+    monkeypatch.setattr(retention, 'configuration_references', lambda _mgr: '')
+
+    parse_calls = 0
+    real_loads = json.loads
+
+    def counting_loads(text, *args, **kwargs):
+        nonlocal parse_calls
+        parse_calls += 1
+        return real_loads(text, *args, **kwargs)
+
+    monkeypatch.setattr(retention.json, 'loads', counting_loads)
+    mgr = SimpleNamespace(home=home, service=SimpleNamespace(state={'sessions': []}))
+
+    # Pass 1: parses both saved plans once and caches them.
+    first = retention.storage_references(mgr, plan_cache={})
+    assert first['references'] == [] and parse_calls == 2
+    cache = first['planCache']
+
+    # Pass 2: unchanged plans -> zero json.loads calls, yet repointing symlink is detected!
+    link.unlink()
+    link.symlink_to(old, target_is_directory=True)
+    second = retention.storage_references(mgr, plan_cache=cache)
+    assert second['references'] == [str(old)] and parse_calls == 2
+    cache = second['planCache']
+
+    # Pass 3: modifying plan_b invalidates only plan_b (1 parse, not 2).
+    plan_b.write_text(json.dumps({'bundle': 'work', 'extra': str(old) + '/sub'}))
+    third = retention.storage_references(mgr, plan_cache=cache)
+    assert third['references'] == [str(old)] and parse_calls == 3
+    cache = third['planCache']
+
+    # Pass 4: adding a new candidate release invalidates the candidate key so plans re-scan.
+    new_rel = home / 'updates' / 'releases' / ('b' * 32)
+    new_rel.mkdir(parents=True)
+    fourth = retention.storage_references(mgr, plan_cache=cache)
+    assert parse_calls == 5 and str(old) in fourth['references']

@@ -105,9 +105,16 @@ def test_duration_captured_at_admission_cannot_be_shortened_and_disable_pauses(t
     shorter = {**SETTINGS, 'workspaceArchiveKeepDays': 1}
     assert not owner.inspect(tmp_path, shorter)['candidates'][0]['selected']
     assert not owner.inspect(tmp_path, {**SETTINGS, 'workspaceArchiveKeepDays': 30})['candidates'][0]['selected']
-    assert owner.inspect(tmp_path, storage_cleanup.DEFAULTS)['candidates'] == []
+    disabled_duration = {**SETTINGS, 'workspaceArchiveKeepDays': None}
+    disabled_global = {**SETTINGS, 'enabled': False}
+    assert owner.inspect(tmp_path, disabled_duration)['candidates'] == []
+    assert owner.inspect(tmp_path, disabled_global)['candidates'] == []
     assert owner.capture(SETTINGS, keep=True) is None
-    assert owner.capture(storage_cleanup.DEFAULTS) is None
+    assert owner.capture(disabled_duration) is None
+    assert owner.capture(disabled_global) is None
+    assert owner.capture(storage_cleanup.DEFAULTS) == {
+        'version': 1, 'disposition': 'temporary', 'keepDays': 7, 'policyRevision': 0,
+    }
 
 
 def test_metadata_pages_never_read_archive_bodies_or_create_missing_store(tmp_path, monkeypatch):
@@ -270,5 +277,29 @@ def test_malformed_retention_record_is_skipped_without_holding_later_work(tmp_pa
     saved(tmp_path, 'valid')
     assert set(choice(tmp_path)) == {'valid'}
     assert all(path.exists() for path in paths)
+
+
+async def test_explicit_cleanup_while_disabled_does_not_expire_workspace_archives(app):
+    row, paths = saved(app.data_dir, 'disabled-guard', days=10)
+    storage_cleanup.store(app, storage_cleanup.POLICY, {
+        **SETTINGS, 'enabled': False, 'keepDays': 3650, 'maxUnusedBytes': 0,
+    })
+    result = await storage_cleanup.run(app, 'explicit-while-disabled', automatic=False)
+    assert result['status'] == 'completed'
+    assert not any(effect.get('kind') == owner.KIND for effect in result.get('effects', []))
+    assert paths[1].exists()
     with pytest.raises(ValueError):
-        owner.candidate(tmp_path, row, SETTINGS, time.time())
+        owner.candidate(app.data_dir, row, {**SETTINGS, 'enabled': False}, time.time())
+    # Re-enabling respects the original captured duration and allows expiry.
+    storage_cleanup.store(app, storage_cleanup.POLICY, {
+        **SETTINGS, 'enabled': True, 'keepDays': 3650, 'maxUnusedBytes': 0,
+    })
+    app.operations = SimpleNamespace(requests=SimpleNamespace(journal=SimpleNamespace(
+        lock=threading.RLock(),
+        db=sqlite3.connect(':memory:'),
+    )))
+    app.operations.requests.journal.db.execute('CREATE TABLE operation_requests(id TEXT,session_id TEXT,value TEXT)')
+    result_after = await storage_cleanup.run(app, 'explicit-after-reenable', automatic=False)
+    assert any(effect.get('kind') == owner.KIND and effect.get('status') == 'completed' for effect in result_after.get('effects', []))
+    assert not paths[1].exists()
+    assert paths[0].exists() and paths[2].exists()

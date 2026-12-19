@@ -14,7 +14,8 @@ from amplifier_operations.coordination import fingerprint
 from .errors import AppError
 
 DEFAULTS = {'revision': 0, 'enabled': True, 'keepDays': 7, 'maxUnusedBytes': 10 * 1024**3,
-            'workspaceArchiveKeepDays': None, 'operationOutputKeepDays': None}
+            'workspaceArchiveKeepDays': 7, 'operationOutputKeepDays': 30}
+LEGACY_SAVED_DEFAULTS = {**DEFAULTS, 'workspaceArchiveKeepDays': None, 'operationOutputKeepDays': None}
 POLICY = 'storage-cleanup-policy'
 OBSERVATION = 'storage-cleanup-observation'
 LATEST = 'storage-cleanup-latest'
@@ -24,7 +25,7 @@ def definitions(schema, string):
     return {
         'storage.cleanup.read': ('Read cleanup settings, the policy receipt and separate online artifact-collection status without scanning or starting work. Artifact collection does not require idle.', schema({}, [])),
         'storage.cleanup.evidence': ('Read one bounded page of saved-test historical sizes or Smart Tool receipt/body accounting. Does not open bodies, measure current files, start work or delete evidence.', schema({'owner': {'enum': ['tests', 'smartTools']}, 'before': {'type': 'integer', 'minimum': 1, 'maximum': 2**53-1}}, [])),
-        'storage.cleanup.save': ('Save global retention under standing Full or user control. Optional temporary workspace and terminal operation-output expiry apply prospectively. Chats, saved outputs, request identities and uncertain work stay.', schema({
+        'storage.cleanup.save': ('Save global retention under standing Full or user control. Temporary workspace and terminal operation-output expiry apply prospectively. Chats, saved outputs, request identities and uncertain work stay.', schema({
             'expectedRevision': {'type': 'integer', 'minimum': 0}, 'enabled': {'type': 'boolean'},
             'keepDays': {'type': 'integer', 'minimum': 0, 'maximum': 3650},
             'maxUnusedBytes': {'type': 'integer', 'minimum': 0, 'maximum': 2**53-1},
@@ -53,7 +54,10 @@ def store(app, key, value):
 
 
 def policy(app):
-    return {**DEFAULTS, **(record(app, POLICY, {}) or {})}
+    saved = record(app, POLICY)
+    if not saved:
+        return dict(DEFAULTS)
+    return {**LEGACY_SAVED_DEFAULTS, **saved}
 
 
 def public(value):
@@ -69,7 +73,7 @@ def read(app):
                 'scope': 'Unreferenced artifact files are collected separately while the app runs, after complete retained-reference validation. The cleanup policy run does not force this collector.',
                 'measurementNote': 'Completed-pass bytes describe successful file unlinks, not filesystem free space or a current reclaimable-size estimate. Counts reset when the app restarts; missing or incomplete results are not proof of zero work.',
             },
-            'scope': 'All workspaces on this Amplifier installation. Unused code and dependencies, explicitly temporary retired test workspace copies, and opted-in settled operation output are eligible.',
+            'scope': 'All workspaces on this Amplifier installation. Unused code and dependencies, explicitly temporary retired test workspace copies, and eligible settled operation output are eligible.',
             'preserved': 'Chats, working folders, saved test sources/results and outputs, request identities, current and rollback versions, uncertain work and unresolved task references are kept.'}
 
 
@@ -395,7 +399,7 @@ async def run(app, identity, *, expected_revision=None, automatic=False, authori
                     asyncio.run_coroutine_threadsafe(dependency_evidence(status, item), loop).result(timeout=10)
                 await asyncio.to_thread(test_dependency_layers.retire, app.data_dir,
                     {identity: row for (kind, identity), row in chosen.items() if kind == 'test-dependencies'}, record_dependency)
-            if result['status'] == 'running' and policy(app) == settings:
+            if result['status'] == 'running' and settings['enabled'] and policy(app) == settings:
                 loop = asyncio.get_running_loop()
                 async def archive_callback(status, item):
                     if result['status'] != 'running':
@@ -411,7 +415,8 @@ async def run(app, identity, *, expected_revision=None, automatic=False, authori
                     {identity: row for (kind, identity), row in chosen.items() if kind == 'test-workspace'},
                     archive_record, lambda row: archive_record('guard', row))
             if (result['status'] == 'running' and settings['enabled']
-                    and settings.get('operationOutputKeepDays') is not None and policy(app) == settings):
+                    and settings.get('operationOutputKeepDays') is not None and policy(app) == settings
+                    and callable(getattr(getattr(app, 'operations', None), 'expire_outputs', None))):
                 result['operationOutput'] = await app.operations.expire_outputs(settings, after=operation_cursor, authority=authority)
                 result['operationOutputCursor'] = result['operationOutput']['nextCursor']
             if (result['status'] == 'running' and policy(app) == settings

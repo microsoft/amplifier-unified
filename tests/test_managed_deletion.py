@@ -1214,3 +1214,31 @@ async def test_publish_deliver_isolates_single_client_projection_error(app, monk
         fault['mode'] = None
         app.unsubscribe(bad_queue)
         app.unsubscribe(good_queue)
+
+
+async def test_delete_fails_closed_when_workspace_resources_ledger_unreadable_or_missing_schema(app, tmp_path):
+    import hashlib
+    from amplifier_web import managed_deletion as md
+    row = await create(app, 'ledger-guard')
+    sid = row['id']
+    res_dir = app.data_dir / 'workspace-resources'
+    res_dir.mkdir(parents=True, exist_ok=True)
+    owned_res = res_dir / 'owned' / hashlib.sha256(sid.encode()).hexdigest()
+    owned_res.mkdir(parents=True, exist_ok=True)
+    (owned_res / 'keep.txt').write_text('preserved')
+    ledger = res_dir / 'reservations.sqlite3'
+
+    # Case 1: Existing ledger missing allocations table -> _idle refuses deletion and _cleanup_workspace_resources retains files.
+    with sqlite3.connect(ledger) as db:
+        db.execute('CREATE TABLE unrelated(x TEXT)')
+    with pytest.raises(AppError, match='Workspace resource ledger could not be verified'):
+        await command(app, 'web', 'session.delete', {'id': sid})
+    md._cleanup_workspace_resources(app.data_dir, {'ids': [sid]})
+    assert (owned_res / 'keep.txt').is_file()
+
+    # Case 2: Corrupt/unreadable ledger -> _idle refuses deletion and _cleanup_workspace_resources retains files.
+    ledger.write_bytes(b'not-a-valid-sqlite-database')
+    with pytest.raises(AppError, match='Workspace resource ledger could not be verified'):
+        await command(app, 'web', 'session.delete', {'id': sid})
+    md._cleanup_workspace_resources(app.data_dir, {'ids': [sid]})
+    assert (owned_res / 'keep.txt').is_file()

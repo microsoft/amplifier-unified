@@ -132,11 +132,11 @@ try{
  const size=section.getByLabel('Size limit for unused files (GB)',{exact:true});
  const save=section.getByRole('button',{name:'Save',exact:true});
  await expect(days).toHaveValue('7');await expect(size).toHaveValue('10');
- await section.getByLabel('Remove temporary test workspaces',{exact:true}).check();
+ await expect(section.getByLabel('Remove temporary test workspaces',{exact:true})).toBeChecked();
  await expect(section.getByLabel('Keep temporary test workspaces for days',{exact:true})).toHaveValue('7');
  await days.fill('3');await size.fill('0');await save.click();
  await expect(section.getByRole('status').filter({hasText:'Cleanup settings saved.'})).toBeVisible();
- assert.deepEqual((await observe()).policy,{revision:1,enabled:true,keepDays:3,maxUnusedBytes:0,workspaceArchiveKeepDays:7,operationOutputKeepDays:null});
+ assert.deepEqual((await observe()).policy,{revision:1,enabled:true,keepDays:3,maxUnusedBytes:0,workspaceArchiveKeepDays:7,operationOutputKeepDays:30});
  await section.getByText('Advanced retention',{exact:true}).click();
  await days.fill('4');
  const other=await context.newPage();await other.goto(base);await other.waitForSelector('#amp-one');
@@ -214,8 +214,7 @@ try{
  await section.getByText('Advanced retention',{exact:true}).click();
  const outputExpiry=section.getByLabel('Remove saved operation output',{exact:true});
  const outputDays=section.getByLabel('Keep saved operation output for days',{exact:true});
- await expect(outputExpiry).not.toBeChecked();await expect(outputDays).toHaveCount(0);
- await outputExpiry.check();await expect(outputDays).toHaveValue('30');
+ await expect(outputExpiry).toBeChecked();await expect(outputDays).toHaveValue('30');
  await outputDays.fill('0');await expect(save).toBeDisabled();
  await outputDays.fill('45');
  await save.click();await expect(section.getByRole('status').filter({hasText:'Cleanup settings saved.'})).toBeVisible();
@@ -239,7 +238,7 @@ try{
    'bounded saved-test pagination and refresh','unknown accounting remains unavailable and protected',
    'lost passive page response preserves last page and supports retry','saved-test reads preserve ledger and policy',
    'saved test sizes fit desktop and mobile','explicit temporary preset preserves custom code thresholds',
-   'preset lost acknowledgment exact retry after reopen','preset preserves existing saved test ledger', 'operation output default off and day validation',
+   'preset lost acknowledgment exact retry after reopen','preset preserves existing saved test ledger', 'operation output default on and day validation',
    'operation preset preserves other choices and retries exact lost acknowledgment', 'operation expiry disabled without changing other policy or work']};
  await writeFile(join(outputDir,'result.json'),JSON.stringify(result,null,2));
  console.log(JSON.stringify({outputDir,...result}));

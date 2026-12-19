@@ -432,14 +432,18 @@ def _idle(app, sessions, ids, *, ignore_deleting=False):
         _safe(reservations)
         id_list = sorted(ids)
         marks = ','.join('?' * len(id_list))
-        with closing(sqlite3.connect(reservations, timeout=5)) as rdb:
-            if 'allocations' in _tables(rdb):
+        try:
+            with closing(sqlite3.connect(reservations, timeout=5)) as rdb:
+                if 'allocations' not in _tables(rdb):
+                    raise ValueError('Workspace resource ledger could not be verified. Existing files were preserved.')
                 active_env = rdb.execute(
                     f"SELECT 1 FROM allocations WHERE root IN ({marks}) AND status != 'retired' AND json_extract(body, '$.kind') = 'test-environment' LIMIT 1",
                     id_list,
                 ).fetchone()
                 if active_env is not None:
                     raise ValueError('Stop or remove this chat\u2019s active test environment before deleting it.')
+        except sqlite3.Error:
+            raise ValueError('Workspace resource ledger could not be verified. Existing files were preserved.') from None
 
 
 def _owned_orphan_paths(home, ids):
@@ -1084,20 +1088,23 @@ def _cleanup_workspace_resources(home, plan):
             _safe(reservations)
             marks = ','.join('?' * len(ids))
             with closing(sqlite3.connect(reservations, timeout=5)) as db:
-                if 'allocations' in _tables(db):
-                    active_roots = {
-                        row[0] for row in db.execute(
-                            f"SELECT DISTINCT root FROM allocations WHERE root IN ({marks}) AND status != 'retired' AND json_extract(body, '$.kind') = 'test-environment'",
-                            ids,
-                        ).fetchall()
-                    }
-                    db.execute(
-                        f"DELETE FROM allocations WHERE root IN ({marks}) AND (status = 'retired' OR json_extract(body, '$.kind') != 'test-environment')",
+                if 'allocations' not in _tables(db):
+                    LOG.warning('Workspace-resources ledger missing allocations table; retaining owned dirs')
+                    return
+                active_roots = {
+                    row[0] for row in db.execute(
+                        f"SELECT DISTINCT root FROM allocations WHERE root IN ({marks}) AND status != 'retired' AND json_extract(body, '$.kind') = 'test-environment'",
                         ids,
-                    )
-                    db.commit()
+                    ).fetchall()
+                }
+                db.execute(
+                    f"DELETE FROM allocations WHERE root IN ({marks}) AND (status = 'retired' OR json_extract(body, '$.kind') != 'test-environment')",
+                    ids,
+                )
+                db.commit()
         except (OSError, ValueError, sqlite3.Error):
-            LOG.debug('Best-effort workspace-resources ledger cleanup skipped', exc_info=True)
+            LOG.warning('Workspace-resources ledger unreadable; retaining owned dirs', exc_info=True)
+            return
     # Remove owned resource/report dirs only for sessions without live allocations.
     for identity in ids:
         if identity in active_roots:

@@ -597,3 +597,45 @@ async def test_capture_patch_rejects_destination_and_ambiguous_writes(service):
         with pytest.raises(AppError):
             await service.dispatch('diagnostics.configure', args)
         assert service.diagnostics.config == before
+
+
+async def test_diagnostics_read_handles_missing_and_corrupt_event_capture_preserving_pagination(service):
+    from datetime import datetime, timezone
+    from pathlib import Path
+    from amplifier_web.session_files import append_event
+    await service.dispatch('session.create', {})
+    session = service._session()
+    sid = session['id']
+    ws = session['workspace']
+    ts = datetime.now(timezone.utc).isoformat()
+    live_ref = append_event(ws, sid, 'tool:post', {'timestamp': ts, 'tool_name': 'read_file', 'ok': True})
+    missing_ref = append_event(ws, sid, 'tool:post', {'timestamp': ts, 'tool_name': 'bash', 'ok': True})
+    # Simulate an externally pruned/missing events.jsonl capture file for missing_ref while live_ref remains readable.
+    broken_ref = {**missing_ref, '$event': str(Path(missing_ref['$event']).with_name('pruned-events.jsonl'))}
+    corrupt_ref = {**live_ref, 'sha256': '0' * 64}
+    collector = service.diagnostics
+    if not collector.storage_ready:
+        collector._initialize_storage()
+    now = 1790000000.0
+    with collector._db() as db:
+        db.executemany(
+            'INSERT INTO records(id,at,stream,session,workspace,event,data) VALUES(?,?,?,?,?,?,?)',
+            [
+                ('rec-1', now, 'tools', sid, ws, 'tool:post', json.dumps(live_ref)),
+                ('capture-missing', now + 1, 'tools', sid, ws, 'tool:post', json.dumps(broken_ref)),
+                ('capture-corrupt', now + 2, 'tools', sid, ws, 'tool:post', json.dumps(corrupt_ref)),
+                ('rec-4', now + 3, 'tools', sid, ws, 'tool:post', json.dumps({'tool_name': 'grep', 'ok': True})),
+            ],
+        )
+    first_page = collector.read(sessionId=sid, limit=2)
+    assert len(first_page['items']) == 2
+    assert first_page['nextBefore'] is not None
+    second_page = collector.read(sessionId=sid, limit=2, before=first_page['nextBefore'])
+    assert len(second_page['items']) == 2
+    by_id = {row['id']: row['data'] for row in first_page['items'] + second_page['items']}
+    assert by_id['rec-4'] == {'tool_name': 'grep', 'ok': True}
+    assert by_id['rec-1'] == {'timestamp': ts, 'tool_name': 'read_file', 'ok': True}
+    # Both missing and hash-mismatched captures survive metadata_fields projection with explicit unavailable marker and no path leak.
+    for key in ('capture-missing', 'capture-corrupt'):
+        assert by_id[key] == {'unavailable': True, 'reason': 'capture_unavailable'}
+        assert 'pruned-events.jsonl' not in json.dumps(by_id[key])
