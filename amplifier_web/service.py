@@ -6021,7 +6021,7 @@ class AppService:
                 # superseded runtime cannot replace the current chat report.
                 payload = {key: value for key, value in payload.items() if key != 'reportedPlan'}
         with self.performance_diagnostics.measure('execution.ingest', synchronous=True, session_id=session['id']):
-            ingest_execution(session,payload)
+            ingest_status = ingest_execution(session,payload)
             from .turn_model_settings import record as record_model_settings
             record_model_settings(session, payload, self.state.get('configurationRevision', 0))
         foreground_model = (payload.get('kind') == 'llm' and not payload.get('purpose')
@@ -6057,22 +6057,41 @@ class AppService:
                     session['_lastPromptUsage'] = {'startedAt': started}
                     session['lastRequestContext'] = context_limit_summary(payload)
                     session.pop('nextMessageImpact', None)
-        if (payload.get('incompleteHistoryDispatched') is True and payload.get('kind') == 'llm'
-                and payload.get('phase') == 'running' and not payload.get('purpose')
-                and payload.get('sessionId') == payload.get('rootSessionId') == session['id']):
+        turn_id = payload.get('admissionInputId')
+        call_id = payload.get('id')
+        last_dispatch = session.get('_lastForegroundDispatch') or {}
+        if (ingest_status and foreground_model and payload.get('phase') == 'running'
+                and payload.get('usage') is None and turn_id and call_id
+                and not (last_dispatch.get('turnId') == turn_id and last_dispatch.get('callId') == call_id)):
             from .execution import turns_for_inputs
             active = session.get('collaborationGeneration') or {}
-            turn_id, owner = payload.get('admissionInputId'), payload.get('runtimeOwnerId')
-            generation = payload.get('generationId')
-            if (turn_id and owner and generation and generation == active.get('id')
+            owner, generation = payload.get('runtimeOwnerId'), payload.get('generationId')
+            if (owner and generation and generation == active.get('id')
                     and not active.get('terminal')
                     and active.get('interruptionRevision') == session.get('interruptionRevision', 0)
                     and session.get('status') not in {'stopping', 'stopped'}
-                    and session.get('contextDegradation') != {'turnId': turn_id}
                     and any(turn['id'] == turn_id and turn.get('runtimeOwnerId') == owner
                             and turn.get('generationId') == generation
                             for turn in turns_for_inputs(session, {turn_id}))):
-                session['contextDegradation'] = {'turnId': turn_id}
+                call_started = payload.get('startedAt')
+                started_num = call_started if isinstance(call_started, (int, float)) else None
+                same_turn_prev = last_dispatch if last_dispatch.get('turnId') == turn_id else None
+                prev_started = same_turn_prev.get('startedAt') if same_turn_prev else None
+                is_stale_dispatch = bool(
+                    same_turn_prev and isinstance(prev_started, (int, float))
+                    and (started_num is None or started_num < prev_started)
+                )
+                if not is_stale_dispatch:
+                    session['_lastForegroundDispatch'] = {
+                        'turnId': turn_id,
+                        'callId': call_id,
+                        'startedAt': started_num,
+                    }
+                    if payload.get('incompleteHistoryDispatched') is True:
+                        if session.get('contextDegradation') != {'turnId': turn_id}:
+                            session['contextDegradation'] = {'turnId': turn_id}
+                    elif (session.get('contextDegradation') or {}).get('turnId') == turn_id:
+                        session.pop('contextDegradation', None)
         if getattr(self, 'status_emitter', None):
             self.status_emitter.execution(session, payload)
         # Call failures remain on the operation that failed. Only terminal
@@ -6661,6 +6680,7 @@ class AppService:
                         bind_runtime_turn(session, payload)
                         if message.get('role') == 'user' and initial != (session.get('contextDegradation') or {}).get('turnId'):
                             session.pop('contextDegradation', None)
+                            session.pop('_lastForegroundDispatch', None)
                     from .response_completion import apply as apply_response_completion
                     apply_response_completion(session, payload)
                     if payload.get('event') == 'generation.failed':
