@@ -211,3 +211,28 @@ async def test_review_is_bound_to_client_and_selection_generation(app):
         await app.dispatch('canvas.select', {'id': request['canvasId']})
         with pytest.raises(AppError, match='Review the changes again'):
             await apply(app, request)
+
+
+async def test_cross_client_pin_preserves_render_identity_after_tab_round_trip(app):
+    identity = app.state['canvas']['id']
+    app.clients.attach('one'); app.clients.attach('two')
+    with app.clients.bind('two'):
+        first_view = app.canvas_views.summary('primary')
+        assert first_view['generation'] == 1 and first_view['renderIdentity'].endswith(':1')
+        await app.dispatch('canvas.show', {'kind': 'markdown', 'title': 'Note', 'content': '# Hi'})
+        app.canvas_views.summary('primary')
+        await app.dispatch('canvas.select', {'id': identity})
+        old_view = app.canvas_views.summary('primary')
+        # Generation diverged from mountEpoch (2 vs 1) while renderIdentity stayed identical.
+        assert old_view['generation'] == 2
+        assert old_view['renderIdentity'] == first_view['renderIdentity']
+    with app.clients.bind('one'):
+        newer(app)
+        value = await review(app, args(app))
+        await apply(app, {**args(app), 'reviewedContract': value['fingerprint'],
+                          'replaceDocument': True, 'discardLocalInput': True})
+    with app.clients.bind('two'):
+        pinned_view = app.canvas_views.summary('primary')
+        assert pinned_view['selectedVersion'] == 1
+        assert pinned_view['generation'] > old_view['generation']
+        assert pinned_view['renderIdentity'] == old_view['renderIdentity']
