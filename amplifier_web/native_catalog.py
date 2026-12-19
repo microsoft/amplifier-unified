@@ -18,7 +18,7 @@ SCALAR_COLUMNS = ('public_id', 'workspace_id', 'workspace_path', 'title', 'descr
                   'has_name', 'name_source', 'auto_name', 'name_revision', 'name_policy_revision',
                   'transcript_mtime', 'transcript_size', 'transcript_available')
 MEMBERSHIP_FIELDS = ('id', 'nativeIdentity', 'nativeProject', 'sessionKind', 'parentId', 'workspaceId', 'workspace')
-OBSERVATION_FIELDS = (*MEMBERSHIP_FIELDS, 'title', 'name', 'agentCreated', 'nameRevision')
+OBSERVATION_FIELDS = (*MEMBERSHIP_FIELDS, 'title', 'name', 'nameRevision')
 NAVIGATION_FIELDS = (*OBSERVATION_FIELDS, 'description', 'createdAt', 'recentActivityAt',
                      'bundle', 'sessionPurpose', 'readOnlyReason', 'canResume', 'nameSource', 'autoName',
                      'namePolicyRevision')

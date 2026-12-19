@@ -183,10 +183,11 @@ send a message, change recency, or acknowledge an unread response.
 Recent hides agent-created independent roots by default. **Hide agent-created chats**
 (checked by default) controls whether they are hidden for this client's mounted
 chat-list instance; reload retains that instance's choice. Positive host-retained
-evidence establishes this origin: either `collaboration.creatorSessionId` and
-`requestId` (`coordination.create`) or autonomous Full-access
+evidence establishes this origin: `collaboration.creatorSessionId` and
+`requestId` (`coordination.create`), autonomous Full-access
 `session.handoff.start` provenance (`handoffProvenance` with `mode='full'`,
-`origin` in `agent`/`system`, and `intent='autonomous'`). User-directed handoffs —
+`origin` in `agent`/`system`, and `intent='autonomous'`), or an explicit
+`session.create` call with `agentCreated=true`. User-directed handoffs —
 human-confirmed proposals (`review`), Ask-mode starts (`direct`), human UI starts,
 and Full-mode root starts explicitly marked `intent='user_directed'` with an
 admitted human request — remain visible. Pre-upgrade Full-mode agent/system

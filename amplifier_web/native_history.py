@@ -24,7 +24,7 @@ import time
 import uuid
 from collections import OrderedDict, deque
 
-from .session_files import amplifier_home, project_slug
+from .session_files import amplifier_home, is_session_scratch_project, project_slug
 
 _MAX_METADATA = 8 * 1024 * 1024
 _METADATA_FIELDS_VERSION = 2
@@ -132,9 +132,10 @@ class NativeHistory:
     UNWATCHED_RECONCILE_INTERVAL = 60
     RECOVERY_SLICE_SECONDS = .080
 
-    def __init__(self, home=None, *, known_workspaces=(), watch=False, cache_path=None, directory=False, diagnostics=None):
+    def __init__(self, home=None, *, known_workspaces=(), watch=False, cache_path=None, directory=False, diagnostics=None, app_data_dir=None):
         self.diagnostics = diagnostics
         self.home = Path(home).expanduser().resolve() if home is not None else amplifier_home()
+        self.app_data_dir = Path(app_data_dir).expanduser().resolve() if app_data_dir is not None else None
         self.known_workspaces = known_workspaces
         self._files = {}
         self._file_projects = set()
@@ -876,6 +877,9 @@ class NativeHistory:
         except FileNotFoundError:
             return
 
+    def _is_excluded_project(self, slug, resolved_path=None):
+        return is_session_scratch_project(slug, self.app_data_dir, resolved_path=resolved_path)
+
     def _recover_projects(self, known):
         """Bounded, resumable canonical discovery; notifications are only hints."""
         root = self.home / 'projects'
@@ -892,13 +896,15 @@ class NativeHistory:
                     yield
                     if entry.name.startswith('.') or not entry.is_dir(follow_symlinks=False):
                         continue
+                    if self._is_excluded_project(entry.name):
+                        continue
                     seen.add(entry.name)
                     yield from self._recover_project(Path(entry.path), known)
             for name in set(self._projects) - seen:
                 yield
                 # A new project may have been admitted by the watcher after
                 # directory iteration started. Check absence before retirement.
-                if not (root / name).exists():
+                if not (root / name).exists() or self._is_excluded_project(name):
                     self._set_recovered_project(name, None)
                     self._project_inputs.pop(name, None)
                     self._project_paths.pop(name, None)
@@ -920,9 +926,10 @@ class NativeHistory:
 
     def _recover_project_steps(self, project, known):
         yield
-        if not project.exists():
+        if not project.exists() or self._is_excluded_project(project.name):
             self._set_recovered_project(project.name, None)
             self._project_inputs.pop(project.name, None)
+            self._project_paths.pop(project.name, None)
             return
         if not self._safe_project(project):
             value = (None, [{'kind': 'unreadable', 'nativeProject': project.name}])
@@ -1448,6 +1455,10 @@ class NativeHistory:
             if projects is not None and (projects or not incremental):
                 current = dict(self._projects) if incremental else {}
                 for project in projects:
+                    if self._is_excluded_project(project.name):
+                        if incremental:
+                            current.pop(project.name, None)
+                        continue
                     if incremental and not project.exists():
                         # Verify at the canonical root; a missing entry is not
                         # discovered by dropping every unvisited cached project.

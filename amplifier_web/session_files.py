@@ -59,6 +59,41 @@ def chat_project_name(path):
     return 'chat-' + identity.replace('-', '')[:16]
 
 
+def is_session_scratch_project(slug, app_data_dir, resolved_path=None):
+    """True when a native project belongs to this installation's session scratch tree.
+
+    Matches only ``<app_data_dir>/sessions/<UUID>/scratch`` (and descendants) by
+    resolved path or exact CLI project-slug prefix. Pure path/string check: no
+    filesystem mutation or broad temp-directory heuristics.
+    """
+    if app_data_dir is None:
+        return False
+    try:
+        sessions_root = Path(app_data_dir).expanduser().resolve() / 'sessions'
+    except (OSError, ValueError, RuntimeError):
+        return False
+    if isinstance(resolved_path, str) and resolved_path:
+        try:
+            relative = Path(resolved_path).expanduser().resolve().relative_to(sessions_root)
+            if (len(relative.parts) >= 2
+                    and _CHAT_ID.fullmatch(relative.parts[0].lower())
+                    and relative.parts[1].lower() == 'scratch'):
+                return True
+        except (OSError, ValueError, RuntimeError):
+            pass
+    if not isinstance(slug, str) or not slug:
+        return False
+    prefix = project_slug(sessions_root) + '-'
+    candidate, expected = (slug.lower(), prefix.lower()) if _WINDOWS else (slug, prefix)
+    if not candidate.startswith(expected):
+        return False
+    rest = slug[len(prefix):]
+    if len(rest) < 44 or not _CHAT_ID.fullmatch(rest[:36].lower()):
+        return False
+    tail = rest[36:].lower()
+    return tail == '-scratch' or tail.startswith('-scratch-')
+
+
 def stage_project_name():
     """Short project name for every folder, when this process runs in an update stage, else None.
 

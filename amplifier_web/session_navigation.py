@@ -52,6 +52,8 @@ def is_agent_created(session):
     """Positive host-retained creation evidence, not ancestry or selection."""
     if not is_top_level(session):
         return False
+    if session.get('agentCreated') is True:
+        return True
     collaboration = session.get('collaboration')
     if (isinstance(collaboration, dict)
             and all(isinstance(collaboration.get(key), str) and collaboration[key].strip()
