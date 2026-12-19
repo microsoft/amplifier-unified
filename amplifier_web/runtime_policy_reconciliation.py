@@ -385,39 +385,3 @@ def selected_runtime_sibling_sources(content, source, root, identity, selected, 
         if valid:
             result.add(name)
     return result
-
-
-def authored_constraints(content, *, runtime_batch=False):
-    """Selected source manifests may pin another package despite a module URI.
-
-    Unknown/conditional source declarations only restrict recovery here. They
-    never authorize it; the effective bundle/module choices remain required.
-    """
-    from packaging.requirements import Requirement, InvalidRequirement
-    from .runtime_environment import package_name
-    from .runtime_source_policy import declarations
-    data = tomllib.loads(content.decode())
-    project, uv = data.get('project', {}), data.get('tool', {}).get('uv', {})
-    values = list(project.get('dependencies', []))
-    groups_to_read = [project.get('optional-dependencies', {})]
-    if not runtime_batch:
-        groups_to_read.append(data.get('dependency-groups', {}))
-    for groups in groups_to_read:
-        for group in groups.values():
-            values.extend(group)
-    for key in ('override-dependencies', 'constraint-dependencies', 'build-constraint-dependencies', 'dev-dependencies'):
-        if runtime_batch and key == 'dev-dependencies':
-            continue
-        values.extend(uv.get(key, []))
-    names = {package_name(name) for name in uv.get('sources', {})}
-    for value in values:
-        if not isinstance(value, str):
-            continue
-        try:
-            requirement = Requirement(value)
-        except InvalidRequirement:
-            continue
-        if requirement.url and requirement.url.startswith('git+'):
-            names.add(package_name(requirement.name))
-    declared = declarations(content, runtime_batch=runtime_batch)
-    return {name: declared.get(name) for name in names}

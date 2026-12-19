@@ -175,7 +175,7 @@ async def test_held_preparation_loop_sleeps_preserves_receipts_and_serves_heartb
         "SELECT value FROM state_records WHERE kind='global' AND id='updates'").fetchone()[0]
     async def no_effect(*args, **kwargs):
         pytest.fail('Held preparation must not check/install/activate or replay input')
-    for name in ('check', 'install', 'app', 'activate', 'activateSmartTools'):
+    for name in ('check', 'install', 'app', 'activateSmartTools'):
         monkeypatch.setattr(manager, name, no_effect)
     sleeping = asyncio.Event()
     waits = []

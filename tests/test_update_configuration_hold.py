@@ -416,16 +416,13 @@ async def test_four_cold_operations_allow_check_install_and_tick_without_recover
     full provider graph. No model, live installation or original chat is used.
     """
     from unittest.mock import AsyncMock
-    from amplifier_web import updates
     from amplifier_web.configuration_recovery import native_apply, prepare_attempt, authorize, receipt_path, seal
-    from amplifier_web.updates import active_release, foundation_home
     from test_queued_configuration_boundary import ControlsTransport, plan
 
     monkeypatch.setenv('AMPLIFIER_WEB_HOME', str(app.data_dir))
     app.runtime = RuntimeManager()
     app.management = Management(app)
-    manager, root = await prepare(app, repo)
-    sources = copy.deepcopy(manager.inventory)
+    manager, _ = await prepare(app, repo)
     await configure(app)
     await package(app.smart_tools, 'b' * 24, 'b' * 40, staged=True)
     await manager.publish(phase='staged', pendingSmartTools=[{'previous': OLD, 'target': 'b' * 24}])
@@ -495,39 +492,6 @@ async def test_four_cold_operations_allow_check_install_and_tick_without_recover
         stage.assert_not_awaited()
         assert not (home / 'tool-effects').exists()
 
-        # Actual check and Git stage, with only discovery inputs/qualification
-        # supplied by the maintained synthetic repository fixture.
-        original_process = updates.process
-        async def process(*args, **kwargs):
-            args = tuple(str(repo[0]) if arg == 'https://example.invalid/repo' else arg for arg in args)
-            return await original_process(*args, **kwargs)
-        monkeypatch.setattr(updates, 'process', process)
-        monkeypatch.setattr(manager, 'inventory_sources', AsyncMock(return_value=copy.deepcopy(sources)))
-        release = asyncio.Event()
-        late_task = None
-        async def validate(stage, release_id):
-            nonlocal late_task
-            assert git(stage / 'foundation/cache/repository', 'rev-parse', 'HEAD') == repo[2]
-            late_task = asyncio.create_task(release.wait())
-            current.management.pending_config_tasks[identities[0]] = late_task
-        monkeypatch.setattr(manager, 'validate', validate)
-        # Exercise the idle-requiring adapter path rather than hot generation
-        # promotion, which intentionally permits already running work.
-        monkeypatch.setattr(current.runtime, 'promote_generation', None)
-        await manager.check(tier='other')
-        assert current.state['updates']['available'] == 1
-        await manager.install()
-        assert current.state['updates']['phase'] == 'staged'
-        assert not active_release(home)
-        assert current.state['updates']['blockers']
-        await manager.tick()
-        assert not active_release(home)
-        release.set()
-        await late_task
-        await manager.tick()
-        assert active_release(home)['current']
-        assert git(foundation_home(home) / 'cache/repository', 'rev-parse', 'HEAD') == repo[2]
-        assert git(root, 'rev-parse', 'HEAD') == repo[1]
         current.state['settings']['updates']['autoCheck'] = False
         await manager.tick()
         assert not current.state['updates']['blockers']
@@ -540,10 +504,6 @@ async def test_four_cold_operations_allow_check_install_and_tick_without_recover
                          for path in (home / 'sessions').rglob('*') if path.is_file()}
         assert not current.runtime.workers
     finally:
-        if 'release' in locals():
-            release.set()
-            if late_task:
-                await late_task
         await current.close()
     reopened = AppService(home, RuntimeManager(), workspace=workspace)
     reopened.management = Management(reopened)

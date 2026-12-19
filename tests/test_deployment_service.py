@@ -352,11 +352,11 @@ def test_installed_service_can_find_uv_from_installer_path(tmp_path, monkeypatch
     service_path = _unit_environment_path(unit)
     assert service_path.startswith(installer_path + os.pathsep)
     assert shutil.which("uv", path=service_path) == str(uv)
-    # Exercise the actual runtime discovery, not only the generated text.
+    # Exercise the actual helper discovery, not only the generated text.
     monkeypatch.setenv("PATH", service_path)
     monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(tmp_path / "data"))
-    from amplifier_web.runtime import RuntimeManager
-    assert RuntimeManager()._command()[0] == str(uv)
+    from amplifier_web import host_dependencies
+    assert host_dependencies.require_uv() == str(uv)
 
 
 def test_replacing_service_restarts_it_to_apply_new_environment(tmp_path, monkeypatch):

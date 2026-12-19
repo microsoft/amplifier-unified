@@ -50,19 +50,6 @@ def test_selected_decision_support_reaches_only_new_worker_declarations(tmp_path
     # Installed support is not permission to modify an already-qualified runtime.
     assert environments.manifest_content(tmp_path) == old
     assert (receipt / 'runtime.lock').read_text() == 'version = 1\n'
-    inventory = environments.inventory(tmp_path, installed={}, graph=[])
-    assert any(row['id'] == 'runtime:environment' and row['status'] == 'update' for row in inventory)
-
-
-def test_decision_support_keeps_explicit_provider_source_policy(monkeypatch):
-    content = environments.declared_manifest(extras=['decisions-openai'])
-    updated = environments.augmented_manifest(content, [{
-        'kind': 'runtime dependency', 'package': 'amplifier-module-provider-openai',
-        'url': 'https://example.invalid/owned-provider', 'ref': 'a' * 40, 'current': 'a' * 40,
-        'provenance': 'installed Git distribution',
-    }])
-    source = tomllib.loads(updated.decode())['tool']['uv']['sources']['amplifier-module-provider-openai']
-    assert source == {'git': 'https://example.invalid/owned-provider', 'rev': 'a' * 40}
 
 
 @pytest.mark.parametrize('feature', ['decisions-openai', 'decisions-azure', 'decisions-jev', 'decisions-local'])

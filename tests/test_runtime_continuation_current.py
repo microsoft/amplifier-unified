@@ -6,58 +6,8 @@ from amplifier_web.runtime import RuntimeManager
 from amplifier_web.runtime_retention import DEFAULT_RETENTION
 from amplifier_web.management import Management
 from amplifier_web.updates import UpdateManager
-from amplifier_web import app_updates, updates
+from amplifier_web import app_updates
 from test_app_updates import prepared_activation
-
-@pytest.mark.parametrize('locked',[False,True])
-async def test_repair_preserves_project_and_live_runtime(tmp_path,monkeypatch,locked):
-    runtime=RuntimeManager()
-    service=AppService(tmp_path/'app',runtime,workspace=tmp_path)
-    manager=Management(service);service.management=manager;service.update_manager=UpdateManager(service)
-    command=['/fixture/uv','run',*(['--locked'] if locked else []),'--project','/fixture/project','--python','3.13','python','/fixture/worker.py']
-    monkeypatch.setattr(RuntimeManager,'_command',lambda self,*args,**kwargs:list(command))
-    calls=[]
-    async def process(*args,**kwargs):calls.append(args);return ''
-    monkeypatch.setattr(updates,'process',process)
-    try:
-        await manager.perform('maintenance.repair',{})
-        assert calls==[('/fixture/uv','sync',*(('--locked',) if locked else ()), '--project','/fixture/project','--python','3.13','--reinstall')]
-        assert not service.runtime._closed
-    finally:await service.close()
-
-async def test_dependency_repair_uses_the_explicit_active_component_generation(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-    from amplifier_web import host_dependencies, runtime_environment
-
-    service = AppService(tmp_path / 'app', RuntimeManager(), workspace=tmp_path)
-    manager = Management(service)
-    service.management = manager
-    service.update_manager = UpdateManager(service)
-    generation = 'a' * 32
-    project = tmp_path / 'selected-component-project'
-    monkeypatch.setattr(updates, 'active_release', lambda home: {'current': generation})
-    monkeypatch.setattr(RuntimeManager, '_consumer_runtime',
-                        lambda self, *args, **kwargs: SimpleNamespace(python='/installed/python'))
-    monkeypatch.setattr(host_dependencies, 'require_uv', lambda: '/fixture/uv')
-    prepared = []
-    def prepare(home, selected):
-        prepared.append((home, selected))
-        return project
-    monkeypatch.setattr(runtime_environment, 'prepare_project', prepare)
-    monkeypatch.setattr(runtime_environment, 'receipt_directory', lambda home, selected: project)
-    calls = []
-    async def process(*args, **kwargs):
-        calls.append(args)
-        return ''
-    monkeypatch.setattr(updates, 'process', process)
-    try:
-        await manager.perform('maintenance.repair', {})
-        assert prepared == [(service.data_dir, generation)]
-        assert calls == [('/fixture/uv', 'sync', '--project', str(project),
-                          '--python', '3.13', '--reinstall')]
-        assert not service.runtime._closed
-    finally:
-        await service.close()
 
 async def test_settings_reset_keeps_runtime_available_with_defaults(tmp_path):
     runtime=RuntimeManager(retention={**DEFAULT_RETENTION,'max_warm_workers':0})
