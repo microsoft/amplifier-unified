@@ -84,7 +84,7 @@ class _FakeReachComputers:
         not_started_on: set[str] | None = None,
         status_override_on: dict[str, str | None] | None = None,
         pageerror_captured: bool | None = True,
-        errors_dropped: int | None = None,
+        errors_dropped: object = 0,
         console_truncated: bool | None = None,
         stop_generation: int = 2,
         omit_observe_work: bool = False,
@@ -374,19 +374,36 @@ async def test_fast_verify_returns_not_checked_when_no_browser_ready():
 async def test_fast_verify_not_checked_when_interactions_missing_empty_or_no_postcondition():
     server = _LocalHtmlServer({"/" : (200, "<html><head><title>App</title></head><body><button id='go'>Go</button></body></html>")})
     try:
-        # Case 1: interactions=None -> not_checked without launching browser
+        # Case 1: interactions=None -> still loads page and inspects console/pageerror, then returns not_checked
         c_none = _FakeReachComputers(devices=[_ready_browser_device()])
         res_none = await dv.verify_web_deliverable_fast(_app_with_computers(c_none), url=server.url("/"))
         assert res_none["state"] == "not_checked"
-        assert "No primary-control interaction was supplied" in res_none["reason"]
-        assert c_none.calls == []
+        assert res_none["reason"] == (
+            "Page loaded without errors, but no primary-control interaction was supplied to certify fast verification."
+        )
+        assert [m for _, m, _ in c_none.calls] == [
+            "browser.open",
+            "browser.observe",
+            "browser.action",
+            "browser.close",
+        ]
+        assert c_none.calls[2][2]["action"] == "console"
+        assert all(page["closed"] for page in c_none._pages.values())
 
-        # Case 2: interactions=[] -> not_checked without launching browser
+        # Case 2: interactions=[] -> still loads page and inspects console/pageerror, then returns not_checked
         c_empty = _FakeReachComputers(devices=[_ready_browser_device()])
         res_empty = await dv.verify_web_deliverable_fast(_app_with_computers(c_empty), url=server.url("/"), interactions=[])
         assert res_empty["state"] == "not_checked"
-        assert "No primary-control interaction was supplied" in res_empty["reason"]
-        assert c_empty.calls == []
+        assert res_empty["reason"] == (
+            "Page loaded without errors, but no primary-control interaction was supplied to certify fast verification."
+        )
+        assert [m for _, m, _ in c_empty.calls] == [
+            "browser.open",
+            "browser.observe",
+            "browser.action",
+            "browser.close",
+        ]
+        assert all(page["closed"] for page in c_empty._pages.values())
 
         # Case 3: click without observable postcondition (expectSelector/expectText/query) -> not_checked
         c_no_post = _FakeReachComputers(devices=[_ready_browser_device()])
@@ -408,6 +425,95 @@ async def test_fast_verify_not_checked_when_interactions_missing_empty_or_no_pos
         )
         assert res_wait["state"] == "not_checked"
         assert c_wait.calls[-1][1] == "browser.close"
+    finally:
+        server.close()
+
+
+@pytest.mark.asyncio
+async def test_fast_verify_detects_load_errors_even_without_interactions():
+    server = _LocalHtmlServer({
+        "/": (200, "<html><head><title>Crashy App</title></head><body>Hi</body></html>"),
+        "/err": (500, "<html><body>Server boom</body></html>"),
+    })
+    try:
+        # Uncaught JS pageerror on load with interactions=None -> failed (NEVER hidden behind not_checked)
+        c_none = _FakeReachComputers(
+            devices=[_ready_browser_device()],
+            console_entries=[{"type": "pageerror", "text": "ReferenceError: boot is not defined"}],
+        )
+        res_none = await dv.verify_web_deliverable_fast(_app_with_computers(c_none), url=server.url("/"))
+        assert res_none["state"] == "failed"
+        assert res_none["pageErrors"] == ["ReferenceError: boot is not defined"]
+        assert c_none.calls[-1][1] == "browser.close"
+
+        # Uncaught JS pageerror on load with interactions=[] -> failed
+        c_empty = _FakeReachComputers(
+            devices=[_ready_browser_device()],
+            console_entries=[{"type": "pageerror", "text": "TypeError: Cannot read properties of null"}],
+        )
+        res_empty = await dv.verify_web_deliverable_fast(
+            _app_with_computers(c_empty),
+            url=server.url("/"),
+            interactions=[],
+        )
+        assert res_empty["state"] == "failed"
+        assert res_empty["pageErrors"] == ["TypeError: Cannot read properties of null"]
+        assert c_empty.calls[-1][1] == "browser.close"
+
+        # HTTP 500 load console error with interactions=[] -> failed
+        c_500 = _FakeReachComputers(devices=[_ready_browser_device()])
+        res_500 = await dv.verify_web_deliverable_fast(
+            _app_with_computers(c_500),
+            url=server.url("/err"),
+            interactions=[],
+        )
+        assert res_500["state"] == "failed"
+        assert any("500" in err for err in res_500["consoleErrors"])
+        assert c_500.calls[-1][1] == "browser.close"
+    finally:
+        server.close()
+
+
+@pytest.mark.asyncio
+async def test_fast_verify_requires_explicit_non_negative_int_errors_dropped():
+    server = _LocalHtmlServer({
+        "/": (200, "<html><head><title>App</title></head><body><button id='go'>Save</button></body></html>")
+    })
+    try:
+        # Missing or non-int/bool/negative errors_dropped alongside pageerror_captured=True -> unknown
+        for bad_dropped in (None, False, True, -1, "0"):
+            c_bad = _FakeReachComputers(
+                devices=[_ready_browser_device()],
+                click_updates_text="Saved!",
+                pageerror_captured=True,
+                errors_dropped=bad_dropped,
+            )
+            res_bad = await dv.verify_web_deliverable_fast(
+                _app_with_computers(c_bad),
+                url=server.url("/"),
+                interactions=[{"action": "click", "selector": "#go", "expectText": "Saved!"}],
+            )
+            assert res_bad["state"] == "unknown", f"Expected unknown for errors_dropped={bad_dropped!r}"
+            assert "errors_dropped" in res_bad["reason"]
+            assert any(c["name"] == "error_telemetry_complete" and c["status"] == "unknown" for c in res_bad["checks"])
+            assert c_bad.calls[-1][1] == "browser.close"
+
+        # Missing errors_dropped WITH a concrete pageerror still reports failed (never hides crash)
+        c_fail = _FakeReachComputers(
+            devices=[_ready_browser_device()],
+            click_updates_text="Saved!",
+            pageerror_captured=True,
+            errors_dropped=None,
+            console_entries=[{"type": "pageerror", "text": "Uncaught Error: init crash"}],
+        )
+        res_fail = await dv.verify_web_deliverable_fast(
+            _app_with_computers(c_fail),
+            url=server.url("/"),
+            interactions=[{"action": "click", "selector": "#go", "expectText": "Saved!"}],
+        )
+        assert res_fail["state"] == "failed"
+        assert res_fail["pageErrors"] == ["Uncaught Error: init crash"]
+        assert c_fail.calls[-1][1] == "browser.close"
     finally:
         server.close()
 
@@ -1377,4 +1483,218 @@ async def test_fast_verify_respects_personal_computer_browser_readiness():
         assert res["surface"] == "separate_browser"
         assert full_with_browser.calls[-1][1] == "browser.close"
     finally:
+        server.close()
+
+
+# ---------------------------------------------------------------------------
+# Host action surface: verification.surfaces & verification.fast via AppService
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_verification_actions_catalog_and_schema_validation(tmp_path):
+    from amplifier_web.service import ACTION_DEFINITIONS, ACTION_POLICIES, AppService
+    from amplifier_web.workspace_work_effects import SAFE_ACTIONS
+
+    assert "verification.surfaces" in ACTION_DEFINITIONS
+    assert "verification.fast" in ACTION_DEFINITIONS
+    assert ACTION_POLICIES["verification.surfaces"]["access"] == "peer_read"
+    assert ACTION_POLICIES["verification.fast"]["access"] == "domain_authoritative"
+    assert "verification.surfaces" in SAFE_ACTIONS
+    assert "verification.fast" not in SAFE_ACTIONS
+
+    app = AppService(tmp_path / "app", workspace=tmp_path)
+    try:
+        await app.dispatch("session.create", {})
+        sid = app.state["selectedSessionId"]
+
+        # Discover via real app_bridge list_actions with prefix="verification."
+        catalog = await app.app_bridge("list_actions", {"prefix": "verification."}, sid)
+        assert catalog["nextOffset"] is None
+        names = [item["name"] for item in catalog["items"]]
+        assert names == ["verification.fast", "verification.surfaces"]
+        by_name = {item["name"]: item for item in catalog["items"]}
+
+        surfaces_schema = by_name["verification.surfaces"]["inputSchema"]
+        assert surfaces_schema["additionalProperties"] is False
+        assert surfaces_schema["required"] == []
+
+        fast_schema = by_name["verification.fast"]["inputSchema"]
+        assert fast_schema["additionalProperties"] is False
+        assert fast_schema["required"] == ["url"]
+        assert fast_schema["properties"]["timeoutSeconds"] == {"type": "number", "minimum": 1, "maximum": 60}
+        assert fast_schema["properties"]["interactions"]["maxItems"] == 20
+        assert fast_schema["properties"]["interactions"]["items"]["additionalProperties"] is False
+        assert fast_schema["properties"]["interactions"]["items"]["properties"]["params"]["additionalProperties"] is False
+
+        # Schema rejections via real AppService.dispatch
+        for bad_args in (
+            {"unexpected": True},
+        ):
+            with pytest.raises(AppError):
+                await app.dispatch("verification.surfaces", bad_args, include_state=False)
+
+        for bad_fast_args in (
+            {},  # missing required url
+            {"url": ""},  # empty url
+            {"url": "http://127.0.0.1:8000/", "extraField": 1},  # additionalProperties: false
+            {"url": "http://127.0.0.1:8000/", "timeoutSeconds": 0},  # below minimum 1
+            {"url": "http://127.0.0.1:8000/", "timeoutSeconds": 61},  # above maximum 60
+            {"url": "http://127.0.0.1:8000/", "timeoutSeconds": True},  # bool not number
+            {"url": "http://127.0.0.1:8000/", "interactions": [{"action": "click", "selector": "#x"}] * 21},  # > 20
+            {"url": "http://127.0.0.1:8000/", "interactions": [{"action": "eval", "selector": "#x"}]},  # disallowed action
+            {"url": "http://127.0.0.1:8000/", "interactions": [{"action": "click", "bogus": 1}]},  # closed step schema
+            {"url": "http://127.0.0.1:8000/", "interactions": [{"action": "click", "params": {"bogus": 1}}]},  # closed params
+        ):
+            with pytest.raises(AppError):
+                await app.dispatch("verification.fast", bad_fast_args, include_state=False)
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
+async def test_verification_surfaces_and_fast_dispatch_end_to_end(tmp_path):
+    from amplifier_web.service import AppService
+
+    server = _LocalHtmlServer({
+        "/": (200, "<html><head><title>Dashboard</title></head><body><button id='go'>Save</button></body></html>"),
+    })
+    app = AppService(tmp_path / "app", workspace=tmp_path)
+    try:
+        await app.dispatch("session.create", {})
+        sid = app.state["selectedSessionId"]
+        await app.dispatch("session.create", {})
+        other_sid = app.state["selectedSessionId"]
+
+        # 1. Zero devices: verification.surfaces reports unavailable with zero side effects;
+        #    verification.fast returns not_checked immediately.
+        app.computers = _FakeReachComputers(devices=[])
+        surf_empty = await app.dispatch("verification.surfaces", {}, include_state=False)
+        assert surf_empty["accepted"] is True
+        assert surf_empty["result"]["available"] == []
+        assert surf_empty["result"]["surfaces"]["separate_browser"]["available"] is False
+        assert app.computers.calls == []
+
+        fast_no_browser = await app.app_bridge(
+            "dispatch",
+            {"action": "verification.fast", "args": {"url": server.url("/")}},
+            sid,
+        )
+        assert fast_no_browser["accepted"] is True
+        assert fast_no_browser["result"]["state"] == "not_checked"
+        assert fast_no_browser["result"]["reason"] == "No ready browser is available on this computer."
+        assert set(fast_no_browser["state"]) == {"revision", "sessionId", "_stateAccess"}
+        assert app.computers.calls == []
+
+        # 2. Ready browser + load-time pageerror with interactions=[] -> failed (via real dispatcher!)
+        app.computers = _FakeReachComputers(
+            devices=[_ready_browser_device("reach-local")],
+            console_entries=[{"type": "pageerror", "text": "Uncaught ReferenceError: initApp is not defined"}],
+        )
+        surf_ready = await app.app_bridge(
+            "dispatch",
+            {"action": "verification.surfaces", "args": {}},
+            sid,
+        )
+        assert surf_ready["accepted"] is True
+        assert surf_ready["result"]["available"] == ["separate_browser"]
+        assert surf_ready["result"]["surfaces"]["separate_browser"]["deviceId"] == "reach-local"
+        assert app.computers.calls == []
+
+        fast_load_crash = await app.dispatch(
+            "verification.fast",
+            {"url": server.url("/"), "interactions": [], "timeoutSeconds": 10},
+            include_state=False,
+        )
+        assert fast_load_crash["accepted"] is True
+        assert fast_load_crash["result"]["state"] == "failed"
+        assert fast_load_crash["result"]["pageErrors"] == ["Uncaught ReferenceError: initApp is not defined"]
+        assert app.computers.calls[-1][1] == "browser.close"
+
+        # 3. Clean page + interactions=[] -> not_checked (loaded cleanly, no interaction to certify)
+        app.computers = _FakeReachComputers(devices=[_ready_browser_device("reach-local")])
+        fast_clean_empty = await app.dispatch(
+            "verification.fast",
+            {"url": server.url("/"), "interactions": []},
+            include_state=False,
+        )
+        assert fast_clean_empty["accepted"] is True
+        assert fast_clean_empty["result"]["state"] == "not_checked"
+        assert fast_clean_empty["result"]["reason"] == (
+            "Page loaded without errors, but no primary-control interaction was supplied to certify fast verification."
+        )
+        assert app.computers.calls[-1][1] == "browser.close"
+
+        # 4. Missing errors_dropped key alongside pageerror_captured=True -> unknown
+        app.computers = _FakeReachComputers(
+            devices=[_ready_browser_device("reach-local")],
+            click_updates_text="Saved!",
+            pageerror_captured=True,
+            errors_dropped=None,
+        )
+        fast_missing_dropped = await app.dispatch(
+            "verification.fast",
+            {
+                "url": server.url("/"),
+                "interactions": [{"name": "save", "action": "click", "selector": "#go", "expectText": "Saved!"}],
+            },
+            include_state=False,
+        )
+        assert fast_missing_dropped["accepted"] is True
+        assert fast_missing_dropped["result"]["state"] == "unknown"
+        assert "errors_dropped" in fast_missing_dropped["result"]["reason"]
+        assert app.computers.calls[-1][1] == "browser.close"
+
+        # 5. Complete Reach 0.6.10 telemetry (pageerror_captured=True, errors_dropped=0) + passing interaction -> verified_fast
+        app.computers = _FakeReachComputers(
+            devices=[_ready_browser_device("reach-local")],
+            click_updates_text="Saved!",
+            pageerror_captured=True,
+            errors_dropped=0,
+            stop_generation=5,
+        )
+        fast_pass = await app.app_bridge(
+            "dispatch",
+            {
+                "action": "verification.fast",
+                "args": {
+                    "url": server.url("/"),
+                    "interactions": [
+                        {
+                            "name": "click_save",
+                            "action": "click",
+                            "selector": "#go",
+                            "expectSelector": "#go",
+                            "expectText": "Saved!",
+                        }
+                    ],
+                    "timeoutSeconds": 15,
+                },
+            },
+            sid,
+        )
+        assert fast_pass["accepted"] is True
+        assert fast_pass["result"]["state"] == "verified_fast"
+        assert fast_pass["result"]["label"] == "verified (fast deterministic)"
+        assert fast_pass["result"]["surface"] == "separate_browser"
+        assert fast_pass["result"]["consoleErrors"] == []
+        assert fast_pass["result"]["pageErrors"] == []
+        assert app.computers.calls[-1][1] == "browser.close"
+
+        # 6. Calling-conversation scoping in app_bridge and direct agent dispatch rejects mismatched/missing caller
+        for action, action_args in (
+            ("verification.surfaces", {"sessionId": other_sid}),
+            ("verification.fast", {"url": server.url("/"), "sessionId": other_sid}),
+        ):
+            with pytest.raises(AppError) as exc_info:
+                await app.app_bridge("dispatch", {"action": action, "args": action_args}, sid)
+            assert exc_info.value.status == 409
+            with pytest.raises(AppError) as exc_direct:
+                await app.dispatch(action, action_args, origin="agent", caller_session_id=sid, include_state=False)
+            assert exc_direct.value.status == 409
+            with pytest.raises(AppError) as exc_no_caller:
+                await app.dispatch(action, action_args, origin="agent", caller_session_id=None, include_state=False)
+            assert exc_no_caller.value.status == 409
+    finally:
+        await app.close()
         server.close()
