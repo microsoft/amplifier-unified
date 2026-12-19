@@ -177,8 +177,13 @@ class CanvasViews:
             primary['_presentationDisposed'] = True
             record.pop('retained', None)
             client['view']['canvasFocused'] = False
+            self.reset_mount('primary', row['id'])
         elif same_primary:
             primary.pop('_presentationDisposed', None)
+            if reset and origin == 'ui':
+                self.reset_mount('primary', row['id'])
+        elif reset and origin == 'ui' and destination == 'canvas':
+            self.reset_mount('primary', row['id'])
         record.setdefault('presentations', {})[f'{row["id"]}:{version}'] = {
             'id': row['id'], 'version': version, 'sessionId': row['sessionId'],
             'presentation': destination, **source}
@@ -260,8 +265,20 @@ class CanvasViews:
         key = view_id + ':' + row['id']
         if key not in preferences:
             preferences[key] = {'renderer': 'builtin.canvas.' + row['kind'], 'generation': 0,
+                                'mountEpoch': 0, 'mountRevision': None,
                                 'view': copy.deepcopy(row.get('view', {})), 'dirty': False, 'renderReports': {}}
         return preferences[key]
+
+    def reset_mount(self, view_id, resource_id):
+        client = self.service.clients.record()
+        if client is None:
+            return
+        pref = client.get('canvasViews', {}).get('preferences', {}).get(view_id + ':' + resource_id)
+        if pref is not None:
+            pref['mountEpoch'] = pref.get('mountEpoch', pref.get('generation', 0)) + 1
+            pref['mountRevision'] = None
+            pref['renderReports'] = {}
+            pref.pop('document', None)
 
     def resolve(self, view_id):
         record = self.record()
@@ -289,11 +306,51 @@ class CanvasViews:
         preference = self.preference(view_id, row)
         previous_binding = record.get(view_id + 'Binding')
         visible_binding = (previous_binding[2] if record.get('retained') and previous_binding else bool(current.get('open'))) if view_id == 'primary' else True
-        binding = [identity, self.revision(row), visible_binding]
+        rev = self.revision(row)
+        binding = [identity, rev, visible_binding]
         if record.get(view_id + 'Binding') != binding:
+            closed_primary = record.pop('closedPrimary', None) if view_id == 'primary' else None
+            prior = previous_binding if previous_binding is not None else closed_primary
+            same_artifact_toggle = (
+                view_id == 'primary'
+                and isinstance(prior, list) and len(prior) >= 2
+                and prior[0] == identity and prior[1] == rev)
             record[view_id + 'Binding'] = binding
             preference['generation'] += 1
             preference.pop('activation', None)
+            if not same_artifact_toggle:
+                # Switching to another tab/chat may have evicted the client's
+                # iframe from its bounded LRU pool; require the client to
+                # confirm live render evidence & document snapshot on return.
+                preference['renderReports'] = {}
+                preference.pop('document', None)
+            else:
+                # Same artifact merely toggled open/closed (never left or evicted):
+                # rebind only reports that belonged to the immediately preceding
+                # generation of this same mount (never older pre-recovery reports).
+                prev_gen = preference['generation'] - 1
+                new_binding = self.report_binding(view_id, row, preference)
+                for report in preference.get('renderReports', {}).values():
+                    if (isinstance(report, dict) and isinstance(report.get('binding'), dict)
+                            and report['binding'].get('generation') == prev_gen
+                            and report['binding'].get('resourceRevision') == rev
+                            and report['binding'].get('renderer') == preference['renderer']):
+                        report['binding'] = copy.deepcopy(new_binding)
+                if view_id == 'primary':
+                    for report in current.get('renderReports', {}).values():
+                        if (isinstance(report, dict) and isinstance(report.get('binding'), dict)
+                                and report['binding'].get('generation') == prev_gen
+                                and report['binding'].get('resourceRevision') == rev
+                                and report['binding'].get('renderer') == preference['renderer']):
+                            report['binding'] = copy.deepcopy(new_binding)
+        # Keep mountEpoch stable across ordinary tab and chat switches while the
+        # artifact's revision is unchanged and no explicit close/reset occurred,
+        # while generation still increments to fence stale host commands.
+        if preference.get('mountEpoch', 0) == 0 or preference.get('mountRevision') != rev:
+            preference['mountEpoch'] = preference.get('mountEpoch', 0) + 1
+            preference['mountRevision'] = rev
+            preference['renderReports'] = {}
+            preference.pop('document', None)
         return row, preference
 
     def render_identity(self, view_id, row, preference):
@@ -305,7 +362,8 @@ class CanvasViews:
                 and retained.get('version') == row.get('selectedVersion')
                 and retained.get('body') == row.get('body')):
             return retained['identity']
-        return self.revision(row) + ':' + str(preference['generation'])
+        epoch = preference.get('mountEpoch') or preference['generation']
+        return self.revision(row) + ':' + str(epoch)
 
     def target(self, args):
         row, preference = self.resolve(args['viewId'])
@@ -386,7 +444,9 @@ class CanvasViews:
         reports = {part: copy.deepcopy(report) for part, report in preference.get('renderReports', {}).items()
                    if report.get('binding') == binding}
         if view_id == 'primary':
-            reports.update(copy.deepcopy(self.service.state.get('canvas', {}).get('renderReports', {})))
+            for part, report in self.service.state.get('canvas', {}).get('renderReports', {}).items():
+                if part not in reports:
+                    reports[part] = copy.deepcopy(report)
         return reports
 
     def view_feedback(self, view_id, row, preference):
@@ -582,6 +642,7 @@ class CanvasViews:
                     return {'status': 'deferred', 'reason': 'Renderer state migration is not supported.'}, []
             preference.update(renderer=renderer, generation=preference['generation'] + 1, dirty=False, renderReports={})
             preference.pop('activation', None)
+            self.reset_mount(args['viewId'], row['id'])
         elif action == 'canvas.views.dirty':
             preference['dirty'] = args['dirty']
             if 'editVersion' in args:

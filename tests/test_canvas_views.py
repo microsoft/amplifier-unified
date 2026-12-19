@@ -541,3 +541,70 @@ async def test_load_version_is_primary_executable_only_and_preserves_historical_
         'resourceId': identity, 'version': 1, 'messageId': message, 'previewId': 'preview-one'}))['result']
     with pytest.raises(AppError, match='primary HTML or 3D'):
         await command(app, 'canvas.views.loadVersion', {**target(inline), 'version': 2})
+
+
+async def test_render_identity_survives_tab_and_chat_switches_while_generation_advances(app):
+    first = await show(app, 'html', '<h1>Tab A</h1>')
+    # Record ready render evidence and interactive document snapshot on Tab A.
+    await command(app, 'canvas.views.command', {**target(first), 'action': 'canvas.report',
+        'args': {'id': first['resourceId'], 'part': 'preview', 'status': 'ready', 'message': 'HTML ready'}})
+    await command(app, 'canvas.views.command', {**target(first), 'action': 'canvas.snapshot',
+        'args': {'id': first['resourceId'], 'document': {'text': 'Tab A', 'controls': [
+            {'id': 'btn-a', 'tag': 'button', 'type': 'button', 'label': 'Run', 'value': '', 'disabled': False}]}}})
+    assert view(app)['quality']['status'] == 'rendered'
+
+    # Same-artifact canvas.close -> canvas.reopen (never left or evicted) preserves rendered quality.
+    await command(app, 'canvas.close', {})
+    await command(app, 'canvas.reopen', {})
+    reopened_panel = view(app)
+    assert reopened_panel['renderIdentity'] == first['renderIdentity']
+    assert reopened_panel['quality']['status'] == 'rendered'
+
+    second = await show(app, 'html', '<h1>Tab B</h1>')
+    id_a, id_b = first['resourceId'], second['resourceId']
+
+    # Switch back to Tab A: generation advances for fresh command authority while
+    # renderIdentity stays stable for client LRU reuse, AND the server does NOT
+    # forge stale renderReports/document before the client confirms live mount
+    # (preventing evicted iframes from inheriting old controls or ready status).
+    await command(app, 'canvas.select', {'id': id_a})
+    returned = view(app)
+    assert returned['generation'] > first['generation']
+    assert returned['renderIdentity'] == first['renderIdentity']
+    assert returned['quality']['status'] != 'rendered'
+    assert 'document' not in returned
+    # Once the still-mounted client confirms its live status and snapshot for
+    # the new generation, quality becomes rendered and canvas.interact succeeds.
+    await command(app, 'canvas.views.command', {**target(returned), 'action': 'canvas.report',
+        'args': {'id': id_a, 'part': 'preview', 'status': 'ready', 'message': 'HTML ready'}})
+    await command(app, 'canvas.views.command', {**target(returned), 'action': 'canvas.snapshot',
+        'args': {'id': id_a, 'document': {'text': 'Tab A', 'controls': [
+            {'id': 'btn-a', 'tag': 'button', 'type': 'button', 'label': 'Run', 'value': '', 'disabled': False}]}}})
+    assert view(app)['quality']['status'] == 'rendered'
+    await command(app, 'canvas.views.command', {**target(returned), 'action': 'canvas.interact',
+        'args': {'id': id_a, 'controlId': 'btn-a', 'event': 'click'}})
+
+    # Switch to a second chat and return to the first chat: same stable renderIdentity.
+    with app.clients.bind('one'):
+        chat_a = app.state['selectedSessionId']
+    await command(app, 'session.create', {'title': 'Second chat'})
+    with app.clients.bind('one'):
+        chat_b = app.state['selectedSessionId']
+    assert chat_b != chat_a
+    await command(app, 'session.select', {'id': chat_a})
+    after_chat = view(app)
+    assert after_chat['resourceId'] == id_a
+    assert after_chat['generation'] > returned['generation']
+    assert after_chat['renderIdentity'] == first['renderIdentity']
+
+    # Explicitly closing the tab and reopening later MUST advance renderIdentity and clear old evidence.
+    await command(app, 'canvas.tabClose', {'id': id_a})
+    await command(app, 'canvas.select', {'id': id_a})
+    reopened = view(app)
+    assert reopened['renderIdentity'] != first['renderIdentity']
+    assert reopened['quality']['status'] != 'rendered'
+
+    # Explicit resetPreview MUST advance renderIdentity.
+    await command(app, 'canvas.select', {'id': id_a, 'resetPreview': True})
+    reset = view(app)
+    assert reset['renderIdentity'] != reopened['renderIdentity']

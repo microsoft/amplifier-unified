@@ -164,7 +164,7 @@ async def apply(service, args):
                     preference = record.get('canvasViews', {}).get('preferences', {}).get('primary:' + canvas['id'], {})
                     other['_retainedMcpRender'] = {'version': other.get('revision', 1),
                         'body': copy.deepcopy(old['body']),
-                        'identity': CanvasViews.revision(old) + ':' + str(preference.get('generation', 0))}
+                        'identity': CanvasViews.revision(old) + ':' + str(preference.get('mountEpoch') or preference.get('generation', 0))}
                     other.update(selectedVersion=other.get('revision', 1), latestVersion=canvas.get('revision', 1) + 1, readOnlyVersion=True)
             canvas['content'] = app['html']
             canvas.pop('contentResource', None)

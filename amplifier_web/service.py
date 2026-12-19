@@ -3445,7 +3445,7 @@ class AppService:
             if action == 'canvas.close' and client_id is not None:
                 views = self.canvas_views.record()
                 views.pop('retained', None)
-                views.pop('primaryBinding', None)
+                views['closedPrimary'] = views.pop('primaryBinding', None)
             if action == 'session.select' and client_id is not None:
                 from .client_navigation import accepts, select
                 target = self.projections.sessions(self.state).by_id.get(args['id'])
@@ -3649,10 +3649,12 @@ class AppService:
                             'version': current.get('selectedVersion') or current.get('revision', 1)}, origin)
                     if action != 'canvas.select' or args.get('presentation', 'canvas') == 'canvas':
                         command(self.state,self.db,action,args)
-                    if action == 'canvas.tabClose' and self.state.get('canvas', {}).get('placeholder') and client_id is not None:
-                        views = self.canvas_views.record()
-                        views.pop('retained', None)
-                        views.pop('primaryBinding', None)
+                    if action == 'canvas.tabClose':
+                        self.canvas_views.reset_mount('primary', args['id'])
+                        if self.state.get('canvas', {}).get('placeholder') and client_id is not None:
+                            views = self.canvas_views.record()
+                            views.pop('retained', None)
+                            views.pop('primaryBinding', None)
                     if action=='canvas.select' and args.get('presentation', 'canvas') == 'canvas':
                         self.state['view']['settingsCanvas'] = False
                         self.state['view'].setdefault('canvasDraft',{}).update(library=False,open=False,browser=False,overview=False)
