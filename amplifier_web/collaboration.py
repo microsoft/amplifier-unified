@@ -1228,6 +1228,27 @@ class Collaboration:
             AND json_extract(receipt,'$.subscription.status')='backpressured' LIMIT 64""", (sid,)).fetchall():
             self.enqueue_continuation(json.loads(encoded))
 
+    def observe_external_dispatch(self, identity, agent_id):
+        """Mark a submitting external peer request accepted once ACP prompt dispatch begins. Caller holds service.lock."""
+        receipt = self.receipt(identity)
+        if receipt.get("commandAction") != "coordination.send" or receipt.get("delivery") != "submitting":
+            return
+        receipt["delivery"] = "accepted"
+        receipt["admissionMode"] = "external"
+        receipt["admission"] = {"accepted": True, "mode": "external", "agentId": agent_id}
+        receipt.pop("detail", None)
+        self.observe_admission(receipt)
+        self.publish_receipt(receipt)
+
+    def observe_external_failure(self, identity, reason):
+        """Settle a submitting external peer request suppressed if it failed before ACP prompt dispatch. Caller holds service.lock."""
+        receipt = self.receipt(identity)
+        if receipt.get("commandAction") != "coordination.send" or receipt.get("delivery") != "submitting":
+            return
+        receipt.update(delivery="suppressed", detail=reason, admission={"accepted": False, "reason": reason})
+        self.observe_admission(receipt)
+        self.publish_receipt(receipt)
+
     def _prepare_external_drain(self, sid, identity, target, receipt):
         """Prepare one queued peer message for direct external-agent delivery. Caller holds service.lock."""
         from .cold_display import cold_snapshot
@@ -1265,7 +1286,6 @@ class Collaboration:
             ext.guard(hydrated, "conversation.send", {"recipientAgentId": recipient_id}, admitted=True)
         except AppError as exc:
             receipt.update(delivery="suppressed", detail=str(exc))
-            self.service._delivery(hydrated, identity, "failed")
             self.observe_admission(receipt)
             self.publish_receipt(receipt)
             self.cancel_expiry(identity)
@@ -1277,16 +1297,15 @@ class Collaboration:
             (sid,),
         ).fetchone()[0]
         receipt["admittedAt"] = time.time()
-        receipt["delivery"] = "accepted"
-        receipt["admissionMode"] = "external"
-        receipt["admission"] = {"accepted": True, "mode": "external", "agentId": binding["id"]}
+        receipt["delivery"] = "submitting"
+        receipt.pop("admission", None)
         receipt.pop("detail", None)
-        self.observe_admission(receipt)
-        self.publish_receipt(receipt)
+        self.save(identity, receipt)
+        self.service.db.commit()
         self.cancel_expiry(identity)
         if not message.get("recipientAgentId"):
             ext.capture_recipient(hydrated, message, binding["id"])
-        self.service._delivery(hydrated, identity, "sending")
+        message["delivery"] = {"status": "sending"}
         ensure_turn(hydrated, identity, message["text"])
         hydrated["status"] = "working"
         if not hydrated.get("failure"):
@@ -1299,16 +1318,14 @@ class Collaboration:
         snapshot, text = payload
         try:
             await self.service.external_conversations.send(snapshot, text, identity, preserve_draft=True)
-        except Exception as exc:
+            return True
+        except BaseException as exc:
+            reason = "The external turn was cancelled before dispatch." if isinstance(exc, asyncio.CancelledError) else str(exc)
             async with self.service.lock:
                 current = self.service._session(sid)
                 turn_started = sid in self.service.external_conversations.turns
-                receipt = self.receipt(identity)
                 if not turn_started:
-                    receipt.update(delivery="suppressed", detail=str(exc),
-                                   admission={"accepted": False, "reason": str(exc)})
-                    self.observe_admission(receipt)
-                    self.publish_receipt(receipt)
+                    self.observe_external_failure(identity, reason)
                     self.service._delivery(current, identity, "failed")
                     if current.get("externalAgent", {}).get("activeInputId") == identity:
                         current["externalAgent"].pop("activeInputId", None)
@@ -1318,6 +1335,9 @@ class Collaboration:
                         from .execution import finish
                         finish(current, "error")
                     self.service._publish_changes(sessions={sid})
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            return turn_started
 
     async def drain(self, sid):
         if sid in self.draining:
@@ -1356,7 +1376,7 @@ class Collaboration:
                         self.cancel_expiry(identity)
                         freed_return = freed_return or bool(receipt.get('dependencyRequestId'))
                         continue
-                    from .external_conversation import is_external, is_shared
+                    from .external_conversation import is_external
                     if is_external(target):
                         ext_action, ext_payload = self._prepare_external_drain(sid, identity, target, receipt)
                         if ext_action == "break":
@@ -1388,8 +1408,9 @@ class Collaboration:
                         self.cancel_expiry(identity)
                         snapshot = copy.deepcopy(target)
                 if ext_payload is not None:
-                    await self._dispatch_external_drain(sid, identity, ext_payload)
-                    break
+                    if await self._dispatch_external_drain(sid, identity, ext_payload):
+                        break
+                    continue
                 arguments = {"inputId": identity, **intake_task_binding(receipt)}
                 if automatic_delivery(receipt):
                     arguments['automaticDelivery'] = True
@@ -2284,7 +2305,10 @@ class Collaboration:
                         or args["sessionId"] != source["id"] or request.get("protocol") != PROTOCOL
                         or request.get("workspace") != source["workspace"]):
                     self.error("A wait must bind this sender's exact current request.")
-                self.request_target(source, request, hydrate=False)
+                sub_target = self.request_target(source, request, hydrate=False)
+                from .external_conversation import is_external
+                if is_external(sub_target):
+                    self.error("Automatic return subscriptions are not supported for external-agent conversations.", 409)
                 if request.get("subscription"):
                     return {"accepted": True, "result": request["subscription"], "duplicate": True}
                 self.require_inbox_slot(source['id'])
@@ -2379,8 +2403,10 @@ class Collaboration:
                 from .external_conversation import is_external, is_shared
                 external_target = is_external(target)
                 if external_target:
-                    if is_shared(target):
+                    if is_shared(target) and mode != "notify":
                         self.error("Peer follow-ups require a direct external-agent conversation; shared external rooms are not supported.", 409)
+                    if notify_return:
+                        self.error("Automatic return notifications are not supported for external-agent conversations.", 409)
                     if any(args.get(key) for key in ("resume", "resumeHandoff", "scheduleRepair")):
                         self.error("Native resume and schedule repair handoffs are not supported for external-agent conversations.", 409)
                     if mode != "notify":
@@ -2490,9 +2516,8 @@ class Collaboration:
                     repair = prepare(self.service, source, target, args['scheduleRepair'], lineage)
                 target["historyManaged"] = False
                 message = self.service._message(target, "user", args["text"], "peer", inputId=identity,
-                                               inputOrigin="peer", peerEnvelope=envelope,
-                                               **({"delivery": {"status": "queued"}} if external_target and mode != "notify" else {}))
-                if external_target:
+                                               inputOrigin="peer", peerEnvelope=envelope)
+                if external_target and not is_shared(target):
                     self.service.external_conversations.capture_recipient(target, message)
                 receipt = {"accepted": True, "commandAction": "coordination.send", "requestId": identity,
                     "inputId": identity, "messageId": message["id"], "senderSessionId": source["id"],
