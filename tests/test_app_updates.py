@@ -286,6 +286,7 @@ async def test_native_offer_observes_setup_without_turning_it_into_a_host_update
     monkeypatch.setattr(consumer_updates, 'current_delivery', lambda: {'recipe': current})
     monkeypatch.setattr(release_channels, 'resolve', lambda _: {
         'channel': 'recommended', 'recipe': selected, 'artifact': artifact('recipe.json')})
+    monkeypatch.setattr(release_channels, 'resolve_shell', lambda _: None)
     forbidden = AsyncMock(side_effect=AssertionError('No host preparation, fetch or process'))
     monkeypatch.setattr(app_updates, '_composed_bootstrap_ready', forbidden)
     monkeypatch.setattr(app_updates, 'process', forbidden)
@@ -698,7 +699,7 @@ async def test_native_completion_tick_waits_for_original_then_settles_once(nativ
     assert state['application']['native'] == owner.part.return_value
     assert state['items'][0]['native'] == owner.part.return_value
     owner.verify.assert_called_once_with(owner.manager.home, 'a' * 32)
-    owner.part.assert_called_once_with(owner.recipe, home=owner.manager.home)
+    owner.part.assert_called_once_with(owner.recipe, home=owner.manager.home, shell=None)
     for _ in range(4):
         await owner.manager.tick()
     assert owner.read.call_count == 4 and owner.verify.call_count == owner.part.call_count == 1

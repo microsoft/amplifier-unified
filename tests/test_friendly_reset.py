@@ -171,8 +171,9 @@ def test_doctor_cli_failed_check_returns_failure(monkeypatch, tmp_path, capsys):
 
 def test_service_status_cli_failed_health_returns_failure(monkeypatch, tmp_path, capsys):
     from amplifier_web import cli
-    async def status(home, wait=0):
+    async def status(home, wait=0, maintenance=False):
         assert wait == 0
+        assert maintenance is True
         return {'ok': False, 'message': 'Not ready', 'service': 'failed'}
     monkeypatch.setattr(health, 'status', status)
     monkeypatch.setattr(sys, 'argv', ['amplifier-unified', '--data-dir', str(tmp_path), 'service', 'status', '--json'])

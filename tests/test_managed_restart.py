@@ -147,7 +147,7 @@ async def test_rejected_request_is_visible_without_discarding_restart_identity(t
         await assert_retained_handoff(service,marker,'rejected')
         assert manager.diagnostics.state['lastFailure']['phase']=='service-restart-request'
         assert 'request was rejected' in service.state['updates']['error']
-        assert 'amplifier-unified service restart' in service.state['updates']['error']
+        assert 'amplifier service restart' in service.state['updates']['error']
     finally:
         await service.close()
 

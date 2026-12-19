@@ -1619,10 +1619,8 @@ class InstalledMaintenance(InstalledJourney):
 
     def preferences(self, step):
         result = self.action(step, 'appearance.preferences.read', {})['result']
-        settings = self.saved_record('global', 'settings')
         from amplifier_web.notifications import Notifications
-        return {'appearance': result['shared'], 'suggestedMessages': settings['suggestedMessages'],
-                'suggestedMessagesRevision': settings['suggestedMessagesRevision'],
+        return {'appearance': result['shared'],
                 'notifications': Notifications(self.host.home).read()}
 
     def retention(self):
@@ -1676,7 +1674,7 @@ class InstalledMaintenance(InstalledJourney):
         self.terminal(step)
         result = (self.saved_record('global', 'maintenance') or {}).get('resetPreview') or {}
         if (result.get('parts') != ['preferences'] or result.get('changes') !=
-                ['Global appearance', 'Suggested messages', 'Notification presentation']
+                ['Global appearance', 'Notification presentation']
                 or len(result.get('confirmationToken', '')) != 32):
             raise ValueError('The actual preference preview differs from its explicit scope')
         return result['confirmationToken']
@@ -1715,8 +1713,6 @@ class InstalledMaintenance(InstalledJourney):
         self.action('appearance-seed', 'appearance.preferences.update', {'scope': 'shared',
             'expectedRevision': before['appearance']['revision'],
             'patch': {'scheme': 'dark', 'density': 'compact', 'accent': '#123456'}})
-        self.action('suggestions-seed', 'settings.update', {'patch': {'suggestedMessages': True},
-            'expectedSuggestedMessagesRevision': before['suggestedMessagesRevision']})
         # Presentation only. Never seed, remove or copy a delivery credential.
         self.action('notifications-seed', 'notifications.save', {'patch': {
             'desktop': False, 'preview': True, 'completionBadge': True, 'needsInput': True}})
@@ -1790,10 +1786,9 @@ class InstalledMaintenance(InstalledJourney):
         from amplifier_web.notifications import PRESENTATION_DEFAULTS
         after = self.preferences(step)
         expected = {**DEFAULTS, 'executionVisibility': {'step': True, 'turn': True, 'conversation': True}}
-        if (after['appearance']['values'] != expected or after['suggestedMessages'] is not False
-                or after['suggestedMessagesRevision'] != before['suggestedMessagesRevision'] + 1
+        if (after['appearance']['values'] != expected
                 or any(after['notifications'].get(key) != value for key, value in PRESENTATION_DEFAULTS.items())):
-            raise ValueError('The three named preference owners did not reach their actual defaults')
+            raise ValueError('The two named preference owners did not reach their actual defaults')
         return after
 
     def committed_reset(self, before):
@@ -1836,12 +1831,12 @@ class InstalledMaintenance(InstalledJourney):
                 raise ValueError('The Reset archive contains unrelated private state')
             value = json.loads(archive.extractfile(members[0]).read())
         closed(value, ('version', 'scope', 'operationId', 'before'), 'preference preimage')
-        closed(value['before'], ('home', 'appearance', 'suggestions', 'notifications'), 'preference participants')
+        closed(value['before'], ('home', 'appearance', 'notifications'), 'preference participants')
         notification = closed(value['before']['notifications'], ('present', 'parent', 'identity', 'sha256', 'presentation'),
                               'notification presentation preimage')
         if (value['version'] != 1 or value['scope'] != 'preferences' or value['operationId'] != identity
                 or set(notification['presentation']) != set(PRESENTATION_DEFAULTS)):
-            raise ValueError('The Reset archive is not bound to the three scoped owners')
+            raise ValueError('The Reset archive is not bound to the two scoped owners')
         return {'sha256': proof_api().digest(raw), 'members': ['preferences.json'],
                 'operationId': identity, 'notificationDeliveryCopied': False}
 
