@@ -1029,3 +1029,96 @@ async def test_sandbox_setup_preserves_existing_sandbox_and_never_replays_failed
     monkeypatch.setattr(sandbox, 'check_setup', lambda *a, **k: pytest.fail('Failed save must not replay'))
     duplicate = await setup.sandbox_dispatch(sandbox_app, 'testing.sandbox.setup', args, None)
     assert duplicate['duplicate'] is True and duplicate['result']['operation']['state'] == 'outcome_unknown'
+
+
+async def test_sandbox_setup_stays_check_only_on_windows(sandbox_app, monkeypatch):
+    from amplifier_web import sandbox_environments as sandbox
+    monkeypatch.setattr(sandbox, 'engine_prefix', lambda home: None)
+    folder = sandbox_app.data_dir / 'windows-sandbox'
+    folder.mkdir(mode=0o700, exist_ok=True)
+    win_inspection = {
+        'ok': True, 'stateRoot': str(folder), 'guestReady': False, 'engines': [],
+        'reason': 'Windows desktop capability checked. Choose it explicitly to enable.',
+        'stateIdentity': {'rootDevice': 1, 'rootInode': 2, 'registryDevice': 1, 'registryInode': 3},
+        'choices': [{
+            'id': 'windows-desktop', 'label': 'Windows desktop', 'token': 'c' * 64,
+            'available': True, 'reasons': [],
+            'settings': {'kind': 'windows-desktop', 'memoryMb': 4096, 'retention': 'destroy',
+                         'network': 'none', 'profile': 'installer', 'name': 'Windows desktop',
+                         'location': 'This computer'},
+        }],
+    }
+    monkeypatch.setattr(sandbox, 'check_setup', lambda state_root, **kwargs: win_inspection)
+
+    # On Windows (sys.platform == 'win32'), testing.sandbox.setup is strictly check-only and never auto-selects.
+    monkeypatch.setattr(setup.sys, 'platform', 'win32')
+    _, current = await sandbox_run(sandbox_app, 'setup')
+    assert current['operation']['state'] == 'completed'
+    assert current['operation']['detail'] == win_inspection['reason']
+    assert current['selected'] is None
+    assert not (sandbox_app.data_dir / 'test-environments.json').exists()
+    assert not (sandbox_app.data_dir / 'sandbox-environment.json').exists()
+
+    # Even if an available non-desktop choice is present, sys.platform == 'win32' stays check-only.
+    ubuntu_inspection = sandbox_setup_inspection(sandbox_app)
+    monkeypatch.setattr(sandbox, 'check_setup', lambda state_root, **kwargs: ubuntu_inspection)
+    before_win = setup.sandbox_snapshot(sandbox_app)
+    await setup.sandbox_dispatch(sandbox_app, 'testing.sandbox.setup',
+        {'requestId': 'setup-win-platform-guard', 'expectedRevision': before_win['revision']}, None)
+    await asyncio.gather(*list(sandbox_app._test_setup_tasks.values()))
+    after_win = setup.sandbox_snapshot(sandbox_app)
+    assert after_win['operation']['state'] == 'completed'
+    assert after_win['operation']['detail'] == ubuntu_inspection['reason']
+    assert after_win['selected'] is None
+    assert not (sandbox_app.data_dir / 'test-environments.json').exists()
+    assert not (sandbox_app.data_dir / 'sandbox-environment.json').exists()
+
+    # Defense in depth: even with a non-Windows platform string, a windows-desktop choice is never auto-selected.
+    monkeypatch.setattr(sandbox, 'check_setup', lambda state_root, **kwargs: win_inspection)
+    monkeypatch.setattr(setup.sys, 'platform', 'linux')
+    before = setup.sandbox_snapshot(sandbox_app)
+    await setup.sandbox_dispatch(sandbox_app, 'testing.sandbox.setup',
+        {'requestId': 'setup-win-choice', 'expectedRevision': before['revision']}, None)
+    await asyncio.gather(*list(sandbox_app._test_setup_tasks.values()))
+    after = setup.sandbox_snapshot(sandbox_app)
+    assert after['operation']['state'] == 'completed'
+    assert after['operation']['detail'] == win_inspection['reason']
+    assert after['selected'] is None
+    assert not (sandbox_app.data_dir / 'test-environments.json').exists()
+    assert not (sandbox_app.data_dir / 'sandbox-environment.json').exists()
+
+
+async def test_sandbox_disabled_primary_config_preserves_custom_state_root(sandbox_app, monkeypatch):
+    from amplifier_web import sandbox_environments as sandbox
+    monkeypatch.setattr(sandbox, 'engine_prefix', lambda home: None)
+    custom_root = sandbox_app.data_dir / 'custom-sandbox-root'
+    custom_root.mkdir(mode=0o700, exist_ok=True)
+    disabled_primary = {
+        'enabled': False, 'backend': 'sandbox',
+        'sandbox': {'stateRoot': str(custom_root), 'baselineId': 'ubuntu', 'baselineRevision': 1},
+    }
+    setup.write_json(sandbox_app.data_dir / 'test-environments.json', disabled_primary)
+
+    snap = setup.sandbox_snapshot(sandbox_app)
+    # Disabled primary Sandbox config must NOT report as selected, yet preserves its custom stateRoot default.
+    assert snap['selected'] is None
+    assert snap['stateRoot'] == str(custom_root)
+
+    seen_roots = []
+    inspection = {**sandbox_setup_inspection(sandbox_app), 'stateRoot': str(custom_root)}
+    def check(folder, **kwargs):
+        seen_roots.append(folder)
+        return inspection
+    monkeypatch.setattr(sandbox, 'check_setup', check)
+
+    _, checked = await sandbox_run(sandbox_app, 'check')
+    assert checked['operation']['state'] == 'completed'
+    assert seen_roots == [str(custom_root)]
+    assert checked['selected'] is None
+
+    _, after_setup = await sandbox_run(sandbox_app, 'setup')
+    assert after_setup['operation']['state'] == 'completed'
+    assert seen_roots == [str(custom_root), str(custom_root)]
+    assert after_setup['selected'] is None
+    assert setup.read_json(sandbox_app.data_dir / 'test-environments.json') == disabled_primary
+    assert not (sandbox_app.data_dir / 'sandbox-environment.json').exists()

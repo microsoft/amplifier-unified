@@ -125,6 +125,7 @@ def sandbox_snapshot(app, operation_id=None):
         selected = None
     return {'supported': True, 'package': package, 'revision': revision,
             'selected': selected, 'selectedBackend': config.get('backend', 'docker') if config else ('sandbox' if selected else None),
+            'stateRoot': _configured_sandbox_state_root(config, coexisting_sandbox),
             'operation': operation,
             'inspection': record.get('inspection') if record and record['state'] == 'completed' else None,
             'reason': ('Sandbox software is included. Set up prepares Ubuntu on a supported Mac or Linux computer, or checks the Windows desktop capability. No guest starts until you request one.'
@@ -193,7 +194,7 @@ async def sandbox_dispatch(app, action, args, authority):
                               'priorConfiguration': read_json(Path(app.data_dir) / 'test-environments.json'),
                               'priorSandboxConfiguration': read_json(Path(app.data_dir) / 'sandbox-environment.json'),
                               'stateRoot': (current['inspection']['stateRoot'] if selected else
-                                            args.get('stateRoot') or (current['selected'] or {}).get('stateRoot'))}
+                                            args.get('stateRoot') or current.get('stateRoot'))}
                     if action == 'testing.sandbox.setup':
                         record.update(sourceOperationId='amplifier-setup-' + identity,
                                       sandboxEnginePrefix=sandbox.engine_prefix(app.data_dir))
@@ -209,6 +210,17 @@ async def sandbox_dispatch(app, action, args, authority):
             return {'accepted': True, 'result': sandbox_snapshot(app)}
     except (OSError, ValueError, TypeError) as exc:
         raise AppError(str(exc), 409) from None
+
+
+def _configured_sandbox_state_root(primary, sibling):
+    for enabled_only in (True, False):
+        for candidate in (primary, sibling):
+            if (isinstance(candidate, dict) and candidate.get('backend') == 'sandbox'
+                    and (not enabled_only or candidate.get('enabled') is True)):
+                sandbox_cfg = candidate.get('sandbox')
+                if isinstance(sandbox_cfg, dict) and sandbox_cfg.get('stateRoot'):
+                    return sandbox_cfg['stateRoot']
+    return None
 
 
 def _build_sandbox_config(inspection, choice):
@@ -232,7 +244,10 @@ def _sandbox_already_selected(primary, sibling):
 
 
 def _pick_setup_choice(inspection):
-    choices = [item for item in inspection.get('choices', ()) if isinstance(item, dict) and item.get('available')]
+    choices = [item for item in inspection.get('choices', ())
+               if isinstance(item, dict) and item.get('available')
+               and item.get('id') != 'windows-desktop'
+               and item.get('settings', {}).get('kind') != 'windows-desktop']
     if not choices:
         return None
     prepared = inspection.get('prepared')
@@ -257,6 +272,8 @@ def _persist_sandbox_selection(app, path, record, config, current_primary, *, pr
 
 
 def _maybe_auto_select_sandbox(app, path, record, inspection, sandbox):
+    if os.name == 'nt' or sys.platform == 'win32':
+        return None
     choice = _pick_setup_choice(inspection)
     if choice is None:
         return None
@@ -348,14 +365,13 @@ async def _run_sandbox_settings(app, record, lock, authority, *, recovering=Fals
                         or current_sibling != record.get('priorSandboxConfiguration')):
                     raise ValueError('Another environment was selected. Its settings were kept.')
                 _persist_sandbox_selection(app, path, record, config, current_primary)
-            elif preparing and record['intent'].get('autoSelect', True) is not False:
+            elif preparing and os.name != 'nt' and sys.platform != 'win32' and record['intent'].get('autoSelect', True) is not False:
                 auto_selected = _maybe_auto_select_sandbox(app, path, record, inspection, sandbox)
             if selected:
                 subject = 'Windows desktop' if selected['id'] == 'windows-desktop' else 'Starting image'
                 detail = f'{subject} selected for future work. Existing environments keep their original connections. No guest was started.'
             elif auto_selected:
-                subject = 'Windows desktop' if auto_selected['id'] == 'windows-desktop' else 'Starting image'
-                detail = f'{subject} prepared and selected for future work. Existing environments keep their original connections. No guest was started.'
+                detail = 'Starting image prepared and selected for future work. Existing environments keep their original connections. No guest was started.'
             else:
                 detail = inspection['reason']
             record.update(state='completed', detail=detail)

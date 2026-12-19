@@ -97,7 +97,7 @@ class ManagedUpdates:
         data_dir = Path(self.service.data_dir)
         backend = _configured_environment_backend(data_dir)
         runner_rows = []
-        if backend in {'incus', 'unknown'}:
+        if backend in {'docker', 'incus', 'unknown'}:
             from .managed_runner_updates import update_sources
             runner_rows = update_sources(self.service)
             selected = {row['installationId'] for row in runner_rows if row.get('installationId')}

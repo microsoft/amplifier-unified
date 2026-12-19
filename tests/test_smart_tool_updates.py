@@ -201,16 +201,23 @@ async def test_update_sources_skips_legacy_incus_runner_checks_when_backend_not_
     assert runner_calls == [] and incus_calls == []
     assert [r['installationId'] for r in rows] == ['old']
 
-    # Docker or Sandbox or disabled config: legacy runner/incus updaters are skipped.
+    # Sandbox or disabled config: both legacy runner and incus updaters are skipped.
     for config in (
-        {'enabled': True, 'backend': 'docker', 'installationId': 'old'},
         {'enabled': True, 'backend': 'sandbox', 'installationId': 'old'},
         {'enabled': False, 'backend': 'incus', 'installationId': 'old'},
+        {'enabled': False, 'backend': 'docker', 'installationId': 'old'},
     ):
         setup.write_json(tmp_path / 'test-environments.json', config)
         rows = managed.update_sources()
         assert runner_calls == [] and incus_calls == []
         assert [r['installationId'] for r in rows] == ['old']
+
+    # Enabled Docker backend: managed_runner_updates runs (preserving Docker DTU policy row),
+    # while managed_incus_updates stays skipped when test-runners.json is absent.
+    setup.write_json(tmp_path / 'test-environments.json', {'enabled': True, 'backend': 'docker', 'installationId': 'old'})
+    rows = managed.update_sources()
+    assert len(runner_calls) == 1 and incus_calls == []
+    runner_calls.clear()
 
     # Sandbox + remote test-runners.json: runner_updates still skipped, remote incus_updates runs.
     setup.write_json(tmp_path / 'test-environments.json', {'enabled': True, 'backend': 'sandbox'})
@@ -226,6 +233,74 @@ async def test_update_sources_skips_legacy_incus_runner_checks_when_backend_not_
     rows = managed.update_sources()
     assert len(runner_calls) == 1 and len(incus_calls) == 1
     assert {r.get('runnerKind') for r in rows if r.get('runnerKind')} == {'managed-dtu-core', 'managed-incus-engine'}
+
+
+async def test_update_sources_preserves_docker_policy_governed_runner_row(tmp_path, monkeypatch):
+    from amplifier_web import managed_incus_updates, task_environments as environments, test_environment_setup as setup
+
+    monkeypatch.setattr(environments, 'SUPPORTED_HOST', True)
+    monkeypatch.setattr(managed_incus_updates, 'update_sources', lambda app: pytest.fail('Incus updates must not run on Docker-only host'))
+
+    service = Service(tmp_path)
+    manager = SmartToolsManager(service)
+    service.smart_tools = manager
+    try:
+        identity = 'a' * 24
+        commit = 'b' * 40
+        python = tmp_path / 'smart-tools' / 'installs' / identity / 'venv' / 'bin' / 'python'
+        python.parent.mkdir(parents=True)
+        python.symlink_to(sys.executable)
+        manager.state['installations'].append({
+            'id': identity, 'name': 'DTU', 'repository': environments.REPOSITORY,
+            'ref': 'main', 'commit': commit, 'status': 'installed', 'extras': [], 'path': '.',
+            'python': str(python), 'binDir': str(python.parent), 'sourceDir': str(tmp_path / 'src'),
+        })
+        raw = {'enabled': True, 'backend': 'docker', 'installationId': identity, 'commit': commit,
+               'dockerHost': 'unix:///owned.sock'}
+        setup.write_json(tmp_path / 'test-environments.json', raw)
+        receipt_path = setup.root(service) / ('c' * 32 + '.json')
+
+        # 1. Pinned tag policy stays non-eligible ('pinned') and configured, never overridden by raw smart-tool row.
+        setup.write_json(receipt_path, {
+            'id': 'c' * 32, 'state': 'completed', 'backend': 'docker', 'priorConfiguration': None,
+            'installationId': identity, 'candidateConfiguration': raw,
+            'runnerSourcePolicy': {'version': 1, 'repository': environments.REPOSITORY, 'ref': 'v0.8.0'},
+            'proof': {'configurationReady': True},
+        })
+        pinned_rows = manager.update_sources()
+        assert len(pinned_rows) == 1
+        assert pinned_rows[0]['label'] == 'DTU Smart Tool'
+        assert pinned_rows[0]['eligible'] is False
+        assert pinned_rows[0]['status'] == 'pinned'
+        assert pinned_rows[0]['usage'] == 'configured'
+        assert pinned_rows[0]['usageEvidence'] == ['Docker Compose tests']
+
+        # 2. Tracking ref='main' policy stays eligible ('not_checked') and usage='configured'.
+        setup.write_json(receipt_path, {
+            'id': 'c' * 32, 'state': 'completed', 'backend': 'docker', 'priorConfiguration': None,
+            'installationId': identity, 'candidateConfiguration': raw,
+            'runnerSourcePolicy': {'version': 1, 'repository': environments.REPOSITORY, 'ref': 'main'},
+            'proof': {'configurationReady': True},
+        })
+        main_rows = manager.update_sources()
+        assert len(main_rows) == 1
+        assert main_rows[0]['label'] == 'DTU Smart Tool'
+        assert main_rows[0]['eligible'] is True
+        assert main_rows[0]['status'] == 'not_checked'
+        assert main_rows[0]['usage'] == 'configured'
+        assert main_rows[0]['ref'] == 'main'
+        assert main_rows[0]['usageEvidence'] == ['Docker Compose tests']
+
+        # 3. Owner-managed Docker config without setup receipt stays non-eligible ('local') and usage='configured'.
+        receipt_path.unlink()
+        local_rows = manager.update_sources()
+        assert len(local_rows) == 1
+        assert local_rows[0]['label'] == 'DTU Smart Tool'
+        assert local_rows[0]['eligible'] is False
+        assert local_rows[0]['status'] == 'local'
+        assert local_rows[0]['usage'] == 'configured'
+    finally:
+        await manager.close()
 
 
 def test_managed_runner_updates_never_classifies_sandbox_as_dtu_core(tmp_path):
