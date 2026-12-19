@@ -255,9 +255,8 @@ def snapshot(state, derived, *, session_id=None, index=None, copies=None, client
         {row['id']: row for row in directory.summary_ids(missing_visible, state=state)}
         if directory is not None and missing_visible else {}
     )
-    from .cold_display import ColdRecord, detached
     visible_keys = (visible & index.by_id.keys()) | (extra_rows.keys() & visible)
-    result['sessions'] = [{**(((detached(row) if isinstance(row, ColdRecord) else row) if row['id']==session_id else detail_project(row)) if row['id'] in full and row['id'] in index.by_id else summary(row)),
+    result['sessions'] = [{**((row if row['id']==session_id else detail_project(row)) if row['id'] in full and row['id'] in index.by_id else summary(row)),
                            **({'subagentCount': selected_children} if row['id'] == selected and count_requested else {})}
                           for row in (index.by_id[key] if key in index.by_id else extra_rows[key]
                                       for key in sorted(visible_keys, key=lambda key: (index.positions.get(key, len(index.positions)), key)))]

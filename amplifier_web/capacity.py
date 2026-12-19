@@ -393,6 +393,9 @@ async def admission(service, session_id, args, *, guard=None, queue_turn=None, o
             row.update(budgetRevision=policy['revision'], admittedAt=time.time())
             result['admittedAt'] = row['admittedAt']
             ingest(session, row)
+            # Drop temporary local references to the execution tree before saving so
+            # exclusively_owned() can promote newly-large plain trees to WorkingExecution.
+            nodes = history = None
             try:
                 service._save_changes(sessions={session_id})
             except BaseException:

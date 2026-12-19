@@ -255,47 +255,268 @@ def test_metadata_hot_actions_do_not_rehydrate_promoted_execution(tmp_path: Path
             app._publish_changes(sessions={sid})
             assert not dict.__contains__(row, "execution")
 
-            await app.dispatch("session.warm", {"id": sid})
-            assert not dict.__contains__(row, "execution"), "session.warm hydrated execution"
+            # Verify zero ColdRecord.__getitem__('execution') hydrations across all hot actions
+            # and default browser_state() (not merely post-save re-promotion).
+            from amplifier_web.cold_display import ColdRecord
 
-            await app.dispatch("session.inspect", {"id": sid})
-            assert not dict.__contains__(row, "execution"), "session.inspect hydrated execution"
+            hydrated_keys: list[str] = []
+            orig_getitem = ColdRecord.__getitem__
 
-            # Add pending approvals and respond both without and with a comment.
-            row["approvals"].append(
+            def spy_getitem(self, key):
+                if self is row and key == "execution" and not dict.__contains__(self, "execution"):
+                    hydrated_keys.append(key)
+                return orig_getitem(self, key)
+
+            ColdRecord.__getitem__ = spy_getitem
+            try:
+                await app.dispatch("session.warm", {"id": sid})
+                assert not dict.__contains__(row, "execution"), "session.warm hydrated execution"
+
+                await app.dispatch("session.inspect", {"id": sid})
+                assert not dict.__contains__(row, "execution"), "session.inspect hydrated execution"
+
+                # Add pending approvals and respond both without and with a comment.
+                row["approvals"].append(
+                    {
+                        "id": "apr-1",
+                        "status": "pending",
+                        "prompt": "Allow read?",
+                        "options": ["allow", "deny"],
+                    }
+                )
+                row["approvals"].append(
+                    {
+                        "id": "apr-2",
+                        "status": "pending",
+                        "prompt": "Allow write?",
+                        "options": ["allow", "deny"],
+                    }
+                )
+                await app.dispatch("approval.respond", {"sessionId": sid, "id": "apr-1", "decision": "allow"})
+                assert not dict.__contains__(row, "execution"), "approval.respond hydrated execution"
+
+                await app.dispatch(
+                    "approval.respond",
+                    {"sessionId": sid, "id": "apr-2", "decision": "deny", "comment": "Not now"},
+                )
+                assert not dict.__contains__(row, "execution"), "approval.respond with comment hydrated execution"
+
+                snap = app.browser_state()
+                assert any(s["id"] == sid for s in snap["sessions"])
+                assert not dict.__contains__(row, "execution"), "browser_state() hydrated execution"
+                assert hydrated_keys == [], f"unexpected live ColdRecord execution hydrations: {hydrated_keys}"
+            finally:
+                ColdRecord.__getitem__ = orig_getitem
+        finally:
+            await app.close()
+
+    asyncio.run(scenario())
+
+
+def test_running_llm_promoted_and_completed_never_reverts_retired_receipt(tmp_path: Path):
+    """Promoting while an LLM call is phase='running', completing it, and publishing
+    two subsequent saves must keep the durable retiredUsageNodes receipt 'completed'
+    with final usage (never reverting to stale 'running').
+    """
+
+    async def scenario():
+        app = AppService(data_dir=tmp_path / "app", workspace=tmp_path)
+        try:
+            await app.dispatch("session.create", {"title": "In-flight LLM"})
+            row = app._session(hydrate=False)
+            sid = row["id"]
+            row["status"] = "working"
+            execution.ensure_turn(row, "turn-1")
+            for i in range(40):
+                execution.ingest(row, _llm_event(sid, i))
+                for j in range(3):
+                    execution.ingest(row, _tool_event(sid, f"tool-{i}-{j}"))
+
+            # Start an in-flight LLM call BEFORE promotion.
+            execution.ingest(
+                row,
+                _llm_event(sid, 99, phase="running", input_tokens=100, output_tokens=0, cost=0.0),
+            )
+            app._publish_changes(sessions={sid})
+            assert not dict.__contains__(row, "execution")
+            owner = execution_working_set.working(row)
+            assert owner is not None
+
+            # Complete the in-flight LLM call and save.
+            execution.ingest(
+                row,
+                _llm_event(sid, 99, phase="completed", input_tokens=500, output_tokens=80, cost=1.25),
+            )
+            app._publish_changes(sessions={sid})
+
+            # Perform a second unrelated mutation and save (previously re-wrote stale running receipt).
+            execution.ingest(row, _tool_event(sid, "tool-after", phase="completed"))
+            app._publish_changes(sessions={sid})
+
+            snap_in_mem = execution_working_set.snapshot(row)
+            receipt_in_mem = next(r for r in snap_in_mem["retiredUsageNodes"] if r["id"] == "llm-99")
+            assert receipt_in_mem["phase"] == "completed"
+            assert receipt_in_mem["usage"]["inputTokens"] == 500
+            assert receipt_in_mem["usage"]["costUsd"] == 1.25
+        finally:
+            await app.close()
+
+        reloaded = AppService(data_dir=tmp_path / "app", workspace=tmp_path)
+        try:
+            reloaded_row = reloaded._session(sid, hydrate=False)
+            snap = execution_working_set.snapshot(reloaded_row)
+            receipt = next(r for r in snap["retiredUsageNodes"] if r["id"] == "llm-99")
+            assert receipt["phase"] == "completed"
+            assert receipt["usage"]["inputTokens"] == 500
+            assert receipt["usage"]["costUsd"] == 1.25
+        finally:
+            await reloaded.close()
+
+    asyncio.run(scenario())
+
+
+def test_voice_seconds_and_matching_key_custom_retired_receipt_refuse_lossy_promotion(tmp_path: Path):
+    """Settled liveObservation nodes with accounting fields stripped by storage (e.g.
+    voiceSeconds) and retiredUsageNodes with custom fields even on matching keys must
+    refuse promotion rather than silently dropping data.
+    """
+
+    async def scenario():
+        app = AppService(data_dir=tmp_path / "app", workspace=tmp_path)
+        try:
+            # Case 1: settled liveObservation LLM carrying voiceSeconds.
+            await app.dispatch("session.create", {"title": "Voice accounting"})
+            row_voice = app._session(hydrate=False)
+            sid_voice = row_voice["id"]
+            execution.ensure_turn(row_voice, "turn-1")
+            for i in range(130):
+                evt = _llm_event(sid_voice, i)
+                if i == 0:
+                    evt["usage"]["voiceSeconds"] = 12.0
+                    evt["usage"]["usageFinalized"] = True
+                execution.ingest(row_voice, evt)
+            del evt
+            app._publish_changes(sessions={sid_voice})
+            assert dict.__contains__(row_voice, "execution"), "lossy voiceSeconds node must not promote"
+            execution.ingest(row_voice, _llm_event(sid_voice, 130))
+            assert row_voice["execution"]["aggregateUsage"].get("voiceSeconds") == 12.0
+
+            # Case 2: higher-revision retired receipt with custom field matching a live node key.
+            await app.dispatch("session.create", {"title": "Matching key custom retired"})
+            row_ret = app._session(hydrate=False)
+            sid_ret = row_ret["id"]
+            execution.ensure_turn(row_ret, "turn-1")
+            for i in range(130):
+                execution.ingest(row_ret, _llm_event(sid_ret, i))
+            row_ret["execution"].setdefault("retiredUsageNodes", []).append(
                 {
-                    "id": "apr-1",
-                    "status": "pending",
-                    "prompt": "Allow read?",
-                    "options": ["allow", "deny"],
+                    "id": "llm-0",
+                    "kind": "llm",
+                    "phase": "completed",
+                    "sessionId": sid_ret,
+                    "revision": 10,
+                    "custom": "keep",
                 }
             )
-            row["approvals"].append(
-                {
-                    "id": "apr-2",
-                    "status": "pending",
-                    "prompt": "Allow write?",
-                    "options": ["allow", "deny"],
-                }
-            )
-            await app.dispatch("approval.respond", {"sessionId": sid, "id": "apr-1", "decision": "allow"})
-            assert not dict.__contains__(row, "execution"), "approval.respond hydrated execution"
+            app._publish_changes(sessions={sid_ret})
+            assert dict.__contains__(row_ret, "execution"), "matching-key custom retired row must not promote"
+            kept = next(r for r in row_ret["execution"]["retiredUsageNodes"] if r["id"] == "llm-0")
+            assert kept.get("custom") == "keep"
+        finally:
+            await app.close()
 
-            await app.dispatch(
-                "approval.respond",
-                {"sessionId": sid, "id": "apr-2", "decision": "deny", "comment": "Not now"},
-            )
-            assert not dict.__contains__(row, "execution"), "approval.respond with comment hydrated execution"
+    asyncio.run(scenario())
 
-            # Browser snapshots (both detail-projected and explicit session_id full reads)
-            # must also keep the live ColdRecord cold and WorkingExecution intact.
-            snap = app.browser_state()
-            assert any(s["id"] == sid for s in snap["sessions"])
-            assert not dict.__contains__(row, "execution"), "browser_state() hydrated execution"
 
-            full_snap = app.browser_state(session_id=sid)
-            assert any(s["id"] == sid and len(s["execution"]["nodes"]) == 160 for s in full_snap["sessions"])
-            assert not dict.__contains__(row, "execution"), "browser_state(session_id=...) hydrated execution"
+def test_browser_detail_project_resident_vs_cold_parity_all_overlay_modes(tmp_path: Path):
+    """browser_detail.project() must produce identical output for resident and cold
+    sessions across all 4 (message_overlay, work_overlay) combinations with zero _cold* leaks.
+    """
+    from copy import deepcopy
+
+    from amplifier_web import browser_detail
+
+    async def scenario():
+        app = AppService(data_dir=tmp_path / "app", workspace=tmp_path)
+        try:
+            await app.dispatch("session.create", {"title": "Overlay parity"})
+            row = app._session(hydrate=False)
+            sid = row["id"]
+            row["messages"] = [
+                {"id": "m1", "role": "user", "text": "hello " + "x" * 70000, "createdAt": 1000.0},
+                {"id": "m2", "role": "assistant", "text": "world", "createdAt": 1005.0},
+            ]
+            tree = execution.ensure_turn(row, "turn-1", started_at=1001.0)
+            for i in range(40):
+                evt = _llm_event(sid, i)
+                evt["startedAt"] = 1001.0 + i * 0.01
+                evt["endedAt"] = 1001.005 + i * 0.01
+                execution.ingest(row, evt)
+                for j in range(3):
+                    tevt = _tool_event(sid, f"tool-{i}-{j}")
+                    tevt["startedAt"] = 1001.0 + i * 0.01
+                    execution.ingest(row, tevt)
+            tree["turns"][0]["phase"] = "completed"
+            tree["turns"][0]["endedAt"] = 1004.0
+            del tree, evt, tevt
+            app._publish_changes(sessions={sid})
+            # Select another session so cold_display.retire() cools messages on `row`.
+            await app.dispatch("session.create", {"title": "Other"})
+            app.cold_display.RECENT_LIMIT = 0
+            app.cold_display.retire(force=True)
+            assert app.cold_display.is_cold(row)
+            assert not dict.__contains__(row, "messages")
+            assert not dict.__contains__(row, "execution")
+
+            resident_copy = deepcopy(row)
+            msg_overlay = {"messages": [{"id": "m2", "role": "assistant", "text": "world", "createdAt": 1005.0}]}
+            wrk_overlay = {"execution": {"nodes": [], "turns": [], "segments": [], "detailsDeferred": True}}
+
+            for m_ov in (None, msg_overlay):
+                for w_ov in (None, wrk_overlay):
+                    cold_out = browser_detail.project(row, message_overlay=m_ov, work_overlay=w_ov)
+                    res_out = browser_detail.project(resident_copy, message_overlay=m_ov, work_overlay=w_ov)
+                    assert not any(k.startswith("_cold") for k in cold_out), f"_cold* leaked: {[k for k in cold_out if k.startswith('_cold')]}"
+                    if w_ov is None or m_ov is not None:
+                        assert cold_out == res_out, f"mismatch for message_overlay={m_ov is not None}, work_overlay={w_ov is not None}"
+            assert not dict.__contains__(row, "messages")
+            assert not dict.__contains__(row, "execution")
+        finally:
+            await app.close()
+
+    asyncio.run(scenario())
+
+
+def test_transient_local_ref_retry_promotes_after_release(tmp_path: Path):
+    """A transient stack-frame reference during the first SQLite save must not permanently
+    block promotion once the reference is released and the tree continues mutating.
+    """
+    from amplifier_web.execution_preparation import _EXCLUSIVE_RETRY_INTERVAL
+
+    async def scenario():
+        app = AppService(data_dir=tmp_path / "app", workspace=tmp_path)
+        try:
+            await app.dispatch("session.create", {"title": "Transient ref"})
+            row = app._session(hydrate=False)
+            sid = row["id"]
+            row["status"] = "working"
+            execution.ensure_turn(row, "turn-1")
+            for i in range(130):
+                execution.ingest(row, _llm_event(sid, i))
+
+            # Hold a temporary alias during the initial SQLite commit.
+            transient = row["execution"]
+            app._publish_changes(sessions={sid})
+            assert dict.__contains__(row, "execution")
+            del transient
+
+            # Further mutations eventually retry exclusive ownership and promote.
+            for step in range(_EXCLUSIVE_RETRY_INTERVAL + 2):
+                execution.ingest(row, _llm_event(sid, 130 + step))
+                app._publish_changes(sessions={sid})
+                if not dict.__contains__(row, "execution"):
+                    break
+            assert not dict.__contains__(row, "execution"), "expected promotion after transient ref release"
         finally:
             await app.close()
 

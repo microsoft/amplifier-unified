@@ -1047,7 +1047,7 @@ class AppService:
                 derived = self.projections.browser(self.state, selected_context=(
                     session_id is None and self.clients.records[client_id]['kind'] == 'web'))
                 if session_id is not None:
-                    self._session(session_id, hydrate=False, allow_deleting=True)
+                    self._session(session_id, allow_deleting=True)
                 cached = self.clients.project(snapshot(self.state, derived, session_id=session_id, index=self.projections.sessions(self.state),
                     copies=self._snapshot_copies if session_id is None else None, client_id=client_id,
                     detail_project=self.projections.detail, demand=self.clients.records[client_id]['kind'] == 'web', directory=self.directory))
@@ -1072,7 +1072,7 @@ class AppService:
                                               copies=self._snapshot_copies, detail_project=self.projections.detail, directory=self.directory)
             self._browser_snapshot['shellDataKey'] = self.projections.shell_key(self.state)
         if session_id is not None:
-            self._session(session_id, hydrate=False, allow_deleting=True)
+            self._session(session_id, allow_deleting=True)
             from .browser_state import snapshot
             derived = {key: self._browser_snapshot[key] for key in ('attention', 'workspaceExplorer',
                 'chatNavigation', 'headerChatNavigation', 'subagentNavigation')}
@@ -3175,7 +3175,7 @@ class AppService:
         if action == 'session.inspect':
             from .session_health import inspect_session, causal_timeline
             async with self.lock:
-                snapshot = copy.deepcopy(self._session(args['id']))
+                snapshot = copy.deepcopy(self._session(args['id'], hydrate=False))
                 captured_at = time.time()
             prepared_health = await asyncio.to_thread(inspect_session, self.data_dir, snapshot)
             bridge_events = await asyncio.to_thread(self.diagnostics.bridge_events, snapshot)

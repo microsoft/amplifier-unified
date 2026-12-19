@@ -99,7 +99,7 @@ async def test_metadata_only_journal_keeps_unchanged_resident_history_out_of_sav
         'executionPreparations': observed['executionPreparations'],
         'messagesBytes': len(json.dumps(saved['messages']).encode()),
         'executionBytes': len(json.dumps(saved['execution']).encode())}))
-    assert owner == saved
+    assert copy.deepcopy(owner) == saved
     assert observed['saves'] == [[]]
     assert observed['messagePreparations'] == observed['executionPreparations'] == 0
     assert not app.db.in_transaction
