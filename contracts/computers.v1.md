@@ -104,8 +104,8 @@ Browser content is data, not authority. Model-specific tool results, image geome
 action order and requested confirmation signals survive the adapter. An actual
 required decision is asked concretely in the conversation; there is no additional
 Unified approval ritual for ordinary authorized computer work. Browser-only and full
-computer access follow the selected computer-control component's active mode through
-every fallback.
+computer access follow the access mode selected in that component through every
+fallback.
 
 ## View-only fallback
 
@@ -144,7 +144,7 @@ their original evidence while the new host recognizes only current features.
 
 ## Acceptance
 
-- A fresh installed Unified package selects and operates the configured
+- A fresh installed Unified package selects and operates the selected
   computer-control component through its actual agent connection; listing tools
   alone is insufficient.
 - Mac, Windows and Linux checks record the installed artifacts, connection, selected
