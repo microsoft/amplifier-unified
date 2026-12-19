@@ -5,11 +5,13 @@ Provides:
   ``verified_fast``, ``verified_deep``, ``failed``, ``not_checked``, ``unknown``.
 - ``verify_web_deliverable_fast``: bounded deterministic browser verification over
   Amplifier's ready local Reach surface (resolved via ``execution_placement``),
-  never stalling or faking a pass when no browser is ready.
+  never stalling or faking a pass when no browser is ready or required telemetry
+  or primary-control interactions are missing.
 - ``HostBrokeredIntelligence`` and ``run_reality_check_brokered``: in-process
   host-brokered adapter conforming to Reality Check's ``Intelligence`` /
-  ``AgentRun`` protocols without copying raw provider API keys into child
-  environments or requiring ``reality_check`` as a hard dependency.
+  ``AgentRun`` protocols. Strips ambient environment to a strict OS allowlist
+  and rejects credential-named caller env vars without requiring
+  ``reality_check`` as a hard dependency.
 """
 from __future__ import annotations
 
@@ -55,6 +57,10 @@ _ALLOWED_FAST_ACTIONS = frozenset({
     "click", "type", "keys", "hover", "select", "check", "wait", "query", "navigate",
 })
 
+_INTERACTIVE_CONTROL_ACTIONS = frozenset({
+    "click", "type", "keys", "hover", "select", "check", "navigate",
+})
+
 _INTERACTION_PARAM_KEYS = (
     "selector", "ref", "text", "keys", "url", "timeout_ms",
     "values", "checked", "x", "y", "button", "count", "state",
@@ -90,23 +96,38 @@ _READ_ERROR_COLLECTOR_JS = (
     " ? window.__amplifierVerifyPageErrors.slice(0, 100) : []"
 )
 
+CHILD_ENV_ALLOWLIST = frozenset({
+    "PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "LC_CTYPE",
+    "USER", "LOGNAME", "TERM", "TZ", "SYSTEMROOT", "COMSPEC", "PATHEXT",
+    "WINDIR", "NO_COLOR",
+})
+
 FORBIDDEN_CREDENTIAL_ENV_KEYS = frozenset({
-    "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "AZURE_OPENAI_API_KEY", "AZURE_API_KEY",
-    "GOOGLE_API_KEY", "GEMINI_API_KEY", "GITHUB_TOKEN", "GH_TOKEN",
+    "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_KEY",
+    "AZURE_API_KEY", "GOOGLE_API_KEY", "GEMINI_API_KEY", "GITHUB_TOKEN", "GH_TOKEN",
     "COPILOT_GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
-    "OPENROUTER_API_KEY", "MISTRAL_API_KEY", "COHERE_API_KEY", "DEEPSEEK_API_KEY",
-    "XAI_API_KEY", "TOGETHER_API_KEY", "GROQ_API_KEY", "AMPLIFIER_API_KEY",
-    "AMPLIFIER_PROVIDER_KEY", "AMPLIFIER_AUTH_TOKEN", "AMPLIFIER_TOKEN",
+    "AWS_ACCESS_KEY_ID", "AWS_BEARER_TOKEN_BEDROCK", "HF_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN", "OPENROUTER_API_KEY", "MISTRAL_API_KEY",
+    "COHERE_API_KEY", "DEEPSEEK_API_KEY", "XAI_API_KEY", "TOGETHER_API_KEY",
+    "GROQ_API_KEY", "AMPLIFIER_API_KEY", "AMPLIFIER_PROVIDER_KEY",
+    "AMPLIFIER_AUTH_TOKEN", "AMPLIFIER_TOKEN", "API_KEY", "TOKEN", "SECRET",
 })
 
 _FORBIDDEN_CREDENTIAL_SUFFIXES = (
-    "_API_KEY", "_AUTH_TOKEN", "_ACCESS_TOKEN", "_SECRET_KEY",
-    "_PRIVATE_KEY", "_BEARER_TOKEN", "_CLIENT_SECRET",
+    "_API_KEY", "_KEY", "_AUTH_TOKEN", "_ACCESS_TOKEN", "_TOKEN",
+    "_SECRET_KEY", "_PRIVATE_KEY", "_BEARER_TOKEN", "_CLIENT_SECRET",
+    "_SECRET", "_PASSWORD", "_CREDENTIAL", "_CREDENTIALS",
+)
+
+_FORBIDDEN_CREDENTIAL_INFIXES = (
+    "_API_KEY_", "_AUTH_TOKEN_", "_ACCESS_TOKEN_", "_BEARER_TOKEN_",
+    "_SECRET_KEY_", "_PRIVATE_KEY_", "_CLIENT_SECRET_", "_OAUTH_TOKEN_",
+    "_SESSION_TOKEN_", "_TOKEN_",
 )
 
 
 class BrokerCredentialError(AppError, ValueError):
-    """Raised when raw provider API keys or auth tokens are supplied to a brokered run."""
+    """Raised when credential-named environment variables are supplied to a brokered run."""
 
     def __init__(self, keys: Sequence[str], *, label: str = "environment") -> None:
         listed = ", ".join(sorted(keys))
@@ -120,12 +141,14 @@ class BrokerCredentialError(AppError, ValueError):
 
 
 def is_forbidden_credential_key(name: str) -> bool:
-    """Return True if an environment variable name holds a raw provider key or auth secret."""
+    """Return True if an environment variable name matches a credential or auth secret pattern."""
     if not isinstance(name, str) or not name:
         return False
     upper = name.strip().upper()
-    return upper in FORBIDDEN_CREDENTIAL_ENV_KEYS or any(
-        upper.endswith(suffix) for suffix in _FORBIDDEN_CREDENTIAL_SUFFIXES
+    return (
+        upper in FORBIDDEN_CREDENTIAL_ENV_KEYS
+        or any(upper.endswith(suffix) for suffix in _FORBIDDEN_CREDENTIAL_SUFFIXES)
+        or any(infix in upper for infix in _FORBIDDEN_CREDENTIAL_INFIXES)
     )
 
 
@@ -137,7 +160,7 @@ def find_forbidden_credential_keys(env: Mapping[str, Any] | None) -> list[str]:
 
 
 def assert_no_forbidden_credentials(env: Mapping[str, Any] | None, *, label: str = "environment") -> None:
-    """Fail closed if ``env`` contains any raw provider API key or auth token variable."""
+    """Fail closed if ``env`` contains any credential-named variable."""
     forbidden = find_forbidden_credential_keys(env)
     if forbidden:
         raise BrokerCredentialError(forbidden, label=label)
@@ -148,17 +171,19 @@ def sanitize_child_environment(
     *,
     extra_env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Build a child-safe environment dictionary with zero raw provider credentials.
+    """Build a child environment dictionary from a strict OS/locale allowlist.
 
-    Explicitly rejects forbidden keys in ``extra_env`` (fail-closed) and strips any
-    forbidden keys present in ``base_env``. Does not implicitly copy ``os.environ``.
+    Strips ambient ``base_env`` to ``CHILD_ENV_ALLOWLIST`` (so arbitrary
+    credential or provider variables in ``os.environ`` never pass through) and
+    explicitly rejects credential-named caller env vars in ``extra_env``
+    (fail-closed). Does not implicitly copy ``os.environ``.
     """
     assert_no_forbidden_credentials(extra_env, label="extra_env")
     sanitized: dict[str, str] = {}
     if base_env:
         for key, value in base_env.items():
             key_str = str(key)
-            if not is_forbidden_credential_key(key_str) and value is not None:
+            if key_str.strip().upper() in CHILD_ENV_ALLOWLIST and value is not None:
                 sanitized[key_str] = str(value)
     if extra_env:
         for key, value in extra_env.items():
@@ -312,6 +337,47 @@ def _harvest_embedded_errors(data: Any, console_errors: list[str], page_errors: 
         _collect_error_texts(data.get(key), page_errors)
 
 
+def _extract_work(data: Any) -> Any:
+    if not isinstance(data, dict):
+        return None
+    work = data.get("work")
+    if isinstance(work, (dict, str)) and work:
+        return work
+    return None
+
+
+def _incomplete_status_reason(data: Any, *, step_label: str) -> str | None:
+    """Return an unknown-reason string if a Reach response did not complete cleanly."""
+    if not isinstance(data, dict):
+        return f"{step_label} did not return a structured completion status."
+    status = data.get("status")
+    if status == "completed":
+        return None
+    message = data.get("message")
+    if isinstance(message, str) and message.strip():
+        return message.strip()
+    code = data.get("code")
+    if status:
+        detail = f"{status} ({code})" if code else str(status)
+        return f"{step_label} did not complete (status={detail})."
+    return f"{step_label} did not report status='completed'."
+
+
+def _is_implicit_favicon_404(entry: Mapping[str, Any], text: str) -> bool:
+    """Return True only for implicit /favicon.ico 404 resource-load console entries."""
+    raw_url = entry.get("url")
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        loc = entry.get("location")
+        raw_url = loc.get("url") if isinstance(loc, Mapping) else None
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return False
+    path = urlsplit(raw_url.strip()).path.lower()
+    if not path.endswith("/favicon.ico"):
+        return False
+    lower_text = text.lower()
+    return "404" in lower_text or "failed to load resource" in lower_text
+
+
 def _harvest_console_entries(entries: Any, console_errors: list[str], page_errors: list[str]) -> None:
     if not isinstance(entries, list):
         return
@@ -325,7 +391,8 @@ def _harvest_console_entries(entries: Any, console_errors: list[str], page_error
         if kind == "pageerror":
             page_errors.append(text)
         elif kind == "error":
-            console_errors.append(text)
+            if not _is_implicit_favicon_404(entry, text):
+                console_errors.append(text)
 
 
 def _query_matched(value: Any) -> bool:
@@ -358,11 +425,37 @@ class _FastVerifySession:
     call_reach: Callable[[str, dict[str, Any]], Awaitable[Any]]
     target: dict[str, Any]
     timeout_s: float
+    work: Any = None
     checks: list[dict[str, Any]] = field(default_factory=list)
     console_errors: list[str] = field(default_factory=list)
     page_errors: list[str] = field(default_factory=list)
+    verified_interactions: int = 0
+    verified_postconditions: int = 0
+    pageerror_covered: bool = False
     had_failure: bool = False
     unknown_reason: str | None = None
+
+
+def _browser_action_payload(
+    session: _FastVerifySession,
+    action: str,
+    params: dict[str, Any],
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "target": session.target,
+        "action": action,
+        "params": params,
+    }
+    if session.work is not None:
+        payload["work"] = session.work
+    return payload
+
+
+def _refresh_session_handles(session: _FastVerifySession, data: Any) -> None:
+    if (step_target := _extract_target(data)) is not None:
+        session.target = step_target
+    if (work := _extract_work(data)) is not None:
+        session.work = work
 
 
 async def _run_one_interaction(session: _FastVerifySession, idx: int, raw_step: Any) -> bool:
@@ -381,22 +474,47 @@ async def _run_one_interaction(session: _FastVerifySession, idx: int, raw_step: 
 
     action_data = await session.call_reach(
         "browser.action",
-        {"target": session.target, "action": action, "params": _build_interaction_params(raw_step)},
+        _browser_action_payload(session, action, _build_interaction_params(raw_step)),
     )
-    if isinstance(action_data, dict) and action_data.get("status") == "not_started":
-        session.unknown_reason = str(
-            action_data.get("message") or f"Interaction {label!r} did not start ({action_data.get('code') or 'interrupted'})."
-        )
+    if (incomplete := _incomplete_status_reason(action_data, step_label=f"Interaction {label!r}")) is not None:
+        session.unknown_reason = incomplete
         return False
-    if (step_target := _extract_target(action_data)) is not None:
-        session.target = step_target
+    _refresh_session_handles(session, action_data)
+
+    step_verified_postcondition = False
+    if action == "query":
+        query_value = action_data.get("result") if "result" in action_data else action_data
+        if not _query_matched(query_value):
+            session.had_failure = True
+            session.checks.append({
+                "name": label,
+                "status": "failed",
+                "action": action,
+                "detail": f"Query did not match any elements for {label!r}.",
+            })
+            return False
+        step_verified_postcondition = True
 
     if (expect_selector := raw_step.get("expectSelector")) is not None:
+        selector_text = str(expect_selector).strip()
+        if not selector_text:
+            session.had_failure = True
+            session.checks.append({
+                "name": label,
+                "status": "failed",
+                "action": action,
+                "detail": "expectSelector must be a non-empty selector string.",
+            })
+            return False
         query_data = await session.call_reach(
             "browser.action",
-            {"target": session.target, "action": "query", "params": {"selector": str(expect_selector)}},
+            _browser_action_payload(session, "query", {"selector": selector_text}),
         )
-        query_value = query_data.get("result") if isinstance(query_data, dict) and "result" in query_data else query_data
+        if (incomplete := _incomplete_status_reason(query_data, step_label=f"Expected selector check for {label!r}")) is not None:
+            session.unknown_reason = incomplete
+            return False
+        _refresh_session_handles(session, query_data)
+        query_value = query_data.get("result") if "result" in query_data else query_data
         if not _query_matched(query_value):
             session.had_failure = True
             session.checks.append({
@@ -406,14 +524,29 @@ async def _run_one_interaction(session: _FastVerifySession, idx: int, raw_step: 
                 "detail": f"Expected selector {expect_selector!r} was not found.",
             })
             return False
+        step_verified_postcondition = True
 
     if (expect_text := raw_step.get("expectText")) is not None:
+        expected_str = str(expect_text)
+        if not expected_str.strip():
+            session.had_failure = True
+            session.checks.append({
+                "name": label,
+                "status": "failed",
+                "action": action,
+                "detail": "expectText must be a non-empty string.",
+            })
+            return False
         post_obs = await session.call_reach("browser.observe", {"target": session.target, "screenshot": False})
         if (post_target := _extract_target(post_obs)) is not None:
             session.target = post_target
+        if (incomplete := _incomplete_status_reason(post_obs, step_label=f"Post-interaction observe for {label!r}")) is not None:
+            session.unknown_reason = incomplete
+            return False
+        _refresh_session_handles(session, post_obs)
         _harvest_embedded_errors(post_obs, session.console_errors, session.page_errors)
-        observed_text = str(post_obs.get("text") or "") if isinstance(post_obs, dict) else ""
-        if str(expect_text) not in observed_text:
+        observed_text = str(post_obs.get("text") or "")
+        if expected_str not in observed_text:
             session.had_failure = True
             session.checks.append({
                 "name": label,
@@ -422,7 +555,12 @@ async def _run_one_interaction(session: _FastVerifySession, idx: int, raw_step: 
                 "detail": f"Expected text {expect_text!r} was not present on the page.",
             })
             return False
+        step_verified_postcondition = True
 
+    if action in _INTERACTIVE_CONTROL_ACTIONS:
+        session.verified_interactions += 1
+    if step_verified_postcondition:
+        session.verified_postconditions += 1
     session.checks.append({"name": label, "status": "passed", "action": action})
     return True
 
@@ -430,14 +568,18 @@ async def _run_one_interaction(session: _FastVerifySession, idx: int, raw_step: 
 async def _run_fast_interactions(session: _FastVerifySession, interactions: Sequence[Mapping[str, Any]]) -> None:
     collector_installed = False
     try:
-        await session.call_reach(
+        install_data = await session.call_reach(
             "browser.action",
-            {
-                "target": session.target,
-                "action": "eval",
-                "params": {"expression": _INSTALL_ERROR_COLLECTOR_JS, "timeout_seconds": min(2.0, session.timeout_s)},
-            },
+            _browser_action_payload(
+                session,
+                "eval",
+                {"expression": _INSTALL_ERROR_COLLECTOR_JS, "timeout_seconds": min(2.0, session.timeout_s)},
+            ),
         )
+        if (incomplete := _incomplete_status_reason(install_data, step_label="Error collector install")) is not None:
+            session.unknown_reason = incomplete
+            return
+        _refresh_session_handles(session, install_data)
         collector_installed = True
     except AppError as err:
         if err.code not in {"unsupported_action", "access_denied"}:
@@ -448,24 +590,78 @@ async def _run_fast_interactions(session: _FastVerifySession, interactions: Sequ
             break
 
     if collector_installed and session.unknown_reason is None:
-        with contextlib.suppress(AppError):
+        try:
             collected = await session.call_reach(
                 "browser.action",
-                {
-                    "target": session.target,
-                    "action": "eval",
-                    "params": {"expression": _READ_ERROR_COLLECTOR_JS, "timeout_seconds": min(2.0, session.timeout_s)},
-                },
+                _browser_action_payload(
+                    session,
+                    "eval",
+                    {"expression": _READ_ERROR_COLLECTOR_JS, "timeout_seconds": min(2.0, session.timeout_s)},
+                ),
             )
-            collected_list = collected.get("result") if isinstance(collected, dict) and "result" in collected else collected
+        except AppError as err:
+            if err.code not in {"unsupported_action", "access_denied"}:
+                raise
+        else:
+            if (incomplete := _incomplete_status_reason(collected, step_label="Error collector read")) is not None:
+                session.unknown_reason = incomplete
+                return
+            _refresh_session_handles(session, collected)
+            collected_list = collected.get("result") if "result" in collected else collected
             _collect_error_texts(collected_list, session.page_errors)
+
+
+async def _inspect_console_and_page_errors(session: _FastVerifySession) -> str | None:
+    """Query Reach console/page-error telemetry and update session state. Returns unknown reason or None."""
+    try:
+        console_data = await session.call_reach(
+            "browser.action",
+            _browser_action_payload(session, "console", {}),
+        )
+    except AppError as err:
+        if err.code == "unsupported_action":
+            return "Browser backend does not support console error inspection."
+        raise
+
+    if (incomplete := _incomplete_status_reason(console_data, step_label="Browser console inspection")) is not None:
+        return incomplete
+    _refresh_session_handles(session, console_data)
+
+    raw_console = console_data.get("result") if "result" in console_data else console_data
+    pageerror_captured = console_data.get("pageerror_captured") is True or (
+        isinstance(raw_console, dict) and raw_console.get("pageerror_captured") is True
+    )
+    if isinstance(raw_console, dict):
+        console_entries = (
+            raw_console.get("entries")
+            if isinstance(raw_console.get("entries"), list)
+            else raw_console.get("items")
+        )
+    else:
+        console_entries = raw_console
+    if not isinstance(console_entries, list):
+        return "Browser console inspection returned an unexpected payload."
+
+    session.pageerror_covered = pageerror_captured
+    _harvest_console_entries(console_entries, session.console_errors, session.page_errors)
+    return None
 
 
 def _finalize_fast_outcome(session: _FastVerifySession, *, surface: str, started: float) -> dict[str, Any]:
     deduped_console = _dedupe_strings(session.console_errors)
     deduped_page = _dedupe_strings(session.page_errors)
     session.checks.append({"name": "console", "status": "failed" if deduped_console else "passed", "errorCount": len(deduped_console)})
-    session.checks.append({"name": "page_errors", "status": "failed" if deduped_page else "passed", "errorCount": len(deduped_page)})
+    if deduped_page:
+        session.checks.append({"name": "page_errors", "status": "failed", "errorCount": len(deduped_page)})
+    elif not session.pageerror_covered:
+        session.checks.append({
+            "name": "page_errors",
+            "status": "unknown",
+            "errorCount": 0,
+            "detail": "Uncaught page-error capture is unavailable on this browser helper.",
+        })
+    else:
+        session.checks.append({"name": "page_errors", "status": "passed", "errorCount": 0})
 
     if session.had_failure or deduped_console or deduped_page:
         reasons: list[str] = []
@@ -479,6 +675,28 @@ def _finalize_fast_outcome(session: _FastVerifySession, *, surface: str, started
         return make_verification_result(
             state="failed",
             reason="Verification failed: " + "; ".join(reasons) + ".",
+            checks=session.checks,
+            console_errors=deduped_console,
+            page_errors=deduped_page,
+            surface=surface,
+            duration_ms=_elapsed_ms(started),
+        )
+
+    if not session.pageerror_covered:
+        return make_verification_result(
+            state="unknown",
+            reason="Uncaught page-error capture is unavailable on this browser helper.",
+            checks=session.checks,
+            console_errors=deduped_console,
+            page_errors=deduped_page,
+            surface=surface,
+            duration_ms=_elapsed_ms(started),
+        )
+
+    if session.verified_interactions == 0 or session.verified_postconditions == 0:
+        return make_verification_result(
+            state="not_checked",
+            reason="No primary-control interaction with an observable postcondition was verified.",
             checks=session.checks,
             console_errors=deduped_console,
             page_errors=deduped_page,
@@ -547,6 +765,14 @@ async def verify_web_deliverable_fast(
         )
 
     surface = str(chosen["surface"])
+    if not interactions:
+        return make_verification_result(
+            state="not_checked",
+            reason="No primary-control interaction was supplied for fast verification.",
+            surface=surface,
+            duration_ms=_elapsed_ms(started),
+        )
+
     target_url = url.strip()
     opened_target: dict[str, Any] | None = None
     session: _FastVerifySession | None = None
@@ -569,42 +795,33 @@ async def verify_web_deliverable_fast(
         async with asyncio.timeout(timeout_s):
             open_data = await _call_reach("browser.open", {"url": target_url, "headless": True})
             opened_target = _extract_target(open_data)
-            if isinstance(open_data, dict) and open_data.get("status") == "not_started":
-                return _unknown(str(open_data.get("message") or f"Browser open did not start ({open_data.get('code') or 'interrupted'})."))
+            if (incomplete := _incomplete_status_reason(open_data, step_label="Browser open")) is not None:
+                return _unknown(incomplete)
             if opened_target is None:
                 return _unknown("Browser open did not return a valid page target.")
 
             session = _FastVerifySession(call_reach=_call_reach, target=opened_target, timeout_s=timeout_s)
-            http_status = open_data.get("http_status") if isinstance(open_data, dict) else None
-            if isinstance(http_status, int) and http_status >= 400:
-                session.had_failure = True
-                session.checks.append({"name": "load", "status": "failed", "url": opened_target.get("url") or target_url, "detail": f"Page returned HTTP {http_status}."})
-            else:
-                session.checks.append({"name": "load", "status": "passed", "url": opened_target.get("url") or target_url})
+            session.checks.append({"name": "load", "status": "passed", "url": opened_target.get("url") or target_url})
 
             observe_data = await _call_reach("browser.observe", {"target": session.target, "screenshot": False})
-            if isinstance(observe_data, dict) and observe_data.get("status") == "not_started":
-                return _unknown(str(observe_data.get("message") or f"Browser observe did not start ({observe_data.get('code') or 'interrupted'})."))
             if (refreshed := _extract_target(observe_data)) is not None:
                 session.target = opened_target = refreshed
+            if (incomplete := _incomplete_status_reason(observe_data, step_label="Browser observe")) is not None:
+                return _unknown(incomplete)
+            _refresh_session_handles(session, observe_data)
             _harvest_embedded_errors(observe_data, session.console_errors, session.page_errors)
             session.checks.append({"name": "observe", "status": "passed", "title": str(observe_data.get("title", "") if isinstance(observe_data, dict) else "")})
 
-            if interactions and not session.had_failure:
-                await _run_fast_interactions(session, interactions)
-                opened_target = session.target
-                if session.unknown_reason is not None:
-                    return _unknown(session.unknown_reason)
+            await _run_fast_interactions(session, interactions)
+            opened_target = session.target
+            if session.unknown_reason is not None:
+                return _unknown(session.unknown_reason)
 
-            try:
-                console_data = await _call_reach("browser.action", {"target": session.target, "action": "console", "params": {}})
-            except AppError as err:
-                if err.code == "unsupported_action":
-                    return _unknown("Browser backend does not support console error inspection.")
-                raise
+            console_unknown = await _inspect_console_and_page_errors(session)
+            opened_target = session.target
+            if console_unknown is not None:
+                return _unknown(console_unknown)
 
-            console_entries = console_data.get("result") if isinstance(console_data, dict) and "result" in console_data else console_data
-            _harvest_console_entries(console_entries, session.console_errors, session.page_errors)
             return _finalize_fast_outcome(session, surface=surface, started=started)
 
     except TimeoutError:
@@ -957,9 +1174,10 @@ class HostBrokeredAgentRun:
 class HostBrokeredIntelligence:
     """Host-brokered implementation of Reality Check's ``Intelligence`` protocol.
 
-    Executes model turns strictly through a caller-supplied host-side async ``runner``
+    Executes model turns through a caller-supplied host-side async ``runner``
     bound to the originating session/owner, revocable via ``revoke()`` or ``cancel()``,
-    and guaranteed never to accept or copy raw provider API keys into child environments.
+    strips ambient environment to a strict OS allowlist, and rejects credential-named
+    caller env vars.
     """
 
     implementation: str = "amplifier-host-broker"
@@ -1040,9 +1258,10 @@ def _map_reality_check_result(
     check_result: Any,
     *,
     started: float,
-    classify_report: Callable[[Any], VerificationState] | None,
+    classify_report: Callable[[Any], VerificationState | Literal["passed"] | None] | None,
 ) -> dict[str, Any]:
-    status = str(getattr(check_result, "status", "") or "")
+    status = str(getattr(check_result, "status", "") or "").strip()
+    status_norm = status.lower()
     report = str(getattr(check_result, "report", "") or "")
     entry = {
         "name": "reality_check",
@@ -1052,17 +1271,85 @@ def _map_reality_check_result(
         "directory": str(getattr(check_result, "directory", "")) or None,
         "report": report,
     }
-    if classify_report is not None:
-        mapped = classify_report(check_result)
-        reason = "Deep verification completed." if mapped == "verified_deep" else f"Deep verification ended with state {mapped}."
-        return make_verification_result(state=mapped, reason=reason, checks=[entry], surface="reality_check", duration_ms=_elapsed_ms(started))
-    if status == "done" and report.strip():
-        return make_verification_result(state="verified_deep", reason="Deep autonomous verification completed.", checks=[entry], surface="reality_check", duration_ms=_elapsed_ms(started))
-    if status in {"cancelled", "timed-out"}:
-        return make_verification_result(state="unknown", reason=f"Deep verification ended {status}.", checks=[entry], surface="reality_check", duration_ms=_elapsed_ms(started))
+    if status_norm != "done":
+        fallback_state: VerificationState = "failed" if status_norm == "failed" else "unknown"
+        if classify_report is not None:
+            raw_mapped = classify_report(check_result)
+            if raw_mapped in {"failed", "unknown"}:
+                return make_verification_result(
+                    state=raw_mapped,
+                    reason=f"Deep verification ended {status_norm or 'unknown'} ({raw_mapped}).",
+                    checks=[entry],
+                    surface="reality_check",
+                    duration_ms=_elapsed_ms(started),
+                )
+            return make_verification_result(
+                state=fallback_state,
+                reason=f"Deep verification ended {status_norm or 'unknown'} and cannot be marked verified.",
+                checks=[entry],
+                surface="reality_check",
+                duration_ms=_elapsed_ms(started),
+            )
+        if status_norm == "failed":
+            return make_verification_result(
+                state="failed",
+                reason="Deep verification failed.",
+                checks=[entry],
+                surface="reality_check",
+                duration_ms=_elapsed_ms(started),
+            )
+        if status_norm in {"cancelled", "timed-out", "timeout", "interrupted", "error"}:
+            return make_verification_result(
+                state="unknown",
+                reason=f"Deep verification ended {status_norm}.",
+                checks=[entry],
+                surface="reality_check",
+                duration_ms=_elapsed_ms(started),
+            )
+        return make_verification_result(
+            state="unknown",
+            reason=f"Deep verification ended without a complete report (status={status or 'unknown'}).",
+            checks=[entry],
+            surface="reality_check",
+            duration_ms=_elapsed_ms(started),
+        )
+
+    if classify_report is None:
+        return make_verification_result(
+            state="unknown",
+            reason="Reality Check completed without a structured pass/fail verdict.",
+            checks=[entry],
+            surface="reality_check",
+            duration_ms=_elapsed_ms(started),
+        )
+
+    raw_mapped = classify_report(check_result)
+    if raw_mapped is None or (isinstance(raw_mapped, str) and not raw_mapped.strip()):
+        return make_verification_result(
+            state="unknown",
+            reason="Reality Check completed without a structured pass/fail verdict.",
+            checks=[entry],
+            surface="reality_check",
+            duration_ms=_elapsed_ms(started),
+        )
+
+    mapped: VerificationState = "verified_deep" if raw_mapped == "passed" else raw_mapped
+    if mapped == "verified_deep" and not report.strip():
+        return make_verification_result(
+            state="unknown",
+            reason="Reality Check completed without a report.",
+            checks=[entry],
+            surface="reality_check",
+            duration_ms=_elapsed_ms(started),
+        )
+    reason = (
+        "Deep autonomous verification completed and passed."
+        if mapped == "verified_deep"
+        else f"Deep verification ended with state {mapped}."
+    )
     return make_verification_result(
-        state="unknown",
-        reason=f"Deep verification ended without a complete report (status={status or 'unknown'}).",
+        state=mapped,
+        reason=reason,
         checks=[entry],
         surface="reality_check",
         duration_ms=_elapsed_ms(started),
@@ -1082,13 +1369,14 @@ async def run_reality_check_brokered(
     extra_env: Mapping[str, str] | None = None,
     preflight_check: Callable[[], None] | None = None,
     ask_first: str = "when-off",
-    classify_report: Callable[[Any], VerificationState] | None = None,
+    classify_report: Callable[[Any], VerificationState | Literal["passed"] | None] | None = None,
 ) -> dict[str, Any]:
-    """Run Reality Check in-process with host-brokered inference and zero raw key forwarding.
+    """Run Reality Check in-process with host-brokered inference.
 
-    Rejects raw provider API key injection in ``extra_env`` immediately. If
-    ``reality_check`` is not installed in the current runtime, returns a clean
-    EE5 ``not_checked`` result rather than failing with an ``ImportError``.
+    Strips ambient environment to a strict OS allowlist and rejects credential-named
+    caller env vars in ``extra_env`` immediately. If ``reality_check`` is not
+    installed in the current runtime, returns a clean EE5 ``not_checked`` result
+    rather than failing with an ``ImportError``.
     """
     started = time.monotonic()
     assert_no_forbidden_credentials(extra_env, label="extra_env")
