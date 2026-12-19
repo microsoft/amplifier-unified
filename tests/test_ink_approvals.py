@@ -280,6 +280,11 @@ def test_approval_summary_bounds_raw_input_before_regex():
         elapsed = perf_counter() - started
         assert result == slug[:280]
         assert elapsed < .05, f'Redaction took {elapsed:.3f}s'
+    # Repeated newlines must not trigger quadratic backtracking on bracket-lead detection.
+    newlines = 'Allow command' + ('\n' * 4096)
+    started = perf_counter()
+    assert _approval_summary(newlines) == 'Allow command'
+    assert perf_counter() - started < .01
 
 
 def test_projection_caps_prompt_before_smart_tool_redaction():

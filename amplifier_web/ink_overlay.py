@@ -111,7 +111,7 @@ def _approval_summary(value):
         return 'Review request details in Amplifier'
     # The runtime appends serialized ApprovalRequest.details to its prompt.
     # Keep the authored lead, never the detail/argument block (even non-secrets).
-    lead = re.split(r'(?im)(?:\{|^\s*\[|\n\s*\[|\b(?:details|arguments)\s*:)', value, maxsplit=1)[0]
+    lead = re.split(r'(?im)(?:\{|^[^\S\n]*\[|\b(?:details|arguments)\s*:)', value, maxsplit=1)[0]
     return _bounded_text(lead, 280)
 
 

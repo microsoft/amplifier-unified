@@ -1042,14 +1042,41 @@ async def _execute_plan(
         }
         if timing:
             timing.mark("reach.dispatch.start")
+        action_params = {"action": "window_update", "params": {"window_id": win_id, "focused": True}, "target": prof_target}
         res = await _reach_action_fast(
             computers, session_id, "browser.action",
-            {"action": "window_update", "params": {"window_id": win_id, "focused": True}, "target": prof_target},
+            action_params,
             command_id=f"{command_id}:focus_prof",
-            observe_method="browser.observe",
-            observe_params={"target": prof_target, "screenshot": False},
             cancel_check=cancel_check,
         )
+        is_err, err_code, err_msg, err_effect, _ = _reach_error_info(res)
+        if is_err and err_code in {"reobserve_required", "observation_required"} and err_effect == "none":
+            if cancel_check and cancel_check():
+                raise _ReflexSuperseded()
+            tab = await _resolve_fresh_browser_tab(
+                computers, session_id, command_id=f"{command_id}:focus_prof", prefer_window_id=win_id,
+            )
+            if tab and tab.get("tab_id") is not None:
+                obs = await _reach_call(
+                    computers, session_id, "browser.observe",
+                    {"target": tab, "screenshot": False},
+                    command_id=f"{command_id}:focus_prof:obs",
+                )
+            else:
+                obs = await _reach_call(
+                    computers, session_id, "desktop.observe",
+                    {"target": {"kind": "display"}, "screenshot": False},
+                    command_id=f"{command_id}:focus_prof:obs",
+                )
+            if not _reach_error_info(obs)[0]:
+                if cancel_check and cancel_check():
+                    raise _ReflexSuperseded()
+                # Keep retry addressed to prof_target — never rebind window_update to the observed tab or its work ref.
+                res = await _reach_action_fast(
+                    computers, session_id, "browser.action", action_params,
+                    command_id=f"{command_id}:focus_prof:bound",
+                    cancel_check=cancel_check,
+                )
         if timing:
             timing.mark("reach.dispatched")
         is_err, _, err_msg, _, _ = _reach_error_info(res)

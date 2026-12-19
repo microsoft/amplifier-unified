@@ -277,7 +277,7 @@ async def test_three_voice_reflexes_recover_after_takeover(computer_service, mon
     assert calls == [f'{route}.action', f'{route}.observe', f'{route}.action', f'{route}.action']
 
 
-@pytest.mark.parametrize('kind', ['focus_profile', 'tab_close', 'back', 'forward'])
+@pytest.mark.parametrize('kind', ['tab_close', 'back', 'forward'])
 async def test_browser_reflex_plans_supply_observe_fallback(kind):
     from types import SimpleNamespace
     from amplifier_web import voice_reflex
@@ -288,7 +288,6 @@ async def test_browser_reflex_plans_supply_observe_fallback(kind):
         {'isError': True, 'structuredContent': {'code': 'reobserve_required'}},
         {'content': [{'type': 'text', 'text': '{"work": "fresh"}'}]},
         {},
-        {},  # focus_profile's best-effort active-tab cache
     ])
     result = await voice_reflex._execute_plan(SimpleNamespace(dispatch=dispatch), 'chat-a',
                                               plan, command_id='reflex', timing=None)
@@ -297,6 +296,50 @@ async def test_browser_reflex_plans_supply_observe_fallback(kind):
     assert [call['method'] for call in calls[:3]] == ['browser.action', 'browser.observe', 'browser.action']
     assert calls[1]['params']['screenshot'] is False
     assert calls[2]['params']['work'] == 'fresh'
+
+
+async def test_focus_profile_recovers_after_takeover_via_resolved_tab_through_real_computers(computer_service, monkeypatch):
+    import json
+    from amplifier_web import voice_reflex
+    from amplifier_web.computers import CALL
+    service = ink_service(computer_service)
+    manager, ink = service.computers, service.ink_overlay
+    prof_target = {'kind': 'browser', 'route': 'browser_extension', 'profile_id': 'work', 'connection_id': 'conn-1'}
+    tab_target = {**prof_target, 'tab_id': 42, 'window_id': 7, 'active': True}
+    calls = []
+    async def tool(_identity, name, arguments, **kwargs):
+        assert name == CALL
+        method = arguments['method']
+        params = arguments.get('params') or {}
+        calls.append((method, params))
+        if method == 'browser.targets':
+            return {'content': [{'type': 'text', 'text': json.dumps({'targets': [{**tab_target, 'title': 'Work'}]})}] }
+        if method == 'browser.observe':
+            if not (params.get('target') or {}).get('tab_id'):
+                return {'isError': True, 'content': [{'type': 'text', 'text': json.dumps({'error': {'code': 'tab_required'}})}]}
+            return {'content': [{'type': 'text', 'text': json.dumps({'target': tab_target, 'work': 'fresh-work'})}]}
+        if len(calls) == 1:
+            return {'isError': True, 'content': [{'type': 'text', 'text': json.dumps({'error': {'code': 'activity_interrupted', 'details': {'reobserve': True}}})}]}
+        return {'content': [{'type': 'text', 'text': json.dumps({'result': {'ok': True}})}]}
+    monkeypatch.setattr(manager, 'tool', tool)
+    # Trigger takeover gate first through real Computers.
+    await manager.dispatch(
+        'computers.call',
+        {'sessionId': 'chat-a', 'name': CALL, 'arguments': {'method': 'desktop.action', 'params': {'action': 'scroll'}}},
+        origin='agent', caller='chat-a',
+    )
+    assert manager.reobserve_required
+    assert [item['id'] for item in ink.project('chat-a')['items']] == ['desktop-copilot-takeover']
+    plan = {'kind': 'focus_profile', 'win_id': 7, 'profile': {'profile_id': 'work', 'connection_id': 'conn-1', 'name': 'Work'}}
+    result = await voice_reflex._execute_plan(manager, 'chat-a', plan, command_id='focus', timing=None)
+    assert result.outcome == 'verified'
+    assert not manager.reobserve_required
+    assert not ink.project('chat-a')['items']
+    # Verify browser.observe targeted the resolved tab_id and retry window_update kept prof_target (no tab_id).
+    obs_calls = [p for m, p in calls if m == 'browser.observe']
+    assert len(obs_calls) == 1 and obs_calls[0]['target']['tab_id'] == 42
+    win_updates = [p for m, p in calls if m == 'browser.action' and p.get('action') == 'window_update']
+    assert len(win_updates) == 1 and win_updates[0]['target'] == prof_target and 'tab_id' not in win_updates[0]['target']
 
 
 async def test_voice_reflex_failed_reobserve_does_not_retry():
