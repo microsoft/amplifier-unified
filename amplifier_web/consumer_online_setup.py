@@ -592,9 +592,9 @@ def _posix_current(found, value):
         return installation.repair_selection(found["root"], delivery=value["delivery"],
             version=value["version"], target=value["target"])[2]
     if found.get("kind") == "script":
-        from . import application_generations as generations
-        locations = discovery.resolve(found["selection"], value["destination"],
-                                      allow_private_folder=bool(found.get("sharedFolderPrivacy")))
+        from . import application_generations as generations, consumer_setup_operations as operations
+        locations = operations.resolve_selection(found["selection"], value["destination"],
+                                                 allow_private_folder=bool(found.get("sharedFolderPrivacy")))
         return generations.active(locations["home"]) or {"version": discovery.legacy_version(locations["bootstrap"])}
     return None
 

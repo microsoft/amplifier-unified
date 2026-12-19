@@ -43,7 +43,10 @@ def native_stage(tmp_path, monkeypatch):
     monkeypatch.setattr(installation, 'record', lambda _: installation._read(root / installation.RECORD))
     monkeypatch.setattr(backend, 'linux_native_installed', lambda target, **kw: copy.deepcopy(observed['desktop']))
     monkeypatch.setattr(backend, '_native_host', lambda *_: copy.deepcopy(observed['host']))
-    monkeypatch.setattr(backend, '_native_package', lambda path, recipe: observed['packages'].append(str(path)))
+    def package(path, recipe, *, shell=None):
+        assert shell is None
+        observed['packages'].append(str(path))
+    monkeypatch.setattr(backend, '_native_package', package)
     def fetch(artifact, path, *, cancelled):
         observed['downloads'].append(artifact)
         path.write_bytes(b'original native package')
@@ -76,7 +79,8 @@ async def test_linux_native_cancelled_preparation_waits_for_its_package_reader(n
     from filelock import FileLock, Timeout
     root, home, _recipe, delivery, _previous, calls = native_stage
     entered, finish = threading.Event(), threading.Event()
-    def inspect(*_):
+    def inspect(*_, shell=None):
+        assert shell is None
         entered.set()
         assert finish.wait(3)
     monkeypatch.setattr(backend, '_native_package', inspect)
