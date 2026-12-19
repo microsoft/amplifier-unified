@@ -643,7 +643,7 @@ requires-dist = [
     { name = "python-pam", specifier = ">=2.0.2,<3" },
     { name = "pyyaml", specifier = ">=6.0.3,<7" },
     { name = "qrcode", specifier = ">=8.2,<9" },
-    { name = "sandbox-computer", git = "https://github.com/bkrabach/amplifier-smart-tool-sandbox?rev=279280d91075ab67be3d84ba220f606398e8c4d1" },
+    { name = "sandbox-computer", git = "https://github.com/bkrabach/amplifier-smart-tool-sandbox?rev=ad62c4a9fafde48a762dfba6e48651690ebeb00b" },
     { name = "six", specifier = ">=1.16,<2" },
     { name = "tinycss2", specifier = ">=1.4,<2" },
     { name = "tzdata", marker = "sys_platform == 'win32'" },
@@ -2546,7 +2546,7 @@ wheels = [
 [[package]]
 name = "sandbox-computer"
 version = "0.21.0"
-source = { git = "https://github.com/bkrabach/amplifier-smart-tool-sandbox?rev=279280d91075ab67be3d84ba220f606398e8c4d1#279280d91075ab67be3d84ba220f606398e8c4d1" }
+source = { git = "https://github.com/bkrabach/amplifier-smart-tool-sandbox?rev=ad62c4a9fafde48a762dfba6e48651690ebeb00b#ad62c4a9fafde48a762dfba6e48651690ebeb00b" }
 dependencies = [
     { name = "pydantic" },
     { name = "pyyaml" },
