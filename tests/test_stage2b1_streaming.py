@@ -8,12 +8,19 @@ from pathlib import Path
 
 import pytest
 
-from amplifier_web import streaming_preview
+from amplifier_web import storage_migration, streaming_preview
 from amplifier_web.server import create_app
 from amplifier_web.service import AppService
 from amplifier_web.session_projection import view_path
 from amplifier_web.subscriber_slots import SubscriberSlot
 from test_service import Runtime
+
+
+async def _drain_storage_maintenance(app: AppService) -> None:
+    """Wait for any startup/setup background resource-GC sweep before asserting zero SQLite writes."""
+    task = getattr(app, "_storage_maintenance_task", None)
+    if task is not None:
+        await task
 
 
 async def test_subscriber_slot_per_frame_kind_priority_multi_shell_and_no_cross_eviction():
@@ -88,6 +95,10 @@ async def test_stream_only_fast_path_works_for_bound_web_client_and_deleted_chat
             })
             _ = app.browser_state()
             queue = app.subscribe()
+        # Let any startup/setup background resource-GC sweep settle before measuring
+        # streaming SQLite writes; otherwise its asynchronous DELETE FROM state_resources
+        # can land during the ephemeral-streaming assertion window on slower runners.
+        await _drain_storage_maintenance(app)
         # Re-capture baseline after canvas.show committed.
         view_mtime_before = vp.stat().st_mtime_ns
         view_text_before = vp.read_text(encoding="utf-8")
@@ -95,8 +106,7 @@ async def test_stream_only_fast_path_works_for_bound_web_client_and_deleted_chat
 
         # First chunk triggers prompt checkpoint (1 tiny streaming_preview + revision write; 0 view.json writes).
         await app.on_runtime_event("assistant.delta", {"sessionId": sid, "text": "Hello"})
-        await asyncio.sleep(0.12)
-        frame1 = queue.get_nowait()
+        frame1 = await asyncio.wait_for(queue.get(), timeout=2.0)
         assert frame1["sessions"][0]["streaming"] == "Hello"
         rev_after_first = app.state["revision"]
         assert vp.stat().st_mtime_ns == view_mtime_before
@@ -109,8 +119,7 @@ async def test_stream_only_fast_path_works_for_bound_web_client_and_deleted_chat
         changes_before = app.db.total_changes
         for idx in range(1, 6):
             await app.on_runtime_event("assistant.delta", {"sessionId": sid, "text": f" chunk-{idx}"})
-            await asyncio.sleep(0.08)
-            live = queue.get_nowait()
+            live = await asyncio.wait_for(queue.get(), timeout=2.0)
             assert live.get("_ephemeralStream") is True
             assert live.get("_streamSeq", 0) >= idx
             assert live["revision"] == rev_after_first
@@ -151,6 +160,7 @@ async def test_input_id_switch_durably_persists_settled_interrupted_message(tmp_
         await app._flush_pending_progress()
 
         # Abrupt crash (close DB + publishing lock without graceful AppService.close()).
+        await storage_migration.close_maintenance(app)
         app.db.close()
         await app.publishing.close()
     finally:
@@ -203,6 +213,7 @@ async def test_streaming_preview_crash_recovery_genuine_stale_ignore_and_error_p
         await app._flush_pending_progress()
         stream_id = app._session(sid)["streamingId"]
         assert streaming_preview.load_all(app.db)[sid][0]["text"] == "Partial before hard crash"
+        await storage_migration.close_maintenance(app)
         app.db.close()
         await app.publishing.close()
     finally:
@@ -240,6 +251,7 @@ async def test_streaming_preview_crash_recovery_genuine_stale_ignore_and_error_p
         assert sid not in streaming_preview.load_all(app3.db)
 
         # Non-missing-table SQLite errors MUST propagate instead of pretending table is empty.
+        await storage_migration.close_maintenance(app3)
         app3.db.close()
         with pytest.raises(sqlite3.ProgrammingError):
             streaming_preview.has_any_rows(app3.db)
@@ -297,6 +309,10 @@ async def test_sse_browser_and_wire_v1_session_stream_contracts(tmp_path: Path, 
         _, s_id0, s_p0 = await read_sse_frame(s_resp)
         assert "_ephemeralStream" not in b_p0 and "_streamSeq" not in b_p0
         assert s_id0 == f"{service.instance_id}:{s_p0['revision']}"
+
+        # Drain startup/setup resource GC before Chunk 1 so a slow sweep neither
+        # burns into the 2.0 s checkpoint interval nor writes during Chunk 2.
+        await _drain_storage_maintenance(service)
 
         # Chunk 1 checkpoints (durable revision + 1).
         await service.on_runtime_event("assistant.delta", {"sessionId": sid, "text": "Part 1"})
