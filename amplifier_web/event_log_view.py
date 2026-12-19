@@ -837,9 +837,16 @@ class EventLogView:
         """Only canonical association/lifecycle inputs, never draft or progress."""
         result = {key: session[key] for key in ('id', 'workspace', 'nativeProject', 'nativeIdentity',
                   'runtimeSessionId', 'status') if key in session}
-        if 'execution' in session:
+        from .cold_display import ColdRecord, MARKER
+        has_execution = (
+            dict.__contains__(session, 'execution')
+            or getattr(session, '_working_execution', None) is not None
+            or (isinstance(session, ColdRecord) and 'execution' in dict.get(session, MARKER, {}))
+        )
+        if has_execution:
             from .session_projection import ACCOUNTING_FIELDS
-            tree = session['execution']
+            from .execution_working_set import readonly as readonly_execution
+            tree = readonly_execution(session)
             fields = ACCOUNTING_FIELDS | {'_canonicalId', 'toolCallId', 'canonicalHistory',
                 'nativeHistory', 'liveObservation', 'label', 'runId', 'routing', 'parentProvider'}
             # Canonical payloads and derived summaries are rebuilt from events.
@@ -888,10 +895,26 @@ class EventLogView:
         if self.projector is not None:
             await self.projector.close()
 
+    def _session(self, identity=None):
+        """Resolve a session without hydrating cold execution when supported by the service."""
+        fn = self.service._session
+        supports = getattr(self, '_service_supports_hydrate', None)
+        if supports is None:
+            import inspect
+            try:
+                params = inspect.signature(fn).parameters
+                supports = 'hydrate' in params or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                supports = False
+            self._service_supports_hydrate = supports
+        return fn(identity, hydrate=False) if supports else fn(identity)
+
     def _process_refresh_task(self, identity):
         if self.service.closed:
             return None
-        identity = self.service._session(identity)['id']
+        identity = self._session(identity)['id']
         if self._retry_at.get(identity, 0) > time.monotonic():
             return None
         task = self._process_tasks.get(identity)
@@ -1314,7 +1337,7 @@ class EventLogView:
             task = self._process_refresh_task(identity)
             return await asyncio.shield(task) if task is not None else None
         async with self.lock:
-            session = self.service._session(identity)
+            session = self._session(identity)
             identity = session['id']
             cached = self.projected.get(identity)
             clean = self._clean_inputs.get(identity) if passive else None
@@ -1331,7 +1354,7 @@ class EventLogView:
             before = await asyncio.to_thread(stamps)
             # A writer or admission can run while stat waits. Re-resolve the
             # owner and verify the same receipt after that boundary.
-            session = self.service._session(identity)
+            session = self._session(identity)
             # Compare detached inputs before copying or rebuilding the model
             # tree. External appends/replacements and live metadata still win.
             root = session.get('nativeIdentity') or session.get('runtimeSessionId') or session['id']
@@ -1368,20 +1391,41 @@ class EventLogView:
             if self.service.closed:
                 return
             async with self.service.lock:
-                session = self.service._session(identity)
-                if self.projection_input(session) != previous:
+                session = self._session(identity)
+                from .cold_display import ColdRecord, MARKER
+                from .execution_working_set import readonly as readonly_execution
+                has_cold_exec = (
+                    isinstance(session, ColdRecord)
+                    and not dict.__contains__(session, 'execution')
+                    and (
+                        getattr(session, '_working_execution', None) is not None
+                        or 'execution' in dict.get(session, MARKER, {})
+                    )
+                )
+                cold_exec = readonly_execution(session) if has_cold_exec else None
+                probe_session = (
+                    {**{k: v for k, v in dict.items(session) if k != MARKER},
+                     'execution': cold_exec}
+                    if has_cold_exec
+                    else session
+                )
+                if self.projection_input(probe_session) != previous:
                     count(self.service, 'events.projection.superseded')
                     return  # A newer live update won; retry from it next tick.
-                if tree is not None and session.get('execution') != tree:
+                current_exec = cold_exec if has_cold_exec else (session.get('execution') if dict.__contains__(session, 'execution') or not isinstance(session, ColdRecord) else None)
+                if tree is not None and current_exec != tree:
                     session['execution'] = tree
                     # Only this chat's execution changed. A global publication
                     # also serializes unrelated state and invalidates the native
                     # catalog, forcing its next scan to reconcile every chat.
                     # The save guard widens if shared navigation facts changed.
                     self.service._publish(session_ids={session['id']}, record_only=True, detail_only=True)
+                    final_probe = session
+                else:
+                    final_probe = probe_session
                 # Use the signatures actually read, not a later stat that may
                 # already describe bytes appended after the projection.
-                self.projected[identity] = (copy.deepcopy(self.projection_input(session)), self.read_revisions[identity])
+                self.projected[identity] = (copy.deepcopy(self.projection_input(final_probe)), self.read_revisions[identity])
                 self._remember_clean(session)
                 self.projected.move_to_end(identity)
                 while len(self.projected) > 64:
@@ -1418,11 +1462,12 @@ class EventLogView:
             # Keep their display status, without claiming a current receipt.
             return self._set_work_status(session, 'ready')
         self._work_generation += 1
-        execution = session.get('execution') or {}
+        from .execution_working_set import counts as execution_counts
+        node_count, turn_count = execution_counts(session)
         receipt = {'hostInstanceId': getattr(self.service, 'instance_id', None),
                    'sessionId': session['id'], 'generation': self._work_generation,
-                   'sourceCount': len(revisions), 'nodeCount': len(execution.get('nodes', ())),
-                   'turnCount': len(execution.get('turns', ()))}
+                   'sourceCount': len(revisions), 'nodeCount': node_count,
+                   'turnCount': turn_count}
         return self._set_work_status(session, 'ready', receipt=receipt)
 
     def _notify_work(self, identity):
@@ -1467,14 +1512,16 @@ class EventLogView:
         This path is internal/passive: explicit reads retain the exact reference
         path, including its unpublished-alias comparison under the service lock.
         """
+        from .cold_display import ColdRecord, MARKER
+        from .execution_working_set import readonly as readonly_execution
         from .history_read_model import input_digest, materialize_result, source_stamp, tuple_tree
-        session = self.service._session(identity)
+        session = self._session(identity)
         identity = session['id']
         if identity not in self.projected and identity not in self._refused:
             async with self.service.lock:
                 if self.service.closed:
                     return
-                session = self.service._session(identity)
+                session = self._session(identity)
                 if self._set_work_status(session, 'loading'):
                     self._notify_work(identity)
         owner = session
@@ -1486,7 +1533,7 @@ class EventLogView:
             refused = self._refused.get(identity)
             paths = tuple(row[0] for row in refused['revisions']) if refused and refused['revisions'] is not None else self.read_paths.get(identity, ())
             before = await asyncio.to_thread(lambda: tuple((str(path), source_stamp(path)) for path in paths))
-            session = self.service._session(identity)
+            session = self._session(identity)
             if session is not owner or fence[0]:
                 count(self.service, 'events.projection.superseded')
                 return
@@ -1506,15 +1553,74 @@ class EventLogView:
             self._clean_inputs.pop(identity, None)
             if not same_refusal:
                 async with self.service.lock:
-                    if fence[0] or self.service.closed or self.service._session(identity) is not owner:
+                    if fence[0] or self.service.closed or self._session(identity) is not owner:
                         return
                     if self._set_work_status(owner, 'loading'):
                         self._notify_work(identity)
+            # Only read cold SQLite-backed fields on the loop thread (connection thread
+            # affinity). Resident owners build projection_input() completely off-loop.
+            cold_exec_cache: list = []
+
+            def _thread_safe_owner(target, *, reuse_cold_exec=False):
+                if not isinstance(target, ColdRecord):
+                    return target
+                cold_refs = dict.get(target, MARKER, {})
+                # Resolve any cold messages/workers on the loop thread so worker threads
+                # never hit thread-bound SQLite connections.
+                for field in ('messages', 'workers'):
+                    if not dict.__contains__(target, field) and field in cold_refs:
+                        target[field]
+                if not dict.__contains__(target, 'execution'):
+                    has_exec = (
+                        getattr(target, '_working_execution', None) is not None
+                        or 'execution' in cold_refs
+                    )
+                    proxy = {k: v for k, v in dict.items(target) if k != MARKER}
+                    if has_exec:
+                        reused_exec = None
+                        if (
+                            reuse_cold_exec
+                            and cold_exec_cache
+                            and getattr(target, '_working_execution', None) is None
+                        ):
+                            cached_ref, cached_gen, cached_tree = cold_exec_cache[0]
+                            cur_ref = cold_refs.get('execution')
+                            if cur_ref == cached_ref:
+                                if cached_gen is not None:
+                                    from . import execution_store
+                                    if execution_store.verify_live_reference(
+                                        target.db, cur_ref, owner=(target['id'],), expected_generation=cached_gen
+                                    ) is not None:
+                                        reused_exec = cached_tree
+                                elif cur_ref is not None and '$resource' in cur_ref:
+                                    reused_exec = cached_tree
+                        if reused_exec is not None:
+                            proxy['execution'] = reused_exec
+                        else:
+                            loaded = readonly_execution(target)
+                            proxy['execution'] = loaded
+                            if (
+                                not reuse_cold_exec
+                                and getattr(target, '_working_execution', None) is None
+                                and 'execution' in cold_refs
+                            ):
+                                cur_ref = cold_refs['execution']
+                                cur_gen = None
+                                if cur_ref.get('executionProjection') == 3:
+                                    from . import execution_store
+                                    cur_gen = execution_store.current_generation(
+                                        target.db, cur_ref, owner=(target['id'],)
+                                    )
+                                cold_exec_cache[:] = [(copy.deepcopy(cur_ref), cur_gen, loaded)]
+                    return proxy
+                return target
+
+            prepare_owner = _thread_safe_owner(owner)
             def prepare():
-                value = copy.deepcopy(self.projection_input(owner))
+                value = copy.deepcopy(self.projection_input(prepare_owner))
                 return value, input_digest(value)
             inputs, digest = await asyncio.to_thread(prepare)
-            if fence[0] or self.service._session(identity) is not owner:
+            if fence[0] or self._session(identity) is not owner:
                 count(self.service, 'events.projection.superseded')
                 return
             if same_refusal and refused['digest'] == digest:
@@ -1527,7 +1633,7 @@ class EventLogView:
                 # its actual inputs. Restore coverage once after exact validation;
                 # the quiet weak-receipt path above makes no publication.
                 async with self.service.lock:
-                    if fence[0] or self.service.closed or self.service._session(identity) is not owner:
+                    if fence[0] or self.service.closed or self._session(identity) is not owner:
                         return
                     if owner.get('workProjection', {}).get('current') is not True:
                         self._accept_work(owner, before)
@@ -1536,7 +1642,7 @@ class EventLogView:
                 count(self.service, 'events.projection.reused')
                 return
             result = await self.projector.project(inputs, key=identity)
-            if self.service.closed or fence[0] or self.service._session(identity) is not owner:
+            if self.service.closed or fence[0] or self._session(identity) is not owner:
                 count(self.service, 'events.projection.superseded')
                 return
             if result.get('status') != 'complete':
@@ -1563,7 +1669,7 @@ class EventLogView:
                             return
                         refused_revisions = candidate
                 async with self.service.lock:
-                    if fence[0] or self.service.closed or self.service._session(identity) is not owner:
+                    if fence[0] or self.service.closed or self._session(identity) is not owner:
                         return
                     if self._set_work_status(owner, 'unavailable' if deterministic else 'retrying', reason):
                         self._notify_work(identity)
@@ -1580,17 +1686,18 @@ class EventLogView:
                     self._retry_at.popitem(last=False)
                 return  # Keep selection and its last readable Work; the interest loop retries.
             revisions = tuple((path, tuple_tree(stamp)) for path, stamp in result['revisions'])
+            validate_owner = _thread_safe_owner(owner, reuse_cold_exec=True)
             def validate():
-                if input_digest(self.projection_input(owner)) != digest:
+                if input_digest(self.projection_input(validate_owner)) != digest:
                     return False, None, False
                 if any(source_stamp(path) != stamp for path, stamp in revisions):
                     return False, None, False
-                tree = materialize_result(owner, result)
-                return True, tree, tree is not None and owner.get('execution') != tree
+                tree = materialize_result(validate_owner, result)
+                return True, tree, tree is not None and validate_owner.get('execution') != tree
             valid, tree, changed = await asyncio.to_thread(validate)
             async with self.service.lock:
                 if (not valid or fence[0] or self.service.closed
-                        or self.service._session(identity) is not owner):
+                        or self._session(identity) is not owner):
                     count(self.service, 'events.projection.superseded')
                     return
                 if changed:

@@ -539,6 +539,7 @@ async def test_restart_shrink_and_json_export_do_not_keep_stale_notification_tex
 
 
 async def test_large_accounting_resource_reuses_content_but_keeps_nested_edits(app_factory, monkeypatch):
+    monkeypatch.setenv('AMPLIFIER_EXECUTION_STORE', 'json')
     from amplifier_web.session_projection import stored_execution
     app, rows = large_chat(app_factory)
     row = rows[0]
@@ -684,6 +685,7 @@ def test_saved_message_reference_keeps_bounded_body_free_media_hints(app_factory
 
 
 def test_execution_preparation_cannot_acknowledge_failed_save_or_skip_blob_validation(app_factory, monkeypatch):
+    monkeypatch.setenv('AMPLIFIER_EXECUTION_STORE', 'json')
     from amplifier_web.session_projection import stored_execution
     app, rows = large_chat(app_factory)
     row = rows[0]
@@ -720,6 +722,7 @@ def test_execution_preparation_cannot_acknowledge_failed_save_or_skip_blob_valid
 
 
 def test_execution_cold_commit_releases_both_preparations(app_factory, monkeypatch):
+    monkeypatch.setenv('AMPLIFIER_EXECUTION_STORE', 'json')
     app, rows = large_chat(app_factory)
     row = rows[0]
     row['execution'] = {'nodes': [], 'turns': [], 'retiredUsageNodes': [

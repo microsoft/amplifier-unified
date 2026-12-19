@@ -463,6 +463,87 @@ def readonly(session):
     return session.get('execution', {})
 
 
+def counts(session) -> tuple[int, int]:
+    """Return ``(node_count, turn_count)`` without hydrating a cold ColdRecord."""
+    from .cold_display import ColdRecord, MARKER
+    if not isinstance(session, ColdRecord) or dict.__contains__(session, 'execution'):
+        tree = dict.get(session, 'execution') or {}
+        return len(tree.get('nodes', ())), len(tree.get('turns', ()))
+    owner = getattr(session, '_working_execution', None)
+    if owner is not None:
+        if owner.reference.get('executionProjection') == 3:
+            from . import execution_store
+            base_nodes, base_turns = execution_store.row_counts(
+                owner.db, owner.reference, owner=owner.owner,
+                expected_generation=owner._expected_generation,
+            )
+            deltas = []
+            for kind, base in (('nodes', base_nodes), ('turns', base_turns)):
+                current_ids = {records.key(kind, row) for row in owner.current[kind]}
+                # Count every resident row absent from SQLite (including admitted
+                # display-only rows like active canonicalHistory nodes) minus rows
+                # admitted from SQLite that were removed from owner.current.
+                added = sum(
+                    1 for identity in current_ids
+                    if records.read_entry(owner.db, owner.reference, kind, identity, owner=owner.owner) is None
+                )
+                removed = sum(
+                    1 for identity in owner.admitted[kind] - current_ids
+                    if records.read_entry(owner.db, owner.reference, kind, identity, owner=owner.owner) is not None
+                )
+                deltas.append(base + added - removed)
+            return deltas[0], deltas[1]
+        snap = owner.snapshot()
+        return len(snap.get('nodes', ())), len(snap.get('turns', ()))
+    reference = dict.get(session, MARKER, {}).get('execution')
+    if reference is None:
+        return 0, 0
+    if reference.get('executionProjection') == 3:
+        from . import execution_store
+        return execution_store.row_counts(
+            session.db, reference, owner=_owner(session),
+            expected_generation=getattr(session, '_sqlite_generation', None),
+        )
+    tree = _stored(session.db, reference, expected_generation=getattr(session, '_sqlite_generation', None))
+    return len(tree.get('nodes', ())), len(tree.get('turns', ()))
+
+
+def has_running_turn(session) -> bool:
+    """Return True if any execution turn has phase == 'running', without hydrating cold records."""
+    from .cold_display import ColdRecord, MARKER
+    if not isinstance(session, ColdRecord) or dict.__contains__(session, 'execution'):
+        tree = dict.get(session, 'execution') or {}
+        return any(turn.get('phase') == 'running' for turn in tree.get('turns', ()))
+    owner = getattr(session, '_working_execution', None)
+    reference = owner.reference if owner is not None else dict.get(session, MARKER, {}).get('execution')
+    expected_gen = (
+        owner._expected_generation
+        if owner is not None
+        else getattr(session, '_sqlite_generation', None)
+    )
+    if reference and reference.get('executionProjection') == 3 and expected_gen is not None:
+        from . import execution_store
+        # Enforce the detached generation fence before any v3 shortcut so stale
+        # detached snapshots fail closed consistently with readonly() and counts().
+        execution_store.current_reference(
+            owner.db if owner is not None else session.db,
+            reference,
+            owner=owner.owner if owner is not None else _owner(session),
+            expected_generation=expected_gen,
+        )
+    if owner is not None:
+        return any(turn.get('phase') == 'running' for turn in owner.current.get('turns', ()))
+    if not reference:
+        return False
+    if reference.get('pendingWork') is False:
+        return False
+    if reference.get('executionProjection') in KEYED_PROJECTIONS:
+        active = records.read_active(session.db, reference, owner=_owner(session))
+        return any(turn.get('phase') == 'running' for turn in active.get('turns', ()))
+    tree = _stored(session.db, reference, expected_generation=expected_gen)
+    return any(turn.get('phase') == 'running' for turn in tree.get('turns', ()))
+
+
 def refresh_usage(session):
     """Continue exact ordered totals, rebuilding for earlier/unsupported edits."""
     from .execution import refresh_usage as refresh, _reduce_usage

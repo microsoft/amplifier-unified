@@ -6778,7 +6778,8 @@ class AppService:
             return False
         if any(row.get('phase') in {'pending', 'unknown'} for row in session.get('worktreeHandoffs', [])):
             return False
-        if any(turn.get('phase') == 'running' for turn in session.get('execution', {}).get('turns', [])):
+        from .execution_working_set import has_running_turn
+        if has_running_turn(session):
             return False
         if any(worker.get('status') in {'queued', 'starting', 'running', 'working', 'stopping'}
                 or worker.get('persistent') and worker.get('status') == 'idle'

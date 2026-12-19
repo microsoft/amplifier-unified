@@ -173,17 +173,25 @@ def _key(kind: str, row: dict) -> str:
     )
 
 
+_PENDING_NODES_FN = None
+_LIVE_PHASES = None
+
+
 def _row_flags(kind: str, row: dict) -> tuple[int, int, int, int, int]:
     """Return (active, pending_observation, pending_work, pending_voice, unassigned)."""
-    from .cold_display import pending_execution_nodes
-    from .execution import LIVE_PHASES
+    global _PENDING_NODES_FN, _LIVE_PHASES
+    if _PENDING_NODES_FN is None or _LIVE_PHASES is None:
+        from .cold_display import pending_execution_nodes
+        from .execution import LIVE_PHASES
+        _PENDING_NODES_FN = pending_execution_nodes
+        _LIVE_PHASES = LIVE_PHASES
 
-    active = 1 if row.get('phase') in LIVE_PHASES else 0
+    active = 1 if row.get('phase') in _LIVE_PHASES else 0
     if kind == 'turns':
         pending_work = active
         pending_voice = 1 if (row.get('lifecycle') == 'voice' and active) else 0
         return (active, 0, pending_work, pending_voice, 0)
-    obs, voice = pending_execution_nodes([row])
+    obs, voice = _PENDING_NODES_FN((row,))
     unassigned = 1 if (kind == 'nodes' and not row.get('turnId')) else 0
     return (active, 1 if obs else 0, 0, 1 if voice else 0, unassigned)
 
@@ -251,6 +259,39 @@ def _read_fields_checked(db, sid: str, fields_bytes: int, *, budget: ReadBudget 
 def current_generation(db, reference, *, owner=None) -> int:
     _, header = _verify_header(db, reference, owner=owner)
     return int(header[1])
+
+
+def verify_live_reference(db, reference, *, owner=None, expected_generation: int | None = None) -> int | None:
+    """Return current generation if ``reference`` is live in SQLite (and matches expected_generation)."""
+    if not is_sqlite_reference(reference) or not has_any_rows(db):
+        return None
+    try:
+        budget = ReadBudget(expected_generation=expected_generation) if expected_generation is not None else None
+        _, header = _verify_header(db, reference, owner=owner, budget=budget)
+        return int(header[1])
+    except ValueError:
+        return None
+
+
+def current_reference(db, reference, *, owner=None, expected_generation: int | None = None) -> dict:
+    """Return a fresh v3 cold reference with live summary flags read from ``execution_meta``."""
+    budget = ReadBudget(expected_generation=expected_generation) if expected_generation is not None else None
+    sid, header = _verify_header(db, reference, owner=owner, budget=budget)
+    return _make_reference(
+        sid,
+        int(header[0]),
+        bool(header[8]),
+        bool(header[9]),
+        bool(header[10]),
+        bool(header[11]),
+    )
+
+
+def row_counts(db, reference, *, owner=None, expected_generation: int | None = None) -> tuple[int, int]:
+    """Return ``(nodes_count, turns_count)`` from ``execution_meta`` in O(1) without reading rows."""
+    budget = ReadBudget(expected_generation=expected_generation) if expected_generation is not None else None
+    _, header = _verify_header(db, reference, owner=owner, budget=budget)
+    return int(header[5]), int(header[6])
 
 
 def _recompute_summary(db, sid: str) -> tuple[bool, bool, bool, bool]:
@@ -361,20 +402,17 @@ def _insert_prepared(db, sid: str, fields_text: str, prepared_rows: list,
     return _make_reference(sid, incarnation, any_obs, any_work, any_voice, any_unassigned)
 
 
-def import_tree(db, owner, tree: dict) -> dict:
-    """Import a complete canonical execution snapshot into SQLite keyed tables."""
-    _ensure_tables(db)
-    sid = _session_id_from_owner(owner)
+def _prepare_tree_rows(tree: dict) -> tuple[str, dict[str, list[tuple]], dict[str, int], tuple[bool, bool, bool, bool]]:
+    """Validate and serialize a canonical execution tree into per-collection tuples."""
     fields = {name: value for name, value in tree.items() if name not in COLLECTIONS}
     fields_text, _ = _encode_checked(fields)
-
-    prepared_rows = []
+    incoming: dict[str, list[tuple]] = {}
     counts = {'nodes': 0, 'turns': 0, 'retiredUsageNodes': 0}
     any_obs = any_work = any_voice = any_unassigned = False
-
     for kind in COLLECTIONS:
         seen = set()
-        for seq, row in enumerate(tree.get(kind, [])):
+        rows_for_kind = []
+        for row in tree.get(kind, []):
             identity = _key(kind, row)
             if identity in seen:
                 raise ValueError('Duplicate execution identities require the legacy projection.')
@@ -385,15 +423,162 @@ def import_tree(db, owner, tree: dict) -> dict:
             any_voice = any_voice or bool(voice)
             any_unassigned = any_unassigned or bool(unassigned)
             text, byte_len = _encode_checked(row)
-            prepared_rows.append(
-                (sid, kind, seq, identity, active, obs, work, voice, unassigned, byte_len, text)
-            )
+            rows_for_kind.append((identity, active, obs, work, voice, unassigned, byte_len, text))
+        incoming[kind] = rows_for_kind
         counts[kind] = len(seen)
+    return fields_text, incoming, counts, (any_obs, any_work, any_voice, any_unassigned)
 
-    return _insert_prepared(
-        db, sid, fields_text, prepared_rows, dict(counts), counts,
-        (any_obs, any_work, any_voice, any_unassigned),
+
+def _diff_existing_rows(
+    db, sid: str, incoming: dict[str, list[tuple]], next_seq: dict[str, int]
+) -> tuple[list[tuple], list[tuple], list[tuple]] | None:
+    """Compute (deletes, updates, inserts) if in-place diff preserves exact row order, else None."""
+    existing: dict[str, dict[str, tuple[int, str]]] = {kind: {} for kind in COLLECTIONS}
+    for kind, seq, identity, val in db.execute(
+        'SELECT kind, seq, identity, value FROM execution_rows WHERE session_id=? ORDER BY kind, seq ASC',
+        (sid,),
+    ):
+        if kind in existing:
+            existing[kind][identity] = (int(seq), val)
+
+    deletes, updates, inserts = [], [], []
+    for kind in COLLECTIONS:
+        old_map = existing[kind]
+        last_seq = -1
+        seen_new = False
+        incoming_ids = set()
+        for identity, active, obs, work, voice, unassigned, byte_len, text in incoming[kind]:
+            incoming_ids.add(identity)
+            prior = old_map.get(identity)
+            if prior is not None:
+                old_seq, old_text = prior
+                # Newly inserted rows receive next_seq (always after surviving rows), so any
+                # existing row following a new row or out of ascending seq order requires reimport.
+                if seen_new or old_seq <= last_seq:
+                    return None
+                last_seq = old_seq
+                if text != old_text:
+                    updates.append(
+                        (active, obs, work, voice, unassigned, byte_len, text, sid, kind, old_seq)
+                    )
+            else:
+                seen_new = True
+                seq = next_seq[kind]
+                next_seq[kind] += 1
+                inserts.append(
+                    (sid, kind, seq, identity, active, obs, work, voice, unassigned, byte_len, text)
+                )
+        for identity, (old_seq, _) in old_map.items():
+            if identity not in incoming_ids:
+                deletes.append((sid, kind, old_seq))
+    return deletes, updates, inserts
+
+
+def import_tree(db, owner, tree: dict) -> dict:
+    """Import a complete canonical execution snapshot into SQLite keyed tables."""
+    _ensure_tables(db)
+    sid = _session_id_from_owner(owner)
+    fields_text, incoming, counts, flags = _prepare_tree_rows(tree)
+    prepared_rows = [
+        (sid, kind, seq, identity, active, obs, work, voice, unassigned, byte_len, text)
+        for kind in COLLECTIONS
+        for seq, (identity, active, obs, work, voice, unassigned, byte_len, text) in enumerate(incoming[kind])
+    ]
+    return _insert_prepared(db, sid, fields_text, prepared_rows, dict(counts), counts, flags)
+
+
+def sync_tree(db, owner, tree: dict, *, existing_ref: dict | None = None) -> dict:
+    """Diff-sync a canonical execution ``tree`` into SQLite inside caller's transaction.
+
+    Preserves the existing incarnation and writes only added, modified, or deleted
+    rows whenever surviving identities stay in ascending ``seq`` order and new rows
+    are appended at the tail. Falls back to a fresh incarnation import otherwise.
+    Never calls ``db.commit()``.
+    """
+    _ensure_tables(db)
+    sid = _session_id_from_owner(owner)
+    fields_text, incoming, counts, flags = _prepare_tree_rows(tree)
+    any_obs, any_work, any_voice, any_unassigned = flags
+
+    meta = db.execute(
+        'SELECT incarnation, generation, next_nodes_seq, next_turns_seq, next_retired_seq, '
+        'pending_observation, pending_work, pending_voice, unassigned_nodes, fields '
+        'FROM execution_meta WHERE session_id=?',
+        (sid,),
+    ).fetchone()
+
+    can_diff = meta is not None and (
+        existing_ref is None
+        or (
+            is_sqlite_reference(existing_ref)
+            and existing_ref['$sqliteExecution'] == sid
+            and existing_ref.get('incarnation') == meta[0]
+        )
     )
+    if can_diff:
+        incarnation, generation = int(meta[0]), int(meta[1])
+        next_seq = {'nodes': int(meta[2]), 'turns': int(meta[3]), 'retiredUsageNodes': int(meta[4])}
+        diff = _diff_existing_rows(db, sid, incoming, next_seq)
+        if diff is not None:
+            deletes, updates, inserts = diff
+            fields_changed = fields_text != meta[9]
+            flags_changed = (
+                bool(meta[5]) != any_obs
+                or bool(meta[6]) != any_work
+                or bool(meta[7]) != any_voice
+                or bool(meta[8]) != any_unassigned
+            )
+            if not deletes and not updates and not inserts and not fields_changed and not flags_changed:
+                return _make_reference(sid, incarnation, any_obs, any_work, any_voice, any_unassigned)
+            if deletes:
+                db.executemany(
+                    'DELETE FROM execution_rows WHERE session_id=? AND kind=? AND seq=?', deletes
+                )
+            if updates:
+                db.executemany(
+                    'UPDATE execution_rows SET active=?, pending_observation=?, '
+                    'pending_work=?, pending_voice=?, unassigned=?, byte_len=?, value=? '
+                    'WHERE session_id=? AND kind=? AND seq=?',
+                    updates,
+                )
+            if inserts:
+                db.executemany(
+                    'INSERT INTO execution_rows('
+                    'session_id, kind, seq, identity, active, pending_observation, '
+                    'pending_work, pending_voice, unassigned, byte_len, value) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    inserts,
+                )
+            db.execute(
+                'UPDATE execution_meta SET generation=?, next_nodes_seq=?, next_turns_seq=?, '
+                'next_retired_seq=?, nodes_count=?, turns_count=?, retired_count=?, '
+                'pending_observation=?, pending_work=?, pending_voice=?, unassigned_nodes=?, fields=? '
+                'WHERE session_id=?',
+                (
+                    generation + 1,
+                    next_seq['nodes'],
+                    next_seq['turns'],
+                    next_seq['retiredUsageNodes'],
+                    counts['nodes'],
+                    counts['turns'],
+                    counts['retiredUsageNodes'],
+                    1 if any_obs else 0,
+                    1 if any_work else 0,
+                    1 if any_voice else 0,
+                    1 if any_unassigned else 0,
+                    fields_text,
+                    sid,
+                ),
+            )
+            _bump_storage_layout_v2(db)
+            return _make_reference(sid, incarnation, any_obs, any_work, any_voice, any_unassigned)
+
+    prepared_rows = [
+        (sid, kind, seq, identity, active, obs, work, voice, unassigned, byte_len, text)
+        for kind in COLLECTIONS
+        for seq, (identity, active, obs, work, voice, unassigned, byte_len, text) in enumerate(incoming[kind])
+    ]
+    return _insert_prepared(db, sid, fields_text, prepared_rows, dict(counts), counts, flags)
 
 
 def import_v2(db, owner, v2_reference: dict) -> dict:

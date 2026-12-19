@@ -441,6 +441,7 @@ async def test_ordinary_web_send_claims_legacy_cold_execution_without_full_hydra
     from test_capacity import call
     from test_service import Runtime
     monkeypatch.setenv('AMPLIFIER_HOME', str(tmp_path / 'native'))
+    monkeypatch.setenv('AMPLIFIER_EXECUTION_STORE', 'json')
     home = tmp_path / 'app'
     seed = AppService(home, workspace=tmp_path)
     await seed.dispatch('session.create', {'title': 'Legacy retained execution'})
@@ -457,6 +458,7 @@ async def test_ordinary_web_send_claims_legacy_cold_execution_without_full_hydra
     session['execution'] = tree
     seed._publish_changes(sessions={sid})
     await seed.close()
+    monkeypatch.delenv('AMPLIFIER_EXECUTION_STORE', raising=False)
 
     runtime = Runtime()
     app = AppService(home, runtime, workspace=tmp_path)

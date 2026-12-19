@@ -419,12 +419,49 @@ def persist(home, state, cache, *, session_ids=None, by_id=None, references=None
             value[MARKER] = {**value.get(MARKER, {}), 'execution': reference}
             pending_execution[session['id']] = PendingExecution(owner, reference)
         if 'execution' in value:
+            from . import execution_store
             raw_tree = value['execution']
+            want_sqlite = db is not None and execution_store.use_sqlite_execution()
             if execution_preparation is not None and db is not None and pending_execution is not None:
-                tree, reference = execution_preparation.stored(db, session, raw_tree, pending_execution)
+                tree, reference = execution_preparation.stored(
+                    db, session, raw_tree, pending_execution, use_sqlite=want_sqlite,
+                )
             else:
                 tree, reference = stored_execution(raw_tree), None
-                if db is not None and len(tree.get('retiredUsageNodes', ())) >= 128:
+                if want_sqlite:
+                    exposed = getattr(session, '_exposed_v3_ref', None)
+                    existing_v3 = (
+                        exposed
+                        if execution_store.is_sqlite_reference(exposed)
+                        and exposed.get('$sqliteExecution') == session['id']
+                        else None
+                    )
+                    if (
+                        existing_v3 is not None
+                        or len(tree.get('retiredUsageNodes', ())) >= 128
+                        or len(tree.get('nodes', ())) >= 128
+                    ):
+                        if not db.in_transaction:
+                            db.execute('BEGIN')
+                        db.execute('SAVEPOINT v3_persist')
+                        try:
+                            reference = execution_store.sync_tree(
+                                db, (session['id'],), tree, existing_ref=existing_v3,
+                            )
+                            db.execute('RELEASE SAVEPOINT v3_persist')
+                        except ValueError:
+                            db.execute('ROLLBACK TO SAVEPOINT v3_persist')
+                            db.execute('RELEASE SAVEPOINT v3_persist')
+                            if len(tree.get('retiredUsageNodes', ())) >= 128:
+                                from .cold_display import execution_reference
+                                reference = execution_reference(db, tree)
+                        except BaseException:
+                            db.execute('ROLLBACK TO SAVEPOINT v3_persist')
+                            db.execute('RELEASE SAVEPOINT v3_persist')
+                            raise
+                    elif execution_store.has_any_rows(db):
+                        execution_store.delete_session(db, session['id'])
+                elif db is not None and len(tree.get('retiredUsageNodes', ())) >= 128:
                     from .cold_display import execution_reference
                     reference = execution_reference(db, tree)
             if reference is not None:

@@ -20,6 +20,7 @@ from test_native_activity import fixture
 async def test_changed_native_revision_keeps_only_noop_activity_cold(tmp_path, monkeypatch, activity_kind):
     monkeypatch.setenv('AMPLIFIER_HOME', str(tmp_path / 'native'))
     monkeypatch.setenv('AMPLIFIER_WEB_HOME', str(tmp_path / 'app'))
+    monkeypatch.setenv('AMPLIFIER_EXECUTION_STORE', 'json')
     root, capture, native = fixture(tmp_path, monkeypatch)
     store = SessionStore(root.parent, shared=True)
     prefix, _ = store.load('native-root')

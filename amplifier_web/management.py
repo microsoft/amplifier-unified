@@ -849,14 +849,23 @@ class Management:
         from .configuration_recovery import terminal_no_effect
         operation = record['id']
         task = self.pending_config_tasks.get(session['id'])
+        from .cold_display import MARKER, raw as raw_record
+        from .execution_working_set import has_running_turn
         if (record['state']['phase'] != 'error'
                 or record['state']['effect'] == 'none' and not record['state'].get('recoveryRequired')
                     and not record.get('recoveryNoInputBinding')
                 or session.get('configurationOperationFence') not in {None, operation}
                 or self.lock.locked() or task is not None and not task.done()
-                or not self.configuration_idle({**session, 'pendingConfiguration': {}, 'configurationBusy': False})
-                or any(row.get('phase') in {'pending', 'unknown'} for row in session.get('worktreeHandoffs', []))
-                or any(row.get('phase') == 'running' for row in session.get('execution', {}).get('turns', []))):
+                or has_running_turn(session)
+                or any(row.get('phase') in {'pending', 'unknown'} for row in session.get('worktreeHandoffs', []))):
+            return record
+        probe_session = {
+            **{key: value for key, value in raw_record(session).items() if key != MARKER},
+            'workers': session.get('workers', []),
+            'pendingConfiguration': {},
+            'configurationBusy': False,
+        }
+        if not self.configuration_idle(probe_session):
             return record
         try:
             with self.service.runtime.stopped_boundary(session):
