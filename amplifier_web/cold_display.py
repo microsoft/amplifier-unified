@@ -196,6 +196,11 @@ class ColdRecord(dict):
                     del self._working_execution
                 if key == 'execution' and reference.get('executionProjection') == 3:
                     self._exposed_v3_ref = copy.deepcopy(reference)
+                    if owner is None and type(value) is dict:
+                        from .execution_preparation import build_sqlite_seed
+                        seed = build_sqlite_seed(self, self.db, reference, value)
+                        if seed is not None:
+                            self._exposed_v3_seed = seed
                 dict.__setitem__(self, key, value)
                 # The returned list/dict is mutable. Once handed out it must be
                 # saved from live memory, never from its older frozen reference.
@@ -510,7 +515,7 @@ class ColdDisplay:
                     prev_ref = getattr(row, '_exposed_v3_ref', None)
                     if prev_ref is not None and execution_store.matches_tree(
                             service.db, prev_ref, stored_tree, owner=(sid,)):
-                        ref = copy.deepcopy(prev_ref)
+                        ref = execution_store.current_reference(service.db, prev_ref, owner=(sid,))
                     else:
                         try:
                             ref = execution_store.import_tree(service.db, (sid,), stored_tree)

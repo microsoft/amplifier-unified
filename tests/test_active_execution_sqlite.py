@@ -198,11 +198,18 @@ async def test_borrowed_alias_stays_resident_and_diff_syncs_incrementally_into_s
         mat = execution_store.materialize(app.db, ref, owner=(sid,))
         assert mat['retiredUsageNodes'][3]['usage']['inputTokens'] == 999
 
-        # Once the borrowed alias is released, the next save promotes to cold v3 cleanly.
+        # Once the borrowed alias is released (and chat unselected), idle retirement cools it to cold v3.
         del borrowed
+        row.pop('streaming', None)
+        app._state['selectedSessionId'] = None
+        row['execution']['retiredUsageNodes'][3]['usage']['inputTokens'] = 1000
+        row['execution']['retiredUsageNodes'][3]['usage']['totalTokens'] = 1020
         app._publish_changes(sessions={sid})
+        app.cold_display.recent.clear()
+        assert sid in app.cold_display.retire(force=True)
         assert not dict.__contains__(row, 'execution')
         assert dict.get(row, MARKER)['execution']['executionProjection'] == 3
+        assert execution_store.materialize(app.db, ref, owner=(sid,))['retiredUsageNodes'][3]['usage']['inputTokens'] == 1000
     finally:
         await app.close()
 
@@ -332,5 +339,200 @@ async def test_readonly_hot_callers_never_hydrate_cold_v3_or_drop_working_execut
             assert execution_working_set.has_running_turn(row) is False
             assert execution_working_set.counts(row) == (160, 2)
             assert not dict.__contains__(row, 'execution')
+    finally:
+        await app.close()
+
+
+async def test_idle_retirement_after_inplace_v3_sync_commits_fresh_pending_flags(tmp_path):
+    """Regression (Fable #1): ColdDisplay.retire() must never commit stale _exposed_v3_ref flags."""
+    app = AppService(tmp_path / 'app', workspace=tmp_path)
+    try:
+        # Direction A: stale True (hydrated while running -> completed -> retired -> pendingWork must be False).
+        await app.dispatch('session.create', {'title': 'Stale true guard'})
+        row = app._session()
+        sid = row['id']
+        row['execution'] = stored_execution(_make_tree(sid, node_count=140, retired_count=5, running=True))
+        app._publish_changes(sessions={sid})
+        assert not dict.__contains__(row, 'execution')
+        assert dict.get(row, MARKER)['execution']['pendingWork'] is True
+
+        # Default _session() hydrates row['execution'] and captures _exposed_v3_ref with pendingWork=True.
+        hydrated = app._session(sid)
+        assert dict.__contains__(hydrated, 'execution')
+        # Keep a borrowed alias so the save stays resident and tests ColdDisplay.retire().
+        alias = hydrated['execution']['turns'][-1]
+        alias['phase'] = 'completed'
+        hydrated['execution']['nodes'][-1]['phase'] = 'completed'
+        app._publish_changes(sessions={sid})
+        del alias
+        app._state['selectedSessionId'] = None
+        app.cold_display.recent.clear()
+        assert sid in app.cold_display.retire(force=True)
+        assert not dict.__contains__(hydrated, 'execution')
+
+        saved = next(s for s in state_records.load(app.db)['sessions'] if s['id'] == sid)
+        assert saved[MARKER]['execution']['executionProjection'] == 3
+        assert saved[MARKER]['execution']['pendingWork'] is False
+
+        # Direction B: stale False (hydrated while idle -> gains running turn -> retired -> pendingWork must be True).
+        hydrated2 = app._session(sid)
+        assert dict.__contains__(hydrated2, 'execution')
+        alias2 = hydrated2['execution']['turns'][-1]
+        alias2['phase'] = 'running'
+        app._publish_changes(sessions={sid})
+        del alias2
+        app._state['selectedSessionId'] = None
+        app.cold_display.recent.clear()
+        assert sid in app.cold_display.retire(force=True)
+        assert not dict.__contains__(hydrated2, 'execution')
+
+        saved2 = next(s for s in state_records.load(app.db)['sessions'] if s['id'] == sid)
+        assert saved2[MARKER]['execution']['executionProjection'] == 3
+        assert saved2[MARKER]['execution']['pendingWork'] is True
+    finally:
+        await app.close()
+
+
+async def test_cached_lossless_shortcut_never_drops_newly_added_plan(tmp_path):
+    """Regression (Astra #2): adding execution['plan'] before an unchanged save must not cool away plan."""
+    app = AppService(tmp_path / 'app', workspace=tmp_path)
+    try:
+        await app.dispatch('session.create', {'title': 'Plan guard'})
+        row = app._session()
+        sid = row['id']
+        row['execution'] = stored_execution(_make_tree(sid, node_count=140, retired_count=5))
+        alias = row['execution']['nodes'][0]
+        app._publish_changes(sessions={sid})
+        assert dict.__contains__(row, 'execution')
+
+        # Add display-only plan and release alias; next unchanged save must NOT cool away plan!
+        row['execution']['plan'] = {'items': [{'content': 'Step 1', 'status': 'pending'}]}
+        del alias
+        row['streaming'] = 'touch'
+        app._publish_changes(sessions={sid})
+        assert dict.__contains__(row, 'execution')
+        assert row['execution']['plan'] == {'items': [{'content': 'Step 1', 'status': 'pending'}]}
+    finally:
+        await app.close()
+
+
+async def test_has_running_turn_enforces_detached_generation_fence(tmp_path):
+    """Regression (Astra #3): stale detached ColdRecord raises ValueError on has_running_turn()."""
+    from amplifier_web.cold_display import detached
+
+    app = AppService(tmp_path / 'app', workspace=tmp_path)
+    try:
+        await app.dispatch('session.create', {'title': 'Detached fence'})
+        row = app._session()
+        sid = row['id']
+        row['execution'] = stored_execution(_make_tree(sid, node_count=140, retired_count=5, running=True))
+        app._publish_changes(sessions={sid})
+
+        # Take detached snapshots both without and with _working_execution at generation 1.
+        snap_cold = detached(row)
+        owner = execution_working_set.working(row)
+        snap_working = detached(row)
+
+        # Advance SQLite to generation 2 by completing the running turn.
+        owner.current['turns'][0]['phase'] = 'completed'
+        owner.current['nodes'][0]['phase'] = 'completed'
+        app._publish_changes(sessions={sid})
+
+        with pytest.raises(ValueError):
+            execution_working_set.has_running_turn(snap_cold)
+        with pytest.raises(ValueError):
+            execution_working_set.has_running_turn(snap_working)
+    finally:
+        await app.close()
+
+
+async def test_counts_includes_admitted_display_only_rows_after_commit(tmp_path):
+    """Regression (Astra #4 / Fable): admitted display-only active rows are not undercounted."""
+    app = AppService(tmp_path / 'app', workspace=tmp_path)
+    try:
+        await app.dispatch('session.create', {'title': 'Display count'})
+        row = app._session()
+        sid = row['id']
+        row['execution'] = stored_execution(_make_tree(sid, node_count=140, retired_count=5, running=True))
+        app._publish_changes(sessions={sid})
+
+        owner = execution_working_set.working(row)
+        # Add an active canonicalHistory node (excluded from SQLite durable storage, kept in owner.current/admitted).
+        owner.current['nodes'].append({
+            'id': 'canon-live-1',
+            'kind': 'tool',
+            'sessionId': sid,
+            'rootSessionId': sid,
+            'turnId': 'turn-live',
+            'phase': 'running',
+            'canonicalHistory': True,
+        })
+        app._publish_changes(sessions={sid})
+
+        snap = execution_working_set.readonly(row)
+        assert execution_working_set.counts(row) == (len(snap['nodes']), len(snap['turns']))
+        assert execution_working_set.counts(row) == (141, 2)
+    finally:
+        await app.close()
+
+
+async def test_real_event_log_refresh_and_management_recovery_never_hydrate_cold_v3(tmp_path, monkeypatch):
+    """Regression (Astra #1 / Fable): actual EventLogView.refresh(), _refresh_process(), and Management."""
+    from amplifier_web.management import Management
+
+    app = AppService(tmp_path / 'app', workspace=tmp_path)
+    try:
+        await app.dispatch('session.create', {'title': 'Real callers'})
+        row = app._session()
+        sid = row['id']
+        row['execution'] = stored_execution(_make_tree(sid, node_count=140, retired_count=5, running=True))
+        app._publish_changes(sessions={sid})
+        assert not dict.__contains__(row, 'execution')
+        owner = execution_working_set.working(row)
+        assert owner is not None
+
+        orig_getitem = ColdRecord.__getitem__
+        def forbid_execution_hydrate(self_row, key):
+            if self_row is row and key == 'execution':
+                pytest.fail('Enclosing caller hydrated ColdRecord execution!')
+            return orig_getitem(self_row, key)
+
+        mgr = app.management if app.management is not None else Management(app)
+        with monkeypatch.context() as patch:
+            patch.setattr(ColdRecord, '__getitem__', forbid_execution_hydrate)
+            # 1. Real EventLogView.refresh() (explicit and passive).
+            await app.event_log_view.refresh(sid)
+            assert not dict.__contains__(row, 'execution')
+            assert getattr(row, '_working_execution', None) is owner
+
+            # 2. Real Management.settle_interrupted_configuration() with an error record.
+            rec = {'id': 'op-1', 'state': {'phase': 'error', 'effect': 'unknown', 'recoveryRequired': True}}
+            mgr.settle_interrupted_configuration(row, rec)
+            assert not dict.__contains__(row, 'execution')
+            assert getattr(row, '_working_execution', None) is owner
+
+            # 3. Real passive process-refresh admission path if available.
+            app.event_log_view.start()
+            await app.event_log_view.refresh(sid, passive=True)
+            assert not dict.__contains__(row, 'execution')
+            assert getattr(row, '_working_execution', None) is owner
+    finally:
+        await app.close()
+
+
+async def test_embedded_resource_pointer_falls_back_cleanly_without_v3_rows(tmp_path):
+    """An embedded $resource dict inside an execution node must roll back SAVEPOINT and fall back."""
+    app = AppService(tmp_path / 'app', workspace=tmp_path)
+    try:
+        await app.dispatch('session.create', {'title': 'Embedded ptr fallback'})
+        row = app._session()
+        sid = row['id']
+        tree = stored_execution(_make_tree(sid, node_count=10, retired_count=130))
+        tree['nodes'][0] = {'id': 'legacy-node', 'kind': 'tool', 'turnId': 'turn-old', 'phase': 'completed', 'blob': {'$resource': 'deadbeef'}}
+        row['execution'] = tree
+        app._publish_changes(sessions={sid})
+        saved = next(s for s in state_records.load(app.db)['sessions'] if s['id'] == sid)
+        assert saved[MARKER]['execution']['executionProjection'] == 1
+        assert not app.db.execute('SELECT 1 FROM execution_meta WHERE session_id=?', (sid,)).fetchone()
     finally:
         await app.close()

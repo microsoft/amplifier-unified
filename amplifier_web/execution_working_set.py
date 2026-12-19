@@ -480,10 +480,11 @@ def counts(session) -> tuple[int, int]:
             deltas = []
             for kind, base in (('nodes', base_nodes), ('turns', base_turns)):
                 current_ids = {records.key(kind, row) for row in owner.current[kind]}
-                # Count rows newly added (not in admitted and not in SQLite) minus rows
+                # Count every resident row absent from SQLite (including admitted
+                # display-only rows like active canonicalHistory nodes) minus rows
                 # admitted from SQLite that were removed from owner.current.
                 added = sum(
-                    1 for identity in current_ids - owner.admitted[kind]
+                    1 for identity in current_ids
                     if records.read_entry(owner.db, owner.reference, kind, identity, owner=owner.owner) is None
                 )
                 removed = sum(
@@ -514,9 +515,24 @@ def has_running_turn(session) -> bool:
         tree = dict.get(session, 'execution') or {}
         return any(turn.get('phase') == 'running' for turn in tree.get('turns', ()))
     owner = getattr(session, '_working_execution', None)
+    reference = owner.reference if owner is not None else dict.get(session, MARKER, {}).get('execution')
+    expected_gen = (
+        owner._expected_generation
+        if owner is not None
+        else getattr(session, '_sqlite_generation', None)
+    )
+    if reference and reference.get('executionProjection') == 3 and expected_gen is not None:
+        from . import execution_store
+        # Enforce the detached generation fence before any v3 shortcut so stale
+        # detached snapshots fail closed consistently with readonly() and counts().
+        execution_store.current_reference(
+            owner.db if owner is not None else session.db,
+            reference,
+            owner=owner.owner if owner is not None else _owner(session),
+            expected_generation=expected_gen,
+        )
     if owner is not None:
         return any(turn.get('phase') == 'running' for turn in owner.current.get('turns', ()))
-    reference = dict.get(session, MARKER, {}).get('execution')
     if not reference:
         return False
     if reference.get('pendingWork') is False:
@@ -524,7 +540,7 @@ def has_running_turn(session) -> bool:
     if reference.get('executionProjection') in KEYED_PROJECTIONS:
         active = records.read_active(session.db, reference, owner=_owner(session))
         return any(turn.get('phase') == 'running' for turn in active.get('turns', ()))
-    tree = _stored(session.db, reference, expected_generation=getattr(session, '_sqlite_generation', None))
+    tree = _stored(session.db, reference, expected_generation=expected_gen)
     return any(turn.get('phase') == 'running' for turn in tree.get('turns', ()))
 
 

@@ -898,7 +898,7 @@ class EventLogView:
     def _process_refresh_task(self, identity):
         if self.service.closed:
             return None
-        identity = self.service._session(identity)['id']
+        identity = self.service._session(identity, hydrate=False)['id']
         if self._retry_at.get(identity, 0) > time.monotonic():
             return None
         task = self._process_tasks.get(identity)
@@ -1321,7 +1321,7 @@ class EventLogView:
             task = self._process_refresh_task(identity)
             return await asyncio.shield(task) if task is not None else None
         async with self.lock:
-            session = self.service._session(identity)
+            session = self.service._session(identity, hydrate=False)
             identity = session['id']
             cached = self.projected.get(identity)
             clean = self._clean_inputs.get(identity) if passive else None
@@ -1338,7 +1338,7 @@ class EventLogView:
             before = await asyncio.to_thread(stamps)
             # A writer or admission can run while stat waits. Re-resolve the
             # owner and verify the same receipt after that boundary.
-            session = self.service._session(identity)
+            session = self.service._session(identity, hydrate=False)
             # Compare detached inputs before copying or rebuilding the model
             # tree. External appends/replacements and live metadata still win.
             root = session.get('nativeIdentity') or session.get('runtimeSessionId') or session['id']
@@ -1375,7 +1375,7 @@ class EventLogView:
             if self.service.closed:
                 return
             async with self.service.lock:
-                session = self.service._session(identity)
+                session = self.service._session(identity, hydrate=False)
                 if self.projection_input(session) != previous:
                     count(self.service, 'events.projection.superseded')
                     return  # A newer live update won; retry from it next tick.
@@ -1477,13 +1477,13 @@ class EventLogView:
         path, including its unpublished-alias comparison under the service lock.
         """
         from .history_read_model import input_digest, materialize_result, source_stamp, tuple_tree
-        session = self.service._session(identity)
+        session = self.service._session(identity, hydrate=False)
         identity = session['id']
         if identity not in self.projected and identity not in self._refused:
             async with self.service.lock:
                 if self.service.closed:
                     return
-                session = self.service._session(identity)
+                session = self.service._session(identity, hydrate=False)
                 if self._set_work_status(session, 'loading'):
                     self._notify_work(identity)
         owner = session
@@ -1495,7 +1495,7 @@ class EventLogView:
             refused = self._refused.get(identity)
             paths = tuple(row[0] for row in refused['revisions']) if refused and refused['revisions'] is not None else self.read_paths.get(identity, ())
             before = await asyncio.to_thread(lambda: tuple((str(path), source_stamp(path)) for path in paths))
-            session = self.service._session(identity)
+            session = self.service._session(identity, hydrate=False)
             if session is not owner or fence[0]:
                 count(self.service, 'events.projection.superseded')
                 return
@@ -1515,15 +1515,18 @@ class EventLogView:
             self._clean_inputs.pop(identity, None)
             if not same_refusal:
                 async with self.service.lock:
-                    if fence[0] or self.service.closed or self.service._session(identity) is not owner:
+                    if fence[0] or self.service.closed or self.service._session(identity, hydrate=False) is not owner:
                         return
                     if self._set_work_status(owner, 'loading'):
                         self._notify_work(identity)
+            # Build projection_input on the main thread so cold SQLite-backed execution
+            # reads respect SQLite thread affinity; offload deepcopy + digest off-thread.
+            raw_inputs = self.projection_input(owner)
             def prepare():
-                value = copy.deepcopy(self.projection_input(owner))
+                value = copy.deepcopy(raw_inputs)
                 return value, input_digest(value)
             inputs, digest = await asyncio.to_thread(prepare)
-            if fence[0] or self.service._session(identity) is not owner:
+            if fence[0] or self.service._session(identity, hydrate=False) is not owner:
                 count(self.service, 'events.projection.superseded')
                 return
             if same_refusal and refused['digest'] == digest:
@@ -1536,7 +1539,7 @@ class EventLogView:
                 # its actual inputs. Restore coverage once after exact validation;
                 # the quiet weak-receipt path above makes no publication.
                 async with self.service.lock:
-                    if fence[0] or self.service.closed or self.service._session(identity) is not owner:
+                    if fence[0] or self.service.closed or self.service._session(identity, hydrate=False) is not owner:
                         return
                     if owner.get('workProjection', {}).get('current') is not True:
                         self._accept_work(owner, before)
@@ -1545,7 +1548,7 @@ class EventLogView:
                 count(self.service, 'events.projection.reused')
                 return
             result = await self.projector.project(inputs, key=identity)
-            if self.service.closed or fence[0] or self.service._session(identity) is not owner:
+            if self.service.closed or fence[0] or self.service._session(identity, hydrate=False) is not owner:
                 count(self.service, 'events.projection.superseded')
                 return
             if result.get('status') != 'complete':
@@ -1572,7 +1575,7 @@ class EventLogView:
                             return
                         refused_revisions = candidate
                 async with self.service.lock:
-                    if fence[0] or self.service.closed or self.service._session(identity) is not owner:
+                    if fence[0] or self.service.closed or self.service._session(identity, hydrate=False) is not owner:
                         return
                     if self._set_work_status(owner, 'unavailable' if deterministic else 'retrying', reason):
                         self._notify_work(identity)
@@ -1589,17 +1592,23 @@ class EventLogView:
                     self._retry_at.popitem(last=False)
                 return  # Keep selection and its last readable Work; the interest loop retries.
             revisions = tuple((path, tuple_tree(stamp)) for path, stamp in result['revisions'])
+            # Read any cold SQLite-backed execution on the main thread (connection thread
+            # affinity) without hydrating ColdRecord['execution'], then validate off-thread.
+            from .execution_working_set import readonly as readonly_execution
+            current_inputs = self.projection_input(owner)
+            current_execution = readonly_execution(owner)
+            owner_snapshot = {'execution': current_execution}
             def validate():
-                if input_digest(self.projection_input(owner)) != digest:
+                if input_digest(current_inputs) != digest:
                     return False, None, False
                 if any(source_stamp(path) != stamp for path, stamp in revisions):
                     return False, None, False
-                tree = materialize_result(owner, result)
-                return True, tree, tree is not None and owner.get('execution') != tree
+                tree = materialize_result(owner_snapshot, result)
+                return True, tree, tree is not None and current_execution != tree
             valid, tree, changed = await asyncio.to_thread(validate)
             async with self.service.lock:
                 if (not valid or fence[0] or self.service.closed
-                        or self.service._session(identity) is not owner):
+                        or self.service._session(identity, hydrate=False) is not owner):
                     count(self.service, 'events.projection.superseded')
                     return
                 if changed:

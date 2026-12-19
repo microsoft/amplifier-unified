@@ -273,6 +273,20 @@ def verify_live_reference(db, reference, *, owner=None, expected_generation: int
         return None
 
 
+def current_reference(db, reference, *, owner=None, expected_generation: int | None = None) -> dict:
+    """Return a fresh v3 cold reference with live summary flags read from ``execution_meta``."""
+    budget = ReadBudget(expected_generation=expected_generation) if expected_generation is not None else None
+    sid, header = _verify_header(db, reference, owner=owner, budget=budget)
+    return _make_reference(
+        sid,
+        int(header[0]),
+        bool(header[8]),
+        bool(header[9]),
+        bool(header[10]),
+        bool(header[11]),
+    )
+
+
 def row_counts(db, reference, *, owner=None, expected_generation: int | None = None) -> tuple[int, int]:
     """Return ``(nodes_count, turns_count)`` from ``execution_meta`` in O(1) without reading rows."""
     budget = ReadBudget(expected_generation=expected_generation) if expected_generation is not None else None
