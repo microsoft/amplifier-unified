@@ -6057,8 +6057,8 @@ class AppService:
                     session['_lastPromptUsage'] = {'startedAt': started}
                     session['lastRequestContext'] = context_limit_summary(payload)
                     session.pop('nextMessageImpact', None)
-        if (payload.get('incompleteHistoryDispatched') is True and payload.get('kind') == 'llm'
-                and payload.get('phase') == 'running' and not payload.get('purpose')
+        if (payload.get('kind') == 'llm' and payload.get('phase') == 'running'
+                and not payload.get('purpose') and payload.get('lifecycle') != 'background'
                 and payload.get('sessionId') == payload.get('rootSessionId') == session['id']):
             from .execution import turns_for_inputs
             active = session.get('collaborationGeneration') or {}
@@ -6068,11 +6068,14 @@ class AppService:
                     and not active.get('terminal')
                     and active.get('interruptionRevision') == session.get('interruptionRevision', 0)
                     and session.get('status') not in {'stopping', 'stopped'}
-                    and session.get('contextDegradation') != {'turnId': turn_id}
                     and any(turn['id'] == turn_id and turn.get('runtimeOwnerId') == owner
                             and turn.get('generationId') == generation
                             for turn in turns_for_inputs(session, {turn_id}))):
-                session['contextDegradation'] = {'turnId': turn_id}
+                if payload.get('incompleteHistoryDispatched') is True:
+                    if session.get('contextDegradation') != {'turnId': turn_id}:
+                        session['contextDegradation'] = {'turnId': turn_id}
+                elif (session.get('contextDegradation') or {}).get('turnId') == turn_id:
+                    session.pop('contextDegradation', None)
         if getattr(self, 'status_emitter', None):
             self.status_emitter.execution(session, payload)
         # Call failures remain on the operation that failed. Only terminal

@@ -4004,3 +4004,66 @@ async def test_live_plan_default_boundary_retains_native_checkpoint_across_reloa
         'restored_fitted': fitted['final_attempt']['budget_decision']['estimated_input_tokens'],
         'second_fitted': second_view['final_attempt']['budget_decision']['estimated_input_tokens'],
         'covered_messages': [first['summary']['throughMessage'], second['summary']['throughMessage']]}))
+
+
+def test_context_degradation_clears_when_same_turn_dispatches_clean_foreground_call():
+    """A subsequent clean foreground LLM dispatch on the same active turn clears
+    contextDegradation, while background/purpose/child/other-turn calls leave it intact.
+    """
+    from types import SimpleNamespace
+    from contextlib import nullcontext
+    from amplifier_web.service import AppService
+
+    svc = AppService.__new__(AppService)
+    svc.runtime = SimpleNamespace(workers={})
+    svc.performance_diagnostics = SimpleNamespace(measure=lambda *a, **kw: nullcontext())
+    svc.state = {'configurationRevision': 1}
+    svc.status_emitter = None
+
+    session = {
+        'id': 'root-1',
+        'status': 'working',
+        'interruptionRevision': 0,
+        'collaborationGeneration': {
+            'id': 'gen-1',
+            'terminal': False,
+            'interruptionRevision': 0,
+        },
+        'execution': {
+            'nodes': [],
+            'turns': [{
+                'id': 'turn-1',
+                'runtimeOwnerId': 'owner-1',
+                'generationId': 'gen-1',
+                'nodes': [],
+                'calls': [],
+            }],
+        },
+    }
+
+    base_payload = {
+        'kind': 'llm',
+        'phase': 'running',
+        'sessionId': 'root-1',
+        'rootSessionId': 'root-1',
+        'admissionInputId': 'turn-1',
+        'runtimeOwnerId': 'owner-1',
+        'generationId': 'gen-1',
+    }
+
+    # 1. Degraded foreground dispatch sets contextDegradation.
+    svc._ingest_runtime_execution(session, {**base_payload, 'id': 'call-1', 'incompleteHistoryDispatched': True})
+    assert session.get('contextDegradation') == {'turnId': 'turn-1'}
+
+    # 2. Purpose, background, and child calls must NOT clear contextDegradation.
+    svc._ingest_runtime_execution(session, {**base_payload, 'id': 'call-bg', 'lifecycle': 'background'})
+    assert session.get('contextDegradation') == {'turnId': 'turn-1'}
+    svc._ingest_runtime_execution(session, {**base_payload, 'id': 'call-comp', 'purpose': 'context-compaction'})
+    assert session.get('contextDegradation') == {'turnId': 'turn-1'}
+    svc._ingest_runtime_execution(session, {**base_payload, 'id': 'call-child', 'sessionId': 'child-1'})
+    assert session.get('contextDegradation') == {'turnId': 'turn-1'}
+
+    # 3. Clean foreground root dispatch on the same active turn clears contextDegradation.
+    svc._ingest_runtime_execution(session, {**base_payload, 'id': 'call-2'})
+    assert 'contextDegradation' not in session
+
