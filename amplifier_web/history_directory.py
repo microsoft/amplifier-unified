@@ -515,7 +515,9 @@ class HistoryDirectory:
                 row = json.loads(raw)
                 confirmed = (row.get('nativeNameRevision', 0), row.get('nativeNamePolicyRevision', 0), row.get('title')) in (naming_proofs or {}).get((native['nativeProject'], native['nativeIdentity']), ())
                 name_current = confirmed or native.get('nameRevision', 0) >= row.get('nativeNameRevision', 0)
-                policy_current = confirmed or name_current and native.get('namePolicyRevision', 0) >= row.get('nativeNamePolicyRevision', 0)
+                nameless_manual = (not native.get('name') and native.get('namePolicyRevision', 0) == 0
+                                   and row.get('titleSource') == 'manual' and not row.get('historyManaged'))
+                policy_current = not nameless_manual and (confirmed or name_current and native.get('namePolicyRevision', 0) >= row.get('nativeNamePolicyRevision', 0))
                 row.update(nativeProject=native['nativeProject'], nativeIdentity=native['nativeIdentity'],
                            nativeAvailable=True, workspaceId=native.get('workspaceId'))
                 if name_current:

@@ -827,3 +827,94 @@ async def test_explicit_auto_reenable_and_placeholder_titles_keep_auto_naming(tm
         assert explicit['title'] == 'Auto Updated Title'
     finally:
         await app.close()
+
+
+async def test_explicit_title_survives_server_restart_before_naming_event(tmp_path):
+    title = 'Archival Toolbox — Troubleshooting and Code Review'
+    app = AppService(tmp_path, workspace=tmp_path)
+    try:
+        await app.dispatch('session.create', {'title': title})
+        session = app._session()
+        directory = _write_nameless_native_checkpoint(app, session)
+
+        # Worker commits a generated name, and the server restarts BEFORE session.naming arrives.
+        generated, changed = accept_generated(
+            directory,
+            {'name': 'Repairing Archival Toolbox', 'name_revision': 0, 'name_policy_revision': 0},
+        )
+        assert changed and generated['name'] == 'Repairing Archival Toolbox'
+    finally:
+        await app.close()
+
+    restarted = AppService(tmp_path, workspace=tmp_path)
+    try:
+        restored = restarted._session()
+        assert restored['title'] == title
+        assert restored['autoName'] is False
+        meta = read(directory_for(restarted.data_dir, restored))
+        assert meta.get('name') == title
+        assert meta.get('name_source') == 'manual'
+        assert meta.get('name_auto') is False
+    finally:
+        await restarted.close()
+
+
+async def test_explicit_title_survives_native_catalog_refresh_after_nameless_checkpoint(tmp_path):
+    from amplifier_web.naming import persist
+
+    title = 'Archival Toolbox — Troubleshooting and Code Review'
+    app = AppService(tmp_path, workspace=tmp_path)
+    try:
+        await app.dispatch('session.create', {'title': title})
+        session = app._session()
+        directory = _write_nameless_native_checkpoint(app, session)
+
+        # Background native catalog refresh sees the nameless native record and must NOT flip autoName=True.
+        await app.history.refresh()
+        assert session['autoName'] is False
+        assert session['titleSource'] == 'manual'
+
+        persist(app.data_dir, session)
+        meta = read(directory)
+        assert meta.get('name') == title
+        assert meta.get('name_source') == 'manual'
+        assert not automatic_metadata(meta)
+
+        _, changed = accept_generated(
+            directory,
+            {
+                'name': 'Repairing Archival Toolbox',
+                'name_revision': meta.get('name_revision', 0),
+                'name_policy_revision': meta.get('name_policy_revision', 0),
+            },
+        )
+        assert not changed
+    finally:
+        await app.close()
+
+
+async def test_reassert_manual_never_overwrites_unclassified_legacy_native_name(tmp_path):
+    from amplifier_web.naming import persist, reassert_manual
+
+    title = 'Archival Toolbox — Troubleshooting and Code Review'
+    app = AppService(tmp_path, workspace=tmp_path)
+    try:
+        await app.dispatch('session.create', {'title': title})
+        session = app._session()
+        directory = _write_nameless_native_checkpoint(app, session)
+        (directory / 'metadata.json').write_text(
+            json.dumps({'session_id': session['id'], 'name': 'Legacy CLI title'}),
+            encoding='utf-8',
+        )
+        before = read(directory)
+
+        assert reassert_manual(app.data_dir, session) is False
+        after = read(directory)
+        assert after.get('name') == 'Legacy CLI title'
+        assert after.get('name_revision') == before.get('name_revision')
+        assert after.get('name_policy_revision') == before.get('name_policy_revision')
+
+        persist(app.data_dir, session)
+        assert session['title'] == 'Legacy CLI title'
+    finally:
+        await app.close()

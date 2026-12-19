@@ -293,8 +293,8 @@ def reassert_manual(home, session):
         return False
     with metadata_lock(store.history.session_dir):
         current = store.read()
-        if current.get('name_source') == 'manual':
-            return False  # A concurrent CLI/manual rename wins; caller refreshes from native metadata.
+        if current.get('name_source') == 'manual' or (current.get('name') and not current.get('name_source')):
+            return False  # A concurrent CLI/manual or unclassified legacy name wins; caller refreshes from native metadata.
         revision = current.get('name_revision', 0)
         revision = revision if type(revision) is int and revision >= 0 else 0
         policy_revision = current.get('name_policy_revision', 0)

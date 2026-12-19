@@ -797,7 +797,9 @@ class AutomaticHistory:
                                     previous['navigationActivityAt'] = recent
                             confirmed_name = (previous.get('nativeNameRevision', 0), previous.get('nativeNamePolicyRevision', 0), previous.get('title')) in naming_proofs.get((row['nativeProject'], row['nativeIdentity']), ())
                             name_current = confirmed_name or row.get('nameRevision', 0) >= previous.get('nativeNameRevision', 0)
-                            policy_current = confirmed_name or name_current and row.get('namePolicyRevision', 0) >= previous.get('nativeNamePolicyRevision', 0)
+                            nameless_manual = (not row.get('name') and row.get('namePolicyRevision', 0) == 0
+                                               and previous.get('titleSource') == 'manual' and not previous.get('historyManaged'))
+                            policy_current = not nameless_manual and (confirmed_name or name_current and row.get('namePolicyRevision', 0) >= previous.get('nativeNamePolicyRevision', 0))
                             for key_name, value in {'nativeProject': row['nativeProject'], 'nativeIdentity': row['nativeIdentity'],
                                                     **({'nativeNameSource': row.get('nameSource'), 'nativeNameRevision': row.get('nameRevision', 0)} if name_current else {}),
                                                     **({'autoName': row.get('autoName', row.get('nameSource') != 'manual'), 'nativeNamePolicyRevision': row.get('namePolicyRevision', 0)} if policy_current else {}),
