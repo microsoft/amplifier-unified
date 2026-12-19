@@ -65,10 +65,117 @@ class SqliteExecutionEntry:
     reference: dict
     generation: int
     lossless: bool = False
+    promotable: bool = False
     tree_keys: frozenset[str] = frozenset()
     exclusive_failed_tree_id: int | None = None
     chunk_state: _SqliteChunkState | None = None
     charge: int = 256
+
+
+def _is_promotable_live_tree(tree: dict, value: dict) -> bool:
+    """True when promoting an exclusively-owned plain tree into SQLite v3 + WorkingExecution
+    preserves every active row and every non-liveObservation row losslessly.
+
+    Standard chats grown via ``execution.ingest()`` differ from ``stored_execution(tree)``
+    ONLY because:
+      1. ``accounting_projection()`` materializes ``retiredUsageNodes`` receipts for
+         ``liveObservation`` llm/worker rows, and
+      2. ``_observed_work()`` strips disposable display fields (``aggregateUsage``,
+         ``input``, ``output``, summaries) from ``liveObservation`` placements.
+    Active rows are kept verbatim in ``WorkingExecution.current`` on promotion, matching
+    ``WorkingExecution.committed()`` on restarted chats.
+    """
+    from . import execution_records as records
+
+    raw_nodes = tree.get('nodes', ())
+    stored_nodes = value.get('nodes', ())
+    raw_turns = tree.get('turns', ())
+    stored_turns = value.get('turns', ())
+    if (
+        type(raw_nodes) is not list
+        or type(stored_nodes) is not list
+        or type(raw_turns) is not list
+        or type(stored_turns) is not list
+        or len(raw_nodes) != len(stored_nodes)
+        or len(raw_turns) != len(stored_turns)
+    ):
+        return False
+    for key, item in tree.items():
+        if key in {'nodes', 'turns', 'retiredUsageNodes', 'plan'}:
+            continue
+        if key not in value or value[key] != item:
+            return False
+    for key in value:
+        if key in {'nodes', 'turns', 'retiredUsageNodes', 'plan'}:
+            continue
+        if key not in tree:
+            return False
+    seen_turns: set[str] = set()
+    for raw_turn, stored_turn in zip(raw_turns, stored_turns):
+        if raw_turn != stored_turn:
+            return False
+        if raw_turn.get('canonicalHistory') or raw_turn.get('nativeHistory'):
+            return False
+        try:
+            tkey = records.key('turns', raw_turn)
+        except (ValueError, AttributeError):
+            return False
+        if tkey in seen_turns:
+            return False
+        seen_turns.add(tkey)
+    seen_nodes: set[str] = set()
+    for raw_node, stored_node in zip(raw_nodes, stored_nodes):
+        if not isinstance(raw_node, dict):
+            return False
+        if raw_node.get('canonicalHistory') or raw_node.get('nativeHistory'):
+            return False
+        try:
+            nkey = records.key('nodes', raw_node)
+            skey = records.key('nodes', stored_node)
+        except (ValueError, AttributeError):
+            return False
+        if nkey != skey or nkey in seen_nodes:
+            return False
+        seen_nodes.add(nkey)
+        if raw_node != stored_node and raw_node.get('liveObservation') is not True:
+            return False
+    # Stored retiredUsageNodes must have unique valid keys and preserve every prior
+    # retired row unchanged unless superseded by a liveObservation llm/worker node.
+    stored_retired = value.get('retiredUsageNodes', ())
+    if type(stored_retired) is not list:
+        return False
+    stored_retired_by_key: dict[str, dict] = {}
+    for row in stored_retired:
+        try:
+            rkey = records.key('retiredUsageNodes', row)
+        except (ValueError, AttributeError):
+            return False
+        if rkey in stored_retired_by_key:
+            return False
+        stored_retired_by_key[rkey] = row
+    if 'retiredUsageNodes' in tree:
+        raw_retired = tree['retiredUsageNodes']
+        if type(raw_retired) is not list:
+            return False
+        live_accounting_keys: set[str] = set()
+        for raw_node in raw_nodes:
+            if raw_node.get('liveObservation') is True and raw_node.get('kind') in {'llm', 'worker'}:
+                try:
+                    live_accounting_keys.add(records.key('retiredUsageNodes', raw_node))
+                except (ValueError, AttributeError):
+                    return False
+        seen_raw_retired: set[str] = set()
+        for row in raw_retired:
+            try:
+                rkey = records.key('retiredUsageNodes', row)
+            except (ValueError, AttributeError):
+                return False
+            if rkey in seen_raw_retired or rkey not in stored_retired_by_key:
+                return False
+            seen_raw_retired.add(rkey)
+            if rkey not in live_accounting_keys and row != stored_retired_by_key[rkey]:
+                return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -922,7 +1029,7 @@ class ExecutionPreparation:
             # Revalidate cooling eligibility against live tree keys (e.g. a newly added
             # `plan` is excluded from `digest` and must never be dropped by cooling).
             can_cool = (
-                prev_sqlite.lossless
+                (prev_sqlite.lossless or prev_sqlite.promotable)
                 and is_plain
                 and 'plan' not in tree
                 and frozenset(tree.keys()) == prev_sqlite.tree_keys
@@ -952,11 +1059,12 @@ class ExecutionPreparation:
 
         if incremental is not None:
             reference, generation, chunk_state, lossless = incremental
+            promotable = lossless
             db.execute('RELEASE SAVEPOINT v3_persist')
         else:
             if value is None:
                 value = stored_execution(tree)
-            lossless = (
+            base_eligible = (
                 is_plain
                 and isinstance(session, ColdRecord)
                 and not session.get('historyManaged')
@@ -967,8 +1075,9 @@ class ExecutionPreparation:
                     isinstance(row, dict) and (row.get('canonicalHistory') or row.get('nativeHistory'))
                     for row in tree.get('nodes', ())
                 )
-                and tree == value
             )
+            lossless = bool(base_eligible and tree == value)
+            promotable = lossless or bool(base_eligible and _is_promotable_live_tree(tree, value))
             try:
                 reference = execution_store.sync_tree(db, (identity,), value, existing_ref=existing_v3)
                 generation = execution_store.current_generation(db, reference, owner=(identity,))
@@ -996,11 +1105,12 @@ class ExecutionPreparation:
                 reference=copy.deepcopy(reference),
                 generation=generation,
                 lossless=lossless,
+                promotable=promotable,
                 tree_keys=tree_keys,
                 exclusive_failed_tree_id=prev_failed_id,
                 chunk_state=chunk_state,
             )
-            can_cool = lossless and is_plain and 'plan' not in tree
+            can_cool = (lossless or promotable) and is_plain and 'plan' not in tree
             should_promote = can_cool and prev_failed_id is None
             pending[identity] = PendingSqliteExecution(
                 entry, id(tree), can_cool=can_cool, should_promote=should_promote, reused=False,
@@ -1154,16 +1264,40 @@ class ExecutionPreparation:
                         entry.should_promote
                         and entry.can_cool
                         and isinstance(owner, ColdRecord)
+                        and getattr(owner, '_working_execution', None) is None
                         and id(dict.get(owner, 'execution')) == entry.raw_tree_id
                     )
                     if can_promote and exclusively_owned(owner, 'execution'):
-                        # Promote exclusively owned lossless executions to cold v3 so
-                        # subsequent turns attach WorkingExecution and write O(changed rows).
+                        # Promote exclusively owned executions to cold v3 so
+                        # subsequent turns use WorkingExecution + UsagePrefix
+                        # and write O(changed rows). Preserve full live fields
+                        # for any currently-active rows in WorkingExecution.current.
+                        raw_tree = dict.get(owner, 'execution')
+                        active_current = None
+                        if isinstance(raw_tree, dict) and not sqlite_entry.lossless:
+                            from . import execution_records as records
+                            active_nodes = [
+                                row for row in raw_tree.get('nodes', ()) if records.is_active(row)
+                            ]
+                            active_turns = [
+                                row for row in raw_tree.get('turns', ()) if records.is_active(row)
+                            ]
+                            if active_nodes or active_turns:
+                                active_current = {
+                                    **{k: v for k, v in raw_tree.items() if k not in records.COLLECTIONS and k != 'plan'},
+                                    'nodes': active_nodes,
+                                    'turns': active_turns,
+                                }
                         dict.setdefault(owner, MARKER, {})['execution'] = copy.deepcopy(sqlite_entry.reference)
                         dict.pop(owner, 'execution', None)
                         for attr in ('_exposed_v3_ref', '_exposed_v3_seed', '_sqlite_generation'):
                             if hasattr(owner, attr):
                                 delattr(owner, attr)
+                        if active_current is not None:
+                            from .execution_working_set import WorkingExecution
+                            owner._working_execution = WorkingExecution.from_promoted(
+                                owner, sqlite_entry.reference, active_current,
+                            )
                     else:
                         if can_promote:
                             sqlite_entry = replace(sqlite_entry, exclusive_failed_tree_id=entry.raw_tree_id)

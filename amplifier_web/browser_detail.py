@@ -357,6 +357,14 @@ def project(session, *, resolver=None, message_overlay=None, work_overlay=None):
                 session['workers'] = load_cold(status_source.db, wref)
         session['messages'] = (message_overlay or {}).get('messages', resident.get('messages', [])[-100:])
         session['execution'] = {'nodes': [], 'turns': []}
+    else:
+        from .cold_display import ColdRecord, MARKER, detached
+        if isinstance(session, ColdRecord):
+            # Read through a detached wrapper so browser projection never hydrates
+            # live ColdRecord payloads or discards an active WorkingExecution.
+            session = detached(session)
+            if message_overlay is not None:
+                dict.get(session, MARKER, {}).pop('messages', None)
     result={key: value for key, value in session.items()
             if key not in PRIVATE_SESSION_FIELDS}
     from .shared_conversation import public_output

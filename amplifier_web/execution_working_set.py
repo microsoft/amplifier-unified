@@ -69,6 +69,24 @@ class WorkingExecution:
         self.usage_prefix = None
         self._usage_stage = None
 
+    @classmethod
+    def from_promoted(cls, session, reference, active_current):
+        """Attach directly to a freshly promoted cold SQLite v3 execution without losing active live fields."""
+        self = cls.__new__(cls)
+        self.db = session.db
+        self.owner = _owner(session)
+        self.reference = copy.deepcopy(reference)
+        self._legacy_read = None
+        self._expected_generation = getattr(session, '_sqlite_generation', None)
+        self.current = records.read_active(self.db, reference, owner=self.owner)
+        self.current['nodes'] = list(active_current.get('nodes', ()))
+        self.current['turns'] = list(active_current.get('turns', ()))
+        self.admitted = {kind: {records.key(kind, row) for row in self.current[kind]}
+                         for kind in records.COLLECTIONS}
+        self.usage_prefix = None
+        self._usage_stage = None
+        return self
+
     def _stored(self, *, detach=True):
         if self._legacy_read is not None and self._legacy_read[0] == self.reference:
             # Each public read used to receive an independent JSON value.
