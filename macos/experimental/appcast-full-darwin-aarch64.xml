@@ -4,12 +4,41 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>Amplifier</title>
         <item>
-            <title>0.1.35</title>
-            <pubDate>Thu, 17 Dec 2026 19:24:29 +0000</pubDate>
-            <sparkle:version>36</sparkle:version>
-            <sparkle:shortVersionString>0.1.35</sparkle:shortVersionString>
+            <title>0.1.37</title>
+            <pubDate>Sat, 19 Dec 2026 10:54:42 +0000</pubDate>
+            <sparkle:version>38</sparkle:version>
+            <sparkle:shortVersionString>0.1.37</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-            <description sparkle:format="markdown"><![CDATA[# Amplifier for Mac 0.1.35
+            <description sparkle:format="markdown"><![CDATA[# Amplifier for Mac 0.1.37
+
+Adds a floating, non-activating **Approve / Deny** overlay when Amplifier is in
+the background so you can review ordinary tool permission prompts right over
+Safari, TextEdit, or other apps without switching windows. The panel hides
+automatically whenever Amplifier is foregrounded or a desktop control lease is
+active, enforces a short arming delay on appearance and prompt swaps to prevent
+accidental double-clicks, stays excluded from screen captures, and sends
+hash- and scope-fenced responses directly over loopback.
+
+Includes the updated Amplifier host bootstrap with Desktop Copilot visual loop
+guidance, automatic user-takeover platters and mandatory visual re-observation
+gates, and voice-reflex takeover recovery. Your existing chats, settings and
+saved connections stay in place.
+
+# Amplifier for Mac 0.1.36
+
+Adds rich native screen-ink editing and multi-display polish: a translucent
+flat-cap **Marker** highlighter kind matching Amplifier 0.145.10, an upgraded
+Edit Ink toolbar with **Select / Pen / Marker / Eraser** tools and five color
+swatches, active-display cursor targeting with secondary-display Copy (`⌘C`)
+without needing a single-item selection first, higher-contrast callout platters,
+and a stroke-splitting eraser that cleanly removes swept curve segments while
+preserving neighboring items and control-lease click-through safety.
+
+Includes the updated Amplifier 0.145.10 bootstrap with spoken voice pause,
+inline side-task, resume, and cancel/discard continuity. Your existing chats,
+settings and saved connections stay in place.
+
+# Amplifier for Mac 0.1.35
 
 Restores your last-open workspace windows when you reopen Amplifier (including
 the first time you open a window after a start-at-login launch), preserving
@@ -496,10 +525,10 @@ Source and native component qualification are recorded in
 Signed-candidate installation and upgrade qualification must complete before
 this release is published. A development build is not the public installer.
 ]]></description>
-            <enclosure url="https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.35/Amplifier-macOS-thin.zip" length="152493928" type="application/octet-stream" sparkle:edSignature="/7WzkublfE1TwjUOkxzPLRcx726IkXdXyzfDUi0MrJHtgJK4jJdkc1bmfn0IiNo2MH6Y1D/MeONVOWrVIiKhDQ=="></enclosure>
+            <enclosure url="https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.37/Amplifier-macOS-thin.zip" length="152607300" type="application/octet-stream" sparkle:edSignature="96fTIpeQBzQUHfH3zLNd0JQun5HprZZOI8Ux4fL2SKPDrtyWl2HK8aykiVxacGFYh1JSxVA/4+Wh4P+2V7GmDg=="></enclosure>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: UXG2YPXWp6s41bgUsT/s3OtAoNq4ACKlYCxgbiBF0ZU+oJI9h8eVzEazr949DcJ6Qey8VidxHS+W6uTxsIhMAA==
-length: 25752
+edSignature: epYTKy/dJH+xCyrmmxPzQeYTeOww0Wvg0PffFsXhvmS64VoZ/Gl8zkvv/YMHLb4lAA8CvZ0UT1/EneoVO9VADg==
+length: 27339
 -->

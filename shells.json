@@ -3,31 +3,31 @@
     "experimental": {
       "darwin-aarch64": {
         "installer": {
-          "sha256": "0416e4d94893f75cd474b0877fb2e44ac20a9ac53fcfa2e9f1f4526660b419c1",
-          "size": 155379720,
-          "url": "https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.35/Amplifier-macOS-thin.dmg"
+          "sha256": "24fb1f4bbef54a169b8bf491f8538378e4b55ea8d64a8864706fc7790a9ba05a",
+          "size": 155528862,
+          "url": "https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.37/Amplifier-macOS-thin.dmg"
         },
-        "manifestSha256": "df95fa360cc6d1fd3fb104c06154c4266ff9b9736d6175c9024b860516cd3980",
+        "manifestSha256": "b303db18d56d52f9d45030a3e4d5f8380c1aa76db0697f9e1c785202548b40f5",
         "packageKind": "macos-universal-thin-dmg",
         "preview": false,
         "product": "amplifier-client-macos",
-        "sequence": 6,
-        "source": "7b3ecb678ba6a567ad7bd0d359d3a23555741a61",
-        "version": "0.1.35"
+        "sequence": 7,
+        "source": "e15edcf967196abfd30c78a456a3705dc7646a3c",
+        "version": "0.1.37"
       },
       "darwin-x86_64": {
         "installer": {
-          "sha256": "0416e4d94893f75cd474b0877fb2e44ac20a9ac53fcfa2e9f1f4526660b419c1",
-          "size": 155379720,
-          "url": "https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.35/Amplifier-macOS-thin.dmg"
+          "sha256": "24fb1f4bbef54a169b8bf491f8538378e4b55ea8d64a8864706fc7790a9ba05a",
+          "size": 155528862,
+          "url": "https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.37/Amplifier-macOS-thin.dmg"
         },
-        "manifestSha256": "df95fa360cc6d1fd3fb104c06154c4266ff9b9736d6175c9024b860516cd3980",
+        "manifestSha256": "b303db18d56d52f9d45030a3e4d5f8380c1aa76db0697f9e1c785202548b40f5",
         "packageKind": "macos-universal-thin-dmg",
         "preview": true,
         "product": "amplifier-client-macos",
-        "sequence": 6,
-        "source": "7b3ecb678ba6a567ad7bd0d359d3a23555741a61",
-        "version": "0.1.35"
+        "sequence": 7,
+        "source": "e15edcf967196abfd30c78a456a3705dc7646a3c",
+        "version": "0.1.37"
       },
       "linux-aarch64": {
         "installer": {
