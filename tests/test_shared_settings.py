@@ -281,13 +281,19 @@ def test_update_settings_rotates_three_private_backups_with_fidelity(tmp_path):
     assert read_yaml(bak3)['version'] == 2
 
     # Deduplication: repeated no-op rewrites with bytes identical to .bak.1 must not
-    # shift older distinct backups out of .bak.2 / .bak.3.
+    # shift older distinct backups out of .bak.2 / .bak.3, and must still tighten a
+    # pre-existing looser-mode .bak.1 to 0600 on POSIX.
     target.write_bytes(snapshots[4])
+    if os.name == 'posix':
+        bak1.chmod(0o644)
+        assert bak1.stat().st_mode & 0o777 == 0o644
     update_settings(target, lambda _: {'version': 6, 'bundle': {'active': 'v6'}})
     assert read_yaml(target)['version'] == 6
     assert read_yaml(bak1)['version'] == 4
     assert read_yaml(bak2)['version'] == 3
     assert read_yaml(bak3)['version'] == 2
+    if os.name == 'posix':
+        assert bak1.stat().st_mode & 0o777 == 0o600
 
 
 def test_update_settings_backup_skips_on_mutator_error_and_preserves_older_on_stage_failure(tmp_path, monkeypatch):

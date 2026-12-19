@@ -142,10 +142,18 @@ async def test_start_fresh_removes_settings_backups_and_retains_no_preimages(app
     assert (shared / 'settings.yaml.bak.1').is_file()
     assert (shared / 'settings.yaml.bak.2').is_file()
     assert (shared / 'settings.yaml.bak.3').is_file()
+    orphan_stage = shared / '.settings.yaml.bak.1-orphaned'
+    private(orphan_stage, 'orphaned staging payload\n')
+    manual_backup = shared / 'settings.yaml.bak.manual'
+    private(manual_backup, 'user-maintained backup\n')
 
     shown = await preview(app)
     assert await apply(app, shown) is True
-    assert not list(shared.glob('settings.yaml.bak.*'))
+    for name in ('settings.yaml.bak.1', 'settings.yaml.bak.2', 'settings.yaml.bak.3', '.settings.yaml.bak.1-orphaned'):
+        assert not (shared / name).exists()
+    # User-maintained backups outside Unified's 3 managed slots must be preserved.
+    assert manual_backup.is_file()
+    assert manual_backup.read_text() == 'user-maintained backup\n'
     after = app.management.settings.read(app.data_dir)
     assert 'providers' not in after.get('config', {})
     with tarfile.open(app.data_dir / 'backups' / shown['operationId'] / 'private-state.tar.gz') as archive:

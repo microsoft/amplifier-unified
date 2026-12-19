@@ -148,6 +148,10 @@ def _rotate_settings_backups(path: Path, *, copies: int = _SETTINGS_BACKUP_COPIE
         slots = [path.with_name(f"{path.name}.bak.{index}") for index in range(1, copies + 1)]
         if not all(_is_safe_backup_slot(slot) for slot in slots):
             return
+        if os.name == "posix":
+            for slot in slots:
+                if slot.exists():
+                    os.chmod(slot, 0o600)
         first = slots[0]
         if first.exists() and _read_regular_bytes(first) == raw:
             return
@@ -159,8 +163,6 @@ def _rotate_settings_backups(path: Path, *, copies: int = _SETTINGS_BACKUP_COPIE
                 older = slots[index - 2]
                 newer = slots[index - 1]
                 if older.exists():
-                    if os.name == "posix":
-                        os.chmod(older, 0o600)
                     os.replace(older, newer)
             os.replace(temporary, first)
         finally:

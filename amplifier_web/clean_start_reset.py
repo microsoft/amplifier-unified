@@ -152,12 +152,24 @@ def forget_file(path, root, expected):
             require_parents()  # A moved root cannot be reported as fully reset.
 
 
+_MANAGED_SETTINGS_BACKUPS = frozenset({
+    'settings.yaml.bak.1',
+    'settings.yaml.bak.2',
+    'settings.yaml.bak.3',
+})
+
+
+def _is_managed_settings_backup(name: str) -> bool:
+    """Match only Unified's rotating backup slots and orphaned staging temps."""
+    return name in _MANAGED_SETTINGS_BACKUPS or name.startswith('.settings.yaml.bak.1-')
+
+
 def _forget_windows_settings_backups(root):
     from . import windows_files
     try:
         with windows_files.directory(root, owned_root=root, create=False) as pinned:
             for entry in tuple(root.iterdir()):
-                if not entry.name.startswith('settings.yaml.bak.'):
+                if not _is_managed_settings_backup(entry.name):
                     continue
                 try:
                     info = entry.lstat()
@@ -190,7 +202,7 @@ def _forget_posix_settings_backups(root):
             raise ValueError('Reset needs the unchanged account-owned settings folders.')
         removed = False
         for name in sorted(os.listdir(fd)):
-            if not name.startswith('settings.yaml.bak.'):
+            if not _is_managed_settings_backup(name):
                 continue
             try:
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -207,7 +219,7 @@ def _forget_posix_settings_backups(root):
 
 
 def forget_settings_backups(root):
-    """Remove rotating global settings.yaml.bak.* copies so Start fresh retains no preimages."""
+    """Remove Unified's managed settings.yaml.bak.1..3 copies and staging temps on Start fresh."""
     root = Path(root)
     if not root.is_dir():
         return
