@@ -27,23 +27,52 @@ When setup is needed, Unified integrates Amplifier Reach's existing setup into
 the guided journey for the selected computer. A fresh full native installation
 configures local computer/browser use by default and guides required OS consent;
 denied optional access leaves a usable installation with truthful capabilities.
-Native installers share the selected released component and installation
-owner. They preserve app identity and existing grants; they do not launch competing
-helpers or register a second owner of the same browser extension.
+Without invoking **Link computer** or requesting host Accessibility or Screen
+Recording permissions, Unified may automatically prepare two host-owned local
+targets: (1) a **separate browser** (a host-local headless Amplifier Reach
+browser that shares the host network and loopback, does not touch the person's
+desktop or signed-in tabs, and is never labeled VM-isolated), and (2) a
+**private computer** (**Amplifier's own computer**, an isolated local VM running
+Amplifier Reach over a host-private channel). Private computers use host-enforced
+isolation (blocking host and local networks outside the guest by default) and never
+copy host or provider credentials into the guest; model inference stays caller-side.
+Destructive reset of a private computer requires explicit confirmation, reports a
+clear reset and recovery state, and wipes persistent guest state (informative
+cross-reference only, pending ratification: the companion `execution-environments`
+draft covers broader multi-class execution policy). When a task genuinely requires the person's live
+desktop or signed-in browser, Amplifier presents one concrete action in the
+conversation that launches Amplifier Reach's guided setup for the required OS
+consent steps; work resumes only after observed readiness and renewed target
+validation, never replaying uncertain effects, and declining leaves separate-browser
+and private-computer capabilities intact and truthful. Native installers share
+the selected released component and installation owner. They preserve app
+identity and existing grants; they do not launch competing helpers or register a
+second owner of the same browser extension.
 
-**Settings → Computers** lists connections and their observed readiness. One
+**Settings → Computers** lists personal, linked and persistent private computers
+(such as **Amplifier's own computer**) alongside their observed readiness using
+plain, outcome-oriented labels rather than internal policy or runtime jargon.
+Everyday computer selection does not require a separate buried `Environments`
+settings tree, and per-run disposable clean-rooms remain internal execution
+targets outside the user-facing computer picker. **Amplifier's own computer**
+provides a **Forget this computer** control that requires explicit confirmation,
+reports a clear reset and recovery state (per [Client experience CX8](client-experience.v1.md)),
+and wipes persistent guest state without exposing host or provider credentials. One
 **Link computer** journey verifies the peer, presents monitoring/workspace and
 supported computer/browser access together, and invokes each legitimate grant
 owner. **Manage access** revisits capabilities for that same verified identity.
-The composer selects among those computers. Setup reports the
+The composer selects among those user-facing computers. Setup reports the
 specific unfinished OS step or unavailable session rather than exposing internal
 transports, credentials or test evidence. A setup handoff is authenticated and
 short-lived; bearer credentials never appear in browser URLs, transcript or tool
 arguments. A linked Unified instance is not implicitly a control connection.
 An approved subset remains usable when another capability is unavailable or
 declined. Matching names never merge identities, and linking never copies
-credentials or grants reverse control. Headless linking uses explicit operator
-approval and does not install a display or expose control by default.
+credentials or grants reverse control. Remote or peer headless linking uses
+explicit operator approval and does not install a display or expose control by
+default; local host-owned separate browsers and private computers provisioned by
+this host are exempt from the peer headless-linking ceremony and never relax
+peer-linking or physical-desktop grants.
 
 ## Work, interruption and recovery
 
@@ -121,3 +150,26 @@ their original evidence while the new host recognizes only current features.
   view-only and does not expire solely because fifteen minutes passed.
 - Installed dependency/import and frontend checks prove the retired controller is
   absent. Package smoke uses the published artifacts; source-only success is separate.
+- A fresh consumer install exposes a ready local separate headless browser without
+  requesting OS Accessibility or Screen Recording permissions, without touching the
+  person's desktop or signed-in tabs, and without labeling that host browser
+  VM-isolated.
+- A task assigned to **Amplifier's own computer** operates Amplifier Reach inside
+  an isolated local VM without disturbing the person's mouse, keyboard or open
+  windows and without invoking **Link computer**; per-run disposable clean-rooms
+  do not appear in the user-facing computer picker; **Forget this computer**
+  requires explicit confirmation, shows clear reset/recovery state, and wipes
+  persistent guest state; guest probes confirm host and local networks are blocked
+  outside the guest and zero host or provider credentials are copied into the guest.
+- Escalating to the person's live desktop or signed-in browser starts from one
+  Amplifier action in the conversation that guides the required OS consent steps,
+  resumes only after observed readiness and renewed target validation without
+  replaying uncertain effects, and leaves separate-browser and private-computer
+  capabilities intact and truthful if declined.
+- Linking a remote headless peer still refuses control until explicit operator
+  approval is recorded; local private-computer provisioning never relaxes
+  peer-linking or physical-desktop grants.
+
+## Changelog
+
+- **2026-12-18:** Ratified [computers.v1-candidate.md](computers.v1-candidate.md) amendment (PR #3164) adding Amplifier-provisioned separate browsers and private computers to the Computers model with host-enforced isolation, caller-side inference, explicit confirmation for **Forget this computer**, and one-action Amplifier escalation guiding OS consent steps.
