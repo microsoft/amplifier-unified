@@ -76,7 +76,13 @@ Each new-task occurrence first durably reserves a deterministic conversation UUI
 in its `creating` receipt, then uses shared `session.create` with `select:false`
 and reviewed configuration inheritance. This copies configuration through the
 existing private override mechanism, never transcript, task/goal, execution
-receipts, approvals, usage or workers. Shared `task.create` records the fresh
+receipts, approvals, usage, or workers (and source session-scoped file grants remain constrained by the destination's configured file-access policy). For
+managed chats, inherited file-access allowlists and working directories under the
+source managed folder are rebound to the freshly allocated destination folder,
+while inherited deny paths retain the original source denials alongside the
+rebound destination paths; pre-mount baseline checks project the destination's
+canonical host file-access policy so mounted admission stays aligned without
+weakening drift detection. Shared `task.create` records the fresh
 objective and finite turn cap; its identity/revision is saved before scheduled
 input admission. Recurring occurrences have distinct destinations. Creation or
 submission uncertainty retains the reserved UUID and requires inspection and

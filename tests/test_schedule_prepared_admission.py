@@ -950,3 +950,299 @@ async def prepared_occurrences(tmp_path, monkeypatch, selection, authorization, 
                 path = Path(artifacts) / ('schedule-prepared-' + ('disabled-agent' if disabled_agent else 'source-inheritance' if inherited_source else 'pinned' if selection else 'default')
                     + ('-full-system' if authorization == 'full-system' else '') + '.json')
                 path.write_text(json.dumps(report, indent=2))
+
+
+async def _file_access_schedule_fixture(tmp_path, monkeypatch):
+    import amplifier_module_context_simple as context
+    import amplifier_module_hook_context_intelligence as capture
+    import amplifier_module_loop_live as loop
+    import amplifier_module_tool_filesystem as tool_filesystem
+
+    shared, workspace, home = (tmp_path / name for name in ('shared', 'workspace', 'app'))
+    extra_dir = tmp_path / 'journal-extra'
+    denied_dir = tmp_path / 'journal-denied'
+    for folder in (shared, workspace, extra_dir, denied_dir):
+        folder.mkdir()
+    monkeypatch.setenv('AMPLIFIER_HOME', str(shared))
+    monkeypatch.setenv('AMPLIFIER_WEB_HOME', str(home))
+    monkeypatch.setenv('AMPLIFIER_RUNTIME_IMMUTABLE', '1')
+    monkeypatch.setenv('AMPLIFIER_UNIFIED_IMPORT_HOME', str(tmp_path / 'legacy'))
+    monkeypatch.setenv('AMPLIFIER_SESSION_STATE_HOME', str(tmp_path / 'ownership'))
+    monkeypatch.setenv('AMPLIFIER_CONTEXT_INTELLIGENCE_BASE_PATH', str(tmp_path / 'capture'))
+    producer_events = tmp_path / 'producer-observations.jsonl'
+    monkeypatch.setenv('SCHEDULE_FIXTURE_OBSERVATIONS', str(producer_events))
+    (tmp_path / 'schedule_observer.py').write_text(OBSERVER)
+    launcher = tmp_path / 'observed_worker.py'
+    launcher.write_text(
+        "import asyncio\nfrom schedule_observer import install\ninstall()\n"
+        "from amplifier_web.runtime_worker import Worker, configure_protocol\n"
+        "configure_protocol()\nasyncio.run(Worker().run())\n"
+    )
+    modules = {name: str(Path(module.__file__).parent) for name, module in (
+        ('loop-live', loop), ('context-simple', context),
+        ('hook-context-intelligence', capture), ('tool-filesystem', tool_filesystem))}
+    (shared / 'settings.yaml').write_text(json.dumps({
+        'bundle': {'app': []},
+        'web_bundles': {'excluded': list(DEFAULT_BEHAVIORS)},
+        'sources': {'modules': modules},
+    }))
+    provider = tmp_path / 'provider' / 'amplifier_module_provider_fixture'
+    provider.mkdir(parents=True)
+    (provider / '__init__.py').write_text(PROVIDER)
+    search_tool = tmp_path / 'tool_search' / 'amplifier_module_tool_search'
+    search_tool.mkdir(parents=True)
+    (search_tool / '__init__.py').write_text(
+        "__amplifier_module_type__ = 'tool'\n"
+        "class SearchTool:\n"
+        "    def __init__(self, name, config):\n"
+        "        self.name = name\n"
+        "        self.description = f'Fixture {name} tool'\n"
+        "        self.config = config\n"
+        "        self.input_schema = {'type': 'object', 'properties': {}}\n"
+        "    async def execute(self, input):\n"
+        "        return {'ok': True}\n"
+        "async def mount(coordinator, config=None):\n"
+        "    cfg = config or {}\n"
+        "    await coordinator.mount('tools', SearchTool('grep', cfg.get('grep', cfg)), name='grep')\n"
+        "    await coordinator.mount('tools', SearchTool('glob', cfg.get('glob', cfg)), name='glob')\n"
+        "    return None\n"
+    )
+    calls = tmp_path / 'calls.jsonl'
+    fs_decl = {'module': 'tool-filesystem', 'source': modules['tool-filesystem'], 'config': {}}
+    search_decl = {'module': 'tool-search', 'source': str(search_tool.parent), 'config': {}}
+    bundle = tmp_path / 'bundle.yaml'
+    bundle.write_text(json.dumps({
+        'bundle': {'name': 'schedule-file-access-fixture'},
+        'session': {
+            'orchestrator': {'module': 'loop-live', 'config': {'use_streaming': False, 'max_iterations': 1}},
+            'context': {'module': 'context-simple', 'source': modules['context-simple']},
+        },
+        'providers': [{'module': 'provider-fixture', 'source': str(provider.parent), 'config': {'calls': str(calls)}}],
+        'tools': [copy.deepcopy(fs_decl), copy.deepcopy(search_decl)],
+        'agents': {
+            'journal-helper': {
+                'description': 'Journal helper with filesystem and search access',
+                'instruction': 'Assist with daily journal entries.',
+                'tools': [copy.deepcopy(fs_decl), copy.deepcopy(search_decl)],
+            },
+        },
+    }))
+    command = [sys.executable, str(launcher)]
+    monkeypatch.setattr(RuntimeManager, '_command', lambda self, *a, **kw: list(self.command or command))
+    runtime = RuntimeManager(command=command, startup_timeout=45, retention={'prewarm_on_select': False})
+    app = AppService(home, runtime=runtime, workspace=workspace)
+    app.management = Management(app)
+    runtime.app_bridge, runtime.home = app.app_bridge, home
+    now = [1800000000.0]
+    app.schedules.clock = lambda: now[0]
+    return app, runtime, now, bundle, workspace, extra_dir, denied_dir, shared, home
+
+
+@pytest.mark.parametrize('scenario', [
+    'managed_default_policy',
+    'managed_global_write_policy',
+    'source_session_write_override',
+    'idle_source_full_access_policy',
+])
+async def test_destination_file_access_policy_passes_admission(tmp_path, monkeypatch, scenario):
+    managed = scenario in {'managed_default_policy', 'managed_global_write_policy'}
+    app, runtime, now, bundle, workspace, extra_dir, denied_dir, shared, home = await _file_access_schedule_fixture(
+        tmp_path, monkeypatch)
+    try:
+        if scenario == 'managed_global_write_policy':
+            update_settings(shared / 'settings.yaml', lambda s: s.setdefault('overrides', {}).setdefault(
+                'tool-filesystem', {}).setdefault('config', {}).update(allowed_write_paths=[str(extra_dir)]))
+        elif scenario == 'source_session_write_override':
+            update_settings(shared / 'settings.yaml', lambda s: s.setdefault('overrides', {}).setdefault(
+                'tool-filesystem', {}).setdefault('config', {}).update(
+                allowed_write_paths=[], denied_write_paths=[str(denied_dir)]))
+
+        create_args = {'bundle': str(bundle), **({'location': {'kind': 'managed'}} if managed else {'workspace': str(workspace)})}
+        await app.dispatch('session.create', create_args)
+        source_id = app._session()['id']
+        source_workspace = Path(app._session(source_id)['workspace']).resolve()
+
+        if scenario == 'managed_default_policy':
+            # Exercise real restrict_search grep/glob allowlist and denial rebinding across managed destinations.
+            update_settings(settings_paths(source_workspace, session_id=source_id, global_only=True)['session'],
+                lambda s: s.setdefault('overrides', {}).setdefault('tool-search', {}).setdefault('config', {}).update(
+                    allowed_paths=str(source_workspace),
+                    grep={'denied_paths': str(source_workspace / 'secret')},
+                    glob={'denied_paths': [str(source_workspace / 'secret')]}))
+        elif scenario == 'source_session_write_override':
+            update_settings(settings_paths(workspace, session_id=source_id)['session'], lambda s: s.setdefault(
+                'overrides', {}).setdefault('tool-filesystem', {}).setdefault('config', {}).update(
+                allowed_write_paths=[str(extra_dir)]))
+
+        await app.management.ensure_runtime(app._session(source_id))
+        await runtime.control(source_id, 'task.get', {})
+
+        if scenario == 'idle_source_full_access_policy':
+            await runtime.stop(source_id)
+            from test_full_feedback import mode
+            await mode(app, app._session(source_id))
+
+        fields = {'sessionId': source_id, **config(now[0], 'task'), 'destination': 'new_task',
+                  'newTaskMaxTurns': 1, 'prompt': 'Report SCHEDULE_ADMISSION_CONTROL, then finish.',
+                  'notificationPolicy': 'always'}
+        preview = (await app.dispatch('schedule.preview', fields))['result']
+        schedule = (await app.dispatch('schedule.create', {
+            **fields, 'expectedRevision': 0, 'previewHash': preview['previewHash']},
+            command_id=f'schedule-{scenario}'))['result']['schedule']
+
+        destinations = []
+        seen_runs = set()
+        for occurrence in range(2):
+            due = app.schedules.store.get(source_id, schedule['id'])['nextDue']
+            assert due is not None and due > now[0]
+            now[0] = due
+            await app.schedules.tick()
+            await app.schedules.tick()
+            new_runs = [row for row in app.schedules.store.runs(source_id) if row['id'] not in seen_runs]
+            assert len(new_runs) == 1, (occurrence, app.schedules.store.runs(source_id))
+            run = new_runs[0]
+            seen_runs.add(run['id'])
+            assert run['phase'] in {'accepted', 'running', 'completed'}, run
+            assert app.schedules.store.get(source_id, schedule['id'])['status'] == 'active'
+            await until(lambda rid=run['id']: app.schedules.store.run(source_id, rid)['phase'] == 'completed')
+            run = app.schedules.store.run(source_id, run['id'])
+            target_id = run['destinationSessionId']
+            await until(lambda tid=target_id: app._session(tid)['status'] == 'idle')
+            assert run['creationConfirmed'] and run['taskId']
+            assert any(row.get('text') == 'SCHEDULE_ADMISSION_CONTROL' for row in app._session(target_id)['messages'])
+            destinations.append(target_id)
+
+            effective_path = home / 'sessions' / target_id / 'effective-configuration.json'
+            assert effective_path.exists()
+            effective = json.loads(effective_path.read_text())
+            root_fs = next(t for t in effective['tools'] if t.get('module') == 'tool-filesystem')['config']
+            agent_fs = next(t for t in effective['agents']['journal-helper']['tools'] if t.get('module') == 'tool-filesystem')['config']
+            root_search = next(t for t in effective['tools'] if t.get('module') == 'tool-search')['config']
+            agent_search = next(t for t in effective['agents']['journal-helper']['tools'] if t.get('module') == 'tool-search')['config']
+            target_workspace = Path(app._session(target_id)['workspace']).resolve()
+
+            if scenario == 'managed_default_policy':
+                assert target_workspace != source_workspace
+                expected_paths = [str(target_workspace)]
+                expected_secret = [str(source_workspace / 'secret'), str(target_workspace / 'secret')]
+                assert root_fs['allowed_write_paths'] == expected_paths
+                assert agent_fs['allowed_write_paths'] == expected_paths
+                assert str(source_workspace) not in root_fs['allowed_write_paths']
+                for search_cfg in (root_search, agent_search):
+                    assert search_cfg['allowed_paths'] == expected_paths
+                    assert search_cfg['grep']['allowed_paths'] == expected_paths
+                    assert search_cfg['glob']['allowed_paths'] == expected_paths
+                    assert search_cfg['grep']['denied_paths'] == expected_secret
+                    assert search_cfg['glob']['denied_paths'] == expected_secret
+                    assert str(source_workspace) not in json.dumps({
+                        'allowed_paths': search_cfg['allowed_paths'],
+                        'grep_allowed': search_cfg['grep']['allowed_paths'],
+                        'glob_allowed': search_cfg['glob']['allowed_paths'],
+                    })
+            elif scenario == 'managed_global_write_policy':
+                assert target_workspace != source_workspace
+                expected_paths = [str(target_workspace), str(extra_dir.resolve())]
+                assert root_fs['allowed_write_paths'] == expected_paths
+                assert agent_fs['allowed_write_paths'] == expected_paths
+                assert str(source_workspace) not in root_fs['allowed_write_paths']
+            elif scenario == 'source_session_write_override':
+                assert root_fs['allowed_write_paths'] == [str(workspace.resolve())]
+                assert agent_fs['allowed_write_paths'] == [str(workspace.resolve())]
+                assert root_fs['denied_write_paths'] == [str(denied_dir.resolve())]
+                assert agent_fs['denied_write_paths'] == [str(denied_dir.resolve())]
+            else:
+                assert root_fs['allowed_write_paths'] == ['/']
+                assert agent_fs['allowed_write_paths'] == ['/']
+
+        assert len(set(destinations)) == 2
+        if managed:
+            workspaces = {Path(app._session(tid)['workspace']).resolve() for tid in destinations}
+            assert len(workspaces) == 2 and source_workspace not in workspaces
+    finally:
+        await app.close()
+
+
+@pytest.mark.parametrize('drift', [
+    'plan_tools_mutation',
+    'plan_agents_mutation',
+    'out_of_band_policy_change',
+    'access_mode_flip_to_full',
+    'post_mount_effective_tamper',
+])
+async def test_genuine_plan_tools_and_agents_drift_refuses_admission(tmp_path, monkeypatch, drift):
+    app, runtime, now, bundle, workspace, extra_dir, denied_dir, shared, home = await _file_access_schedule_fixture(
+        tmp_path, monkeypatch)
+    try:
+        await app.dispatch('session.create', {'bundle': str(bundle), 'workspace': str(workspace)})
+        source_id = app._session()['id']
+        await app.management.ensure_runtime(app._session(source_id))
+        await runtime.control(source_id, 'task.get', {})
+
+        fields = {'sessionId': source_id, **config(now[0], 'task'), 'destination': 'new_task',
+                  'newTaskMaxTurns': 1, 'prompt': 'Report SCHEDULE_ADMISSION_CONTROL, then finish.',
+                  'notificationPolicy': 'always'}
+        preview = (await app.dispatch('schedule.preview', fields))['result']
+        schedule = (await app.dispatch('schedule.create', {
+            **fields, 'expectedRevision': 0, 'previewHash': preview['previewHash']},
+            command_id=f'schedule-drift-{drift}'))['result']['schedule']
+
+        original_dispatch = app.dispatch
+        original_control = runtime.control
+
+        async def inject_pre_task_drift(action, args=None, **kwargs):
+            if kwargs.get('origin') == 'scheduler' and action == 'task.create':
+                target_id = args['sessionId']
+                cfg_path = home / 'sessions' / target_id / 'configuration.json'
+                if drift == 'plan_tools_mutation':
+                    plan = json.loads(cfg_path.read_text())
+                    fs = next(t for t in plan['tools'] if t.get('module') == 'tool-filesystem')
+                    fs.setdefault('config', {})['allowed_write_paths'] = [str(workspace.resolve()), str(extra_dir.resolve())]
+                    cfg_path.write_text(json.dumps(plan))
+                elif drift == 'plan_agents_mutation':
+                    plan = json.loads(cfg_path.read_text())
+                    plan['agents']['journal-helper']['instruction'] = 'Unauthorized drifted agent instruction.'
+                    cfg_path.write_text(json.dumps(plan))
+                elif drift == 'out_of_band_policy_change':
+                    update_settings(shared / 'settings.yaml', lambda s: s.setdefault('overrides', {}).setdefault(
+                        'tool-filesystem', {}).setdefault('config', {}).update(
+                        denied_write_paths=[str(denied_dir.resolve())]))
+                elif drift == 'access_mode_flip_to_full':
+                    from test_full_feedback import mode
+                    await mode(app, app._session(target_id))
+            return await original_dispatch(action, args, **kwargs)
+
+        async def inject_post_mount_drift(identity, operation, args, *, guard=None):
+            if drift == 'post_mount_effective_tamper' and operation == 'task.create':
+                eff_path = home / 'sessions' / identity / 'effective-configuration.json'
+                assert eff_path.exists()
+                plan = json.loads(eff_path.read_text())
+                fs = next(t for t in plan['tools'] if t.get('module') == 'tool-filesystem')
+                fs['config']['allowed_write_paths'] = [str(workspace.resolve()), str(extra_dir.resolve())]
+                plan['agents']['journal-helper']['instruction'] = 'Post-mount tampered agent.'
+                eff_path.write_text(json.dumps(plan))
+            return await original_control(identity, operation, args, guard=guard)
+
+        app.dispatch = inject_pre_task_drift
+        runtime.control = inject_post_mount_drift
+
+        now[0] = app.schedules.store.get(source_id, schedule['id'])['nextDue']
+        await app.schedules.tick()
+        await app.schedules.tick()
+        rejected = app.schedules.store.runs(source_id)[0]
+        assert rejected['phase'] == 'skipped' and rejected['creationConfirmed'], rejected
+        assert not rejected.get('taskId')
+        assert app.schedules.store.get(source_id, schedule['id'])['status'] == 'needs_review'
+        comparison = rejected['destinationConfigurationComparison']
+        assert comparison['before']['stage'] == 'destination_created'
+        assert comparison['after']['stage'] == 'task_creation_admission'
+        assert comparison['before']['configurationHash'] != comparison['after']['configurationHash']
+        expected_categories = {
+            'plan_tools_mutation': ['plan.tools'],
+            'plan_agents_mutation': ['plan.agents'],
+            'out_of_band_policy_change': ['plan.agents', 'plan.tools'],
+            'access_mode_flip_to_full': ['plan.agents', 'plan.tools'],
+            'post_mount_effective_tamper': ['plan.agents', 'plan.tools'],
+        }[drift]
+        assert comparison['changedCategories'] == expected_categories
+    finally:
+        await app.close()

@@ -1,6 +1,8 @@
 """Fresh conversations can inherit reviewed configuration, never execution state."""
 import copy
 import json
+from pathlib import Path
+import re
 import uuid
 
 from .host.config import write_private
@@ -109,6 +111,142 @@ def configuration_changes(previous, current):
     return sorted(key for key in before.keys() | after.keys() if before.get(key) != after.get(key))
 
 
+_ENV_REFERENCE = re.compile(r"\$(?:\{[A-Za-z_][A-Za-z0-9_]*[^}]*\}|[A-Za-z_][A-Za-z0-9_]*)")
+
+
+def _rebind_managed_workspace(plan, source_workspace, target_workspace):
+    """Rebind inherited managed-chat file-access paths from source to target folder."""
+    if not isinstance(plan, dict):
+        return plan
+    source_root = Path(source_workspace).expanduser().resolve()
+    target_root = Path(target_workspace).expanduser().resolve()
+    if source_root == target_root:
+        return plan
+
+    def rebind_path(value):
+        if not isinstance(value, str) or not value.strip() or _ENV_REFERENCE.search(value):
+            return value
+        candidate = Path(value).expanduser()
+        if not candidate.is_absolute():
+            return value
+        try:
+            relative = candidate.resolve().relative_to(source_root)
+        except ValueError:
+            return value
+        return str(target_root if relative == Path('.') else target_root / relative)
+
+    def rebind_list(values):
+        return list(dict.fromkeys(rebind_path(item) for item in values))
+
+    def rebind_denied_list(values):
+        # Retain original source denials alongside rebound destination paths so a
+        # scheduled child can never access a folder its parent was explicitly denied.
+        result = []
+        for item in values:
+            result.append(item)
+            rebound = rebind_path(item)
+            if rebound != item:
+                result.append(rebound)
+        return list(dict.fromkeys(result))
+
+    def rebind_paths(value):
+        if isinstance(value, str):
+            return rebind_path(value)
+        if isinstance(value, list):
+            return rebind_list(value)
+        return value
+
+    def rebind_denied_paths(value):
+        if isinstance(value, str):
+            rebound = rebind_path(value)
+            return [value, rebound] if rebound != value else value
+        if isinstance(value, list):
+            return rebind_denied_list(value)
+        return value
+
+    def rebind_search_target(target):
+        if 'allowed_paths' in target:
+            target['allowed_paths'] = rebind_paths(target['allowed_paths'])
+        if 'denied_paths' in target:
+            target['denied_paths'] = rebind_denied_paths(target['denied_paths'])
+
+    def rebind_config(module, cfg):
+        if module in {'tool-filesystem', 'tool-apply-patch', 'tool-image'}:
+            for key in ('allowed_write_paths', 'allowed_read_paths'):
+                if isinstance(cfg.get(key), list):
+                    cfg[key] = rebind_list(cfg[key])
+            for key in ('denied_write_paths', 'denied_read_paths'):
+                if isinstance(cfg.get(key), list):
+                    cfg[key] = rebind_denied_list(cfg[key])
+        elif module == 'tool-search':
+            rebind_search_target(cfg)
+            for sub in ('grep', 'glob'):
+                if isinstance(cfg.get(sub), dict):
+                    rebind_search_target(cfg[sub])
+        elif module == 'tool-web' and isinstance(cfg.get('working_dir'), str):
+            cfg['working_dir'] = rebind_path(cfg['working_dir'])
+        if isinstance(cfg.get('_unified_access_base'), list):
+            for entry in cfg['_unified_access_base']:
+                if isinstance(entry, dict):
+                    rebind_config(module, entry)
+
+    def walk(tools, agents):
+        if isinstance(tools, list):
+            for tool in tools:
+                if isinstance(tool, dict) and isinstance(tool.get('config'), dict):
+                    rebind_config(tool.get('module'), tool['config'])
+        if isinstance(agents, dict):
+            for agent in agents.values():
+                if isinstance(agent, dict):
+                    walk(agent.get('tools'), agent.get('agents'))
+
+    rebound = copy.deepcopy(plan)
+    walk(rebound.get('tools'), rebound.get('agents'))
+    return rebound
+
+
+def _project_host_policy(service, session, plan):
+    """Project the destination's canonical host file-access policy onto an unmounted plan."""
+    if not isinstance(plan, dict):
+        return plan
+    workspace = session.get('workspace')
+    if not workspace or not Path(workspace).expanduser().exists():
+        return plan
+    execution_workspace = session.get('workingDirectory') or workspace
+    if not Path(execution_workspace).expanduser().exists():
+        execution_workspace = workspace
+    identity = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
+    from types import SimpleNamespace
+    from .host.config import read_config
+    from .host.session import _apply_host_policy, _expand_module_configuration, _retire_control_plan
+    config = read_config(
+        workspace,
+        home=service.data_dir,
+        session_id=identity,
+        global_only=is_managed(session),
+        owner_session_id=session['id'],
+    )
+    projected = copy.deepcopy(plan)
+    bundle = SimpleNamespace(
+        tools=projected.get('tools') or [],
+        hooks=projected.get('hooks') or [],
+        agents=projected.get('agents') or {},
+        context=projected.get('context') or {},
+        _pending_context={},
+    )
+    bundle = _retire_control_plan(bundle)
+    bundle = _apply_host_policy(bundle, config, execution_workspace=execution_workspace)
+    if 'tools' in projected:
+        projected['tools'] = _expand_module_configuration(bundle.tools)
+    if 'hooks' in projected:
+        projected['hooks'] = bundle.hooks
+    if 'agents' in projected:
+        projected['agents'] = _expand_module_configuration(bundle.agents)
+    if 'context' in projected:
+        projected['context'] = bundle.context
+    return projected
+
+
 def template(service, source):
     identity = source.get('runtimeSessionId') or source['id']
     directory = service.data_dir / 'sessions' / identity
@@ -118,6 +256,8 @@ def template(service, source):
     if not path.exists():
         raise ValueError('Prepare the source configuration before previewing a new-task schedule')
     plan = json.loads(path.read_text())
+    if path == override:
+        plan = _project_host_policy(service, source, plan)
     from .host.hook_config import omit_inherited_literals
     diagnostics = omit_inherited_literals(plan)
     state_path = directory / 'control-state.json'
@@ -217,7 +357,9 @@ def apply(service, target, config):
             raise ValueError('The new conversation cannot preserve the reviewed module sources; no task was started.')
     # The existing configuration override/restore mechanism owns these files.
     from .host.components import portable_module_sources
-    write_private(directory / 'configuration.json',
-                  json.dumps(portable_module_sources(config['plan'], service.data_dir)))
+    plan = portable_module_sources(config['plan'], service.data_dir)
+    if is_managed(target) and config.get('workspace') and target.get('workspace'):
+        plan = _rebind_managed_workspace(plan, config['workspace'], target['workspace'])
+    write_private(directory / 'configuration.json', json.dumps(plan))
     write_private(directory / 'control-state.json', json.dumps(config['controls']))
     if config['selection']: target['selection'] = copy.deepcopy(config['selection'])

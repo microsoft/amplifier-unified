@@ -557,3 +557,269 @@ async def test_new_scheduled_root_does_not_copy_administrative_grants(tmp_path,m
             await agent(app,target,'permissions.save',{'scope':'global','allowed':[],'denied':[]},'scheduled-admin')
     finally:
         await app.close()
+
+
+def test_managed_inheritance_rebinds_file_access_paths_and_isolates_source(tmp_path):
+    from amplifier_web.session_creation import _rebind_managed_workspace
+
+    source_ws = tmp_path / 'chats' / 'source' / 'files'
+    target_ws = tmp_path / 'chats' / 'target' / 'files'
+    sibling_ws = tmp_path / 'chats' / 'source' / 'files-sibling'
+    external_dir = tmp_path / 'shared-journal'
+    for folder in (source_ws, target_ws, sibling_ws, external_dir):
+        folder.mkdir(parents=True)
+
+    plan = {
+        'tools': [
+            {
+                'module': 'tool-filesystem',
+                'config': {
+                    'allowed_write_paths': [str(source_ws), str(source_ws / 'notes'), str(sibling_ws), str(external_dir)],
+                    'denied_write_paths': [str(source_ws / 'private')],
+                    'allowed_read_paths': [str(source_ws)],
+                    '_unified_access_base': [{
+                        'allowed_write_paths': [str(source_ws), str(external_dir)],
+                    }],
+                },
+            },
+            {
+                'module': 'tool-apply-patch',
+                'config': {'allowed_write_paths': []},
+            },
+            {
+                'module': 'tool-search',
+                'config': {
+                    'allowed_paths': str(source_ws),
+                    'denied_paths': [str(source_ws / 'secret')],
+                    'grep': {'allowed_paths': [str(source_ws)], 'denied_paths': str(source_ws / 'secret')},
+                    'glob': {'allowed_paths': [str(source_ws), str(external_dir)], 'denied_paths': [str(source_ws / 'secret')]},
+                    '_unified_access_base': [
+                        {'allowed_paths': [str(source_ws)], 'denied_paths': [str(source_ws / 'secret')]},
+                        {'allowed_paths': [str(source_ws)], 'denied_paths': [str(source_ws / 'secret')]},
+                        {'allowed_paths': [str(source_ws)], 'denied_paths': [str(source_ws / 'secret')]},
+                    ],
+                },
+            },
+            {
+                'module': 'tool-web',
+                'config': {'working_dir': str(source_ws)},
+            },
+        ],
+        'agents': {
+            'helper': {
+                'tools': [
+                    {'module': 'tool-image', 'config': {'allowed_write_paths': [str(source_ws)]}},
+                ],
+                'agents': {
+                    'nested': {
+                        'tools': [
+                            {'module': 'tool-filesystem', 'config': {'allowed_write_paths': [str(source_ws / 'nested')]}},
+                        ],
+                    },
+                },
+            },
+        },
+    }
+
+    rebound = _rebind_managed_workspace(plan, str(source_ws), str(target_ws))
+    fs_cfg = rebound['tools'][0]['config']
+    assert fs_cfg['allowed_write_paths'] == [
+        str(target_ws.resolve()), str((target_ws / 'notes').resolve()), str(sibling_ws), str(external_dir)]
+    assert fs_cfg['denied_write_paths'] == [str(source_ws / 'private'), str((target_ws / 'private').resolve())]
+    assert fs_cfg['allowed_read_paths'] == [str(target_ws.resolve())]
+    assert fs_cfg['_unified_access_base'] == [{'allowed_write_paths': [str(target_ws.resolve()), str(external_dir)]}]
+    assert rebound['tools'][1]['config']['allowed_write_paths'] == []
+    expected_denied_secret = [str(source_ws / 'secret'), str((target_ws / 'secret').resolve())]
+    assert rebound['tools'][2]['config'] == {
+        'allowed_paths': str(target_ws.resolve()),
+        'denied_paths': expected_denied_secret,
+        'grep': {'allowed_paths': [str(target_ws.resolve())], 'denied_paths': expected_denied_secret},
+        'glob': {'allowed_paths': [str(target_ws.resolve()), str(external_dir)], 'denied_paths': expected_denied_secret},
+        '_unified_access_base': [
+            {'allowed_paths': [str(target_ws.resolve())], 'denied_paths': expected_denied_secret},
+            {'allowed_paths': [str(target_ws.resolve())], 'denied_paths': expected_denied_secret},
+            {'allowed_paths': [str(target_ws.resolve())], 'denied_paths': expected_denied_secret},
+        ],
+    }
+    assert rebound['tools'][3]['config']['working_dir'] == str(target_ws.resolve())
+    assert rebound['agents']['helper']['tools'][0]['config']['allowed_write_paths'] == [str(target_ws.resolve())]
+    assert rebound['agents']['helper']['agents']['nested']['tools'][0]['config']['allowed_write_paths'] == [
+        str((target_ws / 'nested').resolve())]
+    # Original plan is not mutated in place.
+    assert plan['tools'][0]['config']['allowed_write_paths'][0] == str(source_ws)
+
+    # End-to-end round-trip through real _apply_host_policy (including restrict_search grep/glob).
+    from types import SimpleNamespace
+    from amplifier_web.host.session import _apply_host_policy
+
+    src_bundle = SimpleNamespace(
+        tools=[
+            {'module': 'tool-filesystem', 'config': {'allowed_read_paths': [str(source_ws)], 'denied_read_paths': [str(source_ws / 'secret')]}},
+            {'module': 'tool-search', 'config': {'allowed_paths': str(source_ws), 'grep': {'denied_paths': str(source_ws / 'secret')}}},
+        ],
+        agents={},
+    )
+    _apply_host_policy(src_bundle, SimpleNamespace(workspace=str(source_ws), settings={}, access_mode='ask'))
+    rebound_rt = _rebind_managed_workspace({'tools': src_bundle.tools, 'agents': {}}, str(source_ws), str(target_ws))
+    dst_bundle = SimpleNamespace(tools=rebound_rt['tools'], agents={})
+    _apply_host_policy(dst_bundle, SimpleNamespace(workspace=str(target_ws), settings={}, access_mode='ask'))
+    dst_fs = dst_bundle.tools[0]['config']
+    dst_search = dst_bundle.tools[1]['config']
+    expected_resolved_secret = [str((source_ws / 'secret').resolve()), str((target_ws / 'secret').resolve())]
+    assert dst_fs['allowed_read_paths'] == [str(target_ws.resolve())]
+    assert dst_fs['allowed_write_paths'] == [str(target_ws.resolve())]
+    assert dst_fs['denied_read_paths'] == expected_resolved_secret
+    assert dst_search['allowed_paths'] == [str(target_ws.resolve())]
+    assert dst_search['denied_paths'] == expected_resolved_secret
+    assert dst_search['grep']['allowed_paths'] == [str(target_ws.resolve())]
+    assert dst_search['grep']['denied_paths'] == expected_resolved_secret
+    assert dst_search['glob']['allowed_paths'] == [str(target_ws.resolve())]
+    assert dst_search['glob']['denied_paths'] == expected_resolved_secret
+    assert str(source_ws.resolve()) not in json.dumps({
+        'fs_allowed_read': dst_fs['allowed_read_paths'],
+        'fs_allowed_write': dst_fs['allowed_write_paths'],
+        'search_allowed': dst_search['allowed_paths'],
+        'grep_allowed': dst_search['grep']['allowed_paths'],
+        'glob_allowed': dst_search['glob']['allowed_paths'],
+    })
+
+
+def test_managed_rebind_distinguishes_literal_dollar_paths_from_env_refs(tmp_path):
+    from amplifier_web.session_creation import _rebind_managed_workspace
+
+    source_ws = tmp_path / 'chats' / 'source' / 'files'
+    target_ws = tmp_path / 'chats' / 'target' / 'files'
+    budget_src = source_ws / 'budget$2026'
+    secret_src = source_ws / 'secret$2026'
+    trailing_src = source_ws / 'cash$'
+    for folder in (budget_src, secret_src, trailing_src, target_ws):
+        folder.mkdir(parents=True)
+
+    env_refs = [
+        '$WORKSPACE/notes',
+        '${WORKSPACE}/notes',
+        '${WORKSPACE:-/fallback}/notes',
+        f'{source_ws}/$SUBDIR',
+        f'{source_ws}/${{SUBDIR}}',
+        f'{source_ws}/${{SUBDIR:default}}',
+    ]
+    plan = {
+        'tools': [
+            {
+                'module': 'tool-filesystem',
+                'config': {
+                    'allowed_write_paths': [str(budget_src), str(trailing_src), *env_refs],
+                    'allowed_read_paths': [str(budget_src), env_refs[1]],
+                    'denied_write_paths': [str(secret_src), env_refs[3], env_refs[4]],
+                    'denied_read_paths': [str(secret_src), env_refs[0]],
+                    '_unified_access_base': [{
+                        'allowed_write_paths': [str(budget_src), env_refs[4]],
+                        'denied_read_paths': [str(secret_src), env_refs[5]],
+                    }],
+                },
+            },
+            {
+                'module': 'tool-search',
+                'config': {
+                    'allowed_paths': [str(budget_src), env_refs[4]],
+                    'denied_paths': [str(secret_src), env_refs[3]],
+                    'grep': {'allowed_paths': str(budget_src), 'denied_paths': str(secret_src)},
+                    'glob': {'allowed_paths': str(trailing_src), 'denied_paths': str(env_refs[4])},
+                },
+            },
+            {
+                'module': 'tool-web',
+                'config': {'working_dir': str(budget_src)},
+            },
+        ],
+    }
+
+    rebound = _rebind_managed_workspace(plan, str(source_ws), str(target_ws))
+    budget_dst = str((target_ws / 'budget$2026').resolve())
+    secret_dst = str((target_ws / 'secret$2026').resolve())
+    trailing_dst = str((target_ws / 'cash$').resolve())
+
+    fs_cfg = rebound['tools'][0]['config']
+    assert fs_cfg['allowed_write_paths'] == [budget_dst, trailing_dst, *env_refs]
+    assert fs_cfg['allowed_read_paths'] == [budget_dst, env_refs[1]]
+    assert fs_cfg['denied_write_paths'] == [str(secret_src), secret_dst, env_refs[3], env_refs[4]]
+    assert fs_cfg['denied_read_paths'] == [str(secret_src), secret_dst, env_refs[0]]
+    assert fs_cfg['_unified_access_base'] == [{
+        'allowed_write_paths': [budget_dst, env_refs[4]],
+        'denied_read_paths': [str(secret_src), secret_dst, env_refs[5]],
+    }]
+
+    search_cfg = rebound['tools'][1]['config']
+    assert search_cfg['allowed_paths'] == [budget_dst, env_refs[4]]
+    assert search_cfg['denied_paths'] == [str(secret_src), secret_dst, env_refs[3]]
+    assert search_cfg['grep'] == {'allowed_paths': budget_dst, 'denied_paths': [str(secret_src), secret_dst]}
+    assert search_cfg['glob'] == {'allowed_paths': trailing_dst, 'denied_paths': env_refs[4]}
+    assert rebound['tools'][2]['config']['working_dir'] == budget_dst
+
+
+async def test_managed_rebind_keeps_original_source_denied_path_denied_on_child(tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from amplifier_module_tool_filesystem.read import ReadTool
+    from amplifier_web.host.session import _apply_host_policy
+    from amplifier_web.session_creation import _rebind_managed_workspace
+
+    source_ws = tmp_path / 'chats' / 'source' / 'files'
+    target_ws = tmp_path / 'chats' / 'target' / 'files'
+    external_denied = tmp_path / 'external-denied'
+    source_secret = source_ws / 'secret'
+    target_secret = target_ws / 'secret'
+    for folder in (source_secret, target_secret, external_denied):
+        folder.mkdir(parents=True)
+    source_secret_file = source_secret / 'parent-secret.txt'
+    target_secret_file = target_secret / 'child-secret.txt'
+    target_ok_file = target_ws / 'ok.txt'
+    source_secret_file.write_text('parent-only-denied')
+    target_secret_file.write_text('child-denied')
+    target_ok_file.write_text('child-ok')
+
+    # Parent has unrestricted read access except source_ws/secret and external_denied,
+    # plus a pre-existing duplicate target_secret entry to verify deduplication & order.
+    src_bundle = SimpleNamespace(
+        tools=[
+            {
+                'module': 'tool-filesystem',
+                'config': {
+                    'denied_read_paths': [str(external_denied), str(source_secret), str(target_secret)],
+                    'denied_write_paths': [str(source_ws / 'locked')],
+                },
+            },
+            {
+                'module': 'tool-search',
+                'config': {'denied_paths': [str(source_secret)]},
+            },
+        ],
+        agents={},
+    )
+    _apply_host_policy(src_bundle, SimpleNamespace(workspace=str(source_ws), settings={}, access_mode='ask'))
+    rebound = _rebind_managed_workspace({'tools': src_bundle.tools, 'agents': {}}, str(source_ws), str(target_ws))
+    dst_bundle = SimpleNamespace(tools=rebound['tools'], agents={})
+    _apply_host_policy(dst_bundle, SimpleNamespace(workspace=str(target_ws), settings={}, access_mode='ask'))
+
+    dst_fs = dst_bundle.tools[0]['config']
+    dst_search = dst_bundle.tools[1]['config']
+    assert dst_fs['denied_read_paths'] == [
+        str(external_denied.resolve()),
+        str(source_secret.resolve()),
+        str(target_secret.resolve()),
+    ]
+    assert dst_fs['denied_write_paths'] == [
+        str((source_ws / 'locked').resolve()),
+        str((target_ws / 'locked').resolve()),
+    ]
+    for target in (dst_search, dst_search['grep'], dst_search['glob']):
+        assert str(source_secret.resolve()) in target['denied_paths']
+        assert str(target_secret.resolve()) in target['denied_paths']
+
+    # Real ReadTool on the child rejects both the parent's original denied folder
+    # and the child's rebound denied folder while allowing normal child reads.
+    coordinator = SimpleNamespace(hooks=SimpleNamespace(emit=AsyncMock()))
+    reader = ReadTool({**dst_fs, 'working_dir': str(target_ws.resolve())}, coordinator)
+    assert (await reader.execute({'file_path': str(source_secret_file)})).success is False
+    assert (await reader.execute({'file_path': str(target_secret_file)})).success is False
+    assert (await reader.execute({'file_path': str(target_ok_file)})).success is True
