@@ -583,7 +583,7 @@ async def test_incremental_edge_cases_fall_back_cleanly_to_exact_stored_executio
         tree1['nodes'].append(live_llm)
         tree1['retiredUsageNodes'].append({
             'id': 'llm-live-0', 'kind': 'llm', 'sessionId': sid1, 'rootSessionId': sid1,
-            'producerId': 'prod-1', 'phase': 'completed', 'revision': 1,
+            'turnId': 'turn-old', 'producerId': 'prod-1', 'phase': 'completed', 'revision': 1,
             'usage': {'inputTokens': 50, 'outputTokens': 10, 'totalTokens': 60},
         })
         r1['execution'] = tree1

@@ -898,10 +898,18 @@ class EventLogView:
     def _session(self, identity=None):
         """Resolve a session without hydrating cold execution when supported by the service."""
         fn = self.service._session
-        try:
-            return fn(identity, hydrate=False)
-        except TypeError:
-            return fn(identity)
+        supports = getattr(self, '_service_supports_hydrate', None)
+        if supports is None:
+            import inspect
+            try:
+                params = inspect.signature(fn).parameters
+                supports = 'hydrate' in params or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                supports = False
+            self._service_supports_hydrate = supports
+        return fn(identity, hydrate=False) if supports else fn(identity)
 
     def _process_refresh_task(self, identity):
         if self.service.closed:
@@ -1386,21 +1394,25 @@ class EventLogView:
                 session = self._session(identity)
                 from .cold_display import ColdRecord, MARKER
                 from .execution_working_set import readonly as readonly_execution
-                cold_exec = (
-                    readonly_execution(session)
-                    if isinstance(session, ColdRecord) and not dict.__contains__(session, 'execution')
-                    else None
+                has_cold_exec = (
+                    isinstance(session, ColdRecord)
+                    and not dict.__contains__(session, 'execution')
+                    and (
+                        getattr(session, '_working_execution', None) is not None
+                        or 'execution' in dict.get(session, MARKER, {})
+                    )
                 )
+                cold_exec = readonly_execution(session) if has_cold_exec else None
                 probe_session = (
                     {**{k: v for k, v in dict.items(session) if k != MARKER},
-                     **({'execution': cold_exec} if cold_exec is not None else {})}
-                    if cold_exec is not None
+                     'execution': cold_exec}
+                    if has_cold_exec
                     else session
                 )
                 if self.projection_input(probe_session) != previous:
                     count(self.service, 'events.projection.superseded')
                     return  # A newer live update won; retry from it next tick.
-                current_exec = cold_exec if cold_exec is not None else session.get('execution')
+                current_exec = cold_exec if has_cold_exec else (session.get('execution') if dict.__contains__(session, 'execution') or not isinstance(session, ColdRecord) else None)
                 if tree is not None and current_exec != tree:
                     session['execution'] = tree
                     # Only this chat's execution changed. A global publication
@@ -1547,18 +1559,59 @@ class EventLogView:
                         self._notify_work(identity)
             # Only read cold SQLite-backed fields on the loop thread (connection thread
             # affinity). Resident owners build projection_input() completely off-loop.
-            def _thread_safe_owner(target):
-                if isinstance(target, ColdRecord) and not dict.__contains__(target, 'execution'):
+            cold_exec_cache: list = []
+
+            def _thread_safe_owner(target, *, reuse_cold_exec=False):
+                if not isinstance(target, ColdRecord):
+                    return target
+                cold_refs = dict.get(target, MARKER, {})
+                # Resolve any cold messages/workers on the loop thread so worker threads
+                # never hit thread-bound SQLite connections.
+                for field in ('messages', 'workers'):
+                    if not dict.__contains__(target, field) and field in cold_refs:
+                        target[field]
+                if not dict.__contains__(target, 'execution'):
                     has_exec = (
                         getattr(target, '_working_execution', None) is not None
-                        or 'execution' in dict.get(target, MARKER, {})
+                        or 'execution' in cold_refs
                     )
                     proxy = {k: v for k, v in dict.items(target) if k != MARKER}
-                    for field in ('messages', 'workers'):
-                        if field not in proxy and field in dict.get(target, MARKER, {}):
-                            proxy[field] = target[field]
                     if has_exec:
-                        proxy['execution'] = readonly_execution(target)
+                        reused_exec = None
+                        if (
+                            reuse_cold_exec
+                            and cold_exec_cache
+                            and getattr(target, '_working_execution', None) is None
+                        ):
+                            cached_ref, cached_gen, cached_tree = cold_exec_cache[0]
+                            cur_ref = cold_refs.get('execution')
+                            if cur_ref == cached_ref:
+                                if cached_gen is not None:
+                                    from . import execution_store
+                                    if execution_store.verify_live_reference(
+                                        target.db, cur_ref, owner=(target['id'],), expected_generation=cached_gen
+                                    ) is not None:
+                                        reused_exec = cached_tree
+                                elif cur_ref is not None and '$resource' in cur_ref:
+                                    reused_exec = cached_tree
+                        if reused_exec is not None:
+                            proxy['execution'] = reused_exec
+                        else:
+                            loaded = readonly_execution(target)
+                            proxy['execution'] = loaded
+                            if (
+                                not reuse_cold_exec
+                                and getattr(target, '_working_execution', None) is None
+                                and 'execution' in cold_refs
+                            ):
+                                cur_ref = cold_refs['execution']
+                                cur_gen = None
+                                if cur_ref.get('executionProjection') == 3:
+                                    from . import execution_store
+                                    cur_gen = execution_store.current_generation(
+                                        target.db, cur_ref, owner=(target['id'],)
+                                    )
+                                cold_exec_cache[:] = [(copy.deepcopy(cur_ref), cur_gen, loaded)]
                     return proxy
                 return target
 
@@ -1633,7 +1686,7 @@ class EventLogView:
                     self._retry_at.popitem(last=False)
                 return  # Keep selection and its last readable Work; the interest loop retries.
             revisions = tuple((path, tuple_tree(stamp)) for path, stamp in result['revisions'])
-            validate_owner = _thread_safe_owner(owner)
+            validate_owner = _thread_safe_owner(owner, reuse_cold_exec=True)
             def validate():
                 if input_digest(self.projection_input(validate_owner)) != digest:
                     return False, None, False
