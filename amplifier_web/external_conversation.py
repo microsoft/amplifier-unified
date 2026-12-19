@@ -796,8 +796,9 @@ class ExternalConversations:
             elif isinstance(error, ProjectWorkspaceError):
                 message = str(error)
             if not turn.dispatched and getattr(self.service, 'collaboration', None) is not None:
+                safe_reason = str(error) if isinstance(error, (ValueError, ProjectWorkspaceError)) else message
                 async with self.service.lock:
-                    self.service.collaboration.observe_external_failure(turn.input_id, str(error) or message)
+                    self.service.collaboration.observe_external_failure(turn.input_id, safe_reason)
             await self._settle(sid, turn, 'unknown' if uncertain else 'failed',
                                'unknown' if uncertain else 'error', error=message)
             if not getattr(turn.participant, '_retirement_uncertain', False):
@@ -1105,6 +1106,11 @@ class ExternalConversations:
                 if turn.requested_return_id:
                     await self._settle_requested_return(sid, turn, cancelled=True, uncertain=False)
                 else:
+                    if getattr(self.service, 'collaboration', None) is not None:
+                        async with self.service.lock:
+                            self.service.collaboration.observe_external_failure(
+                                turn.input_id, 'The external turn was cancelled before dispatch.',
+                            )
                     await self._settle(sid, turn, 'unknown' if turn.prior_uncertain else 'failed',
                                        'unknown' if turn.prior_uncertain else 'stopped')
                 self.turns.pop(sid)

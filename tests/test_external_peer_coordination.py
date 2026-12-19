@@ -347,3 +347,77 @@ async def test_external_peer_waits_for_settings_edit_and_respects_cancel(tmp_pat
         service.runtime.collaboration_input.assert_not_called()
     finally:
         await service.close()
+
+
+async def test_non_peer_external_send_without_command_id_does_not_wedge_on_connect_failure_or_stop(tmp_path: Path):
+    """Regression: ordinary conversation.send without a commands row must settle cleanly on pre-dispatch error/stop."""
+    service = _make_service(tmp_path)
+    try:
+        # Point external agent at a nonexistent binary so connect() fails pre-dispatch
+        service.server_config["externalAgents"][0]["command"] = "/nonexistent/PRIVATE-PATH-SENTINEL/agent-bin"
+        ext = await service.dispatch(
+            "session.create",
+            {"workspace": str(tmp_path), "title": "Broken External", "externalAgentId": "ext-peer"},
+            origin="ui",
+        )
+        ext_id = ext["result"]["sessionId"]
+
+        # Send WITHOUT command_id (no commands row exists)
+        res = await service.dispatch(
+            "conversation.send",
+            {"sessionId": ext_id, "text": "Hello broken agent"},
+            origin="ui",
+        )
+        assert res["accepted"] is True
+        await until(lambda: service._session(ext_id).get("status") == "error")
+        session = service._session(ext_id)
+        assert session["externalAgent"]["status"] == "error"
+        assert session["messages"][-1]["delivery"]["status"] == "failed"
+
+        # Also verify peer connect failure suppresses cleanly WITHOUT leaking the private binary path
+        src = await service.dispatch("session.create", {"workspace": str(tmp_path), "title": "Manager"}, origin="ui")
+        src_session = service._session(src["result"]["sessionId"])
+        service._message(src_session, "user", "Check", "chat", inputId="h-1", inputOrigin="ui")
+        await generation(service, src_session, "gen-priv-1", ["h-1"])
+        # Reset ext_id status to idle so peer send is admitted to connect()
+        session["status"] = "idle"
+        peer_res = await agent_action(
+            service, src_session, "coordination.followup",
+            {"sessionId": ext_id, "text": "Peer ping to broken endpoint", "mode": "queue"},
+            "req-broken-peer-1",
+        )
+        await until(lambda: service.collaboration.receipt(peer_res["requestId"])["delivery"] == "suppressed")
+        detail = service.collaboration.receipt(peer_res["requestId"]).get("detail", "")
+        assert "PRIVATE-PATH-SENTINEL" not in detail
+    finally:
+        await service.close()
+
+
+async def test_interruption_between_external_drain_prepare_and_send_settles_receipt(tmp_path: Path):
+    """Regression: if Stop bumps interruptionRevision between _prepare_external_drain and send(), receipt settles suppressed."""
+    service = _make_service(tmp_path)
+    try:
+        source_session, ext_id = await _create_source_and_external(service, tmp_path)
+        real_send = service.external_conversations.send
+        bumped = {"done": False}
+
+        async def interrupting_send(session, text, input_id, preserve_draft=False, **kwargs):
+            if not bumped["done"]:
+                bumped["done"] = True
+                # Real Stop arriving right before external_conversations.send acquires service.lock
+                await service.dispatch("conversation.stop", {"sessionId": ext_id}, origin="ui")
+            return await real_send(session, text, input_id, preserve_draft, **kwargs)
+
+        service.external_conversations.send = interrupting_send
+        peer_res = await agent_action(
+            service, source_session, "coordination.followup",
+            {"sessionId": ext_id, "text": "Interrupted before turn creation", "mode": "queue"},
+            "req-interrupted-gap-1",
+        )
+        req_id = peer_res["requestId"]
+        await until(lambda: service.collaboration.receipt(req_id)["delivery"] == "suppressed")
+        assert service.collaboration.receipt(req_id)["delivery"] == "suppressed"
+        assert service._session(ext_id).get("status") == "stopped"
+        service.runtime.collaboration_input.assert_not_called()
+    finally:
+        await service.close()

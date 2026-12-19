@@ -1228,10 +1228,19 @@ class Collaboration:
             AND json_extract(receipt,'$.subscription.status')='backpressured' LIMIT 64""", (sid,)).fetchall():
             self.enqueue_continuation(json.loads(encoded))
 
+    def _submitting_external_receipt(self, identity):
+        row = self.service.db.execute("SELECT receipt FROM commands WHERE id=?", (identity,)).fetchone()
+        if not row:
+            return None
+        receipt = json.loads(row[0])
+        if receipt.get("commandAction") != "coordination.send" or receipt.get("delivery") != "submitting":
+            return None
+        return receipt
+
     def observe_external_dispatch(self, identity, agent_id):
         """Mark a submitting external peer request accepted once ACP prompt dispatch begins. Caller holds service.lock."""
-        receipt = self.receipt(identity)
-        if receipt.get("commandAction") != "coordination.send" or receipt.get("delivery") != "submitting":
+        receipt = self._submitting_external_receipt(identity)
+        if receipt is None:
             return
         receipt["delivery"] = "accepted"
         receipt["admissionMode"] = "external"
@@ -1242,8 +1251,8 @@ class Collaboration:
 
     def observe_external_failure(self, identity, reason):
         """Settle a submitting external peer request suppressed if it failed before ACP prompt dispatch. Caller holds service.lock."""
-        receipt = self.receipt(identity)
-        if receipt.get("commandAction") != "coordination.send" or receipt.get("delivery") != "submitting":
+        receipt = self._submitting_external_receipt(identity)
+        if receipt is None:
             return
         receipt.update(delivery="suppressed", detail=reason, admission={"accepted": False, "reason": reason})
         self.observe_admission(receipt)
@@ -1317,7 +1326,14 @@ class Collaboration:
     async def _dispatch_external_drain(self, sid, identity, payload):
         snapshot, text = payload
         try:
-            await self.service.external_conversations.send(snapshot, text, identity, preserve_draft=True)
+            res = await self.service.external_conversations.send(snapshot, text, identity, preserve_draft=True)
+            if not isinstance(res, dict) or res.get("delivery") != "sending":
+                async with self.service.lock:
+                    self.observe_external_failure(
+                        identity,
+                        "The recipient was interrupted before external dispatch.",
+                    )
+                return False
             return True
         except BaseException as exc:
             reason = "The external turn was cancelled before dispatch." if isinstance(exc, asyncio.CancelledError) else str(exc)
