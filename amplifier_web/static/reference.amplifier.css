@@ -572,8 +572,11 @@ body,
 
 #amp-one .a-activity-elapsed {
   margin-left: auto;
+  flex-shrink: 0;
   white-space: nowrap;
-  font-size: var(--a-text-sm, 13px);
+  font-size: var(--a-text-xs, 12px);
+  font-variant-numeric: tabular-nums;
+  color: var(--a-muted);
 }
 
 /* Shared modal primitives; settings and viewport-specific layouts layer on top. */
