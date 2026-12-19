@@ -60,6 +60,7 @@ SAFE_ACTIONS = frozenset({
     'assignment.brief', 'assignment.read', 'assignment.tasks.list', 'assignment.tasks.read',
     'assignment.tasks.wait', 'workspace.environments.removal.read',
     'workspace.environments.removal.list', 'settings.connection.services',
+    'verification.surfaces',
 })
 SAFE_TOOLS = frozenset({'read_file', 'grep', 'glob'})
 

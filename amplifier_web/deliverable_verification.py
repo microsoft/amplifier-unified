@@ -19,7 +19,9 @@ import asyncio
 import contextlib
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+import hashlib
 import importlib
+import inspect
 import math
 from pathlib import Path
 import sys
@@ -51,6 +53,8 @@ VERIFICATION_STATE_LABELS: dict[VerificationState, str] = {
 }
 
 MAX_FAST_INTERACTIONS = 20
+MIN_FAST_TIMEOUT_S = 5.0
+MAX_FAST_TIMEOUT_S = 60.0
 _CLEANUP_TIMEOUT_CAP_S = 3.0
 
 _ALLOWED_FAST_ACTIONS = frozenset({
@@ -425,6 +429,7 @@ class _FastVerifySession:
     call_reach: Callable[[str, dict[str, Any]], Awaitable[Any]]
     target: dict[str, Any]
     timeout_s: float
+    has_interactions: bool = False
     work: Any = None
     checks: list[dict[str, Any]] = field(default_factory=list)
     console_errors: list[str] = field(default_factory=list)
@@ -433,6 +438,7 @@ class _FastVerifySession:
     verified_postconditions: int = 0
     pageerror_covered: bool = False
     errors_dropped: int = 0
+    errors_dropped_confirmed: bool = False
     telemetry_truncated: bool = False
     had_failure: bool = False
     unknown_reason: str | None = None
@@ -613,11 +619,26 @@ async def _run_fast_interactions(session: _FastVerifySession, interactions: Sequ
             _collect_error_texts(collected_list, session.page_errors)
 
 
-def _extract_positive_int(mapping: Mapping[str, Any], key: str) -> int:
-    value = mapping.get(key)
-    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-        return value
-    return 0
+def _parse_errors_dropped(console_data: Mapping[str, Any], raw_console: Any) -> tuple[int, bool]:
+    """Extract an explicit non-negative int ``errors_dropped`` count.
+
+    Returns ``(count, confirmed)``. If the key is absent or any present value is
+    not an explicit non-negative ``int`` (booleans rejected), returns ``(0, False)``
+    so callers treat telemetry completeness as unconfirmed (fail-closed).
+    """
+    candidates: list[Any] = []
+    if "errors_dropped" in console_data:
+        candidates.append(console_data["errors_dropped"])
+    if isinstance(raw_console, dict) and "errors_dropped" in raw_console:
+        candidates.append(raw_console["errors_dropped"])
+    if not candidates:
+        return 0, False
+    valid: list[int] = []
+    for value in candidates:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return 0, False
+        valid.append(value)
+    return max(valid), True
 
 
 async def _inspect_console_and_page_errors(session: _FastVerifySession) -> str | None:
@@ -640,10 +661,7 @@ async def _inspect_console_and_page_errors(session: _FastVerifySession) -> str |
     pageerror_captured = console_data.get("pageerror_captured") is True or (
         isinstance(raw_console, dict) and raw_console.get("pageerror_captured") is True
     )
-    errors_dropped = max(
-        _extract_positive_int(console_data, "errors_dropped"),
-        _extract_positive_int(raw_console, "errors_dropped") if isinstance(raw_console, dict) else 0,
-    )
+    errors_dropped, errors_dropped_confirmed = _parse_errors_dropped(console_data, raw_console)
     truncated = console_data.get("truncated") is True or (
         isinstance(raw_console, dict) and raw_console.get("truncated") is True
     )
@@ -660,6 +678,7 @@ async def _inspect_console_and_page_errors(session: _FastVerifySession) -> str |
 
     session.pageerror_covered = pageerror_captured
     session.errors_dropped = errors_dropped
+    session.errors_dropped_confirmed = errors_dropped_confirmed
     session.telemetry_truncated = truncated or errors_dropped > 0
     _harvest_console_entries(console_entries, session.console_errors, session.page_errors)
     return None
@@ -681,9 +700,9 @@ def _finalize_fast_outcome(session: _FastVerifySession, *, surface: str, started
     else:
         session.checks.append({"name": "page_errors", "status": "passed", "errorCount": 0})
 
-    truncation_reason: str | None = None
+    telemetry_reason: str | None = None
     if session.telemetry_truncated:
-        truncation_reason = (
+        telemetry_reason = (
             f"Browser error telemetry was truncated (errors_dropped={session.errors_dropped}); "
             "verification coverage is incomplete."
         )
@@ -691,7 +710,17 @@ def _finalize_fast_outcome(session: _FastVerifySession, *, surface: str, started
             "name": "error_telemetry_complete",
             "status": "unknown",
             "errorsDropped": session.errors_dropped,
-            "detail": truncation_reason,
+            "detail": telemetry_reason,
+        })
+    elif session.pageerror_covered and not session.errors_dropped_confirmed:
+        telemetry_reason = (
+            "Browser error telemetry omitted a valid errors_dropped count; "
+            "verification coverage is unconfirmed."
+        )
+        session.checks.append({
+            "name": "error_telemetry_complete",
+            "status": "unknown",
+            "detail": telemetry_reason,
         })
 
     if session.had_failure or deduped_console or deduped_page:
@@ -724,10 +753,21 @@ def _finalize_fast_outcome(session: _FastVerifySession, *, surface: str, started
             duration_ms=_elapsed_ms(started),
         )
 
-    if truncation_reason is not None:
+    if telemetry_reason is not None:
         return make_verification_result(
             state="unknown",
-            reason=truncation_reason,
+            reason=telemetry_reason,
+            checks=session.checks,
+            console_errors=deduped_console,
+            page_errors=deduped_page,
+            surface=surface,
+            duration_ms=_elapsed_ms(started),
+        )
+
+    if not session.has_interactions:
+        return make_verification_result(
+            state="not_checked",
+            reason="Page loaded without errors, but no primary-control interaction was supplied to certify fast verification.",
             checks=session.checks,
             console_errors=deduped_console,
             page_errors=deduped_page,
@@ -767,6 +807,24 @@ def _validate_fast_inputs(interactions: Sequence[Mapping[str, Any]] | None, time
             raise ValueError(f"Fast verification supports at most {MAX_FAST_INTERACTIONS} interactions.")
 
 
+def _call_accepts_guard(call_fn: Any) -> bool:
+    try:
+        sig = inspect.signature(call_fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "guard":
+            return True
+    return False
+
+
+def _publish_computer_activity(app: Any) -> None:
+    publish = getattr(app, "_publish_changes", None)
+    if callable(publish):
+        with contextlib.suppress(Exception):
+            publish(globals={"computerSelections"})
+
+
 async def verify_web_deliverable_fast(
     app: Any,
     *,
@@ -774,12 +832,15 @@ async def verify_web_deliverable_fast(
     session_id: str | None = None,
     interactions: Sequence[Mapping[str, Any]] | None = None,
     timeout_s: float = 15.0,
+    admission_check: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Run a bounded deterministic browser verification over Amplifier's ready local Reach surface.
 
     Resolves local readiness through ``execution_placement.resolve_local_surfaces`` first.
-    If no ready browser surface exists, returns ``not_checked`` immediately without
-    stalling, prompting setup, or synthesizing a pass.
+    If no ready local browser surface exists, returns ``not_checked`` immediately without
+    stalling, prompting setup, or synthesizing a pass. Re-verifies admission, interrupt
+    epoch, and local browser readiness before every browser step so mid-run revocation
+    or interruption immediately aborts subsequent steps.
     """
     started = time.monotonic()
     _validate_fast_inputs(interactions, timeout_s)
@@ -807,20 +868,58 @@ async def verify_web_deliverable_fast(
         )
 
     surface = str(chosen["surface"])
-    if not interactions:
-        return make_verification_result(
-            state="not_checked",
-            reason="No primary-control interaction was supplied for fast verification.",
-            surface=surface,
-            duration_ms=_elapsed_ms(started),
-        )
-
+    steps = tuple(interactions) if interactions else ()
     target_url = url.strip()
     opened_target: dict[str, Any] | None = None
     session: _FastVerifySession | None = None
+    device_still_permitted = True
+
+    epochs_map = getattr(computers, "epochs", None)
+    running_map = getattr(computers, "running", None)
+    activity_map = getattr(computers, "activity", None)
+    sid_key = session_id if isinstance(session_id, str) and session_id else None
+    start_epoch = epochs_map.get(sid_key, 0) if sid_key is not None and isinstance(epochs_map, dict) else 0
+    register_running = sid_key is not None and isinstance(running_map, dict) and isinstance(epochs_map, dict)
+    current_task = asyncio.current_task() if register_running else None
+    task_id = (
+        "unified-" + hashlib.sha256(f"{sid_key}:{start_epoch}".encode()).hexdigest()[:32]
+        if register_running
+        else None
+    )
+    running_record: dict[str, Any] | None = None
+    accepts_guard = _call_accepts_guard(call_fn)
+    outcome = "unavailable"
+
+    def _check_step_admission() -> None:
+        nonlocal device_still_permitted
+        if admission_check is not None:
+            admission_check()
+        if sid_key is not None and isinstance(epochs_map, dict) and epochs_map.get(sid_key, 0) != start_epoch:
+            raise AppError(
+                "Browser verification was interrupted before the next step.",
+                409,
+                code="verification_interrupted",
+            )
+        current_inventory = resolve_local_surfaces(app, session_id=session_id)
+        current_chosen = recommend_surface("verify_web", current_inventory)
+        if not isinstance(current_chosen, dict) or str(current_chosen.get("deviceId") or "") != str(device_id):
+            device_still_permitted = False
+            raise AppError(
+                "Local browser access is no longer permitted or ready for verification.",
+                409,
+                code="browser_admission_revoked",
+            )
 
     async def _call_reach(method: str, params: dict[str, Any]) -> Any:
-        return _unwrap_operation_result(_unwrap_reach_result(await call_fn(str(device_id), method, params)))
+        _check_step_admission()
+        step_params = dict(params)
+        if task_id is not None and not method.startswith("caller."):
+            step_params.setdefault("task", task_id)
+        if accepts_guard:
+            raw = await call_fn(str(device_id), method, step_params, guard=_check_step_admission)
+        else:
+            raw = await call_fn(str(device_id), method, step_params)
+        return _unwrap_operation_result(_unwrap_reach_result(raw))
 
     def _unknown(reason: str) -> dict[str, Any]:
         return make_verification_result(
@@ -833,43 +932,78 @@ async def verify_web_deliverable_fast(
             duration_ms=_elapsed_ms(started),
         )
 
+    if register_running and current_task is not None and sid_key is not None and isinstance(running_map, dict):
+        running_record = {
+            "taskId": task_id,
+            "deviceId": str(device_id),
+            "epoch": start_epoch,
+            "target": {},
+        }
+        running_map.setdefault(sid_key, {})[current_task] = running_record
+        if isinstance(activity_map, dict):
+            activity_map[sid_key] = {
+                "state": "working",
+                "summary": "Verifying deliverable in browser",
+                "canInterrupt": True,
+                "deviceId": str(device_id),
+                "target": {},
+            }
+            _publish_computer_activity(app)
+
     try:
         async with asyncio.timeout(timeout_s):
             open_data = await _call_reach("browser.open", {"url": target_url, "headless": True})
             opened_target = _extract_target(open_data)
+            if opened_target is not None and running_record is not None:
+                running_record["target"] = dict(opened_target)
             if (incomplete := _incomplete_status_reason(open_data, step_label="Browser open")) is not None:
                 return _unknown(incomplete)
             if opened_target is None:
                 return _unknown("Browser open did not return a valid page target.")
 
-            session = _FastVerifySession(call_reach=_call_reach, target=opened_target, timeout_s=timeout_s)
+            session = _FastVerifySession(
+                call_reach=_call_reach,
+                target=opened_target,
+                timeout_s=timeout_s,
+                has_interactions=bool(steps),
+            )
             session.checks.append({"name": "load", "status": "passed", "url": opened_target.get("url") or target_url})
 
             observe_data = await _call_reach("browser.observe", {"target": session.target, "screenshot": False})
             if (refreshed := _extract_target(observe_data)) is not None:
                 session.target = opened_target = refreshed
+                if running_record is not None:
+                    running_record["target"] = dict(refreshed)
             if (incomplete := _incomplete_status_reason(observe_data, step_label="Browser observe")) is not None:
                 return _unknown(incomplete)
             _refresh_session_handles(session, observe_data)
             _harvest_embedded_errors(observe_data, session.console_errors, session.page_errors)
             session.checks.append({"name": "observe", "status": "passed", "title": str(observe_data.get("title", "") if isinstance(observe_data, dict) else "")})
 
-            await _run_fast_interactions(session, interactions)
-            opened_target = session.target
-            if session.unknown_reason is not None:
-                return _unknown(session.unknown_reason)
+            if steps:
+                await _run_fast_interactions(session, steps)
+                opened_target = session.target
+                if session.unknown_reason is not None:
+                    return _unknown(session.unknown_reason)
 
             console_unknown = await _inspect_console_and_page_errors(session)
             opened_target = session.target
             if console_unknown is not None:
                 return _unknown(console_unknown)
 
+            outcome = "finished"
             return _finalize_fast_outcome(session, surface=surface, started=started)
 
     except TimeoutError:
         return _unknown(f"Verification timed out after {timeout_s:g}s.")
     except asyncio.CancelledError:
+        interrupt_fn = getattr(computers, "interrupt", None)
+        if register_running and sid_key is not None and callable(interrupt_fn):
+            with contextlib.suppress(Exception):
+                await asyncio.shield(interrupt_fn(sid_key))
         raise
+    except PermissionError as err:
+        return _unknown(str(err) or "Verification admission was revoked.")
     except AppError as err:
         if opened_target is None:
             opened_target = _extract_target_from_error(err)
@@ -889,13 +1023,39 @@ async def verify_web_deliverable_fast(
     except (ConnectionError, OSError, EOFError, RuntimeError) as err:
         return _unknown(f"Browser transport interrupted during verification: {err or type(err).__name__}.")
     finally:
-        if opened_target is not None:
+        if opened_target is not None and device_still_permitted:
             cleanup_budget = min(_CLEANUP_TIMEOUT_CAP_S, float(timeout_s))
             try:
                 async with asyncio.timeout(cleanup_budget):
                     await call_fn(str(device_id), "browser.close", {"target": opened_target})
             except Exception:
                 pass
+        if register_running and current_task is not None and sid_key is not None and isinstance(running_map, dict):
+            running_map.get(sid_key, {}).pop(current_task, None)
+            if not running_map.get(sid_key):
+                running_map.pop(sid_key, None)
+            if isinstance(activity_map, dict) and isinstance(epochs_map, dict):
+                pending = [
+                    row
+                    for row in running_map.get(sid_key, {}).values()
+                    if row.get("epoch") == epochs_map.get(sid_key, 0)
+                ]
+                if pending:
+                    remaining = pending[-1]
+                    activity_map[sid_key] = {
+                        "state": "working",
+                        "summary": "Using the selected computer",
+                        "canInterrupt": True,
+                        "deviceId": remaining["deviceId"],
+                        "target": remaining["target"],
+                    }
+                elif epochs_map.get(sid_key, 0) == start_epoch:
+                    activity_map[sid_key] = {
+                        "state": outcome,
+                        "summary": "Browser verification finished",
+                        "canInterrupt": False,
+                    }
+                _publish_computer_activity(app)
 
 
 # ---------------------------------------------------------------------------
@@ -1480,3 +1640,120 @@ async def run_reality_check_brokered(
         )
 
     return _map_reality_check_result(check_result, started=started, classify_report=classify_report)
+
+
+# ---------------------------------------------------------------------------
+# Host action schemas & dispatch (verification.surfaces / fast)
+# ---------------------------------------------------------------------------
+
+
+def definitions(schema: Callable[..., dict[str, Any]], string: Callable[..., dict[str, Any]]) -> dict[str, tuple[str, dict[str, Any]]]:
+    """Return closed, bounded action schemas for ``verification.*`` host actions."""
+    interaction_param_props: dict[str, Any] = {
+        "selector": string(1000),
+        "ref": string(200),
+        "text": string(4000),
+        "keys": {"oneOf": [string(200), {"type": "array", "maxItems": 32, "items": string(100)}]},
+        "url": string(4000),
+        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 60000},
+        "values": {"type": "array", "maxItems": 64, "items": string(500)},
+        "checked": {"type": "boolean"},
+        "x": {"type": "number"},
+        "y": {"type": "number"},
+        "button": {"enum": ["left", "right", "middle"]},
+        "count": {"type": "integer", "minimum": 1, "maximum": 10},
+        "state": string(100),
+        "frame_id": string(200),
+        "append": {"type": "boolean"},
+        "modifiers": {"type": "array", "maxItems": 8, "items": string(50)},
+    }
+    interaction_schema = schema(
+        {
+            **interaction_param_props,
+            "name": string(200),
+            "label": string(200),
+            "action": {"enum": sorted(_ALLOWED_FAST_ACTIONS)},
+            "expectSelector": string(1000),
+            "expectText": string(2000),
+            "params": schema(dict(interaction_param_props), []),
+        },
+        [],
+    )
+    return {
+        "verification.surfaces": (
+            "Read currently ready local execution surfaces without starting VMs, probing daemons, or mutating configuration.",
+            schema({"sessionId": string(200)}, []),
+        ),
+        "verification.fast": (
+            "Run bounded deterministic browser verification of a web URL on an already-ready local browser surface. Never stalls, requests setup, or expands authority; returns canonical EE5 state.",
+            schema(
+                {
+                    "url": {**string(4000), "minLength": 1},
+                    "sessionId": string(200),
+                    "interactions": {
+                        "type": "array",
+                        "maxItems": MAX_FAST_INTERACTIONS,
+                        "items": interaction_schema,
+                    },
+                    "timeoutSeconds": {
+                        "type": "number",
+                        "minimum": MIN_FAST_TIMEOUT_S,
+                        "maximum": MAX_FAST_TIMEOUT_S,
+                    },
+                },
+                ["url"],
+            ),
+        ),
+    }
+
+
+async def dispatch(
+    app: Any,
+    action: str,
+    args: Mapping[str, Any],
+    origin: str,
+    caller: str | None = None,
+    *,
+    admission_check: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    """Dispatch ``verification.*`` host actions with calling-conversation scoping."""
+    if admission_check is not None:
+        admission_check()
+    sid = args.get("sessionId") or caller
+    if origin not in {"ui", "user"} and (not caller or sid != caller):
+        raise AppError("Verification actions must target the calling conversation.", 409)
+    if action == "verification.surfaces":
+        return {
+            "accepted": True,
+            "effects": [],
+            "result": resolve_local_surfaces(app, session_id=sid),
+        }
+    if action == "verification.fast":
+        timeout_raw = args.get("timeoutSeconds", 15.0)
+        if (
+            isinstance(timeout_raw, bool)
+            or not isinstance(timeout_raw, (int, float))
+            or not math.isfinite(timeout_raw)
+            or not (MIN_FAST_TIMEOUT_S <= timeout_raw <= MAX_FAST_TIMEOUT_S)
+        ):
+            raise AppError(
+                f"timeoutSeconds must be a finite number between {MIN_FAST_TIMEOUT_S:g} and {MAX_FAST_TIMEOUT_S:g}.",
+                400,
+            )
+        try:
+            result = await verify_web_deliverable_fast(
+                app,
+                url=str(args["url"]),
+                session_id=sid,
+                interactions=args.get("interactions"),
+                timeout_s=float(timeout_raw),
+                admission_check=admission_check,
+            )
+        except ValueError as exc:
+            raise AppError(str(exc), 400) from None
+        return {
+            "accepted": True,
+            "effects": [],
+            "result": result,
+        }
+    raise AppError(f"Unknown verification action: {action}", 404)

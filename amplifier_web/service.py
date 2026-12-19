@@ -433,6 +433,8 @@ ACTION_DEFINITIONS.update(chat_helpers_definitions(schema, string))
 ACTION_DEFINITIONS.update(suggestion_definitions(schema, string))
 from .instance_branding import InstanceBranding, definitions as instance_branding_definitions
 INSTANCE_BRANDING_ACTIONS = _register_actions(instance_branding_definitions(schema, string))
+from .deliverable_verification import definitions as verification_definitions
+VERIFICATION_ACTIONS = _register_actions(verification_definitions(schema, string))
 
 from .session_identity import ID_ACTIONS as SESSION_ID_ACTIONS
 # Host-owned classifications, not capabilities inferred from an action's suffix.
@@ -463,6 +465,7 @@ for _access, _actions in {
     "peer_read": {
         "maintenance.repairInfo",
         "instanceBranding.get",
+        "verification.surfaces",
         "settings.connection.services",
         "session.inspect", "session.titlePreview", "session.history", "session.deletePreview", "session.export",
         "session.exportDeliver", "session.sharePreview", "session.shareRead", "session.shareList",
@@ -480,6 +483,7 @@ for _access, _actions in {
         *suggestion_definitions(schema, string),
         "providers.configureChatHelpers",
         "instanceBranding.update", "instanceBranding.reset",
+        "verification.fast",
         *configuration_recovery_definitions(schema, string),
         *patch_placement_definitions(schema, string),
         "worktree.create", "worktree.attach", "worktree.handoff",
@@ -2408,7 +2412,7 @@ class AppService:
         passive_task = action in {'task.get', 'task.history', 'task.detail', 'task.receipt'} or (
             action == 'runtime.control' and isinstance(args.get('operation'), str) and args['operation'] in
             {'task.get', 'task.history', 'task.detail', 'task.receipt'})
-        passive_metadata = passive_task or action.startswith('session.suggestion.') or action in {'assignment.brief', 'coordination.list', 'conversation.configuration', 'context.maintenance.status', 'conversation.pause', 'conversation.resume'}
+        passive_metadata = passive_task or action.startswith('session.suggestion.') or action in {'assignment.brief', 'coordination.list', 'conversation.configuration', 'context.maintenance.status', 'conversation.pause', 'conversation.resume', 'verification.surfaces'}
         if action in {'workspace.environments.removal.read', 'workspace.environments.removal.list'}:
             # Exact retained IDs only. General alias resolution can refresh
             # history and admit a dormant owner before the passive read runs.
@@ -2908,6 +2912,9 @@ class AppService:
                 origin, caller_session_id, command_id)
         if action.startswith('computers.'):
             return await self.computers.dispatch(action, args, origin, caller_session_id, command_id)
+        if action in VERIFICATION_ACTIONS:
+            from .deliverable_verification import dispatch as verification_dispatch
+            return await verification_dispatch(self, action, args, origin, caller_session_id, admission_check=admission_check)
         if action.startswith('ink.'):
             if origin == 'agent' and (not caller_session_id or args.get('sessionId') != caller_session_id):
                 raise AppError('Ink operations belong to the calling conversation.', 403)
@@ -7183,6 +7190,10 @@ class AppService:
                 if action_args.get('sessionId', session_id) != session_id:
                     raise AppError('Computer access must target the calling conversation.', 409)
                 action_args['sessionId'] = session_id
+            if args['action'].startswith('verification.'):
+                if action_args.get('sessionId', session_id) != session_id:
+                    raise AppError('Verification actions must target the calling conversation.', 409)
+                action_args['sessionId'] = session_id
             if args['action'].startswith(('voice.visual.', 'computer.visual.')):
                 if action_args.get('sessionId', session_id) != session_id:
                     raise AppError('Visual capture must target the calling conversation.', 409)
@@ -7226,7 +7237,7 @@ class AppService:
                     result['result'] = {**result['result'], 'sessionId': action_args['sessionId'], 'readOnly': True}
                 return result
             compact_smart_tool = args['action'].startswith('smartTools.')
-            compact_domain_receipt = args['action'] in SETTINGS_ACTIONS or args['action'].startswith(('session.handoff.', 'capability.', 'coordination.', 'worktree.', 'assignment.', 'integration.', 'workspace.', 'permissions.', 'providers.', 'configuration.', 'bundles.', 'modules.', 'sources.', 'locations.', 'outputs.', 'instanceBranding.')) or args['action'] == 'runtime.provenance'
+            compact_domain_receipt = args['action'] in SETTINGS_ACTIONS or args['action'].startswith(('session.handoff.', 'capability.', 'coordination.', 'worktree.', 'assignment.', 'integration.', 'workspace.', 'permissions.', 'providers.', 'configuration.', 'bundles.', 'modules.', 'sources.', 'locations.', 'outputs.', 'instanceBranding.', 'verification.')) or args['action'] == 'runtime.provenance'
             task_action = action_args.get('operation') if args['action'] == 'runtime.control' else args['action']
             compact_task_receipt = (isinstance(task_action, str) and task_action in task_definitions(schema, string)
                                     or args['action'].startswith('assignment.task.'))
