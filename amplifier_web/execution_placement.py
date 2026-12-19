@@ -18,6 +18,23 @@ _INTENT_PREFERENCES: dict[str, tuple[str, ...]] = {
 }
 
 
+def _local_device_flags(computers) -> dict[str, bool]:
+    rows_fn = getattr(computers, "rows", None)
+    if not callable(rows_fn):
+        return {}
+    try:
+        rows = rows_fn()
+    except Exception:
+        return {}
+    if not isinstance(rows, list):
+        return {}
+    flags: dict[str, bool] = {}
+    for row in rows:
+        if isinstance(row, dict) and row.get("id") is not None:
+            flags[str(row["id"])] = row.get("reachLocal") is True
+    return flags
+
+
 def _resolve_computers(app, session_id: str | None) -> tuple[dict, dict]:
     computers = getattr(app, "computers", None)
     project = getattr(computers, "project", None)
@@ -30,10 +47,22 @@ def _resolve_computers(app, session_id: str | None) -> tuple[dict, dict]:
         except Exception:
             devices = []
 
+    local_flags = _local_device_flags(computers)
+
+    def _is_local(device: dict) -> bool:
+        device_id = device.get("id")
+        if device_id is not None and str(device_id) in local_flags:
+            return local_flags[str(device_id)] is True
+        return device.get("reachLocal") is True
+
+    # Restrict local surfaces strictly to reachLocal=True rows (matching computers.py:409)
+    # so local URLs (file://, 127.0.0.1) can never route to a linked remote peer.
+    local_devices = [d for d in devices if _is_local(d)]
+
     browser_only = next(
         (
             d
-            for d in devices
+            for d in local_devices
             if d.get("state") == "ready"
             and d.get("accessMode") == "browser-only"
             and d.get("browserReady") is True
@@ -41,7 +70,7 @@ def _resolve_computers(app, session_id: str | None) -> tuple[dict, dict]:
         None,
     )
     any_browser = browser_only or next(
-        (d for d in devices if d.get("state") == "ready" and d.get("browserReady") is True),
+        (d for d in local_devices if d.get("state") == "ready" and d.get("browserReady") is True),
         None,
     )
     if any_browser is not None:
@@ -56,7 +85,7 @@ def _resolve_computers(app, session_id: str | None) -> tuple[dict, dict]:
         configured_browser = next(
             (
                 d
-                for d in devices
+                for d in local_devices
                 if d.get("accessMode") == "browser-only" or d.get("browserReady") is False
             ),
             None,
@@ -76,7 +105,7 @@ def _resolve_computers(app, session_id: str | None) -> tuple[dict, dict]:
     personal = next(
         (
             d
-            for d in devices
+            for d in local_devices
             if d.get("state") == "ready"
             and d.get("accessMode") == "full-computer"
             and (d.get("desktopReady") is True or d.get("browserReady") is True)
@@ -94,7 +123,7 @@ def _resolve_computers(app, session_id: str | None) -> tuple[dict, dict]:
         }
     else:
         configured_personal = next(
-            (d for d in devices if d.get("accessMode") == "full-computer"),
+            (d for d in local_devices if d.get("accessMode") == "full-computer"),
             None,
         )
         personal_computer = {

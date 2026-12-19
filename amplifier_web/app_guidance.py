@@ -24,7 +24,7 @@ Respect configured file paths. Configure capabilities only for actual needs; ins
 
 Deliver artifacts with outputs. or canvas.show (including interactive MCP Apps via kind:"mcp-app"): one full preview surface at a time, inline OR Canvas. Use receipt identities, never invented IDs. Saving is not observed rendering; a preview is not execution proof. Use typed images, not base64 text; discover image capabilities before generation/editing. Read relevant output/Canvas procedures.
 
-When a browser is already ready via computers, verify interactive web deliverables before presenting; when an isolated environment (workspace.environments.*) is already ready, prefer it for untrusted files, clean installs or multi-service previews — otherwise proceed normally and never ask the user to set one up for this. Speak in plain user outcomes, not internal tool names.
+When a browser is already ready via computers (or verification.surfaces), verify interactive web deliverables with verification.fast before presenting; when an isolated environment (workspace.environments.*) is already ready, prefer it for untrusted files, clean installs or multi-service previews — otherwise proceed normally and never ask the user to set one up for this. Speak in plain user outcomes, not internal tool names.
 '''
 
 COMMON_GUIDANCE += '\n' + READ_GUIDANCE + '\n'

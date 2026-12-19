@@ -752,6 +752,7 @@ def test_execution_placement_read_only_resolver_and_recommendations(tmp_path, mo
                         "accessMode": "browser-only",
                         "browserReady": True,
                         "desktopReady": False,
+                        "reachLocal": True,
                     }
                 ]
             }
@@ -806,6 +807,7 @@ def test_execution_placement_read_only_resolver_and_recommendations(tmp_path, mo
                         "accessMode": "browser-only",
                         "browserReady": False,
                         "desktopReady": False,
+                        "reachLocal": True,
                     }
                 ]
             }
@@ -816,10 +818,80 @@ def test_execution_placement_read_only_resolver_and_recommendations(tmp_path, mo
     assert unready_inv["surfaces"]["separate_browser"]["status"] == "configured"
     assert placement.recommend_surface("verify_web", unready_inv) is None
 
+    # Remote linked peers (reachLocal=False in computers.rows()) MUST NEVER resolve as local surfaces.
+    remote_only_app = SimpleNamespace(
+        data_dir=tmp_path,
+        computers=SimpleNamespace(
+            rows=lambda: [
+                {"id": "peer-remote-browser", "reachLocal": False, "connectionState": "ready"},
+                {"id": "peer-remote-full", "reachLocal": False, "connectionState": "ready"},
+            ],
+            project=lambda _sid=None: {
+                "devices": [
+                    {
+                        "id": "peer-remote-browser",
+                        "state": "ready",
+                        "accessMode": "browser-only",
+                        "browserReady": True,
+                        "desktopReady": False,
+                    },
+                    {
+                        "id": "peer-remote-full",
+                        "state": "ready",
+                        "accessMode": "full-computer",
+                        "browserReady": True,
+                        "desktopReady": True,
+                    },
+                ]
+            },
+        ),
+    )
+    remote_only_inv = placement.resolve_local_surfaces(remote_only_app)
+    assert remote_only_inv["surfaces"]["separate_browser"]["available"] is False
+    assert remote_only_inv["surfaces"]["separate_browser"]["status"] == "unavailable"
+    assert remote_only_inv["surfaces"]["personal_computer"]["available"] is False
+    assert remote_only_inv["surfaces"]["personal_computer"]["status"] == "unavailable"
+    assert placement.recommend_surface("verify_web", remote_only_inv) is None
+
+    # With BOTH a ready remote peer (listed first) and a ready local browser, ONLY local is selected.
+    mixed_app = SimpleNamespace(
+        data_dir=tmp_path,
+        computers=SimpleNamespace(
+            rows=lambda: [
+                {"id": "peer-remote-1", "reachLocal": False, "connectionState": "ready"},
+                {"id": "reach-local-2", "reachLocal": True, "connectionState": "ready"},
+            ],
+            project=lambda _sid=None: {
+                "devices": [
+                    {
+                        "id": "peer-remote-1",
+                        "state": "ready",
+                        "accessMode": "browser-only",
+                        "browserReady": True,
+                        "desktopReady": False,
+                    },
+                    {
+                        "id": "reach-local-2",
+                        "state": "ready",
+                        "accessMode": "browser-only",
+                        "browserReady": True,
+                        "desktopReady": False,
+                    },
+                ]
+            },
+        ),
+    )
+    mixed_inv = placement.resolve_local_surfaces(mixed_app)
+    assert mixed_inv["surfaces"]["separate_browser"]["available"] is True
+    assert mixed_inv["surfaces"]["separate_browser"]["deviceId"] == "reach-local-2"
+    assert placement.recommend_surface("verify_web", mixed_inv)["deviceId"] == "reach-local-2"
+
 
 def test_common_guidance_includes_conditional_ootb_verification_and_isolation_within_budget():
     assert len(app_guidance.CANVAS_GUIDANCE.encode("utf-8")) < 6400
     assert "When a browser is already ready via computers" in app_guidance.COMMON_GUIDANCE
+    assert "verification.surfaces" in app_guidance.COMMON_GUIDANCE
+    assert "verification.fast" in app_guidance.COMMON_GUIDANCE
     assert "when an isolated environment (workspace.environments.*) is already ready" in app_guidance.COMMON_GUIDANCE
     assert "never ask the user to set one up for this" in app_guidance.COMMON_GUIDANCE
     assert "plain user outcomes" in app_guidance.COMMON_GUIDANCE

@@ -19,7 +19,9 @@ import asyncio
 import contextlib
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+import hashlib
 import importlib
+import inspect
 import math
 from pathlib import Path
 import sys
@@ -51,8 +53,11 @@ VERIFICATION_STATE_LABELS: dict[VerificationState, str] = {
 }
 
 MAX_FAST_INTERACTIONS = 20
-MIN_FAST_TIMEOUT_S = 1.0
+MIN_FAST_TIMEOUT_S = 5.0
 MAX_FAST_TIMEOUT_S = 60.0
+MIN_DEEP_TIMEOUT_S = 5.0
+MAX_DEEP_TIMEOUT_S = 120.0
+MAX_DEEP_CRITERIA = 10
 _CLEANUP_TIMEOUT_CAP_S = 3.0
 
 _ALLOWED_FAST_ACTIONS = frozenset({
@@ -805,6 +810,24 @@ def _validate_fast_inputs(interactions: Sequence[Mapping[str, Any]] | None, time
             raise ValueError(f"Fast verification supports at most {MAX_FAST_INTERACTIONS} interactions.")
 
 
+def _call_accepts_guard(call_fn: Any) -> bool:
+    try:
+        sig = inspect.signature(call_fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "guard":
+            return True
+    return False
+
+
+def _publish_computer_activity(app: Any) -> None:
+    publish = getattr(app, "_publish_changes", None)
+    if callable(publish):
+        with contextlib.suppress(Exception):
+            publish(globals={"computerSelections"})
+
+
 async def verify_web_deliverable_fast(
     app: Any,
     *,
@@ -812,12 +835,15 @@ async def verify_web_deliverable_fast(
     session_id: str | None = None,
     interactions: Sequence[Mapping[str, Any]] | None = None,
     timeout_s: float = 15.0,
+    admission_check: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Run a bounded deterministic browser verification over Amplifier's ready local Reach surface.
 
     Resolves local readiness through ``execution_placement.resolve_local_surfaces`` first.
-    If no ready browser surface exists, returns ``not_checked`` immediately without
-    stalling, prompting setup, or synthesizing a pass.
+    If no ready local browser surface exists, returns ``not_checked`` immediately without
+    stalling, prompting setup, or synthesizing a pass. Re-verifies admission, interrupt
+    epoch, and local browser readiness before every browser step so mid-run revocation
+    or interruption immediately aborts subsequent steps.
     """
     started = time.monotonic()
     _validate_fast_inputs(interactions, timeout_s)
@@ -849,9 +875,54 @@ async def verify_web_deliverable_fast(
     target_url = url.strip()
     opened_target: dict[str, Any] | None = None
     session: _FastVerifySession | None = None
+    device_still_permitted = True
+
+    epochs_map = getattr(computers, "epochs", None)
+    running_map = getattr(computers, "running", None)
+    activity_map = getattr(computers, "activity", None)
+    sid_key = session_id if isinstance(session_id, str) and session_id else None
+    start_epoch = epochs_map.get(sid_key, 0) if sid_key is not None and isinstance(epochs_map, dict) else 0
+    register_running = sid_key is not None and isinstance(running_map, dict) and isinstance(epochs_map, dict)
+    current_task = asyncio.current_task() if register_running else None
+    task_id = (
+        "unified-" + hashlib.sha256(f"{sid_key}:{start_epoch}".encode()).hexdigest()[:32]
+        if register_running
+        else None
+    )
+    running_record: dict[str, Any] | None = None
+    accepts_guard = _call_accepts_guard(call_fn)
+    outcome = "unavailable"
+
+    def _check_step_admission() -> None:
+        nonlocal device_still_permitted
+        if admission_check is not None:
+            admission_check()
+        if sid_key is not None and isinstance(epochs_map, dict) and epochs_map.get(sid_key, 0) != start_epoch:
+            raise AppError(
+                "Browser verification was interrupted before the next step.",
+                409,
+                code="verification_interrupted",
+            )
+        current_inventory = resolve_local_surfaces(app, session_id=session_id)
+        current_chosen = recommend_surface("verify_web", current_inventory)
+        if not isinstance(current_chosen, dict) or str(current_chosen.get("deviceId") or "") != str(device_id):
+            device_still_permitted = False
+            raise AppError(
+                "Local browser access is no longer permitted or ready for verification.",
+                409,
+                code="browser_admission_revoked",
+            )
 
     async def _call_reach(method: str, params: dict[str, Any]) -> Any:
-        return _unwrap_operation_result(_unwrap_reach_result(await call_fn(str(device_id), method, params)))
+        _check_step_admission()
+        step_params = dict(params)
+        if task_id is not None and not method.startswith("caller."):
+            step_params.setdefault("task", task_id)
+        if accepts_guard:
+            raw = await call_fn(str(device_id), method, step_params, guard=_check_step_admission)
+        else:
+            raw = await call_fn(str(device_id), method, step_params)
+        return _unwrap_operation_result(_unwrap_reach_result(raw))
 
     def _unknown(reason: str) -> dict[str, Any]:
         return make_verification_result(
@@ -864,10 +935,30 @@ async def verify_web_deliverable_fast(
             duration_ms=_elapsed_ms(started),
         )
 
+    if register_running and current_task is not None and sid_key is not None and isinstance(running_map, dict):
+        running_record = {
+            "taskId": task_id,
+            "deviceId": str(device_id),
+            "epoch": start_epoch,
+            "target": {},
+        }
+        running_map.setdefault(sid_key, {})[current_task] = running_record
+        if isinstance(activity_map, dict):
+            activity_map[sid_key] = {
+                "state": "working",
+                "summary": "Verifying deliverable in browser",
+                "canInterrupt": True,
+                "deviceId": str(device_id),
+                "target": {},
+            }
+            _publish_computer_activity(app)
+
     try:
         async with asyncio.timeout(timeout_s):
             open_data = await _call_reach("browser.open", {"url": target_url, "headless": True})
             opened_target = _extract_target(open_data)
+            if opened_target is not None and running_record is not None:
+                running_record["target"] = dict(opened_target)
             if (incomplete := _incomplete_status_reason(open_data, step_label="Browser open")) is not None:
                 return _unknown(incomplete)
             if opened_target is None:
@@ -884,6 +975,8 @@ async def verify_web_deliverable_fast(
             observe_data = await _call_reach("browser.observe", {"target": session.target, "screenshot": False})
             if (refreshed := _extract_target(observe_data)) is not None:
                 session.target = opened_target = refreshed
+                if running_record is not None:
+                    running_record["target"] = dict(refreshed)
             if (incomplete := _incomplete_status_reason(observe_data, step_label="Browser observe")) is not None:
                 return _unknown(incomplete)
             _refresh_session_handles(session, observe_data)
@@ -901,12 +994,19 @@ async def verify_web_deliverable_fast(
             if console_unknown is not None:
                 return _unknown(console_unknown)
 
+            outcome = "finished"
             return _finalize_fast_outcome(session, surface=surface, started=started)
 
     except TimeoutError:
         return _unknown(f"Verification timed out after {timeout_s:g}s.")
     except asyncio.CancelledError:
+        interrupt_fn = getattr(computers, "interrupt", None)
+        if register_running and sid_key is not None and callable(interrupt_fn):
+            with contextlib.suppress(Exception):
+                await asyncio.shield(interrupt_fn(sid_key))
         raise
+    except PermissionError as err:
+        return _unknown(str(err) or "Verification admission was revoked.")
     except AppError as err:
         if opened_target is None:
             opened_target = _extract_target_from_error(err)
@@ -926,13 +1026,39 @@ async def verify_web_deliverable_fast(
     except (ConnectionError, OSError, EOFError, RuntimeError) as err:
         return _unknown(f"Browser transport interrupted during verification: {err or type(err).__name__}.")
     finally:
-        if opened_target is not None:
+        if opened_target is not None and device_still_permitted:
             cleanup_budget = min(_CLEANUP_TIMEOUT_CAP_S, float(timeout_s))
             try:
                 async with asyncio.timeout(cleanup_budget):
                     await call_fn(str(device_id), "browser.close", {"target": opened_target})
             except Exception:
                 pass
+        if register_running and current_task is not None and sid_key is not None and isinstance(running_map, dict):
+            running_map.get(sid_key, {}).pop(current_task, None)
+            if not running_map.get(sid_key):
+                running_map.pop(sid_key, None)
+            if isinstance(activity_map, dict) and isinstance(epochs_map, dict):
+                pending = [
+                    row
+                    for row in running_map.get(sid_key, {}).values()
+                    if row.get("epoch") == epochs_map.get(sid_key, 0)
+                ]
+                if pending:
+                    remaining = pending[-1]
+                    activity_map[sid_key] = {
+                        "state": "working",
+                        "summary": "Using the selected computer",
+                        "canInterrupt": True,
+                        "deviceId": remaining["deviceId"],
+                        "target": remaining["target"],
+                    }
+                elif epochs_map.get(sid_key, 0) == start_epoch:
+                    activity_map[sid_key] = {
+                        "state": outcome,
+                        "summary": "Browser verification finished",
+                        "canInterrupt": False,
+                    }
+                _publish_computer_activity(app)
 
 
 # ---------------------------------------------------------------------------
@@ -1519,8 +1645,209 @@ async def run_reality_check_brokered(
     return _map_reality_check_result(check_result, started=started, classify_report=classify_report)
 
 
+def _resolve_host_brokered_runner(
+    app: Any,
+    *,
+    session_id: str | None,
+    admission_check: Callable[[], None] | None,
+    timeout_s: float,
+) -> Callable[[BrokeredRunContext], Awaitable[Any]] | None:
+    """Resolve a host-side inference callback for ``verification.deep`` without leaking keys."""
+    explicit = getattr(app, "verification_runner", None)
+    if callable(explicit):
+
+        async def _guarded_explicit(ctx: BrokeredRunContext) -> Any:
+            if admission_check is not None:
+                admission_check()
+            if ctx.is_cancelled:
+                return _make_agent_result(cancelled=True, session_id=ctx.owner_session_id)
+            return await explicit(ctx)
+
+        return _guarded_explicit
+
+    data_dir = getattr(app, "data_dir", None)
+    if data_dir is None:
+        return None
+    try:
+        from .chat_helpers import complete_helper, resolve_helper_model
+        from .provider_catalog import ProviderCatalog
+        from .setup import SetupManager
+
+        catalog = getattr(getattr(app, "management", None), "provider_catalog", None)
+        if catalog is None:
+            catalog = ProviderCatalog(Path(data_dir) / "cache" / "provider-catalogs.json")
+        setup = SetupManager(data_dir, global_only=True, allow_missing_workspace=True, catalog=catalog)
+        workspace = None
+        if session_id and callable(getattr(app, "_session", None)):
+            with contextlib.suppress(Exception):
+                sess = app._session(session_id, hydrate=False)
+                if isinstance(sess, dict):
+                    workspace = sess.get("workspace")
+        resolved = resolve_helper_model(setup, workspace)
+        if not resolved.get("configured") or not resolved.get("provider"):
+            return None
+    except Exception:
+        return None
+
+    async def _host_runner(ctx: BrokeredRunContext) -> dict[str, Any]:
+        if admission_check is not None:
+            admission_check()
+        if ctx.is_cancelled:
+            return {"text": "", "cancelled": True, "session_id": ctx.owner_session_id}
+        prompt = str(getattr(ctx.request, "initial_message", "") or "").strip()
+        steering = ctx.pop_steering()
+        if steering:
+            prompt = (prompt + "\n\n" + "\n".join(steering)).strip()
+        system_prompt = getattr(ctx.request, "system_prompt", None)
+        req_timeout = getattr(ctx.request, "timeout_seconds", None)
+        call_timeout = (
+            min(float(timeout_s), float(req_timeout))
+            if isinstance(req_timeout, (int, float)) and not isinstance(req_timeout, bool) and req_timeout > 0
+            else float(timeout_s)
+        )
+        reply = await complete_helper(
+            setup,
+            workspace,
+            prompt=prompt,
+            system_prompt=system_prompt if isinstance(system_prompt, str) else None,
+            max_output_tokens=2048,
+            timeout=max(5, int(round(call_timeout))),
+        )
+        return {
+            "text": str(reply.get("text") or "") if isinstance(reply, Mapping) else str(reply or ""),
+            "session_id": ctx.owner_session_id,
+        }
+
+    return _host_runner
+
+
+def _normalize_deep_criteria(criteria: Sequence[Any] | None) -> tuple[str, ...]:
+    if criteria is None:
+        return ()
+    if isinstance(criteria, (str, bytes)) or not isinstance(criteria, Sequence):
+        raise ValueError("criteria must be a list of non-empty strings.")
+    if len(criteria) > MAX_DEEP_CRITERIA:
+        raise ValueError(f"Deep verification supports at most {MAX_DEEP_CRITERIA} criteria.")
+    normalized: list[str] = []
+    for item in criteria:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError("Each criterion must be a non-empty string.")
+        normalized.append(item.strip())
+    return tuple(normalized)
+
+
+async def verify_deliverable_deep(
+    app: Any,
+    *,
+    url: str | None = None,
+    target: str | None = None,
+    criteria: Sequence[str] | None = None,
+    session_id: str | None = None,
+    timeout_s: float = 60.0,
+    admission_check: Callable[[], None] | None = None,
+    runner: Callable[[BrokeredRunContext], Awaitable[Any]] | None = None,
+    classify_report: Callable[[Any], VerificationState | Literal["passed"] | None] | None = None,
+) -> dict[str, Any]:
+    """Run bounded deep verification through ``run_reality_check_brokered`` with host-brokered inference.
+
+    Returns a clean EE5 ``not_checked`` result immediately when Reality Check, a ready local
+    browser, or host-brokered inference is unavailable — never stalling, installing packages,
+    prompting setup, or forwarding raw provider credentials.
+    """
+    started = time.monotonic()
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise ValueError("timeout_s must be a positive finite number.")
+    clean_criteria = _normalize_deep_criteria(criteria)
+
+    clean_url = url.strip() if isinstance(url, str) and url.strip() else None
+    clean_target = target.strip() if isinstance(target, str) and target.strip() else None
+    if clean_url is None and clean_target is None:
+        raise ValueError("Deep verification requires a non-empty url or target.")
+    if clean_url is not None and not _is_verifiable_url(clean_url):
+        return make_verification_result(
+            state="not_checked",
+            reason="Deliverable URL is missing or unsupported for deep verification.",
+            surface=None,
+            duration_ms=_elapsed_ms(started),
+        )
+
+    if admission_check is not None:
+        admission_check()
+
+    inventory = resolve_local_surfaces(app, session_id=session_id)
+    chosen = recommend_surface("verify_web", inventory)
+    device_id = chosen.get("deviceId") if isinstance(chosen, dict) else None
+    if chosen is None or not device_id:
+        return make_verification_result(
+            state="not_checked",
+            reason="No ready local browser is available for deep verification.",
+            surface=None,
+            duration_ms=_elapsed_ms(started),
+        )
+
+    rc_lib = _import_reality_check_lib()
+    if rc_lib is None or not callable(getattr(rc_lib, "check_software", None)):
+        return make_verification_result(
+            state="not_checked",
+            reason="Deep verification (reality-check) is not installed in this runtime.",
+            surface="reality_check",
+            duration_ms=_elapsed_ms(started),
+        )
+
+    resolved_runner = runner or _resolve_host_brokered_runner(
+        app,
+        session_id=session_id,
+        admission_check=admission_check,
+        timeout_s=float(timeout_s),
+    )
+    if resolved_runner is None:
+        return make_verification_result(
+            state="not_checked",
+            reason="Host-brokered inference is not configured for deep verification.",
+            surface="reality_check",
+            duration_ms=_elapsed_ms(started),
+        )
+
+    effective_target = clean_url or clean_target or ""
+    if clean_criteria:
+        bullet_lines = "\n".join(f"- {item}" for item in clean_criteria)
+        request_text = f"Verify {effective_target} against these criteria:\n{bullet_lines}"
+    else:
+        request_text = f"Verify {effective_target} works cleanly for a real user."
+
+    def _preflight() -> None:
+        if admission_check is not None:
+            try:
+                admission_check()
+            except (AppError, PermissionError) as exc:
+                _raise_broker_error(
+                    "broker-revoked",
+                    str(exc) or "Verification admission was revoked.",
+                    "Start a new verification from an active Amplifier session.",
+                )
+        current_inventory = resolve_local_surfaces(app, session_id=session_id)
+        current_chosen = recommend_surface("verify_web", current_inventory)
+        if not isinstance(current_chosen, dict) or str(current_chosen.get("deviceId") or "") != str(device_id):
+            _raise_broker_error(
+                "broker-revoked",
+                "Local browser access is no longer permitted or ready for deep verification.",
+                "Reconnect the local browser before retrying deep verification.",
+            )
+
+    return await run_reality_check_brokered(
+        request=request_text,
+        runner=resolved_runner,
+        target=effective_target,
+        owner_session_id=session_id,
+        timeout_seconds=max(1, int(round(float(timeout_s)))),
+        extra_env={},
+        preflight_check=_preflight,
+        classify_report=classify_report,
+    )
+
+
 # ---------------------------------------------------------------------------
-# Host action schemas & dispatch (verification.surfaces / verification.fast)
+# Host action schemas & dispatch (verification.surfaces / fast / deep)
 # ---------------------------------------------------------------------------
 
 
@@ -1581,6 +1908,27 @@ def definitions(schema: Callable[..., dict[str, Any]], string: Callable[..., dic
                 ["url"],
             ),
         ),
+        "verification.deep": (
+            "Run bounded autonomous Reality Check verification using host-brokered inference over an already-ready local browser surface. Never stalls, installs packages, prompts setup, or forwards raw credentials; returns canonical EE5 state.",
+            schema(
+                {
+                    "url": {**string(4000), "minLength": 1},
+                    "target": {**string(4000), "minLength": 1},
+                    "criteria": {
+                        "type": "array",
+                        "maxItems": MAX_DEEP_CRITERIA,
+                        "items": {**string(1000), "minLength": 1},
+                    },
+                    "sessionId": string(200),
+                    "timeoutSeconds": {
+                        "type": "number",
+                        "minimum": MIN_DEEP_TIMEOUT_S,
+                        "maximum": MAX_DEEP_TIMEOUT_S,
+                    },
+                },
+                [],
+            ),
+        ),
     }
 
 
@@ -1624,6 +1972,42 @@ async def dispatch(
                 session_id=sid,
                 interactions=args.get("interactions"),
                 timeout_s=float(timeout_raw),
+                admission_check=admission_check,
+            )
+        except ValueError as exc:
+            raise AppError(str(exc), 400) from None
+        return {
+            "accepted": True,
+            "effects": [],
+            "result": result,
+        }
+    if action == "verification.deep":
+        timeout_raw = args.get("timeoutSeconds", 60.0)
+        if (
+            isinstance(timeout_raw, bool)
+            or not isinstance(timeout_raw, (int, float))
+            or not math.isfinite(timeout_raw)
+            or not (MIN_DEEP_TIMEOUT_S <= timeout_raw <= MAX_DEEP_TIMEOUT_S)
+        ):
+            raise AppError(
+                f"timeoutSeconds must be a finite number between {MIN_DEEP_TIMEOUT_S:g} and {MAX_DEEP_TIMEOUT_S:g}.",
+                400,
+            )
+        raw_url = args.get("url")
+        raw_target = args.get("target")
+        if (not isinstance(raw_url, str) or not raw_url.strip()) and (
+            not isinstance(raw_target, str) or not raw_target.strip()
+        ):
+            raise AppError("verification.deep requires a non-empty url or target.", 400)
+        try:
+            result = await verify_deliverable_deep(
+                app,
+                url=raw_url if isinstance(raw_url, str) else None,
+                target=raw_target if isinstance(raw_target, str) else None,
+                criteria=args.get("criteria"),
+                session_id=sid,
+                timeout_s=float(timeout_raw),
+                admission_check=admission_check,
             )
         except ValueError as exc:
             raise AppError(str(exc), 400) from None

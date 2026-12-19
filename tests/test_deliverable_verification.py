@@ -284,13 +284,14 @@ class _FakeReachComputers:
         raise AssertionError(f"Unhandled method {method}")
 
 
-def _ready_browser_device(device_id: str = "local-browser") -> dict:
+def _ready_browser_device(device_id: str = "local-browser", *, reach_local: bool = True) -> dict:
     return {
         "id": device_id,
         "state": "ready",
         "accessMode": "browser-only",
         "browserReady": True,
         "desktopReady": False,
+        "reachLocal": reach_local,
     }
 
 
@@ -1452,6 +1453,7 @@ async def test_fast_verify_respects_personal_computer_browser_readiness():
             "accessMode": "full-computer",
             "desktopReady": True,
             "browserReady": False,
+            "reachLocal": True,
         }]
     )
     res_desktop_only = await dv.verify_web_deliverable_fast(
@@ -1471,6 +1473,7 @@ async def test_fast_verify_respects_personal_computer_browser_readiness():
                 "accessMode": "full-computer",
                 "desktopReady": True,
                 "browserReady": True,
+                "reachLocal": True,
             }],
             click_updates_text="Done",
         )
@@ -1498,10 +1501,13 @@ async def test_verification_actions_catalog_and_schema_validation(tmp_path):
 
     assert "verification.surfaces" in ACTION_DEFINITIONS
     assert "verification.fast" in ACTION_DEFINITIONS
+    assert "verification.deep" in ACTION_DEFINITIONS
     assert ACTION_POLICIES["verification.surfaces"]["access"] == "peer_read"
     assert ACTION_POLICIES["verification.fast"]["access"] == "domain_authoritative"
+    assert ACTION_POLICIES["verification.deep"]["access"] == "domain_authoritative"
     assert "verification.surfaces" in SAFE_ACTIONS
     assert "verification.fast" not in SAFE_ACTIONS
+    assert "verification.deep" not in SAFE_ACTIONS
 
     app = AppService(tmp_path / "app", workspace=tmp_path)
     try:
@@ -1512,7 +1518,7 @@ async def test_verification_actions_catalog_and_schema_validation(tmp_path):
         catalog = await app.app_bridge("list_actions", {"prefix": "verification."}, sid)
         assert catalog["nextOffset"] is None
         names = [item["name"] for item in catalog["items"]]
-        assert names == ["verification.fast", "verification.surfaces"]
+        assert names == ["verification.deep", "verification.fast", "verification.surfaces"]
         by_name = {item["name"]: item for item in catalog["items"]}
 
         surfaces_schema = by_name["verification.surfaces"]["inputSchema"]
@@ -1522,10 +1528,16 @@ async def test_verification_actions_catalog_and_schema_validation(tmp_path):
         fast_schema = by_name["verification.fast"]["inputSchema"]
         assert fast_schema["additionalProperties"] is False
         assert fast_schema["required"] == ["url"]
-        assert fast_schema["properties"]["timeoutSeconds"] == {"type": "number", "minimum": 1, "maximum": 60}
+        assert fast_schema["properties"]["timeoutSeconds"] == {"type": "number", "minimum": 5.0, "maximum": 60.0}
         assert fast_schema["properties"]["interactions"]["maxItems"] == 20
         assert fast_schema["properties"]["interactions"]["items"]["additionalProperties"] is False
         assert fast_schema["properties"]["interactions"]["items"]["properties"]["params"]["additionalProperties"] is False
+
+        deep_schema = by_name["verification.deep"]["inputSchema"]
+        assert deep_schema["additionalProperties"] is False
+        assert deep_schema["required"] == []
+        assert deep_schema["properties"]["timeoutSeconds"] == {"type": "number", "minimum": 5.0, "maximum": 120.0}
+        assert deep_schema["properties"]["criteria"]["maxItems"] == 10
 
         # Schema rejections via real AppService.dispatch
         for bad_args in (
@@ -1538,7 +1550,7 @@ async def test_verification_actions_catalog_and_schema_validation(tmp_path):
             {},  # missing required url
             {"url": ""},  # empty url
             {"url": "http://127.0.0.1:8000/", "extraField": 1},  # additionalProperties: false
-            {"url": "http://127.0.0.1:8000/", "timeoutSeconds": 0},  # below minimum 1
+            {"url": "http://127.0.0.1:8000/", "timeoutSeconds": 4},  # below minimum 5
             {"url": "http://127.0.0.1:8000/", "timeoutSeconds": 61},  # above maximum 60
             {"url": "http://127.0.0.1:8000/", "timeoutSeconds": True},  # bool not number
             {"url": "http://127.0.0.1:8000/", "interactions": [{"action": "click", "selector": "#x"}] * 21},  # > 20
@@ -1548,6 +1560,20 @@ async def test_verification_actions_catalog_and_schema_validation(tmp_path):
         ):
             with pytest.raises(AppError):
                 await app.dispatch("verification.fast", bad_fast_args, include_state=False)
+
+        for bad_deep_args in (
+            {},  # missing both url and target
+            {"url": "   "},  # blank url
+            {"target": "   "},  # blank target
+            {"url": "http://127.0.0.1:8000/", "extraField": 1},  # additionalProperties: false
+            {"url": "http://127.0.0.1:8000/", "timeoutSeconds": 4},  # below minimum 5
+            {"url": "http://127.0.0.1:8000/", "timeoutSeconds": 121},  # above maximum 120
+            {"url": "http://127.0.0.1:8000/", "timeoutSeconds": True},  # bool not number
+            {"url": "http://127.0.0.1:8000/", "criteria": ["ok"] * 11},  # > 10 criteria
+            {"url": "http://127.0.0.1:8000/", "criteria": [""]},  # empty criterion
+        ):
+            with pytest.raises(AppError):
+                await app.dispatch("verification.deep", bad_deep_args, include_state=False)
     finally:
         await app.close()
 
@@ -1685,6 +1711,7 @@ async def test_verification_surfaces_and_fast_dispatch_end_to_end(tmp_path):
         for action, action_args in (
             ("verification.surfaces", {"sessionId": other_sid}),
             ("verification.fast", {"url": server.url("/"), "sessionId": other_sid}),
+            ("verification.deep", {"url": server.url("/"), "sessionId": other_sid}),
         ):
             with pytest.raises(AppError) as exc_info:
                 await app.app_bridge("dispatch", {"action": action, "args": action_args}, sid)
@@ -1698,3 +1725,369 @@ async def test_verification_surfaces_and_fast_dispatch_end_to_end(tmp_path):
     finally:
         await app.close()
         server.close()
+
+
+@pytest.mark.asyncio
+async def test_local_browser_placement_never_routes_to_remote_peer(tmp_path):
+    from amplifier_web.service import AppService
+    from amplifier_web.smart_tools import SmartToolsManager
+
+    server = _LocalHtmlServer({
+        "/": (200, "<html><head><title>Local</title></head><body><button id='go'>Run</button></body></html>"),
+    })
+    app = AppService(tmp_path / "app", workspace=tmp_path)
+    try:
+        if app.smart_tools is None:
+            app.smart_tools = SmartToolsManager(app)
+        await app.dispatch("session.create", {})
+        sid = app.state["selectedSessionId"]
+
+        # 1. Real Computers.rows() with ONLY a ready remote peer (reachLocal=False):
+        #    separate_browser MUST NOT be ready and verification.fast returns not_checked
+        #    without ever touching the remote peer.
+        remote_calls: list[tuple] = []
+
+        async def _forbid_remote_call(identity, method, params=None, **options):
+            remote_calls.append((identity, method, params))
+            raise AssertionError(f"Remote peer {identity!r} must never be called for local verification!")
+
+        app.smart_tools.state["servers"].append({
+            "id": "remote-peer-1",
+            "name": "Remote Windows PC",
+            "integration": "amplifier-reach",
+            "reachLocal": False,
+            "connectionState": "ready",
+            "tools": [],
+        })
+        app.computers.readiness["remote-peer-1"] = {
+            "ready": True,
+            "device": {"device_id": "dev-remote-1", "access_mode": "browser-only"},
+            "capabilities": {"access_mode": "browser-only", "browser": {"available": True}},
+            "issues": [],
+        }
+        app.computers.call = _forbid_remote_call  # type: ignore[method-assign]
+
+        surf_remote_only = await app.dispatch("verification.surfaces", {"sessionId": sid}, include_state=False)
+        assert surf_remote_only["result"]["surfaces"]["separate_browser"]["available"] is False
+        assert surf_remote_only["result"]["surfaces"]["separate_browser"]["status"] == "unavailable"
+        assert surf_remote_only["result"]["available"] == []
+
+        fast_remote_only = await app.dispatch(
+            "verification.fast",
+            {
+                "url": server.url("/"),
+                "sessionId": sid,
+                "interactions": [{"action": "click", "selector": "#go", "expectText": "Done"}],
+            },
+            include_state=False,
+        )
+        assert fast_remote_only["result"]["state"] == "not_checked"
+        assert remote_calls == []
+
+        # 2. Real Computers.rows() with ready remote peer FIRST + ready local browser SECOND:
+        #    separate_browser resolves ONLY to the local browser row.
+        app.smart_tools.state["servers"].append({
+            "id": "local-peer-2",
+            "name": "This Mac",
+            "integration": "amplifier-reach",
+            "reachLocal": True,
+            "connectionState": "ready",
+            "tools": [],
+        })
+        app.computers.readiness["local-peer-2"] = {
+            "ready": True,
+            "device": {"device_id": "dev-local-2", "access_mode": "browser-only"},
+            "capabilities": {"access_mode": "browser-only", "browser": {"available": True}},
+            "issues": [],
+        }
+        surf_real_mixed = await app.dispatch("verification.surfaces", {"sessionId": sid}, include_state=False)
+        assert surf_real_mixed["result"]["surfaces"]["separate_browser"]["available"] is True
+        assert surf_real_mixed["result"]["surfaces"]["separate_browser"]["deviceId"] == "local-peer-2"
+
+        # 3. End-to-end verification.fast with ready remote peer FIRST and ready local browser SECOND:
+        #    ONLY the local browser is targeted; remote peer receives zero calls.
+        mixed = _FakeReachComputers(
+            devices=[
+                _ready_browser_device("remote-peer-first", reach_local=False),
+                _ready_browser_device("local-browser-second", reach_local=True),
+            ],
+            click_updates_text="Done",
+        )
+        app.computers = mixed
+        surf_mixed = await app.dispatch("verification.surfaces", {"sessionId": sid}, include_state=False)
+        assert surf_mixed["result"]["surfaces"]["separate_browser"]["available"] is True
+        assert surf_mixed["result"]["surfaces"]["separate_browser"]["deviceId"] == "local-browser-second"
+
+        fast_mixed = await app.dispatch(
+            "verification.fast",
+            {
+                "url": server.url("/"),
+                "sessionId": sid,
+                "interactions": [{"action": "click", "selector": "#go", "expectText": "Done"}],
+            },
+            include_state=False,
+        )
+        assert fast_mixed["result"]["state"] == "verified_fast"
+        assert mixed.calls
+        assert all(device_id == "local-browser-second" for device_id, _, _ in mixed.calls)
+        assert all(device_id != "remote-peer-first" for device_id, _, _ in mixed.calls)
+    finally:
+        await app.close()
+        server.close()
+
+
+@pytest.mark.asyncio
+async def test_fast_verify_revokes_admission_and_interrupts_between_interactions():
+    server = _LocalHtmlServer({
+        "/": (200, "<html><head><title>Two Steps</title></head><body><button id='first'>One</button><button id='second'>Two</button></body></html>"),
+    })
+    two_steps = [
+        {"name": "step_one", "action": "click", "selector": "#first", "expectText": "Updated"},
+        {"name": "step_two", "action": "click", "selector": "#second", "expectText": "Updated"},
+    ]
+    try:
+        # 1. Revoke admission_check BETWEEN interaction 1 and interaction 2:
+        #    step 2 MUST NEVER be sent, result is non-certified unknown with clear reason,
+        #    and opened verification page is still closed cleanly in finally.
+        revoked = {"flag": False}
+
+        def _admission_check() -> None:
+            if revoked["flag"]:
+                raise AppError("Computer permission was revoked mid-verification.", 403, code="work_execution_scope_invalid")
+
+        computers_revoke = _FakeReachComputers(
+            devices=[_ready_browser_device("local-b1")],
+            click_updates_text="Updated",
+        )
+        orig_call = computers_revoke.call
+
+        async def _call_and_revoke_after_first(identity: str, method: str, params: dict | None = None, **options):
+            res = await orig_call(identity, method, params, **options)
+            if method == "browser.action" and (params or {}).get("action") == "click":
+                if (params or {}).get("params", {}).get("selector") == "#first":
+                    revoked["flag"] = True
+            return res
+
+        computers_revoke.call = _call_and_revoke_after_first  # type: ignore[method-assign]
+        res_revoked = await dv.verify_web_deliverable_fast(
+            _app_with_computers(computers_revoke),
+            url=server.url("/"),
+            interactions=two_steps,
+            admission_check=_admission_check,
+        )
+        assert res_revoked["state"] == "unknown"
+        assert "revoked" in res_revoked["reason"].lower()
+        sent_selectors = [
+            p.get("params", {}).get("selector")
+            for _, m, p in computers_revoke.calls
+            if m == "browser.action" and p.get("action") == "click"
+        ]
+        assert sent_selectors == ["#first"]
+        assert not any(m == "browser.action" and p.get("action") == "console" for _, m, p in computers_revoke.calls)
+        assert computers_revoke.calls[-1][1] == "browser.close"
+
+        # 2. Disconnect/revoke local browser readiness BETWEEN interaction 1 and interaction 2:
+        #    step 2 MUST NEVER be sent and browser.close is skipped on the revoked device.
+        computers_disconnect = _FakeReachComputers(
+            devices=[_ready_browser_device("local-b2")],
+            click_updates_text="Updated",
+        )
+        orig_disc = computers_disconnect.call
+
+        async def _call_and_disconnect(identity: str, method: str, params: dict | None = None, **options):
+            res = await orig_disc(identity, method, params, **options)
+            if method == "browser.action" and (params or {}).get("action") == "click":
+                computers_disconnect._devices[0]["browserReady"] = False
+            return res
+
+        computers_disconnect.call = _call_and_disconnect  # type: ignore[method-assign]
+        res_disc = await dv.verify_web_deliverable_fast(
+            _app_with_computers(computers_disconnect),
+            url=server.url("/"),
+            interactions=two_steps,
+        )
+        assert res_disc["state"] == "unknown"
+        assert "no longer permitted or ready" in res_disc["reason"].lower()
+        assert [
+            p.get("params", {}).get("selector")
+            for _, m, p in computers_disconnect.calls
+            if m == "browser.action" and p.get("action") == "click"
+        ] == ["#first"]
+        assert all(m != "browser.close" for _, m, _ in computers_disconnect.calls)
+
+        # 3. Interrupt via computers.epochs[sid] bump BETWEEN interaction 1 and interaction 2:
+        #    running[sid] is registered during verification, step 2 is NEVER sent,
+        #    running[sid] is cleaned up in finally, and result is unknown.
+        computers_interrupt = _FakeReachComputers(
+            devices=[_ready_browser_device("local-b3")],
+            click_updates_text="Updated",
+        )
+        computers_interrupt.epochs = {"chat-1": 0}  # type: ignore[attr-defined]
+        computers_interrupt.running = {}  # type: ignore[attr-defined]
+        computers_interrupt.activity = {}  # type: ignore[attr-defined]
+        observed_running_during_click: list[bool] = []
+        orig_int = computers_interrupt.call
+
+        async def _call_and_interrupt(identity: str, method: str, params: dict | None = None, **options):
+            if method == "browser.action" and (params or {}).get("action") == "click":
+                observed_running_during_click.append(bool(computers_interrupt.running.get("chat-1")))
+                res = await orig_int(identity, method, params, **options)
+                computers_interrupt.epochs["chat-1"] += 1
+                return res
+            return await orig_int(identity, method, params, **options)
+
+        computers_interrupt.call = _call_and_interrupt  # type: ignore[method-assign]
+        res_int = await dv.verify_web_deliverable_fast(
+            _app_with_computers(computers_interrupt),
+            url=server.url("/"),
+            session_id="chat-1",
+            interactions=two_steps,
+        )
+        assert observed_running_during_click == [True]
+        assert res_int["state"] == "unknown"
+        assert "interrupted" in res_int["reason"].lower()
+        assert [
+            p.get("params", {}).get("selector")
+            for _, m, p in computers_interrupt.calls
+            if m == "browser.action" and p.get("action") == "click"
+        ] == ["#first"]
+        assert "chat-1" not in computers_interrupt.running
+        assert computers_interrupt.calls[-1][1] == "browser.close"
+    finally:
+        server.close()
+
+
+@pytest.mark.asyncio
+async def test_verification_deep_dispatch_brokered_and_fail_closed(tmp_path, monkeypatch):
+    from amplifier_web.service import AppService
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-deep-host-secret")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-deep-host-secret")
+
+    app = AppService(tmp_path / "app", workspace=tmp_path)
+    try:
+        await app.dispatch("session.create", {})
+        sid = app.state["selectedSessionId"]
+
+        # 1. Only a remote peer (reachLocal=False) -> not_checked, never stalls or installs
+        app.computers = _FakeReachComputers(devices=[_ready_browser_device("remote-only", reach_local=False)])
+        res_no_local = await app.dispatch(
+            "verification.deep",
+            {"url": "http://127.0.0.1:8080/", "criteria": ["Loads cleanly"], "sessionId": sid},
+            include_state=False,
+        )
+        assert res_no_local["accepted"] is True
+        assert res_no_local["result"]["state"] == "not_checked"
+        assert "no ready local browser" in res_no_local["result"]["reason"].lower()
+
+        # 2. Ready local browser, reality_check NOT installed -> not_checked immediately
+        app.computers = _FakeReachComputers(devices=[_ready_browser_device("local-1", reach_local=True)])
+        monkeypatch.setattr(dv, "_import_reality_check_lib", lambda: None)
+        res_no_rc = await app.dispatch(
+            "verification.deep",
+            {"url": "http://127.0.0.1:8080/", "criteria": ["Loads cleanly"], "sessionId": sid},
+            include_state=False,
+        )
+        assert res_no_rc["result"]["state"] == "not_checked"
+        assert "not installed" in res_no_rc["result"]["reason"].lower()
+
+        # 3. Ready local browser + fake reality_check, NO configured host-brokered runner -> not_checked
+        observed_rc: dict = {}
+
+        class _FakeRCLib:
+            async def check_software(self, **kwargs):
+                observed_rc["kwargs"] = kwargs
+                broker = kwargs["intelligence"]
+                broker.preflight()
+                run = await broker.start(SimpleNamespace(
+                    initial_message=kwargs["request"],
+                    model=kwargs.get("model") or "host-default",
+                    timeout_seconds=kwargs.get("timeout_seconds") or 30,
+                    resume=None,
+                    environment={"REALITY_CHECK_RUN": "deep-1"},
+                    mcp_servers={},
+                    path_directories=[],
+                ))
+                agent_res = await run.result()
+                observed_rc["agent_res"] = agent_res
+
+                async def _result():
+                    return SimpleNamespace(
+                        check_id="chk-deep-1",
+                        status="done",
+                        session_id=agent_res.session_id,
+                        report=agent_res.text,
+                        directory=str(tmp_path / "rc-deep-1"),
+                    )
+
+                return SimpleNamespace(result=_result)
+
+        monkeypatch.setattr(dv, "_import_reality_check_lib", lambda: _FakeRCLib())
+        monkeypatch.setattr(dv, "_resolve_host_brokered_runner", lambda *a, **k: None)
+        res_no_runner = await app.dispatch(
+            "verification.deep",
+            {"target": "http://127.0.0.1:8080/", "sessionId": sid},
+            include_state=False,
+        )
+        assert res_no_runner["result"]["state"] == "not_checked"
+        assert "not configured" in res_no_runner["result"]["reason"].lower()
+        assert observed_rc == {}
+
+        # 4. Ready local browser + fake reality_check + host-brokered runner:
+        #    invokes run_reality_check_brokered with ZERO raw API keys in child env!
+        seen_envs: list[dict] = []
+
+        async def _broker_runner(ctx: dv.BrokeredRunContext):
+            seen_envs.append(dict(ctx.environment))
+            return {"text": "Checked criteria cleanly.", "session_id": ctx.owner_session_id}
+
+        app.verification_runner = _broker_runner
+        monkeypatch.undo()  # restore _resolve_host_brokered_runner
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-deep-host-secret")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-deep-host-secret")
+        monkeypatch.setattr(dv, "_import_reality_check_lib", lambda: _FakeRCLib())
+
+        res_brokered = await app.app_bridge(
+            "dispatch",
+            {
+                "action": "verification.deep",
+                "args": {
+                    "url": "http://127.0.0.1:8080/dashboard",
+                    "criteria": ["Button saves budget", "No console errors"],
+                    "timeoutSeconds": 30,
+                },
+            },
+            sid,
+        )
+        assert res_brokered["accepted"] is True
+        # Unclassified completed Reality Check report remains fail-closed unknown (never synthetic verified_deep)
+        assert res_brokered["result"]["state"] == "unknown"
+        assert res_brokered["result"]["surface"] == "reality_check"
+        assert observed_rc["kwargs"]["target"] == "http://127.0.0.1:8080/dashboard"
+        assert "Button saves budget" in observed_rc["kwargs"]["request"]
+        assert "No console errors" in observed_rc["kwargs"]["request"]
+        assert observed_rc["kwargs"]["timeout_seconds"] == 30
+        assert len(seen_envs) == 1
+        assert "OPENAI_API_KEY" not in seen_envs[0]
+        assert "ANTHROPIC_API_KEY" not in seen_envs[0]
+        assert seen_envs[0] == {"REALITY_CHECK_RUN": "deep-1"}
+
+        # 5. Mid-run admission revocation at preflight fails closed as unknown without invoking runner.
+        def _revoke_on_second_call():
+            _revoke_on_second_call.calls += 1  # type: ignore[attr-defined]
+            if _revoke_on_second_call.calls >= 2:  # type: ignore[attr-defined]
+                raise AppError("Admission revoked before Reality Check preflight.", 403, code="work_execution_scope_invalid")
+
+        _revoke_on_second_call.calls = 0  # type: ignore[attr-defined]
+        res_preflight_revoked = await dv.verify_deliverable_deep(
+            app,
+            url="http://127.0.0.1:8080/dashboard",
+            session_id=sid,
+            timeout_s=30.0,
+            admission_check=_revoke_on_second_call,
+        )
+        assert res_preflight_revoked["state"] == "unknown"
+        assert "revoked" in res_preflight_revoked["reason"].lower()
+        assert len(seen_envs) == 1
+    finally:
+        await app.close()

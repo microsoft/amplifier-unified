@@ -484,6 +484,7 @@ for _access, _actions in {
         "providers.configureChatHelpers",
         "instanceBranding.update", "instanceBranding.reset",
         "verification.fast",
+        "verification.deep",
         *configuration_recovery_definitions(schema, string),
         *patch_placement_definitions(schema, string),
         "worktree.create", "worktree.attach", "worktree.handoff",
