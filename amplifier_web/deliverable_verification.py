@@ -432,6 +432,8 @@ class _FastVerifySession:
     verified_interactions: int = 0
     verified_postconditions: int = 0
     pageerror_covered: bool = False
+    errors_dropped: int = 0
+    telemetry_truncated: bool = False
     had_failure: bool = False
     unknown_reason: str | None = None
 
@@ -611,6 +613,13 @@ async def _run_fast_interactions(session: _FastVerifySession, interactions: Sequ
             _collect_error_texts(collected_list, session.page_errors)
 
 
+def _extract_positive_int(mapping: Mapping[str, Any], key: str) -> int:
+    value = mapping.get(key)
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return 0
+
+
 async def _inspect_console_and_page_errors(session: _FastVerifySession) -> str | None:
     """Query Reach console/page-error telemetry and update session state. Returns unknown reason or None."""
     try:
@@ -631,6 +640,13 @@ async def _inspect_console_and_page_errors(session: _FastVerifySession) -> str |
     pageerror_captured = console_data.get("pageerror_captured") is True or (
         isinstance(raw_console, dict) and raw_console.get("pageerror_captured") is True
     )
+    errors_dropped = max(
+        _extract_positive_int(console_data, "errors_dropped"),
+        _extract_positive_int(raw_console, "errors_dropped") if isinstance(raw_console, dict) else 0,
+    )
+    truncated = console_data.get("truncated") is True or (
+        isinstance(raw_console, dict) and raw_console.get("truncated") is True
+    )
     if isinstance(raw_console, dict):
         console_entries = (
             raw_console.get("entries")
@@ -643,6 +659,8 @@ async def _inspect_console_and_page_errors(session: _FastVerifySession) -> str |
         return "Browser console inspection returned an unexpected payload."
 
     session.pageerror_covered = pageerror_captured
+    session.errors_dropped = errors_dropped
+    session.telemetry_truncated = truncated or errors_dropped > 0
     _harvest_console_entries(console_entries, session.console_errors, session.page_errors)
     return None
 
@@ -662,6 +680,19 @@ def _finalize_fast_outcome(session: _FastVerifySession, *, surface: str, started
         })
     else:
         session.checks.append({"name": "page_errors", "status": "passed", "errorCount": 0})
+
+    truncation_reason: str | None = None
+    if session.telemetry_truncated:
+        truncation_reason = (
+            f"Browser error telemetry was truncated (errors_dropped={session.errors_dropped}); "
+            "verification coverage is incomplete."
+        )
+        session.checks.append({
+            "name": "error_telemetry_complete",
+            "status": "unknown",
+            "errorsDropped": session.errors_dropped,
+            "detail": truncation_reason,
+        })
 
     if session.had_failure or deduped_console or deduped_page:
         reasons: list[str] = []
@@ -686,6 +717,17 @@ def _finalize_fast_outcome(session: _FastVerifySession, *, surface: str, started
         return make_verification_result(
             state="unknown",
             reason="Uncaught page-error capture is unavailable on this browser helper.",
+            checks=session.checks,
+            console_errors=deduped_console,
+            page_errors=deduped_page,
+            surface=surface,
+            duration_ms=_elapsed_ms(started),
+        )
+
+    if truncation_reason is not None:
+        return make_verification_result(
+            state="unknown",
+            reason=truncation_reason,
             checks=session.checks,
             console_errors=deduped_console,
             page_errors=deduped_page,

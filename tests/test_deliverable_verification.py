@@ -84,6 +84,8 @@ class _FakeReachComputers:
         not_started_on: set[str] | None = None,
         status_override_on: dict[str, str | None] | None = None,
         pageerror_captured: bool | None = True,
+        errors_dropped: int | None = None,
+        console_truncated: bool | None = None,
         stop_generation: int = 2,
         omit_observe_work: bool = False,
         mcp_envelope: bool = True,
@@ -98,6 +100,8 @@ class _FakeReachComputers:
         self._not_started_on = set(not_started_on or ())
         self._status_override_on = dict(status_override_on or {})
         self._pageerror_captured = pageerror_captured
+        self._errors_dropped = errors_dropped
+        self._console_truncated = console_truncated
         self._stop_generation = stop_generation
         self._omit_observe_work = omit_observe_work
         self._mcp_envelope = mcp_envelope
@@ -239,6 +243,10 @@ class _FakeReachComputers:
                 val = list(page["console"]) + list(self._console_entries)
                 if self._pageerror_captured is not None:
                     extra_result_fields["pageerror_captured"] = self._pageerror_captured
+                if self._errors_dropped is not None:
+                    extra_result_fields["errors_dropped"] = self._errors_dropped
+                if self._console_truncated is not None:
+                    extra_result_fields["truncated"] = self._console_truncated
             elif action == "eval":
                 expr = str(action_params.get("expression", ""))
                 val = list(self._eval_page_errors) if "slice(0, 100)" in expr else 0
@@ -518,6 +526,86 @@ async def test_fast_verify_unknown_when_pageerror_capture_unavailable():
         )
         assert res_fail["state"] == "failed"
         assert res_fail["consoleErrors"] == ["App init failed"]
+    finally:
+        server.close()
+
+
+@pytest.mark.asyncio
+async def test_fast_verify_unknown_when_error_telemetry_truncated_and_failed_when_surviving_error():
+    server = _LocalHtmlServer({
+        "/": (200, "<html><head><title>App</title></head><body><button id='go'>Save</button></body></html>")
+    })
+    try:
+        noisy_logs = [{"type": "log", "text": f"heartbeat {idx}"} for idx in range(100)]
+
+        # Case 1: Initial load-time pageerror evicted by 100 console.log entries -> unknown (NEVER verified_fast)
+        c_dropped = _FakeReachComputers(
+            devices=[_ready_browser_device()],
+            click_updates_text="Saved!",
+            console_entries=noisy_logs,
+            pageerror_captured=True,
+            errors_dropped=1,
+        )
+        res_dropped = await dv.verify_web_deliverable_fast(
+            _app_with_computers(c_dropped),
+            url=server.url("/"),
+            interactions=[{"action": "click", "selector": "#go", "expectText": "Saved!"}],
+        )
+        assert res_dropped["state"] == "unknown"
+        assert res_dropped["state"] != "verified_fast"
+        assert (
+            "Browser error telemetry was truncated (errors_dropped=1); verification coverage is incomplete."
+            in res_dropped["reason"]
+        )
+        telemetry_check = next(c for c in res_dropped["checks"] if c["name"] == "error_telemetry_complete")
+        assert telemetry_check["status"] == "unknown"
+        assert telemetry_check["errorsDropped"] == 1
+        assert c_dropped.calls[-1][1] == "browser.close"
+
+        # Case 2: truncated=True flag alone (without errors_dropped) -> unknown (NEVER verified_fast)
+        c_trunc = _FakeReachComputers(
+            devices=[_ready_browser_device()],
+            click_updates_text="Saved!",
+            console_entries=noisy_logs,
+            pageerror_captured=True,
+            console_truncated=True,
+        )
+        res_trunc = await dv.verify_web_deliverable_fast(
+            _app_with_computers(c_trunc),
+            url=server.url("/"),
+            interactions=[{"action": "click", "selector": "#go", "expectText": "Saved!"}],
+        )
+        assert res_trunc["state"] == "unknown"
+        assert (
+            "Browser error telemetry was truncated (errors_dropped=0); verification coverage is incomplete."
+            in res_trunc["reason"]
+        )
+        assert any(c["name"] == "error_telemetry_complete" and c["status"] == "unknown" for c in res_trunc["checks"])
+        assert c_trunc.calls[-1][1] == "browser.close"
+
+        # Case 3: errors_dropped=1 WITH a surviving console.error -> still fails honestly
+        c_surviving_fail = _FakeReachComputers(
+            devices=[_ready_browser_device()],
+            click_updates_text="Saved!",
+            console_entries=[
+                *noisy_logs[:99],
+                {"type": "error", "text": "Uncaught TypeError: submit failed", "url": server.url("/app.js")},
+            ],
+            pageerror_captured=True,
+            errors_dropped=1,
+        )
+        res_surviving_fail = await dv.verify_web_deliverable_fast(
+            _app_with_computers(c_surviving_fail),
+            url=server.url("/"),
+            interactions=[{"action": "click", "selector": "#go", "expectText": "Saved!"}],
+        )
+        assert res_surviving_fail["state"] == "failed"
+        assert res_surviving_fail["consoleErrors"] == ["Uncaught TypeError: submit failed"]
+        assert any(
+            c["name"] == "error_telemetry_complete" and c["errorsDropped"] == 1
+            for c in res_surviving_fail["checks"]
+        )
+        assert c_surviving_fail.calls[-1][1] == "browser.close"
     finally:
         server.close()
 
