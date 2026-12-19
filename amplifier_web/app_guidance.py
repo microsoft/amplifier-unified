@@ -483,7 +483,7 @@ async def install_app_access(coordinator, bridge, *, execution_role):
                     result = delivery.remember_pair(result, input)
                 if input['operation'] == 'dispatch' and input.get('args', {}).get('action', '').startswith(('computers.', 'smartTools.')):
                     from .computer_result import tool_result
-                    return tool_result(result)
+                    return tool_result(result, unavailable_reason=coordinator.get_capability("web.media.unavailable_reason"))
                 return ToolResult(success=True, output=result)
             except Exception as exc:
                 message = str(exc)
@@ -542,7 +542,7 @@ async def install_app_access(coordinator, bridge, *, execution_role):
             try:
                 result = await bridge('dispatch', _computer_dispatch_payload(input))
                 from .computer_result import tool_result
-                return tool_result(result)
+                return tool_result(result, unavailable_reason=coordinator.get_capability("web.media.unavailable_reason"))
             except Exception as exc:
                 message = str(exc)
                 if isinstance(exc, (TimeoutError, ConnectionError)):

@@ -1,6 +1,8 @@
 [project]
 name = "amplifier-web-runtime"
-version = "0.1.1"
+# Foundation Windows media/checkpoint durability support requires fresh runtimes.
+# Change the worker contract so releases cannot reuse a pre-support runtime.
+version = "0.1.2"
 description = "Standalone Foundation and loop-live runtime for Amplifier Unified"
 requires-python = ">=3.13"
 dependencies = [

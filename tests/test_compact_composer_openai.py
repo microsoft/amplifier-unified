@@ -119,15 +119,20 @@ async def test_ordinary_and_compact_uploads_reach_the_same_openai_wire(tmp_path,
 
 
 def test_failed_upload_receipt_does_not_grant_an_in_memory_binding(tmp_path, monkeypatch):
-    from amplifier_web.host.media import RequestOnlyRegistry
+    import os
     from amplifier_web.host import config
+    from amplifier_web.host.media import RequestOnlyRegistry
+    from amplifier_web.host.storage import SessionStore
     path = tmp_path / "issued.json"
     registry = RequestOnlyRegistry(path)
     registry.issue_upload("first", [])
     previous = path.read_bytes()
-    def refuse(*args):
+    def refuse(*args, **kwargs):
         raise OSError("storage unavailable")
-    monkeypatch.setattr(config, "write_private", refuse)
+    if os.name == "nt":
+        monkeypatch.setattr(SessionStore, "_atomic", staticmethod(refuse))
+    else:
+        monkeypatch.setattr(config, "write_private", refuse)
     with pytest.raises(OSError, match="storage unavailable"):
         registry.issue_upload("second", [], refs=[{"sha256": "x"}])
     assert set(registry.uploads) == {"first"} and path.read_bytes() == previous

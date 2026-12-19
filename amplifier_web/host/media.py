@@ -8,12 +8,12 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from contextlib import contextmanager
-from contextvars import ContextVar
 import hashlib
 import inspect
 import json
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 NAMESPACE = "experimental.media.v1"
 _ISSUED = ContextVar("unified_request_only_images", default=None)
@@ -123,7 +123,7 @@ def finish_initial_media_mounts(coordinator):
     """Keep ordinary host operation available when optional media cannot be certified."""
     binding = coordinator.get_capability("web.media.construction")
     if binding is None:
-        return None
+        return coordinator.get_capability("web.media.unavailable_reason")
     from ..provider_isolation import UnavailableProvider
     if any(isinstance(provider, UnavailableProvider) for provider in
            (coordinator.get("providers") or {}).values()):
@@ -143,6 +143,7 @@ def finish_initial_media_mounts(coordinator):
         raise RuntimeError("Media eligibility must be determined before the first request")
     coordinator.register_capability("web.media.registration", None)
     coordinator.register_capability("web.media.construction", None)
+    coordinator.register_capability("web.media.unavailable_reason", reason)
     return reason
 
 
@@ -200,13 +201,15 @@ class RequestOnlyRegistry:
         self.requests = {}
         self.uploads = {}
         self.issuance_path = issuance_path
-        if issuance_path is not None and issuance_path.exists():
+        if issuance_path is not None:
             if issuance_path.is_symlink():
                 raise ValueError("Upload issuance owner is unavailable")
-            value = json.loads(issuance_path.read_text())
-            if type(value) is not dict or set(value) != {"v", "inputs"} or value["v"] != 1:
-                raise ValueError("Invalid private upload issuance")
-            self.uploads = value["inputs"]
+            if issuance_path.exists():
+                value = json.loads(issuance_path.read_text(encoding="utf-8"))
+                if (not isinstance(value, dict) or set(value) != {"v", "inputs"} or value["v"] != 1
+                        or not isinstance(value.get("inputs"), dict)):
+                    raise ValueError("Invalid private upload issuance")
+                self.uploads = value["inputs"]
 
     def issue_upload(self, input_id, content, *, refs=()):
         if not isinstance(input_id, str) or not input_id:
@@ -219,8 +222,17 @@ class RequestOnlyRegistry:
         if input_id in self.uploads and self.uploads[input_id] != entry:
             raise ValueError("Admitted upload input identity cannot be rebound")
         if self.issuance_path is not None:
-            from .config import write_private
-            write_private(self.issuance_path, json.dumps({"v": 1, "inputs": {**self.uploads, input_id: entry}}))
+            if self.issuance_path.is_symlink():
+                raise ValueError("Upload issuance owner is unavailable")
+            text = json.dumps({"v": 1, "inputs": {**self.uploads, input_id: entry}})
+            if os.name == "nt":
+                from .storage import SessionStore
+                # Shared session paths need the ordinary atomic writer's path
+                # budget and bounded sharing-violation retry, not setup policy.
+                SessionStore._atomic(self.issuance_path, text)
+            else:
+                from .config import write_private
+                write_private(self.issuance_path, text)
         self.uploads[input_id] = entry
 
     def issued_composer_refs(self, input_id, content, refs):
@@ -287,6 +299,7 @@ class SourcePolicy:
 
     async def observe(self, event, data):
         from amplifier_core import HookResult
+
         from ..read_policy import media_read_source
         if data.get("parent_tool_call_id") or data.get("dispatch_source"):
             return HookResult()
@@ -343,6 +356,7 @@ class SourcePolicy:
 
     def validate(self, ref, *, purpose):
         from amplifier_foundation.session.media import MediaRefusal
+
         from ..read_policy import media_read_source
         origin = ref["provenance"]
         if origin["kind"] == "upload" and origin["session_id"] == self.coordinator.session_id:
@@ -370,23 +384,39 @@ class SourcePolicy:
 
 def bind_media(session, store):
     """Before initialize. Foundation verifies the actual cooperative graph."""
-    if os.name != "posix":
-        return
-    try:
-        from amplifier_foundation.session.media_host import SessionMediaBinding
-        from amplifier_foundation.session.media_hook_bridge import participating_module_ids
-    except ImportError:
-        return
     coordinator = session.coordinator
+    try:
+        from amplifier_foundation.session.media import MediaRefusal
+        from amplifier_foundation.session.media_hook_bridge import (
+            participating_module_ids,
+        )
+        from amplifier_foundation.session.media_host import SessionMediaBinding
+    except ImportError:
+        coordinator.register_capability("web.media.unavailable_reason", "media-import-unavailable")
+        return
     policy = SourcePolicy(coordinator)
-    # This receipt is minted ONLY by the existing attachment encoder, not from
-    # loaded inline images. It contains hashes/positions, never pixels or paths.
-    registry = RequestOnlyRegistry(store.directory(session.session_id) / "media-upload-issuance.json")
-    media = store.media(session.session_id, policy_verifier=policy.validate,
-                        request_only_verifier=registry.validate)
-    policy.store = media
+    media = None
     owner = "unified-host"
     try:
+        # This receipt is minted ONLY by the existing attachment encoder, not
+        # loaded inline images. It contains hashes/positions, never pixels/paths.
+        registry = RequestOnlyRegistry(store.directory(session.session_id) / "media-upload-issuance.json")
+        media = store.media(session.session_id, policy_verifier=policy.validate,
+                            request_only_verifier=registry.validate)
+    except ImportError:
+        if media is not None:
+            media.close()
+        coordinator.register_capability("web.media.unavailable_reason", "media-import-unavailable")
+        return
+    except (MediaRefusal, OSError, ValueError):
+        if media is not None:
+            media.close()
+        coordinator.register_capability("web.media.unavailable_reason", "media-store-refused")
+        return
+    policy.store = media
+    try:
+        # Foundation mutates the coordinator here. A constructor failure means
+        # discarding this session, not attempting partial rollback/text fallback.
         binding = SessionMediaBinding(session, store=media, owner=owner,
                                       participants=(owner, *participating_module_ids(session)))
     except BaseException:
@@ -403,11 +433,16 @@ def bind_media(session, store):
     registration.hooks.register("tool:error", policy.discard, priority=150, name="unified-media-source-error")
     registration.hooks.register("execution:end", policy.clear_pending, priority=150, name="unified-media-source-end")
     async def close():
-        policy.pending.clear()
-        policy.paths.clear()
-        policy.tools.clear()
-        registry.requests.clear()
-        registry.uploads.clear()
+        try:
+            policy.pending.clear()
+            policy.paths.clear()
+            policy.tools.clear()
+            registry.requests.clear()
+            registry.uploads.clear()
+        finally:
+            # Foundation also closes its binding. Store close is idempotent;
+            # retain an explicit host lifetime even after media is disabled.
+            media.close()
     coordinator.register_cleanup(close)
 
 
@@ -441,7 +476,9 @@ def effective_options(request, options):
 
 
 def _support(provider, request, model, options):
-    from amplifier_foundation.session.media_projection import validate_media_request_support
+    from amplifier_foundation.session.media_projection import (
+        validate_media_request_support,
+    )
     indexed = getattr(provider, "get_media_request_support_for_request", None)
     if indexed is not None:
         if not callable(indexed):

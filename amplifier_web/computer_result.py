@@ -3,7 +3,7 @@ import copy
 import json
 
 
-def tool_result(value):
+def tool_result(value, *, unavailable_reason=None):
     from amplifier_core.models import ToolResult
     images = []
     errors = []
@@ -15,7 +15,13 @@ def tool_result(value):
                     raise ValueError('Unsupported computer image format')
                 images.append({'type': 'image', 'source': {'type': 'base64',
                     'media_type': mime, 'data': item['data']}})
-                return {'type': 'image', 'mimeType': mime, 'deliveredAs': 'image-content'}
+                # This converter can prove capture and typed ToolResult content,
+                # not a subsequent provider request or the model's observation.
+                return {'type': 'image', 'mimeType': mime, 'deliveredAs': 'image-content',
+                    'deliveryStage': 'tool-result',
+                    'modelDelivery': 'unavailable' if unavailable_reason else 'unconfirmed',
+                    **({'unavailableReason': unavailable_reason} if unavailable_reason else {}),
+                    'note': 'Capture returned pixels as tool-result image content; this is not proof of model delivery.'}
             if item.get('isError') is True:
                 errors.append(True)
             return {key: walk(val) for key, val in item.items()}

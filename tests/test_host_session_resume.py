@@ -484,7 +484,7 @@ async def test_initialization_failure_keeps_cleanup_ownership_before_session_ret
     async def create(**kwargs):
         await kwargs["before_initialize"](h.session)
         binding = h.session.coordinator.get_capability("web.media.construction")
-        assert isinstance(binding, h.media_binding_type) if os.name == "posix" else binding is None
+        assert isinstance(binding, h.media_binding_type)
         assert not h.session.initialized
         raise failure("Later account failed during initialization")
     h.prepared.create_session.side_effect = create
@@ -505,7 +505,7 @@ async def test_root_routing_observes_isolated_decision_accounts_before_mount(con
     async def isolate(session):
         assert session is h.session
         binding = session.coordinator.get_capability("web.media.construction")
-        assert isinstance(binding, h.media_binding_type) if os.name == "posix" else binding is None
+        assert isinstance(binding, h.media_binding_type)
         assert not session.initialized and session.coordinator.get("orchestrator") is None
         phases.append("isolated")
     async def accounts_ready(session):
@@ -533,6 +533,35 @@ async def test_root_routing_observes_isolated_decision_accounts_before_mount(con
     await h.prepare()
     adapter.require_complete.assert_called_once_with()
     assert h.session.initialized
+    h.executed.assert_not_called()
+    h.provider_called.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["refusal", "import"])
+async def test_optional_media_refusal_is_reported_without_failing_session_start(constructing_host, monkeypatch, failure):
+    from amplifier_foundation.session.media import MediaRefusal
+
+    h = constructing_host
+
+    def unavailable(*args, **kwargs):
+        if failure == "import":
+            raise ImportError("Retained worker lacks compatible media")
+        raise MediaRefusal("Unsupported filesystem")
+
+    monkeypatch.setattr(SessionStore, "media", unavailable)
+
+    async def create(**kwargs):
+        await kwargs["before_initialize"](h.session)
+        await h.session.initialize()
+        return h.session
+
+    h.prepared.create_session.side_effect = create
+    _, _, report = await h.prepare()
+    reason = "media-import-unavailable" if failure == "import" else "media-store-refused"
+    assert report["tool_image_unavailable"] == reason
+    assert h.session.initialized
+    assert h.session.coordinator.get_capability("experimental.media.v1") is None
+    assert h.session.coordinator.get("providers")
     h.executed.assert_not_called()
     h.provider_called.assert_not_called()
 

@@ -9,10 +9,10 @@ import copy
 import inspect
 import json
 import os
-from pathlib import Path
 import re
 import tempfile
 import time
+from pathlib import Path
 
 from amplifier_foundation.session.history import SessionHistoryStore
 
@@ -53,7 +53,7 @@ class SessionStore:
 
     @classmethod
     def for_app(cls, home, workspace):
-        from ..session_files import sessions_dir, amplifier_home
+        from ..session_files import amplifier_home, sessions_dir
         return cls(sessions_dir(workspace), legacy_home=amplifier_home(), shared=True,
                    previous=Path(home) / 'sessions')
 
@@ -154,17 +154,32 @@ class SessionStore:
 
     def media(self, session_id, *, policy_verifier=None, request_only_verifier=None):
         """One session-owned original store; its caller closes the lifetime."""
-        from amplifier_foundation.session.media import MediaPolicy, SessionMediaStore
         from amplifier_foundation.session.checkpoint import verified_checkpoint_refs
+        from amplifier_foundation.session.media import MediaPolicy, SessionMediaStore
         return SessionMediaStore(self.directory(session_id).absolute() / 'media', session_id,
             policy=MediaPolicy(), checkpoint_verifier=verified_checkpoint_refs,
             policy_verifier=policy_verifier, request_only_verifier=request_only_verifier)
 
     def acknowledge_media(self, session_id, canonical, media_store):
         """ACK the exact saved primary legacy rows; no second save or migration."""
-        from amplifier_foundation.session.checkpoint import acknowledge_legacy_checkpoint
-        receipt = acknowledge_legacy_checkpoint(self.directory(session_id), session_id=session_id,
-                                                expected_messages=canonical, windows_policy='legacy')
+        from amplifier_foundation.session.checkpoint import (
+            CheckpointRefused,
+            acknowledge_legacy_checkpoint,
+        )
+        # A transient observer can deny the checkpoint's write-capable handle.
+        # Foundation wraps Win32 OSErrors in CheckpointRefused; retry only a
+        # definite WinError 32 sharing violation (direct or direct __cause__).
+        for delay in (*_SAVE_RETRY_DELAYS, None):
+            try:
+                receipt = acknowledge_legacy_checkpoint(self.directory(session_id), session_id=session_id,
+                                                        expected_messages=canonical, windows_policy='legacy')
+                break
+            except (OSError, CheckpointRefused) as error:
+                source = error.__cause__ if isinstance(error, CheckpointRefused) else error
+                if (delay is None or not _WINDOWS or not isinstance(source, OSError)
+                        or getattr(source, "winerror", None) != 32):
+                    raise
+                time.sleep(delay)
         media_store.acknowledge_checkpoint(receipt)
         return receipt
 
@@ -230,7 +245,10 @@ class SessionStore:
     def _initial_naming_policy(directory, enabled):
         if enabled is None:
             return
-        from amplifier_foundation.session.metadata import SessionMetadataStore, metadata_lock
+        from amplifier_foundation.session.metadata import (
+            SessionMetadataStore,
+            metadata_lock,
+        )
         store = SessionMetadataStore(directory)
         with metadata_lock(directory):
             current = store.read()

@@ -6,6 +6,7 @@ import base64
 import hashlib
 import io
 import json
+import tomllib
 import urllib.error
 import zipfile
 from email.parser import BytesParser
@@ -15,11 +16,17 @@ import pytest
 import yaml
 
 from amplifier_web import consumer_composition as comp
-from scripts import refresh_runtimes, release, release_delivery as delivery, release_request as request
+from scripts import refresh_runtimes, release
+from scripts import release_delivery as delivery
+from scripts import release_request as request
 from tests.test_release_delivery import selected as delivery_selected  # noqa: F401
 from tests.test_release_request import (
     candidate as req_candidate,  # noqa: F401
+)
+from tests.test_release_request import (
     clean_writer,
+)
+from tests.test_release_request import (
     prepare as req_prepare,
 )
 
@@ -54,7 +61,7 @@ def _build_valid_application_zip(version: str, revision: str, *, requires_dist=(
         'Metadata-Version: 2.3', 'Name: amplifier-unified', f'Version: {version}',
         'Requires-Python: >=3.13', *[f'Requires-Dist: {req}' for req in requires_dist], '',
     ]).encode('utf-8')
-    wheel_sha = _sha256(f'wheel-{version}'.encode('utf-8'))
+    wheel_sha = _sha256(f'wheel-{version}'.encode())
     wheel_name = f'amplifier_unified-{version}-py3-none-any.whl'
     wheel_origin = f'file:///dist/{wheel_name}'
     members = {
@@ -200,11 +207,11 @@ def test_check_runtime_contract_cli_resolves_repo_imports_in_bare_python(tmp_pat
     proc = subprocess.run(
         [
             sys.executable, '-I', '-B', '-S', '-c',
-            'import runpy; ns = runpy.run_path("scripts/release_request.py"); '
-            'from amplifier_web import consumer_bundles, consumer_composition; '
-            'from scripts.consumer_release_handoff import delivery_policy; '
-            'from scripts.release_delivery import channels, read_asset; '
-            'assert callable(ns["check_runtime_contract"])',
+            ('import runpy; ns = runpy.run_path("scripts/release_request.py"); '
+             'from amplifier_web import consumer_bundles, consumer_composition; '
+             'from scripts.consumer_release_handoff import delivery_policy; '
+             'from scripts.release_delivery import channels, read_asset; '
+             'assert callable(ns["check_runtime_contract"])'),
         ],
         cwd=ROOT, env=clean_env, capture_output=True, text=True, check=False,
     )
@@ -248,7 +255,7 @@ def _patch_delivery_fixture(sel, targets, sample_recipe, promoted_zip, new_zip):
     return snap, assets, read
 
 
-def test_make_plan_canonical_application_contract_guard(delivery_selected):
+def test_make_plan_canonical_application_contract_guard(delivery_selected):  # noqa: F811 - imported pytest fixture
     sel = delivery_selected
     targets = tuple(sel.snapshot['catalog']['channels']['recommended'].keys())
     sample_recipe = json.loads(sel.read(sel.snapshot['catalog']['channels']['recommended'][targets[0]]['url'], limit=1024 * 1024))
@@ -294,7 +301,7 @@ def test_make_plan_canonical_application_contract_guard(delivery_selected):
     assert 'origin' in mixed_plan['targets'][targets[1]]
 
 
-def test_freeze_plan_blocks_upload_on_mismatch_and_skips_reads_on_existing_plan(delivery_selected, tmp_path, monkeypatch):
+def test_freeze_plan_blocks_upload_on_mismatch_and_skips_reads_on_existing_plan(delivery_selected, tmp_path, monkeypatch):  # noqa: F811 - imported pytest fixture
     sel = delivery_selected
     targets = tuple(sel.snapshot['catalog']['channels']['recommended'].keys())
     sample_recipe = json.loads(sel.read(sel.snapshot['catalog']['channels']['recommended'][targets[0]]['url'], limit=1024 * 1024))
@@ -347,7 +354,7 @@ def test_release_request_workflow_has_blocking_contract_check_before_prepare():
     assert isinstance(check_step.get('timeout-minutes'), int) and check_step['timeout-minutes'] > 0
 
 
-def test_request_retries_transient_none_branch_readback(req_candidate):
+def test_request_retries_transient_none_branch_readback(req_candidate):  # noqa: F811 - imported pytest fixture
     chosen = req_prepare(req_candidate)
     _, output, event, env, api = req_candidate
     orig_call = api.call
@@ -369,7 +376,7 @@ def test_request_retries_transient_none_branch_readback(req_candidate):
     assert sleeps == [2, 2]
 
 
-def test_request_fails_fast_without_retry_on_mismatched_branch_readback_sha(req_candidate):
+def test_request_fails_fast_without_retry_on_mismatched_branch_readback_sha(req_candidate):  # noqa: F811 - imported pytest fixture
     chosen = req_prepare(req_candidate)
     _, output, event, env, api = req_candidate
     orig_call = api.call
@@ -514,11 +521,30 @@ def test_release_prepare_auto_detects_runtime_contract_changes_against_previous_
     assert any('refresh_runtimes.py' in step for step in detected['nextSteps'])
 
 
+def test_windows_media_worker_contract_requires_fresh_runtime(tmp_path):
+    """Even unchanged main-tracking host requirements cannot reuse a pre-media worker."""
+    worker = (ROOT / 'amplifier_web/runtime_deps/pyproject.toml').read_bytes()
+    version = tomllib.loads(worker.decode('utf-8'))['project']['version']
+    old_worker = worker.replace(f'version = "{version}"'.encode(), b'version = "0.1.1"', 1)
+    assert old_worker != worker
+    _write_contract_checkout(tmp_path, worker=old_worker)
+    promoted = release.source_runtime_contract(tmp_path)
+    (tmp_path / 'amplifier_web/runtime_deps/pyproject.toml').write_bytes(worker)
+    current = release.source_runtime_contract(tmp_path)
+    assert current['workerSha256'] == _sha256(worker)
+    assert current['workerSha256'] != promoted['workerSha256']
+    assert release.runtime_contract_mismatches(current, promoted) == [
+        'workerSha256 (amplifier_web/runtime_deps/pyproject.toml)']
+
+
 def test_python_support_download_retries_transient_network_errors_only(tmp_path, monkeypatch):
     import hashlib
     import io
     import urllib.error
-    from packaging.consumer.python import python_support
+
+    from scripts.package_consumer_host import python_support as load_python_support
+
+    python_support = load_python_support()
 
     body = b'pinned-python-archive-bytes'
     asset = {
@@ -557,6 +583,7 @@ def test_python_support_download_retries_transient_network_errors_only(tmp_path,
 
 def test_materialize_uv_retry_recovers_after_transient_subprocess_failure(tmp_path, monkeypatch):
     import subprocess
+
     from scripts import materialize_consumer_inputs as mat
 
     calls = []
