@@ -222,7 +222,7 @@ wheels = [
 [[package]]
 name = "amplifier-foundation"
 version = "1.0.0"
-source = { git = "https://github.com/microsoft/amplifier-foundation?rev=main#7888ab26540a0c357b155bfcea03e1a451f7ee58" }
+source = { git = "https://github.com/microsoft/amplifier-foundation?rev=main#d3c0bf750708ed0cdbbf4b6e0a5cd63f25367a74" }
 dependencies = [
     { name = "amplifier-core" },
     { name = "filelock" },
@@ -319,7 +319,7 @@ dependencies = [
 [[package]]
 name = "amplifier-module-hooks-session-naming"
 version = "0.2.0"
-source = { git = "https://github.com/microsoft/amplifier-foundation?subdirectory=modules%2Fhooks-session-naming&rev=main#7888ab26540a0c357b155bfcea03e1a451f7ee58" }
+source = { git = "https://github.com/microsoft/amplifier-foundation?subdirectory=modules%2Fhooks-session-naming&rev=main#d3c0bf750708ed0cdbbf4b6e0a5cd63f25367a74" }
 
 [[package]]
 name = "amplifier-module-hooks-ts-check"
