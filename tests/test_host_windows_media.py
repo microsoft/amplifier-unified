@@ -212,9 +212,9 @@ def test_upload_issuance_uses_its_session_not_app_home_and_reloads_utf8(tmp_path
     atomic = storage.SessionStore._atomic
     owners = []
 
-    def tracked(target, text, *, owned_root=None):
-        owners.append(owned_root)
-        return write_private(target, text, owned_root=owned_root)
+    def tracked(target, text):
+        owners.append(target.parent)
+        return write_private(target, text)
 
     def tracked_atomic(target, text):
         owners.append(target.parent)

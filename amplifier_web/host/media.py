@@ -232,7 +232,7 @@ class RequestOnlyRegistry:
                 SessionStore._atomic(self.issuance_path, text)
             else:
                 from .config import write_private
-                write_private(self.issuance_path, text, owned_root=self.issuance_path.parent)
+                write_private(self.issuance_path, text)
         self.uploads[input_id] = entry
 
     def issued_composer_refs(self, input_id, content, refs):

@@ -340,8 +340,9 @@ def test_new_app_can_checkpoint_with_pre_index_worker_foundation(tmp_path, monke
     assert store.load('legacy-worker')[0] == messages
 
 
+@pytest.mark.parametrize('wrapped', [False, True])
 @pytest.mark.parametrize('failures', [0, 1, 6])
-def test_media_checkpoint_retries_only_transient_windows_sharing_violation(tmp_path, monkeypatch, failures):
+def test_media_checkpoint_retries_only_transient_windows_sharing_violation(tmp_path, monkeypatch, failures, wrapped):
     from types import SimpleNamespace
 
     from amplifier_foundation.session import checkpoint
@@ -351,13 +352,15 @@ def test_media_checkpoint_retries_only_transient_windows_sharing_violation(tmp_p
     store = SessionStore(tmp_path / 'sessions')
     canonical, receipt = [], object()
     calls, acknowledgements, delays = [], [], []
-    error = PermissionError('observer holds the transcript')
-    error.winerror = 32
+    cause = PermissionError('observer holds the transcript')
+    cause.winerror = 32
 
     def acknowledge(directory, **kwargs):
         calls.append((directory, kwargs))
         if len(calls) <= failures:
-            raise error
+            if wrapped:
+                raise checkpoint.CheckpointRefused('Canonical checkpoint could not be verified') from cause
+            raise cause
         return receipt
 
     monkeypatch.setattr(storage, '_WINDOWS', True)
@@ -373,7 +376,10 @@ def test_media_checkpoint_retries_only_transient_windows_sharing_violation(tmp_p
     assert acknowledgements == [receipt]
 
 
-@pytest.mark.parametrize('failure', ['persistent-32', 'access-denied', 'other-oserror', 'checkpoint', 'posix-32'])
+@pytest.mark.parametrize('failure', [
+    'persistent-32', 'wrapped-persistent-32', 'access-denied', 'wrapped-access-denied',
+    'other-oserror', 'checkpoint', 'posix-32', 'wrapped-posix-32',
+])
 def test_media_checkpoint_failure_is_bounded_and_never_acknowledges(tmp_path, monkeypatch, failure):
     from types import SimpleNamespace
 
@@ -383,24 +389,32 @@ def test_media_checkpoint_failure_is_bounded_and_never_acknowledges(tmp_path, mo
 
     store = SessionStore(tmp_path / 'sessions')
     calls, delays = [], []
-    error = (checkpoint.CheckpointRefused('checkpoint changed') if failure == 'checkpoint'
-             else OSError('checkpoint file refused'))
-    if failure != 'other-oserror':
-        error.winerror = 5 if failure == 'access-denied' else 32
+    if failure == 'checkpoint':
+        error = checkpoint.CheckpointRefused('checkpoint changed')
+    elif failure.startswith('wrapped-'):
+        cause = PermissionError('checkpoint file refused')
+        cause.winerror = 5 if failure == 'wrapped-access-denied' else 32
+        error = checkpoint.CheckpointRefused('Canonical checkpoint could not be verified')
+        error.__cause__ = cause
+    else:
+        error = OSError('checkpoint file refused')
+        if failure != 'other-oserror':
+            error.winerror = 5 if failure == 'access-denied' else 32
 
     def acknowledge(*args, **kwargs):
         calls.append(True)
         raise error
 
-    monkeypatch.setattr(storage, '_WINDOWS', failure != 'posix-32')
+    monkeypatch.setattr(storage, '_WINDOWS', failure not in {'posix-32', 'wrapped-posix-32'})
     monkeypatch.setattr(storage.time, 'sleep', delays.append)
     monkeypatch.setattr(checkpoint, 'acknowledge_legacy_checkpoint', acknowledge)
     owned = SimpleNamespace(acknowledge_checkpoint=lambda *a: pytest.fail('Acknowledged a failed checkpoint'))
     with pytest.raises(type(error)) as caught:
         store.acknowledge_media('root', [], owned)
     assert caught.value is error
-    assert len(calls) == (7 if failure == 'persistent-32' else 1)
-    assert delays == (list(storage._SAVE_RETRY_DELAYS) if failure == 'persistent-32' else [])
+    retried = failure in {'persistent-32', 'wrapped-persistent-32'}
+    assert len(calls) == (7 if retried else 1)
+    assert delays == (list(storage._SAVE_RETRY_DELAYS) if retried else [])
 
 
 def test_media_store_ack_failure_is_not_retried(tmp_path, monkeypatch):

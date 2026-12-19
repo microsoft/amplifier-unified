@@ -163,17 +163,21 @@ class SessionStore:
     def acknowledge_media(self, session_id, canonical, media_store):
         """ACK the exact saved primary legacy rows; no second save or migration."""
         from amplifier_foundation.session.checkpoint import (
+            CheckpointRefused,
             acknowledge_legacy_checkpoint,
         )
         # A transient observer can deny the checkpoint's write-capable handle.
-        # Retry only a definite sharing violation, never a checkpoint refusal.
+        # Foundation wraps Win32 OSErrors in CheckpointRefused; retry only a
+        # definite WinError 32 sharing violation (direct or direct __cause__).
         for delay in (*_SAVE_RETRY_DELAYS, None):
             try:
                 receipt = acknowledge_legacy_checkpoint(self.directory(session_id), session_id=session_id,
                                                         expected_messages=canonical, windows_policy='legacy')
                 break
-            except OSError as error:
-                if delay is None or not _WINDOWS or getattr(error, "winerror", None) != 32:
+            except (OSError, CheckpointRefused) as error:
+                source = error.__cause__ if isinstance(error, CheckpointRefused) else error
+                if (delay is None or not _WINDOWS or not isinstance(source, OSError)
+                        or getattr(source, "winerror", None) != 32):
                     raise
                 time.sleep(delay)
         media_store.acknowledge_checkpoint(receipt)
