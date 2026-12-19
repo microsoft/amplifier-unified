@@ -398,3 +398,48 @@ def test_search_stays_unfiltered_and_unfiltered_total_distinguishes_empty_states
     assert sql_shortcuts['total'] == 0 and sql_shortcuts['unfilteredTotal'] == 2
     mem_shortcuts = chat_navigation.snapshot(state, section='shortcuts')
     assert mem_shortcuts['total'] == 0 and mem_shortcuts['unfilteredTotal'] == 2
+
+
+async def test_client_views_strip_unread_from_nav_status_collapsed_on_load_and_attach(tmp_path):
+    import json
+    from amplifier_web.service import AppService
+
+    app = AppService(tmp_path, workspace=tmp_path)
+    try:
+        app.clients.attach('client-a')
+        with app.clients.bind('client-a'):
+            await app.dispatch('view.update', {'patch': {'navMode': 'status', 'navStatusCollapsed': ['unread', 'idle']}})
+            assert app.clients.records['client-a']['view']['navStatusCollapsed'] == ['unread', 'idle']
+        # Same-identity reconnect preserves deliberate in-session collapse.
+        app.clients.attach('client-a')
+        assert app.clients.records['client-a']['view']['navStatusCollapsed'] == ['unread', 'idle']
+        # Resuming into a new client strips 'unread' on the copy without mutating client-a.
+        app.clients.attach('client-b', resume='client-a')
+        assert app.clients.records['client-b']['view']['navStatusCollapsed'] == ['idle']
+        assert app.clients.records['client-a']['view']['navStatusCollapsed'] == ['unread', 'idle']
+        # Fresh attach copying from shared view strips 'unread' without mutating shared view.
+        app._state['view']['navStatusCollapsed'] = ['unread', 'attention']
+        app.clients.attach('client-c')
+        assert app.clients.records['client-c']['view']['navStatusCollapsed'] == ['attention']
+        assert app._state['view']['navStatusCollapsed'] == ['unread', 'attention']
+        # Persist a legacy SQLite row with ['unread'] and verify reload strips without marking dirty.
+        app.db.execute(
+            'INSERT OR REPLACE INTO client_views(id, value) VALUES (?, ?)',
+            ('legacy-unread', json.dumps({'view': {'navMode': 'status', 'navStatusCollapsed': ['unread']}})),
+        )
+        app.db.execute(
+            'INSERT OR REPLACE INTO client_views(id, value) VALUES (?, ?)',
+            ('legacy-non-dict-view', json.dumps({'view': None})),
+        )
+        app.db.commit()
+    finally:
+        await app.close()
+
+    restarted = AppService(tmp_path, workspace=tmp_path)
+    try:
+        assert restarted.clients.records['client-a']['view']['navStatusCollapsed'] == ['idle']
+        assert restarted.clients.records['legacy-unread']['view']['navStatusCollapsed'] == []
+        assert 'client-a' not in restarted.clients.dirty
+        assert 'legacy-unread' not in restarted.clients.dirty
+    finally:
+        await restarted.close()

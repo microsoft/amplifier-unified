@@ -18,6 +18,15 @@ import uuid
 LOCAL_KEYS = frozenset({"view", "selectedSessionId", "selectedWorkspaceId", "canvas", "canvasTabs", "deviceCommands"})
 
 
+def _sanitize_nav_status_collapsed(view):
+    """Never persist or restore 'unread' collapsed across launches or client resumes."""
+    if isinstance(view, dict) and isinstance(view.get("navStatusCollapsed"), list):
+        if "unread" in view["navStatusCollapsed"]:
+            view["navStatusCollapsed"] = [
+                item for item in view["navStatusCollapsed"] if item != "unread"
+            ]
+
+
 class ClientState(MutableMapping):
     def __init__(self, shared, local, on_dirty=None):
         self.shared, self.local = shared, local
@@ -80,6 +89,7 @@ class ClientViews:
         for identity, value in service.db.execute("SELECT id,value FROM client_views"):
             self.records[identity] = json.loads(value)
             self.records[identity]["canvasTabs"] = self.records[identity].get("canvasTabs") or {}
+            _sanitize_nav_status_collapsed(self.records[identity].get("view"))
             self.saved[identity] = value
             self.saved_raw[identity] = json.dumps(self.records[identity])
             self.startup_selections[identity] = (
@@ -167,8 +177,9 @@ class ClientViews:
                 record['deviceOwner'] = device
             record.update(kind=kind, updatedAt=time.time(), deviceCommands=[])
             # A new document may restore its editor and preferences, but not an
-            # uncommitted appearance preview from the document it copied.
+            # uncommitted appearance preview or a collapsed Unread status section.
             record["view"]["themePreview"] = False
+            _sanitize_nav_status_collapsed(record.get("view"))
             # A new page mounts its own inline viewers. Copying their leases
             # would retain invisible frames and stale commands from the old tab.
             views = record.get('canvasViews', {})

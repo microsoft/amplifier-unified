@@ -197,7 +197,8 @@ Return action "set" ONLY when:
 - the user's primary goal or project has fundamentally and permanently shifted to a
   completely different topic.
 Do not invent a goal from a generic greeting. Use 2-6 specific, human-friendly words
-and a concise description. Preserve the main goal rather than recent tool chatter.
+and a concise description. Preserve the main goal and user-recognized project or subject
+keywords rather than recent tool chatter.
 
 <conversation_excerpt>
 {context}

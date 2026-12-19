@@ -778,12 +778,14 @@ class AppService:
         self.state['workspaceDefaults'] = {'root': workspace_root(self), 'hostLabel': socket.gethostname()}
         from .canvas_library import recover_legacy
         recover_legacy(self.state,self.db,self.data_dir)
-        from .naming import automatic,refresh
+        from .naming import automatic,reassert_manual,refresh
         for session in self.state['sessions']:
             if session.get('naming', {}).get('status') == 'working':
                 session['naming'] = {'status': 'error', 'error': 'Name generation was interrupted. You can try again.'}
             session.setdefault('titleSource','automatic' if automatic(session) else 'manual')
             try:
+                if session.get('autoName') is False and session.get('titleSource') == 'manual' and not session.get('historyManaged'):
+                    reassert_manual(self.data_dir, session)
                 refresh(self.data_dir,session,migrate=True)
             except (OSError, ValueError):
                 # A damaged session must not prevent the entire app starting.
@@ -2143,7 +2145,8 @@ class AppService:
             from .provider_catalog import configured_binding
             placement['modelConnectionKey'] = configured_binding(self.data_dir, workspace, chosen['instance'],
                 global_only=args.get('location',{}).get('kind')=='managed')
-        return self.cold_display.record({**({'selection': chosen} if chosen else {}), **({'location': {'kind': 'managed'}} if args.get('location', {}).get('kind') == 'managed' else {}), "id": str(uuid.uuid4()), "title": args.get("title") or "New chat", "titleSource":"manual" if args.get("title") and args["title"] not in {"New chat","New conversation","A new conversation","Untitled conversation"} else "automatic", "bundle": args.get("bundle") or selected_bundle, "workspace": workspace, "status": "idle", "createdAt": now, "recentActivityAt": now, "messages": [], "workers": [], "approvals": [], '_collaborationHostInstanceId': self.instance_id, **placement})
+        explicit_title = bool(args.get("title") and args["title"] not in {"New chat","New conversation","A new conversation","Untitled conversation"})
+        return self.cold_display.record({**({'selection': chosen} if chosen else {}), **({'location': {'kind': 'managed'}} if args.get('location', {}).get('kind') == 'managed' else {}), "id": str(uuid.uuid4()), "title": args.get("title") or "New chat", "titleSource": "manual" if explicit_title else "automatic", **({"autoName": False} if explicit_title and new_root else {}), "bundle": args.get("bundle") or selected_bundle, "workspace": workspace, "status": "idle", "createdAt": now, "recentActivityAt": now, "messages": [], "workers": [], "approvals": [], '_collaborationHostInstanceId': self.instance_id, **placement})
 
     def _reusable_internal(self, candidate):
         """An idle internal session for the same purpose, folder and bundle."""

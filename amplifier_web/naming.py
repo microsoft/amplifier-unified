@@ -278,6 +278,43 @@ def prepare_regeneration(home, session):
     return read(directory)
 
 
+def reassert_manual(home, session):
+    """Atomically preserve an explicit manual title unless native metadata already holds a manual name or explicit auto opt-in."""
+    if (session.get('externalAgent') or session.get('historyManaged')
+            or session.get('autoName') is not False or session.get('titleSource') != 'manual'):
+        return False
+    title = (session.get('title') or '').strip()[:200]
+    if not title or title in PLACEHOLDERS:
+        return False
+    from amplifier_foundation.session.metadata import metadata_lock
+    from datetime import datetime, UTC
+    store = SessionMetadataStore(directory_for(home, session))
+    if not store.history.exists():
+        return False
+    with metadata_lock(store.history.session_dir):
+        current = store.read()
+        if (current.get('name_source') == 'manual'
+                or (current.get('name') and not current.get('name_source'))
+                or current.get('name_auto') is True):
+            return False  # A concurrent CLI/manual, unclassified legacy, or explicit auto opt-in wins; caller refreshes.
+        revision = current.get('name_revision', 0)
+        revision = revision if type(revision) is int and revision >= 0 else 0
+        policy_revision = current.get('name_policy_revision', 0)
+        policy_revision = policy_revision if type(policy_revision) is int and policy_revision >= 0 else 0
+        now = datetime.now(UTC).isoformat()
+        current.update(
+            name=title,
+            name_source='manual',
+            name_revision=revision + 1,
+            name_updated_at=now,
+            name_auto=False,
+            name_auto_revision=revision + 1,
+            name_policy_revision=policy_revision + 1,
+        )
+        store.history._save_metadata_unlocked(current)
+        return True
+
+
 def persist(home, session, *, shared_rename=False, expected_revision=None):
     if session.get('externalAgent'):
         return
@@ -287,7 +324,9 @@ def persist(home, session, *, shared_rename=False, expected_revision=None):
         return  # Unified's view retains the title until the first native save.
     source = session.get('titleSource', 'automatic')
     title = session.get('title', '')
-    if title and (shared_rename or title not in PLACEHOLDERS):
+    if not shared_rename and source == 'manual' and not session.get('historyManaged') and session.get('autoName') is False:
+        reassert_manual(home, session)
+    elif title and (shared_rename or title not in PLACEHOLDERS):
         store.set_name(title[:200], source='manual' if shared_rename else
                        ('generated' if source == 'generated' else 'fallback'),
                        description=session.get('description') if source == 'generated' and not shared_rename else None,

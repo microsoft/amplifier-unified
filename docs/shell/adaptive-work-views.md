@@ -197,9 +197,13 @@ chat accessible from both independently scrolled surfaces, including on Home.
   loop. Escape closes navigation, and choosing a chat restores the main surface.
 - Sidebar mode, group expansion and bounded page choices belong to this client.
   They survive navigation and reload independently of Home's view, filters,
-  search, Focus pass, and the retained chat/draft/Canvas.
-- Each open Status group requests one existing catalog page. Closed groups and
-  hidden navigation request no Status rows. Identical Home/sidebar queries reuse
+  search, Focus pass, and the retained chat/draft/Canvas, except **Ready for
+  you** (`unread`), which can be collapsed during a session but is never
+  persisted or restored collapsed across reloads or restarts.
+- Each open Status group requests one existing catalog page, and **Ready for
+  you** (`unread`) is always requested in Status mode so collapsed unread and
+  peer status badges stay accurate. Other closed groups and hidden navigation
+  request no Status rows. Identical Home/sidebar queries reuse
   the canonical projection cache. A pinned Chats component remains fenced to its
   project, including when that project becomes unavailable.
 - Brief pairs Needs you and Ready for you with one prominent card each and
