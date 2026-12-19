@@ -624,8 +624,13 @@ def launch(root, args):
         if argument.startswith("--data-dir=") and _root(argument.split("=", 1)[1]) != home:
             raise ValueError("The launcher belongs to a different host data folder.")
     os.environ.update(runtime.environment())
-    os.environ.update(AMPLIFIER_WEB_HOME=str(home), AMPLIFIER_HOME=str(locations["shared"]),
+    os.environ.update(AMPLIFIER_WEB_HOME=str(home),
                       AMPLIFIER_SESSION_STATE_HOME=str(locations["ownership"]))
+    default_shared = (Path.home() / ".amplifier").expanduser().resolve()
+    if locations["shared"] == default_shared:
+        os.environ.pop("AMPLIFIER_HOME", None)
+    else:
+        os.environ["AMPLIFIER_HOME"] = str(locations["shared"])
     # The existing service installer records this stable public command rather
     # than a previous uv installation found elsewhere on the person's PATH.
     os.environ["PATH"] = os.pathsep.join((str(root / "bin"), os.environ.get("PATH", "")))

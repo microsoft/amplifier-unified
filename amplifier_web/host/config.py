@@ -8,6 +8,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
+import sys
 import threading
 
 
@@ -229,6 +230,133 @@ def worker_environment():
         env = {name: value for name, value in os.environ.items()
                if name not in _KEY_FILE_VALUES or value != _KEY_FILE_VALUES[name]}
     return {**env, **store_environment(app_home())}
+
+
+_BASH_SCRUBBED_VARS = frozenset({"AMPLIFIER_HOME", "AMPLIFIER_WEB_HOME", "AMPLIFIER_WEB_DATA_DIR"})
+_BASH_SCRUB_MODULES = frozenset({"amplifier_module_tool_bash", "amplifier_module_tool_bash.managed"})
+
+
+def bash_environment(base=None):
+    """Return a scrubbed subprocess environment for tool-bash.
+
+    Omits secrets loaded from keys.env (matching _KEY_FILE_VALUES so explicit
+    non-key-file launch overrides remain intact) and host-internal home
+    pointers, while preserving AMPLIFIER_SCRATCH_DIR and ordinary variables.
+    """
+    source = os.environ if base is None else base
+    is_windows = os.name == "nt"
+    with _KEY_ENV_LOCK:
+        return {
+            name: value
+            for name, value in source.items()
+            if (name.upper() if is_windows else name) not in _BASH_SCRUBBED_VARS
+            and (name not in _KEY_FILE_VALUES or value != _KEY_FILE_VALUES[name])
+        }
+
+
+class _ScrubbedAsyncio:
+    _unified_bash_env_scrub = True
+
+    def __init__(self, real_asyncio):
+        self._real = real_asyncio
+
+    def create_subprocess_shell(self, cmd, *args, **kwargs):
+        kwargs = dict(kwargs)
+        kwargs["env"] = bash_environment(kwargs.get("env"))
+        return self._real.create_subprocess_shell(cmd, *args, **kwargs)
+
+    def create_subprocess_exec(self, program, *args, **kwargs):
+        kwargs = dict(kwargs)
+        kwargs["env"] = bash_environment(kwargs.get("env"))
+        return self._real.create_subprocess_exec(program, *args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+class _ScrubbedSubprocess:
+    _unified_bash_env_scrub = True
+
+    def __init__(self, real_subprocess):
+        self._real = real_subprocess
+
+    def Popen(self, *args, **kwargs):
+        kwargs = dict(kwargs)
+        kwargs["env"] = bash_environment(kwargs.get("env"))
+        return self._real.Popen(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def _scrub_bash_module(module):
+    """Wrap tool-bash subprocess helpers so child shells receive scrubbed env."""
+    if module is None:
+        return
+    if hasattr(module, "asyncio") and not getattr(module.asyncio, "_unified_bash_env_scrub", False):
+        module.asyncio = _ScrubbedAsyncio(module.asyncio)
+    if hasattr(module, "subprocess") and not getattr(module.subprocess, "_unified_bash_env_scrub", False):
+        module.subprocess = _ScrubbedSubprocess(module.subprocess)
+
+
+class _BashEnvLoader:
+    def __init__(self, loader):
+        self.loader = loader
+
+    def create_module(self, spec):
+        create = getattr(self.loader, "create_module", None)
+        return create(spec) if create else None
+
+    def exec_module(self, module):
+        self.loader.exec_module(module)
+        _scrub_bash_module(module)
+
+    def __getattr__(self, name):
+        return getattr(self.loader, name)
+
+
+class _BashEnvFinder:
+    _unified_bash_env_scrub = True
+
+    def __init__(self):
+        self._active = threading.local()
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname not in _BASH_SCRUB_MODULES:
+            return None
+        in_progress = getattr(self._active, "names", None)
+        if in_progress is None:
+            in_progress = set()
+            self._active.names = in_progress
+        if fullname in in_progress:
+            return None
+        in_progress.add(fullname)
+        try:
+            finders = tuple(sys.meta_path)
+            try:
+                candidates = finders[finders.index(self) + 1:]
+            except ValueError:
+                candidates = tuple(f for f in finders if f is not self)
+            for finder in candidates:
+                find = getattr(finder, "find_spec", None)
+                if find is None:
+                    continue
+                spec = find(fullname, path, target)
+                if spec is not None:
+                    if getattr(spec.loader, "exec_module", None) is not None:
+                        spec.loader = _BashEnvLoader(spec.loader)
+                    return spec
+            return None
+        finally:
+            in_progress.discard(fullname)
+
+
+def install_bash_env_scrub():
+    """Ensure tool-bash subprocesses never inherit key-file secrets or host home pointers."""
+    if not any(getattr(finder, "_unified_bash_env_scrub", False) is True for finder in sys.meta_path):
+        sys.meta_path.insert(0, _BashEnvFinder())
+    for name in _BASH_SCRUB_MODULES:
+        _scrub_bash_module(sys.modules.get(name))
 
 
 def credential_environment_source(name):

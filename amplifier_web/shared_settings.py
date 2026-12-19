@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import os
+import tempfile
 import threading
 from collections import OrderedDict
 from pathlib import Path
@@ -68,9 +70,51 @@ def atomic_write(path, contents, *, private=False):
     return write(path, contents, private=private)
 
 
+_SETTINGS_BACKUP_COPIES = 3
+
+
+def _rotate_settings_backups(path: Path, *, copies: int = _SETTINGS_BACKUP_COPIES) -> None:
+    """Keep up to `copies` rotating 0600 backup copies before replacing a non-empty file."""
+    try:
+        if not path.is_file() or path.stat().st_size == 0:
+            return
+        raw = path.read_bytes()
+        if not raw:
+            return
+        for index in range(copies, 1, -1):
+            older = path.with_name(f"{path.name}.bak.{index - 1}")
+            newer = path.with_name(f"{path.name}.bak.{index}")
+            if older.exists():
+                os.replace(older, newer)
+        backup = path.with_name(f"{path.name}.bak.1")
+        descriptor, temporary = tempfile.mkstemp(prefix=f".{backup.name}-", dir=path.parent)
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(stream.fileno(), 0o600)
+                else:
+                    os.chmod(temporary, 0o600)
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, backup)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def update_settings(path, mutator):
     from amplifier_foundation.settings import update_settings as update
-    return update(path, mutator)
+
+    target = Path(path)
+
+    def mutator_with_backup(value):
+        result = mutator(value)
+        _rotate_settings_backups(target)
+        return result
+
+    return update(target, mutator_with_backup)
 
 
 def settings_paths(workspace, *, shared_home=None, session_id=None, global_only=False):

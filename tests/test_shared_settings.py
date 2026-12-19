@@ -227,3 +227,83 @@ def test_migration_bootstraps_only_absent_shared_settings(tmp_path):
     store.path(tmp_path, 'global').write_text('{}\n')
     migrate_settings(other, [tmp_path])
     assert read_settings(tmp_path) == {}
+
+
+def test_update_settings_rotates_three_private_backups_with_fidelity(tmp_path):
+    import os
+    from amplifier_web.shared_settings import read_yaml, update_settings
+
+    target = tmp_path / 'settings.yaml'
+    bak1 = tmp_path / 'settings.yaml.bak.1'
+    bak2 = tmp_path / 'settings.yaml.bak.2'
+    bak3 = tmp_path / 'settings.yaml.bak.3'
+    bak4 = tmp_path / 'settings.yaml.bak.4'
+
+    # Writing when target is empty or absent creates no backup copies.
+    target.write_text('', encoding='utf-8')
+    update_settings(target, lambda _: {'version': 1, 'bundle': {'active': 'v1'}})
+    assert not bak1.exists()
+
+    # Subsequent updates rotate up to 3 backup copies with exact content and 0600 mode on POSIX.
+    snapshots = {1: target.read_bytes()}
+    for rev in (2, 3, 4, 5):
+        update_settings(target, lambda _, r=rev: {'version': r, 'bundle': {'active': f'v{r}'}})
+        snapshots[rev] = target.read_bytes()
+
+        assert bak1.read_bytes() == snapshots[rev - 1]
+        assert read_yaml(bak1) == {'version': rev - 1, 'bundle': {'active': f'v{rev - 1}'}}
+        if os.name == 'posix':
+            assert bak1.stat().st_mode & 0o777 == 0o600
+
+        if rev >= 3:
+            assert bak2.read_bytes() == snapshots[rev - 2]
+            if os.name == 'posix':
+                assert bak2.stat().st_mode & 0o777 == 0o600
+        else:
+            assert not bak2.exists()
+
+        if rev >= 4:
+            assert bak3.read_bytes() == snapshots[rev - 3]
+            if os.name == 'posix':
+                assert bak3.stat().st_mode & 0o777 == 0o600
+        else:
+            assert not bak3.exists()
+
+        assert not bak4.exists()
+
+    # After rev 5: live=5, bak.1=4, bak.2=3, bak.3=2 (rev 1 rotated out).
+    assert read_yaml(target)['version'] == 5
+    assert read_yaml(bak1)['version'] == 4
+    assert read_yaml(bak2)['version'] == 3
+    assert read_yaml(bak3)['version'] == 2
+
+
+def test_update_settings_backup_skips_on_mutator_error_and_is_failsafe(tmp_path, monkeypatch):
+    from amplifier_web import shared_settings
+    from amplifier_web.shared_settings import read_yaml, update_settings
+
+    target = tmp_path / 'settings.yaml'
+    bak1 = tmp_path / 'settings.yaml.bak.1'
+    update_settings(target, lambda _: {'keep': 'original'})
+    original_bytes = target.read_bytes()
+
+    def failing_mutator(_):
+        raise ValueError('rejected mutation')
+
+    with pytest.raises(ValueError, match='rejected mutation'):
+        update_settings(target, failing_mutator)
+    assert target.read_bytes() == original_bytes
+    assert not bak1.exists()
+
+    # Backup I/O errors must not fail or corrupt the primary settings write.
+    real_mkstemp = shared_settings.tempfile.mkstemp
+
+    def fail_backup_mkstemp(*args, **kwargs):
+        if '.bak.' in kwargs.get('prefix', ''):
+            raise PermissionError('backup blocked')
+        return real_mkstemp(*args, **kwargs)
+
+    monkeypatch.setattr(shared_settings.tempfile, 'mkstemp', fail_backup_mkstemp)
+    update_settings(target, lambda _: {'keep': 'updated-despite-backup-error'})
+    assert read_yaml(target) == {'keep': 'updated-despite-backup-error'}
+    assert not bak1.exists()
