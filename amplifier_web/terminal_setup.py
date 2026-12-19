@@ -36,8 +36,9 @@ PLATFORMS = {
 
 
 def require_safe_transport(request):
+    from .trusted_proxies import is_proxied
     host = urlsplit('//' + request.host).hostname or ''
-    if not request.secure and not (is_loopback(host) and is_loopback(request.remote or '')):
+    if not request.secure and (is_proxied(request) or not (is_loopback(host) and is_loopback(request.remote or ''))):
         raise web.HTTPForbidden(text='Open this setup through trusted HTTPS before connecting a terminal.')
 
 

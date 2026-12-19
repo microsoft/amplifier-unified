@@ -233,8 +233,15 @@ def proxy_app(config, static_root, *, allowed_hosts: frozenset[str] | None = Non
               "media-src data: blob:; connect-src 'none'; frame-src 'none'; "
               "worker-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors " + parents)
 
+    from .trusted_proxies import ProxyHeaderError, parse_trusted_networks, resolve_proxied_request
+    trusted_networks = parse_trusted_networks(config.get("trusted_proxies", []))
+
     @web.middleware
     async def boundary(request, handler):
+        try:
+            request = resolve_proxied_request(request, trusted_networks)
+        except ProxyHeaderError as exc:
+            return web.Response(status=400, text=str(exc))
         try:
             host = canonical_host(urlsplit("//" + request.host).hostname or "")
         except ValueError:

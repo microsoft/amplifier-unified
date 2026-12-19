@@ -1262,9 +1262,34 @@ operation, appearance changes and browser fallback. A successful standalone
 launch is not overlay acceptance. Deployment and physical-phone verification
 remain separate from these local tests.
 
+## Reverse-proxy deployments (`trusted_proxies`)
+
+By default, Amplifier ignores all `X-Forwarded-*` and `Forwarded` headers (`trusted_proxies: []`).
+When running Amplifier behind a reverse proxy that terminates TLS (for example nginx, Caddy,
+Traefik, or Tailscale Serve) on a loopback bind (`bind: ["127.0.0.1"]`, `tls.method: none`),
+configure both the exact public HTTPS origin(s) and the proxy's source IP/CIDR:
+
+```sh
+amplifier config set public_origins '["https://unified.example"]' trusted_proxies '["127.0.0.1"]'
+```
+
+You can also pass repeatable `--trusted-proxy` flags (alongside `--public-origin`) to `amplifier serve`.
+
+Rules and security boundaries for `trusted_proxies`:
+
+- Entries must be explicit IPv4/IPv6 addresses or strict CIDR ranges (`127.0.0.1`, `::1`, `10.0.0.0/8`, `fd00::/8`). Wildcard networks (`0.0.0.0/0`, `::/0`, `::ffff:0:0/96`), unspecified addresses (`0.0.0.0`, `::`), hostnames, and IPv6 scope IDs are rejected.
+- Forwarding headers are honored **only** when the real TCP peer IP matches a configured `trusted_proxies` entry. Requests from any other peer ignore `X-Forwarded-*` completely.
+- Only `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Forwarded-Port`, and `X-Forwarded-For` are accepted. Ambiguous multi-value scalar headers (`X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Forwarded-Port`), malformed host/port/IP values, and RFC 7239 `Forwarded` headers fail closed with HTTP 400.
+- `X-Forwarded-For` is walked right-to-left, peeling only configured trusted proxy hops to find the client IP.
+- A proxied request's effective origin (`scheme://host`) must match an exact configured `public_origins` entry (and must be `https://` for non-loopback hosts).
+- A request forwarded through a trusted proxy is **never** granted loopback-only privileges (such as Windows local owner browser entry, local password management, local ink overlay, or cleartext loopback terminal setup), even when the proxy connects over `127.0.0.1` or `X-Forwarded-For` is omitted or contains `127.0.0.1`.
+- Direct local requests from a loopback peer with **no** forwarding headers remain unproxied so local health checks, CLI `open`, and local browser access continue to work.
+- Configure the reverse proxy to forward `X-Forwarded-Proto`, `X-Forwarded-For`, and `Host` (or `X-Forwarded-Host`), pass `Upgrade`/`Connection` headers for WebSockets (`/api/events/ws`, `/api/acp/ws`), and disable response buffering for SSE (`/api/events`). If using MCP App views behind a TLS-terminating reverse proxy with `tls.method: none`, configure `mcp_sandbox` in `custom` mode with its own HTTPS origin and proxy route.
+- `trusted_proxies` is host-operator configuration (`server.yaml` / `amplifier config` / CLI `--trusted-proxy`) and cannot be mutated through `app_control`.
+
 ## Limits
 
-Amplifier owns its own HTTPS listener and authentication. It does not trust a reverse proxy, shared cookies, or `X-Forwarded-*` headers. Configure exact public origins rather than broad address patterns.
+Amplifier owns its own authentication and exact-origin boundaries. By default (`trusted_proxies: []`), it ignores all `X-Forwarded-*` and `Forwarded` headers. When `trusted_proxies` is configured, forwarding headers are accepted only from matching TCP peers under the fail-closed rules above. Always configure exact public origins rather than broad address patterns.
 
 The public bootstrap endpoints are limited to `/login`, `/setup`, `/api/ca`, `/ca.crt`, and `/api/health`.
 

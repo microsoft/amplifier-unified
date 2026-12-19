@@ -116,6 +116,9 @@ def _approval_summary(value):
 
 
 def _loopback(request):
+    from .trusted_proxies import is_proxied
+    if is_proxied(request):
+        return False
     try:
         addr = ipaddress.ip_address(request.remote)
         return (getattr(addr, 'ipv4_mapped', None) or addr).is_loopback

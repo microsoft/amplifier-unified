@@ -20,6 +20,7 @@ DEFAULT_SERVER = {
     "bind": ["127.0.0.1"],
     "port": 8941,
     "public_origins": [],
+    "trusted_proxies": [],
     "linked_instances": False,
     "session_ttl_seconds": 604800,
     "host_pam": None,
@@ -160,6 +161,8 @@ def validate_server(value: dict) -> dict:
     if not isinstance(origins, list):
         raise ValueError("public_origins must be a list.")
     config["public_origins"] = list(dict.fromkeys(validate_origin(item) for item in origins))
+    from .trusted_proxies import validate_trusted_proxies
+    config["trusted_proxies"] = validate_trusted_proxies(config["trusted_proxies"])
     tls = config["tls"]
     if not isinstance(tls, dict) or set(tls) - {"method", "cert", "key"}:
         raise ValueError("tls must contain only method, cert, and key.")
@@ -177,6 +180,11 @@ def validate_server(value: dict) -> dict:
         raise ValueError("TLS certificate and key require tls.method to be enabled.")
     if enabled_tls and any(not origin.startswith("https://") for origin in config["public_origins"]):
         raise ValueError("HTTPS TLS configuration requires HTTPS public origins.")
+    if config["trusted_proxies"] and any(
+        not origin.startswith("https://") and not is_loopback(canonical_host(urlsplit(origin).hostname or ""))
+        for origin in config["public_origins"]
+    ):
+        raise ValueError("trusted_proxies requires HTTPS for non-loopback public origins.")
     config["tls"] = tls
     from .mcp_sandbox import validate as validate_sandbox
     config["mcp_sandbox"] = validate_sandbox(config.get("mcp_sandbox"), config)

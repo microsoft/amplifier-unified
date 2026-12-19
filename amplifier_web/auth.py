@@ -631,7 +631,7 @@ def authenticate_pam(username: str, password: str) -> bool:
 
 
 def allowed_origin(request: web.Request) -> bool:
-    """Require exact configured origins; never trust proxy forwarding headers."""
+    """Require exact configured origins; honor forwarding headers only from trusted proxies."""
     origin = request.headers.get("Origin")
     if not origin:
         return True
@@ -788,8 +788,12 @@ def _other_device_address(request: web.Request) -> bool:
     """The address in use is not this computer's own.
 
     The name is read exactly as the host boundary reads it, so that
-    `localhost.` and `localhost` get the same page.
+    `localhost.` and `localhost` get the same page. A request forwarded
+    through a trusted reverse proxy is never treated as local to this computer.
     """
+    from .trusted_proxies import is_proxied
+    if is_proxied(request):
+        return True
     try:
         return not is_loopback(canonical_host(urlsplit("//" + request.host).hostname or ""))
     except ValueError:
