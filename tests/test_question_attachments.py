@@ -44,11 +44,15 @@ async def setup(app):
 class MediaRuntime:
     """Real host send/encoder/checkpoint adapters; no worker or provider."""
     send = RuntimeManager.send
+    _admitting_input = RuntimeManager._admitting_input
+    _start_and_request_input = RuntimeManager._start_and_request_input
+    has_input_admission = RuntimeManager.has_input_admission
 
     def __init__(self, home):
         from amplifier_web.host.media import NAMESPACE, RequestOnlyRegistry
         self.sent, self.canonical = [], []
         self.workers = {}
+        self._input_admissions = {}
         self.admission_lock = asyncio.Lock()
         self.home = home
         self.registry = RequestOnlyRegistry(home / 'test-issuance.json')
@@ -60,7 +64,7 @@ class MediaRuntime:
         self.context = attachments.MediaAttachmentContext(
             SimpleNamespace(add_message=self.append), self.coordinator)
 
-    def _admission(self, _sid):
+    def _admission(self, _sid, **_kwargs):
         # The current send adapter checks existing workers before preparation.
         # This in-process collector has none; retain its serialized admission.
         return self.admission_lock
@@ -325,12 +329,16 @@ async def test_question_answer_actual_loop_creates_native_provenance_and_pixels(
 
     class LoopTransport:
         send = RuntimeManager.send
+        _admitting_input = RuntimeManager._admitting_input
+        _start_and_request_input = RuntimeManager._start_and_request_input
+        has_input_admission = RuntimeManager.has_input_admission
 
         def __init__(self):
             self.workers = {}
+            self._input_admissions = {}
             self.admission_lock = asyncio.Lock()
 
-        def _admission(self, _sid):
+        def _admission(self, _sid, **_kwargs):
             return self.admission_lock
 
         def _check_execution(self, *args):

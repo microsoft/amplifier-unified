@@ -122,6 +122,12 @@ class WorkerRetention:
         valid = _valid_rss_mb(limit_mb) if limit_mb is not None else None
         return int(valid * 1024 * 1024) if valid is not None else None
 
+    def is_protected(self, sid, *, exclude_current=False):
+        has_admission = getattr(self.manager, "has_input_admission", None)
+        return bool(self.protected(sid) or (
+            callable(has_admission) and has_admission(sid, exclude_current=exclude_current)
+        ))
+
     def _rss_pressure_ids(self, candidates, *, now=None):
         """Oldest unprotected idle workers whose retirement brings warm idle RSS within budget.
 
@@ -143,7 +149,7 @@ class WorkerRetention:
             pid = getattr(row.get("process"), "pid", None)
             rss = self.rss_reader(pid) if self.rss_reader is not None else 0
             rss = rss if isinstance(rss, int) and rss > 0 else 0
-            protected = bool(self.protected(sid))
+            protected = self.is_protected(sid)
             already_due = (
                 not protected
                 and (bool(row.get('update_pending'))
@@ -169,7 +175,7 @@ class WorkerRetention:
     def due(self, sid, row, *, rank=None, count=None, now=None, rss_due=None):
         """The existing warm-worker policy, also rechecked by attached owners."""
         if (self.manager.workers.get(sid) is not row or not self.eligible(row)
-                or self.protected(sid)):
+                or self.is_protected(sid)):
             return False
         if now is None:
             now = self.clock()
@@ -200,7 +206,7 @@ class WorkerRetention:
                 # Serialize the final idle check with command admission/start.
                 async with self.manager._locks.setdefault(sid, asyncio.Lock()):
                     if (self.manager.workers.get(sid) is not row or not self.eligible(row)
-                            or self.protected(sid)):
+                            or self.is_protected(sid)):
                         continue
                     attached = sid in self.manager._ephemeral_mcp
                     task = None if attached else self.schedule(sid, row)

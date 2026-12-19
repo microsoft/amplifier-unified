@@ -1325,6 +1325,8 @@ class Collaboration:
                     self.publish_receipt(receipt)
                     if phase == 'queued':
                         self.expire_later(receipt)
+                    self.service._maybe_refresh_settled_configuration(
+                        self.service._session(sid, hydrate=False), identity)
                 # Native generation events own status. Do not send a second
                 # input merely because its acknowledgement arrived first.
                 if phase in {"accepted", "applied", "held", "unknown", "queued"}:
