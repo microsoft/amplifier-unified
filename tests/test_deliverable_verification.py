@@ -1501,13 +1501,12 @@ async def test_verification_actions_catalog_and_schema_validation(tmp_path):
 
     assert "verification.surfaces" in ACTION_DEFINITIONS
     assert "verification.fast" in ACTION_DEFINITIONS
-    assert "verification.deep" in ACTION_DEFINITIONS
+    assert "verification.deep" not in ACTION_DEFINITIONS
     assert ACTION_POLICIES["verification.surfaces"]["access"] == "peer_read"
     assert ACTION_POLICIES["verification.fast"]["access"] == "domain_authoritative"
-    assert ACTION_POLICIES["verification.deep"]["access"] == "domain_authoritative"
+    assert "verification.deep" not in ACTION_POLICIES
     assert "verification.surfaces" in SAFE_ACTIONS
     assert "verification.fast" not in SAFE_ACTIONS
-    assert "verification.deep" not in SAFE_ACTIONS
 
     app = AppService(tmp_path / "app", workspace=tmp_path)
     try:
@@ -1518,7 +1517,7 @@ async def test_verification_actions_catalog_and_schema_validation(tmp_path):
         catalog = await app.app_bridge("list_actions", {"prefix": "verification."}, sid)
         assert catalog["nextOffset"] is None
         names = [item["name"] for item in catalog["items"]]
-        assert names == ["verification.deep", "verification.fast", "verification.surfaces"]
+        assert names == ["verification.fast", "verification.surfaces"]
         by_name = {item["name"]: item for item in catalog["items"]}
 
         surfaces_schema = by_name["verification.surfaces"]["inputSchema"]
@@ -1532,12 +1531,6 @@ async def test_verification_actions_catalog_and_schema_validation(tmp_path):
         assert fast_schema["properties"]["interactions"]["maxItems"] == 20
         assert fast_schema["properties"]["interactions"]["items"]["additionalProperties"] is False
         assert fast_schema["properties"]["interactions"]["items"]["properties"]["params"]["additionalProperties"] is False
-
-        deep_schema = by_name["verification.deep"]["inputSchema"]
-        assert deep_schema["additionalProperties"] is False
-        assert deep_schema["required"] == []
-        assert deep_schema["properties"]["timeoutSeconds"] == {"type": "number", "minimum": 5.0, "maximum": 120.0}
-        assert deep_schema["properties"]["criteria"]["maxItems"] == 10
 
         # Schema rejections via real AppService.dispatch
         for bad_args in (
@@ -1560,20 +1553,6 @@ async def test_verification_actions_catalog_and_schema_validation(tmp_path):
         ):
             with pytest.raises(AppError):
                 await app.dispatch("verification.fast", bad_fast_args, include_state=False)
-
-        for bad_deep_args in (
-            {},  # missing both url and target
-            {"url": "   "},  # blank url
-            {"target": "   "},  # blank target
-            {"url": "http://127.0.0.1:8000/", "extraField": 1},  # additionalProperties: false
-            {"url": "http://127.0.0.1:8000/", "timeoutSeconds": 4},  # below minimum 5
-            {"url": "http://127.0.0.1:8000/", "timeoutSeconds": 121},  # above maximum 120
-            {"url": "http://127.0.0.1:8000/", "timeoutSeconds": True},  # bool not number
-            {"url": "http://127.0.0.1:8000/", "criteria": ["ok"] * 11},  # > 10 criteria
-            {"url": "http://127.0.0.1:8000/", "criteria": [""]},  # empty criterion
-        ):
-            with pytest.raises(AppError):
-                await app.dispatch("verification.deep", bad_deep_args, include_state=False)
     finally:
         await app.close()
 
@@ -1711,7 +1690,6 @@ async def test_verification_surfaces_and_fast_dispatch_end_to_end(tmp_path):
         for action, action_args in (
             ("verification.surfaces", {"sessionId": other_sid}),
             ("verification.fast", {"url": server.url("/"), "sessionId": other_sid}),
-            ("verification.deep", {"url": server.url("/"), "sessionId": other_sid}),
         ):
             with pytest.raises(AppError) as exc_info:
                 await app.app_bridge("dispatch", {"action": action, "args": action_args}, sid)
@@ -1955,139 +1933,3 @@ async def test_fast_verify_revokes_admission_and_interrupts_between_interactions
         assert computers_interrupt.calls[-1][1] == "browser.close"
     finally:
         server.close()
-
-
-@pytest.mark.asyncio
-async def test_verification_deep_dispatch_brokered_and_fail_closed(tmp_path, monkeypatch):
-    from amplifier_web.service import AppService
-
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-deep-host-secret")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-deep-host-secret")
-
-    app = AppService(tmp_path / "app", workspace=tmp_path)
-    try:
-        await app.dispatch("session.create", {})
-        sid = app.state["selectedSessionId"]
-
-        # 1. Only a remote peer (reachLocal=False) -> not_checked, never stalls or installs
-        app.computers = _FakeReachComputers(devices=[_ready_browser_device("remote-only", reach_local=False)])
-        res_no_local = await app.dispatch(
-            "verification.deep",
-            {"url": "http://127.0.0.1:8080/", "criteria": ["Loads cleanly"], "sessionId": sid},
-            include_state=False,
-        )
-        assert res_no_local["accepted"] is True
-        assert res_no_local["result"]["state"] == "not_checked"
-        assert "no ready local browser" in res_no_local["result"]["reason"].lower()
-
-        # 2. Ready local browser, reality_check NOT installed -> not_checked immediately
-        app.computers = _FakeReachComputers(devices=[_ready_browser_device("local-1", reach_local=True)])
-        monkeypatch.setattr(dv, "_import_reality_check_lib", lambda: None)
-        res_no_rc = await app.dispatch(
-            "verification.deep",
-            {"url": "http://127.0.0.1:8080/", "criteria": ["Loads cleanly"], "sessionId": sid},
-            include_state=False,
-        )
-        assert res_no_rc["result"]["state"] == "not_checked"
-        assert "not installed" in res_no_rc["result"]["reason"].lower()
-
-        # 3. Ready local browser + fake reality_check, NO configured host-brokered runner -> not_checked
-        observed_rc: dict = {}
-
-        class _FakeRCLib:
-            async def check_software(self, **kwargs):
-                observed_rc["kwargs"] = kwargs
-                broker = kwargs["intelligence"]
-                broker.preflight()
-                run = await broker.start(SimpleNamespace(
-                    initial_message=kwargs["request"],
-                    model=kwargs.get("model") or "host-default",
-                    timeout_seconds=kwargs.get("timeout_seconds") or 30,
-                    resume=None,
-                    environment={"REALITY_CHECK_RUN": "deep-1"},
-                    mcp_servers={},
-                    path_directories=[],
-                ))
-                agent_res = await run.result()
-                observed_rc["agent_res"] = agent_res
-
-                async def _result():
-                    return SimpleNamespace(
-                        check_id="chk-deep-1",
-                        status="done",
-                        session_id=agent_res.session_id,
-                        report=agent_res.text,
-                        directory=str(tmp_path / "rc-deep-1"),
-                    )
-
-                return SimpleNamespace(result=_result)
-
-        monkeypatch.setattr(dv, "_import_reality_check_lib", lambda: _FakeRCLib())
-        monkeypatch.setattr(dv, "_resolve_host_brokered_runner", lambda *a, **k: None)
-        res_no_runner = await app.dispatch(
-            "verification.deep",
-            {"target": "http://127.0.0.1:8080/", "sessionId": sid},
-            include_state=False,
-        )
-        assert res_no_runner["result"]["state"] == "not_checked"
-        assert "not configured" in res_no_runner["result"]["reason"].lower()
-        assert observed_rc == {}
-
-        # 4. Ready local browser + fake reality_check + host-brokered runner:
-        #    invokes run_reality_check_brokered with ZERO raw API keys in child env!
-        seen_envs: list[dict] = []
-
-        async def _broker_runner(ctx: dv.BrokeredRunContext):
-            seen_envs.append(dict(ctx.environment))
-            return {"text": "Checked criteria cleanly.", "session_id": ctx.owner_session_id}
-
-        app.verification_runner = _broker_runner
-        monkeypatch.undo()  # restore _resolve_host_brokered_runner
-        monkeypatch.setenv("OPENAI_API_KEY", "sk-deep-host-secret")
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-deep-host-secret")
-        monkeypatch.setattr(dv, "_import_reality_check_lib", lambda: _FakeRCLib())
-
-        res_brokered = await app.app_bridge(
-            "dispatch",
-            {
-                "action": "verification.deep",
-                "args": {
-                    "url": "http://127.0.0.1:8080/dashboard",
-                    "criteria": ["Button saves budget", "No console errors"],
-                    "timeoutSeconds": 30,
-                },
-            },
-            sid,
-        )
-        assert res_brokered["accepted"] is True
-        # Unclassified completed Reality Check report remains fail-closed unknown (never synthetic verified_deep)
-        assert res_brokered["result"]["state"] == "unknown"
-        assert res_brokered["result"]["surface"] == "reality_check"
-        assert observed_rc["kwargs"]["target"] == "http://127.0.0.1:8080/dashboard"
-        assert "Button saves budget" in observed_rc["kwargs"]["request"]
-        assert "No console errors" in observed_rc["kwargs"]["request"]
-        assert observed_rc["kwargs"]["timeout_seconds"] == 30
-        assert len(seen_envs) == 1
-        assert "OPENAI_API_KEY" not in seen_envs[0]
-        assert "ANTHROPIC_API_KEY" not in seen_envs[0]
-        assert seen_envs[0] == {"REALITY_CHECK_RUN": "deep-1"}
-
-        # 5. Mid-run admission revocation at preflight fails closed as unknown without invoking runner.
-        def _revoke_on_second_call():
-            _revoke_on_second_call.calls += 1  # type: ignore[attr-defined]
-            if _revoke_on_second_call.calls >= 2:  # type: ignore[attr-defined]
-                raise AppError("Admission revoked before Reality Check preflight.", 403, code="work_execution_scope_invalid")
-
-        _revoke_on_second_call.calls = 0  # type: ignore[attr-defined]
-        res_preflight_revoked = await dv.verify_deliverable_deep(
-            app,
-            url="http://127.0.0.1:8080/dashboard",
-            session_id=sid,
-            timeout_s=30.0,
-            admission_check=_revoke_on_second_call,
-        )
-        assert res_preflight_revoked["state"] == "unknown"
-        assert "revoked" in res_preflight_revoked["reason"].lower()
-        assert len(seen_envs) == 1
-    finally:
-        await app.close()

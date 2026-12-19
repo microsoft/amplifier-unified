@@ -55,9 +55,6 @@ VERIFICATION_STATE_LABELS: dict[VerificationState, str] = {
 MAX_FAST_INTERACTIONS = 20
 MIN_FAST_TIMEOUT_S = 5.0
 MAX_FAST_TIMEOUT_S = 60.0
-MIN_DEEP_TIMEOUT_S = 5.0
-MAX_DEEP_TIMEOUT_S = 120.0
-MAX_DEEP_CRITERIA = 10
 _CLEANUP_TIMEOUT_CAP_S = 3.0
 
 _ALLOWED_FAST_ACTIONS = frozenset({
@@ -1645,209 +1642,8 @@ async def run_reality_check_brokered(
     return _map_reality_check_result(check_result, started=started, classify_report=classify_report)
 
 
-def _resolve_host_brokered_runner(
-    app: Any,
-    *,
-    session_id: str | None,
-    admission_check: Callable[[], None] | None,
-    timeout_s: float,
-) -> Callable[[BrokeredRunContext], Awaitable[Any]] | None:
-    """Resolve a host-side inference callback for ``verification.deep`` without leaking keys."""
-    explicit = getattr(app, "verification_runner", None)
-    if callable(explicit):
-
-        async def _guarded_explicit(ctx: BrokeredRunContext) -> Any:
-            if admission_check is not None:
-                admission_check()
-            if ctx.is_cancelled:
-                return _make_agent_result(cancelled=True, session_id=ctx.owner_session_id)
-            return await explicit(ctx)
-
-        return _guarded_explicit
-
-    data_dir = getattr(app, "data_dir", None)
-    if data_dir is None:
-        return None
-    try:
-        from .chat_helpers import complete_helper, resolve_helper_model
-        from .provider_catalog import ProviderCatalog
-        from .setup import SetupManager
-
-        catalog = getattr(getattr(app, "management", None), "provider_catalog", None)
-        if catalog is None:
-            catalog = ProviderCatalog(Path(data_dir) / "cache" / "provider-catalogs.json")
-        setup = SetupManager(data_dir, global_only=True, allow_missing_workspace=True, catalog=catalog)
-        workspace = None
-        if session_id and callable(getattr(app, "_session", None)):
-            with contextlib.suppress(Exception):
-                sess = app._session(session_id, hydrate=False)
-                if isinstance(sess, dict):
-                    workspace = sess.get("workspace")
-        resolved = resolve_helper_model(setup, workspace)
-        if not resolved.get("configured") or not resolved.get("provider"):
-            return None
-    except Exception:
-        return None
-
-    async def _host_runner(ctx: BrokeredRunContext) -> dict[str, Any]:
-        if admission_check is not None:
-            admission_check()
-        if ctx.is_cancelled:
-            return {"text": "", "cancelled": True, "session_id": ctx.owner_session_id}
-        prompt = str(getattr(ctx.request, "initial_message", "") or "").strip()
-        steering = ctx.pop_steering()
-        if steering:
-            prompt = (prompt + "\n\n" + "\n".join(steering)).strip()
-        system_prompt = getattr(ctx.request, "system_prompt", None)
-        req_timeout = getattr(ctx.request, "timeout_seconds", None)
-        call_timeout = (
-            min(float(timeout_s), float(req_timeout))
-            if isinstance(req_timeout, (int, float)) and not isinstance(req_timeout, bool) and req_timeout > 0
-            else float(timeout_s)
-        )
-        reply = await complete_helper(
-            setup,
-            workspace,
-            prompt=prompt,
-            system_prompt=system_prompt if isinstance(system_prompt, str) else None,
-            max_output_tokens=2048,
-            timeout=max(5, int(round(call_timeout))),
-        )
-        return {
-            "text": str(reply.get("text") or "") if isinstance(reply, Mapping) else str(reply or ""),
-            "session_id": ctx.owner_session_id,
-        }
-
-    return _host_runner
-
-
-def _normalize_deep_criteria(criteria: Sequence[Any] | None) -> tuple[str, ...]:
-    if criteria is None:
-        return ()
-    if isinstance(criteria, (str, bytes)) or not isinstance(criteria, Sequence):
-        raise ValueError("criteria must be a list of non-empty strings.")
-    if len(criteria) > MAX_DEEP_CRITERIA:
-        raise ValueError(f"Deep verification supports at most {MAX_DEEP_CRITERIA} criteria.")
-    normalized: list[str] = []
-    for item in criteria:
-        if not isinstance(item, str) or not item.strip():
-            raise ValueError("Each criterion must be a non-empty string.")
-        normalized.append(item.strip())
-    return tuple(normalized)
-
-
-async def verify_deliverable_deep(
-    app: Any,
-    *,
-    url: str | None = None,
-    target: str | None = None,
-    criteria: Sequence[str] | None = None,
-    session_id: str | None = None,
-    timeout_s: float = 60.0,
-    admission_check: Callable[[], None] | None = None,
-    runner: Callable[[BrokeredRunContext], Awaitable[Any]] | None = None,
-    classify_report: Callable[[Any], VerificationState | Literal["passed"] | None] | None = None,
-) -> dict[str, Any]:
-    """Run bounded deep verification through ``run_reality_check_brokered`` with host-brokered inference.
-
-    Returns a clean EE5 ``not_checked`` result immediately when Reality Check, a ready local
-    browser, or host-brokered inference is unavailable — never stalling, installing packages,
-    prompting setup, or forwarding raw provider credentials.
-    """
-    started = time.monotonic()
-    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not math.isfinite(timeout_s) or timeout_s <= 0:
-        raise ValueError("timeout_s must be a positive finite number.")
-    clean_criteria = _normalize_deep_criteria(criteria)
-
-    clean_url = url.strip() if isinstance(url, str) and url.strip() else None
-    clean_target = target.strip() if isinstance(target, str) and target.strip() else None
-    if clean_url is None and clean_target is None:
-        raise ValueError("Deep verification requires a non-empty url or target.")
-    if clean_url is not None and not _is_verifiable_url(clean_url):
-        return make_verification_result(
-            state="not_checked",
-            reason="Deliverable URL is missing or unsupported for deep verification.",
-            surface=None,
-            duration_ms=_elapsed_ms(started),
-        )
-
-    if admission_check is not None:
-        admission_check()
-
-    inventory = resolve_local_surfaces(app, session_id=session_id)
-    chosen = recommend_surface("verify_web", inventory)
-    device_id = chosen.get("deviceId") if isinstance(chosen, dict) else None
-    if chosen is None or not device_id:
-        return make_verification_result(
-            state="not_checked",
-            reason="No ready local browser is available for deep verification.",
-            surface=None,
-            duration_ms=_elapsed_ms(started),
-        )
-
-    rc_lib = _import_reality_check_lib()
-    if rc_lib is None or not callable(getattr(rc_lib, "check_software", None)):
-        return make_verification_result(
-            state="not_checked",
-            reason="Deep verification (reality-check) is not installed in this runtime.",
-            surface="reality_check",
-            duration_ms=_elapsed_ms(started),
-        )
-
-    resolved_runner = runner or _resolve_host_brokered_runner(
-        app,
-        session_id=session_id,
-        admission_check=admission_check,
-        timeout_s=float(timeout_s),
-    )
-    if resolved_runner is None:
-        return make_verification_result(
-            state="not_checked",
-            reason="Host-brokered inference is not configured for deep verification.",
-            surface="reality_check",
-            duration_ms=_elapsed_ms(started),
-        )
-
-    effective_target = clean_url or clean_target or ""
-    if clean_criteria:
-        bullet_lines = "\n".join(f"- {item}" for item in clean_criteria)
-        request_text = f"Verify {effective_target} against these criteria:\n{bullet_lines}"
-    else:
-        request_text = f"Verify {effective_target} works cleanly for a real user."
-
-    def _preflight() -> None:
-        if admission_check is not None:
-            try:
-                admission_check()
-            except (AppError, PermissionError) as exc:
-                _raise_broker_error(
-                    "broker-revoked",
-                    str(exc) or "Verification admission was revoked.",
-                    "Start a new verification from an active Amplifier session.",
-                )
-        current_inventory = resolve_local_surfaces(app, session_id=session_id)
-        current_chosen = recommend_surface("verify_web", current_inventory)
-        if not isinstance(current_chosen, dict) or str(current_chosen.get("deviceId") or "") != str(device_id):
-            _raise_broker_error(
-                "broker-revoked",
-                "Local browser access is no longer permitted or ready for deep verification.",
-                "Reconnect the local browser before retrying deep verification.",
-            )
-
-    return await run_reality_check_brokered(
-        request=request_text,
-        runner=resolved_runner,
-        target=effective_target,
-        owner_session_id=session_id,
-        timeout_seconds=max(1, int(round(float(timeout_s)))),
-        extra_env={},
-        preflight_check=_preflight,
-        classify_report=classify_report,
-    )
-
-
 # ---------------------------------------------------------------------------
-# Host action schemas & dispatch (verification.surfaces / fast / deep)
+# Host action schemas & dispatch (verification.surfaces / fast)
 # ---------------------------------------------------------------------------
 
 
@@ -1908,27 +1704,6 @@ def definitions(schema: Callable[..., dict[str, Any]], string: Callable[..., dic
                 ["url"],
             ),
         ),
-        "verification.deep": (
-            "Run bounded autonomous Reality Check verification using host-brokered inference over an already-ready local browser surface. Never stalls, installs packages, prompts setup, or forwards raw credentials; returns canonical EE5 state.",
-            schema(
-                {
-                    "url": {**string(4000), "minLength": 1},
-                    "target": {**string(4000), "minLength": 1},
-                    "criteria": {
-                        "type": "array",
-                        "maxItems": MAX_DEEP_CRITERIA,
-                        "items": {**string(1000), "minLength": 1},
-                    },
-                    "sessionId": string(200),
-                    "timeoutSeconds": {
-                        "type": "number",
-                        "minimum": MIN_DEEP_TIMEOUT_S,
-                        "maximum": MAX_DEEP_TIMEOUT_S,
-                    },
-                },
-                [],
-            ),
-        ),
     }
 
 
@@ -1971,41 +1746,6 @@ async def dispatch(
                 url=str(args["url"]),
                 session_id=sid,
                 interactions=args.get("interactions"),
-                timeout_s=float(timeout_raw),
-                admission_check=admission_check,
-            )
-        except ValueError as exc:
-            raise AppError(str(exc), 400) from None
-        return {
-            "accepted": True,
-            "effects": [],
-            "result": result,
-        }
-    if action == "verification.deep":
-        timeout_raw = args.get("timeoutSeconds", 60.0)
-        if (
-            isinstance(timeout_raw, bool)
-            or not isinstance(timeout_raw, (int, float))
-            or not math.isfinite(timeout_raw)
-            or not (MIN_DEEP_TIMEOUT_S <= timeout_raw <= MAX_DEEP_TIMEOUT_S)
-        ):
-            raise AppError(
-                f"timeoutSeconds must be a finite number between {MIN_DEEP_TIMEOUT_S:g} and {MAX_DEEP_TIMEOUT_S:g}.",
-                400,
-            )
-        raw_url = args.get("url")
-        raw_target = args.get("target")
-        if (not isinstance(raw_url, str) or not raw_url.strip()) and (
-            not isinstance(raw_target, str) or not raw_target.strip()
-        ):
-            raise AppError("verification.deep requires a non-empty url or target.", 400)
-        try:
-            result = await verify_deliverable_deep(
-                app,
-                url=raw_url if isinstance(raw_url, str) else None,
-                target=raw_target if isinstance(raw_target, str) else None,
-                criteria=args.get("criteria"),
-                session_id=sid,
                 timeout_s=float(timeout_raw),
                 admission_check=admission_check,
             )
