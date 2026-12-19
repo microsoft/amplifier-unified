@@ -107,7 +107,7 @@ def _preparation_retry(root, saved):
             or any(key in saved for key in ("home", "launcher", "network", "service", "repair"))):
         raise ValueError("This setup operation needs its original recovery; its files were kept.")
     _handle({"id": saved["id"], "root": str(root)})
-    discovery._directory(root)
+    directory = discovery._identity(discovery._directory(root).stat())
     previous = saved.get("priorPreparations", [])
     if (not isinstance(previous, list)
             or any(not isinstance(item, str) or not re.fullmatch("[a-f0-9]{32}", item)
@@ -143,12 +143,33 @@ def _preparation_retry(root, saved):
     if (found.get("kind") != "script" or locations is None
             or {key: str(locations[key]) for key in value["paths"]} != value["paths"]):
         raise ValueError("The existing installation changed; its files were kept.")
+    raw = {name: discovery._read(root / name) for name in (RECORD, installation.RECORD)}
+    if (json.loads(raw[RECORD]) != saved or json.loads(raw[installation.RECORD]) != value
+            or discovery._identity(discovery._directory(root).stat()) != directory):
+        raise ValueError("The saved preparation changed. Check setup again.")
+    # The retry's opaque selection binds the retained preparation as well as
+    # the old service. An identical copy in a replaced folder is not that offer.
+    identity = {**identity, "preparationDirectory": directory,
+                "records": {name: discovery._hash(data) for name, data in raw.items()}}
     found = {"schemaVersion": 1, "ok": True, **found, "selection": discovery._selection(identity),
              "operation": None, "message": "Ready to retry setup. Your existing installation was kept."}
-    raw = {name: discovery._read(root / name) for name in (RECORD, installation.RECORD)}
-    if json.loads(raw[RECORD]) != saved or json.loads(raw[installation.RECORD]) != value:
-        raise ValueError("The saved preparation changed. Check setup again.")
     return found, locations, identity["ownershipDirectory"], raw
+
+
+def resolve_selection(selection, destination, *, allow_private_folder=False):
+    """Resolve an offered retry through its owner, never a nonempty-root bypass."""
+    from . import consumer_setup_discovery as discovery
+    root = installation._root(destination)
+    if os.path.lexists(root / RECORD):
+        saved = read(root / RECORD)
+        if saved.get("kind") == "script" and saved.get("phase") == "failed":
+            found, locations, _, _ = _preparation_retry(root, saved)
+            if selection != found["selection"]:
+                raise ValueError("The installation changed after it was selected. Check again before continuing.")
+            if found.get("sharedFolderPrivacy") and not allow_private_folder:
+                raise ValueError("Confirm making the Amplifier folder private before continuing.")
+            return locations
+    return discovery.resolve(selection, destination, allow_private_folder=allow_private_folder)
 
 
 async def _settled_thread(function, *args, on_cancel=None, **kwargs):

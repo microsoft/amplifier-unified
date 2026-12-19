@@ -1,17 +1,21 @@
 """A known failed preparation can retry without replaying uncertain effects."""
 import json
 import os
+import shutil
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
-
-from amplifier_web import consumer_adoption as adoption, consumer_online_setup as online
-from amplifier_web import consumer_installation as installation, consumer_setup_operations as operations
-from amplifier_web import consumer_setup_discovery as discovery
 from test_consumer_installation import delivery  # noqa: F401
 from test_consumer_setup_discovery import account, script  # noqa: F401
 from test_consumer_updates import SOURCE, TARGET, VERSION
+
+from amplifier_web import consumer_adoption as adoption
+from amplifier_web import consumer_installation as installation
+from amplifier_web import consumer_online_setup as online
+from amplifier_web import consumer_setup_discovery as discovery
+from amplifier_web import consumer_setup_operations as operations
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX preparation; Windows has its own owner")
 
@@ -55,7 +59,8 @@ async def test_discovery_offers_fresh_selection_but_observation_keeps_failed_rec
 
 @pytest.mark.parametrize("failed", [False, True], indirect=True)
 @pytest.mark.parametrize("legacy", [False, True])
-async def test_online_explicit_retry_uses_incoming_release_and_preserves_originals(failed, monkeypatch, legacy):
+@pytest.mark.parametrize("bound", [False, True])
+async def test_online_explicit_retry_uses_incoming_release_and_preserves_originals(failed, monkeypatch, legacy, bound):
     script, request, first, raw = failed
     if legacy:
         record = installation._read(script.destination / installation.RECORD)
@@ -72,6 +77,17 @@ async def test_online_explicit_retry_uses_incoming_release_and_preserves_origina
              "action": "install", "channel": "recommended", "version": version,
              "revision": revision, "delivery": delivery, "adoptExisting": True,
              "makeSharedPrivate": request.get("makeSharedPrivate", False), "noOpen": True}
+    if bound:
+        found = await online.run({**value, "action": "discover"})
+        assert found["kind"] == "script" and found["operation"] is None
+        value["confirmPlan"] = True
+        plan = await online.run({**value, "action": "plan"})
+        assert plan["selection"] == found["selection"]
+        assert plan["plan"]["action"] == "update" and plan["plan"]["canConfirm"]
+        assert plan["plan"]["installedVersion"] == "0.137.2"
+        value.update(selection=plan["selection"], confirmation=plan["confirmation"])
+        assert {name: (script.destination / name).read_bytes() for name in raw} == raw
+        assert not list(script.destination.glob("repair-*"))
     awaiting = await online.run(value)
     assert awaiting["status"] == "confirmation-required" and call.await_count == 0
     # Stop at the ordinary activation boundary: its effects are independently tested.
@@ -110,6 +126,8 @@ async def test_second_pre_payload_refusal_can_retry_without_rereading_earlier_re
         return original_read(path)
     monkeypatch.setattr(discovery, "_read", current_only)
     assert (await operations.discover(script.destination))["status"] == "available"
+    plan = await online.run({**request, "action": "plan", "channel": "recommended", "confirmPlan": True})
+    assert plan["plan"]["canConfirm"] and plan["plan"]["installedVersion"] == "0.137.2"
 
 
 @pytest.mark.parametrize("change", ["unknown", "preparing", "privacy-unknown", "privacy-started",
@@ -205,3 +223,109 @@ async def test_retry_revalidates_again_inside_operation_lock(failed, monkeypatch
         await operations.prepare({**request, "selection": found["selection"]})
     assert {name: (script.destination / name).read_bytes() for name in raw} == raw
     assert not list(script.destination.glob("repair-*"))
+
+
+async def test_retry_resolves_only_through_operation_owner(failed):
+    script, _, _, _ = failed
+    found = await operations.discover(script.destination)
+    assert operations.resolve_selection(found["selection"], script.destination) == {
+        **script.paths, "bootstrap": script.prefix}
+    # Neither a retry witness nor the presence of journals relaxes the ordinary
+    # resolver's empty-destination requirement.
+    with pytest.raises(ValueError, match="already contains files"):
+        discovery.resolve(found["selection"], script.destination)
+
+
+def change_preparation(script, change):
+    root = script.destination
+    if change == "extra-file":
+        (root / "unowned.txt").write_text("keep this file")
+    elif change == "partial-payload":
+        (root / "bootstrap").mkdir(mode=0o700)
+        (root / "bootstrap/partial").write_text("keep this payload")
+    elif change == "directory":
+        retained = root.with_name("retained-preparation")
+        root.rename(retained)
+        shutil.copytree(retained, root)
+    elif change == "permissions":
+        root.chmod(0o755)
+    elif change == "service":
+        script.service.write_bytes(script.service.read_bytes().replace(b"RestartSec=5", b"RestartSec=7"))
+    elif change == "ownership":
+        ownership = script.paths["ownership"]
+        ownership.rename(ownership.with_name("retained-ownership"))
+        ownership.mkdir(mode=0o700)
+    elif change == "installation":
+        identity = installation._read(root / installation.RECORD)
+        identity["launcher"] = str(root / "bin/amplifier-unified")
+        installation._write(root / installation.RECORD, identity)
+    else:
+        saved = operations.read(root / operations.RECORD)
+        saved.update({"phase": "unknown"} if change == "unknown" else {"message": "changed preparation"})
+        operations._save(root, saved)
+
+
+@pytest.mark.parametrize("stage", ["version-lookup", "confirmation", "locked-retry"])
+@pytest.mark.parametrize("change", ["extra-file", "partial-payload", "directory", "service",
+                                   "permissions", "ownership", "operation", "installation", "unknown"])
+async def test_online_retry_revalidates_preparation_at_every_boundary(failed, monkeypatch, stage, change):
+    script, request, _, _ = failed
+    root = script.destination
+    value = {**request, "action": "plan", "channel": "recommended", "confirmPlan": True, "noOpen": True}
+    call = AsyncMock(side_effect=AssertionError("A changed preparation reached payload preparation"))
+    monkeypatch.setattr(adoption, "prepare_existing", call)
+    kept = {}
+
+    def mutate():
+        change_preparation(script, change)
+        kept.update({path: path.read_bytes() for path in root.rglob("*") if path.is_file()})
+        kept[script.service] = script.service.read_bytes()
+
+    if stage == "version-lookup":
+        original = operations.discover
+
+        async def changed(destination):
+            found = await original(destination)
+            assert found["kind"] == "script" and found["operation"] is None
+            mutate()
+            return found
+
+        monkeypatch.setattr(operations, "discover", changed)
+    else:
+        plan = await online.run(value)
+        assert plan["plan"]["canConfirm"]
+        value.update(action="install", yes=True, selection=plan["selection"], confirmation=plan["confirmation"])
+        if stage == "confirmation":
+            mutate()
+        else:
+            original = operations.FileLock
+
+            @contextmanager
+            def changed(*args, **kwargs):
+                with original(*args, **kwargs) as held:
+                    mutate()
+                    yield held
+
+            monkeypatch.setattr(operations, "FileLock", changed)
+    with pytest.raises(ValueError):
+        await online.run(value)
+    assert call.await_count == 0 and kept
+    assert {path: path.read_bytes() for path in kept} == kept
+    assert not list(root.glob("repair-*"))
+
+
+async def test_retry_refuses_directory_replaced_during_selection_read(failed, monkeypatch):
+    script, _, first, raw = failed
+    original = discovery._discover
+
+    def replaced(destination, **kwargs):
+        found = original(destination, **kwargs)
+        retained = destination.with_name("retained-preparation")
+        destination.rename(retained)
+        shutil.copytree(retained, destination)
+        return found
+
+    monkeypatch.setattr(discovery, "_discover", replaced)
+    found = await operations.discover(script.destination)
+    assert found["operation"] == first["operation"] and not found.get("selection")
+    assert {name: (script.destination / name).read_bytes() for name in raw} == raw
