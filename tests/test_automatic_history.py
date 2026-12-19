@@ -565,6 +565,54 @@ async def test_browsing_preserves_native_files_and_emits_no_prompt_events(tmp_pa
     assert not list((app.data_dir / 'sessions').glob('*/transcript.jsonl'))
 
 
+@pytest.mark.parametrize('capture', [False, True])
+async def test_cached_catalog_reconciliation_keeps_conversation_without_errors(
+        tmp_path, app_factory, monkeypatch, caplog, capture):
+    directory = native_session(tmp_path / 'cli', 'cached-catalog')
+    if not capture:
+        (directory / 'context-intelligence' / 'metadata.json').unlink()
+    original = files_snapshot(directory)
+    app = app_factory()
+    monkeypatch.setattr(app.history.index, '_invalidations', lambda: (True, set()))
+    for _ in range(64):
+        assert await app.history.refresh_catalog(force=False) is True
+        if app.state['sharedHistory']['reconciliation']['phase'] == 'complete':
+            break
+    else:
+        pytest.fail('Initial catalog reconciliation did not complete')
+    resident = app._session('cached-catalog', hydrate=False)
+    resident['draft'] = 'Keep this unsent draft'
+    resident['messages'] = [{'id': 'original-web-id', 'role': 'user', 'text': 'Keep this saved exchange'}]
+    before = copy.deepcopy(resident)
+    # The second pass goes through cached source facts, not the cold parser.
+    import ntpath
+    from types import SimpleNamespace
+
+    from amplifier_web import native_history
+    compare = native_history.NativeHistory._cached_source_matches
+    compared = []
+    def windows_match(facts, signatures):
+        compared.append(True)
+        with monkeypatch.context() as context:
+            context.setattr(native_history, 'os', SimpleNamespace(path=ntpath))
+            return compare(facts, signatures)
+    monkeypatch.setattr(native_history.NativeHistory, '_cached_source_matches', staticmethod(windows_match))
+    app.history.index._reconcile_at = 0
+    for _ in range(64):
+        assert await app.history.refresh_catalog(force=False) is True
+        if app.state['sharedHistory']['reconciliation']['phase'] == 'complete':
+            break
+    else:
+        pytest.fail('Cached catalog reconciliation did not complete')
+    assert compared
+    assert app.state['sharedHistory']['error'] is None
+    assert app.history._consecutive_catalog_failures == 0
+    assert 'Failed to refresh shared chat history catalog' not in caplog.text
+    assert app._session(resident['id'], hydrate=False) == before
+    assert files_snapshot(directory) == original
+    assert not app.runtime.started and not app.runtime.sent
+
+
 async def test_restart_persists_only_a_lazy_index_not_chat_bodies_or_native_views(tmp_path, app_factory):
     text = 'This unique transcript text must stay out of the app state database.'
     directory = native_session(tmp_path / 'cli', 'restart-chat', [{'role': 'user', 'content': text}])
