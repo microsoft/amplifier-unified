@@ -191,6 +191,10 @@ def source_identity(selected):
     return hashlib.sha256(json.dumps(source, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
+class PeerDispatchRefusal(ValueError):
+    """Host-authored pre-dispatch refusal reason safe for the requesting peer."""
+
+
 @dataclass
 class Turn:
     input_id: str
@@ -745,15 +749,15 @@ class ExternalConversations:
                 current_source = next(row for row in reversed(session['messages'])
                                       if row.get('inputId') == turn.input_id and row['role'] == 'user')
                 if current_source != source_proof:
-                    raise ValueError('The original source changed before external dispatch.')
+                    raise PeerDispatchRefusal('The original source changed before external dispatch.')
                 if source_proof.get('inputOrigin') == 'peer' and getattr(self.service, 'collaboration', None) is not None:
                     from .update_drain import held, owner_waiting
                     if held(self.service) or owner_waiting(self.service, sid):
-                        raise ValueError('Waiting for the app update.')
+                        raise PeerDispatchRefusal('Waiting for the app update.')
                     peer_receipt = self.service.collaboration.receipt(turn.input_id)
                     guard_reason = self.service.collaboration.guard(peer_receipt)
                     if guard_reason:
-                        raise ValueError(guard_reason)
+                        raise PeerDispatchRefusal(guard_reason)
                 ensure_turn(session, turn.input_id, text[:100])
                 session['externalAgent']['status'] = 'working'
                 addressed(session, turn.agent_id)['status'] = 'working'
@@ -796,7 +800,7 @@ class ExternalConversations:
             elif isinstance(error, ProjectWorkspaceError):
                 message = str(error)
             if not turn.dispatched and getattr(self.service, 'collaboration', None) is not None:
-                safe_reason = str(error) if isinstance(error, (ValueError, ProjectWorkspaceError)) else message
+                safe_reason = str(error) if isinstance(error, (PeerDispatchRefusal, ProjectWorkspaceError)) else message
                 async with self.service.lock:
                     self.service.collaboration.observe_external_failure(turn.input_id, safe_reason)
             await self._settle(sid, turn, 'unknown' if uncertain else 'failed',

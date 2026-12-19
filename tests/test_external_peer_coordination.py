@@ -349,7 +349,7 @@ async def test_external_peer_waits_for_settings_edit_and_respects_cancel(tmp_pat
         await service.close()
 
 
-async def test_non_peer_external_send_without_command_id_does_not_wedge_on_connect_failure_or_stop(tmp_path: Path):
+async def test_non_peer_external_send_without_command_id_does_not_wedge_on_connect_failure(tmp_path: Path):
     """Regression: ordinary conversation.send without a commands row must settle cleanly on pre-dispatch error/stop."""
     service = _make_service(tmp_path)
     try:
@@ -419,5 +419,86 @@ async def test_interruption_between_external_drain_prepare_and_send_settles_rece
         assert service.collaboration.receipt(req_id)["delivery"] == "suppressed"
         assert service._session(ext_id).get("status") == "stopped"
         service.runtime.collaboration_input.assert_not_called()
+    finally:
+        await service.close()
+
+
+async def test_peer_stop_before_turn_entry_settles_receipt_suppressed_and_removes_turn(tmp_path: Path):
+    """Regression: cancelling an external turn before _run() enters settles both peer and non-peer turns cleanly."""
+    import asyncio as _asyncio
+
+    service = _make_service(tmp_path)
+    try:
+        source_session, ext_id = await _create_source_and_external(service, tmp_path)
+
+        # Hold _run() before its coroutine body executes so stop() takes the pre-entry cancellation fallback
+        entered = _asyncio.Event()
+        real_run = service.external_conversations._run
+
+        async def never_enter(sid, text, turn):
+            entered.set()
+            await _asyncio.sleep(30)
+
+        service.external_conversations._run = never_enter
+        try:
+            # 1. Peer followup stopped before _run() enters -> receipt must become suppressed, turn removed
+            peer_res = await agent_action(
+                service, source_session, "coordination.followup",
+                {"sessionId": ext_id, "text": "Stopped before entry", "mode": "queue"},
+                "req-stop-pre-entry-1",
+            )
+            req_id = peer_res["requestId"]
+            await until(lambda: ext_id in service.external_conversations.turns)
+            await service.dispatch("conversation.stop", {"sessionId": ext_id}, origin="ui")
+            await until(lambda: ext_id not in service.external_conversations.turns)
+            assert service.collaboration.receipt(req_id)["delivery"] == "suppressed"
+            assert service._session(ext_id).get("status") == "stopped"
+
+            # 2. Non-peer id-less send stopped before _run() enters -> settles stopped/failed without 404 wedge
+            ext2 = await service.dispatch(
+                "session.create",
+                {"workspace": str(tmp_path), "title": "Non-peer Stop", "externalAgentId": "ext-peer"},
+                origin="ui",
+            )
+            ext2_id = ext2["result"]["sessionId"]
+            await service.dispatch("conversation.send", {"sessionId": ext2_id, "text": "Hi"}, origin="ui")
+            await until(lambda: ext2_id in service.external_conversations.turns)
+            await service.dispatch("conversation.stop", {"sessionId": ext2_id}, origin="ui")
+            await until(lambda: ext2_id not in service.external_conversations.turns)
+            assert service._session(ext2_id).get("status") == "stopped"
+            assert service._session(ext2_id)["messages"][-1]["delivery"]["status"] == "failed"
+        finally:
+            service.external_conversations._run = real_run
+    finally:
+        await service.close()
+
+
+async def test_value_error_subclass_during_connect_does_not_leak_agent_payload_to_peer_receipt(tmp_path: Path):
+    """Regression: ValueError subclasses (e.g. JSONDecodeError/ValidationError) during connect never leak into peer receipt."""
+    import json as _json
+    from unittest.mock import patch
+
+    service = _make_service(tmp_path)
+    try:
+        source_session, ext_id = await _create_source_and_external(service, tmp_path)
+        sentinel = "PRIVATE-AGENT-PAYLOAD-SENTINEL-999"
+
+        async def bad_connect(*args, **kwargs):
+            raise _json.JSONDecodeError(f"Malformed initialize payload: {sentinel}", sentinel, 0)
+
+        with patch("amplifier_web.acp_participant.ACPParticipant.connect", side_effect=bad_connect):
+            peer_res = await agent_action(
+                service, source_session, "coordination.followup",
+                {"sessionId": ext_id, "text": "Trigger ValueError subclass on connect", "mode": "queue"},
+                "req-valerr-leak-1",
+            )
+            req_id = peer_res["requestId"]
+            await until(lambda: service.collaboration.receipt(req_id)["delivery"] == "suppressed")
+
+        saved = service.collaboration.receipt(req_id)
+        serialized = _json.dumps(saved)
+        assert sentinel not in serialized
+        assert saved["delivery"] == "suppressed"
+        assert "could not connect or resume" in saved.get("detail", "")
     finally:
         await service.close()
