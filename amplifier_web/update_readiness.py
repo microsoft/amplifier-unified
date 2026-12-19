@@ -320,21 +320,28 @@ async def qualify_successor(manager, target):
         return None
 
 
-async def confirm_readiness(manager, health, expected=None, command_id=None, *, successor=None):
+async def confirm_readiness(manager, health, expected=None, command_id=None, *, successor=None, rejection=None):
     """Consume an authenticated HTTP probe of this exact running host."""
     from .auth import data_identity
+    def reject(reason):
+        if isinstance(rejection, dict):
+            rejection['reason'] = reason
+        return False
     async with manager.lock:
         target = recovery_candidate(manager)
         installed = successor or target
         identity = manager.running_identity
-        if (not target or (expected is not None and not same_target(target, expected))
-                or not isinstance(health, dict) or health.get('ok') is not True
+        if not target or (expected is not None and not same_target(target, expected)):
+            return reject('readiness-rejected')
+        if (not isinstance(health, dict) or health.get('ok') is not True
                 or health.get('app') != 'amplifier-unified'
                 or health.get('dataIdentity') != data_identity(manager.home)
-                or any(health.get(key) != identity[key] for key in ('version', 'revision', 'instanceId'))
-                or any(identity[key] != installed[key] for key in ('version', 'revision'))
-                or target.get('sourceInstanceId') == identity['instanceId']):
-            return False
+                or any(health.get(key) != identity[key] for key in ('version', 'revision', 'instanceId'))):
+            return reject('health-payload-mismatch')
+        if any(identity[key] != installed[key] for key in ('version', 'revision')):
+            return reject('running-identity-mismatch')
+        if target.get('sourceInstanceId') == identity['instanceId']:
+            return reject('same-instance')
         if successor:
             from .app_updates import version_tuple
             from .app_replacement import pending
@@ -342,7 +349,7 @@ async def confirm_readiness(manager, health, expected=None, command_id=None, *, 
                     or not same_target({**successor, 'version': target['version'], 'revision': target['revision'],
                         'qualification': target.get('qualification')}, target)
                     or version_tuple(successor['version']) <= version_tuple(target['version'])):
-                return False
+                return reject('successor-mismatch')
         selected = target.get('featureSelection')
         if 'qualification' in installed:
             from .app_replacement import matches_running
@@ -350,11 +357,11 @@ async def confirm_readiness(manager, health, expected=None, command_id=None, *, 
                 # A first serving-payload observation can verify the complete
                 # installation. Keep HTTP health available during that read.
                 if not await asyncio.to_thread(matches_running, manager, installed):
-                    return False
+                    return reject('qualification-mismatch')
             except (AttributeError, ValueError, OSError, metadata.PackageNotFoundError):
-                return False
+                return reject('qualification-mismatch')
             if not same_target(recovery_candidate(manager), target):
-                return False
+                return reject('readiness-rejected')
         if selected:
             # Same app version/revision alone cannot attest an added feature.
             from .app_features import validate_selection
@@ -362,24 +369,24 @@ async def confirm_readiness(manager, health, expected=None, command_id=None, *, 
             try:
                 validate_selection(manager, selected, installed_extras(), installing=False)
                 if components.digest(components.installed_graph()) != target.get('dependencyDigest'):
-                    return False
+                    return reject('feature-selection-mismatch')
             except (ValueError, OSError):
-                return False
+                return reject('feature-selection-mismatch')
         from .app_replacement import pending as replacement_pending, verify_running
         uncertain = replacement_pending(manager.service.state['updates'])
         if uncertain:
             try:
                 if not await verify_running(manager, target):
-                    return False
+                    return reject('replacement-verification-failed')
             except (AttributeError, ValueError, OSError, RuntimeError, metadata.PackageNotFoundError):
-                return False
+                return reject('replacement-verification-failed')
         if 'stableInstallation' in target:
             from .app_updates import verify_uv_settlement
             if not await verify_uv_settlement(manager, target):
-                return False
+                return reject('settlement-verification-failed')
         from .consumer_setup_operations import acknowledge_settlement
         if not await acknowledge_settlement(manager, health, target):
-            return False
+            return reject('settlement-ack-failed')
         extras = (target.get('qualification') or {}).get('extras')
         owner = None
         if sys.platform == 'win32' and target.get('generation') and not successor and not target.get('legacy'):
@@ -390,7 +397,7 @@ async def confirm_readiness(manager, health, expected=None, command_id=None, *, 
             # that lock reads the pending target again after this wait.
             owner = await asyncio.to_thread(update_owner, manager.home)
             if owner is None:
-                return False
+                return reject('windows-owner-unavailable')
         async with manager.service.lock:
             state = manager.service.state['updates']
             proof = installed.get('qualification') or {}
@@ -400,26 +407,26 @@ async def confirm_readiness(manager, health, expected=None, command_id=None, *, 
                     # witnesses can make it cold again, even after the first
                     # read; do not rely on a previously cached observation.
                     if not await asyncio.to_thread(matches_running, manager, installed):
-                        return False
+                        return reject('qualification-mismatch')
                 except (AttributeError, KeyError, TypeError, ValueError, OSError, metadata.PackageNotFoundError):
-                    return False
+                    return reject('qualification-mismatch')
             # Every awaited question has finished. Keep the final target and
             # replacement fence uninterrupted through acknowledgment.
             if (not same_target(recovery_candidate(manager), target)
                     or replacement_pending(state) != uncertain):
-                return False
+                return reject('readiness-rejected')
             archive_result = {}
             if (proof.get('app') or {}).get('delivery'):
                 try:
                     if not proof.get('artifact') or artifact_context(manager) != proof['artifact']:
-                        return False
+                        return reject('artifact-mismatch')
                     observed = _observed_artifact(manager, proof, manager._running_artifact['installation'])
                     if not observed:
-                        return False
+                        return reject('artifact-mismatch')
                     archive_result = {'qualification': copy.deepcopy(proof),
                                       'installation': observed['installation']}
                 except (AttributeError, KeyError, TypeError, ValueError, OSError, metadata.PackageNotFoundError):
-                    return False
+                    return reject('artifact-mismatch')
             manager.diagnostics.begin('application', target['revision'], target['attemptId'],
                 application_extras=(target.get('qualification') or {}).get('extras'))
             if successor:
@@ -835,6 +842,7 @@ async def wait_for_readiness(manager, token, *, timeout=60, interval=.25):
     diagnostics.record('restart-readiness', 'started', commandId=command_id,
                        expectedVersion=target['version'], expectedRevision=target['revision'])
     issue = None
+    last_probe = None
     deadline = asyncio.get_running_loop().time() + timeout
     try:
         async with asyncio.timeout_at(deadline):
@@ -842,6 +850,8 @@ async def wait_for_readiness(manager, token, *, timeout=60, interval=.25):
             # Resolver/syscall preparation must not stall the event loop or
             # receive a fresh timeout budget after a slow DNS lookup.
             urls, pin = await asyncio.to_thread(probe_targets, manager)
+            if not urls:
+                last_probe = {'ok': False, 'stage': 'restart-readiness', 'reason': 'no-probe-targets'}
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2), trust_env=False) as client:
                 while not manager.closed and asyncio.get_running_loop().time() < deadline:
                     for url in urls:
@@ -860,10 +870,48 @@ async def wait_for_readiness(manager, token, *, timeout=60, interval=.25):
                                             return
                                     elif await confirm_rollback(manager, value, expected=target, command_id=command_id):
                                         return
-                                    if await confirm_readiness(manager, value, expected=target, command_id=command_id, successor=successor):
+                                    rejection = {}
+                                    try:
+                                        confirmed = await confirm_readiness(
+                                            manager, value, expected=target, command_id=command_id,
+                                            successor=successor, rejection=rejection)
+                                    except TypeError:
+                                        confirmed = await confirm_readiness(
+                                            manager, value, expected=target, command_id=command_id,
+                                            successor=successor)
+                                    if confirmed:
                                         return
-                        except (aiohttp.ClientError, OSError, TimeoutError, ValueError):
-                            pass
+                                    last_probe = {
+                                        'ok': False,
+                                        'stage': 'restart-readiness',
+                                        'httpStatus': 200,
+                                        'reason': rejection.get('reason') or 'readiness-rejected',
+                                    }
+                                else:
+                                    last_probe = {
+                                        'ok': False,
+                                        'stage': 'restart-readiness',
+                                        'httpStatus': response.status,
+                                        'reason': 'probe-http-status',
+                                    }
+                        except ValueError as error:
+                            last_probe = {
+                                'ok': False,
+                                'stage': 'restart-readiness',
+                                'reason': 'probe-invalid-payload',
+                                'errorType': type(error).__name__,
+                            }
+                        except (aiohttp.ClientError, OSError, TimeoutError) as error:
+                            from .update_diagnostics import exception_facts
+                            facts = exception_facts(error)
+                            last_probe = {
+                                'ok': False,
+                                'stage': 'restart-readiness',
+                                'reason': 'probe-connection-failed',
+                                'errorType': facts['errorType'],
+                            }
+                            if 'osError' in facts:
+                                last_probe['osError'] = facts['osError']
                     await asyncio.sleep(interval)
         issue = ('TimeoutError', 'failed')
     except asyncio.CancelledError:
@@ -879,10 +927,20 @@ async def wait_for_readiness(manager, token, *, timeout=60, interval=.25):
                 async with manager.service.lock:
                     if same_target(recovery_candidate(manager), target):
                         error_type, status = issue
+                        extra = {}
+                        if isinstance(last_probe, dict):
+                            extra['probe'] = last_probe
+                            if last_probe.get('reason'):
+                                extra['reason'] = last_probe['reason']
+                            if last_probe.get('osError'):
+                                extra['osError'] = last_probe['osError']
+                        if error_type == 'TimeoutError':
+                            extra['timedOut'] = True
                         diagnostics.record('restart-readiness', status, commandId=command_id, errorType=error_type,
                                            expectedVersion=target['version'], expectedRevision=target['revision'],
                                            observedVersion=manager.running_identity['version'],
-                                           observedRevision=manager.running_identity['revision'])
+                                           observedRevision=manager.running_identity['revision'],
+                                           **extra)
                         if historical_failure:
                             diagnostics.state['lastFailure'] = historical_failure
                         else:

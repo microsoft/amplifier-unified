@@ -67,12 +67,20 @@ INSTALLATION_INTEGRITY_REASONS = {
     'bundle-unlisted-file', 'bundle-missing-file', 'bundle-file-modified',
     'bundle-manifest-mismatch', 'launcher-mismatch', 'native-installer-required',
 }
-RECOVERY_REASONS = {'smart-tool-startup-failed', 'smart-tool-update-failed', 'missing-configured-environment', 'incompatible-conversation-loop', 'ai-connection-needed', 'incomplete-conversation-profile', 'protected-runtime-source', 'runtime-source-constraint', 'runtime-source-unbound', 'runtime-source-conflict', 'runtime-source-changed', 'runtime-resolution-mismatch', 'runtime-installed-source-mismatch', *PREPARATION_REASONS.values(), *STORAGE_REASONS.values(), *INSTALLATION_INTEGRITY_REASONS}
+RESTART_READINESS_REASONS = {
+    'no-probe-targets', 'probe-connection-failed', 'probe-http-status',
+    'probe-invalid-payload', 'readiness-rejected',
+    'health-payload-mismatch', 'running-identity-mismatch', 'same-instance',
+    'successor-mismatch', 'qualification-mismatch', 'feature-selection-mismatch',
+    'replacement-verification-failed', 'settlement-verification-failed',
+    'settlement-ack-failed', 'windows-owner-unavailable', 'artifact-mismatch',
+}
+RECOVERY_REASONS = {'smart-tool-startup-failed', 'smart-tool-update-failed', 'missing-configured-environment', 'incompatible-conversation-loop', 'ai-connection-needed', 'incomplete-conversation-profile', 'protected-runtime-source', 'runtime-source-constraint', 'runtime-source-unbound', 'runtime-source-conflict', 'runtime-source-changed', 'runtime-resolution-mismatch', 'runtime-installed-source-mismatch', *PREPARATION_REASONS.values(), *STORAGE_REASONS.values(), *INSTALLATION_INTEGRITY_REASONS, *RESTART_READINESS_REASONS}
 RUNTIME_SOURCE_REASONS = {'protected-runtime-source', 'runtime-source-constraint', 'runtime-source-unbound',
                         'runtime-source-conflict', 'runtime-source-changed', 'runtime-resolution-mismatch',
                         'runtime-installed-source-mismatch'}
 RESOLUTION_FIELDS = {'source', 'repository', 'ref', 'subdirectory', 'revision'}
-PROBE_STAGES = {'imports','package','assets','login','terminal','complete','prepare','prepared','capabilities','cleanup','worker-imports'}
+PROBE_STAGES = {'imports','package','assets','login','terminal','complete','prepare','prepared','capabilities','cleanup','worker-imports','restart-readiness'}
 
 def sanitized_application_extras(value):
     """Public optional-feature scope; missing or malformed is unknown, not base."""
@@ -215,7 +223,7 @@ def probe_record(output):
         if catalog:safe['decisionCatalog']=catalog
         for key in ('version','pythonVersion'):
             if isinstance(value.get(key),str) and re.fullmatch(r'\d+\.\d+\.\d+',value[key]):safe[key]=value[key]
-        for key in ('elapsedMs', 'sources', 'packages', 'resolverTransactions', 'profileIndex'):
+        for key in ('elapsedMs', 'sources', 'packages', 'resolverTransactions', 'profileIndex', 'httpStatus'):
             if type(value.get(key)) is int and value[key]>=0:safe[key]=value[key]
         if 'ok' in safe:records.append(safe)
     return records[-1] if records else None

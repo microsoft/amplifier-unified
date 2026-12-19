@@ -1701,3 +1701,84 @@ async def test_posix_rollback_refuses_unverified_or_ineligible_state(tmp_path, m
         assert manager.awaiting_restart()
     finally:
         await service.close()
+
+
+async def test_readiness_timeout_records_last_probe_reason_and_surfaces_action_required(tmp_path, monkeypatch):
+    service, manager = make_manager(tmp_path, monkeypatch, identity={'version': '0.0.1', 'revision': 'f' * 40, 'instanceId': INSTANCE})
+
+    async def handle(request):
+        return web.json_response(health(manager))
+
+    runner, site, sock = await listener(manager, handle)
+    await site.start()
+    try:
+        await update_readiness.wait_for_readiness(manager, 'fixture-token', timeout=.15, interval=.01)
+        events = [row for row in manager.diagnostics.state['events'] if row['phase'] == 'restart-readiness']
+        failed = [row for row in events if row['status'] == 'failed']
+        assert len(failed) == 1
+        assert failed[0]['errorType'] == 'TimeoutError'
+        assert failed[0]['timedOut'] is True
+        assert failed[0]['reason'] == 'running-identity-mismatch'
+        assert failed[0]['probe'] == {
+            'ok': False,
+            'stage': 'restart-readiness',
+            'httpStatus': 200,
+            'reason': 'running-identity-mismatch',
+        }
+        from amplifier_web import update_report, update_health
+        report = await update_report.collect(manager)
+        reported = [row for row in report['events'] if row.get('phase') == 'restart-readiness' and row.get('status') == 'failed']
+        assert len(reported) == 1
+        assert reported[0]['reason'] == 'running-identity-mismatch'
+        assert reported[0]['probe']['httpStatus'] == 200
+        assert reported[0]['probe']['reason'] == 'running-identity-mismatch'
+
+        status = update_health.current(service.state['updates'], {})
+        assert status['status'] == 'action-required'
+        assert status['title'] == 'Restart needs attention'
+        assert status['action'] == 'diagnostics'
+        assert 'not been confirmed' in status['detail']
+    finally:
+        await runner.cleanup()
+        sock.close()
+        await service.close()
+
+
+async def test_readiness_timeout_records_http_status_and_connection_error(tmp_path, monkeypatch):
+    service, manager = make_manager(tmp_path, monkeypatch)
+
+    async def handle(request):
+        return web.Response(status=503, text='starting')
+
+    runner, site, sock = await listener(manager, handle)
+    await site.start()
+    try:
+        await update_readiness.wait_for_readiness(manager, 'fixture-token', timeout=.15, interval=.01)
+        failed = [row for row in manager.diagnostics.state['events']
+                  if row['phase'] == 'restart-readiness' and row['status'] == 'failed']
+        assert len(failed) == 1
+        assert failed[0]['reason'] == 'probe-http-status'
+        assert failed[0]['probe']['httpStatus'] == 503
+        assert failed[0]['probe']['reason'] == 'probe-http-status'
+    finally:
+        await runner.cleanup()
+        sock.close()
+        await service.close()
+
+    # Closed port: records connection failure without leaking URLs/secrets.
+    service2, manager2 = make_manager(tmp_path / 'closed', monkeypatch)
+    closed_sock = socket.socket()
+    closed_sock.bind(('127.0.0.1', 0))
+    service2.port = closed_sock.getsockname()[1]
+    service2.server_config = {'bind': ['127.0.0.1'], 'tls': {'method': 'none'}}
+    closed_sock.close()
+    try:
+        await update_readiness.wait_for_readiness(manager2, 'fixture-token', timeout=.15, interval=.01)
+        failed = [row for row in manager2.diagnostics.state['events']
+                  if row['phase'] == 'restart-readiness' and row['status'] == 'failed']
+        assert len(failed) == 1
+        assert failed[0]['reason'] == 'probe-connection-failed'
+        assert failed[0]['probe']['reason'] == 'probe-connection-failed'
+        assert 'errorType' in failed[0]['probe']
+    finally:
+        await service2.close()

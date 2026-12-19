@@ -97,12 +97,18 @@ def source_identity(uri: str) -> tuple[str, str]:
     return base, suffix
 
 
-def configuration_references(runtime, config, profiles, *, edited=None):
+def configuration_references(runtime, config, profiles, *, edited=None, allow_custom_bundles=False):
     """Return exact captured declarations, or None for an uncovered configuration.
 
     This is shared by chat admission and component inventory. It only selects
     identities: chat admission still verifies source bytes before loading them.
     Provider values (including model selection) do not declare another graph.
+
+    When allow_custom_bundles is True, custom bundle registrations (bundle.added,
+    sources.bundles, and local/custom profile references) are allowed to fall
+    through to Foundation content resolution while executable module sources
+    (config, edited, overrides, app behaviors, and non-bundle sources) must still
+    be captured in the packaged runtime.
     """
     from .host.bundle_paths import canonical_bundle_reference, local_bundle_path
     from .runtime_profiles import module_source_references
@@ -111,19 +117,23 @@ def configuration_references(runtime, config, profiles, *, edited=None):
     for profile in profiles:
         reference = canonical_bundle_reference(config, profile)
         if reference not in runtime.profiles or local_bundle_path(config, reference) is not None:
-            return None
+            if not allow_custom_bundles:
+                return None
     added = config.settings.get('bundle', {}).get('added', {})
     references = list(module_source_references(config.settings.get('config', {})))
     if not isinstance(added, dict):
         return None
-    references.extend(added.values())
+    if not allow_custom_bundles:
+        references.extend(added.values())
     references.extend(module_source_references(edited))
     references.extend(row['source'] for row in config.settings.get('overrides', {}).values()
                       if isinstance(row, dict) and 'source' in row)
     references.extend(uri for uri in app_behaviors(config.settings) if uri not in DEFAULT_BEHAVIORS)
-    for rows in config.settings.get('sources', {}).values():
+    for kind, rows in config.settings.get('sources', {}).items():
         if not isinstance(rows, dict):
             return None
+        if allow_custom_bundles and kind == 'bundles':
+            continue
         references.extend(rows.values())
     included = {row['uri'] for row in runtime.sources}
     for reference in references:
@@ -133,6 +143,33 @@ def configuration_references(runtime, config, profiles, *, edited=None):
             return None
         if identity not in included:
             return None
+    if allow_custom_bundles:
+        bundle_sources = list(added.values())
+        sources_bundles = config.settings.get('sources', {}).get('bundles', {})
+        if isinstance(sources_bundles, dict):
+            bundle_sources.extend(sources_bundles.values())
+        for reference in bundle_sources:
+            if not isinstance(reference, str):
+                return None
+            if reference.startswith('git+'):
+                try:
+                    identity, _ = source_identity(reference)
+                except ValueError:
+                    return None
+                if identity in included:
+                    references.append(reference)
+            else:
+                from amplifier_foundation.paths.resolution import parse_uri
+                try:
+                    parsed = parse_uri(reference)
+                except (ValueError, TypeError):
+                    return None
+                if not parsed.is_file:
+                    return None
+                if reference.startswith('file://'):
+                    address = urlsplit(reference)
+                    if address.netloc not in {'', 'localhost'}:
+                        return None
     return references
 
 

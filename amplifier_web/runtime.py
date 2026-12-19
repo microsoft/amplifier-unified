@@ -726,11 +726,14 @@ class RuntimeManager:
                 if not isinstance(edited, dict):
                     return None
             # A normal AI connection can carry its authored provider source.
-            # Use the bundled interpreter when each such source is explicitly
-            # captured in this release; unknown sources need retained proof.
+            # Use the bundled interpreter when each executable source is explicitly
+            # captured in this release; custom bundle registrations may fall through
+            # to Foundation content resolution, while unknown executable sources
+            # still need retained proof.
             from .consumer_runtime import configuration_references
             references = configuration_references(selected, config,
-                [session.get('bundle') or config.active_bundle], edited=edited)
+                [session.get('bundle') or config.active_bundle], edited=edited,
+                allow_custom_bundles=True)
             if references is None:
                 return None
             for reference in references:

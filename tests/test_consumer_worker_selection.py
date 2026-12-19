@@ -321,7 +321,9 @@ async def test_composed_selection_leaves_saved_plan_validation_to_session_owner(
 
 @pytest.mark.parametrize('settings', [
     {'sources': {'modules': {'provider-openai': 'git+https://example.invalid/provider@custom'}}},
-    {'bundle': {'added': {'custom': 'git+https://example.invalid/bundle@main'}}},
+    {'bundle': {'added': {'custom': 'git+https://user:pass@example.invalid/bundle@main'}}},
+    {'bundle': {'added': {'custom': 'http://example.invalid/bundle.yaml'}}},
+    {'bundle': {'added': {'custom': 'file://remote.invalid/share/bundle.yaml'}}},
     {'config': {'providers': [{'module': 'provider-custom', 'source': 'git+https://example.invalid/custom@main'}]}},
     {'overrides': {'openai': {'source': 'git+https://example.invalid/custom@main'}}},
     {'bundle': {'app': ['/custom/behavior.yaml']}},
@@ -331,6 +333,47 @@ def test_uncaptured_sources_do_not_select_the_packaged_worker(selection, setting
     config.settings = settings
     session = {'id': 'chat', 'workspace': str(manager.home), 'bundle': 'work'}
     assert manager._consumer_runtime(None, home=manager.home, session=session) is None
+
+
+@pytest.mark.parametrize('settings', [
+    {'bundle': {'added': {'custom': 'git+https://example.invalid/bundle@main'}}},
+    {'bundle': {'added': {'custom': '/tmp/local-bundle'}}},
+    {'bundle': {'added': {'custom': 'file:///tmp/local-bundle'}}},
+    {'sources': {'bundles': {'custom': 'git+https://example.invalid/bundle@main'}}},
+])
+def test_custom_bundle_registrations_select_the_packaged_worker(selection, settings):
+    manager, selected, _, config = selection
+    config.settings = settings
+    session = {'id': 'chat', 'workspace': str(manager.home), 'bundle': 'work'}
+    assert manager._consumer_runtime(None, home=manager.home, session=session) is selected
+
+
+def test_custom_session_bundle_selects_the_packaged_worker_and_still_verifies_packaged_sources(selection, tmp_path):
+    manager, selected, _, config = selection
+    local_bundle = tmp_path / 'my-custom-bundle'
+    local_bundle.mkdir()
+    config.registrations['custom'] = str(local_bundle)
+    config.settings = {'bundle': {'added': {'custom': str(local_bundle)}}}
+    session = {'id': 'chat', 'workspace': str(manager.home), 'bundle': 'custom'}
+    assert manager._consumer_runtime(None, home=manager.home, session=session) is selected
+
+
+def test_custom_bundle_with_captured_packaged_source_still_verifies_packaged_bytes(selection, monkeypatch):
+    manager, selected, _, config = selection
+    selected.sources = ({'uri': 'git+https://example.invalid/captured@main', 'root': 'sources/captured', 'packages': []},)
+    config.settings = {
+        'bundle': {
+            'added': {
+                'captured': 'git+https://example.invalid/captured@main',
+                'custom': 'git+https://example.invalid/custom-bundle@main',
+            }
+        }
+    }
+    admitted = []
+    monkeypatch.setattr(selected, 'admit', lambda uri, **kw: admitted.append(uri))
+    session = {'id': 'chat', 'workspace': str(manager.home), 'bundle': 'work'}
+    assert manager._consumer_runtime(None, home=manager.home, session=session) is selected
+    assert admitted == ['git+https://example.invalid/captured@main']
 
 
 def test_uncaptured_session_edit_does_not_select_the_packaged_worker(selection):
@@ -359,3 +402,48 @@ def test_explicit_command_is_unchanged(selection):
     assert manager._command() == manager.command
     assert manager._consumer_runtime(None) is None
     assert calls == []
+
+
+async def test_custom_bundle_in_packaged_runtime_does_not_fail_with_prebuilt_unavailable(tmp_path, monkeypatch):
+    """A custom bundle added to settings must not trigger PrebuiltRuntimeUnavailable on worker start."""
+    from amplifier_web.consumer_runtime import PackagedRuntime, PrebuiltRuntimeUnavailable
+    from amplifier_web.runtime import RuntimeManager
+    from amplifier_web.host.config import HostConfig
+
+    manager = RuntimeManager()
+    manager.home = tmp_path
+    payload = tmp_path / 'payload'
+    payload.mkdir()
+    (payload / 'bundle.json').write_text('{}', encoding='utf-8')
+    runtime = PackagedRuntime(
+        folder=payload, sha256='a' * 64, sources=(), local_roots=(),
+        manifest={'python': 'python/bin/python3.13', 'runtime': {'profiles': ['work']}},
+    )
+    monkeypatch.setenv('AMPLIFIER_CONSUMER_BUNDLE', str(payload))
+    monkeypatch.setenv('AMPLIFIER_CONSUMER_BUNDLE_SHA256', 'a' * 64)
+    monkeypatch.setattr('amplifier_web.consumer_runtime.load_runtime', lambda *a, **kw: runtime)
+
+    custom_dir = tmp_path / 'custom-bundle'
+    custom_dir.mkdir()
+    (custom_dir / 'bundle.md').write_text('---\nbundle:\n  name: custom\n---\n', encoding='utf-8')
+    config = SimpleNamespace(
+        active_bundle='work',
+        registrations={'work': 'git+https://example.invalid/work@main', 'custom': str(custom_dir)},
+        workspace=tmp_path,
+        home=tmp_path,
+        config_home=tmp_path,
+        settings={'bundle': {'added': {'custom': str(custom_dir)}}},
+    )
+    monkeypatch.setattr('amplifier_web.host.config.read_config', lambda *a, **kw: config)
+
+    session = {'id': 'chat-custom', 'workspace': str(tmp_path), 'bundle': 'work'}
+    selected = manager._consumer_runtime(None, home=tmp_path, session=session)
+    assert selected is runtime
+    # Also verify non-executable custom bundle source falls through in admit(purpose='source'),
+    # while executable package admission still denies unpackaged sources.
+    from amplifier_foundation.sources.policy import SourceResolutionDenied
+    assert selected.admit(str(custom_dir), base_path=tmp_path, purpose='source') is None
+    with pytest.raises(SourceResolutionDenied):
+        selected.admit(str(custom_dir), base_path=tmp_path, purpose='package')
+    # Verify PrebuiltRuntimeUnavailable is still distinct from the custom-bundle path.
+    assert 'No packaged update covers your configured components yet' in str(PrebuiltRuntimeUnavailable())
