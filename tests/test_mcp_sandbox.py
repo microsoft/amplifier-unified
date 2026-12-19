@@ -499,7 +499,8 @@ async def test_agent_authored_mcp_app_full_lifecycle_durability_and_versions(tmp
         assert service2.state["canvas"]["mcp"]["author"] == "agent"
         assert service2.state["canvas"]["mcp"]["context"]["structuredContent"] == {"draft": "saved-immediately"}
 
-        # File-backed update reuses tab and advances to version 2 while keeping author='agent' and allowedTools=[].
+        # File-backed update reuses tab and advances to version 2 while keeping author='agent', allowedTools=[],
+        # and carrying forward the previous version's saved modelContext so apps can preserve compatible choices.
         app_file.write_text(v2_html)
         sid2 = service2.state["selectedSessionId"]
         r2 = await service2.app_bridge("dispatch", {
@@ -510,7 +511,29 @@ async def test_agent_authored_mcp_app_full_lifecycle_durability_and_versions(tmp
         assert r2["result"]["revision"] == 2
         assert service2.state["canvas"]["mcp"]["author"] == "agent"
         assert service2.state["canvas"]["mcp"]["allowedTools"] == []
+        assert service2.state["canvas"]["mcp"]["context"]["structuredContent"] == {"draft": "saved-immediately"}
         assert view_source(service2, cid) == v2_html
+
+        # Closing the tab collapses Canvas, and reopening via liveIfLatest canvas.select restores saved modelContext.
+        await service2.dispatch("canvas.tabClose", {"id": cid})
+        assert service2.state["canvas"]["open"] is False
+        await service2.dispatch("canvas.select", {"id": cid, "version": 2, "liveIfLatest": True, "sessionId": sid2, "presentation": "canvas"})
+        assert service2.state["canvas"]["open"] is True
+        assert not service2.state["canvas"].get("readOnlyVersion")
+        assert service2.state["canvas"]["mcp"]["context"]["structuredContent"] == {"draft": "saved-immediately"}
+
+        # Stale liveIfLatest for historical v1 opens v1 read-only (no TOCTOU jump to v2 live).
+        await service2.dispatch("canvas.select", {"id": cid, "version": 1, "liveIfLatest": True, "sessionId": sid2, "presentation": "canvas"})
+        assert service2.state["canvas"]["readOnlyVersion"] is True
+        assert service2.state["canvas"]["selectedVersion"] == 1
+        await service2.dispatch("canvas.select", {"id": cid, "version": 2, "liveIfLatest": True, "sessionId": sid2, "presentation": "canvas"})
+        assert not service2.state["canvas"].get("readOnlyVersion")
+
+        # Explicitly clearing context to {} persists and is not overwritten by a subsequent passive remember().
+        await service2.dispatch("smartTools.context", {"canvasId": cid, "context": {}})
+        await service2.dispatch("canvas.tabClose", {"id": cid})
+        await service2.dispatch("canvas.select", {"id": cid, "sessionId": sid2})
+        assert service2.state["canvas"]["mcp"]["context"] == {}
 
         # Historical version 1 stays read-only and rejects context writes and tool calls.
         load_canvas(service2.state, service2.db, cid, version=1)

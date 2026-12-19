@@ -72,20 +72,29 @@ class CanvasViews:
         if not scope(self.service.state, row):
             fail('This artifact belongs to another chat.', 409)
         version = args.get('version') or latest(row)
-        row = definition(row, version, self.service.db)
+        open_live = bool(
+            args.get('liveIfLatest')
+            and args.get('presentation', 'canvas') == 'canvas'
+            and 'questionId' not in args
+            and row.get('kind') == 'mcp-app'
+            and not row.get('app')
+            and version == latest(row)
+        )
+        selected_row = definition(row, version, self.service.db)
         destination = args.get('presentation', 'canvas')
         source = {}
         if destination == 'inline' or any(key in args for key in ('messageId', 'questionId', 'questionContentRevision')):
             if 'version' not in args:
                 fail('A source-bound presentation needs an exact saved version.', 409)
-            source = self.source_binding(row, version, args)
-        if destination == 'inline' and row['kind'] not in INLINE_KINDS:
+            source = self.source_binding(selected_row, version, args)
+        if destination == 'inline' and selected_row['kind'] not in INLINE_KINDS:
             fail('This artifact opens in Canvas.', 409)
         if args.get('resetPreview') and origin != 'ui':
             fail('Only an explicit user control can reset an interactive preview.', 403)
-        self.choose(row, version, destination, source=source,
+        self.choose(selected_row, version, destination, source=source,
                     reset=args.get('resetPreview', False), origin=origin)
-        return {'id': row['id'], 'version': version, 'presentation': destination}
+        return {'id': selected_row['id'], 'version': version, 'presentation': destination,
+                **({'live': True} if open_live else {})}
 
     @staticmethod
     def validate_inline(row, version, message):

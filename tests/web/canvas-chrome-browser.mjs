@@ -697,13 +697,15 @@ try{
   await page.setViewportSize({width:1500,height:850});await action('view.update',{patch:{canvasWidth:720,canvasOverviewWidth:720}});
   await counts(12);await documents().click();await expect(dialog).toBeVisible();
   assert.equal(await dialog.evaluate(el=>el instanceof HTMLDialogElement&&el.open&&el.matches(':modal')),true);
-  await expect(dialog.locator('li')).toHaveCount(12);await expect(dialog).toContainText('12 open · 30 saved outputs');
+  await expect(dialog.locator('ul[data-section="open"] li')).toHaveCount(12);
+  await expect(dialog.locator('ul[data-section="saved"] li')).toHaveCount(18);
+  await expect(dialog).toContainText('12 open · 30 saved outputs');
   const search=dialog.getByRole('searchbox',{name:'Find an open document'});
   await search.fill('not-a-document-title');await expect(dialog.locator('li')).toHaveCount(0);
-  await expect(dialog).toContainText('No matching open documents.');
-  await search.fill('retained research and review notes');await expect(dialog.locator('li')).toHaveCount(12);
+  await expect(dialog).toContainText('No matching documents.');
+  await search.fill('retained research and review notes');await expect(dialog.locator('ul[data-section="open"] li')).toHaveCount(12);
   for(const title of titles.slice(18))await expect(dialog.getByText(title,{exact:true})).toBeVisible();
-  await search.fill('Document 19');await expect(dialog.locator('li')).toHaveCount(1);
+  await search.fill('Document 19');await expect(dialog.locator('ul[data-section="open"] li')).toHaveCount(1);
   const inlineClose=dialog.getByRole('button',{name:'Close tab '+titles[18],exact:true});
   const closeBounds=await inlineClose.boundingBox();assert.ok(closeBounds.width>=44&&closeBounds.height>=44);
   // Observe actual application ordering without moving focus from the test.
@@ -727,10 +729,11 @@ try{
   await expect(dialog.locator('li[aria-current="true"]')).toContainText(titles[29]);
   for(let index=19;index<30;index++){
    await dialog.getByRole('button',{name:'Close tab '+titles[index],exact:true}).click();
-   await counts(29-index);
+   if(index<29)await counts(29-index);
   }
-  await expect(dialog).toContainText('No documents are open. Saved outputs remain in Overview.');
-  await page.keyboard.press('Escape');await expect(documents()).toBeFocused();
+  // Closing the last open tab collapses the Canvas pane and closes the dialog cleanly.
+  await expect(dialog).not.toBeVisible();await expect(panel).toBeHidden();await expect(toggle).toBeFocused();
+  await toggle.click();await expect(panel).toBeVisible();
   await expect(overviewTab).toHaveAttribute('aria-selected','true');await expect(overview).toBeVisible();
   await top();const saved=overview.locator('.a-saved-artifact').filter({hasText:titles[29]});
   await requireReachable(saved,'Saved document recovery');await saved.click();await counts(1);

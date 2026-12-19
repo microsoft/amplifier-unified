@@ -114,10 +114,10 @@ ACTION_DEFINITIONS = {
     "canvas.openFile": ("Open a local file in Canvas for the selected chat and its unchanged workspace. Exact artifact references verify reported bytes in the recorded execution folder. Optional showConversation opens the named chat from that workspace's Files page atomically with a successful preview; stale pages and unavailable files do not navigate. Never submits a message.", schema({"sessionId":string(200),"workspace":string(4000),"path":string(4000),"clientId":string(200),"showConversation":{"type":"boolean"},"referenceRequestId":string(200),"referenceResponseRevision":{"type":"integer","minimum":1},"expectedSha256":{"type":"string","pattern":"^[a-f0-9]{64}$"}}, ["sessionId","workspace","path"])),
     "canvas.download": ("Download the current canvas source", schema({"id":string(100)})),
     "canvas.openExternal": ("Open the active browser preview URL in a browser tab; popup permissions may apply", schema({"id":string(100)})),
-    "canvas.select": ("Present an existing artifact in canvas (default), inline, or saved (compact card only), without creating content or replaying work. A source-bound presentation requires an exact version and either publication messageId or questionId plus immutable questionContentRevision, never both. Inline requires one of these bindings. Omit version for Latest in Canvas; exact versions are read-only. Preserves unrelated Canvas and drafts; dirty transitions refuse. Moving a mounted HTML/3D preview requires an explicit UI resetPreview choice, never an agent reset. Does not force full-frame focus. Supply clientId when needed.", schema({"id":string(100),"clientId":string(100),"sessionId":string(200),"version":{"type":"integer","minimum":1},"messageId":string(200),"questionId":string(200),"questionContentRevision":{"type":"integer","minimum":1},"presentation":{"enum":["canvas","inline","saved"],"default":"canvas"},"resetPreview":{"type":"boolean"}}, ["id"])),
+    "canvas.select": ("Present an existing artifact in canvas (default), inline, or saved (compact card only), without creating content or replaying work. A source-bound presentation requires an exact version and either publication messageId or questionId plus immutable questionContentRevision, never both. Inline requires one of these bindings. Omit version for Latest in Canvas; exact versions are read-only unless liveIfLatest is true for a non-question Canvas MCP App whose version is still latest. Preserves unrelated Canvas and drafts; dirty transitions refuse. Moving a mounted HTML/3D preview requires an explicit UI resetPreview choice, never an agent reset. Does not force full-frame focus. Supply clientId when needed.", schema({"id":string(100),"clientId":string(100),"sessionId":string(200),"version":{"type":"integer","minimum":1},"messageId":string(200),"questionId":string(200),"questionContentRevision":{"type":"integer","minimum":1},"presentation":{"enum":["canvas","inline","saved"],"default":"canvas"},"resetPreview":{"type":"boolean"},"liveIfLatest":{"type":"boolean"}}, ["id"])),
     "canvas.visibility": ("Show or hide this client's retained Canvas viewer without discarding edits. Bind sessionId and canvasId from the current state; optionally address an attached clientId.", schema({"open":{"type":"boolean"},"sessionId":{"type":["string","null"]},"canvasId":{"type":["string","null"]},"clientId":string(200)},["open","sessionId","canvasId"])),
     "canvas.reopen": ("Show this chat's canvas and saved artifacts", schema()),
-    "canvas.tabClose": ("Close a canvas tab; keep the artifact in chat history", schema({"id":string(100)})),
+    "canvas.tabClose": ("Close a canvas tab and collapse Canvas when the last open tab closes; keep the artifact in chat history", schema({"id":string(100)})),
     "canvas.close": ("Close the canvas without losing its content", schema()),
     "canvas.event": ("Record an A2UI button interaction in shared agent-visible state", schema({"surfaceId":string(100),"componentId":string(100),"name":string(200),"value":{}},["surfaceId","componentId","name"])),
     "session.draft": ("Open configurable new-chat setup without creating a conversation or starting work. Optional workspaceId binds an explicit workspace path to an available registration. Edit view.newSessionDraft. The user must submit the first message to create this chat; an agent cannot finish this through raw session.create. For an authorized task in the caller's inherited workspace, use coordination.create instead. For an authorized independent chat and opening brief in another existing folder, including unattended Full access, use session.handoff.start without a second confirmation; use session.handoff.propose for suggestions.", schema({"workspace": string(4000), "workspaceId": {**string(100), "minLength": 1}, "location": LOCATION}, [])),
@@ -3649,6 +3649,10 @@ class AppService:
                             'version': current.get('selectedVersion') or current.get('revision', 1)}, origin)
                     if action != 'canvas.select' or args.get('presentation', 'canvas') == 'canvas':
                         command(self.state,self.db,action,args)
+                    if action == 'canvas.tabClose' and self.state.get('canvas', {}).get('placeholder') and client_id is not None:
+                        views = self.canvas_views.record()
+                        views.pop('retained', None)
+                        views.pop('primaryBinding', None)
                     if action=='canvas.select' and args.get('presentation', 'canvas') == 'canvas':
                         self.state['view']['settingsCanvas'] = False
                         self.state['view'].setdefault('canvasDraft',{}).update(library=False,open=False,browser=False,overview=False)
@@ -4584,7 +4588,7 @@ class AppService:
             elif action.startswith("smartTools."):
                 if action == 'smartTools.context':
                     if not self.smart_canvas: raise AppError("Smart Canvas service is unavailable.")
-                    self.smart_canvas.context(args)
+                    self.smart_canvas.context(args, write_id=command_id)
                 else:
                     if not self.smart_tools: raise AppError("Smart Tools service is unavailable.")
                     scoped_args = copy.deepcopy(args)
