@@ -128,6 +128,17 @@ the status result is not complete executable-integrity evidence. Focused tests
 cover running/stopped results, fresh manifest/source checks, wrong release
 identities, missing interpreters and changes during admission.
 
+An installed Windows `--consumer-setup-observe` (`windows_consumer_payload.observe_installed`)
+follows the same read-only separation when an active application generation is
+selected: it verifies the private installation record, task ownership, active
+generation qualification binding, manifest digest/schema/source/version/target
+via `selected_runtime(..., verify_files=False)`, and `pythonw.exe` regular-file
+presence, without hashing every payload member or running the 30-second graph
+probe, and reads current health in a single pass (`status(home, wait=0)`) with
+an active-generation recheck. Launch and maintenance paths retain complete
+payload and graph verification; this status observation is not complete
+executable-integrity evidence and has not yet been timed on native Windows.
+
 Read-only measurements on a Mac's installed 29,622-file baseline took 23.654 s
 for the first full read and 10.164 s warm, versus 0.139–0.156 s for three
 manifest/source reads. Manifest parsing still grows with its inventory metadata.

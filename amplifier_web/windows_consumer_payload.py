@@ -223,9 +223,30 @@ def apply_environment(home, verified_runtime):
         sys.dont_write_bytecode = True
 
 
+def _observe_active(active):
+    """Check active-generation binding and interpreter presence without full payload hashing."""
+    from .application_generations import bootstrap_identity
+    from .consumer_bundles import _regular
+    validated = json.loads((Path(active["folder"]) / "validated.json").read_text())
+    if "consumerBundle" in validated:
+        from .consumer_updates import selected_runtime
+        runtime = selected_runtime(active["folder"], validated, verify_files=False)
+        if (Path(active["prefix"]) != runtime.folder / "python"
+                or active["componentDigest"] != validated["componentDigest"]):
+            raise ValueError("Consumer launch target differs from its qualified receipt")
+        pythonw = runtime.python.with_name("pythonw.exe")
+    else:
+        artifact = validated.get("artifact")
+        active_prefix = Path(active["prefix"])
+        if artifact is not None and bootstrap_identity(active_prefix) != validated.get("installation"):
+            raise ValueError("Active app installation changed; its generation was preserved")
+        pythonw = active_prefix / "Scripts/pythonw.exe"
+    _regular(pythonw)
+
+
 async def observe_installed(root):
     """Native-client observation from the qualified stable command, read only."""
-    from . import windows_service, application_generations as generations, deployment, tls
+    from . import windows_service, application_generations as generations
     from .installation_health import status
     root, _ = installation(root)
     home = locations.home(root)
@@ -237,10 +258,11 @@ async def observe_installed(root):
     if active is not None:
         if active["bootstrap"] != value["installation"]:
             raise ValueError("This active app belongs to another native installation.")
-        generations.verify_candidate(active)
-    health = await status(home, wait=10)
+        _observe_active(active)
+    # Read current state; explicit Start/Restart owns the readiness wait.
+    health = await status(home, wait=0)
     registered = spec is not None
-    ready = registered and health.get("ok") is True
+    ready = registered and health.get("ok") is True and generations.active(home) == active
     from .consumer_network import existing_network
     network = existing_network(home)
     selected = active or value

@@ -1125,3 +1125,43 @@ def test_status_window_names_an_entry_that_was_not_confirmed(tmp_path, monkeypat
         assert text.startswith("Amplifier could not read its status.\n\n")
         assert ("delete" not in text.lower()) == entry["retry"]
 
+
+@pytest.mark.parametrize("kind", ["called_process", "timeout"])
+def test_main_surfaces_desktop_launch_subprocess_errors(tmp_path, monkeypatch, capsys, kind):
+    import subprocess
+    from amplifier_web import windows_consumer_shell, windows_installation, windows_uninstall
+    error = (subprocess.CalledProcessError(1, ["Amplifier.exe", "--register-installation", "AmplifierUnified-test"])
+             if kind == "called_process" else
+             subprocess.TimeoutExpired(["Amplifier.exe", "--register-installation", "AmplifierUnified-test"], 65))
+    shown = []
+
+    async def failing_launch(root, *, open_browser=True, progress=None):
+        error._amplifier_start_step = "desktop"
+        raise error
+
+    monkeypatch.setattr(consumer, "launch", failing_launch)
+    monkeypatch.setattr(windows_uninstall, "unfinished", lambda root: False)
+    monkeypatch.setattr(windows_consumer_shell, "listed", lambda root: True)
+    monkeypatch.setattr(windows_installation, "owner_notice", lambda text, **kw: shown.append(text) or True)
+
+    # With stdout attached: emits structured JSON and exits 1.
+    with pytest.raises(SystemExit) as exited:
+        consumer.main(["--root", str(tmp_path)])
+    assert exited.value.code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["errorType"] == type(error).__name__
+    assert "background service is running" in payload["message"]
+    assert "desktop window did not open" in payload["message"]
+    assert "open Amplifier from the Start menu: Amplifier" in payload["message"]
+    assert shown == []
+
+    # Under pythonw (stdout is None): shows owner_notice instead of silent crash.
+    monkeypatch.setattr(consumer.sys, "stdout", None)
+    with pytest.raises(SystemExit) as exited_gui:
+        consumer.main(["--root", str(tmp_path)])
+    assert exited_gui.value.code == 1
+    assert len(shown) == 1
+    assert "background service is running" in shown[0]
+    assert "taskbar notification area" in shown[0]
+

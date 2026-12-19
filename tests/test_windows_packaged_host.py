@@ -676,7 +676,7 @@ async def test_native_companion_observes_actual_generation_without_restarting(in
     assert observed['network'] == {'origin': 'https://localhost:23456', 'caFingerprint': 'f' * 64,
                                    'caCertificate': str(t.home / 'config/tls/ca.crt')}
     assert observed['browserTrustVerified'] is False
-    assert seen == [(t.home, 10)] and t.service.events == []
+    assert seen == [(t.home, 0)] and t.service.events == []
 
 
 async def test_native_companion_observation_rejects_another_task(installed, monkeypatch):
@@ -751,3 +751,106 @@ def test_windows_packaged_host_fixture_passes_qualified_home_to_first_chat(nativ
         next(e for e in invocations[0].elts if isinstance(e, ast.Constant) and e.value == '--qualified-home')
     ) + 1]
     assert isinstance(qualified_arg, ast.Name) and qualified_arg.id == 'home'
+
+
+async def test_observe_installed_skips_full_payload_hash_and_graph_probe(installed, monkeypatch):
+    import subprocess
+    from amplifier_web import consumer_runtime, deployment, tls, installation_health, application_generations as generations
+    t = installed
+    monkeypatch.setattr(native, 'installation', lambda root: (t.root, native.read(root)))
+    monkeypatch.setattr(service, '_read', lambda home: ({'exists': True}, SimpleNamespace(
+        python=str(t.root / 'host/python/pythonw.exe'))))
+    config = deployment.validate_server({
+        'port': 23456, 'public_origins': ['https://localhost:23456'],
+        'tls': {'method': 'ca', 'cert': 'config/tls/leaf.crt', 'key': 'config/tls/leaf.key'}})
+    monkeypatch.setattr(deployment, 'load_server_config', lambda home, *, create: config)
+    monkeypatch.setattr(tls, 'ca_fingerprint', lambda home: 'f' * 64)
+    monkeypatch.setattr(tls, 'tls_ready', lambda home, config: True)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('observe_installed must not run full payload hashing or GRAPH_PROBE')
+
+    monkeypatch.setattr(generations, 'verify_candidate', forbidden)
+    monkeypatch.setattr(consumer_runtime, 'load_runtime', forbidden)
+    monkeypatch.setattr(subprocess, 'run', forbidden)
+
+    async def status(home, wait):
+        assert wait == 0
+        return {'ok': True, 'processVerified': True, 'responding': True}
+
+    monkeypatch.setattr(installation_health, 'status', status)
+    observed = await native.observe_installed(t.root)
+    assert observed['ok'] and observed['service']['ready']
+    assert (observed['version'], observed['revision']) == t.new
+
+
+@pytest.mark.parametrize('tamper', ['manifest', 'sources', 'pythonw', 'version'])
+async def test_observe_installed_rejects_broken_active_generation_without_full_walk(installed, monkeypatch, tamper):
+    from amplifier_web import application_generations as generations, deployment, tls, installation_health
+    t = installed
+    monkeypatch.setattr(native, 'installation', lambda root: (t.root, native.read(root)))
+    monkeypatch.setattr(service, '_read', lambda home: ({'exists': True}, SimpleNamespace(
+        python=str(t.root / 'host/python/pythonw.exe'))))
+    config = deployment.validate_server({
+        'port': 23456, 'public_origins': ['https://localhost:23456'],
+        'tls': {'method': 'ca', 'cert': 'config/tls/leaf.crt', 'key': 'config/tls/leaf.key'}})
+    monkeypatch.setattr(deployment, 'load_server_config', lambda home, *, create: config)
+    monkeypatch.setattr(tls, 'ca_fingerprint', lambda home: 'f' * 64)
+    monkeypatch.setattr(tls, 'tls_ready', lambda home, config: True)
+
+    async def status(home, wait):
+        return {'ok': True, 'processVerified': True, 'responding': True}
+
+    monkeypatch.setattr(installation_health, 'status', status)
+    active = generations.active(t.home)
+    assert active is not None
+    payload_dir = Path(active['folder']) / 'payload'
+    if tamper == 'manifest':
+        (payload_dir / 'bundle.json').write_text('{"tampered": true}')
+    elif tamper == 'sources':
+        (payload_dir / 'runtime/sources.json').write_text('{"tampered": true}')
+    elif tamper == 'pythonw':
+        (payload_dir / 'python/pythonw.exe').unlink()
+    elif tamper == 'version':
+        validated_path = Path(active['folder']) / 'validated.json'
+        data = json.loads(validated_path.read_text())
+        data['version'] = '9.9.9'
+        validated_path.write_text(json.dumps(data))
+    with pytest.raises((ValueError, FileNotFoundError)):
+        await native.observe_installed(t.root)
+
+
+async def test_observe_installed_marks_not_ready_when_stopped_or_generation_changes(installed, monkeypatch):
+    from amplifier_web import application_generations as generations, deployment, tls, installation_health
+    t = installed
+    monkeypatch.setattr(native, 'installation', lambda root: (t.root, native.read(root)))
+    monkeypatch.setattr(service, '_read', lambda home: ({'exists': True}, SimpleNamespace(
+        python=str(t.root / 'host/python/pythonw.exe'))))
+    config = deployment.validate_server({
+        'port': 23456, 'public_origins': ['https://localhost:23456'],
+        'tls': {'method': 'ca', 'cert': 'config/tls/leaf.crt', 'key': 'config/tls/leaf.key'}})
+    monkeypatch.setattr(deployment, 'load_server_config', lambda home, *, create: config)
+    monkeypatch.setattr(tls, 'ca_fingerprint', lambda home: 'f' * 64)
+    monkeypatch.setattr(tls, 'tls_ready', lambda home, config: True)
+
+    # Stopped service returns ok=False promptly without starting the service.
+    async def stopped_status(home, wait):
+        assert wait == 0
+        return {'ok': False, 'service': 'stopped', 'responding': False}
+
+    monkeypatch.setattr(installation_health, 'status', stopped_status)
+    stopped = await native.observe_installed(t.root)
+    assert not stopped['ok'] and not stopped['service']['ready']
+    assert t.service.events == []
+
+    # Active generation changing from None -> active during observation prevents stale ready=True.
+    current = generations.active(t.home)
+    calls = iter([None, current])
+    monkeypatch.setattr(generations, 'active', lambda home: next(calls))
+
+    async def healthy_status(home, wait):
+        return {'ok': True, 'processVerified': True, 'responding': True}
+
+    monkeypatch.setattr(installation_health, 'status', healthy_status)
+    changed = await native.observe_installed(t.root)
+    assert not changed['ok'] and not changed['service']['ready']
