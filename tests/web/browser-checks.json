@@ -1439,6 +1439,8 @@
     "journey-update",
     "journey-return-to-work",
     "transcript-overflow-lifecycle",
+    "live-activity-provenance",
+    "inline-mermaid",
     "last-reported-plan",
     "agent-chat-navigation",
     "agent-chat-navigation-settings",
