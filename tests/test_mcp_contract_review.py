@@ -49,6 +49,13 @@ async def test_review_compares_only_bounded_contract_without_calls_or_new_grants
     assert canvas['mcp']['requestedCsp'] == {} and canvas['mcp']['requestedPermissions'] == {}
     assert inspect(app, identity)['status'] == 'ready'
     assert app.db.execute('select count(*) from smart_tool_operations').fetchone()[0] == before
+    applied_fp = canvas['mcp']['contractFingerprint']
+    assert applied_fp != original['mcp']['contractFingerprint']
+    # Reviewed contract-only update must persist across tab close and cold reopen.
+    await app.dispatch('canvas.tabClose', {'id': identity})
+    await app.dispatch('canvas.select', {'id': identity})
+    assert inspect(app, identity)['status'] == 'ready'
+    assert app.state['canvas']['mcp']['contractFingerprint'] == applied_fp
 
 
 async def test_legacy_review_does_not_invent_old_definitions(app):

@@ -100,6 +100,12 @@ async def test_restart_reconnect_preserves_document_history_and_does_not_replay(
         assert app.state['canvas']['mcp']['catalogRevision'] != binding['catalogRevision']
         assert app.db.execute("SELECT count(*) FROM smart_tool_operations WHERE json_extract(value,'$.action')='smartTools.call'").fetchone()[0] == 1
         app.smart_canvas.binding(identity)
+        # Reconnected binding must persist across tab close and cold reopen.
+        await app.dispatch('canvas.tabClose', {'id': identity})
+        await app.dispatch('canvas.select', {'id': identity})
+        assert inspect(app, identity)['status'] == 'ready'
+        assert app.state['canvas']['mcp']['catalogRevision'] == 'after-reconnect'
+        app.smart_canvas.binding(identity)
     finally:
         await app.close()
 

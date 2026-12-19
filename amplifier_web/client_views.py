@@ -309,8 +309,10 @@ class ClientViews:
                 record['canvas']['open'] = False
             if record['view'].get('canvasFocused'):
                 record['view']['canvasFocused'] = False
-        from .canvas_library import restore_body
+        from .canvas_library import restore_body, sync_mcp_context
         restore_body(record.get("canvas", {}), self.service.db)
+        if sync_mcp_context(record.get("canvas", {}), self.service._state, self.service.db):
+            self.dirty.add(identity)
         # The empty key is the client's pre-conversation draft. Unlike None,
         # it keeps its identity through JSON persistence and reload.
         record["view"]["messageReply"] = copy.deepcopy(record.get("messageReplies", {}).get(record.get("selectedSessionId")))

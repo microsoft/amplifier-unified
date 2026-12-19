@@ -39,9 +39,16 @@ async def test_artifacts_survive_replacement_closed_tabs_reload_and_deleted_file
         assert restored.state['canvas']['content']=='<b>Two</b>'
         await restored.dispatch('canvas.tabClose',{'id':second['id']})
         assert restored.state['canvas']['id']==first['id']
+        assert restored.state['canvas']['open'] is True
         await restored.dispatch('canvas.tabClose',{'id':first['id']})
         assert restored.state['canvas']['placeholder']
+        assert restored.state['canvas']['open'] is False
+        assert restored.state['view'].get('canvasFocused') is False
         assert not any(r['tabOpen'] for r in restored.state['canvasArtifacts'])
+        # Closed artifacts remain reopenable cleanly via canvas.select
+        await restored.dispatch('canvas.select',{'id':first['id']})
+        assert restored.state['canvas']['open'] is True
+        assert restored.state['canvas']['id']==first['id']
     finally:
         await restored.close()
 
@@ -180,3 +187,71 @@ async def test_legacy_canvas_recovery_never_reads_index_only_native_sessions(app
     assert app.state['canvasLibraryMigration']['recovered']==0
     assert app.state['canvasArtifacts']==saved
     assert not (tmp_path/'historical').exists()
+
+
+async def test_mcp_context_survives_unbound_publish_two_client_clear_and_restart(tmp_path):
+    from amplifier_web.smart_canvas import SmartCanvas
+    ws = tmp_path / 'ws'
+    ws.mkdir()
+    html_file = ws / 'triage.html'
+    html_file.write_text('<!doctype html><body>v1</body>')
+    service = AppService(tmp_path / 'data', workspace=str(ws))
+    service.smart_canvas = SmartCanvas(service)
+    try:
+        await service.dispatch('session.create', {'title': 'Continuity'})
+        sid = service.state['selectedSessionId']
+        service._message(service._session(), 'user', 'Build triage')
+        mid = service._session()['messages'][-1]['id']
+        # Unbound agent show populates _state['canvas'] with empty context.
+        shown = await service.app_bridge('dispatch', {
+            'action': 'canvas.show',
+            'args': {'kind': 'mcp-app', 'title': 'Triage', 'path': 'triage.html'},
+        }, sid)
+        cid = shown['result']['id']
+
+        service.clients.attach('browser-a')
+        service.clients.attach('browser-b')
+        with service.clients.bind('browser-a'):
+            await service.dispatch('canvas.select', {'id': cid, 'version': 1, 'messageId': mid, 'liveIfLatest': True, 'presentation': 'canvas'})
+            assert not service.state['canvas'].get('readOnlyVersion')
+            # Wrong messageId is still rejected even with liveIfLatest.
+            with pytest.raises(AppError, match='not published in that message'):
+                await service.dispatch('canvas.select', {'id': cid, 'version': 1, 'messageId': 'wrong-msg', 'liveIfLatest': True, 'presentation': 'canvas'})
+        with service.clients.bind('browser-b'):
+            await service.dispatch('canvas.select', {'id': cid, 'version': 1, 'messageId': mid, 'liveIfLatest': True, 'presentation': 'canvas'})
+
+        with service.clients.bind('browser-a'):
+            await service.dispatch('smartTools.context', {'canvasId': cid, 'context': {'structuredContent': {'picked': 'yes'}}}, command_id='write-picked-1')
+        # Background unbound publish must NOT wipe authoritative mcpState with stale _state['canvas'].
+        service._publish()
+        assert service.clients.records['browser-b']['canvas']['mcp']['context'] == {'structuredContent': {'picked': 'yes'}}
+        assert service.clients.records['browser-b']['canvas']['mcp']['contextWriteId'] == 'write-picked-1'
+        assert service._state['canvas']['mcp']['context'] == {'structuredContent': {'picked': 'yes'}}
+        assert service._state['canvas']['mcp']['contextWriteId'] == 'write-picked-1'
+
+        # Persist browser-b with nonempty context, then browser-a clears context to {}.
+        service.clients.save()
+        with service.clients.bind('browser-a'):
+            await service.dispatch('smartTools.context', {'canvasId': cid, 'context': {}}, command_id='write-clear-2')
+        service._publish()
+
+        # Closing last open tab in browser-a collapses Canvas; repeated tabClose on closed tab leaves reopened Overview open.
+        with service.clients.bind('browser-a'):
+            await service.dispatch('canvas.tabClose', {'id': cid})
+            assert service.state['canvas']['open'] is False
+            await service.dispatch('canvas.reopen', {})
+            assert service.state['canvas']['open'] is True
+            await service.dispatch('canvas.tabClose', {'id': cid})
+            assert service.state['canvas']['open'] is True
+    finally:
+        await service.close()
+
+    # Restart and reattach browser-b: restored live canvas reconciles against authoritative {} clear and writeId.
+    restarted = AppService(tmp_path / 'data', workspace=str(ws))
+    try:
+        restarted.clients.attach('browser-b-resumed', resume='browser-b')
+        with restarted.clients.bind('browser-b-resumed'):
+            assert restarted.state['canvas']['mcp']['context'] == {}
+            assert restarted.state['canvas']['mcp']['contextWriteId'] == 'write-clear-2'
+    finally:
+        await restarted.close()

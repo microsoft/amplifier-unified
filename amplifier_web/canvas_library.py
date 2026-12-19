@@ -78,6 +78,28 @@ def remember(state, db):
 
     record = {key:copy.deepcopy(canvas[key]) for key in ('id','title','kind','path','workspacePath','url','sessionId','workspaceId','messageId','createdAt','view','events','sharedToolView','contentResource','presentationKey') if key in canvas}
     if 'mcp' in canvas:
+        if previous and previous.get('mcpState'):
+            try:
+                prev_mcp = resource(db, previous['mcpState']['$resource'])
+            except (KeyError, ValueError, OSError, TypeError):
+                prev_mcp = None
+            if isinstance(prev_mcp, dict):
+                if not canvas.get('_versionWrite'):
+                    # Preserve authoritative saved context across passive saves
+                    # (including reconnect / contract-review binding updates) so
+                    # a stale client or unbound holder can never clobber context.
+                    if 'context' in prev_mcp:
+                        canvas['mcp']['context'] = copy.deepcopy(prev_mcp['context'])
+                    for meta_key in ('contextUpdatedAt', 'contextWriteId'):
+                        if meta_key in prev_mcp:
+                            canvas['mcp'][meta_key] = prev_mcp[meta_key]
+                        else:
+                            canvas['mcp'].pop(meta_key, None)
+                elif not canvas['mcp'].get('context') and isinstance(prev_mcp.get('context'), dict) and prev_mcp['context']:
+                    canvas['mcp']['context'] = copy.deepcopy(prev_mcp['context'])
+                    for meta_key in ('contextUpdatedAt', 'contextWriteId'):
+                        if meta_key in prev_mcp:
+                            canvas['mcp'][meta_key] = prev_mcp[meta_key]
         from .resource_files import put
         record['mcpState'] = put(db, canvas['mcp'])
     if previous:
@@ -153,6 +175,8 @@ def load(state, db, identity, *, open_panel=True, version=None):
 def empty(state, *, open_panel=False):
     state['canvas'] = {'id':uuid.uuid4().hex,'open':open_panel,'placeholder':True,'events':[],
                        'sessionId':state.get('selectedSessionId'),'workspaceId':state.get('selectedWorkspaceId')}
+    if open_panel and isinstance(state.get('view'), dict):
+        state['view'].setdefault('canvasDraft', {})['library'] = True
 
 
 def open_gif(service, args, proof):
@@ -187,6 +211,50 @@ def open_gif(service, args, proof):
     return {'status': 'opened', 'id': row['id'], 'version': row['revision']}
 
 
+def sync_mcp_context(canvas, state, db):
+    """Reconcile a restored live MCP App canvas with its authoritative artifact mcpState."""
+    if (not isinstance(canvas, dict) or canvas.get('kind') != 'mcp-app'
+            or canvas.get('readOnlyVersion') or canvas.get('selectedVersion') is not None
+            or not isinstance(canvas.get('mcp'), dict)):
+        return False
+    row = next((r for r in state.get('canvasArtifacts', []) if r['id'] == canvas.get('id')), None)
+    mcp_state = row.get('mcpState') if row else None
+    if not mcp_state:
+        return False
+    try:
+        saved = resource(db, mcp_state['$resource'])
+    except (KeyError, ValueError, OSError, TypeError):
+        return False
+    if not isinstance(saved, dict):
+        return False
+    changed = False
+    saved_ctx = copy.deepcopy(saved.get('context', {}))
+    if canvas['mcp'].get('context') != saved_ctx:
+        canvas['mcp']['context'] = saved_ctx
+        changed = True
+    for meta_key in ('contextUpdatedAt', 'contextWriteId'):
+        if meta_key in saved:
+            if canvas['mcp'].get(meta_key) != saved[meta_key]:
+                canvas['mcp'][meta_key] = saved[meta_key]
+                changed = True
+        elif meta_key in canvas['mcp']:
+            canvas['mcp'].pop(meta_key, None)
+            changed = True
+    return changed
+
+
+def _collapse_empty_canvas(state):
+    empty(state, open_panel=False)
+    view = state.get('view')
+    if isinstance(view, dict):
+        view['canvasFocused'] = False
+        view['canvasControlsExpanded'] = False
+        view['settingsCanvas'] = False
+        draft = view.get('canvasDraft')
+        if isinstance(draft, dict):
+            draft.update(library=False, open=False, browser=False, overview=False)
+
+
 def command(state, db, action, args):
     from .errors import AppError
     remember(state,db)
@@ -195,15 +263,25 @@ def command(state, db, action, args):
         current = state.get('canvas', {})
         row = next((r for r in state.get('canvasArtifacts', []) if r['id'] == args['id'] and scope(state, r)), None)
         version = args.get('version') or (latest(row) if row else None)
+        open_live = bool(
+            args.get('liveIfLatest')
+            and args.get('presentation', 'canvas') == 'canvas'
+            and 'questionId' not in args
+            and row
+            and row.get('kind') == 'mcp-app'
+            and not row.get('app')
+            and version == latest(row)
+        )
+        load_version = None if open_live else args.get('version')
         if (row and ordinary_preview(current) and current.get('id') == row['id']
                 and current.get('runningVersion', current.get('revision', 1)) == version
                 and not current.get('_presentationDisposed')):
             # Pin/unpin intent can change without rerunning the same definition.
-            current.update(open=True, selectedVersion=args.get('version'),
-                           readOnlyVersion=args.get('version') is not None, previewRetained=False)
+            current.update(open=True, selectedVersion=load_version,
+                           readOnlyVersion=load_version is not None, previewRetained=False)
             presentation(state, row)['tabOpen'] = True
         else:
-            load(state,db,args['id'],version=args.get('version'))
+            load(state,db,args['id'],version=load_version)
     elif action=='canvas.reopen':
         current=state.get('canvas',{})
         if scope(state,current) and not current.get('placeholder'):
@@ -215,11 +293,15 @@ def command(state, db, action, args):
     elif action=='canvas.tabClose':
         row=next((r for r in state['canvasArtifacts'] if r['id']==args['id'] and scope(state,r)),None)
         if not row:raise AppError('Canvas tab is unavailable.')
-        presentation(state, row)['tabOpen']=False
+        tab_state=presentation(state, row)
+        was_open=bool(tab_state.get('tabOpen'))
+        tab_state['tabOpen']=False
+        remaining=[r for r in state['canvasArtifacts'] if scope(state,r) and presentation(state, r).get('tabOpen')]
         if state['canvas'].get('id')==row['id']:
-            remaining=[r for r in state['canvasArtifacts'] if scope(state,r) and presentation(state, r).get('tabOpen')]
             if remaining:load(state,db,remaining[-1]['id'])
-            else:empty(state,open_panel=True)
+            else:_collapse_empty_canvas(state)
+        elif was_open and not remaining and state.get('canvas',{}).get('placeholder'):
+            _collapse_empty_canvas(state)
 
 
 def restore(state,db,*,open_panel=False):

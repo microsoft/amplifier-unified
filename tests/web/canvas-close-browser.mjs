@@ -212,11 +212,12 @@ try{
   await use(dismiss);await expect(panel).toBeHidden();
   assert.equal((await state()).view.canvasFocused,false);
   await toggle.click();await expect(panel).toBeVisible();await preserved();
-  // Last tab close leaves saved material discoverable in the still-open panel.
+  // Closing the last open tab collapses the Canvas pane; saved material remains recoverable when reopened.
   if(layout==='tabs')await closeTab('Alpha report').scrollIntoViewIfNeeded();await use(closeTab('Alpha report'));
   await closeTab('Beta report').scrollIntoViewIfNeeded();await use(closeTab('Beta report'));
-  await expect(panel).toBeVisible();await expect(panel.locator('.a-canvas-document-tabs [role=tab]')).toHaveCount(0);
-  await preserved();await reopen('Alpha report');
+  await expect(panel).toBeHidden();await expect(toggle).toBeFocused();
+  assert.equal((await state()).canvas.open,false);
+  await preserved();await toggle.click();await expect(panel).toBeVisible();await reopen('Alpha report');
   await capture('reopened-'+width);
   const accepted=await Promise.all(receipts);
   assert.ok(accepted.some(row=>row.command.action==='canvas.tabClose')&&accepted.some(row=>row.command.action==='canvas.visibility'));

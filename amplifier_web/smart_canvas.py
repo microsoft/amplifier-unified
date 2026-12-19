@@ -335,7 +335,7 @@ class SmartCanvas:
             return {'canvasId':canvas['id'],'resourceUri':uri,'revision':canvas.get('revision',1),
                     'reference':reference(canvas),'activated':activate}
 
-    def context(self, args):
+    def context(self, args, *, write_id=None):
         canvas, binding = self.binding(args['canvasId'], args.get('expectedRevision'))
         if binding.get('author') != 'agent' and not self.service.smart_tools:
             raise api.AppError('Smart Tools service is unavailable.')
@@ -344,6 +344,10 @@ class SmartCanvas:
             raise api.AppError('App view context must be 16 KB or smaller.')
         canvas['mcp']['context'] = copy.deepcopy(context)
         canvas['mcp']['contextUpdatedAt'] = time.time()
+        if write_id:
+            canvas['mcp']['contextWriteId'] = write_id
+        else:
+            canvas['mcp'].pop('contextWriteId', None)
         # Persist updated mcpState immediately so context survives restarts
         # without requiring an intervening canvas.close().
         from .resource_files import put
@@ -351,4 +355,19 @@ class SmartCanvas:
                     if r['id'] == canvas['id']), None)
         if row is not None:
             row['mcpState'] = put(self.service.db, canvas['mcp'])
+        for cid, holder in [(None, self.service._state), *self.service.clients.records.items()]:
+            other = holder.get('canvas')
+            if (other is not canvas and isinstance(other, dict)
+                    and other.get('id') == canvas['id']
+                    and not other.get('readOnlyVersion')
+                    and other.get('selectedVersion') is None
+                    and isinstance(other.get('mcp'), dict)):
+                other['mcp']['context'] = copy.deepcopy(context)
+                other['mcp']['contextUpdatedAt'] = canvas['mcp']['contextUpdatedAt']
+                if write_id:
+                    other['mcp']['contextWriteId'] = write_id
+                else:
+                    other['mcp'].pop('contextWriteId', None)
+                if cid is not None:
+                    self.service.clients.dirty.add(cid)
         self.service._publish_changes(globals={'canvas', 'canvasArtifacts'})
