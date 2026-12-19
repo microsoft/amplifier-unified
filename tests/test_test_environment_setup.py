@@ -662,7 +662,11 @@ async def test_sandbox_setup_reuses_available_image_without_changing_defaults(sa
     assert value['operation']['state'] == 'completed' and value['inspection']['guestReady'] is False
     assert len(calls) == 1 and calls[0][1]['engine_reference']['sandboxEnginePrefix'] == '/original/runtime/sandbox'
     assert setup.read_json(sandbox_app.data_dir / 'test-environments.json') == original
-    assert value['selectedBackend'] == 'incus' and value['selected'] is None
+    # 1-click setup auto-selects the prepared image as a coexisting Sandbox without touching the Incus primary.
+    assert value['selectedBackend'] == 'incus'
+    assert value['selected']['baselineId'] == 'ubuntu' and value['selected']['baselineRevision'] == 2
+    coexisting = setup.read_json(sandbox_app.data_dir / 'sandbox-environment.json')
+    assert coexisting['enabled'] is True and coexisting['backend'] == 'sandbox'
     sandbox_app.smart_tools.install.assert_not_called()
 
 
@@ -688,7 +692,11 @@ async def test_sandbox_setup_records_source_and_engine_before_import_then_refres
     assert calls == ['setup-check', 'setup-prepare', 'setup-check']
     assert current['inspection']['prepared'] == source_inspection(sandbox_app)['source']
     assert current['inspection']['choices'][0]['available'] and current['operation']['state'] == 'completed'
-    assert current['selected'] is None and not (sandbox_app.data_dir / 'test-environments.json').exists()
+    # 1-click setup automatically selects and saves the prepared Ubuntu baseline.
+    assert current['selected']['baselineId'] == 'ubuntu' and current['selected']['baselineRevision'] == 2
+    saved = setup.read_json(sandbox_app.data_dir / 'test-environments.json')
+    assert saved['enabled'] is True and saved['backend'] == 'sandbox'
+    assert saved['sandbox']['baselineId'] == 'ubuntu' and saved['sandbox']['baselineRevision'] == 2
     duplicate = await setup.sandbox_dispatch(sandbox_app, 'testing.sandbox.setup', {
         'requestId': 'setup', 'expectedRevision': before['revision']}, None)
     assert duplicate['duplicate'] and len(calls) == 3
@@ -879,7 +887,10 @@ async def test_sandbox_initial_check_cancellation_resumes_same_request_before_fi
     assert current['operation']['id'] == record['id']
     assert current['operation']['state'] == 'completed'
     assert calls == ['setup-check', 'setup-check', 'setup-prepare', 'setup-check']
-    assert not (sandbox_app.data_dir / 'test-environments.json').exists()
+    # Resumed 1-click setup auto-selects the prepared baseline when prior configuration is unchanged.
+    saved = setup.read_json(sandbox_app.data_dir / 'test-environments.json')
+    assert saved['enabled'] is True and saved['backend'] == 'sandbox'
+    assert saved['sandbox']['baselineId'] == 'ubuntu' and saved['sandbox']['baselineRevision'] == 2
 
 
 async def test_sandbox_absent_before_worker_dispatch_finishes_same_operation_with_private_witness(sandbox_app, monkeypatch):
@@ -932,4 +943,182 @@ async def test_sandbox_absent_before_worker_dispatch_finishes_same_operation_wit
     assert {call['operation_id'] for call in sources} == {'amplifier-setup-' + original['id']}
     assert current['inspection']['prepared']['baselineId'] == 'ubuntu'
     assert 'stateIdentity' not in json.dumps(current) and 'sourceStateIdentity' not in json.dumps(current)
+    # Resumed 1-click setup auto-selects the verified baseline when no opt-out or concurrent change occurred.
+    saved = setup.read_json(sandbox_app.data_dir / 'test-environments.json')
+    assert saved['enabled'] is True and saved['backend'] == 'sandbox'
+    assert saved['sandbox']['baselineId'] == 'ubuntu' and saved['sandbox']['baselineRevision'] == 2
+
+
+async def test_sandbox_setup_respects_explicit_opt_out_and_auto_select_false(sandbox_app, monkeypatch):
+    from amplifier_web import sandbox_environments as sandbox
+    monkeypatch.setattr(sandbox, 'engine_prefix', lambda home: None)
+    inspection = sandbox_setup_inspection(sandbox_app)
+    monkeypatch.setattr(sandbox, 'check_setup', lambda folder, **kwargs: inspection)
+
+    # Explicit primary Sandbox opt-out (enabled: False) is never overwritten.
+    primary_opt_out = {'enabled': False, 'backend': 'sandbox'}
+    setup.write_json(sandbox_app.data_dir / 'test-environments.json', primary_opt_out)
+    _, res = await sandbox_run(sandbox_app, 'setup')
+    assert res['operation']['state'] == 'completed'
+    assert res['selected'] is None
+    assert setup.read_json(sandbox_app.data_dir / 'test-environments.json') == primary_opt_out
+    assert not (sandbox_app.data_dir / 'sandbox-environment.json').exists()
+
+    # Explicit sibling Sandbox opt-out alongside Docker primary is never overwritten.
+    docker_primary = {'enabled': True, 'backend': 'docker'}
+    sibling_opt_out = {'enabled': False, 'backend': 'sandbox'}
+    setup.write_json(sandbox_app.data_dir / 'test-environments.json', docker_primary)
+    setup.write_json(sandbox_app.data_dir / 'sandbox-environment.json', sibling_opt_out)
+    before = setup.sandbox_snapshot(sandbox_app)
+    await setup.sandbox_dispatch(sandbox_app, 'testing.sandbox.setup',
+        {'requestId': 'setup-sibling-opt-out', 'expectedRevision': before['revision']}, None)
+    await asyncio.gather(*list(sandbox_app._test_setup_tasks.values()))
+    after = setup.sandbox_snapshot(sandbox_app)
+    assert after['operation']['state'] == 'completed' and after['selected'] is None
+    assert setup.read_json(sandbox_app.data_dir / 'test-environments.json') == docker_primary
+    assert setup.read_json(sandbox_app.data_dir / 'sandbox-environment.json') == sibling_opt_out
+
+    # Explicit autoSelect=False skips persisting config while still completing setup.
+    (sandbox_app.data_dir / 'test-environments.json').unlink()
+    (sandbox_app.data_dir / 'sandbox-environment.json').unlink()
+    before_false = setup.sandbox_snapshot(sandbox_app)
+    await setup.sandbox_dispatch(sandbox_app, 'testing.sandbox.setup',
+        {'requestId': 'setup-no-autoselect', 'expectedRevision': before_false['revision'], 'autoSelect': False}, None)
+    await asyncio.gather(*list(sandbox_app._test_setup_tasks.values()))
+    after_false = setup.sandbox_snapshot(sandbox_app)
+    assert after_false['operation']['state'] == 'completed' and after_false['selected'] is None
     assert not (sandbox_app.data_dir / 'test-environments.json').exists()
+    assert not (sandbox_app.data_dir / 'sandbox-environment.json').exists()
+
+
+async def test_sandbox_setup_preserves_existing_sandbox_and_never_replays_failed_save(sandbox_app, monkeypatch):
+    from amplifier_web import sandbox_environments as sandbox
+    monkeypatch.setattr(sandbox, 'engine_prefix', lambda home: None)
+    inspection = sandbox_setup_inspection(sandbox_app)
+    monkeypatch.setattr(sandbox, 'check_setup', lambda folder, **kwargs: inspection)
+
+    # An already-selected Sandbox configuration is preserved rather than overwritten.
+    existing = {
+        'enabled': True, 'backend': 'sandbox',
+        'sandboxPackage': {'name': 'sandbox-computer', 'apiVersion': '0.21'},
+        'sandbox': {'stateRoot': inspection['stateRoot'], 'baselineId': 'custom', 'baselineRevision': 1,
+                    'name': 'Custom', 'location': 'This computer', 'retention': 'persistent',
+                    'network': 'none', 'profile': 'automation'},
+    }
+    setup.write_json(sandbox_app.data_dir / 'test-environments.json', existing)
+    _, current = await sandbox_run(sandbox_app, 'setup')
+    assert current['operation']['state'] == 'completed'
+    assert setup.read_json(sandbox_app.data_dir / 'test-environments.json') == existing
+
+    # A failure while persisting config in phase='saving' stays outcome_unknown and is not replayed.
+    (sandbox_app.data_dir / 'test-environments.json').unlink()
+    real_write = setup.write_json
+    def fail_config_save(path, value):
+        if setup.Path(path).name == 'test-environments.json':
+            raise OSError('Simulated config save failure')
+        return real_write(path, value)
+    monkeypatch.setattr(setup, 'write_json', fail_config_save)
+    before = setup.sandbox_snapshot(sandbox_app)
+    args = {'requestId': 'save-failed', 'expectedRevision': before['revision']}
+    await setup.sandbox_dispatch(sandbox_app, 'testing.sandbox.setup', args, None)
+    await asyncio.gather(*list(sandbox_app._test_setup_tasks.values()))
+    failed = setup.sandbox_snapshot(sandbox_app)
+    assert failed['operation']['state'] == 'outcome_unknown'
+    assert failed['operation']['phase'] == 'saving'
+    assert failed['operation']['canContinue'] is False
+    monkeypatch.setattr(sandbox, 'check_setup', lambda *a, **k: pytest.fail('Failed save must not replay'))
+    duplicate = await setup.sandbox_dispatch(sandbox_app, 'testing.sandbox.setup', args, None)
+    assert duplicate['duplicate'] is True and duplicate['result']['operation']['state'] == 'outcome_unknown'
+
+
+async def test_sandbox_setup_stays_check_only_on_windows(sandbox_app, monkeypatch):
+    from amplifier_web import sandbox_environments as sandbox
+    monkeypatch.setattr(sandbox, 'engine_prefix', lambda home: None)
+    folder = sandbox_app.data_dir / 'windows-sandbox'
+    folder.mkdir(mode=0o700, exist_ok=True)
+    win_inspection = {
+        'ok': True, 'stateRoot': str(folder), 'guestReady': False, 'engines': [],
+        'reason': 'Windows desktop capability checked. Choose it explicitly to enable.',
+        'stateIdentity': {'rootDevice': 1, 'rootInode': 2, 'registryDevice': 1, 'registryInode': 3},
+        'choices': [{
+            'id': 'windows-desktop', 'label': 'Windows desktop', 'token': 'c' * 64,
+            'available': True, 'reasons': [],
+            'settings': {'kind': 'windows-desktop', 'memoryMb': 4096, 'retention': 'destroy',
+                         'network': 'none', 'profile': 'installer', 'name': 'Windows desktop',
+                         'location': 'This computer'},
+        }],
+    }
+    monkeypatch.setattr(sandbox, 'check_setup', lambda state_root, **kwargs: win_inspection)
+
+    # On Windows (sys.platform == 'win32'), testing.sandbox.setup is strictly check-only and never auto-selects.
+    monkeypatch.setattr(setup.sys, 'platform', 'win32')
+    _, current = await sandbox_run(sandbox_app, 'setup')
+    assert current['operation']['state'] == 'completed'
+    assert current['operation']['detail'] == win_inspection['reason']
+    assert current['selected'] is None
+    assert not (sandbox_app.data_dir / 'test-environments.json').exists()
+    assert not (sandbox_app.data_dir / 'sandbox-environment.json').exists()
+
+    # Even if an available non-desktop choice is present, sys.platform == 'win32' stays check-only.
+    ubuntu_inspection = sandbox_setup_inspection(sandbox_app)
+    monkeypatch.setattr(sandbox, 'check_setup', lambda state_root, **kwargs: ubuntu_inspection)
+    before_win = setup.sandbox_snapshot(sandbox_app)
+    await setup.sandbox_dispatch(sandbox_app, 'testing.sandbox.setup',
+        {'requestId': 'setup-win-platform-guard', 'expectedRevision': before_win['revision']}, None)
+    await asyncio.gather(*list(sandbox_app._test_setup_tasks.values()))
+    after_win = setup.sandbox_snapshot(sandbox_app)
+    assert after_win['operation']['state'] == 'completed'
+    assert after_win['operation']['detail'] == ubuntu_inspection['reason']
+    assert after_win['selected'] is None
+    assert not (sandbox_app.data_dir / 'test-environments.json').exists()
+    assert not (sandbox_app.data_dir / 'sandbox-environment.json').exists()
+
+    # Defense in depth: even with a non-Windows platform string, a windows-desktop choice is never auto-selected.
+    monkeypatch.setattr(sandbox, 'check_setup', lambda state_root, **kwargs: win_inspection)
+    monkeypatch.setattr(setup.sys, 'platform', 'linux')
+    before = setup.sandbox_snapshot(sandbox_app)
+    await setup.sandbox_dispatch(sandbox_app, 'testing.sandbox.setup',
+        {'requestId': 'setup-win-choice', 'expectedRevision': before['revision']}, None)
+    await asyncio.gather(*list(sandbox_app._test_setup_tasks.values()))
+    after = setup.sandbox_snapshot(sandbox_app)
+    assert after['operation']['state'] == 'completed'
+    assert after['operation']['detail'] == win_inspection['reason']
+    assert after['selected'] is None
+    assert not (sandbox_app.data_dir / 'test-environments.json').exists()
+    assert not (sandbox_app.data_dir / 'sandbox-environment.json').exists()
+
+
+async def test_sandbox_disabled_primary_config_preserves_custom_state_root(sandbox_app, monkeypatch):
+    from amplifier_web import sandbox_environments as sandbox
+    monkeypatch.setattr(sandbox, 'engine_prefix', lambda home: None)
+    custom_root = sandbox_app.data_dir / 'custom-sandbox-root'
+    custom_root.mkdir(mode=0o700, exist_ok=True)
+    disabled_primary = {
+        'enabled': False, 'backend': 'sandbox',
+        'sandbox': {'stateRoot': str(custom_root), 'baselineId': 'ubuntu', 'baselineRevision': 1},
+    }
+    setup.write_json(sandbox_app.data_dir / 'test-environments.json', disabled_primary)
+
+    snap = setup.sandbox_snapshot(sandbox_app)
+    # Disabled primary Sandbox config must NOT report as selected, yet preserves its custom stateRoot default.
+    assert snap['selected'] is None
+    assert snap['stateRoot'] == str(custom_root)
+
+    seen_roots = []
+    inspection = {**sandbox_setup_inspection(sandbox_app), 'stateRoot': str(custom_root)}
+    def check(folder, **kwargs):
+        seen_roots.append(folder)
+        return inspection
+    monkeypatch.setattr(sandbox, 'check_setup', check)
+
+    _, checked = await sandbox_run(sandbox_app, 'check')
+    assert checked['operation']['state'] == 'completed'
+    assert seen_roots == [str(custom_root)]
+    assert checked['selected'] is None
+
+    _, after_setup = await sandbox_run(sandbox_app, 'setup')
+    assert after_setup['operation']['state'] == 'completed'
+    assert seen_roots == [str(custom_root), str(custom_root)]
+    assert after_setup['selected'] is None
+    assert setup.read_json(sandbox_app.data_dir / 'test-environments.json') == disabled_primary
+    assert not (sandbox_app.data_dir / 'sandbox-environment.json').exists()

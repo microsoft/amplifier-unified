@@ -131,6 +131,8 @@ def update_sources(app):
                  'status': 'not_checked' if eligible else 'pinned' if policy else 'local',
                  'usage': 'configured', 'usageEvidence': ['Docker Compose tests'],
                  'detail': 'Ordinary package updates apply to future work. Existing environments retain their original installation.'}]
+    if raw.get('backend', 'docker') != 'incus':
+        return []
     return [{'id': 'managed-runner:dtu', 'installationId': item['id'], 'kind': 'smart tool',
              'runnerKind': KIND, 'label': 'Managed test runner core', 'updateTier': 'other',
              'url': REPOSITORY, 'ref': policy.get('ref', '') if policy else '',

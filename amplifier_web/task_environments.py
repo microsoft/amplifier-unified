@@ -86,7 +86,7 @@ def configuration(app):
         return None, 'unavailable', f"The saved test machine settings need attention. Open {resolve_breadcrumb('testing')}."
     if remote:
         return remote, 'ready', 'Checks run on a connected Linux test machine. This computer does not need Docker or a local test environment.'
-    return None, status, f"Test environments have not been enabled. Connect a test machine in {resolve_breadcrumb('testing')}, or set up local testing on Linux."
+    return None, status, f"Isolated environments have not been enabled yet. Set up Sandbox or an environment in {resolve_breadcrumb('testing')}."
 
 
 SANDBOX_CONFIG_FILE = 'sandbox-environment.json'
@@ -153,7 +153,7 @@ def local_configuration(app):
     """Operator-owned opt-in, never a request-provided executable or profile."""
     target = app.data_dir / 'test-environments.json'
     if not target.exists():
-        return None, 'disabled', 'Test environments have not been enabled. A managed Linux test host needs setup.'
+        return None, 'disabled', 'Isolated environments have not been enabled on this computer.'
     if not SUPPORTED_HOST and sys.platform != 'darwin' and os.name != 'nt':
         return None, 'unavailable', 'This version needs a managed Linux test host. Local setup is not available on this platform.'
     try:

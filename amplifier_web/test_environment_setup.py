@@ -87,7 +87,7 @@ def sandbox_definitions(schema, string):
     return {
         'testing.sandbox.read': ('Read included Sandbox software, saved selection and the last explicit availability check. Does not import or initialize Sandbox, probe an engine or create a guest.', schema()),
         'testing.sandbox.check': ('Explicitly check included Sandbox engines and existing prepared starting images. May initialize or upgrade Sandbox’s own local records. No package installation, image download, guest creation or model call. An optional existing private folder overrides the library’s default location.', schema({**request, 'stateRoot': string(4096)}, list(request))),
-        'testing.sandbox.setup': ('Set up Sandbox using an available prepared image, or download and verify its fixed Ubuntu starting image on a supported Mac or Linux computer. No guest, model, host permission change or default selection. Windows only checks its desktop capability. Keep requestId unchanged to inspect an interrupted import without repeating it.', schema({**request, 'stateRoot': string(4096)}, list(request))),
+        'testing.sandbox.setup': ('Set up Sandbox using an available prepared image, or download and verify its fixed Ubuntu starting image on a supported Mac or Linux computer, and select it for future work unless Sandbox is disabled or autoSelect is false. Existing container or Incus defaults remain unchanged; no guest, model or host permission change. Windows only checks its desktop capability. Keep requestId unchanged to inspect an interrupted import without repeating it.', schema({**request, 'stateRoot': string(4096), 'autoSelect': {'type': 'boolean'}}, list(request))),
         'testing.sandbox.select': ('Use an exact prepared Sandbox image for future task environments after checking its current identity and prerequisites. Existing environments retain their original connections; no guest is created.', schema({**request, 'inspectionId': string(64), 'candidateId': string(200)}, [*request, 'inspectionId', 'candidateId'])),
     }
 
@@ -112,11 +112,12 @@ def sandbox_snapshot(app, operation_id=None):
         if operation['state'] in ACTIVE and not unfinished(app, record['id']):
             operation.update(state='outcome_unknown', detail='Setup did not retain a confirmed result. Nothing was replayed.')
         operation['canContinue'] = (record.get('intent', {}).get('action') == 'testing.sandbox.setup'
-                                    and operation['state'] == 'outcome_unknown')
+                                    and operation['state'] == 'outcome_unknown'
+                                    and record.get('phase') != 'saving')
         if operation['canContinue']:
-            operation['request'] = {key: record['intent'][key] for key in ('requestId', 'expectedRevision', 'stateRoot')
+            operation['request'] = {key: record['intent'][key] for key in ('requestId', 'expectedRevision', 'stateRoot', 'autoSelect')
                                     if key in record['intent']}
-    if config and config.get('backend') == 'sandbox':
+    if config and config.get('backend') == 'sandbox' and config.get('enabled') is True:
         selected = config.get('sandbox')
     elif coexisting_sandbox and coexisting_sandbox.get('backend') == 'sandbox' and coexisting_sandbox.get('enabled') is True:
         selected = coexisting_sandbox.get('sandbox')
@@ -124,6 +125,7 @@ def sandbox_snapshot(app, operation_id=None):
         selected = None
     return {'supported': True, 'package': package, 'revision': revision,
             'selected': selected, 'selectedBackend': config.get('backend', 'docker') if config else ('sandbox' if selected else None),
+            'stateRoot': _configured_sandbox_state_root(config, coexisting_sandbox),
             'operation': operation,
             'inspection': record.get('inspection') if record and record['state'] == 'completed' else None,
             'reason': ('Sandbox software is included. Set up prepares Ubuntu on a supported Mac or Linux computer, or checks the Windows desktop capability. No guest starts until you request one.'
@@ -142,6 +144,8 @@ async def sandbox_dispatch(app, action, args, authority):
             app.configuration_authority.check(authority)
             if not current['supported'] or not current['package']['compatible']:
                 raise ValueError(current['reason'])
+            if 'autoSelect' in args and not isinstance(args['autoSelect'], bool):
+                raise ValueError('autoSelect must be a boolean.')
             folder = root(app)
             identity = hashlib.sha256(('sandbox-settings:' + args['requestId']).encode()).hexdigest()[:32]
             path = folder / (identity + '.json')
@@ -152,7 +156,8 @@ async def sandbox_dispatch(app, action, args, authority):
                 if existing['intent'] != intent:
                     raise ValueError('This setup request already belongs to different choices.')
                 recovering = (action == 'testing.sandbox.setup' and not unfinished(app, identity)
-                              and existing['state'] in {*ACTIVE, 'outcome_unknown'})
+                              and existing['state'] in {*ACTIVE, 'outcome_unknown'}
+                              and existing.get('phase') != 'saving')
                 if not recovering:
                     return {'accepted': True, 'duplicate': True, 'result': sandbox_snapshot(app, identity)}
             if not recovering and args['expectedRevision'] != current['revision']:
@@ -189,7 +194,7 @@ async def sandbox_dispatch(app, action, args, authority):
                               'priorConfiguration': read_json(Path(app.data_dir) / 'test-environments.json'),
                               'priorSandboxConfiguration': read_json(Path(app.data_dir) / 'sandbox-environment.json'),
                               'stateRoot': (current['inspection']['stateRoot'] if selected else
-                                            args.get('stateRoot') or (current['selected'] or {}).get('stateRoot'))}
+                                            args.get('stateRoot') or current.get('stateRoot'))}
                     if action == 'testing.sandbox.setup':
                         record.update(sourceOperationId='amplifier-setup-' + identity,
                                       sandboxEnginePrefix=sandbox.engine_prefix(app.data_dir))
@@ -207,9 +212,89 @@ async def sandbox_dispatch(app, action, args, authority):
         raise AppError(str(exc), 409) from None
 
 
+def _configured_sandbox_state_root(primary, sibling):
+    for enabled_only in (True, False):
+        for candidate in (primary, sibling):
+            if (isinstance(candidate, dict) and candidate.get('backend') == 'sandbox'
+                    and (not enabled_only or candidate.get('enabled') is True)):
+                sandbox_cfg = candidate.get('sandbox')
+                if isinstance(sandbox_cfg, dict) and sandbox_cfg.get('stateRoot'):
+                    return sandbox_cfg['stateRoot']
+    return None
+
+
+def _build_sandbox_config(inspection, choice):
+    from .sandbox_environment_worker import included_contract
+    settings = ({**choice['settings'], 'stateRoot': inspection['stateRoot']}
+                if choice.get('settings', {}).get('kind') == 'windows-desktop' else
+                {'stateRoot': inspection['stateRoot'], 'baselineId': choice['baselineId'],
+                 'baselineRevision': choice['baselineRevision'], 'name': choice['label'][:120],
+                 'location': 'This computer', 'retention': 'persistent', 'network': 'none', 'profile': 'automation'})
+    return {'enabled': True, 'backend': 'sandbox', 'sandboxPackage': included_contract(), 'sandbox': settings}
+
+
+def _sandbox_opted_out(primary, sibling):
+    return ((isinstance(primary, dict) and primary.get('backend') == 'sandbox' and primary.get('enabled') is False)
+            or (isinstance(sibling, dict) and sibling.get('enabled') is False))
+
+
+def _sandbox_already_selected(primary, sibling):
+    return ((isinstance(primary, dict) and primary.get('backend') == 'sandbox' and primary.get('enabled') is True)
+            or (isinstance(sibling, dict) and sibling.get('backend') == 'sandbox' and sibling.get('enabled') is True))
+
+
+def _pick_setup_choice(inspection):
+    choices = [item for item in inspection.get('choices', ())
+               if isinstance(item, dict) and item.get('available')
+               and item.get('id') != 'windows-desktop'
+               and item.get('settings', {}).get('kind') != 'windows-desktop']
+    if not choices:
+        return None
+    prepared = inspection.get('prepared')
+    if isinstance(prepared, dict) and prepared.get('baselineId') is not None and prepared.get('baselineRevision') is not None:
+        match = next((item for item in choices
+                      if item.get('baselineId') == prepared.get('baselineId')
+                      and item.get('baselineRevision') == prepared.get('baselineRevision')), None)
+        if match is not None:
+            return match
+    return choices[0]
+
+
+def _persist_sandbox_selection(app, path, record, config, current_primary, *, preserve_any_primary=False):
+    record['candidateConfiguration'] = config
+    record['phase'] = 'saving'
+    write_json(path, record)
+    coexist = (isinstance(current_primary, dict)
+               and current_primary.get('backend', 'docker') != 'sandbox'
+               and (preserve_any_primary or current_primary.get('enabled') is True))
+    target_file = 'sandbox-environment.json' if coexist else 'test-environments.json'
+    write_json(Path(app.data_dir) / target_file, config)
+
+
+def _maybe_auto_select_sandbox(app, path, record, inspection, sandbox):
+    if os.name == 'nt' or sys.platform == 'win32':
+        return None
+    choice = _pick_setup_choice(inspection)
+    if choice is None:
+        return None
+    current_primary = read_json(Path(app.data_dir) / 'test-environments.json')
+    current_sibling = read_json(Path(app.data_dir) / 'sandbox-environment.json')
+    unchanged = (current_primary == record.get('priorConfiguration')
+                 and current_sibling == record.get('priorSandboxConfiguration'))
+    if (not unchanged or _sandbox_opted_out(current_primary, current_sibling)
+            or _sandbox_already_selected(current_primary, current_sibling)):
+        return None
+    config = _build_sandbox_config(inspection, choice)
+    try:
+        sandbox.validate_configuration(app, config)
+    except (OSError, ValueError):
+        return None
+    _persist_sandbox_selection(app, path, record, config, current_primary, preserve_any_primary=True)
+    return choice
+
+
 async def _run_sandbox_settings(app, record, lock, authority, *, recovering=False):
     from . import sandbox_environments as sandbox
-    from .sandbox_environment_worker import included_contract
     path = root(app) / (record['id'] + '.json')
     try:
         async with app.lock:
@@ -266,34 +351,27 @@ async def _run_sandbox_settings(app, record, lock, authority, *, recovering=Fals
             app.configuration_authority.check(authority)
             record['inspection'] = inspection
             selected = record.get('selection')
+            auto_selected = None
             if selected:
                 current = next((item for item in inspection['choices'] if item['id'] == selected['id']), None)
                 if not current or not current['available'] or current['token'] != selected['token']:
                     subject = 'Windows desktop' if selected['id'] == 'windows-desktop' else 'starting image'
                     raise ValueError(f'The {subject} or its prerequisites changed. Check availability and choose again.')
-                settings = ({**current['settings'], 'stateRoot': inspection['stateRoot']}
-                            if current.get('settings', {}).get('kind') == 'windows-desktop' else
-                            {'stateRoot': inspection['stateRoot'], 'baselineId': current['baselineId'],
-                                      'baselineRevision': current['baselineRevision'], 'name': current['label'][:120],
-                                      'location': 'This computer', 'retention': 'persistent', 'network': 'none', 'profile': 'automation'})
-                config = {'enabled': True, 'backend': 'sandbox', 'sandboxPackage': included_contract(), 'sandbox': settings}
+                config = _build_sandbox_config(inspection, current)
                 sandbox.validate_configuration(app, config)
                 current_primary = read_json(Path(app.data_dir) / 'test-environments.json')
                 current_sibling = read_json(Path(app.data_dir) / 'sandbox-environment.json')
                 if (current_primary != record['priorConfiguration']
                         or current_sibling != record.get('priorSandboxConfiguration')):
                     raise ValueError('Another environment was selected. Its settings were kept.')
-                record['candidateConfiguration'] = config
-                record['phase'] = 'saving'
-                write_json(path, record)
-                coexist = (isinstance(current_primary, dict)
-                           and current_primary.get('enabled') is True
-                           and current_primary.get('backend', 'docker') != 'sandbox')
-                target_file = 'sandbox-environment.json' if coexist else 'test-environments.json'
-                write_json(Path(app.data_dir) / target_file, config)
+                _persist_sandbox_selection(app, path, record, config, current_primary)
+            elif preparing and os.name != 'nt' and sys.platform != 'win32' and record['intent'].get('autoSelect', True) is not False:
+                auto_selected = _maybe_auto_select_sandbox(app, path, record, inspection, sandbox)
             if selected:
                 subject = 'Windows desktop' if selected['id'] == 'windows-desktop' else 'Starting image'
                 detail = f'{subject} selected for future work. Existing environments keep their original connections. No guest was started.'
+            elif auto_selected:
+                detail = 'Starting image prepared and selected for future work. Existing environments keep their original connections. No guest was started.'
             else:
                 detail = inspection['reason']
             record.update(state='completed', detail=detail)

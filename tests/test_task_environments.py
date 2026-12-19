@@ -58,9 +58,18 @@ async def act(app, action, row, request, **extra):
 
 
 async def test_disabled_read_is_passive_and_does_not_hydrate(app, monkeypatch):
+    from amplifier_web.settings_navigation import resolve_breadcrumb
     monkeypatch.setattr(app.directory, 'cold_display', lambda *a, **k: pytest.fail('cold history hydration'), raising=False)
     result = (await app.dispatch('workspace.environments.read', scope(app)))['result']
     assert result['capability']['status'] == 'disabled' and not result['items']
+    reason = result['capability']['reason']
+    assert 'not been enabled' in reason
+    assert resolve_breadcrumb('testing') in reason
+    assert 'Connect a test machine' not in reason
+    assert 'local testing on Linux' not in reason
+    _, local_status, local_reason = owner.local_configuration(app)
+    assert local_status == 'disabled' and 'not been enabled' in local_reason
+    assert 'managed Linux test host' not in local_reason
     with pytest.raises(AppError, match='not been enabled'):
         await start(app)
     assert app.operations.requests.list(scope(app)['sessionId']) == []
