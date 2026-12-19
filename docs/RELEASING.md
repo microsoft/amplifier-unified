@@ -71,10 +71,20 @@ application releases that reuse compatible public runtimes.
    checks**, then mark ready, get approval, and merge (or enable auto-merge via
    `gh pr merge --auto --squash` once approved so GitHub merges automatically
    when `Fast release checks` finishes).
-4. Watch the three automatic workflows complete:
+4. Watch the three automatic workflows complete (and verify `channels.json`) in
+   one durable command instead of manual polling loops:
+
+   ```sh
+   python scripts/watch_release.py release X.Y.Z
+   ```
+
+   This tracks all three post-merge workflows (emitting JSON only on state
+   transitions) and confirms `release-channels/channels.json` reflects `vX.Y.Z`:
    - **Publish application release** (`release.yml`) — tags and uploads immutable assets.
    - **Release smoke and nightly verification** (`post-release.yml`) — verifies installed packages.
    - **Deliver application release** (`release-delivery.yml`) — composes and smoke-tests all six platforms, then promotes **Experimental**, **Preview**, and **Recommended** on `release-channels/channels.json`.
+
+   (`watch_release.py` also supports `pr <PR_NUMBER>` and `run <RUN_ID>`.)
 
    A release is complete only when **Deliver application release** succeeds and
    writes its `delivery-completion.json` receipt.
