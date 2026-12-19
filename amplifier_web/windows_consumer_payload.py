@@ -81,13 +81,17 @@ def prefix(root):
     return Path(root) / "host/python"
 
 
-def runtime(root, value=None):
-    from .consumer_runtime import load_runtime
+def runtime(root, value=None, *, verify_files=True):
+    from .consumer_bundles import _regular
+    from .consumer_runtime import _load_runtime_for_worker, load_runtime
     value = read(root, value)
-    selected = load_runtime(Path(root) / "host", expected_sha256=value["delivery"]["manifestSha256"])
+    load = load_runtime if verify_files else _load_runtime_for_worker
+    selected = load(Path(root) / "host", expected_sha256=value["delivery"]["manifestSha256"])
     if (selected.manifest["target"] != value["delivery"]["target"] or selected.manifest["version"] != value["version"]
             or selected.manifest["source"] != value["revision"]):
         raise ValueError("The packaged host differs from its native setup selection.")
+    if not verify_files:
+        _regular(selected.python)
     return selected
 
 
@@ -244,7 +248,7 @@ def _observe_active(active):
     _regular(pythonw)
 
 
-async def observe_installed(root):
+async def observe_installed(root, *, verify_files=False):
     """Native-client observation from the qualified stable command, read only."""
     from . import windows_service, application_generations as generations
     from .installation_health import status
@@ -258,7 +262,10 @@ async def observe_installed(root):
     if active is not None:
         if active["bootstrap"] != value["installation"]:
             raise ValueError("This active app belongs to another native installation.")
-        _observe_active(active)
+        if verify_files:
+            generations.verify_candidate(active)
+        else:
+            _observe_active(active)
     # Read current state; explicit Start/Restart owns the readiness wait.
     health = await status(home, wait=0)
     registered = spec is not None
@@ -277,7 +284,7 @@ async def start_installed(root):
     """Keep native setup/service ownership when a companion resumes setup."""
     from .windows_consumer import launch
     await launch(root, open_browser=False)
-    return await observe_installed(root)
+    return await observe_installed(root, verify_files=True)
 
 
 def main(argv=None):
@@ -291,9 +298,9 @@ def main(argv=None):
     root, value = installation(args.root)
     home = locations.home(root)
     record(home)
-    from .windows_consumer import environment
-    os.environ.update(environment(root, value))
     arguments = args.arguments[1:] if args.arguments[:1] == ["--"] else args.arguments
+    from .windows_consumer import environment
+    os.environ.update(environment(root, value, verify_files=arguments != ["--consumer-setup-observe"]))
     if arguments in (["--consumer-setup-observe"], ["--consumer-setup-service"]):
         operation = observe_installed if arguments == ["--consumer-setup-observe"] else start_installed
         print(json.dumps(asyncio.run(operation(root)), sort_keys=True))

@@ -1828,10 +1828,50 @@ def test_rollback_restart_notifies_desktop_only_when_restarted_and_ready(install
     assert result['rolledBack'] and result['ready']
     assert notified == [(installed.root, True)]
 
+    # Stopped before refresh -> rollback does not restart -> zero notifications.
     notified.clear()
     stopped_service = Service(installed.root, up=False)
     stopped_result = run(installed, stopped_service)
     assert stopped_result['rolledBack'] and not stopped_result['running']
+    assert notified == []
+
+    # Rollback restarts the service, but it stays unready -> zero notifications.
+    notified.clear()
+    unready_service = Service(installed.root)
+    unready_service.results = [False]
+    unready_result = run(installed, unready_service)
+    assert unready_result['rolledBack'] and not unready_result['ready']
+    assert notified == []
+
+    # Failed stop leaving the original service healthy -> no restart -> zero notifications.
+    notified.clear()
+    installed.fail['install'] = False
+    stubborn = Service(installed.root)
+    stubborn.stop = lambda: (_ for _ in ()).throw(RuntimeError('refused stop'))
+    stubborn_result = run(installed, stubborn)
+    assert not stubborn_result['ok'] and stubborn_result['running'] and stubborn_result['ready']
+    assert notified == []
+
+    # Successful stop + failure before file replacement + successful restart -> one notification.
+    notified.clear()
+    pre_copy = Service(installed.root)
+    monkeypatch.setattr(refresher, '_copy', lambda *a, **kw: (_ for _ in ()).throw(OSError('copy blocked')))
+    pre_copy_result = run(installed, pre_copy)
+    assert not pre_copy_result['ok'] and pre_copy_result['running'] and pre_copy_result['ready']
+    assert pre_copy.events == ['stop', 'start']
+    assert notified == [(installed.root, True)]
+
+    # Recovery with an already-restored running service -> no restart -> zero notifications.
+    notified.clear()
+    already_up = Service(installed.root, up=True)
+    journal = {'schema': 1, 'registration': already_up.registration, 'prefix': str(installed.launcher),
+               'previous': str(installed.root / 'missing-prev'), 'old': installed.old,
+               'from': {'version': OLD, 'revision': '1' * 40}, 'to': {'version': NEW, 'revision': '2' * 40},
+               'wasRunning': True, 'pointer': None, 'root': str(installed.root), 'consumer': {},
+               'entries': {}, 'unused': str(installed.root / 'missing-unused'), 'wheel': None}
+    recovered = asyncio.run(refresher._undo(already_up, installed.home, journal, 1, earlier=True))
+    assert recovered['running'] and recovered['ready']
+    assert already_up.events == []
     assert notified == []
 
 

@@ -960,12 +960,14 @@ async def _undo(service, home, journal, wait, *, earlier=False):
     if not journal.get("setup"):
         _retire(home)
     # The previous state is confirmed on disk. Now the app's own running state.
+    restarted = False
     running, ready = await _observe(service, wait if was_running else min(wait, 10))
     if was_running and running is not None and not (running and ready):
         # A stop that was asked for and not confirmed can still take effect.
         try:
             if not await asyncio.to_thread(service.running):
                 await asyncio.to_thread(service.start)
+                restarted = True
                 running, ready = await _observe(service, wait)
         except Exception:
             running, ready = None, None
@@ -985,7 +987,7 @@ async def _undo(service, home, journal, wait, *, earlier=False):
             text += " Open Amplifier from the Start menu, or sign out of Windows and sign in again."
         elif running and not ready:
             text += " Wait a minute, then open Amplifier."
-    if not journal.get("setup") and was_running and running and ready:
+    if not journal.get("setup") and restarted and running and ready:
         await asyncio.to_thread(_notify_desktop_ready_for_home, home, service.launcher)
     return {"rolledBack": changed, "state": "rolled-back" if changed else "unchanged", "changed": False,
             "settled": settled, "running": running, "ready": ready,

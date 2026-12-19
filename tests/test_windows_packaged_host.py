@@ -755,7 +755,15 @@ def test_windows_packaged_host_fixture_passes_qualified_home_to_first_chat(nativ
 
 async def test_observe_installed_skips_full_payload_hash_and_graph_probe(installed, monkeypatch):
     import subprocess
-    from amplifier_web import consumer_runtime, deployment, tls, installation_health, application_generations as generations
+    from amplifier_web import (
+        application_generations as generations,
+        consumer_bundles,
+        consumer_runtime,
+        consumer_updates,
+        deployment,
+        installation_health,
+        tls,
+    )
     t = installed
     monkeypatch.setattr(native, 'installation', lambda root: (t.root, native.read(root)))
     monkeypatch.setattr(service, '_read', lambda home: ({'exists': True}, SimpleNamespace(
@@ -772,6 +780,8 @@ async def test_observe_installed_skips_full_payload_hash_and_graph_probe(install
 
     monkeypatch.setattr(generations, 'verify_candidate', forbidden)
     monkeypatch.setattr(consumer_runtime, 'load_runtime', forbidden)
+    monkeypatch.setattr(consumer_updates, 'load_runtime', forbidden)
+    monkeypatch.setattr(consumer_bundles, '_verify_members', forbidden)
     monkeypatch.setattr(subprocess, 'run', forbidden)
 
     async def status(home, wait):
@@ -782,6 +792,95 @@ async def test_observe_installed_skips_full_payload_hash_and_graph_probe(install
     observed = await native.observe_installed(t.root)
     assert observed['ok'] and observed['service']['ready']
     assert (observed['version'], observed['revision']) == t.new
+
+
+def test_payload_main_observe_skips_baseline_and_active_full_hash(installed, monkeypatch, capsys):
+    import subprocess
+    from amplifier_web import (
+        application_generations as generations,
+        consumer_bundles,
+        consumer_runtime,
+        consumer_updates,
+        deployment,
+        installation_health,
+        tls,
+        windows_consumer,
+    )
+    t = installed
+    for name in ('shared', 'ownership', 'capture', 'import', 'tools', 'tool-bin',
+                 'cache', 'python', 'python-bin', 'temp'):
+        (t.root / name).mkdir(exist_ok=True)
+    monkeypatch.setattr(windows_consumer, 'source_store', lambda root: root / 'store')
+    monkeypatch.setattr(native, 'installation', lambda root: (t.root, native.read(root)))
+    monkeypatch.setattr(service, '_read', lambda home: ({'exists': True}, SimpleNamespace(
+        python=str(t.root / 'host/python/pythonw.exe'))))
+    config = deployment.validate_server({
+        'port': 23456, 'public_origins': ['https://localhost:23456'],
+        'tls': {'method': 'ca', 'cert': 'config/tls/leaf.crt', 'key': 'config/tls/leaf.key'}})
+    monkeypatch.setattr(deployment, 'load_server_config', lambda home, *, create: config)
+    monkeypatch.setattr(tls, 'ca_fingerprint', lambda home: 'f' * 64)
+    monkeypatch.setattr(tls, 'tls_ready', lambda home, config: True)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('main(--consumer-setup-observe) must not run full payload hashing or GRAPH_PROBE')
+
+    monkeypatch.setattr(generations, 'verify_candidate', forbidden)
+    monkeypatch.setattr(consumer_runtime, 'load_runtime', forbidden)
+    monkeypatch.setattr(consumer_updates, 'load_runtime', forbidden)
+    monkeypatch.setattr(consumer_bundles, '_verify_members', forbidden)
+    monkeypatch.setattr(subprocess, 'run', forbidden)
+
+    async def status(home, wait):
+        assert wait == 0
+        return {'ok': True, 'processVerified': True, 'responding': True}
+
+    monkeypatch.setattr(installation_health, 'status', status)
+    native.main(['--root', str(t.root), '--', '--consumer-setup-observe'])
+    observed = json.loads(capsys.readouterr().out)
+    assert observed['ok'] and observed['service']['ready']
+    assert (observed['version'], observed['revision']) == t.new
+
+
+async def test_start_installed_retains_full_active_verification(installed, monkeypatch):
+    from amplifier_web import (
+        application_generations as generations,
+        deployment,
+        installation_health,
+        tls,
+        windows_consumer,
+    )
+    t = installed
+    monkeypatch.setattr(native, 'installation', lambda root: (t.root, native.read(root)))
+    monkeypatch.setattr(service, '_read', lambda home: ({'exists': True}, SimpleNamespace(
+        python=str(t.root / 'host/python/pythonw.exe'))))
+    config = deployment.validate_server({
+        'port': 23456, 'public_origins': ['https://localhost:23456'],
+        'tls': {'method': 'ca', 'cert': 'config/tls/leaf.crt', 'key': 'config/tls/leaf.key'}})
+    monkeypatch.setattr(deployment, 'load_server_config', lambda home, *, create: config)
+    monkeypatch.setattr(tls, 'ca_fingerprint', lambda home: 'f' * 64)
+    monkeypatch.setattr(tls, 'tls_ready', lambda home, config: True)
+
+    async def already_running(root, *, open_browser=False):
+        assert open_browser is False
+        return {'background': True}
+
+    async def status(home, wait):
+        return {'ok': True, 'processVerified': True, 'responding': True}
+
+    verified = []
+    monkeypatch.setattr(windows_consumer, 'launch', already_running)
+    monkeypatch.setattr(installation_health, 'status', status)
+    monkeypatch.setattr(generations, 'verify_candidate', lambda target: verified.append(target))
+
+    observed = await native.start_installed(t.root)
+    assert observed['ok'] and observed['service']['ready']
+    assert len(verified) == 1
+
+    # Failed full verification must not be reported as a successful start_installed.
+    monkeypatch.setattr(generations, 'verify_candidate', lambda target: (_ for _ in ()).throw(
+        ValueError('Active consumer packages differ from their qualification')))
+    with pytest.raises(ValueError, match='differ from their qualification'):
+        await native.start_installed(t.root)
 
 
 @pytest.mark.parametrize('tamper', ['manifest', 'sources', 'pythonw', 'version'])

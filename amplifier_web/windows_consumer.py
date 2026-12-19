@@ -157,7 +157,7 @@ def source_store(root):
             return root / SOURCE_STORE
 
 
-def environment(root, value):
+def environment(root, value, *, verify_files=True):
     from .windows_files import directory
     env = dict(os.environ)
     for name in list(env):
@@ -193,7 +193,7 @@ def environment(root, value):
         str(Path(sys._base_executable).parent), env.get("PATH", "")])
     if value.get("kind") == "windows-consumer-packaged":
         from .windows_consumer_payload import runtime
-        env.update(runtime(root, value).environment())
+        env.update(runtime(root, value, verify_files=verify_files).environment())
         env.update(UV_NO_INDEX="1", PIP_NO_INDEX="1")
         env["PATH"] = os.pathsep.join([str(root / "bin"), str(root / "host/python"), env["PATH"]])
     return env

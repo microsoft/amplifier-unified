@@ -1165,3 +1165,45 @@ def test_main_surfaces_desktop_launch_subprocess_errors(tmp_path, monkeypatch, c
     assert "background service is running" in shown[0]
     assert "taskbar notification area" in shown[0]
 
+
+@pytest.mark.parametrize("kind", ["called_process", "timeout"])
+def test_start_classifies_desktop_subprocess_errors_without_progress_or_browser_fallback(tmp_path, monkeypatch, kind):
+    import subprocess
+    from contextlib import nullcontext
+    from amplifier_web import browser_entry, deployment, windows_consumer_desktop as desktop, windows_installation, windows_uninstall
+    error = (subprocess.CalledProcessError(1, ["Amplifier.exe", "--register-installation", "AmplifierUnified-test"])
+             if kind == "called_process" else
+             subprocess.TimeoutExpired(["Amplifier.exe", "--register-installation", "AmplifierUnified-test"], 65))
+    root = tmp_path / "Amplifier"
+    (root / "app").mkdir(parents=True)
+    steps = []
+    browser_called = []
+
+    monkeypatch.setattr(consumer, "_one_at_a_time", lambda r: nullcontext())
+    monkeypatch.setattr(consumer, "environment", lambda r, v: {})
+    monkeypatch.setattr(windows_uninstall, "unfinished", lambda r: False)
+
+    async def fake_prepare(r, launcher, env, *, identity, progress=None):
+        if progress is not None:
+            progress("ready")
+        return {"background": True}
+
+    monkeypatch.setattr(windows_installation, "prepare_background", fake_prepare)
+    monkeypatch.setattr(windows_installation, "review_browser_trust", lambda *a, **kw: True)
+    monkeypatch.setattr(deployment, "load_server_config", lambda home: {})
+    monkeypatch.setattr(browser_entry, "_owner_probe_targets", lambda home, cfg: (["https://127.0.0.1:29551"], b"pin"))
+    monkeypatch.setattr(desktop, "launch", lambda r: (_ for _ in ()).throw(error))
+
+    async def fake_browser(*a, **kw):
+        browser_called.append(True)
+        return True
+
+    monkeypatch.setattr(consumer, "browser_opened", fake_browser)
+
+    with pytest.raises(type(error)) as caught:
+        asyncio.run(consumer._start(root, {}, True, steps.append))
+    assert caught.value is error
+    assert getattr(caught.value, "_amplifier_start_step", None) == "desktop"
+    assert steps == ["ready"]
+    assert browser_called == []
+
