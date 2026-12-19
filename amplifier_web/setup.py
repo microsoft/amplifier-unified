@@ -284,7 +284,7 @@ class SetupManager:
 
     def clean_start(self, expected):
         """Forget selected local copies; never call an account revocation API."""
-        from .clean_start_reset import require_snapshot, forget_file
+        from .clean_start_reset import require_snapshot, forget_file, forget_settings_backups
         if self.clean_start_snapshot() != expected:
             raise ValueError('Global settings or credentials changed. Preview Start fresh again.')
         root = self.store.shared_home
@@ -308,7 +308,8 @@ class SetupManager:
                 # Other shared settings, sources, policies and extension keys
                 # belong to their owners and remain byte-value equivalent.
                 return value
-            self.store.update(self.home, 'global', clear)
+            self.store.update(self.home, 'global', clear, backup=False)
+        forget_settings_backups(root)
         if expected['keys']['content'] is not None:
             path = root / 'keys.env'
             if _WINDOWS:

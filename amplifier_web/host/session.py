@@ -1419,8 +1419,9 @@ async def prepare_manager(workspace, *, runtime=None, bundle=None, background_de
     with startup_timing.phase('manager.config'):
         config = load_config(workspace, session_id=runtime.session_id, global_only=global_only,
             **({'owner_session_id': owner_session_id} if owner_session_id is not None else {}))
-        from .config import prepare_registry
+        from .config import install_bash_env_scrub, prepare_registry
         prepare_registry(config)
+        install_bash_env_scrub()
     # Registry/cache ownership is passed explicitly below. AMPLIFIER_HOME must
     # remain the community data root, including for mounted CI logging hooks.
     # Provision session scratch before chdir so a relative config.home cannot

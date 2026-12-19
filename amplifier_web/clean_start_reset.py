@@ -152,6 +152,83 @@ def forget_file(path, root, expected):
             require_parents()  # A moved root cannot be reported as fully reset.
 
 
+_MANAGED_SETTINGS_BACKUPS = frozenset({
+    'settings.yaml.bak.1',
+    'settings.yaml.bak.2',
+    'settings.yaml.bak.3',
+})
+
+
+def _is_managed_settings_backup(name: str) -> bool:
+    """Match only Unified's rotating backup slots and orphaned staging temps."""
+    return name in _MANAGED_SETTINGS_BACKUPS or name.startswith('.settings.yaml.bak.1-')
+
+
+def _forget_windows_settings_backups(root):
+    from . import windows_files
+    try:
+        with windows_files.directory(root, owned_root=root, create=False) as pinned:
+            for entry in tuple(root.iterdir()):
+                if not _is_managed_settings_backup(entry.name):
+                    continue
+                try:
+                    info = entry.lstat()
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                with windows_files.private_snapshot(entry, owned_root=root, limit=LIMIT) as (snapshot, _):
+                    if snapshot['content'] is not None:
+                        with pinned.removal_private(
+                            entry.name,
+                            hashlib.sha256(snapshot['content']).hexdigest(),
+                            expected_identity=snapshot['identity'],
+                        ) as remove:
+                            remove()
+            pinned.flush()
+    except FileNotFoundError:
+        return
+
+
+def _forget_posix_settings_backups(root):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        fd = os.open(root, flags)
+    except FileNotFoundError:
+        return
+    try:
+        dir_info = os.fstat(fd)
+        if dir_info.st_uid != os.getuid() or dir_info.st_mode & 0o022:
+            raise ValueError('Reset needs the unchanged account-owned settings folders.')
+        removed = False
+        for name in sorted(os.listdir(fd)):
+            if not _is_managed_settings_backup(name):
+                continue
+            try:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                continue
+            os.unlink(name, dir_fd=fd)
+            removed = True
+        if removed:
+            os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def forget_settings_backups(root):
+    """Remove Unified's managed settings.yaml.bak.1..3 copies and staging temps on Start fresh."""
+    root = Path(root)
+    if not root.is_dir():
+        return
+    if os.name == 'nt':
+        _forget_windows_settings_backups(root)
+    else:
+        _forget_posix_settings_backups(root)
+
+
 def _owner(service, source):
     from .recovery import _preference_reset_owner
     owner = _preference_reset_owner(service, source)
