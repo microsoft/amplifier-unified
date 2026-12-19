@@ -310,6 +310,10 @@ async def test_sse_browser_and_wire_v1_session_stream_contracts(tmp_path: Path, 
         assert "_ephemeralStream" not in b_p0 and "_streamSeq" not in b_p0
         assert s_id0 == f"{service.instance_id}:{s_p0['revision']}"
 
+        # Drain startup/setup resource GC before Chunk 1 so a slow sweep neither
+        # burns into the 2.0 s checkpoint interval nor writes during Chunk 2.
+        await _drain_storage_maintenance(service)
+
         # Chunk 1 checkpoints (durable revision + 1).
         await service.on_runtime_event("assistant.delta", {"sessionId": sid, "text": "Part 1"})
         _, b_id1, b_p1 = await read_until(b_resp, lambda p: (p.get("sessions") or [{}])[0].get("streaming") == "Part 1")
@@ -319,7 +323,6 @@ async def test_sse_browser_and_wire_v1_session_stream_contracts(tmp_path: Path, 
 
         # Chunk 2 (within 2.0 s) does 0 SQLite writes: browser SSE advances to <rev>:s<seq>,
         # while Wire v1 session SSE preserves documented <instance>:<rev> format and delivers updated text!
-        await _drain_storage_maintenance(service)
         changes_before = service.db.total_changes
         await service.on_runtime_event("assistant.delta", {"sessionId": sid, "text": " + Part 2"})
         _, b_id2, b_p2 = await read_until(b_resp, lambda p: (p.get("sessions") or [{}])[0].get("streaming") == "Part 1 + Part 2")
