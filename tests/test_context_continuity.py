@@ -4100,3 +4100,42 @@ def test_context_degradation_clears_when_same_turn_dispatches_clean_foreground_c
     svc._ingest_runtime_execution(session, {**base_payload, 'id': 'call-c', 'revision': 1, 'startedAt': 104.0})
     assert 'contextDegradation' not in session
 
+    # 5. Astra U-R2-1 symmetric ordering: delayed degraded updates/older calls must NOT resurrect or roll back watermark.
+    # 5a. Delayed higher-revision streaming usage republish from earlier degraded call B (startedAt 102 < 104).
+    svc._ingest_runtime_execution(
+        session,
+        {**base_payload, 'id': 'call-b', 'revision': 3, 'startedAt': 102.0,
+         'incompleteHistoryDispatched': True, 'usage': {'inputTokens': 600}},
+    )
+    assert 'contextDegradation' not in session
+    # 5b. Delayed first sighting of an older degraded call (startedAt 101 < 104) after clean C.
+    svc._ingest_runtime_execution(
+        session,
+        {**base_payload, 'id': 'call-old-deg', 'revision': 1, 'startedAt': 101.0, 'incompleteHistoryDispatched': True},
+    )
+    assert 'contextDegradation' not in session
+    # 5c. Genuinely newer degraded call D (startedAt 107) re-sets contextDegradation.
+    svc._ingest_runtime_execution(
+        session,
+        {**base_payload, 'id': 'call-d', 'revision': 1, 'startedAt': 107.0, 'incompleteHistoryDispatched': True},
+    )
+    assert session.get('contextDegradation') == {'turnId': 'turn-1'}
+    # 5d. Delayed older degraded call (startedAt 102) must NOT roll back watermark so delayed clean (105) clears D (107).
+    svc._ingest_runtime_execution(
+        session,
+        {**base_payload, 'id': 'call-old-deg-2', 'revision': 1, 'startedAt': 102.0, 'incompleteHistoryDispatched': True},
+    )
+    svc._ingest_runtime_execution(
+        session, {**base_payload, 'id': 'call-mid-clean', 'revision': 1, 'startedAt': 105.0}
+    )
+    assert session.get('contextDegradation') == {'turnId': 'turn-1'}
+    # 5e. Undated clean call must NOT clear when watermark has a valid startedAt timestamp.
+    svc._ingest_runtime_execution(session, {**base_payload, 'id': 'call-undated', 'revision': 1})
+    assert session.get('contextDegradation') == {'turnId': 'turn-1'}
+
+    # 6. Fable U1: private ordering state must never leak into browser projection.
+    from amplifier_web.browser_detail import project as project_session
+    projected = project_session(session)
+    assert '_lastForegroundDispatch' not in projected
+    assert projected.get('contextDegradation') == {'turnId': 'turn-1'}
+
