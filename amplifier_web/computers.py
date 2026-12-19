@@ -199,13 +199,62 @@ def _replace_work_in_value(value, mint):
 def payload(result):
     """Read MCP structured output without flattening its separately typed images."""
     if result.get('isError'):
-        detail = result.get('structuredContent') or {}
+        detail = result.get('structuredContent')
+        detail = detail if isinstance(detail, dict) else {}
         raise AppError(detail.get('message') or 'Amplifier Reach could not complete this request. Inspect its result before retrying.', 409, code=detail.get('code', 'computer_unavailable'), receipt=result)
     value = result.get('structuredContent')
     if value is None:
         value = next((json.loads(row['text']) for row in result.get('content', [])
-                      if row.get('type') == 'text' and row.get('text', '').startswith(('{', '['))), {})
+                      if isinstance(row, dict) and row.get('type') == 'text'
+                      and isinstance(row.get('text'), str) and row['text'].startswith(('{', '['))), {})
     return value
+
+
+def _is_visual_observe_call(name, arguments, operation=None):
+    return operation == 'preview' or (name == CALL and isinstance(arguments, dict)
+        and arguments.get('method') in {'desktop.observe', 'browser.observe'})
+
+
+def _extract_takeover_signal(result):
+    """Read structured control outcomes, never screen text or arbitrary tool data."""
+    codes = {'user_takeover', 'human_activity', 'control_interrupted',
+             'interrupted_by_user', 'activity_interrupted', 'user_active', 'yielded', 'human_requested'}
+    if not isinstance(result, dict):
+        return None
+    try:
+        value = payload({**result, 'isError': False})
+    except (ValueError, TypeError, KeyError):
+        value = None
+    pending = [(result, None, True), (value, None, True)]
+    for _ in range(64):
+        if not pending:
+            break
+        row, display, envelope = pending.pop()
+        if not isinstance(row, dict):
+            continue
+        display = row.get('display_id', row.get('displayID', display))
+        code = next((row[key] for key in ('code', 'reason', 'state')
+                     if isinstance(row.get(key), str) and row[key] in codes), None)
+        # reobserve_required alone is a no-effect work-reference handshake,
+        # not evidence of human input. voice_reflex may safely bind its work ref.
+        if (code or row.get('user_activity') is True
+                or row.get('interrupted_by') == 'user'):
+            return {'code': code or 'user_takeover', 'displayID': display}
+        pending.append((row.get('error'), display, False))
+        if envelope:
+            # Unwrap the operation envelope once, never descend into arbitrary
+            # page/DOM data returned inside an operation's result.
+            pending.append((row.get('result'), display, False))
+        steps = row.get('steps')
+        if isinstance(steps, list):
+            for step in steps:
+                if not isinstance(step, dict):
+                    continue
+                pending.append((step.get('error'), display, False))
+                outcome = step.get('result')
+                if isinstance(outcome, dict) and 'request_id' in outcome:
+                    pending.append((outcome, display, True))
+    return None
 
 
 class Computers:
@@ -221,6 +270,7 @@ class Computers:
         self.readiness_checked = {}
         self.connect_tasks = {}
         self.deterministic_only = set()
+        self.reobserve_required: dict[tuple[str, str], dict] = {}
         if getattr(service, 'db', None) is not None:
             # Construct once at service initialization, never on a status poll.
             service.db.execute(f'CREATE INDEX IF NOT EXISTS computer_connect_pending ON commands({CONNECT_TARGET}) WHERE {CONNECT_PENDING}')
@@ -1207,6 +1257,13 @@ class Computers:
                            '(desktop.displays, desktop.targets, desktop.observe, operations.batch) and ink.* instead.',
                            409, code='perform_disabled_in_deterministic_mode')
 
+    def _check_reobserve(self, sid, identity, name, arguments):
+        if ((sid, identity) in self.reobserve_required
+                and self._is_mutating_computer_call(name, arguments)):
+            raise AppError('Paused — you took control. Run desktop.observe or browser.observe to '
+                           're-observe the screen before taking any further action.',
+                           409, code='reobserve_required')
+
     async def dispatch(self, action, args, origin, caller=None, command_id=None):
         if action == 'computers.connect':
             return await self.connect_request(args, origin, caller, command_id)
@@ -1337,6 +1394,7 @@ class Computers:
                 arguments = self._hydrate_work_arguments(sid, identity, name, arguments)
                 self._check_deterministic_mode(sid, name)
                 arguments = self._inject_overlay_exclusions(identity, name, arguments)
+                self._check_reobserve(sid, identity, name, arguments)
                 task_id = 'unified-' + hashlib.sha256((str(sid) + ':' + str(self.epochs.get(sid, 0))).encode()).hexdigest()[:32]
                 # The caller executes one attempt using this task fence. A later
                 # call is new work; neither transport nor host replays effects.
@@ -1356,6 +1414,7 @@ class Computers:
                     if self.selection_epochs.get(sid, 0) != selection_epoch:
                         raise AppError('The selected computer or window changed before dispatch. Observe the new selection before continuing.', 409)
                     self._check_deterministic_mode(sid, name)
+                    self._check_reobserve(sid, identity, name, arguments)
                 task = asyncio.current_task()
                 record = {'taskId': task_id, 'deviceId': identity, 'epoch': epoch,
                           'target': arguments.get('target') or arguments.get('params', {}).get('target') or (target if operation == 'preview' else {})}
@@ -1381,7 +1440,42 @@ class Computers:
                             raise AppError('The native overlay did not confirm click-through. No computer input was dispatched.',
                                            409, code='ink_lease_ack_timeout')
                         current()
+                    prior_takeover = self.reobserve_required.get((sid, identity))
                     result = await self.tool(identity, name, arguments, guard=current)
+                    signal = _extract_takeover_signal(result)
+                    if signal:
+                        raw_target = record['target']
+                        target_display = raw_target if isinstance(raw_target, dict) else {}
+                        display_id = signal.get('displayID')
+                        if display_id is None:
+                            display_id = target_display.get('display_id', target_display.get('displayID',
+                                target_display.get('id') if target_display.get('kind') == 'display' else 0))
+                        if type(display_id) is not int or not 0 <= display_id <= 4294967295:
+                            display_id = 0
+                        self.reobserve_required[(sid, identity)] = {
+                            'recordedAt': time.time(), 'code': signal['code'], 'displayID': display_id}
+                        outcome = 'takeover'
+                        self.activity[sid] = {'state': 'takeover', 'summary': 'Paused — you took control',
+                            'canInterrupt': False, 'deviceId': identity, 'reobserveRequired': True}
+                        if ink:
+                            try:
+                                await ink.dispatch('ink.upsert', {'sessionId': sid,
+                                    'id': 'desktop-copilot-takeover', 'kind': {'type': 'callout',
+                                    'text': 'Paused — you took control\nRe-observing before any further action.'},
+                                    'colorHex': '#F59E0B',
+                                    'bounds': {'x': 40, 'y': 40, 'width': 340, 'height': 84},
+                                    'anchor': {'type': 'display', 'displayID': display_id}})
+                            except AppError:
+                                pass  # A full ink surface cannot mask the Reach receipt.
+                    elif (_is_visual_observe_call(name, arguments, operation) and not result.get('isError')
+                            and prior_takeover is not None
+                            and self.reobserve_required.get((sid, identity)) is prior_takeover):
+                        self.reobserve_required.pop((sid, identity))
+                        if ink:
+                            try:
+                                await ink.dispatch('ink.remove', {'sessionId': sid, 'id': 'desktop-copilot-takeover'})
+                            except AppError:
+                                pass
                     result = self._tokenize_work_result(sid, identity, epoch, selection_epoch, result)
                     observed_result = payload(result) if not result.get('isError') else {}
                     if isinstance(observed_result, dict) and 'request_id' in observed_result and isinstance(observed_result.get('result'), dict):
@@ -1393,13 +1487,15 @@ class Computers:
                         self.service.state.setdefault('computerSelections', {})[sid] = {'deviceId': identity, 'target': returned_target}
                     # Preserve completed or partial receipts even when Interrupt
                     # raced with the response; dispatch guards fence queued work.
-                    if operation == 'preview':
+                    if operation == 'preview' and not signal:
                         observed = payload(result)
-                        image = next((item for item in result.get('content', []) if item.get('type') == 'image'), None)
+                        image = next((item for item in result.get('content', [])
+                                      if isinstance(item, dict) and item.get('type') == 'image'), None)
                         result = {'sessionId': sid, 'deviceId': identity, 'target': target,
                                   'image': image, 'capturedAt': time.time(),
                                   'observation': observed}
-                    outcome = 'finished' if not result.get('isError') else 'unavailable'
+                    if not signal:
+                        outcome = 'finished' if not result.get('isError') else 'unavailable'
                 except asyncio.CancelledError:
                     await asyncio.shield(self.interrupt(sid))
                     raise
@@ -1415,7 +1511,10 @@ class Computers:
                             self.running.pop(sid, None)
                         pending = [row for row in self.running.get(sid, {}).values()
                                    if row['epoch'] == self.epochs.get(sid, 0)]
-                        if pending:
+                        if (sid, identity) in self.reobserve_required:
+                            self.activity[sid] = {'state': 'takeover', 'summary': 'Paused — you took control',
+                                'canInterrupt': False, 'deviceId': identity, 'reobserveRequired': True}
+                        elif pending:
                             remaining = pending[-1]
                             self.activity[sid] = {'state': 'working', 'summary': 'Using the selected computer',
                                 'canInterrupt': True, 'deviceId': remaining['deviceId'], 'target': remaining['target']}

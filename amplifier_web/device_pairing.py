@@ -29,7 +29,7 @@ async def permits_companion(request):
     """Fail closed before dispatch; never grant a generic action capability."""
     if (request.method, request.path) in {
             ('GET', '/api/ink/events'), ('POST', '/api/ink/windows'),
-            ('POST', '/api/ink/lease-ack')}:
+            ('POST', '/api/ink/lease-ack'), ('POST', '/api/ink/approval-respond')}:
         client_id = request.headers.get('X-Amplifier-Client')
         record = request.app['service'].clients.records.get(client_id, {})
         return (record.get('kind') == 'native' and bool(request.get('companion_device'))
@@ -227,7 +227,8 @@ def setup_routes(app):
         return page('Connect a companion', '<p>Only approve if you just started connecting this app and its code matches:</p><p><code>'
             + html.escape(row['code']) + '</code></p><p>Device: <strong>' + html.escape(row['name']) + '</strong></p>'
             '<p>This device can read chat activity and messages, start managed chats, and send messages. '
-            'It cannot change host settings, approve requests, or manage devices. Remove its access at any time.</p>'
+            'It cannot change host settings or manage devices. General and configuration approval requests stay in Amplifier. '
+            'A native overlay on this computer can Allow or Deny ordinary tool requests. Remove its access at any time.</p>'
             '<form method="post"><input type="hidden" name="csrf" value="' + csrf(request, identity) + '">'
             '<button name="decision" value="allow">Allow connection</button><button name="decision" value="deny">Deny</button></form>')
 

@@ -1165,9 +1165,15 @@ class VoiceCall:
         # Keep the persisted voice-input projection envelope stable.
         from .voice_input_projection import PREFIX
         silent_guidance = (
-            "Silent voice mode is active: keep replies concise and action-first, and surface key answers, "
-            "comparisons, and sources as persistent contextual ink.upsert callout platters near relevant "
-            "screen content (surviving call end until updated or cleared). When capturing a screen region "
+            "Silent voice mode is active: keep replies concise and action-first. For desktop-copilot work, "
+            "observe the live screen first: desktop.displays then desktop.observe with accessibility: false, "
+            "or browser.observe. Resolve explicit display switches ('other display', 'second monitor', "
+            "'display 2') to the exact display_id from desktop.displays; target both computer actions and "
+            "ink.upsert anchors {type: 'display', displayID: ...} on that display. Put key verdicts, facts "
+            "and source URLs beside relevant content as concise, high-contrast persistent ink.upsert "
+            "callout platters, marker highlights, arrows or boxes (surviving call end until updated or cleared). "
+            "Verify key outcomes via desktop.observe; after user takeover re-observe before any further action. "
+            "When capturing a screen region "
             "to the clipboard, use Reach `clipboard_capture` when advertised and verify with "
             "`clipboard_read` before pasting.\n\n"
             if self.reply_mode == "silent"

@@ -470,4 +470,5 @@ class AccessMode:
                         approval.update(status=decision)
                         approval.pop('deliveryError', None)
                     self.service._publish_changes(sessions={sid})
+                    self.service.ink_overlay.notify_approval(sid)
         return retry

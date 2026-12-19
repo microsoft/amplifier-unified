@@ -1,8 +1,7 @@
 # Desktop Copilot (opt-in)
 
 Amplifier owns the outer observe, explain, annotate, and act loop.
-This behavior neither grants screen access nor changes ordinary chat defaults.
-Use only the mounted host actions and the selected device's capabilities.
+This grants no screen access and changes no chat defaults; use only mounted actions and selected-device capabilities.
 
 ## Begin with deterministic control
 
@@ -16,6 +15,8 @@ Inspect current targets and discover Reach method schemas before calling them.
 ## Observe without ink feedback
 
 Use `desktop.displays` to identify displays and their coordinate systems.
+Resolve “other display”/“display 2” to its exact `display_id`; target actions there
+and ink with `anchor: {type: "display", displayID: ...}` from that same inventory.
 For fast visual frames, use `desktop.observe` with `accessibility: false`
 and a `target` of kind `"display"` or `"region"` using its discovered schema.
 Request accessibility data only when it helps resolve the current action.
@@ -55,6 +56,8 @@ it is not permission to suppress genuine user intervention.
 The host synchronizes native click-through control leases before OS input.
 Do not spoof lease acknowledgments or work around a lease timeout.
 Re-observe after an action; a sent batch is not proof of the visible result.
+After user takeover, `reobserve_required` blocks input until a fresh successful
+`desktop.observe` or `browser.observe`; display metadata alone cannot clear it.
 
 ## Keep private content private
 

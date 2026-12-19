@@ -29,10 +29,22 @@ messages and exact-state `presentation.dismiss` receipts. The scope name is a
 retained credential identity, not a requirement for a companion feed. Existing
 credentials remain valid through the [generalized cutover](presentation.md);
 there is no new token family or automatic full-authority replacement. It does not permit arbitrary actions, settings, files, terminal setup,
-provider credentials, approvals, or device administration. It is not a
+provider credentials, generic approval actions, or device administration. It is not a
 per-conversation ACL: reading and messaging chats on this host is the explicitly
 approved authority. Legacy terminal credentials keep their existing authority.
 Revocation rejects subsequent calls; already accepted work continues.
+
+The native ink stream and lease/window registration are narrowly permitted for
+the attached, device-owned native client. `POST /api/ink/approval-respond` is a
+loopback-only native-overlay exception for ordinary tool Allow/Deny decisions,
+not generic `approval.respond` authority. Non-loopback companions receive 403.
+Configuration (`capability:`) and external-agent (`external:`) requests remain
+in Amplifier for full scope/choice inspection and receive 409 here. Overlay
+responses require the displayed non-empty `expectedRequestHash`, plus
+`expectedApprovalScope` whenever the request has a policy descriptor; an absent
+descriptor is projected as `approvalScope: null`. Responses contain only bounded
+companion receipts, never another chat's state. Revocation is checked again at
+command admission even if the body or mutation lock was delayed.
 
 Anonymous pairing is bounded in memory and rate limited. Polling requires a
 256-bit proof; browser URLs cannot redeem credentials. Denied, expired, revoked,

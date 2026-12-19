@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import ipaddress
 import json
 import math
+import re
 import time
 import uuid
 
@@ -83,6 +84,43 @@ def _normalized(value):
 
 def _iso(value):
     return value.isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+
+
+def _bounded_text(value, limit):
+    # Only display authored text fields, never stringify tool arguments/details.
+    if not isinstance(value, str):
+        return ''
+    value = value[:4096]
+    value = re.sub(r'(?i)\b(authorization\s*:\s*(?:basic|bearer)|bearer)\s+\S+',
+                   r'\1 [redacted]', value)
+    value = re.sub(r'''(?ix)((?<![\w-])(?:--(?:password|token|api-key|secret|user)|-u)\s+)
+                   (?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\S+)''', r'\1[redacted]', value)
+    value = re.sub(r'''(?ix)((?<![\w-])["']?(?:[\w-]*(?:password|passwd|secret(?:[_-]access)?|token)(?:[_-]key)?
+                   |(?:[\w-]+[_-])?api[_-]?key|authorization)["']?\s*[:=]\s*)
+                   (?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}]+)''',
+                   r'\1[redacted]', value)
+    value = ''.join(char for char in value if char.isprintable() or char in '\n\t')
+    return value.strip()[:limit]
+
+
+def _approval_summary(value):
+    if not isinstance(value, str):
+        return ''
+    value = value[:4096]
+    if value.lstrip().startswith(('{', '[')):
+        return 'Review request details in Amplifier'
+    # The runtime appends serialized ApprovalRequest.details to its prompt.
+    # Keep the authored lead, never the detail/argument block (even non-secrets).
+    lead = re.split(r'(?im)(?:\{|^[^\S\n]*\[|\b(?:details|arguments)\s*:)', value, maxsplit=1)[0]
+    return _bounded_text(lead, 280)
+
+
+def _loopback(request):
+    try:
+        addr = ipaddress.ip_address(request.remote)
+        return (getattr(addr, 'ipv4_mapped', None) or addr).is_loopback
+    except (ValueError, TypeError):
+        return request.remote == 'localhost'
 
 
 class InkOverlayManager:
@@ -294,7 +332,8 @@ class InkOverlayManager:
         return [self._lease_event(subscriber),
                 {'type': 'ink.clear'},
                 *({'type': 'ink.upsert', 'item': item} for item in state['items']),
-                {'type': 'ink.status', 'status': state['status']}]
+                {'type': 'ink.status', 'status': state['status']},
+                {'type': 'ink.approval', 'approval': state['approval']}]
 
     def _enqueue(self, queue, payload):
         if queue.full():
@@ -313,12 +352,61 @@ class InkOverlayManager:
                 continue
             self._enqueue(queue, payload)
 
+    def pending_approval_payload(self, session_id):
+        session = next((row for row in self.service.state.get('sessions', [])
+                        if row.get('id') == session_id), None)
+        if session is None:
+            return None
+        access = getattr(self.service, 'access_mode', None)
+        full = access is not None and access.full(session)
+
+        def auto_eligible(row):
+            # Match AccessMode._settle_once's ordinary-tool options predicate.
+            options = row.get('options')
+            return (full and not row.get('deliveryError') and row.get('requiresHuman') is not True
+                    and not row.get('resolutionReason') and row.get('source') != 'external'
+                    and isinstance(options, list) and bool(options)
+                    and all(isinstance(option, str) for option in options)
+                    and set(options).issubset({'allow', 'deny', 'approve', 'reject'})
+                    and any(option in options for option in ('allow', 'approve')))
+
+        approval = next((row for row in session.get('approvals', [])
+                         if row.get('status') == 'pending' and isinstance(row.get('id'), str)
+                         and not row['id'].startswith(('external:', 'capability:'))
+                         and (row.get('approvedBy') != 'full-access'
+                              or row.get('deliveryError') or row.get('requiresHuman'))
+                         and not auto_eligible(row)
+                         and row.get('resolutionReason') != 'host_restarted'), None)
+        if approval is None:
+            return None
+        text = {key: value[:4096] if isinstance(value := approval.get(key), str) else value
+                for key in ('title', 'tool', 'prompt', 'detail', 'message')}
+        tools = getattr(self.service, 'smart_tools', None)
+        if tools is not None:
+            text = tools._redact(text)
+        from .approval_policy import descriptor
+        scope = descriptor(self.service, session, approval)
+        return {
+            'sessionId': session_id, 'id': str(approval['id']),
+            'title': _bounded_text(text.get('title') or text.get('tool') or 'Approval required', 120),
+            'prompt': _approval_summary(text.get('prompt') or text.get('detail') or text.get('message') or ''),
+            'tool': _bounded_text(text['tool'], 80) if isinstance(text.get('tool'), str) and text['tool'].strip() else None,
+            'options': ['allow', 'deny'],
+            'requestHash': self.service.approval_request_hash(session, approval),
+            'approvalScope': scope['key'] if scope is not None else None,
+        }
+
+    def notify_approval(self, session_id):
+        payload = self.pending_approval_payload(session_id)
+        self._broadcast_ink_event({'type': 'ink.approval', 'approval': payload}, session_id)
+
     def project(self, session_id, *, device_id=None):
         state = self.sessions.get(session_id, {})
         status = state.get('status')
         if status and status.get('expiresAt') and status['expiresAt'] <= _iso(datetime.now(timezone.utc)):
             status = None
         return copy.deepcopy({'sessionId': session_id, 'items': list(state.get('items', {}).values()),
+                              'approval': self.pending_approval_payload(session_id),
                               'status': status, 'controlLeaseActive': self._lease_active(
                                   device_id if device_id is not None else self._device_for(
                                       self.service.clients.current.get()))})
@@ -401,11 +489,7 @@ def setup_routes(app, streams):
         # bind this request; a body cannot impersonate a different client.
         require_native(request, service.clients.current.get())
         data = await request.json()
-        try:
-            addr = ipaddress.ip_address(request.remote)
-            loopback = (getattr(addr, 'ipv4_mapped', None) or addr).is_loopback
-        except ValueError:
-            loopback = request.remote == 'localhost'
+        loopback = _loopback(request)
         if request.get('companion_device') and (not loopback or not isinstance(data, dict)
                                                or data.get('deviceId') != 'local'):
             raise AppError('Paired native overlays must register deviceId "local" from loopback.', 403)
@@ -416,6 +500,40 @@ def setup_routes(app, streams):
     async def lease_ack(request):
         require_client(request)
         return web.json_response(manager.acknowledge_lease(await request.json()))
+
+    async def approval_respond(request):
+        require_client(request)
+        if request.get('companion_device') and not _loopback(request):
+            raise AppError('Paired native overlay approvals require loopback.', 403)
+        try:
+            data = await request.json()
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise AppError('Supply an approval response JSON object.', 400) from exc
+        if (not isinstance(data, dict)
+                or set(data) - {'sessionId', 'id', 'decision', 'expectedRequestHash', 'expectedApprovalScope'}
+                or any(not isinstance(data.get(key), str) or not data[key].strip()
+                       or len(data[key]) > limit for key, limit in (
+                           ('sessionId', 200), ('id', 100), ('expectedRequestHash', 64)))
+                or not isinstance(data.get('decision'), str)
+                or data['decision'] not in {'allow', 'deny', 'approve', 'reject'}
+                or 'expectedApprovalScope' in data and (
+                    not isinstance(data['expectedApprovalScope'], str)
+                    or not data['expectedApprovalScope'].strip() or len(data['expectedApprovalScope']) > 64)):
+            raise AppError('Supply sessionId, id, an allow/deny decision and non-empty expectedRequestHash.', 400)
+        if data['id'].startswith('external:'):
+            raise AppError('Answer external agent choices in chat.', 409)
+        if data['id'].startswith('capability:'):
+            raise AppError('Review configuration permission requests in Amplifier.', 409)
+        from .approval_policy import descriptor
+        from .device_pairing import command_admission, companion_receipt
+        session = service._session(data['sessionId'])
+        approval = next((row for row in session.get('approvals', []) if row['id'] == data['id']), None)
+        if approval is not None and descriptor(service, session, approval) is not None and not data.get('expectedApprovalScope'):
+            raise AppError('Supply expectedApprovalScope for this scope-bound request.', 400)
+        task = service._task(service.dispatch('approval.respond', data, origin='ui',
+                            include_state=False, admission_check=command_admission(request)))
+        receipt = await asyncio.shield(task)
+        return web.json_response(companion_receipt(receipt) if request.get('companion_device') else receipt)
 
     async def events(request):
         client_id = require_client(request)
@@ -469,4 +587,5 @@ def setup_routes(app, streams):
 
     app.router.add_post('/api/ink/windows', windows)
     app.router.add_post('/api/ink/lease-ack', lease_ack)
+    app.router.add_post('/api/ink/approval-respond', approval_respond)
     app.router.add_get('/api/ink/events', events)
