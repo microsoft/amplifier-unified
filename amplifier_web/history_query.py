@@ -24,10 +24,14 @@ SCHEMA = {"type": "object", "properties": {
     "nativeProject": {"type":"string", "maxLength":4000},
     "session_id": {"type": "string", "maxLength": 200},
     "offset": {"type": "integer", "minimum": 0},
-    "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+    "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+    "tail": {"type": "boolean"},
     "text_offset": {"type": "integer", "minimum": 0},
-    "text_limit": {"type": "integer", "minimum": 1, "maximum": 4000},
+    "text_limit": {"type": "integer", "minimum": 1, "maximum": 100000},
 }, "required": ["action"], "additionalProperties": False}
+
+_READ_TEXT_BUDGET = 100_000
+_SEARCH_MATCHES_PER_SESSION = 25
 
 
 def _rows(session):
@@ -211,21 +215,34 @@ async def query_history(service, args, caller_id):
         finally:
             mark(timing, 'history.read.end')
         require(service, caller_id, session['id'], scope)
-        start, size = args.get("text_offset", 0), args.get("text_limit", 2000)
+        start, requested_size = args.get("text_offset", 0), args.get("text_limit", 16000)
+        page_start = max(0, len(messages) - limit) if args.get("tail") and "offset" not in args else offset
         values = []
-        # Bound total returned text even when a caller asks for fifty messages.
-        size = min(size, max(100, 16000 // limit))
+        remaining = _READ_TEXT_BUDGET
         from .peer_attribution import derive
-        selected = derive(session, messages[offset:offset + limit], resolver)
-        for i, row in enumerate(selected, offset):
+        selected = derive(session, messages[page_start:page_start + limit], resolver)
+        stopped_at = None
+        for i, row in enumerate(selected, page_start):
+            if values and remaining <= 0:
+                stopped_at = i
+                break
             text = row.get("text", "")
+            take = min(requested_size, max(1, remaining))
+            chunk = text[start:start + take]
+            remaining -= len(chunk)
             values.append({"index": i, "message_id": row.get("id"), "role": row.get("role"),
-                "text": text[start:start + size], "text_offset": start,
-                "next_text_offset": start + size if start + size < len(text) else None})
+                "text": chunk, "text_offset": start,
+                "next_text_offset": start + take if start + take < len(text) else None})
             if row.get("attribution"):
                 values[-1]["attribution"] = row["attribution"]
-        return {**base, "session": _identity(session), "revision": revision, "messages": values,
-                "next_offset": offset + limit if offset + limit < len(messages) else None}
+        next_offset = (
+            stopped_at
+            if stopped_at is not None
+            else (page_start + limit if page_start + limit < len(messages) else None)
+        )
+        return {**base, "session": _identity(session), "revision": revision,
+                "total_messages": len(messages), "messages": values,
+                "next_offset": next_offset}
     page = sessions
     items, errors = [], []
     for session in page:
@@ -250,7 +267,7 @@ async def query_history(service, args, caller_id):
                 if at >= 0:
                     matches.append({"index": i, "message_id": row.get("id"), "role": row.get("role"),
                                     "snippet": text[max(0, at - 80):at + 240]})
-                    if len(matches) == 3:
+                    if len(matches) == _SEARCH_MATCHES_PER_SESSION:
                         break
             if not metadata_match and not matches:
                 continue

@@ -387,3 +387,55 @@ def test_anchored_assistant_messages_are_aliased_once_without_duplication(tmp_pa
     assert [row['id'] for row in rows_ambig] == [
         'native-interim', 'live-final', 'live-interim', 'live-pending', 'live-interim-dup',
     ]
+
+
+async def test_history_read_tail_total_and_remaining_text_budget():
+    from amplifier_web import history_query as history
+
+    messages = [{'id': f'm-{i}', 'role': 'user' if i % 2 == 0 else 'assistant', 'text': f'msg {i}'}
+                for i in range(60)]
+    messages[10]['text'] = 'L' * 6000
+    messages[59]['text'] = 'TAIL_FINAL ' + 'Z' * 3000
+    session = {'id': 's', 'workspace': '/w', 'createdAt': 1, 'messages': messages}
+    service = _query_service([session])
+
+    # limit=50 must not crush messages[10] to 16000 // 50 = 320 chars.
+    first = await history.query_history(service, {'action': 'read', 'session_id': 's', 'limit': 50}, 's')
+    assert first['total_messages'] == 60
+    assert len(first['messages']) == 50
+    assert first['messages'][10]['text'] == 'L' * 6000
+    assert first['messages'][10]['next_text_offset'] is None
+    assert first['next_offset'] == 50
+
+    # tail=True jumps straight to the last N messages with exact indices.
+    tail = await history.query_history(service, {'action': 'read', 'session_id': 's', 'tail': True, 'limit': 5}, 's')
+    assert tail['total_messages'] == 60
+    assert [m['index'] for m in tail['messages']] == [55, 56, 57, 58, 59]
+    assert tail['messages'][-1]['text'] == 'TAIL_FINAL ' + 'Z' * 3000
+    assert tail['next_offset'] is None
+
+    # Huge messages still stop cleanly at the 100k budget and set next_offset.
+    huge_messages = [{'id': f'h-{i}', 'role': 'assistant', 'text': 'H' * 40000} for i in range(4)]
+    huge_session = {'id': 'h', 'workspace': '/w', 'createdAt': 2, 'messages': huge_messages}
+    huge_service = _query_service([huge_session])
+    page = await history.query_history(
+        huge_service, {'action': 'read', 'session_id': 'h', 'limit': 4, 'text_limit': 40000}, 'h'
+    )
+    assert page['total_messages'] == 4
+    assert len(page['messages']) == 3
+    assert len(page['messages'][0]['text']) == 40000
+    assert len(page['messages'][1]['text']) == 40000
+    assert len(page['messages'][2]['text']) == 20000
+    assert page['messages'][2]['next_text_offset'] == 20000
+    assert page['next_offset'] == 3
+
+
+async def test_history_search_returns_more_than_three_matches():
+    from amplifier_web import history_query as history
+
+    messages = [{'id': f'm-{i}', 'role': 'assistant', 'text': f'needle match {i}'} for i in range(15)]
+    session = {'id': 's', 'workspace': '/w', 'createdAt': 1, 'messages': messages}
+    service = _query_service([session])
+
+    result = await history.query_history(service, {'action': 'search', 'query': 'needle'}, 's')
+    assert len(result['items'][0]['matches']) == 15
