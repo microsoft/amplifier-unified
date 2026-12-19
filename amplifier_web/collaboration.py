@@ -1228,6 +1228,133 @@ class Collaboration:
             AND json_extract(receipt,'$.subscription.status')='backpressured' LIMIT 64""", (sid,)).fetchall():
             self.enqueue_continuation(json.loads(encoded))
 
+    def _submitting_external_receipt(self, identity):
+        row = self.service.db.execute("SELECT receipt FROM commands WHERE id=?", (identity,)).fetchone()
+        if not row:
+            return None
+        receipt = json.loads(row[0])
+        if receipt.get("commandAction") != "coordination.send" or receipt.get("delivery") != "submitting":
+            return None
+        return receipt
+
+    def observe_external_dispatch(self, identity, agent_id):
+        """Mark a submitting external peer request accepted once ACP prompt dispatch begins. Caller holds service.lock."""
+        receipt = self._submitting_external_receipt(identity)
+        if receipt is None:
+            return
+        receipt["delivery"] = "accepted"
+        receipt["admissionMode"] = "external"
+        receipt["admission"] = {"accepted": True, "mode": "external", "agentId": agent_id}
+        receipt.pop("detail", None)
+        self.observe_admission(receipt)
+        self.publish_receipt(receipt)
+
+    def observe_external_failure(self, identity, reason):
+        """Settle a submitting external peer request suppressed if it failed before ACP prompt dispatch. Caller holds service.lock."""
+        receipt = self._submitting_external_receipt(identity)
+        if receipt is None:
+            return
+        receipt.update(delivery="suppressed", detail=reason, admission={"accepted": False, "reason": reason})
+        self.observe_admission(receipt)
+        self.publish_receipt(receipt)
+
+    def _prepare_external_drain(self, sid, identity, target, receipt):
+        """Prepare one queued peer message for direct external-agent delivery. Caller holds service.lock."""
+        from .cold_display import cold_snapshot
+        from .errors import AppError
+        from .execution import ensure_turn
+        from .external_conversation import is_shared
+
+        ext = self.service.external_conversations
+        if is_shared(target):
+            receipt.update(delivery="suppressed", detail="Shared external rooms do not support peer follow-ups.")
+            self.observe_admission(receipt)
+            self.publish_receipt(receipt)
+            self.cancel_expiry(identity)
+            return "continue", None
+        if (target.get("status") in BUSY or sid in ext.turns or ext.closing
+                or target.get("queuedMessages", {}).get("items")):
+            return "break", None
+        hydrated = self.service._session(sid)
+        message = next(
+            (row for row in reversed(hydrated.get("messages", []))
+             if row.get("inputId") == identity and row.get("role") == "user"),
+            None,
+        )
+        if message is None:
+            receipt.update(delivery="suppressed", detail="The saved host-attributed input is unavailable.")
+            self.observe_admission(receipt)
+            self.publish_receipt(receipt)
+            self.cancel_expiry(identity)
+            return "continue", None
+        recipient_id = message.get("recipientAgentId")
+        try:
+            binding, _, _ = ext.selected(hydrated, recipient_id)
+            if (sid, binding["id"]) in ext.editing:
+                return "break", None
+            ext.guard(hydrated, "conversation.send", {"recipientAgentId": recipient_id}, admitted=True)
+        except AppError as exc:
+            receipt.update(delivery="suppressed", detail=str(exc))
+            self.observe_admission(receipt)
+            self.publish_receipt(receipt)
+            self.cancel_expiry(identity)
+            return "continue", None
+        receipt["admissionOrder"] = self.service.db.execute(
+            """SELECT coalesce(max(json_extract(receipt,'$.admissionOrder')),0)+1
+               FROM commands WHERE json_extract(receipt,'$.commandAction')='coordination.send'
+               AND json_extract(receipt,'$.target.sessionId')=?""",
+            (sid,),
+        ).fetchone()[0]
+        receipt["admittedAt"] = time.time()
+        receipt["delivery"] = "submitting"
+        receipt.pop("admission", None)
+        receipt.pop("detail", None)
+        self.save(identity, receipt)
+        self.service.db.commit()
+        self.cancel_expiry(identity)
+        if not message.get("recipientAgentId"):
+            ext.capture_recipient(hydrated, message, binding["id"])
+        message["delivery"] = {"status": "sending"}
+        ensure_turn(hydrated, identity, message["text"])
+        hydrated["status"] = "working"
+        if not hydrated.get("failure"):
+            hydrated.pop("error", None)
+        ext.admit(hydrated, message)
+        self.service._publish_changes(sessions={sid})
+        return "dispatch", (cold_snapshot(hydrated), message["text"])
+
+    async def _dispatch_external_drain(self, sid, identity, payload):
+        snapshot, text = payload
+        try:
+            res = await self.service.external_conversations.send(snapshot, text, identity, preserve_draft=True)
+            if not isinstance(res, dict) or res.get("delivery") != "sending":
+                async with self.service.lock:
+                    self.observe_external_failure(
+                        identity,
+                        "The recipient was interrupted before external dispatch.",
+                    )
+                return False
+            return True
+        except BaseException as exc:
+            reason = "The external turn was cancelled before dispatch." if isinstance(exc, asyncio.CancelledError) else str(exc)
+            async with self.service.lock:
+                current = self.service._session(sid)
+                turn_started = sid in self.service.external_conversations.turns
+                if not turn_started:
+                    self.observe_external_failure(identity, reason)
+                    self.service._delivery(current, identity, "failed")
+                    if current.get("externalAgent", {}).get("activeInputId") == identity:
+                        current["externalAgent"].pop("activeInputId", None)
+                        current["externalAgent"].pop("activeAgentId", None)
+                        current["externalAgent"]["status"] = "idle"
+                        current["status"] = "idle"
+                        from .execution import finish
+                        finish(current, "error")
+                    self.service._publish_changes(sessions={sid})
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            return turn_started
+
     async def drain(self, sid):
         if sid in self.draining:
             self.redrain.add(sid)  # Retain a lifecycle edge that beats its admission acknowledgement.
@@ -1265,26 +1392,41 @@ class Collaboration:
                         self.cancel_expiry(identity)
                         freed_return = freed_return or bool(receipt.get('dependencyRequestId'))
                         continue
-                    if (target.get("status") in BUSY and not automatic_delivery(receipt) or target.get('configurationBusy')
-                            or target.get('pendingConfiguration', {}).get('phase') in {'queued', 'applying'}
-                            or target.get('pendingConfiguration', {}).get('recoveryRequired')
-                            or target.get('pendingConfiguration', {}).get('phase') == 'error'
-                            and target.get('pendingConfiguration', {}).get('effect', 'none') != 'none'):
+                    from .external_conversation import is_external
+                    if is_external(target):
+                        ext_action, ext_payload = self._prepare_external_drain(sid, identity, target, receipt)
+                        if ext_action == "break":
+                            break
+                        if ext_action == "continue":
+                            freed_return = freed_return or bool(receipt.get('dependencyRequestId'))
+                            continue
+                    else:
+                        ext_payload = None
+                    if ext_payload is None:
+                        if (target.get("status") in BUSY and not automatic_delivery(receipt) or target.get('configurationBusy')
+                                or target.get('pendingConfiguration', {}).get('phase') in {'queued', 'applying'}
+                                or target.get('pendingConfiguration', {}).get('recoveryRequired')
+                                or target.get('pendingConfiguration', {}).get('phase') == 'error'
+                                and target.get('pendingConfiguration', {}).get('effect', 'none') != 'none'):
+                            break
+                        # Durable claim precedes any runtime effect. Unknown never
+                        # returns to queued, including cancellation and restart.
+                        receipt['admissionOrder'] = self.service.db.execute("""SELECT coalesce(max(json_extract(receipt,'$.admissionOrder')),0)+1
+                            FROM commands WHERE json_extract(receipt,'$.commandAction')='coordination.send'
+                            AND json_extract(receipt,'$.target.sessionId')=?""", (sid,)).fetchone()[0]
+                        receipt['admittedAt'] = time.time()
+                        receipt["delivery"] = "submitting"
+                        # This field describes only the newly claimed attempt. A
+                        # previous safe wait is not absence proof for this control.
+                        receipt.pop("admission", None)
+                        self.save(identity, receipt)
+                        self.service.db.commit()
+                        self.cancel_expiry(identity)
+                        snapshot = copy.deepcopy(target)
+                if ext_payload is not None:
+                    if await self._dispatch_external_drain(sid, identity, ext_payload):
                         break
-                    # Durable claim precedes any runtime effect. Unknown never
-                    # returns to queued, including cancellation and restart.
-                    receipt['admissionOrder'] = self.service.db.execute("""SELECT coalesce(max(json_extract(receipt,'$.admissionOrder')),0)+1
-                        FROM commands WHERE json_extract(receipt,'$.commandAction')='coordination.send'
-                        AND json_extract(receipt,'$.target.sessionId')=?""", (sid,)).fetchone()[0]
-                    receipt['admittedAt'] = time.time()
-                    receipt["delivery"] = "submitting"
-                    # This field describes only the newly claimed attempt. A
-                    # previous safe wait is not absence proof for this control.
-                    receipt.pop("admission", None)
-                    self.save(identity, receipt)
-                    self.service.db.commit()
-                    self.cancel_expiry(identity)
-                    snapshot = copy.deepcopy(target)
+                    continue
                 arguments = {"inputId": identity, **intake_task_binding(receipt)}
                 if automatic_delivery(receipt):
                     arguments['automaticDelivery'] = True
@@ -2179,7 +2321,10 @@ class Collaboration:
                         or args["sessionId"] != source["id"] or request.get("protocol") != PROTOCOL
                         or request.get("workspace") != source["workspace"]):
                     self.error("A wait must bind this sender's exact current request.")
-                self.request_target(source, request, hydrate=False)
+                sub_target = self.request_target(source, request, hydrate=False)
+                from .external_conversation import is_external
+                if is_external(sub_target):
+                    self.error("Automatic return subscriptions are not supported for external-agent conversations.", 409)
                 if request.get("subscription"):
                     return {"accepted": True, "result": request["subscription"], "duplicate": True}
                 self.require_inbox_slot(source['id'])
@@ -2271,7 +2416,18 @@ class Collaboration:
                     if not self.can_steer(target):
                         return {"accepted": False, "result": {"supported": False, "effect": "none",
                             "reason": "No supported active generation-anchored recipient adapter."}}
-                if mode in {"queue", "auto"} and not hasattr(self.service.runtime, "collaboration_input"):
+                from .external_conversation import is_external, is_shared
+                external_target = is_external(target)
+                if external_target:
+                    if is_shared(target) and mode != "notify":
+                        self.error("Peer follow-ups require a direct external-agent conversation; shared external rooms are not supported.", 409)
+                    if notify_return:
+                        self.error("Automatic return notifications are not supported for external-agent conversations.", 409)
+                    if any(args.get(key) for key in ("resume", "resumeHandoff", "scheduleRepair")):
+                        self.error("Native resume and schedule repair handoffs are not supported for external-agent conversations.", 409)
+                    if mode != "notify":
+                        self.service.external_conversations.selected(target)
+                elif mode in {"queue", "auto"} and not hasattr(self.service.runtime, "collaboration_input"):
                     return {"accepted": False, "result": {"supported": False, "effect": "none",
                         "reason": "This runtime lacks guarded idle peer admission."}}
                 if not args["text"].strip():
@@ -2377,6 +2533,8 @@ class Collaboration:
                 target["historyManaged"] = False
                 message = self.service._message(target, "user", args["text"], "peer", inputId=identity,
                                                inputOrigin="peer", peerEnvelope=envelope)
+                if external_target and not is_shared(target):
+                    self.service.external_conversations.capture_recipient(target, message)
                 receipt = {"accepted": True, "commandAction": "coordination.send", "requestId": identity,
                     "inputId": identity, "messageId": message["id"], "senderSessionId": source["id"],
                     "endpointBindingVersion": 1,

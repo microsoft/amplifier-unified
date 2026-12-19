@@ -191,6 +191,10 @@ def source_identity(selected):
     return hashlib.sha256(json.dumps(source, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
+class PeerDispatchRefusal(ValueError):
+    """Host-authored pre-dispatch refusal reason safe for the requesting peer."""
+
+
 @dataclass
 class Turn:
     input_id: str
@@ -540,6 +544,8 @@ class ExternalConversations:
                 if session.get('status') == 'idle' and session.get('queuedMessages', {}).get('items'):
                     from .external_queue import drain
                     self.service._task(drain(self.service, sid))
+                elif session.get('status') in {'idle', 'stopped', 'error'} and getattr(self.service, 'collaboration', None) is not None:
+                    self.service._task(self.service.collaboration.drain(sid))
 
     async def _settle_requested_return(self, sid, turn, *, response=None, cancelled=False, error=None, uncertain=False):
         from .chat_navigation import settle_activity
@@ -689,6 +695,8 @@ class ExternalConversations:
                 session = self.service._session(sid)
                 if is_shared(session):
                     self.shared._schedule(session)
+                elif session.get('status') == 'idle' and getattr(self.service, 'collaboration', None) is not None:
+                    self.service._task(self.service.collaboration.drain(sid))
                 self.consider_retirement(session, identity, participant)
 
     def _mcp_providers(self, sid, identity):
@@ -741,14 +749,28 @@ class ExternalConversations:
                 current_source = next(row for row in reversed(session['messages'])
                                       if row.get('inputId') == turn.input_id and row['role'] == 'user')
                 if current_source != source_proof:
-                    raise ValueError('The original source changed before external dispatch.')
+                    raise PeerDispatchRefusal('The original source changed before external dispatch.')
+                if source_proof.get('inputOrigin') == 'peer' and getattr(self.service, 'collaboration', None) is not None:
+                    from .update_drain import held, owner_waiting
+                    if held(self.service) or owner_waiting(self.service, sid):
+                        raise PeerDispatchRefusal('Waiting for the app update.')
+                    peer_receipt = self.service.collaboration.receipt(turn.input_id)
+                    guard_reason = self.service.collaboration.guard(peer_receipt)
+                    if guard_reason:
+                        raise PeerDispatchRefusal(guard_reason)
                 ensure_turn(session, turn.input_id, text[:100])
                 session['externalAgent']['status'] = 'working'
                 addressed(session, turn.agent_id)['status'] = 'working'
+                if source_proof.get('inputOrigin') == 'peer' and getattr(self.service, 'collaboration', None) is not None:
+                    self.service.collaboration.observe_external_dispatch(turn.input_id, turn.agent_id)
                 self.service._publish_changes(sessions={sid})
                 turn.dispatched = True
             context = shared_context(session, turn.input_id)
-            response = await turn.participant.prompt(text, context=context, content=content,
+            prompt_text = text
+            if source_proof.get('inputOrigin') == 'peer' and source_proof.get('peerEnvelope'):
+                from amplifier_operations.coordination import peer_input
+                prompt_text = peer_input(source_proof['peerEnvelope'], text)
+            response = await turn.participant.prompt(prompt_text, context=context, content=content,
                 metadata=turn.participant.source_metadata(turn.input_id, self.shared._actor(source_proof)[0], sid))
             await self._settle(sid, turn, 'accepted',
                                'stopped' if response.stop_reason == 'cancelled' else 'idle',
@@ -756,6 +778,11 @@ class ExternalConversations:
         except asyncio.CancelledError:
             turn.stop = True
             uncertain = turn.dispatched or turn.prior_uncertain
+            if not turn.dispatched and getattr(self.service, 'collaboration', None) is not None:
+                async with self.service.lock:
+                    self.service.collaboration.observe_external_failure(
+                        turn.input_id, 'The external turn was cancelled before dispatch.',
+                    )
             await self._settle(sid, turn, 'unknown' if uncertain else 'failed',
                                'unknown' if uncertain else 'stopped')
             # Keep admission owned until the SDK retires this connection. A
@@ -772,6 +799,10 @@ class ExternalConversations:
                 message = 'External delivery could not be confirmed. Work was not replayed.'
             elif isinstance(error, ProjectWorkspaceError):
                 message = str(error)
+            if not turn.dispatched and getattr(self.service, 'collaboration', None) is not None:
+                safe_reason = str(error) if isinstance(error, (PeerDispatchRefusal, ProjectWorkspaceError)) else message
+                async with self.service.lock:
+                    self.service.collaboration.observe_external_failure(turn.input_id, safe_reason)
             await self._settle(sid, turn, 'unknown' if uncertain else 'failed',
                                'unknown' if uncertain else 'error', error=message)
             if not getattr(turn.participant, '_retirement_uncertain', False):
@@ -785,6 +816,8 @@ class ExternalConversations:
                 if session.get('status') == 'idle' and session.get('queuedMessages', {}).get('items'):
                     from .external_queue import drain
                     self.service._task(drain(self.service, sid))
+                elif session.get('status') in {'idle', 'stopped', 'error'} and getattr(self.service, 'collaboration', None) is not None:
+                    self.service._task(self.service.collaboration.drain(sid))
 
     async def _update(self, sid, identity, update):
         turn = self.turns.get(sid)
@@ -1077,6 +1110,11 @@ class ExternalConversations:
                 if turn.requested_return_id:
                     await self._settle_requested_return(sid, turn, cancelled=True, uncertain=False)
                 else:
+                    if getattr(self.service, 'collaboration', None) is not None:
+                        async with self.service.lock:
+                            self.service.collaboration.observe_external_failure(
+                                turn.input_id, 'The external turn was cancelled before dispatch.',
+                            )
                     await self._settle(sid, turn, 'unknown' if turn.prior_uncertain else 'failed',
                                        'unknown' if turn.prior_uncertain else 'stopped')
                 self.turns.pop(sid)

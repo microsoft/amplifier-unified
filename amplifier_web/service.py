@@ -5459,7 +5459,7 @@ class AppService:
                     receipt['navigationPost'] = copy.deepcopy(message['navigationPost'])
         # Exact runtime evidence can reconcile the bound message, but does not
         # authorize replacing malformed command evidence with an invented receipt.
-        if row and parsed_receipt is not None:
+        if row and parsed_receipt is not None and parsed_receipt.get('commandAction') != 'coordination.send':
             if status == 'accepted' and message_bound:
                 # Acceptance/consumption and this receipt commit in the next
                 # synchronous owned publication under the service lock. Keep

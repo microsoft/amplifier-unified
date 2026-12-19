@@ -212,7 +212,7 @@ class SharedConversations:
         origin = message.get('inputOrigin', 'unknown')
         kind = actor.get('kind') if isinstance(actor, dict) else None
         identity = actor.get('id') if isinstance(actor, dict) else None
-        known = False if kind == 'human' or origin in {'ui', 'user'} else True if kind in {'agent', 'system'} or origin in {'agent', 'system'} else None
+        known = False if kind == 'human' or origin in {'ui', 'user'} else True if kind in {'agent', 'system'} or origin in {'agent', 'system', 'peer'} else None
         # Unknown provenance never gains the attention profile's human priority.
         return identity or 'source:' + origin, known
 
