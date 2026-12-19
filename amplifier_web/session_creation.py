@@ -2,6 +2,7 @@
 import copy
 import json
 from pathlib import Path
+import re
 import uuid
 
 from .host.config import write_private
@@ -110,6 +111,9 @@ def configuration_changes(previous, current):
     return sorted(key for key in before.keys() | after.keys() if before.get(key) != after.get(key))
 
 
+_ENV_REFERENCE = re.compile(r"\$(?:\{[A-Za-z_][A-Za-z0-9_]*[^}]*\}|[A-Za-z_][A-Za-z0-9_]*)")
+
+
 def _rebind_managed_workspace(plan, source_workspace, target_workspace):
     """Rebind inherited managed-chat file-access paths from source to target folder."""
     if not isinstance(plan, dict):
@@ -120,7 +124,7 @@ def _rebind_managed_workspace(plan, source_workspace, target_workspace):
         return plan
 
     def rebind_path(value):
-        if not isinstance(value, str) or not value.strip() or '$' in value:
+        if not isinstance(value, str) or not value.strip() or _ENV_REFERENCE.search(value):
             return value
         candidate = Path(value).expanduser()
         if not candidate.is_absolute():
@@ -134,6 +138,17 @@ def _rebind_managed_workspace(plan, source_workspace, target_workspace):
     def rebind_list(values):
         return list(dict.fromkeys(rebind_path(item) for item in values))
 
+    def rebind_denied_list(values):
+        # Retain original source denials alongside rebound destination paths so a
+        # scheduled child can never access a folder its parent was explicitly denied.
+        result = []
+        for item in values:
+            result.append(item)
+            rebound = rebind_path(item)
+            if rebound != item:
+                result.append(rebound)
+        return list(dict.fromkeys(result))
+
     def rebind_paths(value):
         if isinstance(value, str):
             return rebind_path(value)
@@ -141,16 +156,28 @@ def _rebind_managed_workspace(plan, source_workspace, target_workspace):
             return rebind_list(value)
         return value
 
+    def rebind_denied_paths(value):
+        if isinstance(value, str):
+            rebound = rebind_path(value)
+            return [value, rebound] if rebound != value else value
+        if isinstance(value, list):
+            return rebind_denied_list(value)
+        return value
+
     def rebind_search_target(target):
-        for key in ('allowed_paths', 'denied_paths'):
-            if key in target:
-                target[key] = rebind_paths(target[key])
+        if 'allowed_paths' in target:
+            target['allowed_paths'] = rebind_paths(target['allowed_paths'])
+        if 'denied_paths' in target:
+            target['denied_paths'] = rebind_denied_paths(target['denied_paths'])
 
     def rebind_config(module, cfg):
         if module in {'tool-filesystem', 'tool-apply-patch', 'tool-image'}:
-            for key in ('allowed_write_paths', 'denied_write_paths', 'allowed_read_paths', 'denied_read_paths'):
+            for key in ('allowed_write_paths', 'allowed_read_paths'):
                 if isinstance(cfg.get(key), list):
                     cfg[key] = rebind_list(cfg[key])
+            for key in ('denied_write_paths', 'denied_read_paths'):
+                if isinstance(cfg.get(key), list):
+                    cfg[key] = rebind_denied_list(cfg[key])
         elif module == 'tool-search':
             rebind_search_target(cfg)
             for sub in ('grep', 'glob'):

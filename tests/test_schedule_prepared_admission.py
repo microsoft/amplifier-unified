@@ -952,7 +952,7 @@ async def prepared_occurrences(tmp_path, monkeypatch, selection, authorization, 
                 path.write_text(json.dumps(report, indent=2))
 
 
-async def _file_access_schedule_fixture(tmp_path, monkeypatch, *, managed=False):
+async def _file_access_schedule_fixture(tmp_path, monkeypatch):
     import amplifier_module_context_simple as context
     import amplifier_module_hook_context_intelligence as capture
     import amplifier_module_loop_live as loop
@@ -1047,7 +1047,7 @@ async def _file_access_schedule_fixture(tmp_path, monkeypatch, *, managed=False)
 async def test_destination_file_access_policy_passes_admission(tmp_path, monkeypatch, scenario):
     managed = scenario in {'managed_default_policy', 'managed_global_write_policy'}
     app, runtime, now, bundle, workspace, extra_dir, denied_dir, shared, home = await _file_access_schedule_fixture(
-        tmp_path, monkeypatch, managed=managed)
+        tmp_path, monkeypatch)
     try:
         if scenario == 'managed_global_write_policy':
             update_settings(shared / 'settings.yaml', lambda s: s.setdefault('overrides', {}).setdefault(
@@ -1124,7 +1124,7 @@ async def test_destination_file_access_policy_passes_admission(tmp_path, monkeyp
             if scenario == 'managed_default_policy':
                 assert target_workspace != source_workspace
                 expected_paths = [str(target_workspace)]
-                expected_secret = [str(target_workspace / 'secret')]
+                expected_secret = [str(source_workspace / 'secret'), str(target_workspace / 'secret')]
                 assert root_fs['allowed_write_paths'] == expected_paths
                 assert agent_fs['allowed_write_paths'] == expected_paths
                 assert str(source_workspace) not in root_fs['allowed_write_paths']
@@ -1134,7 +1134,11 @@ async def test_destination_file_access_policy_passes_admission(tmp_path, monkeyp
                     assert search_cfg['glob']['allowed_paths'] == expected_paths
                     assert search_cfg['grep']['denied_paths'] == expected_secret
                     assert search_cfg['glob']['denied_paths'] == expected_secret
-                    assert str(source_workspace) not in json.dumps(search_cfg)
+                    assert str(source_workspace) not in json.dumps({
+                        'allowed_paths': search_cfg['allowed_paths'],
+                        'grep_allowed': search_cfg['grep']['allowed_paths'],
+                        'glob_allowed': search_cfg['glob']['allowed_paths'],
+                    })
             elif scenario == 'managed_global_write_policy':
                 assert target_workspace != source_workspace
                 expected_paths = [str(target_workspace), str(extra_dir.resolve())]
@@ -1162,11 +1166,12 @@ async def test_destination_file_access_policy_passes_admission(tmp_path, monkeyp
     'plan_tools_mutation',
     'plan_agents_mutation',
     'out_of_band_policy_change',
+    'access_mode_flip_to_full',
     'post_mount_effective_tamper',
 ])
 async def test_genuine_plan_tools_and_agents_drift_refuses_admission(tmp_path, monkeypatch, drift):
     app, runtime, now, bundle, workspace, extra_dir, denied_dir, shared, home = await _file_access_schedule_fixture(
-        tmp_path, monkeypatch, managed=False)
+        tmp_path, monkeypatch)
     try:
         await app.dispatch('session.create', {'bundle': str(bundle), 'workspace': str(workspace)})
         source_id = app._session()['id']
@@ -1201,6 +1206,9 @@ async def test_genuine_plan_tools_and_agents_drift_refuses_admission(tmp_path, m
                     update_settings(shared / 'settings.yaml', lambda s: s.setdefault('overrides', {}).setdefault(
                         'tool-filesystem', {}).setdefault('config', {}).update(
                         denied_write_paths=[str(denied_dir.resolve())]))
+                elif drift == 'access_mode_flip_to_full':
+                    from test_full_feedback import mode
+                    await mode(app, app._session(target_id))
             return await original_dispatch(action, args, **kwargs)
 
         async def inject_post_mount_drift(identity, operation, args, *, guard=None):
@@ -1232,6 +1240,7 @@ async def test_genuine_plan_tools_and_agents_drift_refuses_admission(tmp_path, m
             'plan_tools_mutation': ['plan.tools'],
             'plan_agents_mutation': ['plan.agents'],
             'out_of_band_policy_change': ['plan.agents', 'plan.tools'],
+            'access_mode_flip_to_full': ['plan.agents', 'plan.tools'],
             'post_mount_effective_tamper': ['plan.agents', 'plan.tools'],
         }[drift]
         assert comparison['changedCategories'] == expected_categories
