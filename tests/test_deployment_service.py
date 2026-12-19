@@ -650,6 +650,8 @@ def test_macos_launchd_wraps_with_service_helper_app_when_installed(tmp_path, mo
                       str(data_dir.resolve()), "--workspace", str(workspace.resolve()), "serve"]
     assert plist["ProgramArguments"] == [str(helper), *expected_inner]
     assert plist["AssociatedBundleIdentifiers"] == [deployment_service.MACOS_APP_BUNDLE_ID]
+    assert plist["KeepAlive"] is True
+    assert plist["ThrottleInterval"] == deployment_service.LAUNCHD_THROTTLE_INTERVAL
     assert deployment_service.managed_launchd(data_dir)
     assert deployment_service.registration_targets(
         plist_bytes, home=data_dir.resolve(), launcher="/fixture/bin/amplifier-unified",
@@ -664,6 +666,17 @@ def test_macos_launchd_wraps_with_service_helper_app_when_installed(tmp_path, mo
     forged_assoc = dict(plist, AssociatedBundleIdentifiers=["com.example.other"])
     with pytest.raises(ValueError, match="customized"):
         consumer_setup_discovery._definition(plistlib.dumps(forged_assoc))
+    forged_throttle = dict(plist, ThrottleInterval=1)
+    with pytest.raises(ValueError, match="customized"):
+        consumer_setup_discovery._definition(plistlib.dumps(forged_throttle))
+    forged_throttle_bool = dict(plist, ThrottleInterval=True)
+    with pytest.raises(ValueError, match="customized"):
+        consumer_setup_discovery._definition(plistlib.dumps(forged_throttle_bool))
+    assert not deployment_service.registration_targets(
+        plistlib.dumps(forged_throttle), home=data_dir.resolve(), launcher="/fixture/bin/amplifier-unified",
+        workspace=workspace.resolve(),
+        ownership=plist["EnvironmentVariables"]["AMPLIFIER_SESSION_STATE_HOME"],
+    )
     forged_wrapper = dict(plist, ProgramArguments=["/tmp/evil-wrapper", *expected_inner])
     with pytest.raises(ValueError, match="different launcher"):
         consumer_setup_discovery._definition(plistlib.dumps(forged_wrapper))
@@ -681,6 +694,7 @@ def test_macos_launchd_headless_install_omits_service_helper_when_absent(tmp_pat
     plist = plistlib.loads((tmp_path / "agent.plist").read_bytes())
     assert plist["ProgramArguments"][0] == "/fixture/bin/amplifier-unified"
     assert "AssociatedBundleIdentifiers" not in plist
+    assert plist["ThrottleInterval"] == deployment_service.LAUNCHD_THROTTLE_INTERVAL
 
 
 def test_prepare_managed_shutdown_migrates_legacy_macos_launchd_for_helper_app(tmp_path, monkeypatch):

@@ -96,15 +96,56 @@ async def test_aiohttp_bind_order_runs_startup_then_cleans_up_all_sites(monkeypa
     print("aiohttp ordering:", events)
 
 
-@pytest.mark.parametrize("binds", [[MISSING], [MISSING, "127.0.0.1"], ["127.0.0.1", MISSING]])
-def test_cli_reports_unavailable_numeric_bind_without_raw_oserror(tmp_path, monkeypatch, capsys, binds):
+def test_cli_reports_unavailable_numeric_bind_without_raw_oserror(tmp_path, monkeypatch, capsys):
     _minimal_cli(monkeypatch, tmp_path)
     _missing_bind(monkeypatch)
-    _configure(tmp_path, binds)
+    _configure(tmp_path, [MISSING])
     monkeypatch.setattr(cli.threading, "Timer", lambda *a, **kw: pytest.fail("Browser before bind"))
     with pytest.raises(SystemExit, match="not available on this computer"):
         cli._serve_unlocked(cli._parse(), tmp_path)
     assert "listening on" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("binds", [[MISSING, "127.0.0.1"], ["127.0.0.1", MISSING]])
+def test_cli_degrades_gracefully_when_secondary_bind_unavailable_and_loopback_available(
+    tmp_path, monkeypatch, capsys, caplog, binds
+):
+    _minimal_cli(monkeypatch, tmp_path)
+    _missing_bind(monkeypatch)
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        port = unused.getsockname()[1]
+    config = _configure(tmp_path, binds)
+    save_server_config(tmp_path, {**config, "port": port})
+    monkeypatch.setattr(cli.threading, "Timer", lambda *a, **kw: pytest.fail("no_open should suppress browser"))
+    monkeypatch.setattr(sys, "argv", [
+        "amplifier-unified", "--data-dir", str(tmp_path), "--workspace", str(tmp_path), "--no-open", "serve"
+    ])
+    launches = []
+
+    def fake_run_app(app, **kwargs):
+        bound_hosts = [sock.getsockname()[0] for sock in kwargs["sock"]]
+        launches.append((app, bound_hosts, kwargs))
+        kwargs["print"]("started")
+        if asyncio.iscoroutine(app):
+            app.close()
+
+    monkeypatch.setattr(web, "run_app", fake_run_app)
+    with caplog.at_level("WARNING", logger="amplifier_web.cli"):
+        cli._serve_unlocked(cli._parse(), tmp_path)
+
+    assert len(launches) == 1
+    assert launches[0][1] == ["127.0.0.1"]
+    assert all(sock.fileno() == -1 for sock in launches[0][2]["sock"])
+    captured = capsys.readouterr()
+    assert f"listening on 127.0.0.1, port {port}" in captured.out
+    assert MISSING not in captured.out
+    assert MISSING in captured.err and "EADDRNOTAVAIL" in captured.err
+    degraded_records = [r for r in caplog.records if getattr(r, "event", None) == "listener.bind_degraded"]
+    assert len(degraded_records) == 1
+    assert degraded_records[0].deferred_binds == [MISSING]
+    assert degraded_records[0].active_binds == ["127.0.0.1"]
+    assert degraded_records[0].errno == errno.EADDRNOTAVAIL
 
 
 def test_real_app_cli_failed_bind_creates_no_app_capture(tmp_path, monkeypatch):
@@ -136,7 +177,7 @@ def test_failed_public_cli_has_no_startup_work_or_state_writes_beyond_repair_loc
     _minimal_cli(monkeypatch, tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path / "user-home"))
     _missing_bind(monkeypatch)
-    _configure(tmp_path, ["127.0.0.1", MISSING])
+    _configure(tmp_path, [MISSING])
 
     def forbidden(*a, **kw):
         pytest.fail("failed bind entered application startup")
@@ -247,6 +288,67 @@ print("closed:" + json.dumps({
         assert summary["runtimeStarted"] == []
         assert len(list(capture_sessions_dir(str(workspace)).glob("unified-*/context-intelligence/metadata.json"))) == 1
         print("real recovered CLI: TCP queued before health; pinned authenticated HTTPS ready; one app start; normal SIGINT cleanup")
+    finally:
+        if child.poll() is None:
+            child.send_signal(signal.SIGINT)
+            try:
+                child.communicate(timeout=20)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.communicate(timeout=5)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Owned subprocess SIGINT fixture is POSIX only")
+async def test_real_subprocess_serves_loopback_when_secondary_bind_is_eaddrnotavail(tmp_path, monkeypatch):
+    """Real `amplifier-unified serve` subprocess with [MISSING, 127.0.0.1] serves HTTPS on loopback."""
+    from amplifier_web import __version__, installation_health as health, update_readiness
+    from amplifier_web.auth import control_token
+
+    with socket.socket() as raw:
+        try:
+            raw.bind((MISSING, 0))
+        except OSError as exc:
+            assert exc.errno == errno.EADDRNOTAVAIL
+        else:
+            pytest.skip("TEST-NET address is bindable in this environment")
+
+    home, workspace = tmp_path / "data", tmp_path / "workspace"
+    workspace.mkdir()
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        port = unused.getsockname()[1]
+    config = _configure(home, [MISSING, "127.0.0.1"])
+    save_server_config(home, {**config, "port": port})
+    token = control_token(home)
+    root = Path(__file__).resolve().parents[1]
+    env = {**os.environ, "HOME": str(tmp_path / "user-home"),
+           "PYTHONPATH": os.pathsep.join((str(root), str(root / "tests")))}
+    script = '''
+from amplifier_web import cli, server
+from test_service import Runtime
+original = server.create_app
+async def app(*args, **kwargs):
+    return await original(*args, **kwargs, runtime=Runtime(), voice=False,
+                          preload_providers=False, background_updates=False)
+server.create_app = app
+cli.main()
+'''
+    command = [sys.executable, "-u", "-c", script, "--data-dir", str(home),
+               "--workspace", str(workspace), "--no-open", "serve"]
+    monkeypatch.setattr(health, "service_state", lambda home: "running")
+    monkeypatch.setattr(update_readiness, "running_identity", lambda: {"version": __version__, "revision": None})
+    child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, env=env, cwd=root)
+    try:
+        ready = await health.status(home, wait=15)
+        assert ready["ok"] and ready["responding"]
+        assert f"https://127.0.0.1:{port}" in ready["listenerUrls"]
+        assert token not in json.dumps(ready)
+        child.send_signal(signal.SIGINT)
+        output, errors = child.communicate(timeout=20)
+        assert child.returncode == 0, errors
+        assert f"listening on 127.0.0.1, port {port}" in output
+        assert MISSING in errors and "EADDRNOTAVAIL" in errors
     finally:
         if child.poll() is None:
             child.send_signal(signal.SIGINT)

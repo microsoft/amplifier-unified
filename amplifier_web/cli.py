@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, suppress
 import errno
+import inspect
+import logging
 import os
 import socket
 import sys
@@ -14,6 +16,11 @@ import webbrowser
 
 from . import __version__
 from . import browser_entry
+
+_LOG = logging.getLogger(__name__)
+# Bounded backoff schedule (~4 minutes) for re-binding deferred non-loopback
+# addresses (e.g. a disconnected VPN/Tailscale interface) without infinite polling.
+_DEFERRED_BIND_DELAYS = (2.0, 5.0, 10.0, 20.0, 30.0, 60.0, 60.0, 60.0)
 
 
 def _data_dir(value: str | None) -> Path:
@@ -397,15 +404,21 @@ def _serve(args, data_dir: Path, *, task_runner=None) -> None:
 
 
 @contextmanager
-def _listener_sockets(binds, port):
+def _listener_sockets(binds, port, *, deferred: list[str] | None = None):
     """Reserve real listeners before application startup, without a rebind gap.
 
-    Each configured name must succeed. Like asyncio's per-name resolution, an
-    unavailable address family may yield to another result of that same name.
+    Each configured name must succeed unless ``deferred`` is provided, in which
+    case a non-loopback address that fails with EADDRNOTAVAIL is deferred when
+    at least one loopback listener succeeds. Like asyncio's per-name resolution,
+    an unavailable address family may yield to another result of that same name.
     Keep raw bind errors: asyncio discards EADDRNOTAVAIL and loses its errno.
     """
+    from .deployment import is_loopback
     with ExitStack() as owned:
         sockets = []
+        bound_hosts = []
+        skipped: list[tuple[str, OSError]] = []
+        host = binds[0] if binds else ""
         try:
             for host in binds:
                 infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM,
@@ -442,8 +455,19 @@ def _listener_sockets(binds, port):
                     available.append(sock)
                 if not available:
                     assert unavailable is not None
+                    if (deferred is not None
+                            and unavailable.errno == errno.EADDRNOTAVAIL
+                            and not is_loopback(host)):
+                        skipped.append((host, unavailable))
+                        continue
                     raise unavailable
                 sockets.extend(available)
+                bound_hosts.append(host)
+            if skipped:
+                if not any(is_loopback(bound) for bound in bound_hosts):
+                    host, first_error = skipped[0]
+                    raise first_error
+                deferred.extend(skipped_host for skipped_host, _ in skipped)
         except socket.gaierror:
             # EAI codes can collide numerically with ordinary errno values.
             raise SystemExit(
@@ -471,19 +495,185 @@ def _listener_sockets(binds, port):
         yield sockets
 
 
+def _bind_recovery_sockets(host: str, port: int) -> list[socket.socket]:
+    """Attempt a single non-fatal bind of a deferred listener host."""
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
+    if not infos:
+        raise socket.gaierror(socket.EAI_NONAME, "No listener addresses")
+    available: list[socket.socket] = []
+    unavailable: OSError | None = None
+    try:
+        for family, kind, protocol, _, address in dict.fromkeys(infos):
+            try:
+                sock = socket.socket(family, kind, protocol)
+            except OSError as exc:
+                if exc.errno not in {errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT}:
+                    raise
+                unavailable = exc
+                continue
+            try:
+                if os.name == "posix" and sys.platform != "cygwin":
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, True)
+                if family == socket.AF_INET6 and hasattr(socket, "IPPROTO_IPV6"):
+                    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, True)
+                sock.bind(address)
+                sock.listen(128)
+                sock.setblocking(False)
+            except OSError as exc:
+                sock.close()
+                if exc.errno != errno.EADDRNOTAVAIL:
+                    raise
+                unavailable = exc
+                continue
+            available.append(sock)
+        if not available:
+            assert unavailable is not None
+            raise unavailable
+        return available
+    except BaseException:
+        for sock in available:
+            sock.close()
+        raise
+
+
+def _warn_stderr(message: str) -> None:
+    try:
+        print(message, file=sys.stderr, flush=True)
+    except OSError:
+        pass
+
+
+def _deferred_bind_recovery(deferred: list[str], port: int, secure, access_log_class):
+    """Return an aiohttp cleanup_ctx that retries deferred EADDRNOTAVAIL binds with bounded backoff."""
+    async def lifetime(app):
+        loop = asyncio.get_running_loop()
+        servers: list[asyncio.AbstractServer] = []
+        handlers = []
+        owned = ExitStack()
+        pending = list(deferred)
+        delays = tuple(_DEFERRED_BIND_DELAYS)
+
+        async def recover():
+            remaining = list(pending)
+            attempts = len(delays)
+            for attempt, delay in enumerate(delays, start=1):
+                await asyncio.sleep(delay)
+                next_remaining: list[str] = []
+                for host in remaining:
+                    try:
+                        new_sockets = _bind_recovery_sockets(host, port)
+                    except OSError as exc:
+                        if exc.errno == errno.EADDRNOTAVAIL:
+                            next_remaining.append(host)
+                            continue
+                        _LOG.warning(
+                            "Stopped retrying deferred bind address",
+                            extra={
+                                "event": "listener.bind_recovery_abandoned",
+                                "host": host,
+                                "port": port,
+                                "errno": exc.errno,
+                                "attempt": attempt,
+                            },
+                        )
+                        _warn_stderr(
+                            f"Warning: stopped retrying bind address {host}, port {port} "
+                            f"after non-transient error ({exc.errno or type(exc).__name__})."
+                        )
+                        continue
+                    attached_servers: list[asyncio.AbstractServer] = []
+                    try:
+                        handler = app._make_handler(
+                            loop=loop,
+                            access_log_class=access_log_class,
+                            access_log_format='%a %t "%r" %s %b',
+                        )
+                        for sock in new_sockets:
+                            attached_servers.append(
+                                await loop.create_server(handler, sock=sock, ssl=secure, backlog=128)
+                            )
+                    except BaseException:
+                        for srv in attached_servers:
+                            srv.close()
+                        for sock in new_sockets:
+                            sock.close()
+                        raise
+                    for sock in new_sockets:
+                        owned.callback(sock.close)
+                    handlers.append(handler)
+                    servers.extend(attached_servers)
+                    _LOG.info(
+                        "Recovered deferred bind address",
+                        extra={
+                            "event": "listener.bind_recovered",
+                            "host": host,
+                            "port": port,
+                            "attempt": attempt,
+                        },
+                    )
+                    _warn_stderr(
+                        f"Amplifier recovered deferred bind address {host}, port {port} "
+                        f"(attempt {attempt}/{attempts})."
+                    )
+                remaining = next_remaining
+                if not remaining:
+                    return
+            if remaining:
+                _LOG.warning(
+                    "Deferred bind addresses remained unavailable after bounded retries",
+                    extra={
+                        "event": "listener.bind_recovery_exhausted",
+                        "deferred_binds": list(remaining),
+                        "port": port,
+                        "attempts": attempts,
+                    },
+                )
+                _warn_stderr(
+                    f"Warning: configured bind address(es) {', '.join(remaining)} on port {port} "
+                    f"remained unavailable (EADDRNOTAVAIL) after {attempts} retry attempts; "
+                    "continuing on active listeners. Restart Amplifier once the network interface returns."
+                )
+
+        task = asyncio.create_task(recover())
+        try:
+            yield
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+            for srv in servers:
+                srv.close()
+            for srv in servers:
+                with suppress(Exception):
+                    await srv.wait_closed()
+            for handler in handlers:
+                with suppress(Exception):
+                    handler.pre_shutdown()
+                    await handler.shutdown(60.0)
+            owned.close()
+
+    return lifetime
+
+
 def _serve_unlocked(args, data_dir: Path, *, task_runner=None) -> None:
     from .deployment import load_server_config
     from .tls import ssl_context
     config = load_server_config(data_dir, overrides=_server_overrides(args))
     os.environ["AMPLIFIER_WEB_HOME"] = str(data_dir)
     secure = ssl_context(data_dir, config)
-    with _listener_sockets(config["bind"], config["port"]) as sockets:
-        _serve_listeners(args, data_dir, config, secure, sockets, task_runner=task_runner)
+    deferred: list[str] = []
+    with _listener_sockets(config["bind"], config["port"], deferred=deferred) as sockets:
+        if deferred:
+            _serve_listeners(args, data_dir, config, secure, sockets,
+                             task_runner=task_runner, deferred=deferred)
+        else:
+            _serve_listeners(args, data_dir, config, secure, sockets, task_runner=task_runner)
 
 
-def _configured_address(config: dict, secure: bool) -> str:
+def _configured_address(config: dict, secure: bool, *, active_binds: list[str] | None = None) -> str:
     scheme = "https" if secure else "http"
-    browser_host = {'0.0.0.0': '127.0.0.1', '::': '::1'}.get(config['bind'][0], config['bind'][0])
+    binds = active_binds or config['bind']
+    browser_host = {'0.0.0.0': '127.0.0.1', '::': '::1'}.get(binds[0], binds[0])
     if ':' in browser_host:
         browser_host = f'[{browser_host}]'
     return (config["public_origins"][0] if config["public_origins"] else
@@ -512,7 +702,8 @@ def _is_publishing_owner_conflict(exc: BaseException) -> bool:
             and isinstance(exc.__cause__, BlockingIOError))
 
 
-def _serve_listeners(args, data_dir, config, secure, sockets, *, task_runner=None):
+def _serve_listeners(args, data_dir, config, secure, sockets, *, task_runner=None,
+                     deferred: list[str] | None = None):
     from aiohttp import web
     from .settings_migration import migrate_settings
     migrate_settings(data_dir, [args.workspace])
@@ -520,8 +711,28 @@ def _serve_listeners(args, data_dir, config, secure, sockets, *, task_runner=Non
     load_config(args.workspace)
     from .server import create_app
     scheme = "https" if secure else "http"
-    url = _configured_address(config, bool(secure))
+    deferred_binds = list(deferred or ())
+    active_binds = [bind for bind in config['bind'] if bind not in deferred_binds] or list(config['bind'])
+    url = _configured_address(config, bool(secure), active_binds=active_binds)
     timer = None
+
+    if deferred_binds:
+        _LOG.warning(
+            "Continuing startup without unavailable secondary bind address(es)",
+            extra={
+                "event": "listener.bind_degraded",
+                "errno": errno.EADDRNOTAVAIL,
+                "deferred_binds": deferred_binds,
+                "active_binds": active_binds,
+                "port": config["port"],
+                "retry_attempts": len(_DEFERRED_BIND_DELAYS),
+            },
+        )
+        _warn_stderr(
+            f"Warning: configured bind address(es) {', '.join(deferred_binds)} on port {config['port']} "
+            f"are unavailable (EADDRNOTAVAIL); continuing on {', '.join(active_binds)} "
+            f"and retrying in the background ({len(_DEFERRED_BIND_DELAYS)} bounded attempts)."
+        )
 
     def listening(_message):
         # aiohttp calls this only after every held socket has attached.
@@ -529,7 +740,7 @@ def _serve_listeners(args, data_dir, config, secure, sockets, *, task_runner=Non
         nonlocal timer
         if task_runner is not None:
             task_runner.phase("listening")
-        print(f"Amplifier · listening on {', '.join(config['bind'])}, port {config['port']} ({scheme})\n"
+        print(f"Amplifier · listening on {', '.join(active_binds)}, port {config['port']} ({scheme})\n"
               f"Workspace: {args.workspace}\nState: {data_dir}")
         if config['public_origins']:
             for origin in config['public_origins']:
@@ -548,15 +759,21 @@ def _serve_listeners(args, data_dir, config, secure, sockets, *, task_runner=Non
         options = {'workspace': args.workspace, 'server_config': config}
         if getattr(args, 'candidate_wheel', None):
             options['candidate_wheel'] = args.candidate_wheel
-        if task_runner is None:
+        if task_runner is None and not deferred_binds:
             app = create_app(data_dir, **options)
         else:
             async def managed_app():
-                app = await create_app(data_dir, **options)
-                task_runner.attach(app)
-                # The definition of the Windows task that started this host. The
-                # host compared it with the Task Scheduler's before it served.
-                app["owner_task"] = task_runner.spec
+                created = create_app(data_dir, **options)
+                app = await created if inspect.isawaitable(created) else created
+                if task_runner is not None:
+                    task_runner.attach(app)
+                    # The definition of the Windows task that started this host. The
+                    # host compared it with the Task Scheduler's before it served.
+                    app["owner_task"] = task_runner.spec
+                if deferred_binds and isinstance(app, web.Application):
+                    app.cleanup_ctx.append(
+                        _deferred_bind_recovery(deferred_binds, config["port"], secure, SafeAccessLogger)
+                    )
                 return app
             app = managed_app()
         web.run_app(app,

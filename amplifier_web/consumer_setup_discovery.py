@@ -206,10 +206,12 @@ def _definition(raw):
         value = plistlib.loads(raw)
         required = {"Label", "AmplifierUnifiedMarker", "ProgramArguments", "WorkingDirectory",
                     "EnvironmentVariables", "RunAtLoad", "KeepAlive", "StandardOutPath", "StandardErrorPath"}
-        optional = {"AssociatedBundleIdentifiers"}
+        optional = {"AssociatedBundleIdentifiers", "ThrottleInterval"}
         associated = value.get("AssociatedBundleIdentifiers")
+        throttle = value.get("ThrottleInterval")
         if (not required.issubset(value) or (set(value) - required - optional)
                 or (associated is not None and associated != [services.MACOS_APP_BUNDLE_ID])
+                or (throttle is not None and (type(throttle) is not int or throttle != services.LAUNCHD_THROTTLE_INTERVAL))
                 or value.get("Label") != services.LAUNCHD_LABEL
                 or value.get("AmplifierUnifiedMarker") != services.LAUNCHD_MARKER
                 or value.get("RunAtLoad") is not True or value.get("KeepAlive") is not True):
