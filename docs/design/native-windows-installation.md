@@ -495,19 +495,35 @@ Steps, in order:
    launcher that the task starts, no update handoff is in flight, the launcher
    is not newer than the app, and the generation still passes its own checks
    (installation identity, package list, release file by digest).
-2. Take the refresh lock (one refresh per installation). Save one private
-   record, `config/services/launcher-refresh-journal.json`, with everything a
-   rollback needs: the launcher path, the planned name of the set-aside
-   folder, the old launcher identity, the launch record's bytes, setup's
-   receipts, the start-program paths and whether the app was running.
-3. Stop the app with the normal owner stop. Decide again with the app stopped.
-4. Copy the generation's verified release file beside the installation.
-   Confirm that the app is stopped, then rename the launcher folder aside. It
-   is kept. Every change in the installation folder waits up to 30 seconds for
-   a program that is still closing: a live worker program whose Foundation is
-   older than `e37a946b` makes Windows refuse a rename into that folder, and
-   the workers end a moment after the task reports that it stopped (measured
-   in the clean room; see "Why the app stops first").
+2. Take the refresh lock (one refresh per installation). For a packaged
+   installation, stage the verified payload into a private `launcher-not-used*`
+   sibling directory, persist its path-independent directory identity in
+   `config/services/launcher-refresh-prepare.json`, and run runtime
+   qualification (`qualify_runtime`) while Amplifier stays running and serving
+   the user (and in automatic mode, before requesting a restart hold). Then
+   save one private rollback record,
+   `config/services/launcher-refresh-journal.json`, before the first live
+   effect (stopping Amplifier or touching `host/`), with everything a rollback
+   needs: the launcher path, the planned name of the set-aside folder, the old
+   launcher identity, the launch record's bytes, setup's receipts, the
+   start-program paths, any staged directory identity, and whether the app was
+   running.
+3. Stop the app with the normal owner stop. Decide again with the app stopped
+   (using the fast metadata/receipt re-check when a pre-staged payload is
+   ready).
+4. For a packaged installation, verify the staged directory identity, rename
+   `host` aside and atomically rename the pre-staged sibling into `host`, then
+   re-verify its directory identity, manifest digest, launcher identity, and
+   bound qualification receipt (`consumer-install.json` +
+   `consumer-qualified.json`). For a script installation, copy the generation's
+   verified release file beside the installation, confirm that the app is
+   stopped, then rename the launcher folder aside. Every change in the
+   installation folder waits up to 30 seconds for a program that is still
+   closing: a live worker program whose Foundation is older than `e37a946b`
+   makes Windows refuse a rename into that folder, and the workers end a moment
+   after the task reports that it stopped (measured in the clean room; see "Why
+   the app stops first"). Pre-stop staging only creates and deletes sibling
+   directories and never renames or replaces entries while workers live.
 5. Install the launcher at the same path with the generation's exact package
    list and the launcher's own interpreter. The task, the shortcuts and the
    private Python do not change.

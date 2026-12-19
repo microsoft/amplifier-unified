@@ -342,9 +342,11 @@ async def refresh(root, evidence, group, fixture, *, automatic=False):
     network_proof = network.prove(runtime.folder, group)
     if automatic:
         # The new launcher uses the same root, but may add executables. Cover
-        # every prospective destination before either refresh can execute it.
-        destinations = [root / 'host' / path.relative_to(runtime.folder)
-                        for path in sorted(runtime.folder.rglob('*.exe'))]
+        # every prospective destination (both final host and pre-stop staging
+        # sibling slots) before either refresh can execute it.
+        rel_exes = [path.relative_to(runtime.folder) for path in sorted(runtime.folder.rglob('*.exe'))]
+        staging_slots = ('launcher-not-used', 'launcher-not-used-2', 'launcher-not-used-3')
+        destinations = [root / slot / rel for slot in ('host', *staging_slots) for rel in rel_exes]
         assert destinations and int(fixture.firewall('add', group, destinations)) >= len(destinations)
     os.environ.update(runtime.environment())
     service = owner.TaskService(home)

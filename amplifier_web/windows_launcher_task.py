@@ -13,6 +13,8 @@ import xml.etree.ElementTree as ET
 from . import windows_service as service
 
 SOURCE = "amplifier-unified launcher-refresh v1"
+TASK_EXECUTION_TIME_LIMIT = "PT1H"
+TASK_TIME_BUDGET_SECONDS = 3600
 
 
 class NotOurs(RuntimeError):
@@ -96,7 +98,7 @@ def helper_xml(spec) -> str:
         "AllowHardTerminate": "true", "StartWhenAvailable": "true",
         "RunOnlyIfNetworkAvailable": "false", "AllowStartOnDemand": "true",
         "Enabled": "true", "Hidden": "false", "RunOnlyIfIdle": "false",
-        "WakeToRun": "false", "ExecutionTimeLimit": "PT1H", "Priority": "7",
+        "WakeToRun": "false", "ExecutionTimeLimit": TASK_EXECUTION_TIME_LIMIT, "Priority": "7",
     }.items():
         child(settings, key, value)
     idle = child(settings, "IdleSettings")

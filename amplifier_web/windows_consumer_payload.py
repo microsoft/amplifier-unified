@@ -140,16 +140,22 @@ def qualification(root, value=None):
     return proof
 
 
-def audit(root):
+def build_qualification_proof(root, value, checked, *, installation=None):
+    """Build the canonical schema-2 qualification receipt bound to root/host/python."""
     from .application_generations import bootstrap_identity
+    binding = bootstrap_identity(prefix(root)) if installation is None else installation
+    return {"schema": 2, "receiptDigest": _digest(value), "installation": binding,
+            "qualification": {**checked, "consumerBundle": value["delivery"],
+                              "version": value["version"], "revision": value["revision"]}}
+
+
+def audit(root):
     from .consumer_updates import qualify_runtime
     from .deployment import write_private
     root, value = installation(root)
     selected = runtime(root, value)
     checked = asyncio.run(qualify_runtime(selected))
-    proof = {"schema": 2, "receiptDigest": _digest(value), "installation": bootstrap_identity(prefix(root)),
-             "qualification": {**checked, "consumerBundle": value["delivery"],
-                               "version": value["version"], "revision": value["revision"]}}
+    proof = build_qualification_proof(root, value, checked)
     write_private(root / QUALIFICATION, json.dumps(proof), owned_root=root)
     return {"ok": True, "version": value["version"], "revision": value["revision"],
             "packageCount": len(checked["componentGraph"]), "modelRequests": 0}

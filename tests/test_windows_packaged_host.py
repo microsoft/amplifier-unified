@@ -321,47 +321,51 @@ async def installed(tmp_path, monkeypatch, request):
 
 @pytest.fixture
 def final_audit(installed, monkeypatch):
-    """Observe the real qualification owner behind the substituted subprocess."""
+    """Observe the real pre-stop qualification owner and post-swap proof binding."""
     t = installed
-    process, inventory = t.process, updates.load_runtime
-    audits, inventories = [], []
-    async def observed(*argv, **options):
-        result = await process(*argv, **options)
-        if "amplifier_web.windows_consumer" in argv:
-            audits.append((list(map(str, argv)), options))
-            if t.fault.get("proof-graph") or t.fault.get("proof-binding"):
-                path = t.root / native.QUALIFICATION
-                proof = json.loads(path.read_text())
-                if t.fault.get("proof-graph"):
-                    checked = proof["qualification"]
-                    checked["componentGraph"].append({"name": "unexpected-package", "version": "1.0.0"})
-                    checked["componentDigest"] = updates.components.digest(
-                        updates.components.validate_graph(checked["componentGraph"]))
-                else:
-                    proof["receiptDigest"] = "0" * 64
-                path.write_text(json.dumps(proof))
-                if t.fault.get("proof-graph"):
-                    # This is a valid, bound proof. Only comparison with the
-                    # selected app can reject its different component graph.
-                    assert native.qualification(t.root) == proof
-        return result
+    inventory = updates.load_runtime
+    qualify = updates.qualify_runtime
+    build_proof = native.build_qualification_proof
+    inventories, qualifications = [], []
+
+    async def observed_qualify(runtime, *, run=None):
+        qualifications.append((Path(runtime.folder), t.service.up, list(t.service.events)))
+        if t.fault.get("audit"):
+            raise RuntimeError("audit failed")
+        checked = await qualify(runtime, run=run)
+        if t.fault.get("proof-graph"):
+            checked = {**checked, "componentGraph": [*checked["componentGraph"], {"name": "unexpected-package", "version": "1.0.0"}]}
+            checked["componentDigest"] = updates.components.digest(
+                updates.components.validate_graph(checked["componentGraph"]))
+        return checked
+
+    def observed_build_proof(root, value, checked, *, installation=None):
+        proof = build_proof(root, value, checked, installation=installation)
+        if t.fault.get("proof-binding"):
+            proof = {**proof, "receiptDigest": "0" * 64}
+        return proof
+
     def counted(folder, **options):
         inventories.append((Path(folder), options["expected_sha256"]))
         return inventory(folder, **options)
-    t.process = observed
+
+    monkeypatch.setattr(updates, "qualify_runtime", observed_qualify)
+    monkeypatch.setattr(native, "build_qualification_proof", observed_build_proof)
     monkeypatch.setattr(updates, "load_runtime", counted)
+
     def check():
         from amplifier_web.app_updates import PROBE
         runtime = native.runtime(t.root)
-        assert len(audits) == 1
-        command, options = audits[0]
-        assert command == [str(runtime.python), "-B", "-I", "-m", "amplifier_web.windows_consumer",
-                           "--root", str(t.root), "--audit"]
-        assert all(options["env"][key] == value for key, value in runtime.environment().items())
+        assert len(qualifications) == 1
+        staged_folder, was_up, events_at_qualify = qualifications[0]
+        assert staged_folder == t.root / "launcher-not-used"
+        assert was_up is True and events_at_qualify == []
+        staged_python = staged_folder / "python/python.exe"
         for code in (PROBE, updates.components.GRAPH_PROBE):
-            assert sum(call[:5] == [str(runtime.python), "-B", "-I", "-c", code]
+            assert sum(call[:5] == [str(staged_python), "-B", "-I", "-c", code]
                        for call in t.calls) == 1
-        assert inventories.count((t.root / "host", runtime.sha256)) == 1
+        assert inventories.count((staged_folder, runtime.sha256)) == 1
+        assert native.qualification(t.root)["qualification"]["version"] == t.new[0]
     return check
 
 
@@ -528,7 +532,12 @@ async def test_failed_complete_refresh_restores_payload_receipt_and_pointer(inst
              t.root / native.QUALIFICATION, t.home / "updates/application-active.json")}
     t.fault[failure] = True
     result = await refresh.refresh(t.service, t.home, process=t.process)
-    assert result["ok"] is False and result["rolledBack"] and result["ready"]
+    if failure in {"probe", "audit", "proof-graph"}:
+        # Pre-stop qualification failures never stop Amplifier or modify live files.
+        assert result["ok"] is False and result["rolledBack"] is False and result["state"] == "unchanged"
+        assert result["ready"] and t.service.events == []
+    else:
+        assert result["ok"] is False and result["rolledBack"] and result["ready"]
     assert all(path.read_bytes() == raw for path, raw in saved.items())
     assert native.runtime(t.root).manifest["source"] == t.old[1]
     assert not refresh.unfinished(t.home)
@@ -691,12 +700,13 @@ async def test_native_companion_observation_rejects_another_task(installed, monk
 
 async def test_complete_failed_payload_is_recorded_for_retention_without_early_deletion(installed, monkeypatch):
     t = installed
-    t.fault['audit'] = True
+    t.fault['probe'] = True
     async def forbidden(_):
         pytest.fail('The complete failed copy must remain owned until retention proves it inactive')
     monkeypatch.setattr(refresh, '_discard', forbidden)
     result = await refresh.refresh(t.service, t.home, process=t.process)
-    assert result['rolledBack'] and result['ready']
+    assert result['ok'] is False and result['state'] == 'unchanged' and result['ready']
+    assert t.service.events == []
     kept = refresh.read_json(t.home, refresh.KEPT)
     unused = Path(kept['paths'][0])
     proof = kept['proofs'][str(unused)]

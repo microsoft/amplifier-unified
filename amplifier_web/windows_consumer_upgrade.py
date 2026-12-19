@@ -301,6 +301,7 @@ def _maintenance_journal(root, setup, journal):
         unused = Path(journal["unused"])
         version = journal["from"]["version"]
         valid = (journal.get("setup") == setup and journal.get("packaged") is True
+                 and "staging" not in journal and "stagingIdentity" not in journal
                  and journal.get("root") == str(root)
                  and journal.get("wheel") is None
                  and type(journal.get("entries")) is dict and journal.get("entries") == {}
