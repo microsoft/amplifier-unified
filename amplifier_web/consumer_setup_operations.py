@@ -149,11 +149,13 @@ def _preparation_retry(root, saved):
         raise ValueError("The saved preparation changed. Check setup again.")
     # The retry's opaque selection binds the retained preparation as well as
     # the old service. An identical copy in a replaced folder is not that offer.
-    identity = {**identity, "preparationDirectory": directory,
-                "records": {name: discovery._hash(data) for name, data in raw.items()}}
-    found = {"schemaVersion": 1, "ok": True, **found, "selection": discovery._selection(identity),
+    retry_identity = {**identity, "preparationDirectory": directory,
+                      "records": {name: discovery._hash(data) for name, data in raw.items()}}
+    found = {"schemaVersion": 1, "ok": True, **found, "selection": discovery._selection(retry_identity),
              "operation": None, "message": "Ready to retry setup. Your existing installation was kept."}
-    return found, locations, identity["ownershipDirectory"], raw
+    # Keep discovery's canonical identity beside the retry witness. Its owner
+    # revalidates that identity before and after the explicit permission change.
+    return found, locations, identity, raw
 
 
 def resolve_selection(selection, destination, *, allow_private_folder=False):
@@ -503,7 +505,7 @@ async def prepare(value):
         raise ValueError("Confirm making this Amplifier folder private before continuing. Its files were kept.")
     if value.get("makeSharedPrivate") is True and not privacy:
         raise ValueError("The folder privacy choice no longer matches this installation. Check it again.")
-    locations, selected_ownership = (retry[1:3] if retry else
+    locations, selected_ownership = ((retry[1], retry[2]["ownershipDirectory"]) if retry else
         discovery.resolve(value["selection"], root, allow_private_folder=bool(privacy), with_ownership=True)
         if found["kind"] == "script" else (None, None))
     if locations:
@@ -578,7 +580,11 @@ async def prepare(value):
                              message="Making your Amplifier folder private.")
                 _save(root, saved)
                 securing = True
-                proof = discovery.make_shared_private(value["selection"], root)
+                # The full retry was revalidated under this lock before its
+                # journals changed. Privacy recovery uses only discovery's
+                # canonical selection and checks the resulting private identity.
+                selection = discovery._selection(retry[2]) if retry else value["selection"]
+                proof = discovery.make_shared_private(selection, root)
                 saved.update(phase="preparing", sharedFolderPrivacy={"status": "completed", **proof})
                 _save(root, saved)
                 securing = False
