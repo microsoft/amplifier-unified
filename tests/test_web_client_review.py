@@ -171,7 +171,7 @@ def test_canonical_package_cli_keeps_three_source_facts_and_all_original_bytes(d
     expected_hash = review.sha(path.read_bytes())
     environment = dict(os.environ)
     environment.pop("PYTHONPATH", None)
-    result = subprocess.run([sys.executable, str(root / "scripts/web_client_build.py"),
+    result = subprocess.run([sys.executable, "-B", str(root / "scripts/web_client_build.py"),
                              "review-import", "--descriptor", str(path),
                              "--expected-descriptor-sha256", expected_hash,
                              "--component", str(package), "--shared-lock", str(lock_path),
@@ -179,7 +179,7 @@ def test_canonical_package_cli_keeps_three_source_facts_and_all_original_bytes(d
                             cwd=path.parent, env=environment, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, (result.stdout, result.stderr)
     report = json.loads(result.stdout)
-    checked = subprocess.run([sys.executable, str(root / "scripts/web_client_build.py"),
+    checked = subprocess.run([sys.executable, "-B", str(root / "scripts/web_client_build.py"),
                               "review-verify", "--destination", str(output)],
                              cwd=path.parent, env=environment, capture_output=True, text=True, timeout=30)
     assert checked.returncode == 0, (checked.stdout, checked.stderr)

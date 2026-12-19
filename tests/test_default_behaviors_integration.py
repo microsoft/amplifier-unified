@@ -109,7 +109,7 @@ class DecisionCatalogPreparation:
         accounts = importlib.import_module("amplifier_web.decision_accounts")
         assert Path(accounts.__file__).resolve().parent == helper.parent
         assert accounts._catalog_snapshot.cache_info().currsize == 0, "Catalog must start cold"
-        self.command = [sys.executable, "-I", str(helper)]
+        self.command = [sys.executable, "-I", *(["-B"] if getattr(sys, "dont_write_bytecode", False) else []), str(helper)]
         self.environment = {name: value for name, value in os.environ.items()
                             if name in {"PATH", "SYSTEMROOT", "WINDIR", "LANG", "LC_ALL",
                                         "TZ", "TMPDIR", "TEMP", "TMP"}}

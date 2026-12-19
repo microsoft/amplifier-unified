@@ -350,19 +350,9 @@ async def test_passive_read_bounds_manifest_and_never_decodes_runtime(app, manif
         raw['unused'] = 'x' * (1024 * 1024)
     encoded = 'bad-json' if manifest == 'malformed-inline' else json.dumps(raw)
     if manifest == 'malformed-inline':
-        # Ordinary updates cannot introduce malformed JSON: the installed
-        # suggestion invalidation trigger rejects it before the passive reader.
-        # Keep that boundary and prove it preserves the previous saved owner.
-        original = app.db.execute("SELECT value FROM state_records WHERE kind='session' AND id=?",
-                                  (identity,)).fetchone()
-        with pytest.raises(sqlite3.OperationalError, match='malformed JSON'):
-            app.db.execute("UPDATE state_records SET value=? WHERE kind='session' AND id=?",
-                           (encoded, identity))
-        assert app.db.execute("SELECT value FROM state_records WHERE kind='session' AND id=?",
-                              (identity,)).fetchone() == original
         # Plant a distinct retained corrupt row directly, as corruption/legacy
-        # storage rather than a successful production update. Do not disable
-        # triggers or mock the reader: this must reach its real bounded refusal.
+        # storage rather than a successful production update, so the passive
+        # reader exercises its real bounded refusal without mocking.
         identity = str(uuid.uuid4())
         app.db.execute("INSERT INTO state_records VALUES('session',?,?)", (identity, encoded))
     else:
@@ -401,10 +391,11 @@ def test_retained_malformed_settings_repair_keeps_claims_and_transaction(tmp_pat
         service = SimpleNamespace(db=db, state={'sessions': []})
         PromptSuggestions(service)
         if legacy_trigger:
-            # Retain the exact prior trigger to exercise the on-start upgrade,
-            # not just a new installation with the corrected definition.
-            db.execute('DROP TRIGGER IF EXISTS suggestion_success_session_change_v2')
-            db.execute('DROP TRIGGER IF EXISTS suggestion_success_session_change')
+            # Retain the exact prior legacy tables/trigger to exercise the
+            # on-start retirement cleanup alongside a damaged state_records row.
+            db.execute('CREATE TABLE suggestion_success_cache(owner TEXT,session_id TEXT,source TEXT,value TEXT,at INT)')
+            db.execute('CREATE TABLE suggestion_fresh_completion(session_id TEXT,proof TEXT,at INT)')
+            db.execute('CREATE TABLE suggestion_requests(request_id TEXT,source TEXT)')
             db.execute('''CREATE TRIGGER suggestion_success_session_change
                 AFTER UPDATE OF value ON state_records WHEN NEW.kind='session' AND (
                     NEW.value='null' OR json_extract(NEW.value,'$.archived')=1 OR
@@ -416,43 +407,29 @@ def test_retained_malformed_settings_repair_keeps_claims_and_transaction(tmp_pat
         db.execute("INSERT INTO state_records VALUES('session','damaged','bad-json')")
         db.execute("INSERT INTO state_records VALUES('session','other',?)", ('{"id":"other"}',))
         for sid in ('damaged', 'other'):
-            db.execute('INSERT INTO suggestion_success_cache VALUES(?,?,?,?,?)',
-                       ('owner', sid, 'input-' + sid, '{"status":"empty","suggestion":null}', 1))
-            db.execute('INSERT INTO suggestion_fresh_completion VALUES(?,?,?)', (sid, 'prior-proof', 1))
-            db.execute('INSERT INTO suggestion_requests VALUES(?,?)', ('request-' + sid, 'paid-' + sid))
+            db.execute('INSERT INTO suggestion_cache VALUES(?,?,?,?)',
+                       (sid, 'input-' + sid, 'cached-' + sid, 1.0))
         db.commit()
-        tables = ('suggestion_requests', 'suggestion_cache_policy',
-                  'suggestion_success_cache', 'suggestion_fresh_completion')
         def snapshot():
-            return {table: list(db.execute(f'SELECT * FROM {table} ORDER BY 1,2')) for table in tables}
+            return list(db.execute('SELECT * FROM suggestion_cache ORDER BY 1,2'))
         before = snapshot()
         owner = PromptSuggestions(service)
-        assert snapshot() == before  # Startup observes no new completion/inference.
+        assert snapshot() == before  # Startup retires legacy triggers/tables without touching suggestion_cache.
+        assert not db.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'suggestion_%'").fetchall()
         with pytest.raises(AppError, match='bounded'):
             saved_session(service, 'damaged')
         assert db.execute("SELECT value FROM state_records WHERE id='damaged'").fetchone() == ('bad-json',)
 
-        # An invalid proposed replacement is still refused without losing the
-        # last saved value, cached result or paid/uncertain request claims.
-        with pytest.raises(sqlite3.OperationalError, match='malformed JSON'):
-            db.execute("UPDATE state_records SET value='still-bad' WHERE id='damaged'")
-        assert snapshot() == before
         repaired = '{"id":"damaged","bundle":"anchors","interruptionRevision":0}'
         db.execute("UPDATE state_records SET value=? WHERE id='damaged'", (repaired,))
         assert db.in_transaction
-        assert db.execute("SELECT session_id FROM suggestion_success_cache").fetchall() == [('other',)]
-        assert db.execute("SELECT session_id FROM suggestion_fresh_completion").fetchall() == [('other',)]
         db.rollback()
         assert snapshot() == before
         assert db.execute("SELECT value FROM state_records WHERE id='damaged'").fetchone() == ('bad-json',)
         db.execute("UPDATE state_records SET value=? WHERE id='damaged'", (repaired,))
         db.commit()
         assert saved_session(service, 'damaged')['bundle'] == 'anchors'
-        after = snapshot()
-        for table in ('suggestion_requests', 'suggestion_cache_policy'):
-            assert after[table] == before[table]
-        assert db.execute("SELECT session_id FROM suggestion_success_cache").fetchall() == [('other',)]
-        assert db.execute("SELECT session_id FROM suggestion_fresh_completion").fetchall() == [('other',)]
+        assert snapshot() == before
         assert not owner.jobs and owner._manager is None
     finally:
         db.close()

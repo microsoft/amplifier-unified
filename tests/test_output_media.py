@@ -795,7 +795,8 @@ async def test_media_index_conflict_recaptures_fresh_proof_and_warm_descriptor(
         assert revisions[:2] == [initial, fresh] and initial != fresh
         proof = proofs[0]
         assert proof['revision'] == fresh
-        assert proof['fact'] == (old, 'assistant', True, 1, None, None)
+        first_line_offset = len((directory / 'transcript.jsonl').read_bytes().splitlines(keepends=True)[0])
+        assert proof['fact'] == (old, 'assistant', True, 1, None, None, first_line_offset)
         assert len(proof['canonicalIds']) == 241 and appended_id in proof['canonicalIds']
         assert proof['snapshot']['nativeRevision'] == initial
         # Canonical and detached display caches remain lazy on the next lookup.

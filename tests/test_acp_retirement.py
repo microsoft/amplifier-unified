@@ -236,7 +236,7 @@ async def test_new_session_in_flight_cannot_be_hidden_by_connection_retirement(h
 
 
 @pytest.mark.parametrize('shutdown', [False, True])
-async def test_naming_hint_waits_for_actual_persistence_future(shutdown, monkeypatch):
+async def test_naming_hint_waits_for_actual_persistence_future(shutdown, monkeypatch, tmp_path):
     from amplifier_web.host import naming
     from amplifier_web.runtime_worker import Worker
     from amplifier_foundation.session.activation import ActivationGate
@@ -254,6 +254,7 @@ async def test_naming_hint_waits_for_actual_persistence_future(shutdown, monkeyp
     worker.naming = namer
     namer.closed, namer.pending, namer.last_attempt = False, None, 0
     namer.completed, namer.directory = {'input'}, None
+    namer.home, namer.workspace = tmp_path, None
     namer.coordinator = SimpleNamespace(session_id='owned')
     namer.hook = SimpleNamespace(_load_metadata=lambda _: {}, _defer_counts={},
         config=SimpleNamespace(initial_trigger_turn=1, max_retries=1, update_interval_turns=1))

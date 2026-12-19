@@ -42,6 +42,13 @@ def test_generation_completion_keeps_delivered_and_accepted_distinct():
     assert 'provider_payload' not in payload
 
 
+AUTHORED_HOST_PINS = frozenset({
+    'amplifier-module-tool-mcp',
+    'amplifier-module-tool-skills',
+    'sandbox-computer',
+})
+
+
 def assert_unfrozen_sources(path, text):
     import re
     if path in (ROOT / 'pyproject.toml', WORK_MANIFEST, WORKER_MANIFEST):
@@ -51,6 +58,15 @@ def assert_unfrozen_sources(path, text):
             # defaults. Keep every other metadata section in the scan.
             for group in ('dev', 'work-media'):
                 metadata.get('dependency-groups', {}).pop(group, None)
+            # Host-bridged packages explicitly SHA-pinned by release policy
+            # (verified by test_qualify_host_dependencies_preserves_authored_commit_pins).
+            deps = metadata.get('project', {}).get('dependencies')
+            if isinstance(deps, list):
+                pinned_sha = re.compile(r'^([A-Za-z0-9_.-]+)\s*@\s*git\+https://github\.com/(?:microsoft|bkrabach)/[^\s"\'#@]+@[a-f0-9]{40}(?:#|$)')
+                metadata['project']['dependencies'] = [
+                    dep for dep in deps
+                    if not ((match := pinned_sha.match(dep)) and match.group(1).lower() in AUTHORED_HOST_PINS)
+                ]
         elif path == WORK_MANIFEST:
             # This separate, non-packaged acceptance project selects tested
             # dependencies; it does not define the ordinary Work runtime.
@@ -58,7 +74,10 @@ def assert_unfrozen_sources(path, text):
         for name, sources in metadata.get('tool', {}).get('uv', {}).get('sources', {}).items():
             for source in sources if isinstance(sources, list) else [sources]:
                 if 'git' in source:
-                    assert (source.get('branch') or source.get('rev')) == 'main' and 'tag' not in source, name
+                    rev = source.get('branch') or source.get('rev')
+                    allowed_pin = (name.lower() in AUTHORED_HOST_PINS
+                                   and isinstance(rev, str) and bool(re.fullmatch(r'[a-f0-9]{40}', rev)))
+                    assert (rev == 'main' or allowed_pin) and 'tag' not in source, name
         text = json.dumps(metadata)
     fixed = re.compile(r'git\+https://github.com/(?:microsoft|bkrabach)/amplifier[^\s"\'#@]*@(?:[a-f0-9]{7,40}|v?\d+\.[^\s"\']+)')
     assert not fixed.search(text), str(path)

@@ -484,9 +484,12 @@ async def test_workspace_pin_shell_actions_are_passive_and_preserve_other_client
         assert all(app.state[key] == value for key, value in before.items())
         query = app.shell.inspect('reader', snapshots=True)['snapshots']['chats']
         assert query['pinnedWorkspaceIds'] == [ids[0][0], empty_id]
-        assert [row['workspaceId'] for row in query['workspaceShortcuts']] == before_shortcut_ids
+        assert [row['workspaceId'] for row in query['workspaceShortcuts']] == [
+            wid for wid in before_shortcut_ids if wid not in {ids[0][0], empty_id}]
         assert {ids[0][0], empty_id} <= set(before_shortcut_ids)
-        assert next(row for row in query['workspaceShortcuts'] if row['workspaceId'] == empty_id)['chatCount'] == 0
+        pinned_workspaces = [item['row'] for item in query['pinnedNavigation']['items'] if item['kind'] == 'workspace']
+        assert [row['workspaceId'] for row in pinned_workspaces] == [ids[0][0], empty_id]
+        assert next(row for row in pinned_workspaces if row['workspaceId'] == empty_id)['chatCount'] == 0
         assert query['sidebarNavigation'] == before_pages
         workspace_query = app.shell.inspect('reader', snapshots=True)['snapshots']['workspaces']
         assert workspace_query['pinnedWorkspaceIds'] == query['pinnedWorkspaceIds']
@@ -538,7 +541,9 @@ async def test_workspace_pin_order_preserves_real_pending_progress_and_warm_clie
         with app.clients.bind(client):
             query = app.shell.inspect(client, snapshots=True)['snapshots']['workspaces']
             assert query['pinnedWorkspaceIds'] == [ids[1][0], ids[0][0]]
-            assert [row['workspaceId'] for row in query['workspaceShortcuts'][:2]] == [ids[1][0], ids[0][0]]
+            pinned_workspaces = [item['row'] for item in query['pinnedNavigation']['items'] if item['kind'] == 'workspace']
+            assert [row['workspaceId'] for row in pinned_workspaces[:2]] == [ids[1][0], ids[0][0]]
+            assert not ({ids[1][0], ids[0][0]} & {row['workspaceId'] for row in query['workspaceShortcuts']})
             assert app.clients.record() == before_clients[client]
         assert app.db.execute(
             "SELECT value FROM client_views WHERE id=?", (client,)
@@ -552,7 +557,8 @@ async def test_workspace_pin_order_preserves_real_pending_progress_and_warm_clie
     reference = next(row for row in saved['sessions'] if row['id'] == sid)
     assert reference.get('$viewPayload'), 'Require the committed SQLite payload'
     hydrate(app.data_dir, saved, app.db)
-    assert next(row for row in saved['sessions'] if row['id'] == sid)['streaming'] == 'Retained pending stream'
+    from amplifier_web import streaming_preview
+    assert streaming_preview.load_all(app.db)[sid][0]['text'] == 'Retained pending stream'
     for client in ('reader', 'other'):
         with app.clients.bind(client):
             assert app.clients.record() == before_clients[client]

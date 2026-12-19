@@ -237,9 +237,8 @@ async def test_legacy_goal_receipt_cannot_become_a_new_turn(app):
     assert not app.runtime.sent
 
 
-@pytest.mark.parametrize('after_spawn', [True])
 @pytest.mark.parametrize(('prior', 'late_receipt'), [('unknown', False), ('failed', False), ('unknown', True)])
-async def test_update_reaches_retry_before_transport(tmp_path, monkeypatch, prior, late_receipt, after_spawn):
+async def test_update_reaches_retry_before_transport(tmp_path, monkeypatch, prior, late_receipt):
     from amplifier_web.execution import ensure_turn
     from amplifier_web.runtime import RuntimeManager
 
@@ -267,17 +266,14 @@ async def test_update_reaches_retry_before_transport(tmp_path, monkeypatch, prio
             app.update_manager.diagnostics.state['attemptId'] = 'a' * 32
             drain.begin_replacement(app.update_manager, {'revision': 'b' * 40})
 
-        if after_spawn:
-            from test_runtime import FIXTURE
-            runtime.command = [sys.executable, '-u', '-c', FIXTURE]
-            spawn = asyncio.create_subprocess_exec
-            async def spawn_then_replace(*command, **kwargs):
-                proc = await spawn(*command, **kwargs)
-                await qualify()
-                return proc
-            monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn_then_replace)
-        else:
-            monkeypatch.setattr('amplifier_web.runtime_profiles.ensure', qualify)
+        from test_runtime import FIXTURE
+        runtime.command = [sys.executable, '-u', '-c', FIXTURE]
+        spawn = asyncio.create_subprocess_exec
+        async def spawn_then_replace(*command, **kwargs):
+            proc = await spawn(*command, **kwargs)
+            await qualify()
+            return proc
+        monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn_then_replace)
         admit = AsyncMock(wraps=runtime._admit)
         monkeypatch.setattr(runtime, '_admit', admit)
         if late_receipt:

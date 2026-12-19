@@ -558,7 +558,7 @@ async def test_unicode_ordinary_public_reply_and_unsupported_media_stay_in_exist
     from amplifier_web.errors import AppError
     app = app_factory()
     session = await room(app, tmp_path)
-    with pytest.raises(AppError, match='ordinary text'):
+    with pytest.raises(AppError, match='Attachments are not yet supported in shared external rooms'):
         await app.dispatch('conversation.send', {'sessionId': session['id'], 'text': 'media',
                                                 'attachmentIds': ['not-a-media-grant']}, command_id='no-media')
     assert not session['messages']

@@ -193,9 +193,7 @@ def test_local_launcher_words_with_and_without_start_menu(host, monkeypatch):
 def test_no_password_words_match_the_local_launcher_path(host):
     for at in (LOCAL, REMOTE):
         page = call(host, '/login', method='GET', at=at).text
-        assert ('No Amplifier password is set. On the PC that runs Amplifier, open Amplifier and set a username '
-                'and password there. Or open a new terminal window there and run: '
-                'amplifier browsers password.') in page
+        assert entry._WITHOUT_PASSWORD in page
         assert 'type="password"' not in page
 
 

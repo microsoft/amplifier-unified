@@ -968,14 +968,17 @@ def test_download_native_artifact_verifies_digest_and_extracts_safely(tmp_path, 
 
 
 def test_deliver_target_fetches_earlier_original_application_for_native_candidate(selected, tmp_path, monkeypatch):
+    from scripts import platform_release
     target = 'linux-x86_64'
     candidate = _fake_native_candidate(target, run_id=88888, artifact_id=77777)
     plan = delivery.make_plan(
-        selected.identity, selected.snapshot, delivery.TARGETS, selected.assets,
-        sequences=selected.sequences, recipes=selected.recipes,
+        selected.identity, selected.snapshot, selected.runtimes, selected.assets,
+        sequences=selected.sequences, read=selected.read,
         native_candidates={target: candidate},
     )
     output = tmp_path / 'out'
+    monkeypatch.setenv('GITHUB_RUN_ID', '200')
+    monkeypatch.setenv('GITHUB_RUN_ATTEMPT', '1')
     monkeypatch.setenv('GITHUB_SHA', 'e' * 40)
     monkeypatch.setenv('GH_TOKEN', 'synthetic-token')
     monkeypatch.setattr(delivery, 'git_head', lambda root: plan['revision'])

@@ -161,6 +161,21 @@
       "packages": [
         "."
       ]
+    },
+    {
+      "name": "amplifier-module-tool-mcp",
+      "commit": "e7da386fb2d632793e4f92614a40647f53aeb880",
+      "packages": [
+        "."
+      ]
+    },
+    {
+      "owner": "bkrabach",
+      "name": "amplifier-smart-tool-sandbox",
+      "commit": "a3c264d1840546f3357757f0f61ec70fa93c0e9c",
+      "packages": [
+        "."
+      ]
     }
   ]
 }

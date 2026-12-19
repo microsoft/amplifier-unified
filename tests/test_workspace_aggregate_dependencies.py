@@ -1,5 +1,6 @@
 """Workspace totals follow their facts, independently of chat page labels."""
 from copy import deepcopy
+import time
 
 import pytest
 
@@ -14,9 +15,10 @@ async def test_title_only_native_change_reuses_workspace_aggregates(service, tmp
     native_workspace = {**workspace, 'nativeProject': 'proof', 'sessionCount': 1,
                         'workerSessionCount': int(kind == 'worker'),
                         'internalSessionCount': int(kind == 'internal')}
+    now = int(time.time())
     root = {'id': 'native-root', 'nativeIdentity': 'native-root', 'nativeProject': 'proof',
             'sessionKind': 'root', 'workspaceId': workspace['id'], 'workspace': workspace['path'],
-            'title': 'Saved root', 'createdAt': 1, 'recentActivityAt': 1}
+            'title': 'Saved root', 'createdAt': now - 60, 'recentActivityAt': now - 60}
     child = {**root, 'id': 'native-child', 'nativeIdentity': 'native-child',
              'parentId': 'native-root', 'sessionKind': kind, 'title': 'Saved child'}
     initial = {'workspace': native_workspace, 'sessions': [root] if kind == 'root' else [root, child]}

@@ -486,7 +486,7 @@ async def test_implicit_chatgpt_credential_rotation_invalidates_positive_and_neg
         assert manager.catalog.peek(model_key(key)) is None
         for _ in range(2):
             if failed:
-                with pytest.raises(ValueError,match='discovery failed'):
+                with pytest.raises(ValueError,match="Couldn't load the model list right now"):
                     await manager.cached_probe('providers.models',{'id':'one'},tmp_path)
             else:
                 result=await manager.cached_probe('providers.models',{'id':'one'},tmp_path)

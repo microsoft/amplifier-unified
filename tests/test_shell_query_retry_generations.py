@@ -138,7 +138,7 @@ async def test_minute_change_cannot_replay_failed_query(service, monkeypatch, re
     assert reads == failed_reads + [now[0]] * len(failed_reads)
     field = 'search' if resource == 'sidebarSearch' else 'workspace'
     page = ready['instances']['chats']['resources'][resource]['value']['sidebarNavigation'][field]
-    assert page['total'] == 0 and page['items'] == []
+    assert page['items'] and all(item['group']['id'] == 'date:1' for item in page['items'])
     assert owner.queries._fence() == fence
 
 
@@ -156,6 +156,7 @@ async def test_minute_change_retains_held_same_query_page(service, monkeypatch, 
     before = deepcopy(first['instances']['chats']['resources'][resource])
     field = 'search' if resource == 'sidebarSearch' else 'workspace'
     assert before['value']['sidebarNavigation'][field]['items']
+    assert all(item['group']['id'] == 'date:0' for item in before['value']['sidebarNavigation'][field]['items'])
     await owner.queries.projector.close()
     owner.queries.projector = None
     reads = []
@@ -188,7 +189,7 @@ async def test_minute_change_retains_held_same_query_page(service, monkeypatch, 
     ready = (await settle(service, wanted=(resource,)))['instances']['chats']
     page = ready['resources'][resource]['value']['sidebarNavigation'][field]
     assert reads[-1] == now[0]
-    assert page['total'] == 0 and page['items'] == [] and ready['pending'] == {}
+    assert page['items'] and all(item['group']['id'] == 'date:1' for item in page['items']) and ready['pending'] == {}
     assert first['instances']['chats']['resources'][resource] == before
 
     # A genuine filter change must still drop incompatible previous coverage.
