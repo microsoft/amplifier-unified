@@ -895,10 +895,18 @@ class EventLogView:
         if self.projector is not None:
             await self.projector.close()
 
+    def _session(self, identity=None):
+        """Resolve a session without hydrating cold execution when supported by the service."""
+        fn = self.service._session
+        try:
+            return fn(identity, hydrate=False)
+        except TypeError:
+            return fn(identity)
+
     def _process_refresh_task(self, identity):
         if self.service.closed:
             return None
-        identity = self.service._session(identity, hydrate=False)['id']
+        identity = self._session(identity)['id']
         if self._retry_at.get(identity, 0) > time.monotonic():
             return None
         task = self._process_tasks.get(identity)
@@ -1321,7 +1329,7 @@ class EventLogView:
             task = self._process_refresh_task(identity)
             return await asyncio.shield(task) if task is not None else None
         async with self.lock:
-            session = self.service._session(identity, hydrate=False)
+            session = self._session(identity)
             identity = session['id']
             cached = self.projected.get(identity)
             clean = self._clean_inputs.get(identity) if passive else None
@@ -1338,7 +1346,7 @@ class EventLogView:
             before = await asyncio.to_thread(stamps)
             # A writer or admission can run while stat waits. Re-resolve the
             # owner and verify the same receipt after that boundary.
-            session = self.service._session(identity, hydrate=False)
+            session = self._session(identity)
             # Compare detached inputs before copying or rebuilding the model
             # tree. External appends/replacements and live metadata still win.
             root = session.get('nativeIdentity') or session.get('runtimeSessionId') or session['id']
@@ -1375,21 +1383,37 @@ class EventLogView:
             if self.service.closed:
                 return
             async with self.service.lock:
-                session = self.service._session(identity, hydrate=False)
-                if self.projection_input(session) != previous:
+                session = self._session(identity)
+                from .cold_display import ColdRecord, MARKER
+                from .execution_working_set import readonly as readonly_execution
+                cold_exec = (
+                    readonly_execution(session)
+                    if isinstance(session, ColdRecord) and not dict.__contains__(session, 'execution')
+                    else None
+                )
+                probe_session = (
+                    {**{k: v for k, v in dict.items(session) if k != MARKER},
+                     **({'execution': cold_exec} if cold_exec is not None else {})}
+                    if cold_exec is not None
+                    else session
+                )
+                if self.projection_input(probe_session) != previous:
                     count(self.service, 'events.projection.superseded')
                     return  # A newer live update won; retry from it next tick.
-                from .execution_working_set import readonly as readonly_execution
-                if tree is not None and readonly_execution(session) != tree:
+                current_exec = cold_exec if cold_exec is not None else session.get('execution')
+                if tree is not None and current_exec != tree:
                     session['execution'] = tree
                     # Only this chat's execution changed. A global publication
                     # also serializes unrelated state and invalidates the native
                     # catalog, forcing its next scan to reconcile every chat.
                     # The save guard widens if shared navigation facts changed.
                     self.service._publish(session_ids={session['id']}, record_only=True, detail_only=True)
+                    final_probe = session
+                else:
+                    final_probe = probe_session
                 # Use the signatures actually read, not a later stat that may
                 # already describe bytes appended after the projection.
-                self.projected[identity] = (copy.deepcopy(self.projection_input(session)), self.read_revisions[identity])
+                self.projected[identity] = (copy.deepcopy(self.projection_input(final_probe)), self.read_revisions[identity])
                 self._remember_clean(session)
                 self.projected.move_to_end(identity)
                 while len(self.projected) > 64:
@@ -1476,14 +1500,16 @@ class EventLogView:
         This path is internal/passive: explicit reads retain the exact reference
         path, including its unpublished-alias comparison under the service lock.
         """
+        from .cold_display import ColdRecord, MARKER
+        from .execution_working_set import readonly as readonly_execution
         from .history_read_model import input_digest, materialize_result, source_stamp, tuple_tree
-        session = self.service._session(identity, hydrate=False)
+        session = self._session(identity)
         identity = session['id']
         if identity not in self.projected and identity not in self._refused:
             async with self.service.lock:
                 if self.service.closed:
                     return
-                session = self.service._session(identity, hydrate=False)
+                session = self._session(identity)
                 if self._set_work_status(session, 'loading'):
                     self._notify_work(identity)
         owner = session
@@ -1495,7 +1521,7 @@ class EventLogView:
             refused = self._refused.get(identity)
             paths = tuple(row[0] for row in refused['revisions']) if refused and refused['revisions'] is not None else self.read_paths.get(identity, ())
             before = await asyncio.to_thread(lambda: tuple((str(path), source_stamp(path)) for path in paths))
-            session = self.service._session(identity, hydrate=False)
+            session = self._session(identity)
             if session is not owner or fence[0]:
                 count(self.service, 'events.projection.superseded')
                 return
@@ -1515,18 +1541,33 @@ class EventLogView:
             self._clean_inputs.pop(identity, None)
             if not same_refusal:
                 async with self.service.lock:
-                    if fence[0] or self.service.closed or self.service._session(identity, hydrate=False) is not owner:
+                    if fence[0] or self.service.closed or self._session(identity) is not owner:
                         return
                     if self._set_work_status(owner, 'loading'):
                         self._notify_work(identity)
-            # Build projection_input on the main thread so cold SQLite-backed execution
-            # reads respect SQLite thread affinity; offload deepcopy + digest off-thread.
-            raw_inputs = self.projection_input(owner)
+            # Only read cold SQLite-backed fields on the loop thread (connection thread
+            # affinity). Resident owners build projection_input() completely off-loop.
+            def _thread_safe_owner(target):
+                if isinstance(target, ColdRecord) and not dict.__contains__(target, 'execution'):
+                    has_exec = (
+                        getattr(target, '_working_execution', None) is not None
+                        or 'execution' in dict.get(target, MARKER, {})
+                    )
+                    proxy = {k: v for k, v in dict.items(target) if k != MARKER}
+                    for field in ('messages', 'workers'):
+                        if field not in proxy and field in dict.get(target, MARKER, {}):
+                            proxy[field] = target[field]
+                    if has_exec:
+                        proxy['execution'] = readonly_execution(target)
+                    return proxy
+                return target
+
+            prepare_owner = _thread_safe_owner(owner)
             def prepare():
-                value = copy.deepcopy(raw_inputs)
+                value = copy.deepcopy(self.projection_input(prepare_owner))
                 return value, input_digest(value)
             inputs, digest = await asyncio.to_thread(prepare)
-            if fence[0] or self.service._session(identity, hydrate=False) is not owner:
+            if fence[0] or self._session(identity) is not owner:
                 count(self.service, 'events.projection.superseded')
                 return
             if same_refusal and refused['digest'] == digest:
@@ -1539,7 +1580,7 @@ class EventLogView:
                 # its actual inputs. Restore coverage once after exact validation;
                 # the quiet weak-receipt path above makes no publication.
                 async with self.service.lock:
-                    if fence[0] or self.service.closed or self.service._session(identity, hydrate=False) is not owner:
+                    if fence[0] or self.service.closed or self._session(identity) is not owner:
                         return
                     if owner.get('workProjection', {}).get('current') is not True:
                         self._accept_work(owner, before)
@@ -1548,7 +1589,7 @@ class EventLogView:
                 count(self.service, 'events.projection.reused')
                 return
             result = await self.projector.project(inputs, key=identity)
-            if self.service.closed or fence[0] or self.service._session(identity, hydrate=False) is not owner:
+            if self.service.closed or fence[0] or self._session(identity) is not owner:
                 count(self.service, 'events.projection.superseded')
                 return
             if result.get('status') != 'complete':
@@ -1575,7 +1616,7 @@ class EventLogView:
                             return
                         refused_revisions = candidate
                 async with self.service.lock:
-                    if fence[0] or self.service.closed or self.service._session(identity, hydrate=False) is not owner:
+                    if fence[0] or self.service.closed or self._session(identity) is not owner:
                         return
                     if self._set_work_status(owner, 'unavailable' if deterministic else 'retrying', reason):
                         self._notify_work(identity)
@@ -1592,23 +1633,18 @@ class EventLogView:
                     self._retry_at.popitem(last=False)
                 return  # Keep selection and its last readable Work; the interest loop retries.
             revisions = tuple((path, tuple_tree(stamp)) for path, stamp in result['revisions'])
-            # Read any cold SQLite-backed execution on the main thread (connection thread
-            # affinity) without hydrating ColdRecord['execution'], then validate off-thread.
-            from .execution_working_set import readonly as readonly_execution
-            current_inputs = self.projection_input(owner)
-            current_execution = readonly_execution(owner)
-            owner_snapshot = {'execution': current_execution}
+            validate_owner = _thread_safe_owner(owner)
             def validate():
-                if input_digest(current_inputs) != digest:
+                if input_digest(self.projection_input(validate_owner)) != digest:
                     return False, None, False
                 if any(source_stamp(path) != stamp for path, stamp in revisions):
                     return False, None, False
-                tree = materialize_result(owner_snapshot, result)
-                return True, tree, tree is not None and current_execution != tree
+                tree = materialize_result(validate_owner, result)
+                return True, tree, tree is not None and validate_owner.get('execution') != tree
             valid, tree, changed = await asyncio.to_thread(validate)
             async with self.service.lock:
                 if (not valid or fence[0] or self.service.closed
-                        or self.service._session(identity, hydrate=False) is not owner):
+                        or self._session(identity) is not owner):
                     count(self.service, 'events.projection.superseded')
                     return
                 if changed:

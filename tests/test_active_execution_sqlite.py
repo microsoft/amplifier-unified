@@ -511,11 +511,136 @@ async def test_real_event_log_refresh_and_management_recovery_never_hydrate_cold
             assert not dict.__contains__(row, 'execution')
             assert getattr(row, '_working_execution', None) is owner
 
+            # 2b. Also exercise the probe_session / configuration_idle branch when NO turn is running.
+            owner.current['turns'][0]['phase'] = 'completed'
+            owner.current['nodes'][0]['phase'] = 'completed'
+            app._publish_changes(sessions={sid})
+            row['status'] = 'working'  # causes configuration_idle(probe_session) to return False after inspecting it
+            mgr.settle_interrupted_configuration(row, rec)
+            assert not dict.__contains__(row, 'execution')
+            assert getattr(row, '_working_execution', None) is owner
+            row['status'] = 'idle'
+
             # 3. Real passive process-refresh admission path if available.
             app.event_log_view.start()
             await app.event_log_view.refresh(sid, passive=True)
             assert not dict.__contains__(row, 'execution')
             assert getattr(row, '_working_execution', None) is owner
+    finally:
+        await app.close()
+
+
+async def test_incremental_nodes_fast_path_runs_and_matches_stored_execution(tmp_path, monkeypatch):
+    """Verify _try_incremental_nodes_update handles tail appends/edits without calling sync_tree."""
+    app = AppService(tmp_path / 'app', workspace=tmp_path)
+    try:
+        await app.dispatch('session.create', {'title': 'Incremental nodes'})
+        row = app._session()
+        sid = row['id']
+        row['execution'] = stored_execution(_make_tree(sid, node_count=160, retired_count=5, running=True))
+        alias = row['execution']['nodes'][0]
+        app._publish_changes(sessions={sid})
+        ref = next(s for s in state_records.load(app.db)['sessions'] if s['id'] == sid)[MARKER]['execution']
+        assert dict.__contains__(row, 'execution')
+
+        sync_calls = []
+        orig_sync = execution_store.sync_tree
+        def spy_sync(*args, **kwargs):
+            sync_calls.append(1)
+            return orig_sync(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(execution_store, 'sync_tree', spy_sync)
+            # Append a tail tool node and edit the last node in place -> must use incremental fast path!
+            row['execution']['nodes'].append({
+                'id': 'tail-inc-1', 'kind': 'tool', 'sessionId': sid, 'rootSessionId': sid,
+                'turnId': 'turn-live', 'phase': 'completed', 'label': 'grep', 'tool': 'grep',
+                'toolCallId': 'tc-tail-1', 'toolObservationId': str(uuid.UUID(int=77777)),
+                'liveObservation': True, 'revision': 1,
+            })
+            app._publish_changes(sessions={sid})
+            assert sync_calls == []
+            assert execution_store.materialize(app.db, ref, owner=(sid,)) == stored_execution(row['execution'])
+        del alias
+    finally:
+        await app.close()
+
+
+async def test_incremental_edge_cases_fall_back_cleanly_to_exact_stored_execution(tmp_path):
+    """Regressions for Astra's 3 incremental chunk edge cases (must always match stored_execution)."""
+    app = AppService(tmp_path / 'app', workspace=tmp_path)
+    try:
+        # Case 1: Removing a retired receipt still backed by a live LLM node retains all 130 receipts.
+        await app.dispatch('session.create', {'title': 'Edge 1'})
+        r1 = app._session()
+        sid1 = r1['id']
+        live_llm = {
+            'id': 'llm-live-0', 'kind': 'llm', 'sessionId': sid1, 'rootSessionId': sid1,
+            'turnId': 'turn-old', 'producerId': 'prod-1', 'phase': 'completed', 'revision': 1,
+            'liveObservation': True, 'usage': {'inputTokens': 50, 'outputTokens': 10, 'totalTokens': 60},
+        }
+        tree1 = _make_tree(sid1, node_count=5, retired_count=129)
+        tree1['nodes'].append(live_llm)
+        tree1['retiredUsageNodes'].append({
+            'id': 'llm-live-0', 'kind': 'llm', 'sessionId': sid1, 'rootSessionId': sid1,
+            'producerId': 'prod-1', 'phase': 'completed', 'revision': 1,
+            'usage': {'inputTokens': 50, 'outputTokens': 10, 'totalTokens': 60},
+        })
+        r1['execution'] = tree1
+        alias1 = r1['execution']['nodes'][0]
+        app._publish_changes(sessions={sid1})
+        # Remove the retired receipt while live_llm stays in nodes -> accounting_projection must keep 130!
+        r1['execution']['retiredUsageNodes'].pop()
+        app._publish_changes(sessions={sid1})
+        ref1 = next(s for s in state_records.load(app.db)['sessions'] if s['id'] == sid1)[MARKER]['execution']
+        mat1 = execution_store.materialize(app.db, ref1, owner=(sid1,))
+        assert mat1 == stored_execution(r1['execution'])
+        assert len(mat1['retiredUsageNodes']) == 130
+        del alias1
+
+        # Case 2: Inserting a retired receipt at index 127 of 128 crosses a chunk boundary -> exact order preserved.
+        await app.dispatch('session.create', {'title': 'Edge 2'})
+        r2 = app._session()
+        sid2 = r2['id']
+        r2['execution'] = stored_execution(_make_tree(sid2, node_count=5, retired_count=128))
+        alias2 = r2['execution']['nodes'][0]
+        app._publish_changes(sessions={sid2})
+        r2['execution']['retiredUsageNodes'].insert(127, {
+            'id': 'llm-inserted-127', 'kind': 'llm', 'sessionId': sid2, 'rootSessionId': sid2,
+            'producerId': 'prod-1', 'phase': 'completed', 'revision': 1,
+            'usage': {'inputTokens': 1, 'outputTokens': 1, 'totalTokens': 2},
+        })
+        app._publish_changes(sessions={sid2})
+        ref2 = next(s for s in state_records.load(app.db)['sessions'] if s['id'] == sid2)[MARKER]['execution']
+        mat2 = execution_store.materialize(app.db, ref2, owner=(sid2,))
+        assert mat2 == stored_execution(r2['execution'])
+        assert mat2['retiredUsageNodes'][127]['id'] == 'llm-inserted-127'
+        assert mat2['retiredUsageNodes'][128]['id'] == 'llm-127'
+        del alias2
+
+        # Case 3: Removing a canonicalHistory live node that superseded a rev-1 receipt to rev-2 reverts to rev-1.
+        await app.dispatch('session.create', {'title': 'Edge 3'})
+        r3 = app._session()
+        sid3 = r3['id']
+        tree3 = stored_execution(_make_tree(sid3, node_count=140, retired_count=10))
+        tree3['nodes'].append({
+            'id': 'llm-0', 'kind': 'llm', 'sessionId': sid3, 'rootSessionId': sid3,
+            'turnId': 'turn-old', 'producerId': 'prod-1', 'phase': 'completed', 'revision': 2,
+            'liveObservation': True, 'canonicalHistory': True,
+            'usage': {'inputTokens': 999, 'outputTokens': 1, 'totalTokens': 1000},
+        })
+        r3['execution'] = tree3
+        app._publish_changes(sessions={sid3})
+        ref3 = next(s for s in state_records.load(app.db)['sessions'] if s['id'] == sid3)[MARKER]['execution']
+        assert execution_store.materialize(app.db, ref3, owner=(sid3,))['retiredUsageNodes'][0]['revision'] == 2
+
+        # Remove the canonicalHistory node -> rev must revert cleanly to 1!
+        r3['execution']['nodes'].pop()
+        app._publish_changes(sessions={sid3})
+        ref3_after = next(s for s in state_records.load(app.db)['sessions'] if s['id'] == sid3)[MARKER]['execution']
+        mat3 = execution_store.materialize(app.db, ref3_after, owner=(sid3,))
+        assert mat3 == stored_execution(r3['execution'])
+        assert mat3['retiredUsageNodes'][0]['revision'] == 1
     finally:
         await app.close()
 

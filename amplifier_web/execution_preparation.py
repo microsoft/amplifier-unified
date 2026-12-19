@@ -47,6 +47,7 @@ class _SqliteDigestParts:
 class _SqliteChunkState:
     node_chunk_digests: tuple[bytes, ...]
     node_chunk_ids: tuple[tuple[str, ...], ...]
+    node_chunk_live_keys: tuple[frozenset[tuple], ...]
     retired_digest: bytes | None
     retired_chunk_digests: tuple[bytes, ...]
     retired_chunk_ids: tuple[tuple[str, ...], ...]
@@ -143,19 +144,29 @@ def _build_sqlite_chunk_state(raw_tree: dict, stored_tree: dict, parts: _SqliteD
     if type(raw_nodes) is not list:
         return None
     try:
-        # Map each stored node identity to check 1:1 per-chunk correspondence.
+        # Map each stored node identity and per-chunk live receipt keys for 128-row slices.
         node_chunk_ids: list[tuple[str, ...]] = []
+        node_chunk_live_keys: list[frozenset[tuple]] = []
         stored_idx = 0
         for start in range(0, len(raw_nodes), chunk):
             raw_slice = raw_nodes[start:start + chunk]
             ids_in_chunk: list[str] = []
+            live_in_chunk: set[tuple] = set()
             for r in raw_slice:
-                if stored_idx < len(stored_nodes) and isinstance(r, dict):
-                    srow = stored_nodes[stored_idx]
-                    if srow.get('id') == r.get('id'):
-                        ids_in_chunk.append(execution_store._key('nodes', srow))
-                        stored_idx += 1
+                if isinstance(r, dict):
+                    if (
+                        r.get('liveObservation')
+                        and r.get('kind') in ('llm', 'worker')
+                        and not r.get('nativeHistory')
+                    ):
+                        live_in_chunk.add((r.get('sessionId'), r.get('id')))
+                    if stored_idx < len(stored_nodes):
+                        srow = stored_nodes[stored_idx]
+                        if srow.get('id') == r.get('id'):
+                            ids_in_chunk.append(execution_store._key('nodes', srow))
+                            stored_idx += 1
             node_chunk_ids.append(tuple(ids_in_chunk))
+            node_chunk_live_keys.append(frozenset(live_in_chunk))
         if stored_idx != len(stored_nodes):
             return None
 
@@ -173,14 +184,7 @@ def _build_sqlite_chunk_state(raw_tree: dict, stored_tree: dict, parts: _SqliteD
                     tuple(execution_store._key('retiredUsageNodes', r) for r in stored_retired[start:start + chunk])
                 )
 
-        live_node_receipt_keys = frozenset(
-            (r.get('sessionId'), r.get('id'))
-            for r in raw_nodes
-            if isinstance(r, dict)
-            and r.get('liveObservation')
-            and r.get('kind') in ('llm', 'worker')
-            and not r.get('nativeHistory')
-        )
+        live_node_receipt_keys = frozenset().union(*node_chunk_live_keys) if node_chunk_live_keys else frozenset()
         turn_ids = frozenset(
             t['id'] for t in stored_tree.get('turns', []) if isinstance(t, dict) and isinstance(t.get('id'), str)
         )
@@ -189,6 +193,7 @@ def _build_sqlite_chunk_state(raw_tree: dict, stored_tree: dict, parts: _SqliteD
     return _SqliteChunkState(
         node_chunk_digests=parts.node_chunk_digests,
         node_chunk_ids=tuple(node_chunk_ids),
+        node_chunk_live_keys=tuple(node_chunk_live_keys),
         retired_digest=parts.retired_digest,
         retired_chunk_digests=parts.retired_chunk_digests,
         retired_chunk_ids=tuple(retired_chunk_ids),
@@ -641,24 +646,28 @@ class ExecutionPreparation:
                 return None
             if any((r.get('sessionId'), r.get('id')) in cs.live_node_receipt_keys for r in proj_slice):
                 return None
+            # Reject any retired deletion, reordering, or cross-chunk insertion/shift;
+            # only exact in-place edits (new_ids == old_ids) or pure tail appends in the
+            # final chunk (when no new chunk boundary was crossed) stay on the fast path.
             if idx < len(cs.retired_chunk_ids):
-                if idx < len(cs.retired_chunk_ids) - 1 and new_ids != old_ids:
-                    return None
-                if idx == len(cs.retired_chunk_ids) - 1:
-                    pos = {ident: p for p, ident in enumerate(old_ids)}
-                    last_p, seen_new = -1, False
-                    for ident in new_ids:
-                        p = pos.get(ident)
-                        if p is not None:
-                            if seen_new or p <= last_p:
-                                return None
-                            last_p = p
-                        else:
-                            seen_new = True
+                is_last_old = idx == len(cs.retired_chunk_ids) - 1
+                if new_ids != old_ids:
+                    if not (
+                        is_last_old
+                        and len(new_r) == len(old_r)
+                        and len(new_ids) > len(old_ids)
+                        and new_ids[:len(old_ids)] == old_ids
+                    ):
+                        return None
+            else:
+                # Appending a new trailing chunk is safe only if the previous last chunk kept
+                # all its exact prior identities as a prefix (no element shifted out across boundary).
+                prev_last_idx = len(cs.retired_chunk_ids) - 1
+                if prev_last_idx >= 0 and prev_last_idx in dirty_idx:
+                    prev_old = cs.retired_chunk_ids[prev_last_idx]
+                    if new_retired_chunk_ids[prev_last_idx][:len(prev_old)] != prev_old:
+                        return None
             other_ids.update(new_ids)
-            for ident in old_ids:
-                if ident not in new_ids:
-                    retired_changes[ident] = None
             for ident, row in zip(new_ids, proj_slice):
                 retired_changes[ident] = row
             new_retired_chunk_ids[idx] = new_ids
@@ -706,31 +715,32 @@ class ExecutionPreparation:
         old_tail_ids = [ident for chunk_ids in cs.node_chunk_ids[first_dirty:] for ident in chunk_ids]
         prefix_ids = {ident for chunk_ids in cs.node_chunk_ids[:first_dirty] for ident in chunk_ids}
 
+        old_dirty_live: set[tuple] = set()
+        for live_set in cs.node_chunk_live_keys[first_dirty:]:
+            old_dirty_live.update(live_set)
+
         receipts_map: dict[tuple, dict] = {}
         receipt_changes: dict[str, dict] = {}
-        new_live_keys = set(cs.live_node_receipt_keys)
+        dirty_live_keys: set[tuple] = set()
         for r in dirty_raw:
-            if (
-                isinstance(r, dict)
-                and r.get('liveObservation')
-                and r.get('kind') in ('llm', 'worker')
-                and not r.get('nativeHistory')
-                and r.get('id')
+            if not isinstance(r, dict):
+                continue
+            if r.get('kind') in ('llm', 'worker') and (
+                r.get('canonicalHistory')
+                or r.get('nativeHistory')
+                or any(k in r for k in ('assignmentId', 'assignmentRevision', 'assignmentReservation'))
             ):
+                # Canonical/native/assignment-bearing accounting rows can interact subtly with
+                # prior receipts; fall back to full stored_execution() + sync_tree().
+                return None
+            if r.get('liveObservation') and r.get('kind') in ('llm', 'worker') and r.get('id'):
+                live_key = (r.get('sessionId'), r['id'])
+                dirty_live_keys.add(live_key)
                 rkey = execution_store._key('retiredUsageNodes', r)
                 prior_entry = execution_store.read_entry(
                     db, prev.reference, 'retiredUsageNodes', rkey, owner=(identity,)
                 )
                 prior = prior_entry['value'] if prior_entry is not None else None
-                if r.get('canonicalHistory') and (
-                    prior is None
-                    or r.get('rootSessionId') != prior.get('rootSessionId')
-                    or r.get('producerId') != prior.get('producerId')
-                    or r.get('revision', 0) <= prior.get('revision', 0)
-                ):
-                    if prior is not None:
-                        receipts_map[(r.get('sessionId'), r['id'])] = prior
-                    continue
                 if prior is not None and (r.get('revision', 0), bool(r.get('endedAt'))) < (
                     prior.get('revision', 0), bool(prior.get('endedAt'))
                 ):
@@ -741,10 +751,14 @@ class ExecutionPreparation:
                 if not projected:
                     return None
                 receipt = projected[0]
-                receipts_map[(r.get('sessionId'), r['id'])] = receipt
+                receipts_map[live_key] = receipt
                 if prior != receipt:
                     receipt_changes[rkey] = receipt
-                new_live_keys.add((r.get('sessionId'), r['id']))
+
+        # If any previously live llm/worker node (including a canonicalHistory row) disappeared
+        # or changed flags/id in the dirty tail, fall back so accounting_projection recalculates.
+        if old_dirty_live - dirty_live_keys:
+            return None
 
         stored_tail = _stored_nodes(dirty_raw, cs.turn_ids, receipts_map)
         try:
@@ -782,22 +796,34 @@ class ExecutionPreparation:
         gen = execution_store.current_generation(db, ref, owner=(identity,))
 
         tail_chunk_ids: list[tuple[str, ...]] = []
+        tail_chunk_live_keys: list[frozenset[tuple]] = []
         s_idx = 0
         for start in range(0, len(dirty_raw), chunk):
             slice_ids: list[str] = []
+            slice_live: set[tuple] = set()
             for r in dirty_raw[start:start + chunk]:
-                if s_idx < len(stored_tail) and isinstance(r, dict) and stored_tail[s_idx].get('id') == r.get('id'):
-                    slice_ids.append(new_tail_ids[s_idx])
-                    s_idx += 1
+                if isinstance(r, dict):
+                    if (
+                        r.get('liveObservation')
+                        and r.get('kind') in ('llm', 'worker')
+                        and not r.get('nativeHistory')
+                    ):
+                        slice_live.add((r.get('sessionId'), r.get('id')))
+                    if s_idx < len(stored_tail) and stored_tail[s_idx].get('id') == r.get('id'):
+                        slice_ids.append(new_tail_ids[s_idx])
+                        s_idx += 1
             tail_chunk_ids.append(tuple(slice_ids))
+            tail_chunk_live_keys.append(frozenset(slice_live))
         if s_idx != len(stored_tail):
             return None
+        new_node_chunk_live = cs.node_chunk_live_keys[:first_dirty] + tuple(tail_chunk_live_keys)
         new_cs = replace(
             cs,
             node_chunk_digests=parts.node_chunk_digests,
             node_chunk_ids=cs.node_chunk_ids[:first_dirty] + tuple(tail_chunk_ids),
+            node_chunk_live_keys=new_node_chunk_live,
             fields_digest=parts.fields_digest,
-            live_node_receipt_keys=frozenset(new_live_keys),
+            live_node_receipt_keys=frozenset().union(*new_node_chunk_live) if new_node_chunk_live else frozenset(),
             canonical_retired=cs.canonical_retired and not receipt_changes,
         )
         lossless_now = (
