@@ -67,6 +67,9 @@ async def test_browser_approval_and_scoped_authority(aiohttp_client, tmp_path):
     body = await page.text()
     assert page.status == 200 and '&lt;My Mac&gt;' in body
     assert issued['code'] in body and 'same-origin' == page.headers['Referrer-Policy']
+    assert 'General and configuration approval requests stay in Amplifier.' in body
+    assert 'A native overlay on this computer can Allow or Deny ordinary tool requests.' in body
+    assert 'cannot change host settings or manage devices' in body
     csrf = re.search(r'name="csrf" value="([^"]+)"', body)[1]
     assert (await client.post(target, headers=headers, data={'decision': 'allow'})).status == 403
     wrong_cookie = {'Cookie': SESSION_COOKIE + '=' + new_session(app['session_secret'])}

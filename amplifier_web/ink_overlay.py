@@ -90,12 +90,13 @@ def _bounded_text(value, limit):
     # Only display authored text fields, never stringify tool arguments/details.
     if not isinstance(value, str):
         return ''
+    value = value[:4096]
     value = re.sub(r'(?i)\b(authorization\s*:\s*(?:basic|bearer)|bearer)\s+\S+',
                    r'\1 [redacted]', value)
-    value = re.sub(r'''(?ix)(--(?:password|token|api-key|secret)\s+)
+    value = re.sub(r'''(?ix)((?<![\w-])(?:--(?:password|token|api-key|secret|user)|-u)\s+)
                    (?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\S+)''', r'\1[redacted]', value)
-    value = re.sub(r'''(?ix)(["']?\b(?:[\w-]*(?:password|passwd|secret|token)
-                   |(?:[\w-]+[_-])?api[_-]?key)["']?\s*[:=]\s*)
+    value = re.sub(r'''(?ix)((?<![\w-])["']?(?:[\w-]*(?:password|passwd|secret(?:[_-]access)?|token)(?:[_-]key)?
+                   |(?:[\w-]+[_-])?api[_-]?key|authorization)["']?\s*[:=]\s*)
                    (?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}]+)''',
                    r'\1[redacted]', value)
     value = ''.join(char for char in value if char.isprintable() or char in '\n\t')
@@ -105,9 +106,12 @@ def _bounded_text(value, limit):
 def _approval_summary(value):
     if not isinstance(value, str):
         return ''
+    value = value[:4096]
+    if value.lstrip().startswith(('{', '[')):
+        return 'Review request details in Amplifier'
     # The runtime appends serialized ApprovalRequest.details to its prompt.
     # Keep the authored lead, never the detail/argument block (even non-secrets).
-    lead = re.split(r'(?im)(?:^\s*[\{\[]|\n\s*[\{\[]|\b(?:details|arguments)\s*:)', value, maxsplit=1)[0]
+    lead = re.split(r'(?im)(?:\{|^\s*\[|\n\s*\[|\b(?:details|arguments)\s*:)', value, maxsplit=1)[0]
     return _bounded_text(lead, 280)
 
 
@@ -353,15 +357,30 @@ class InkOverlayManager:
                         if row.get('id') == session_id), None)
         if session is None:
             return None
+        access = getattr(self.service, 'access_mode', None)
+        full = access is not None and access.full(session)
+
+        def auto_eligible(row):
+            # Match AccessMode._settle_once's ordinary-tool options predicate.
+            options = row.get('options')
+            return (full and not row.get('deliveryError') and row.get('requiresHuman') is not True
+                    and not row.get('resolutionReason') and row.get('source') != 'external'
+                    and isinstance(options, list) and bool(options)
+                    and all(isinstance(option, str) for option in options)
+                    and set(options).issubset({'allow', 'deny', 'approve', 'reject'})
+                    and any(option in options for option in ('allow', 'approve')))
+
         approval = next((row for row in session.get('approvals', [])
                          if row.get('status') == 'pending' and isinstance(row.get('id'), str)
                          and not row['id'].startswith(('external:', 'capability:'))
                          and (row.get('approvedBy') != 'full-access'
                               or row.get('deliveryError') or row.get('requiresHuman'))
+                         and not auto_eligible(row)
                          and row.get('resolutionReason') != 'host_restarted'), None)
         if approval is None:
             return None
-        text = {key: approval.get(key) for key in ('title', 'tool', 'prompt', 'detail', 'message')}
+        text = {key: value[:4096] if isinstance(value := approval.get(key), str) else value
+                for key in ('title', 'tool', 'prompt', 'detail', 'message')}
         tools = getattr(self.service, 'smart_tools', None)
         if tools is not None:
             text = tools._redact(text)

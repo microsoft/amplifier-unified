@@ -224,6 +224,7 @@ async def test_native_approval_scope_is_projected_required_and_fenced(approval_h
     '\n{"password": "JSON_PASSWORD", "refresh_token": "JSON_REFRESH"}',
     '\nDetails: {"password": "JSON_PASSWORD"}',
     ' Arguments: {"refresh_token": "JSON_REFRESH"}',
+    ' {"Authorization": "Basic EXAMPLE"}',
     '\n[{"password": "JSON_PASSWORD"}]',
 ])
 def test_approval_summary_omits_serialized_details(tail):
@@ -241,6 +242,9 @@ def test_approval_summary_omits_serialized_details(tail):
     'OPENAI_API_KEY=QUOTED_SECRET', 'GITHUB_TOKEN=QUOTED_SECRET',
     'Authorization: Basic QUOTED_SECRET', 'Authorization: Bearer QUOTED_SECRET',
     '--password QUOTED_SECRET', '--password "QUOTED_SECRET with spaces"',
+    '"Authorization": "Basic QUOTED_SECRET"',
+    'AWS_SECRET_ACCESS_KEY=QUOTED_SECRET', 'SECRET_KEY=QUOTED_SECRET',
+    'curl -u admin:QUOTED_SECRET', 'curl --user "admin:QUOTED_SECRET"',
 ])
 def test_approval_summary_redacts_inline_secrets(secret):
     service = ink_service()
@@ -249,6 +253,87 @@ def test_approval_summary_redacts_inline_secrets(secret):
         'id': 'one', 'status': 'pending', 'prompt': 'Run check with ' + secret}]}]
     payload = service.ink_overlay.pending_approval_payload('chat-a')
     assert 'QUOTED_SECRET' not in payload['prompt']
+
+
+@pytest.mark.parametrize('value,expected', [
+    ('Run with {"Authorization": "Basic EXAMPLE"}', 'Run with'),
+    ('AWS_SECRET_ACCESS_KEY=secret', 'AWS_SECRET_ACCESS_KEY=[redacted]'),
+    ('SECRET_KEY=secret', 'SECRET_KEY=[redacted]'),
+    ('curl -u admin:pass123', 'curl -u [redacted]'),
+    ('{"Authorization": "Basic EXAMPLE"}', 'Review request details in Amplifier'),
+    (' \n[{"arguments": "private"}]', 'Review request details in Amplifier'),
+])
+def test_approval_summary_inline_json_and_credentials(value, expected):
+    from amplifier_web.ink_overlay import _approval_summary, _bounded_text
+    assert _approval_summary(value) == expected
+    if 'Authorization' in value:
+        assert 'EXAMPLE' not in _bounded_text(value, 280)
+
+
+def test_approval_summary_bounds_raw_input_before_regex():
+    from time import perf_counter
+    from amplifier_web.ink_overlay import _approval_summary, _bounded_text
+    slug = ('long-hyphenated-slug-' * 3277)[:65536]
+    for summarize in (_approval_summary, lambda value: _bounded_text(value, 280)):
+        started = perf_counter()
+        result = summarize(slug)
+        elapsed = perf_counter() - started
+        assert result == slug[:280]
+        assert elapsed < .05, f'Redaction took {elapsed:.3f}s'
+
+
+def test_projection_caps_prompt_before_smart_tool_redaction():
+    from time import perf_counter
+    from types import SimpleNamespace
+    service = ink_service()
+    slug = ('long-hyphenated-slug-' * 3277)[:65536]
+    service.state['sessions'] = [{'id': 'chat-a', 'approvals': [{
+        'id': 'one', 'status': 'pending', 'prompt': slug}]}]
+    service.approval_request_hash = lambda *_: 'digest'
+    def redact(text):
+        assert text['prompt'] == slug[:4096]
+        return text
+    service.smart_tools = SimpleNamespace(_redact=redact)
+    started = perf_counter()
+    assert service.ink_overlay.project('chat-a')['approval']['prompt'] == slug[:280]
+    assert perf_counter() - started < .05
+
+
+@pytest.mark.parametrize('patch,visible', [
+    ({}, False),
+    ({'options': ['approve', 'reject']}, False),
+    ({'deliveryError': 'Worker unavailable'}, True),
+    ({'requiresHuman': True}, True),
+    ({'options': ['choose', 'deny']}, True),
+    ({'options': ['deny']}, True),
+    ({'options': []}, True),
+    ({'options': 'allow'}, True),
+    ({'options': [None, 'allow']}, True),
+    ({'options': [{'id': 'allow'}]}, True),
+    ({'resolutionReason': 'needs_inspection'}, True),
+])
+async def test_full_access_reconciliation_before_async_settlement(approval_http, monkeypatch, patch, visible):
+    _, service, sid, _ = approval_http
+    report = service.access_mode.snapshot(service._session(sid))
+    await service.dispatch('access.set', {'sessionId': sid, 'scope': 'session', 'mode': 'full',
+                                        'expectedRevision': report['revision']})
+    # Block the scheduled settler before it can mark approvedBy or reply.
+    settle = AsyncMock()
+    monkeypatch.setattr(service.access_mode, 'settle', settle)
+    await service.on_runtime_event('approval.requested', {
+        'sessionId': sid, 'id': 'auto', 'prompt': 'Run check?', 'options': ['allow', 'deny'], **patch})
+    settle.assert_not_awaited()
+    approval = service._session(sid)['approvals'][0]
+    assert approval['status'] == 'pending' and 'approvedBy' not in approval
+    manager = service.ink_overlay
+    queue = manager.subscribe('approval-native', sid)
+    try:
+        assert bool(manager.project(sid)['approval']) is visible
+        frame = manager.reconciliation(queue)[-1]
+        assert frame['type'] == 'ink.approval' and bool(frame['approval']) is visible
+        assert approval['status'] == 'pending' and 'approvedBy' not in approval
+    finally:
+        manager.unsubscribe(queue)
 
 
 @pytest.mark.parametrize('fallback', [{}, {'deliveryError': 'Worker did not acknowledge'}, {'requiresHuman': True}])

@@ -232,6 +232,12 @@ def _reach_error_info(response: Any) -> tuple[bool, str, str, str | None, str | 
     """Return (is_error, code, message, effect, work_handle) from a Reach response."""
     inner = response.get("result", response) if isinstance(response, dict) else {}
     data = _extract_reach_payload(response)
+    if isinstance(inner, dict) and inner.get("isError"):
+        detail = inner.get("structuredContent")
+        if isinstance(detail, dict) and detail.get("code") == "reobserve_required":
+            # The host gate rejects before dispatch: observing can safely
+            # admit this new reflex, unlike an interrupted Reach mutation.
+            return True, "reobserve_required", str(detail.get("message") or "Re-observe the screen."), "none", None
     if isinstance(data, dict):
         if isinstance(data.get("error"), dict):
             err = data["error"]
@@ -240,7 +246,7 @@ def _reach_error_info(response: Any) -> tuple[bool, str, str, str | None, str | 
                 True,
                 str(err.get("code") or ""),
                 str(err.get("message") or err.get("code") or "Action failed."),
-                details.get("effect"),
+                details.get("effect", "none" if err.get("code") == "reobserve_required" else None),
                 details.get("work"),
             )
         res = data.get("result")
@@ -336,6 +342,7 @@ async def _reach_action_fast(
     # 2. Structured reobserve_required / observation_required with confirmed effect == "none".
     if code in {"reobserve_required", "observation_required"} and effect == "none":
         retry_params = dict(fast_params)
+        observed = False
         if code == "reobserve_required" and work:
             retry_params["work"] = work
         elif observe_method and observe_params is not None:
@@ -344,13 +351,16 @@ async def _reach_action_fast(
             obs = await _reach_call(
                 computers, session_id, observe_method, observe_params, command_id=f"{command_id}:obs"
             )
+            if _reach_error_info(obs)[0]:
+                return res
+            observed = True
             obs_data = _extract_reach_payload(obs)
             if isinstance(obs_data, dict):
                 if isinstance(obs_data.get("target"), dict):
                     retry_params["target"] = obs_data["target"]
                 if obs_data.get("work"):
                     retry_params["work"] = obs_data["work"]
-        if retry_params != fast_params:
+        if observed or retry_params != fast_params:
             if cancel_check and cancel_check():
                 raise _ReflexSuperseded()
             return await _reach_call(computers, session_id, method, retry_params, command_id=f"{command_id}:bound")
@@ -1036,6 +1046,8 @@ async def _execute_plan(
             computers, session_id, "browser.action",
             {"action": "window_update", "params": {"window_id": win_id, "focused": True}, "target": prof_target},
             command_id=f"{command_id}:focus_prof",
+            observe_method="browser.observe",
+            observe_params={"target": prof_target, "screenshot": False},
             cancel_check=cancel_check,
         )
         if timing:
@@ -1114,6 +1126,8 @@ async def _execute_plan(
             computers, session_id, "browser.action",
             {"action": "tab_close", "params": {"tab_id": tab["tab_id"]}, "target": tab},
             command_id=f"{command_id}:tclose",
+            observe_method="browser.observe",
+            observe_params={"target": tab, "screenshot": False},
             cancel_check=cancel_check,
         )
         if timing:
@@ -1132,6 +1146,8 @@ async def _execute_plan(
         computers, session_id, "browser.action",
         {"action": kind, "params": {}, "target": tab},
         command_id=f"{command_id}:nav_{kind}",
+        observe_method="browser.observe",
+        observe_params={"target": tab, "screenshot": False},
         cancel_check=cancel_check,
     )
     if timing:

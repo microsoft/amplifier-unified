@@ -222,3 +222,89 @@ def test_desktop_copilot_context_stays_bounded():
     from pathlib import Path
     guide = Path(__file__).resolve().parents[1] / 'context' / 'desktop-copilot.md'
     assert 50 <= len(guide.read_text().splitlines()) <= 70
+
+
+@pytest.mark.parametrize('envelope', [
+    {'isError': True, 'structuredContent': {'code': 'reobserve_required'}},
+    {'isError': True, 'error': {'code': 'reobserve_required'}},
+    {'error': {'code': 'reobserve_required'}},
+])
+def test_voice_reflex_host_gate_is_confirmed_no_effect(envelope):
+    from amplifier_web.voice_reflex import _reach_error_info
+    for response in (envelope, {'result': envelope}):
+        is_error, code, _, effect, work = _reach_error_info(response)
+        assert (is_error, code, effect, work) == (True, 'reobserve_required', 'none', None)
+
+
+@pytest.mark.parametrize('route', ['desktop', 'browser'])
+async def test_three_voice_reflexes_recover_after_takeover(computer_service, monkeypatch, route):
+    import json
+    from amplifier_web.voice_reflex import _reach_action_fast, _reach_error_info
+    service = ink_service(computer_service)
+    manager, ink = service.computers, service.ink_overlay
+    target = {'kind': 'window', 'id': 'fixture-window'}
+    calls = []
+
+    async def tool(identity, name, arguments, **kwargs):
+        method = arguments['method']
+        calls.append(method)
+        if len(calls) == 1:
+            failure = {'error': {'code': 'activity_interrupted', 'details': {'effect': 'unknown'}}}
+            return {'isError': True, 'content': [{'type': 'text', 'text': json.dumps(failure)}]}
+        if method.endswith('.observe'):
+            assert manager.reobserve_required
+            assert ink.project('chat-a')['items'][0]['id'] == 'desktop-copilot-takeover'
+            # The target may stay identical and no work ref is required by the
+            # host gate; a successful observation must still allow dispatch.
+            return {'content': [{'type': 'text', 'text': json.dumps({'target': target})}]}
+        assert not manager.reobserve_required and not ink.project('chat-a')['items']
+        return {'content': [{'type': 'text', 'text': '{"result": {"status": "completed"}}'}]}
+
+    monkeypatch.setattr(manager, 'tool', tool)
+    async def reflex(number):
+        return await _reach_action_fast(manager, 'chat-a', f'{route}.action',
+            {'action': 'scroll', 'target': target}, command_id=f'reflex-{number}',
+            observe_method=f'{route}.observe', observe_params={'target': target, 'screenshot': False})
+    first = await reflex(1)
+    first_error = _reach_error_info(first)
+    assert first_error[1] == 'activity_interrupted' and first_error[3] == 'unknown'
+    assert manager.reobserve_required and ink.project('chat-a')['items']
+    assert calls == [f'{route}.action']  # Never replay the interrupted mutation.
+    second = await reflex(2)
+    assert not _reach_error_info(second)[0]
+    assert not manager.reobserve_required and not ink.project('chat-a')['items']
+    assert not _reach_error_info(await reflex(3))[0]
+    assert calls == [f'{route}.action', f'{route}.observe', f'{route}.action', f'{route}.action']
+
+
+@pytest.mark.parametrize('kind', ['focus_profile', 'tab_close', 'back', 'forward'])
+async def test_browser_reflex_plans_supply_observe_fallback(kind):
+    from types import SimpleNamespace
+    from amplifier_web import voice_reflex
+    target = {'kind': 'browser', 'tab_id': 1}
+    plan = {'kind': kind, 'tab': target, 'win_id': 2,
+            'profile': {'profile_id': 'profile', 'connection_id': 'connection'}}
+    dispatch = AsyncMock(side_effect=[
+        {'isError': True, 'structuredContent': {'code': 'reobserve_required'}},
+        {'content': [{'type': 'text', 'text': '{"work": "fresh"}'}]},
+        {},
+        {},  # focus_profile's best-effort active-tab cache
+    ])
+    result = await voice_reflex._execute_plan(SimpleNamespace(dispatch=dispatch), 'chat-a',
+                                              plan, command_id='reflex', timing=None)
+    assert result.outcome == 'verified'
+    calls = [call.args[1]['arguments'] for call in dispatch.await_args_list]
+    assert [call['method'] for call in calls[:3]] == ['browser.action', 'browser.observe', 'browser.action']
+    assert calls[1]['params']['screenshot'] is False
+    assert calls[2]['params']['work'] == 'fresh'
+
+
+async def test_voice_reflex_failed_reobserve_does_not_retry():
+    from types import SimpleNamespace
+    from amplifier_web.voice_reflex import _reach_action_fast
+    gate = {'isError': True, 'structuredContent': {'code': 'reobserve_required'}}
+    dispatch = AsyncMock(side_effect=[gate, {'isError': True, 'error': {'code': 'capture_failed'}}])
+    result = await _reach_action_fast(SimpleNamespace(dispatch=dispatch), 'chat-a',
+        'desktop.action', {'action': 'scroll'}, command_id='failed-observe',
+        observe_method='desktop.observe', observe_params={})
+    assert result == gate and dispatch.await_count == 2
