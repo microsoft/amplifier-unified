@@ -532,9 +532,17 @@ class NativeHomeBoundaryTests(unittest.TestCase):
 def test_bash_environment_scrubs_key_file_secrets_and_host_pointers(tmp_path, monkeypatch):
     from amplifier_web.host.config import _KEY_FILE_VALUES, _load_keys, bash_environment
 
-    monkeypatch.setenv("AMPLIFIER_HOME", str(tmp_path / "shared"))
-    monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(tmp_path / "app"))
-    monkeypatch.setenv("AMPLIFIER_WEB_DATA_DIR", str(tmp_path / "data"))
+    host_pointers = {
+        "AMPLIFIER_HOME": str(tmp_path / "shared"),
+        "AMPLIFIER_WEB_HOME": str(tmp_path / "app"),
+        "AMPLIFIER_WEB_DATA_DIR": str(tmp_path / "data"),
+        "AMPLIFIER_SESSION_STATE_HOME": str(tmp_path / "ownership"),
+        "AMPLIFIER_SOURCE_STORE": str(tmp_path / "store"),
+        "AMPLIFIER_UNIFIED_RELEASE": "0.145.13",
+        "AMPLIFIER_CONTEXT_INTELLIGENCE_BASE_PATH": str(tmp_path / "ci"),
+    }
+    for key, val in host_pointers.items():
+        monkeypatch.setenv(key, val)
     monkeypatch.setenv("AMPLIFIER_SCRATCH_DIR", str(tmp_path / "scratch"))
     monkeypatch.setenv("BASH_EXPLICIT_USER_OVERRIDE", "explicit-launch-value")
     monkeypatch.delenv("BASH_KEY_FILE_SECRET", raising=False)
@@ -550,25 +558,113 @@ def test_bash_environment_scrubs_key_file_secrets_and_host_pointers(tmp_path, mo
         assert os.environ["BASH_KEY_FILE_SECRET"] == "super-secret-token"
         scrubbed = bash_environment()
         assert "BASH_KEY_FILE_SECRET" not in scrubbed
-        assert "AMPLIFIER_HOME" not in scrubbed
-        assert "AMPLIFIER_WEB_HOME" not in scrubbed
-        assert "AMPLIFIER_WEB_DATA_DIR" not in scrubbed
+        for key in host_pointers:
+            assert key not in scrubbed
         assert scrubbed["AMPLIFIER_SCRATCH_DIR"] == str(tmp_path / "scratch")
         assert scrubbed["BASH_EXPLICIT_USER_OVERRIDE"] == "explicit-launch-value"
         assert "PATH" in scrubbed
         if "HOME" in os.environ:
             assert scrubbed["HOME"] == os.environ["HOME"]
+
+        # Explicit base env dict preserves custom caller vars while still scrubbing secrets/pointers.
+        explicit = bash_environment({
+            "CUSTOM_CALLER_VAR": "keep-me",
+            "AMPLIFIER_HOME": "/should-be-stripped",
+            "AMPLIFIER_SOURCE_STORE": "/should-be-stripped",
+            "BASH_KEY_FILE_SECRET": "super-secret-token",
+            "AMPLIFIER_SCRATCH_DIR": "/keep-scratch",
+        })
+        assert explicit == {"CUSTOM_CALLER_VAR": "keep-me", "AMPLIFIER_SCRATCH_DIR": "/keep-scratch"}
     finally:
         os.environ.pop("BASH_KEY_FILE_SECRET", None)
         _KEY_FILE_VALUES.clear()
         _KEY_FILE_VALUES.update(previous)
 
 
-def _run_managed_probe(tool, command):
+def test_bash_environment_windows_case_insensitive_key_and_pointer_scrub(monkeypatch):
+    from amplifier_web.host import config as host_config
+
+    previous = dict(host_config._KEY_FILE_VALUES)
+    monkeypatch.setattr(host_config, "os", SimpleNamespace(name="nt", environ=os.environ))
+    try:
+        host_config._KEY_FILE_VALUES["openai_api_key"] = "sk-win-secret"
+        host_config._KEY_FILE_VALUES["MixedCase_Token"] = "tok-from-file"
+        scrubbed = host_config.bash_environment({
+            "OPENAI_API_KEY": "sk-win-secret",
+            "MIXEDCASE_TOKEN": "explicit-override-wins",
+            "amplifier_home": r"C:\Private\shared",
+            "Amplifier_Session_State_Home": r"C:\Private\state",
+            "AMPLIFIER_SCRATCH_DIR": r"C:\Private\scratch",
+            "PATH": r"C:\Windows\System32",
+        })
+        assert "OPENAI_API_KEY" not in scrubbed
+        assert "amplifier_home" not in scrubbed
+        assert "Amplifier_Session_State_Home" not in scrubbed
+        assert scrubbed["MIXEDCASE_TOKEN"] == "explicit-override-wins"
+        assert scrubbed["AMPLIFIER_SCRATCH_DIR"] == r"C:\Private\scratch"
+        assert scrubbed["PATH"] == r"C:\Windows\System32"
+    finally:
+        host_config._KEY_FILE_VALUES.clear()
+        host_config._KEY_FILE_VALUES.update(previous)
+
+
+def test_bash_env_scrub_package_prefix_and_missing_hooks_warning(tmp_path, monkeypatch, capsys):
+    import importlib
+    import sys
+    from amplifier_web.host import config as host_config
+
+    pkg = "amplifier_module_tool_bash"
+    saved_modules = {
+        name: mod for name, mod in sys.modules.items()
+        if name == pkg or name.startswith(pkg + ".")
+    }
+    saved_warned = set(host_config._BASH_SCRUB_WARNED)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    fake_pkg = tmp_path / pkg
+    fake_pkg.mkdir()
+    (fake_pkg / "__init__.py").write_text("class BashTool: pass\n", encoding="utf-8")
+    (fake_pkg / "extra_runner.py").write_text("import asyncio, subprocess\n", encoding="utf-8")
+    try:
+        for name in tuple(sys.modules):
+            if name == pkg or name.startswith(pkg + "."):
+                del sys.modules[name]
+        sys.meta_path[:] = [f for f in sys.meta_path if not getattr(f, "_unified_bash_env_scrub", False)]
+        host_config._BASH_SCRUB_WARNED.clear()
+        importlib.invalidate_caches()
+
+        host_config.install_bash_env_scrub()
+        root_mod = importlib.import_module(pkg)
+        assert hasattr(root_mod, "BashTool")
+        err = capsys.readouterr().err
+        assert host_config._BASH_SCRUB_MESSAGE in err
+        # Repeated scrub on the same module warns only once.
+        host_config._scrub_bash_module(root_mod)
+        assert capsys.readouterr().err == ""
+
+        # Any submodule under the amplifier_module_tool_bash.* prefix is wrapped.
+        sub = importlib.import_module(pkg + ".extra_runner")
+        assert getattr(sub.asyncio, "_unified_bash_env_scrub", False) is True
+        assert getattr(sub.subprocess, "_unified_bash_env_scrub", False) is True
+        assert capsys.readouterr().err == ""
+    finally:
+        for name in tuple(sys.modules):
+            if name == pkg or name.startswith(pkg + "."):
+                del sys.modules[name]
+        sys.meta_path[:] = [f for f in sys.meta_path if not getattr(f, "_unified_bash_env_scrub", False)]
+        sys.modules.update(saved_modules)
+        host_config._BASH_SCRUB_WARNED.clear()
+        host_config._BASH_SCRUB_WARNED.update(saved_warned)
+        importlib.invalidate_caches()
+
+
+def _run_managed_probe(tool, command, *, pty=False):
     import asyncio
 
     async def execute():
-        started = await tool.execute({"action": "start", "command": command})
+        payload = {"action": "start", "command": command}
+        if pty:
+            payload["pty"] = True
+        started = await tool.execute(payload)
         assert started.success, started.output
         pid = started.output["process_id"]
         try:
@@ -606,6 +702,10 @@ def test_real_tool_bash_subprocesses_receive_scrubbed_environment(tmp_path, monk
     monkeypatch.setenv("AMPLIFIER_HOME", str(tmp_path / "shared"))
     monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(tmp_path / "app"))
     monkeypatch.setenv("AMPLIFIER_WEB_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("AMPLIFIER_SESSION_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("AMPLIFIER_SOURCE_STORE", str(tmp_path / "store"))
+    monkeypatch.setenv("AMPLIFIER_UNIFIED_RELEASE", "0.145.13")
+    monkeypatch.setenv("AMPLIFIER_CONTEXT_INTELLIGENCE_BASE_PATH", str(tmp_path / "ci"))
     monkeypatch.setenv("AMPLIFIER_SCRATCH_DIR", str(tmp_path / "scratch"))
     monkeypatch.setenv("REAL_BASH_EXPLICIT_VAR", "keep-explicit")
     monkeypatch.delenv("REAL_BASH_KEY_SECRET", raising=False)
@@ -628,11 +728,15 @@ def test_real_tool_bash_subprocesses_receive_scrubbed_environment(tmp_path, monk
         importlib.invalidate_caches()
 
     probe_cmd = (
-        'printf "SECRET=%s|HOME_PTR=%s|WEB_HOME=%s|WEB_DATA=%s|SCRATCH=%s|EXPLICIT=%s|HAS_PATH=%s|HAS_HOME=%s\\n" '
+        'printf "SECRET=%s|HOME_PTR=%s|WEB_HOME=%s|WEB_DATA=%s|STATE=%s|STORE=%s|REL=%s|CI=%s|SCRATCH=%s|EXPLICIT=%s|HAS_PATH=%s|HAS_HOME=%s\\n" '
         '"${REAL_BASH_KEY_SECRET-<unset>}" '
         '"${AMPLIFIER_HOME-<unset>}" '
         '"${AMPLIFIER_WEB_HOME-<unset>}" '
         '"${AMPLIFIER_WEB_DATA_DIR-<unset>}" '
+        '"${AMPLIFIER_SESSION_STATE_HOME-<unset>}" '
+        '"${AMPLIFIER_SOURCE_STORE-<unset>}" '
+        '"${AMPLIFIER_UNIFIED_RELEASE-<unset>}" '
+        '"${AMPLIFIER_CONTEXT_INTELLIGENCE_BASE_PATH-<unset>}" '
         '"${AMPLIFIER_SCRATCH_DIR-<unset>}" '
         '"${REAL_BASH_EXPLICIT_VAR-<unset>}" '
         '"${PATH:+yes}" '
@@ -640,6 +744,7 @@ def test_real_tool_bash_subprocesses_receive_scrubbed_environment(tmp_path, monk
     )
     expected = (
         f"SECRET=<unset>|HOME_PTR=<unset>|WEB_HOME=<unset>|WEB_DATA=<unset>|"
+        f"STATE=<unset>|STORE=<unset>|REL=<unset>|CI=<unset>|"
         f"SCRATCH={tmp_path / 'scratch'}|EXPLICIT=keep-explicit|HAS_PATH=yes|HAS_HOME=yes"
     )
 
@@ -661,7 +766,11 @@ def test_real_tool_bash_subprocesses_receive_scrubbed_environment(tmp_path, monk
                 install_hook()
 
             bash_mod = importlib.import_module(target)
-            config = {"working_dir": str(tmp_path), "managed_processes": os.name != "nt"}
+            config = {
+                "working_dir": str(tmp_path),
+                "managed_processes": os.name != "nt",
+                "managed_pty": os.name != "nt",
+            }
             if sys.platform == "win32":
                 config["windows_shell"] = "gitbash"
             tool = bash_mod.BashTool(config)
@@ -681,6 +790,9 @@ def test_real_tool_bash_subprocesses_receive_scrubbed_environment(tmp_path, monk
                     time.sleep(0.05)
                 assert bg_out.read_text().strip() == expected
                 assert _run_managed_probe(tool, probe_cmd) == expected
+                if label == "scrub-first":
+                    pty_tool = bash_mod.BashTool(config)
+                    assert expected in _run_managed_probe(pty_tool, probe_cmd, pty=True)
     finally:
         os.environ.pop("REAL_BASH_KEY_SECRET", None)
         _KEY_FILE_VALUES.clear()

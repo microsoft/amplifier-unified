@@ -231,13 +231,16 @@ def test_migration_bootstraps_only_absent_shared_settings(tmp_path):
 
 def test_update_settings_rotates_three_private_backups_with_fidelity(tmp_path):
     import os
+    from amplifier_web.session_files import amplifier_home
     from amplifier_web.shared_settings import read_yaml, update_settings
 
-    target = tmp_path / 'settings.yaml'
-    bak1 = tmp_path / 'settings.yaml.bak.1'
-    bak2 = tmp_path / 'settings.yaml.bak.2'
-    bak3 = tmp_path / 'settings.yaml.bak.3'
-    bak4 = tmp_path / 'settings.yaml.bak.4'
+    shared = amplifier_home()
+    shared.mkdir(parents=True, exist_ok=True)
+    target = shared / 'settings.yaml'
+    bak1 = shared / 'settings.yaml.bak.1'
+    bak2 = shared / 'settings.yaml.bak.2'
+    bak3 = shared / 'settings.yaml.bak.3'
+    bak4 = shared / 'settings.yaml.bak.4'
 
     # Writing when target is empty or absent creates no backup copies.
     target.write_text('', encoding='utf-8')
@@ -277,25 +280,44 @@ def test_update_settings_rotates_three_private_backups_with_fidelity(tmp_path):
     assert read_yaml(bak2)['version'] == 3
     assert read_yaml(bak3)['version'] == 2
 
+    # Deduplication: repeated no-op rewrites with bytes identical to .bak.1 must not
+    # shift older distinct backups out of .bak.2 / .bak.3.
+    target.write_bytes(snapshots[4])
+    update_settings(target, lambda _: {'version': 6, 'bundle': {'active': 'v6'}})
+    assert read_yaml(target)['version'] == 6
+    assert read_yaml(bak1)['version'] == 4
+    assert read_yaml(bak2)['version'] == 3
+    assert read_yaml(bak3)['version'] == 2
 
-def test_update_settings_backup_skips_on_mutator_error_and_is_failsafe(tmp_path, monkeypatch):
+
+def test_update_settings_backup_skips_on_mutator_error_and_preserves_older_on_stage_failure(tmp_path, monkeypatch):
     from amplifier_web import shared_settings
+    from amplifier_web.session_files import amplifier_home
     from amplifier_web.shared_settings import read_yaml, update_settings
 
-    target = tmp_path / 'settings.yaml'
-    bak1 = tmp_path / 'settings.yaml.bak.1'
-    update_settings(target, lambda _: {'keep': 'original'})
-    original_bytes = target.read_bytes()
+    shared = amplifier_home()
+    shared.mkdir(parents=True, exist_ok=True)
+    target = shared / 'settings.yaml'
+    bak1 = shared / 'settings.yaml.bak.1'
+    bak2 = shared / 'settings.yaml.bak.2'
+
+    update_settings(target, lambda _: {'keep': 'v1'})
+    update_settings(target, lambda _: {'keep': 'v2'})
+    assert read_yaml(bak1) == {'keep': 'v1'}
+    v2_bytes = target.read_bytes()
+    bak1_bytes = bak1.read_bytes()
 
     def failing_mutator(_):
         raise ValueError('rejected mutation')
 
     with pytest.raises(ValueError, match='rejected mutation'):
         update_settings(target, failing_mutator)
-    assert target.read_bytes() == original_bytes
-    assert not bak1.exists()
+    assert target.read_bytes() == v2_bytes
+    assert bak1.read_bytes() == bak1_bytes
+    assert not bak2.exists()
 
-    # Backup I/O errors must not fail or corrupt the primary settings write.
+    # If staging the new temp backup fails, older backups must remain unshifted
+    # and the primary settings write must still succeed cleanly.
     real_mkstemp = shared_settings.tempfile.mkstemp
 
     def fail_backup_mkstemp(*args, **kwargs):
@@ -304,6 +326,58 @@ def test_update_settings_backup_skips_on_mutator_error_and_is_failsafe(tmp_path,
         return real_mkstemp(*args, **kwargs)
 
     monkeypatch.setattr(shared_settings.tempfile, 'mkstemp', fail_backup_mkstemp)
-    update_settings(target, lambda _: {'keep': 'updated-despite-backup-error'})
-    assert read_yaml(target) == {'keep': 'updated-despite-backup-error'}
-    assert not bak1.exists()
+    update_settings(target, lambda _: {'keep': 'v3-despite-backup-error'})
+    assert read_yaml(target) == {'keep': 'v3-despite-backup-error'}
+    assert bak1.read_bytes() == bak1_bytes
+    assert not bak2.exists()
+
+
+def test_non_global_settings_scopes_do_not_create_backups(tmp_path):
+    store = SettingsStore(tmp_path / 'app')
+    workspace = tmp_path / 'repo'
+    workspace.mkdir()
+    for scope, kwargs in (
+        ('project', {}),
+        ('local', {}),
+        ('session', {'session_id': 'sess-1'}),
+    ):
+        store.update(workspace, scope, lambda s: s.update(step=1), **kwargs)
+        store.update(workspace, scope, lambda s: s.update(step=2), **kwargs)
+        path = store.path(workspace, scope, **kwargs)
+        assert not list(path.parent.glob('settings*.bak.*')), f'unexpected backup for {scope}'
+
+
+def test_global_settings_backup_refuses_symlinks_and_non_regular_files(tmp_path):
+    import os
+    from amplifier_web.session_files import amplifier_home
+    from amplifier_web.shared_settings import _rotate_settings_backups
+
+    if os.name == 'nt':
+        pytest.skip('POSIX symlink check')
+
+    shared = amplifier_home()
+    shared.mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / 'outside.yaml'
+    outside.write_text('secret: do-not-copy\n', encoding='utf-8')
+    target = shared / 'settings.yaml'
+
+    # 1. Symlink source must be skipped.
+    target.symlink_to(outside)
+    _rotate_settings_backups(target)
+    assert not (shared / 'settings.yaml.bak.1').exists()
+    target.unlink()
+
+    # 2. Symlink backup slot must refuse rotation and never overwrite its target.
+    target.write_text('live: v1\n', encoding='utf-8')
+    bak1 = shared / 'settings.yaml.bak.1'
+    bak1.symlink_to(outside)
+    _rotate_settings_backups(target)
+    assert bak1.is_symlink()
+    assert outside.read_text(encoding='utf-8') == 'secret: do-not-copy\n'
+    bak1.unlink()
+
+    # 3. Non-regular backup slot (directory) must refuse rotation.
+    bak2 = shared / 'settings.yaml.bak.2'
+    bak2.mkdir()
+    _rotate_settings_backups(target)
+    assert bak2.is_dir() and not bak1.exists()

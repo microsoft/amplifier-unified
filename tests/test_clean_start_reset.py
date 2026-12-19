@@ -129,6 +129,30 @@ async def test_full_reset_keeps_chats_identity_unknown_settings_and_external_key
     assert shown['confirmationToken'] not in ledger and 'private-api-value' not in ledger
 
 
+async def test_start_fresh_removes_settings_backups_and_retains_no_preimages(app, monkeypatch):
+    setup_values(app, monkeypatch)
+    shared = app.management.settings.shared_home
+    workspace = Path(app.state['settings']['workspace'])
+    # Rotate multiple global settings writes so .bak.1..bak.3 exist with prior provider config.
+    for rev in (1, 2, 3):
+        app.management.settings.update(
+            workspace, 'global',
+            lambda value, r=rev: value.setdefault('revision_marker', {}) .update({'step': r}),
+        )
+    assert (shared / 'settings.yaml.bak.1').is_file()
+    assert (shared / 'settings.yaml.bak.2').is_file()
+    assert (shared / 'settings.yaml.bak.3').is_file()
+
+    shown = await preview(app)
+    assert await apply(app, shown) is True
+    assert not list(shared.glob('settings.yaml.bak.*'))
+    after = app.management.settings.read(app.data_dir)
+    assert 'providers' not in after.get('config', {})
+    with tarfile.open(app.data_dir / 'backups' / shown['operationId'] / 'private-state.tar.gz') as archive:
+        content = json.loads(archive.extractfile('clean-start.json').read())
+        assert content['credentialPreimagesRetained'] is False
+
+
 @pytest.mark.parametrize('workspace_override,release_default', [
     (False, None), (True, None), (False, 'amplifier-development')])
 async def test_reset_clears_durable_global_voice_and_bundle_defaults(app, workspace_override, release_default):

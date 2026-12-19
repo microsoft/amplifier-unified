@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import os
+import stat
 import tempfile
 import threading
 from collections import OrderedDict
@@ -73,45 +74,110 @@ def atomic_write(path, contents, *, private=False):
 _SETTINGS_BACKUP_COPIES = 3
 
 
-def _rotate_settings_backups(path: Path, *, copies: int = _SETTINGS_BACKUP_COPIES) -> None:
-    """Keep up to `copies` rotating 0600 backup copies before replacing a non-empty file."""
+def _is_global_settings_path(path: Path) -> bool:
+    """Return True only when `path` names the shared global `settings.yaml`."""
     try:
-        if not path.is_file() or path.stat().st_size == 0:
+        if path.name != "settings.yaml":
+            return False
+        return path.parent.expanduser().resolve() == amplifier_home()
+    except OSError:
+        return False
+
+
+def _read_regular_bytes(path: Path) -> bytes | None:
+    """Read a regular non-symlink file's bytes without following symlinks."""
+    if os.name == "posix" and hasattr(os, "O_NOFOLLOW"):
+        flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(path, flags)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                return None
+            with os.fdopen(fd, "rb") as stream:
+                fd = -1
+                return stream.read()
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return path.read_bytes()
+
+
+def _is_safe_backup_slot(path: Path) -> bool:
+    """Return True if a backup slot is absent or an account-owned regular non-symlink file."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return True
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    if hasattr(os, "getuid") and info.st_uid != os.getuid():
+        return False
+    return True
+
+
+def _stage_private_backup(directory: Path, name: str, raw: bytes) -> str:
+    """Write and fsync `raw` into a 0600 temporary file inside `directory`."""
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{name}-", dir=directory)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            if hasattr(os, "fchmod"):
+                os.fchmod(stream.fileno(), 0o600)
+            else:
+                os.chmod(temporary, 0o600)
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+    return temporary
+
+
+def _rotate_settings_backups(path: Path, *, copies: int = _SETTINGS_BACKUP_COPIES) -> None:
+    """Keep up to `copies` rotating 0600 backup copies before replacing a non-empty global file."""
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
             return
-        raw = path.read_bytes()
+        raw = _read_regular_bytes(path)
         if not raw:
             return
-        for index in range(copies, 1, -1):
-            older = path.with_name(f"{path.name}.bak.{index - 1}")
-            newer = path.with_name(f"{path.name}.bak.{index}")
-            if older.exists():
-                os.replace(older, newer)
-        backup = path.with_name(f"{path.name}.bak.1")
-        descriptor, temporary = tempfile.mkstemp(prefix=f".{backup.name}-", dir=path.parent)
+        slots = [path.with_name(f"{path.name}.bak.{index}") for index in range(1, copies + 1)]
+        if not all(_is_safe_backup_slot(slot) for slot in slots):
+            return
+        first = slots[0]
+        if first.exists() and _read_regular_bytes(first) == raw:
+            return
+        # Stage and fsync the new .bak.1 payload BEFORE shifting older copies so a
+        # write/disk failure never drops an existing backup.
+        temporary = _stage_private_backup(path.parent, first.name, raw)
         try:
-            with os.fdopen(descriptor, "wb") as stream:
-                if hasattr(os, "fchmod"):
-                    os.fchmod(stream.fileno(), 0o600)
-                else:
-                    os.chmod(temporary, 0o600)
-                stream.write(raw)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, backup)
+            for index in range(copies, 1, -1):
+                older = slots[index - 2]
+                newer = slots[index - 1]
+                if older.exists():
+                    if os.name == "posix":
+                        os.chmod(older, 0o600)
+                    os.replace(older, newer)
+            os.replace(temporary, first)
         finally:
             Path(temporary).unlink(missing_ok=True)
     except OSError:
         pass
 
 
-def update_settings(path, mutator):
+def update_settings(path, mutator, *, backup: bool = True):
     from amplifier_foundation.settings import update_settings as update
 
     target = Path(path)
 
     def mutator_with_backup(value):
         result = mutator(value)
-        _rotate_settings_backups(target)
+        if backup and _is_global_settings_path(target):
+            _rotate_settings_backups(target)
         return result
 
     return update(target, mutator_with_backup)

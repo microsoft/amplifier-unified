@@ -232,25 +232,60 @@ def worker_environment():
     return {**env, **store_environment(app_home())}
 
 
-_BASH_SCRUBBED_VARS = frozenset({"AMPLIFIER_HOME", "AMPLIFIER_WEB_HOME", "AMPLIFIER_WEB_DATA_DIR"})
-_BASH_SCRUB_MODULES = frozenset({"amplifier_module_tool_bash", "amplifier_module_tool_bash.managed"})
+# Host-internal environment pointers that child shell commands must not inherit.
+# AMPLIFIER_SCRATCH_DIR is intentionally retained so tool commands can use the
+# session's owned temporary workspace instead of writing into /tmp or repo roots.
+_BASH_SCRUBBED_VARS = frozenset({
+    "AMPLIFIER_HOME",
+    "AMPLIFIER_WEB_HOME",
+    "AMPLIFIER_WEB_DATA_DIR",
+    "AMPLIFIER_SESSION_STATE_HOME",
+    "AMPLIFIER_SOURCE_STORE",
+    "AMPLIFIER_UNIFIED_RELEASE",
+    "AMPLIFIER_CONTEXT_INTELLIGENCE_BASE_PATH",
+})
+_BASH_SCRUB_PACKAGE = "amplifier_module_tool_bash"
+_BASH_SCRUB_WARNED: set[str] = set()
+_BASH_SCRUB_MESSAGE = "Amplifier could not wrap tool-bash subprocess environment: "
+
+
+def _is_bash_module(fullname: str) -> bool:
+    return fullname == _BASH_SCRUB_PACKAGE or fullname.startswith(_BASH_SCRUB_PACKAGE + ".")
+
+
+def _warn_bash_scrub(detail: str) -> None:
+    """Emit one stderr warning per detail; never fail an import or worker."""
+    if detail in _BASH_SCRUB_WARNED:
+        return
+    _BASH_SCRUB_WARNED.add(detail)
+    try:
+        if sys.stderr is not None:
+            print(_BASH_SCRUB_MESSAGE + detail, file=sys.stderr, flush=True)
+    except Exception:
+        pass
 
 
 def bash_environment(base=None):
     """Return a scrubbed subprocess environment for tool-bash.
 
     Omits secrets loaded from keys.env (matching _KEY_FILE_VALUES so explicit
-    non-key-file launch overrides remain intact) and host-internal home
-    pointers, while preserving AMPLIFIER_SCRATCH_DIR and ordinary variables.
+    non-key-file launch overrides remain intact; case-insensitive on Windows)
+    and host-internal pointer variables, while intentionally retaining
+    AMPLIFIER_SCRATCH_DIR and ordinary user environment variables.
     """
     source = os.environ if base is None else base
     is_windows = os.name == "nt"
     with _KEY_ENV_LOCK:
+        key_values = (
+            {name.upper(): value for name, value in _KEY_FILE_VALUES.items()}
+            if is_windows
+            else _KEY_FILE_VALUES
+        )
         return {
             name: value
             for name, value in source.items()
-            if (name.upper() if is_windows else name) not in _BASH_SCRUBBED_VARS
-            and (name not in _KEY_FILE_VALUES or value != _KEY_FILE_VALUES[name])
+            if (lookup := (name.upper() if is_windows else name)) not in _BASH_SCRUBBED_VARS
+            and (lookup not in key_values or value != key_values[lookup])
         }
 
 
@@ -285,6 +320,11 @@ class _ScrubbedSubprocess:
         kwargs["env"] = bash_environment(kwargs.get("env"))
         return self._real.Popen(*args, **kwargs)
 
+    def run(self, *args, **kwargs):
+        kwargs = dict(kwargs)
+        kwargs["env"] = bash_environment(kwargs.get("env"))
+        return self._real.run(*args, **kwargs)
+
     def __getattr__(self, name):
         return getattr(self._real, name)
 
@@ -293,10 +333,18 @@ def _scrub_bash_module(module):
     """Wrap tool-bash subprocess helpers so child shells receive scrubbed env."""
     if module is None:
         return
-    if hasattr(module, "asyncio") and not getattr(module.asyncio, "_unified_bash_env_scrub", False):
-        module.asyncio = _ScrubbedAsyncio(module.asyncio)
-    if hasattr(module, "subprocess") and not getattr(module.subprocess, "_unified_bash_env_scrub", False):
-        module.subprocess = _ScrubbedSubprocess(module.subprocess)
+    wrapped = False
+    if hasattr(module, "asyncio"):
+        if not getattr(module.asyncio, "_unified_bash_env_scrub", False):
+            module.asyncio = _ScrubbedAsyncio(module.asyncio)
+        wrapped = True
+    if hasattr(module, "subprocess"):
+        if not getattr(module.subprocess, "_unified_bash_env_scrub", False):
+            module.subprocess = _ScrubbedSubprocess(module.subprocess)
+        wrapped = True
+    name = getattr(module, "__name__", None)
+    if not wrapped and (name == _BASH_SCRUB_PACKAGE or hasattr(module, "BashTool")):
+        _warn_bash_scrub(f"{name or _BASH_SCRUB_PACKAGE} has neither asyncio nor subprocess")
 
 
 class _BashEnvLoader:
@@ -322,7 +370,7 @@ class _BashEnvFinder:
         self._active = threading.local()
 
     def find_spec(self, fullname, path=None, target=None):
-        if fullname not in _BASH_SCRUB_MODULES:
+        if not _is_bash_module(fullname):
             return None
         in_progress = getattr(self._active, "names", None)
         if in_progress is None:
@@ -352,11 +400,12 @@ class _BashEnvFinder:
 
 
 def install_bash_env_scrub():
-    """Ensure tool-bash subprocesses never inherit key-file secrets or host home pointers."""
+    """Ensure tool-bash subprocesses never inherit key-file secrets or host pointers."""
     if not any(getattr(finder, "_unified_bash_env_scrub", False) is True for finder in sys.meta_path):
         sys.meta_path.insert(0, _BashEnvFinder())
-    for name in _BASH_SCRUB_MODULES:
-        _scrub_bash_module(sys.modules.get(name))
+    for name, module in tuple(sys.modules.items()):
+        if _is_bash_module(name):
+            _scrub_bash_module(module)
 
 
 def credential_environment_source(name):

@@ -18,7 +18,7 @@ class SettingsStore:
     def read(self, workspace, scope="global", *, session_id=None):
         return read_yaml(self.path(workspace, scope, session_id=session_id))
 
-    def update(self, workspace, scope, mutator, *, session_id=None, migrate_decisions=False):
+    def update(self, workspace, scope, mutator, *, session_id=None, migrate_decisions=False, backup: bool = True):
         from .configuration_authority import check_current
         def checked_mutator(value):
             check_current(workspace=workspace, scope=scope)
@@ -49,4 +49,8 @@ class SettingsStore:
                     raise ValueError("Migrate broader decision settings before saving this scoped connection.")
             return result
         check_current(workspace=workspace, scope=scope)
-        return update_settings(self.path(workspace, scope, session_id=session_id), checked_mutator)
+        return update_settings(
+            self.path(workspace, scope, session_id=session_id),
+            checked_mutator,
+            backup=backup and scope == "global",
+        )

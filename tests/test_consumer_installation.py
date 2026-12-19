@@ -148,6 +148,10 @@ async def test_source_process_cannot_claim_a_prepared_installation(tmp_path, del
 async def test_launch_omits_amplifier_home_when_default_and_exports_when_custom(tmp_path, delivery, monkeypatch):
     from amplifier_web import cli
 
+    fake_home = (tmp_path / "fake-home").resolve()
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+
     root, value = await install(tmp_path, delivery)
     monkeypatch.setattr(setup.sys, "prefix", value["bootstrap"])
     monkeypatch.setattr(setup, "__file__", str(Path(value["bootstrap"]) / "amplifier_web/consumer_installation.py"))
@@ -161,8 +165,8 @@ async def test_launch_omits_amplifier_home_when_default_and_exports_when_custom(
     setup.launch(root, ["--version"])
     assert seen[-1]["AMPLIFIER_HOME"] == str(root / "shared")
 
-    # Adopted default shared path (~/.amplifier) must NOT export AMPLIFIER_HOME (and clears stale values).
-    default_shared = (Path.home() / ".amplifier").expanduser().resolve()
+    # Adopted default shared path (<temp HOME>/.amplifier) must NOT export AMPLIFIER_HOME (and clears stale values).
+    default_shared = (fake_home / ".amplifier").resolve()
     monkeypatch.setattr(setup, "paths", lambda r, v=None: {
         "home": root / "app",
         "shared": default_shared,
