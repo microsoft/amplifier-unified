@@ -17,7 +17,8 @@ RESULT_CANDIDATE = """json_extract(value,'$.status') IN ('completed','failed')
     AND json_extract(value,'$.resultExpired') IS NOT 1
     AND (json_type(value,'$.result') IS NOT NULL OR json_type(value,'$.arguments') IS NOT NULL)
     AND json_type(value,'$.updatedAt') IN ('integer','real')"""
-BACKGROUND_PRUNE_LIMIT = 1024
+BACKGROUND_PRUNE_LIMIT = 4096
+BACKGROUND_UNLINK_LIMIT = 128
 BACKGROUND_EDGE_BATCH = 64
 # These bound actual additional work, not the number of snapshots seen. Normal
 # chat progress can replace several small roots during one large initial mark.
@@ -184,7 +185,7 @@ def _roots(service):
     return [service._state, *clients.records.values()] if clients else service._state
 
 
-def _prune(service, marked, *, limit=None, candidates=None, scan=True):
+def _prune(service, marked, *, limit=None, candidates=None, scan=True, sweep_limit=128, unlink_limit=None):
     from .resource_files import prune_marked, sweep_unindexed_locked
     if marked is None:
         scan = getattr(service, '_resource_scan', None)
@@ -196,7 +197,8 @@ def _prune(service, marked, *, limit=None, candidates=None, scan=True):
         return
     if scan:
         service._resource_scan, service._resource_scan_status = sweep_unindexed_locked(
-            service.db, getattr(service, '_resource_scan', None))
+            service.db, getattr(service, '_resource_scan', None),
+            limit=sweep_limit, unlink_limit=unlink_limit)
     else:
         # EOF belongs to this pass only. Don't restart scandir on every remaining
         # indexed page, or repeatedly report the preceding page's removals.
@@ -219,7 +221,8 @@ async def _finish_async(service, marked, *, after='', scan=True, indexed=True):
     candidates = ([row[0] for row in service.db.execute(
         'SELECT id FROM state_resources WHERE id>? ORDER BY id LIMIT ?',
         (after, BACKGROUND_PRUNE_LIMIT))] if marked is not None and indexed else [])
-    stale = _prune(service, marked, candidates=candidates, scan=scan)
+    stale = _prune(service, marked, candidates=candidates, scan=scan,
+                   sweep_limit=BACKGROUND_PRUNE_LIMIT, unlink_limit=BACKGROUND_UNLINK_LIMIT)
     if stale is not None:
         complete = not indexed or len(candidates) < BACKGROUND_PRUNE_LIMIT
         # This is only a traversal cursor, never a mark or deletion authority.

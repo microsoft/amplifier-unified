@@ -130,7 +130,7 @@ class NativeHistory:
 
     RECONCILE_INTERVAL = 15 * 60
     UNWATCHED_RECONCILE_INTERVAL = 60
-    RECOVERY_SLICE_SECONDS = .025
+    RECOVERY_SLICE_SECONDS = .080
 
     def __init__(self, home=None, *, known_workspaces=(), watch=False, cache_path=None, directory=False, diagnostics=None):
         self.diagnostics = diagnostics
@@ -168,7 +168,7 @@ class NativeHistory:
         self._cache_rejected_stamp = None
         self._recovery = None
         self._recovery_status = {'phase': 'not-started', 'steps': 0, 'completedAt': None}
-        self._recovery_budget = 64
+        self._recovery_budget = 256
         self._availability_cursor = 0
         self._recovery_urgent = deque()
         self._recovery_queued = set()
@@ -1059,10 +1059,11 @@ class NativeHistory:
     def _recover_cached_project_steps(self, project, known):
         """Probe warm membership without restoring unchanged metadata payloads.
 
-        The disposable SQL generation owns the seen set. Python retains only a
-        64-ID batch; canonical parsing and cache mutation use the same targeted
-        path as watcher changes. Unresolved/new workspace repair remains the
-        separate cold recovery path above.
+        Projects with at most 1,024 cached sessions track remaining unseen cached
+        identities in a strictly bounded shrinking map (zero SQLite writes). Larger
+        projects fall back to the disposable SQL recovery staging tables. Canonical
+        parsing and cache mutation use the same targeted path as watcher changes.
+        Unresolved/new workspace repair remains the separate cold recovery path above.
         """
         from .native_catalog import CatalogPatchRows
         slug = project.name
@@ -1081,11 +1082,17 @@ class NativeHistory:
             return False
         catalog = self._catalog
         token = None
+        missing_map = None
         previous_staged = self._directory_recovery_staged
         self._directory_recovery_staged = True
         try:
             initial_directory = self._directory_stamp(project / 'sessions')
-            token = catalog.recovery_begin(slug)
+            cached_rows = catalog.project_identities(slug)
+            if cached_rows is not None:
+                # Strictly bounded <= 1,024 entries; shrinks as sessions are observed.
+                missing_map = dict(cached_rows)
+            else:
+                token = catalog.recovery_begin(slug)
             available = Path(path).is_dir()
             if workspace['available'] != available:
                 updated = {**workspace, 'available': available}
@@ -1113,10 +1120,10 @@ class NativeHistory:
                     signatures = None
                 batch.append((identity, signatures))
                 if len(batch) == 64:
-                    if not (yield from self._recover_cached_batch(project, known, token, batch, issues)):
+                    if not (yield from self._recover_cached_batch(project, known, token, batch, issues, missing_map=missing_map)):
                         return False
                     batch = []
-            if batch and not (yield from self._recover_cached_batch(project, known, token, batch, issues)):
+            if batch and not (yield from self._recover_cached_batch(project, known, token, batch, issues, missing_map=missing_map)):
                 return False
             if (not self._safe_project(project)
                     or self._directory_stamp(project / 'sessions') != initial_directory):
@@ -1130,40 +1137,62 @@ class NativeHistory:
                 # Targeted updates collected earlier in this slice have not yet
                 # reached save(); protect them alongside committed watched rows.
                 if isinstance(current['sessions'], CatalogPatchRows):
-                    changed = iter(current['sessions'].changed)
-                    while group := list(itertools.islice(changed, 64)):
-                        catalog.recovery_seen(token, group)
-                after = ''
-                while True:
-                    yield
-                    if (not self._safe_project(project)
-                            or self._directory_stamp(project / 'sessions')[:2] != initial_directory[:2]):
-                        raise OSError('Native project changed during recovery')
-                    current = self._projects.get(slug)
-                    if current is None:
-                        break
-                    pending = current['sessions'] if isinstance(current['sessions'], CatalogPatchRows) else None
-                    if pending:
-                        changed = iter(pending.changed)
+                    if missing_map is not None:
+                        for ident in current['sessions'].changed:
+                            missing_map.pop(ident, None)
+                    else:
+                        changed = iter(current['sessions'].changed)
                         while group := list(itertools.islice(changed, 64)):
                             catalog.recovery_seen(token, group)
-                    missing = catalog.recovery_missing(token, after=after, limit=64)
-                    if not missing:
-                        break
-                    # A newly written session can arrive while the generator is
-                    # suspended. Probe current membership and physical absence
-                    # without yielding between evidence and the patch/counts.
-                    removed = [(identity, kind) for identity, kind in missing
-                               if not (pending and identity in pending.removed)
-                               and self._canonical_absent(project / 'sessions' / identity)]
-                    after = missing[-1][0]
-                    if removed:
-                        updated = dict(current['workspace'])
-                        for field, kind in (('sessionCount', 'root'), ('workerSessionCount', 'worker'),
-                                            ('internalSessionCount', 'internal')):
-                            updated[field] -= sum(row_kind == kind for _, row_kind in removed)
-                        self._set_recovered_project(slug, {'workspace': updated,
-                            'sessions': CatalogPatchRows(current['sessions'], [], [identity for identity, _ in removed])})
+                if missing_map is None or missing_map:
+                    after = ''
+                    while True:
+                        yield
+                        if (not self._safe_project(project)
+                                or self._directory_stamp(project / 'sessions')[:2] != initial_directory[:2]):
+                            raise OSError('Native project changed during recovery')
+                        current = self._projects.get(slug)
+                        if current is None:
+                            break
+                        pending = current['sessions'] if isinstance(current['sessions'], CatalogPatchRows) else None
+                        if missing_map is not None:
+                            if pending:
+                                for ident in pending.changed:
+                                    missing_map.pop(ident, None)
+                            missing_ids = [ident for ident in missing_map if ident > after][:64]
+                            if not missing_ids:
+                                break
+                            still_present = catalog.existing_identities(slug, missing_ids)
+                            missing_live = [
+                                (ident, still_present[ident])
+                                for ident in missing_ids
+                                if ident in still_present
+                            ]
+                            last_id = missing_ids[-1]
+                        else:
+                            if pending:
+                                changed = iter(pending.changed)
+                                while group := list(itertools.islice(changed, 64)):
+                                    catalog.recovery_seen(token, group)
+                            missing = catalog.recovery_missing(token, after=after, limit=64)
+                            if not missing:
+                                break
+                            missing_live = missing
+                            last_id = missing[-1][0]
+                        # A newly written session can arrive while the generator is
+                        # suspended. Probe current membership and physical absence
+                        # without yielding between evidence and the patch/counts.
+                        removed = [(identity, kind) for identity, kind in missing_live
+                                   if not (pending and identity in pending.removed)
+                                   and self._canonical_absent(project / 'sessions' / identity)]
+                        after = last_id
+                        if removed:
+                            updated = dict(current['workspace'])
+                            for field, kind in (('sessionCount', 'root'), ('workerSessionCount', 'worker'),
+                                                ('internalSessionCount', 'internal')):
+                                updated[field] -= sum(row_kind == kind for _, row_kind in removed)
+                            self._set_recovered_project(slug, {'workspace': updated,
+                                'sessions': CatalogPatchRows(current['sessions'], [], [identity for identity, _ in removed])})
             old_issues = self._project_inputs.get(slug, (None, []))[1]
             self._project_inputs[slug] = ((tuple(sorted(known.get(slug, ()))),), issues)
             self._recovery_issues_changed |= old_issues != issues
@@ -1183,10 +1212,14 @@ class NativeHistory:
                 except (OSError, ValueError, sqlite3.Error):
                     pass  # The next project generation replaces stale scratch rows.
 
-    def _recover_cached_batch(self, project, known, token, batch, issues):
+    def _recover_cached_batch(self, project, known, token, batch, issues, *, missing_map=None):
         catalog = self._catalog
         identities = [identity for identity, _ in batch]
-        catalog.recovery_seen(token, identities)
+        if missing_map is not None:
+            for ident in identities:
+                missing_map.pop(ident, None)
+        else:
+            catalog.recovery_seen(token, identities)
         cached = catalog.recovery_facts(project.name, identities)
         for identity, signatures in batch:
             if signatures is None or self._cached_source_matches(cached.get(identity), signatures):
@@ -1225,19 +1258,22 @@ class NativeHistory:
             self._recovery_status.update(phase='running', steps=0)
         start = time.monotonic()
         steps = 0
-        while steps < self._recovery_budget and time.monotonic() - start < self.RECOVERY_SLICE_SECONDS:
-            try:
-                next(self._recovery)
-                steps += 1
-            except StopIteration:
-                self._recovery = None
-                # A failed pass is not fresh discovery. Retry unavailable
-                # storage sooner, while completed cold coverage stays cheap.
-                delay = (self.RECONCILE_INTERVAL
-                         if watching and self._recovery_status['phase'] == 'complete'
-                         else self.UNWATCHED_RECONCILE_INTERVAL)
-                self._reconcile_at = time.monotonic() + delay
-                break
+        from contextlib import nullcontext
+        ctx = self._catalog.batch_connection() if self._catalog is not None else nullcontext()
+        with ctx:
+            while steps < self._recovery_budget and time.monotonic() - start < self.RECOVERY_SLICE_SECONDS:
+                try:
+                    next(self._recovery)
+                    steps += 1
+                except StopIteration:
+                    self._recovery = None
+                    # A failed pass is not fresh discovery. Retry unavailable
+                    # storage sooner, while completed cold coverage stays cheap.
+                    delay = (self.RECONCILE_INTERVAL
+                             if watching and self._recovery_status['phase'] == 'complete'
+                             else self.UNWATCHED_RECONCILE_INTERVAL)
+                    self._reconcile_at = time.monotonic() + delay
+                    break
         self._recovery_status['steps'] = steps
 
     def scan(self, *, known_workspaces=None, force=False):

@@ -436,6 +436,8 @@ class AutomaticHistory:
         if self.task:
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
+        if self.naming is not None and hasattr(self.naming, 'close'):
+            await asyncio.to_thread(self.naming.close)
         await self.windows.close()
         await asyncio.to_thread(self.index.close)
 
@@ -449,7 +451,7 @@ class AutomaticHistory:
                     or self._consecutive_catalog_failures > 0
                 )
                 if pending_recovery or await asyncio.to_thread(self.index.needs_scan, known):
-                    await self.refresh(force=False)
+                    await self.refresh(force=False, _known=known)
                 if hasattr(self.service, 'cold_display'):
                     async with self.service.lock:
                         try:
@@ -498,8 +500,8 @@ class AutomaticHistory:
             hidden.append(workspace['id'])
 
     @measured('catalog.refresh')
-    async def refresh(self, *, force=True):
-        if await self.refresh_catalog(force=force):
+    async def refresh(self, *, force=True, _known=None):
+        if await self.refresh_catalog(force=force, _known=_known):
             try:
                 # Catalog metadata is independent of connected clients' bodies.
                 # Empty metadata is not proof of an unchanged open transcript;
@@ -513,10 +515,10 @@ class AutomaticHistory:
                 LOG.exception('Failed to refresh selected chat history')
 
     @measured('catalog.refresh.metadata')
-    async def refresh_catalog(self, *, force=True):
+    async def refresh_catalog(self, *, force=True, _known=None):
         async with self.lock:
             try:
-                known = workspace_inputs(self.service.state)
+                known = _known if _known is not None else workspace_inputs(self.service.state)
                 from .workspace_selection import refresh_workspace_availability
                 cursor = self._availability_cursor % max(1, len(known))
                 availability = known if force else known[cursor:cursor + 64]

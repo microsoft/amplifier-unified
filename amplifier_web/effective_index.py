@@ -9,9 +9,12 @@ into `temp.effective_root_index` with covering sort/workspace indexes.
 Key properties:
   - Zero disk writes and zero writer-lock contention on `app.sqlite3` or
     `native.sqlite3` (SQLite TEMP tables live private to the connection).
-  - Automatically skipped on `PRAGMA query_only=ON` connections (such as
-    `ShellQueryModel`) and inside caller-owned outer transactions
-    (`db.in_transaction`), where the pure-SQL CTE optimizations still apply.
+  - Automatically skipped on `PRAGMA query_only=ON` connections and inside
+    caller-owned outer transactions on read-write connections (`db.in_transaction`),
+    where the pure-SQL CTE optimizations still apply. Read-only snapshot readers
+    that opt in via `directory._allow_snapshot_temp = True` (`ShellQueryModel`,
+    opened with `?mode=ro`) maintain TEMP tables under a `SAVEPOINT` inside their
+    pinned `BEGIN` snapshot and commit TEMP-only state on normal completion.
   - Uses unambiguous `row_key` primary key (`L:<id>` / `N:<json_array(project, identity)>`)
     so the materialized rows are a 1:1 bijection with the canonical UNION ALL.
   - Exact freshness fence checks `PRAGMA main.data_version`,
@@ -152,20 +155,53 @@ def _ensure_schema(db) -> None:
     )
 
 
+def _recover_temp_failure(
+    db,
+    directory,
+    *,
+    in_tx: bool,
+    savepoint: str,
+    before_changes: int,
+    fence_attr: str,
+) -> bool:
+    """Roll back failed TEMP maintenance. Returns False if an outer pinned snapshot was lost."""
+    snapshot_intact = True
+    if in_tx:
+        try:
+            db.execute(f'ROLLBACK TO SAVEPOINT {savepoint}')
+            db.execute(f'RELEASE SAVEPOINT {savepoint}')
+            snapshot_intact = bool(db.in_transaction)
+        except sqlite3.Error:
+            snapshot_intact = False
+    elif db.in_transaction:
+        db.rollback()
+    directory._effective_temp_changes = (
+        getattr(directory, '_effective_temp_changes', 0) + (db.total_changes - before_changes)
+    )
+    if not snapshot_intact:
+        invalidate(directory)
+    else:
+        setattr(directory, fence_attr, None)
+    return snapshot_intact
+
+
 def ensure_fresh(directory) -> bool:
     """Materialize or validate temp.effective_root_index for `directory`.
 
     Returns True when temp.effective_root_index is ready to query, or False
-    when materialized indexing is disabled, query_only, or inside an active
+    when materialized indexing is disabled, query_only, or inside an unopted
     caller-owned transaction (`db.in_transaction`).
     """
     if not is_enabled():
         return False
     db = directory.db
-    # Always bypass inside a caller-owned transaction BEFORE checking any fence:
-    # uncommitted outer writes (including in-place updates) must see canonical SQL,
-    # and we must never mutate TEMP tables or commit a caller's transaction.
-    if db.in_transaction:
+    # Bypass inside a caller-owned transaction on read-write connections BEFORE
+    # checking any fence: uncommitted outer writes must see canonical SQL, and we
+    # must never mutate TEMP tables or commit a caller's transaction. Read-only
+    # snapshot connections (ShellQueryModel) explicitly opt in via
+    # `_allow_snapshot_temp = True` and maintain TEMP tables under a SAVEPOINT.
+    in_tx = db.in_transaction
+    if in_tx and not getattr(directory, '_allow_snapshot_temp', False):
         return False
     query_only = getattr(directory, '_effective_query_only', None)
     if query_only is None:
@@ -178,23 +214,33 @@ def ensure_fresh(directory) -> bool:
         return True
     before_changes = db.total_changes
     try:
-        _rebuild(directory)
-        db.commit()  # TEMP-only commit: 0 WAL/disk I/O, leaves db.in_transaction == False!
+        if in_tx:
+            db.execute('SAVEPOINT effective_root_refresh')
+            _rebuild(directory)
+            db.execute('RELEASE SAVEPOINT effective_root_refresh')
+        else:
+            _rebuild(directory)
+            db.commit()  # TEMP-only commit: 0 WAL/disk I/O, leaves db.in_transaction == False!
     except sqlite3.OperationalError:
-        if db.in_transaction:
-            db.rollback()
-        directory._effective_temp_changes = (
-            getattr(directory, '_effective_temp_changes', 0) + (db.total_changes - before_changes)
-        )
-        directory._effective_index_fence = None
+        if not _recover_temp_failure(
+            db,
+            directory,
+            in_tx=in_tx,
+            savepoint='effective_root_refresh',
+            before_changes=before_changes,
+            fence_attr='_effective_index_fence',
+        ):
+            raise
         return False
     except Exception:
-        if db.in_transaction:
-            db.rollback()
-        directory._effective_temp_changes = (
-            getattr(directory, '_effective_temp_changes', 0) + (db.total_changes - before_changes)
+        _recover_temp_failure(
+            db,
+            directory,
+            in_tx=in_tx,
+            savepoint='effective_root_refresh',
+            before_changes=before_changes,
+            fence_attr='_effective_index_fence',
         )
-        directory._effective_index_fence = None
         raise
     directory._effective_temp_changes = (
         getattr(directory, '_effective_temp_changes', 0) + (db.total_changes - before_changes)
@@ -228,7 +274,8 @@ def sync_nav_tables(
     if not is_enabled():
         return False
     db = directory.db
-    if db.in_transaction:
+    in_tx = db.in_transaction
+    if in_tx and not getattr(directory, '_allow_snapshot_temp', False):
         return False
     query_only = getattr(directory, '_effective_query_only', None)
     if query_only is None:
@@ -251,6 +298,9 @@ def sync_nav_tables(
             db.execute('CREATE TEMP TABLE IF NOT EXISTS nav_pins(id TEXT PRIMARY KEY, pos INTEGER)')
             db.execute('CREATE TEMP TABLE IF NOT EXISTS nav_archived(id TEXT PRIMARY KEY)')
         except sqlite3.OperationalError:
+            if in_tx and not db.in_transaction:
+                invalidate(directory)
+                raise
             return False
         prior = (None, None, None, None, None, None)
 
@@ -264,6 +314,8 @@ def sync_nav_tables(
 
     before_changes = db.total_changes
     try:
+        if in_tx:
+            db.execute('SAVEPOINT effective_nav_refresh')
         if prior[id_idx] != ws_id_sig:
             db.execute(f'DELETE FROM {id_table}')
             if ws_id_sig:
@@ -280,22 +332,30 @@ def sync_nav_tables(
             db.execute('DELETE FROM temp.nav_archived')
             if arch_sig:
                 db.executemany('INSERT INTO temp.nav_archived VALUES(?)', ((i,) for i in arch_sig))
-        db.commit()  # TEMP-only commit: leaves db.in_transaction == False!
+        if in_tx:
+            db.execute('RELEASE SAVEPOINT effective_nav_refresh')
+        else:
+            db.commit()  # TEMP-only commit: leaves db.in_transaction == False!
     except sqlite3.OperationalError:
-        if db.in_transaction:
-            db.rollback()
-        directory._effective_temp_changes = (
-            getattr(directory, '_effective_temp_changes', 0) + (db.total_changes - before_changes)
-        )
-        directory._nav_tables_fence = None
+        if not _recover_temp_failure(
+            db,
+            directory,
+            in_tx=in_tx,
+            savepoint='effective_nav_refresh',
+            before_changes=before_changes,
+            fence_attr='_nav_tables_fence',
+        ):
+            raise
         return False
     except Exception:
-        if db.in_transaction:
-            db.rollback()
-        directory._effective_temp_changes = (
-            getattr(directory, '_effective_temp_changes', 0) + (db.total_changes - before_changes)
+        _recover_temp_failure(
+            db,
+            directory,
+            in_tx=in_tx,
+            savepoint='effective_nav_refresh',
+            before_changes=before_changes,
+            fence_attr='_nav_tables_fence',
         )
-        directory._nav_tables_fence = None
         raise
     directory._effective_temp_changes = (
         getattr(directory, '_effective_temp_changes', 0) + (db.total_changes - before_changes)

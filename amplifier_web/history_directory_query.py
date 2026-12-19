@@ -159,8 +159,9 @@ def _base(directory, state, *, archive=None, public_ids=None, root_workspace=Fal
           LEFT JOIN temp.nav_archived ar ON ar.id = d.id
         )"""
         return sql, params, rows
-    # Read-only fallback (e.g. ShellQueryModel with PRAGMA query_only=ON): use O(1)
-    # Python dict lookups rather than unindexed nested-loop json_each joins.
+    # Fallback when TEMP nav tables are unavailable (e.g. PRAGMA query_only=ON or
+    # caller-owned transactions): use O(1) Python dict lookups rather than unindexed
+    # nested-loop json_each joins.
     path_key = normalized if use_norm_path else (lambda value: value)
     def workspace(field, identity, path, managed):
         row = by_id.get(identity)

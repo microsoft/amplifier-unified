@@ -13,5 +13,5 @@ if __name__ == '__main__':
     parser.add_argument('--cache-home', required=True)
     parser.add_argument('--memory-limit', type=int, default=MEMORY_LIMIT)
     args = parser.parse_args()
-    run(args.spool, args.cache_home, model_factory=ShellQueryModel,
+    run(args.spool, args.cache_home, model_factory=lambda home: ShellQueryModel(home, keep_connection=True),
         memory_limit=args.memory_limit, input_limit=INPUT_LIMIT, output_limit=OUTPUT_LIMIT)

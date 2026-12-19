@@ -2,6 +2,7 @@
 import asyncio
 from collections.abc import MutableMapping
 import json
+import sqlite3
 import time
 
 from .naming import directory_for, read
@@ -45,6 +46,9 @@ def idle(service):
 
 
 class AutomaticNaming:
+    BASE_SCAN_SECONDS = 15
+    MAX_IDLE_BACKOFF_SECONDS = 300
+
     def __init__(self, service, *, provider_ready=None, clock=time.monotonic):
         self.service = service
         self.provider_ready = provider_ready or self._provider_ready
@@ -52,11 +56,32 @@ class AutomaticNaming:
         self.clock = clock
         self.next_scan = 0
         self.cursor = 0
+        self._query_model = None
+        self._last_scan_at = -self.BASE_SCAN_SECONDS
+        self._idle_backoff = self.BASE_SCAN_SECONDS
+        self._lap_stamp = None
+        self._lap_seen_ids = set()
         # An interrupted or failed naming request is never retried at startup.
         # A changed transcript or naming policy makes a new attempt eligible.
         service.db.execute('CREATE TABLE IF NOT EXISTS automatic_naming_attempts (id TEXT PRIMARY KEY, source TEXT NOT NULL)')
         self.attempts = AttemptReceipts(service.db)
         service.db.commit()
+
+    def close(self):
+        model = self._query_model
+        self._query_model = None
+        if model is not None:
+            model.close()
+
+    def _current_stamp(self):
+        directory = getattr(self.service, 'directory', None)
+        if directory is None or self.service.db.in_transaction:
+            return None
+        try:
+            from .automatic_naming_query import _stamp
+            return _stamp(self.service, directory)
+        except (OSError, sqlite3.Error, KeyError, TypeError, ValueError):
+            return None
 
     async def _provider_ready(self, session):
         from .chat_helpers import resolve_helper_model
@@ -76,7 +101,15 @@ class AutomaticNaming:
         from .chat_helpers import read_settings
         if not read_settings(self.service.data_dir)['auto_name']:
             return
-        if self.scanning or self.clock() < self.next_scan or not idle(self.service):
+        now = self.clock()
+        stamp_before = self._current_stamp()
+        if stamp_before is not None and stamp_before != self._lap_stamp:
+            # New or updated sessions cancel any idle backoff back to the normal 15s cadence.
+            self._idle_backoff = self.BASE_SCAN_SECONDS
+            self._lap_stamp = stamp_before
+            self._lap_seen_ids.clear()
+            self.next_scan = min(self.next_scan, self._last_scan_at + self.BASE_SCAN_SECONDS)
+        if self.scanning or now < self.next_scan or not idle(self.service):
             return
         self.scanning = True
         try:
@@ -85,18 +118,33 @@ class AutomaticNaming:
                 backfill = self.service.naming_backfill = NamingBackfill(self.service)
             if backfill.running:
                 return
-            self.next_scan = self.clock() + 15
+            self._last_scan_at = self.clock()
+            self.next_scan = self._last_scan_at + self.BASE_SCAN_SECONDS
             chosen = {}
             ready = {}
             # A 32-row result is bounded, but counting/sorting the catalog is
-            # not. Run that scan in a disposable read-only child, so an idle
-            # naming tick cannot stall a new foreground request or stream.
+            # not. Run that scan off-loop with a warm read-only connection so an
+            # idle naming tick cannot stall a foreground request or stream.
             from .automatic_naming_query import read_candidates
-            window = await read_candidates(self.service, self.cursor)
+            if self._query_model is None:
+                from .shell_query_model import ShellQueryModel
+                self._query_model = ShellQueryModel(self.service.data_dir, keep_connection=True)
+            status_out = {}
+            window = await read_candidates(
+                self.service,
+                self.cursor,
+                query_model=self._query_model,
+                status_out=status_out,
+            )
             if not idle(self.service):
                 return
+            read_ok = status_out.get('ok', True)
+            from .session_identity import native_id, project
+            window_ids = []
+            had_unready_provider = False
             for session in window:
                 self.cursor += 1
+                window_ids.append((session['id'], project(session), native_id(session)))
                 if session.get('nativeAvailable') is False:
                     continue
                 source = json.dumps([session.get('nativeRevision'), read(directory_for(self.service.data_dir, session)).get('name_policy_revision', 0)], sort_keys=True)
@@ -106,10 +154,32 @@ class AutomaticNaming:
                 if workspace not in ready:
                     ready[workspace] = await self.provider_ready(session)
                 if not ready[workspace]:
+                    had_unready_provider = True
                     continue
                 chosen[session['id']] = source
                 if len(chosen) >= 2:
                     break
+            if not read_ok:
+                # Transient deferred/failed read: keep normal 15s cadence, do not back off.
+                self._idle_backoff = self.BASE_SCAN_SECONDS
+            elif not chosen and not had_unready_provider and stamp_before is not None:
+                # Once a full lap over candidates finds zero eligible chats under an
+                # unchanged catalog stamp, back off polling (15s -> 60s -> 120s -> 300s)
+                # until the catalog stamp changes or a retry clears it.
+                wrapped = not window_ids or len(window_ids) < 32 or any(
+                    sid in self._lap_seen_ids for sid in window_ids
+                )
+                self._lap_seen_ids.update(window_ids)
+                if wrapped and self._current_stamp() == stamp_before:
+                    self._idle_backoff = min(
+                        self.MAX_IDLE_BACKOFF_SECONDS,
+                        max(60, self._idle_backoff * 2),
+                    )
+                    self.next_scan = self.clock() + self._idle_backoff
+                    self._lap_seen_ids.clear()
+            else:
+                self._idle_backoff = self.BASE_SCAN_SECONDS
+                self._lap_seen_ids.clear()
             async with self.service.lock:
                 if not chosen or not idle(self.service) or backfill.running:
                     return
@@ -130,4 +200,7 @@ class AutomaticNaming:
             for identity in retry:
                 if self.attempts.get(identity) == sources[identity]:
                     self.attempts.pop(identity, None)
+            if retry:
+                self._idle_backoff = self.BASE_SCAN_SECONDS
+                self._lap_seen_ids.clear()
             self.service.db.commit()
