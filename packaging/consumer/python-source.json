@@ -127,7 +127,7 @@
     "notices/x86_64-unknown-linux-gnu/LICENSE.zlib-ng.txt": "6c9f0d975b41afaa34d22f55bb8986ce69e5cb7ad327cb2b28820cd425edf5ee",
     "notices/x86_64-unknown-linux-gnu/LICENSE.zlib.txt": "e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2",
     "notices/x86_64-unknown-linux-gnu/LICENSE.zstd.txt": "7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8",
-    "python_support.py": "d31487743a1b4a823f81cada8a9eb570188c720760660fa0c576bb918d5987a9",
+    "python_support.py": "2aaadb56970e7eb81efa89febbb80862b79722fd7e5df0e69566345e59969631",
     "test_support.py": "f3143b1cd68cb0cb9ffdf62d72ac7f14e031f1f9862861786783ae7c44738c10"
   }
 }
