@@ -652,6 +652,7 @@ async def _run(service, home, wait, process, *, request=None, setup=None, setup_
                 "started": False, "running": False, "ready": False, "stopPreserved": True,
                 "message": "Amplifier was updated and remains stopped. Your chats and settings were kept. "
                            "Open Amplifier from the Start menu when you are ready."}
+    await asyncio.to_thread(_notify_desktop_ready, root)
     return {"ok": True, "changed": True, "action": "refresh", "launcher": fresh, "app": fresh,
             "previousLauncher": str(previous), "state": "refreshed", "running": True, "ready": True,
             "message": "The launcher was updated and Amplifier is ready."}
@@ -959,12 +960,14 @@ async def _undo(service, home, journal, wait, *, earlier=False):
     if not journal.get("setup"):
         _retire(home)
     # The previous state is confirmed on disk. Now the app's own running state.
+    restarted = False
     running, ready = await _observe(service, wait if was_running else min(wait, 10))
     if was_running and running is not None and not (running and ready):
         # A stop that was asked for and not confirmed can still take effect.
         try:
             if not await asyncio.to_thread(service.running):
                 await asyncio.to_thread(service.start)
+                restarted = True
                 running, ready = await _observe(service, wait)
         except Exception:
             running, ready = None, None
@@ -984,11 +987,36 @@ async def _undo(service, home, journal, wait, *, earlier=False):
             text += " Open Amplifier from the Start menu, or sign out of Windows and sign in again."
         elif running and not ready:
             text += " Wait a minute, then open Amplifier."
+    if not journal.get("setup") and restarted and running and ready:
+        await asyncio.to_thread(_notify_desktop_ready_for_home, home, service.launcher)
     return {"rolledBack": changed, "state": "rolled-back" if changed else "unchanged", "changed": False,
             "settled": settled, "running": running, "ready": ready,
             "message": ("The previous launcher is back. " if changed else
                         "The previous launcher is in place. " if earlier else "Nothing was changed. ") + text
                        + (f" You can delete this unused folder: {leftover}" if leftover else "")}
+
+
+def _notify_desktop_ready(root):
+    """Best-effort post-readiness background activation for the installed desktop tray.
+
+    Must never raise ordinary exceptions or affect a committed refresh/rollback.
+    """
+    if root is None:
+        return False
+    try:
+        from . import windows_consumer_desktop as desktop
+        return bool(desktop.launch(root, background=True))
+    except Exception:
+        return False
+
+
+def _notify_desktop_ready_for_home(home, launcher):
+    """Resolve the consumer root best-effort and notify the desktop tray if applicable."""
+    try:
+        root = _consumer(home, Path(launcher))
+    except Exception:
+        return False
+    return _notify_desktop_ready(root)
 
 
 def _retire_task(home):
@@ -1097,15 +1125,19 @@ async def _settle_automatic(service, home, request, record, wait):
                  and completed.get("request") == request["id"])
     result = ("refreshed" if confirmed or bootstrap_identity(service.launcher) != request["launcher"] else
               "rolled-back" if record["state"] in {"stopped", "waiting"} else "withdrawn")
+    ready = False
     if record.get("stoppedApp") and not service.running():
         try:
             await asyncio.to_thread(service.start)
-            await service.ready(wait)
+            ready = bool(await service.ready(wait))
         except Exception as error:
             return _automatic_record(home, request, state="waiting", errorType=type(error).__name__)
         if not service.running():
             return _automatic_record(home, request, state="waiting")
-    return _automatic_record(home, request, state="settled", result=result)
+    settled = _automatic_record(home, request, state="settled", result=result)
+    if ready:
+        await asyncio.to_thread(_notify_desktop_ready_for_home, home, service.launcher)
+    return settled
 
 
 async def _first_automatic(service, home, request, wait, process, hold_wait, poll):

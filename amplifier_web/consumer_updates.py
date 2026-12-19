@@ -70,14 +70,18 @@ def stage_payload(source, destination, delivery, *, check_cancelled=None):
                          check_cancelled=check_cancelled)
 
 
-def selected_runtime(folder, validated, *, check_cancelled=None):
+def selected_runtime(folder, validated, *, check_cancelled=None, verify_files=True):
     """Read the fixed payload location and bind it to the qualified receipt."""
     selection = validated.get("consumerBundle")
     if not isinstance(selection, dict):
         raise ValueError("Missing consumer payload qualification")
     delivery = validate_delivery(selection, version=validated["version"], target=selection.get("target"))
-    runtime = load_runtime(Path(folder) / "payload", expected_sha256=delivery["manifestSha256"],
-                           check_cancelled=check_cancelled)
+    if verify_files:
+        runtime = load_runtime(Path(folder) / "payload", expected_sha256=delivery["manifestSha256"],
+                               check_cancelled=check_cancelled)
+    else:
+        from .consumer_runtime import _load_runtime_for_worker
+        runtime = _load_runtime_for_worker(Path(folder) / "payload", expected_sha256=delivery["manifestSha256"])
     if (runtime.manifest["source"] != validated["revision"]
             or runtime.manifest["version"] != validated["version"]
             or runtime.manifest["target"] != delivery["target"]):

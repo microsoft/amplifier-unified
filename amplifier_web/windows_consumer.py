@@ -157,7 +157,7 @@ def source_store(root):
             return root / SOURCE_STORE
 
 
-def environment(root, value):
+def environment(root, value, *, verify_files=True):
     from .windows_files import directory
     env = dict(os.environ)
     for name in list(env):
@@ -193,7 +193,7 @@ def environment(root, value):
         str(Path(sys._base_executable).parent), env.get("PATH", "")])
     if value.get("kind") == "windows-consumer-packaged":
         from .windows_consumer_payload import runtime
-        env.update(runtime(root, value).environment())
+        env.update(runtime(root, value, verify_files=verify_files).environment())
         env.update(UV_NO_INDEX="1", PIP_NO_INDEX="1")
         env["PATH"] = os.pathsep.join([str(root / "bin"), str(root / "host/python"), env["PATH"]])
     return env
@@ -332,8 +332,12 @@ async def _start(root, value, open_browser, progress):
         if not await asyncio.to_thread(lambda: review_browser_trust(root, urls, pin, fresh=fresh)):
             return {**result, "browser": {"opened": False, "reason": "certificate-review-pending"}}
         from . import windows_consumer_desktop as desktop
-        if await asyncio.to_thread(desktop.launch, root):
-            return {**result, "native": {"opened": True}}
+        try:
+            if await asyncio.to_thread(desktop.launch, root):
+                return {**result, "native": {"opened": True}}
+        except subprocess.SubprocessError as error:
+            error._amplifier_start_step = "desktop"
+            raise
         # The normal owner entry controls browser authentication and trust
         # behavior. Do not print or expose its transient grant in this process.
         if not await browser_opened((launcher, "--data-dir", locations.home(root),
@@ -1060,6 +1064,9 @@ def start_failure(root, step=None, error=None):
         return ("Amplifier could not prepare the remaining parts of the app. It downloads them from the internet.\n\n"
                 "Check that this PC is connected to the internet. Then " + next_step + "." +
                 (" You do not need to install it again." if has_entries else ""))
+    if step == "desktop":
+        return ("Amplifier's background service is running, but the Amplifier desktop window did not open.\n\n"
+                "Quit Amplifier from the taskbar notification area if it is open, then " + next_step + ".")
     return "Amplifier could not start.\n\nRestart Windows. Then " + next_step + "."
 
 
@@ -1090,13 +1097,15 @@ def main(argv=None):
         else:
             print(json.dumps({"ok": False, "step": stopped.step, "errorType": type(stopped.error).__name__}))
         raise SystemExit(1) from None
-    except (OSError, ValueError, RuntimeError, TimeoutError, metadata.PackageNotFoundError) as error:
+    except (OSError, ValueError, RuntimeError, TimeoutError,
+            subprocess.SubprocessError, metadata.PackageNotFoundError) as error:
         from .windows_installation import owner_notice
         starting = not (args.audit or args.integrate or args.status or args.stop or args.uninstall)
         message = None
         if starting:
             try:
-                message = start_failure(args.root, steps[-1] if steps else None, error)
+                step = getattr(error, "_amplifier_start_step", None) or (steps[-1] if steps else None)
+                message = start_failure(args.root, step, error)
             except (OSError, ValueError, RuntimeError):
                 pass
         if sys.stdout is None:
