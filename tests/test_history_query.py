@@ -387,3 +387,108 @@ def test_anchored_assistant_messages_are_aliased_once_without_duplication(tmp_pa
     assert [row['id'] for row in rows_ambig] == [
         'native-interim', 'live-final', 'live-interim', 'live-pending', 'live-interim-dup',
     ]
+
+
+async def test_history_read_tail_total_and_remaining_text_budget():
+    from amplifier_web import history_query as history
+
+    messages = [{'id': f'm-{i}', 'role': 'user' if i % 2 == 0 else 'assistant', 'text': f'msg {i}'}
+                for i in range(60)]
+    messages[10]['text'] = 'L' * 6000
+    messages[59]['text'] = 'TAIL_FINAL ' + 'Z' * 3000
+    session = {'id': 's', 'workspace': '/w', 'createdAt': 1, 'messages': messages}
+    service = _query_service([session])
+
+    # limit=50 must not crush messages[10] to 16000 // 50 = 320 chars.
+    first = await history.query_history(service, {'action': 'read', 'session_id': 's', 'limit': 50}, 's')
+    assert first['total_messages'] == 60
+    assert len(first['messages']) == 50
+    assert first['messages'][10]['text'] == 'L' * 6000
+    assert first['messages'][10]['next_text_offset'] is None
+    assert first['next_offset'] == 50
+
+    # tail=True jumps straight to the last N messages with exact indices.
+    tail = await history.query_history(service, {'action': 'read', 'session_id': 's', 'tail': True, 'limit': 5}, 's')
+    assert tail['total_messages'] == 60
+    assert [m['index'] for m in tail['messages']] == [55, 56, 57, 58, 59]
+    assert tail['messages'][-1]['text'] == 'TAIL_FINAL ' + 'Z' * 3000
+    assert tail['next_offset'] is None
+
+    # Huge messages still stop cleanly at the 100k budget and set next_offset.
+    huge_messages = [{'id': f'h-{i}', 'role': 'assistant', 'text': 'H' * 40000} for i in range(4)]
+    huge_session = {'id': 'h', 'workspace': '/w', 'createdAt': 2, 'messages': huge_messages}
+    huge_service = _query_service([huge_session])
+    page = await history.query_history(
+        huge_service, {'action': 'read', 'session_id': 'h', 'limit': 4, 'text_limit': 40000}, 'h'
+    )
+    assert page['total_messages'] == 4
+    assert len(page['messages']) == 3
+    assert len(page['messages'][0]['text']) == 40000
+    assert len(page['messages'][1]['text']) == 40000
+    assert len(page['messages'][2]['text']) == 20000
+    assert page['messages'][2]['next_text_offset'] == 20000
+    assert page['next_offset'] == 3
+
+
+async def test_history_search_returns_more_than_three_matches():
+    from amplifier_web import history_query as history
+
+    messages = [{'id': f'm-{i}', 'role': 'assistant', 'text': f'needle match {i}'} for i in range(15)]
+    session = {'id': 's', 'workspace': '/w', 'createdAt': 1, 'messages': messages}
+    service = _query_service([session])
+
+    result = await history.query_history(service, {'action': 'search', 'query': 'needle'}, 's')
+    assert len(result['items'][0]['matches']) == 15
+
+
+async def test_history_search_respects_aggregate_snippet_budget_and_tail_includes_newest():
+    from amplifier_web import history_query as history
+
+    # 1. Dense multi-session search stays within the 100k snippet budget and paginates accurately.
+    dense_sessions = [
+        {
+            'id': f's-{idx}',
+            'workspace': '/w',
+            'createdAt': 1000 - idx,
+            'messages': [
+                {'id': f'm-{idx}-{m}', 'role': 'assistant', 'text': ('x' * 120) + ' needle ' + ('y' * 280)}
+                for m in range(25)
+            ],
+        }
+        for idx in range(40)
+    ]
+    dense_service = _query_service(dense_sessions)
+    search_page = await history.query_history(
+        dense_service, {'action': 'search', 'query': 'needle', 'limit': 40}, 's-0'
+    )
+    total_snippet_chars = sum(
+        len(match['snippet']) for item in search_page['items'] for match in item.get('matches', [])
+    )
+    assert total_snippet_chars <= 100_000
+    assert search_page['scanned'] < 40
+    assert search_page['next_offset'] == search_page['scanned']
+
+    # 2. tail=True on oversized messages always returns the actual newest message(s) in order.
+    big_messages = [
+        {'id': f'b-{i}', 'role': 'assistant', 'text': f'MSG-{i}-' + ('Q' * 39_990)}
+        for i in range(10)
+    ]
+    big_session = {'id': 'big', 'workspace': '/w', 'createdAt': 1, 'messages': big_messages}
+    big_service = _query_service([big_session])
+    tail_page = await history.query_history(
+        big_service,
+        {'action': 'read', 'session_id': 'big', 'tail': True, 'limit': 10, 'text_limit': 40000},
+        'big',
+    )
+    assert tail_page['total_messages'] == 10
+    assert tail_page['next_offset'] is None
+    assert [m['index'] for m in tail_page['messages']] == [8, 9]
+    assert tail_page['messages'][-1]['text'].startswith('MSG-9-')
+
+    # 3. tail=True rejects explicit offset and non-read actions.
+    with pytest.raises(ValueError, match='tail'):
+        await history.query_history(
+            big_service, {'action': 'read', 'session_id': 'big', 'tail': True, 'offset': 0}, 'big'
+        )
+    with pytest.raises(ValueError, match='tail'):
+        await history.query_history(big_service, {'action': 'list', 'tail': True}, 'big')
