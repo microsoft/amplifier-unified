@@ -171,7 +171,10 @@ across available workspaces and managed chats.
 Workspaces uses the recent-workspace index and existing folder browser, with an
 eight-workspace preview and **More workspaces** in the recent index. Available
 registered folders appear even before their first chat; worker sessions never
-become top-level chats. Selecting a
+become top-level chats. Native history discovery excludes host-owned session
+scratch trees (`<data_dir>/sessions/<UUID>/scratch`), and completed catalog
+reconciliation prunes unreferenced, discovery-only ghost workspace rows whose
+native project is gone without hiding or modifying explicit registrations. Selecting a
 workspace opens its full chat list inside that section; **All workspaces** returns
 to the index. Recent remains independently available. Search is visible; archive,
 sort, location, and activity controls are under **Filters**. Collapse, filters,

@@ -59,38 +59,66 @@ def chat_project_name(path):
     return 'chat-' + identity.replace('-', '')[:16]
 
 
-def is_session_scratch_project(slug, app_data_dir, resolved_path=None):
-    """True when a native project belongs to this installation's session scratch tree.
+def scratch_project_prefix(app_data_dir):
+    """Precomputed CLI slug prefix and canonical sessions root for ``app_data_dir``.
 
-    Matches only ``<app_data_dir>/sessions/<UUID>/scratch`` (and descendants) by
-    resolved path or exact CLI project-slug prefix. Pure path/string check: no
-    filesystem mutation or broad temp-directory heuristics.
+    Returns ``(sessions_root_str, slug_prefix)`` or ``(None, None)``. Call once
+    at initialization so hot catalog/pruning checks perform zero filesystem I/O.
     """
     if app_data_dir is None:
-        return False
+        return None, None
     try:
         sessions_root = Path(app_data_dir).expanduser().resolve() / 'sessions'
     except (OSError, ValueError, RuntimeError):
+        return None, None
+    return str(sessions_root), project_slug(sessions_root) + '-'
+
+
+def is_session_scratch_project(slug, app_data_dir=None, resolved_path=None, *, sessions_root=None, slug_prefix=None):
+    """True when a native project belongs to this installation's session scratch tree.
+
+    Matches only ``<app_data_dir>/sessions/<UUID>/scratch`` (and descendants).
+    Uses pure path/string checks with zero filesystem I/O when ``sessions_root``
+    and ``slug_prefix`` are precomputed. When ``resolved_path`` is supplied, it
+    is authoritative (preventing lossy slug collisions like ``scratch-foo``).
+    Preserves POSIX case sensitivity for ``scratch``.
+    """
+    if sessions_root is None and slug_prefix is None:
+        sessions_root, slug_prefix = scratch_project_prefix(app_data_dir)
+    if not sessions_root and not slug_prefix:
         return False
     if isinstance(resolved_path, str) and resolved_path:
+        if not sessions_root:
+            return False
+        from pathlib import PurePath, PureWindowsPath
+        path_cls = PureWindowsPath if _WINDOWS else PurePath
         try:
-            relative = Path(resolved_path).expanduser().resolve().relative_to(sessions_root)
-            if (len(relative.parts) >= 2
-                    and _CHAT_ID.fullmatch(relative.parts[0].lower())
-                    and relative.parts[1].lower() == 'scratch'):
-                return True
-        except (OSError, ValueError, RuntimeError):
-            pass
-    if not isinstance(slug, str) or not slug:
+            root = path_cls(sessions_root)
+            target = path_cls(resolved_path)
+            if _WINDOWS:
+                root_parts = tuple(p.lower() for p in root.parts)
+                target_parts = tuple(p.lower() for p in target.parts)
+                if len(target_parts) < len(root_parts) + 2 or target_parts[:len(root_parts)] != root_parts:
+                    return False
+                rel_parts = target_parts[len(root_parts):]
+                return bool(_CHAT_ID.fullmatch(rel_parts[0]) and rel_parts[1] == 'scratch')
+            relative = target.relative_to(root)
+            return bool(
+                len(relative.parts) >= 2
+                and _CHAT_ID.fullmatch(relative.parts[0].lower())
+                and relative.parts[1] == 'scratch'
+            )
+        except ValueError:
+            return False
+    if not isinstance(slug, str) or not slug or not slug_prefix:
         return False
-    prefix = project_slug(sessions_root) + '-'
-    candidate, expected = (slug.lower(), prefix.lower()) if _WINDOWS else (slug, prefix)
+    candidate, expected = (slug.lower(), slug_prefix.lower()) if _WINDOWS else (slug, slug_prefix)
     if not candidate.startswith(expected):
         return False
-    rest = slug[len(prefix):]
+    rest = slug[len(slug_prefix):]
     if len(rest) < 44 or not _CHAT_ID.fullmatch(rest[:36].lower()):
         return False
-    tail = rest[36:].lower()
+    tail = rest[36:].lower() if _WINDOWS else rest[36:]
     return tail == '-scratch' or tail.startswith('-scratch-')
 
 

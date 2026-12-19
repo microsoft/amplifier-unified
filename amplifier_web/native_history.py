@@ -24,7 +24,7 @@ import time
 import uuid
 from collections import OrderedDict, deque
 
-from .session_files import amplifier_home, is_session_scratch_project, project_slug
+from .session_files import amplifier_home, is_session_scratch_project, project_slug, scratch_project_prefix
 
 _MAX_METADATA = 8 * 1024 * 1024
 _METADATA_FIELDS_VERSION = 2
@@ -136,6 +136,7 @@ class NativeHistory:
         self.diagnostics = diagnostics
         self.home = Path(home).expanduser().resolve() if home is not None else amplifier_home()
         self.app_data_dir = Path(app_data_dir).expanduser().resolve() if app_data_dir is not None else None
+        self._scratch_sessions_root, self._scratch_slug_prefix = scratch_project_prefix(self.app_data_dir)
         self.known_workspaces = known_workspaces
         self._files = {}
         self._file_projects = set()
@@ -878,7 +879,14 @@ class NativeHistory:
             return
 
     def _is_excluded_project(self, slug, resolved_path=None):
-        return is_session_scratch_project(slug, self.app_data_dir, resolved_path=resolved_path)
+        if not self._scratch_slug_prefix:
+            return False
+        return is_session_scratch_project(
+            slug,
+            resolved_path=resolved_path,
+            sessions_root=self._scratch_sessions_root,
+            slug_prefix=self._scratch_slug_prefix,
+        )
 
     def _recover_projects(self, known):
         """Bounded, resumable canonical discovery; notifications are only hints."""
@@ -896,15 +904,13 @@ class NativeHistory:
                     yield
                     if entry.name.startswith('.') or not entry.is_dir(follow_symlinks=False):
                         continue
-                    if self._is_excluded_project(entry.name):
-                        continue
                     seen.add(entry.name)
                     yield from self._recover_project(Path(entry.path), known)
             for name in set(self._projects) - seen:
                 yield
                 # A new project may have been admitted by the watcher after
                 # directory iteration started. Check absence before retirement.
-                if not (root / name).exists() or self._is_excluded_project(name):
+                if not (root / name).exists():
                     self._set_recovered_project(name, None)
                     self._project_inputs.pop(name, None)
                     self._project_paths.pop(name, None)
@@ -926,7 +932,7 @@ class NativeHistory:
 
     def _recover_project_steps(self, project, known):
         yield
-        if not project.exists() or self._is_excluded_project(project.name):
+        if not project.exists():
             self._set_recovered_project(project.name, None)
             self._project_inputs.pop(project.name, None)
             self._project_paths.pop(project.name, None)
@@ -937,6 +943,11 @@ class NativeHistory:
             self._project_inputs[project.name] = value
             return
         before = self._projects.get(project.name)
+        if before is not None and self._is_excluded_project(project.name, before['workspace'].get('path')):
+            self._set_recovered_project(project.name, None)
+            self._project_inputs.pop(project.name, None)
+            self._project_paths.pop(project.name, None)
+            return
         if self.directory and before is not None and before['workspace'].get('path'):
             if (yield from self._recover_cached_project_steps(project, known)):
                 return
@@ -971,6 +982,11 @@ class NativeHistory:
             return
         issues = []
         result = yield from self._scan_project_steps(project, known, issues, bounded=True)
+        if result is not None and self._is_excluded_project(project.name, result['workspace'].get('path')):
+            self._set_recovered_project(project.name, None)
+            self._project_inputs.pop(project.name, None)
+            self._project_paths.pop(project.name, None)
+            return
         # Another invalidation owns newer published rows when its work completed
         # while this generator was suspended. Do not replace those rows.
         current = self._projects.get(project.name)
@@ -1455,10 +1471,6 @@ class NativeHistory:
             if projects is not None and (projects or not incremental):
                 current = dict(self._projects) if incremental else {}
                 for project in projects:
-                    if self._is_excluded_project(project.name):
-                        if incremental:
-                            current.pop(project.name, None)
-                        continue
                     if incremental and not project.exists():
                         # Verify at the canonical root; a missing entry is not
                         # discovered by dropping every unvisited cached project.
@@ -1472,6 +1484,10 @@ class NativeHistory:
                         continue
                     cached = self._project_inputs.get(project.name)
                     workspace = self._projects.get(project.name, {}).get('workspace', {})
+                    if workspace and self._is_excluded_project(project.name, workspace.get('path')):
+                        if incremental:
+                            current.pop(project.name, None)
+                        continue
                     available = bool(workspace.get('path') and Path(workspace['path']).is_dir())
                     known_paths = tuple(sorted(known.get(project.name, ())))
                     if watching and not reconcile and '*' not in dirty_projects and project.name not in dirty_projects and cached and cached[0] and cached[0][0] == known_paths and workspace and workspace['available'] == available:
@@ -1507,6 +1523,10 @@ class NativeHistory:
                         self._recovery_urgent.append(project.name)
                         self._recovery_queued.add(project.name)
                     if result is not None:
+                        if self._is_excluded_project(project.name, result['workspace'].get('path')):
+                            if incremental:
+                                current.pop(project.name, None)
+                            continue
                         previous = self._projects.get(project.name)
                         # Unreadable or unstable stamps can require a rebuild
                         # whose visible metadata is unchanged. Retain its prior

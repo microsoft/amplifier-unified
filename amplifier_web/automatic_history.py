@@ -15,7 +15,7 @@ LOG = logging.getLogger(__name__)
 
 from .history_read_retry import retry_indexed_read
 from .performance_diagnostics import measured, measure, count, TimedLock
-from .session_files import amplifier_home, is_session_scratch_project, project_slug
+from .session_files import amplifier_home, is_session_scratch_project, project_slug, scratch_project_prefix
 from .managed_chats import catalog_locations
 from amplifier_foundation.session.history import SessionHistoryStore
 from .native_message_projection import (
@@ -416,6 +416,8 @@ class AutomaticHistory:
             service.data_dir / 'native-catalog.sqlite3' if hasattr(service, 'data_dir') else None),
             diagnostics=getattr(service, 'performance_diagnostics', None),
             app_data_dir=getattr(service, 'data_dir', None))
+        self._scratch_sessions_root, self._scratch_slug_prefix = scratch_project_prefix(
+            getattr(service, 'data_dir', None))
         self.lock = asyncio.Lock()
         self.loads = {}
         from .transcript_windows import TranscriptWindows
@@ -522,6 +524,30 @@ class AutomaticHistory:
         for scoped in (state.get('canvas'), *(state.get('canvasArtifacts') or ())):
             if isinstance(scoped, dict) and scoped.get('workspaceId'):
                 protected_ids.add(scoped['workspaceId'])
+        # Cheap in-memory prefilter before touching SQLite; zero filesystem I/O.
+        candidates = []
+        for row in registrations:
+            ws_id = row.get('id')
+            native_proj = row.get('nativeProject')
+            if (ws_id in protected_ids
+                    or not isinstance(native_proj, str) or not native_proj
+                    or native_proj in active_projects
+                    or not (set(row.keys()) <= _DISCOVERY_ONLY_WORKSPACE_KEYS)):
+                continue
+            path = row.get('path')
+            default_name = (Path(path).name or path) if isinstance(path, str) and path else native_proj
+            if row.get('name') not in {native_proj, default_name}:
+                continue
+            if row.get('available') is not False and not is_session_scratch_project(
+                native_proj,
+                resolved_path=path,
+                sessions_root=self._scratch_sessions_root,
+                slug_prefix=self._scratch_slug_prefix,
+            ):
+                continue
+            candidates.append(row)
+        if not candidates:
+            return False
         protected_projects = set(active_projects)
         db = getattr(self.service, 'db', None)
         if db is not None:
@@ -535,37 +561,21 @@ class AutomaticHistory:
                         protected_projects.add(native_proj)
             except sqlite3.Error:
                 return False
-        app_data_dir = getattr(self.service, 'data_dir', None)
-        kept = []
-        pruned_ids = []
-        for row in registrations:
-            ws_id = row.get('id')
-            native_proj = row.get('nativeProject')
-            path = row.get('path')
-            default_name = (Path(path).name or path) if isinstance(path, str) and path else native_proj
-            is_scratch = is_session_scratch_project(native_proj, app_data_dir, resolved_path=path)
-            removable = (
-                ws_id not in protected_ids
-                and isinstance(native_proj, str) and bool(native_proj)
-                and native_proj not in protected_projects
-                and set(row.keys()) <= _DISCOVERY_ONLY_WORKSPACE_KEYS
-                and row.get('name') in {native_proj, default_name}
-                and (row.get('available') is False or is_scratch)
-            )
-            if removable:
-                pruned_ids.append(ws_id)
-            else:
-                kept.append(row)
-        if not pruned_ids:
+        pruned_set = {
+            row.get('id') for row in candidates
+            if row.get('id') not in protected_ids and row.get('nativeProject') not in protected_projects
+        }
+        if not pruned_set:
             return False
+        kept = [row for row in registrations if row.get('id') not in pruned_set]
         if not kept:
             # Never prune the final remaining workspace registration.
-            kept.append(registrations[0])
-            pruned_ids = [identity for identity in pruned_ids if identity != registrations[0].get('id')]
-            if not pruned_ids:
+            pruned_set.discard(registrations[0].get('id'))
+            if not pruned_set:
                 return False
+            kept = [registrations[0]]
         registrations[:] = kept
-        for ws_id in pruned_ids:
+        for ws_id in pruned_set:
             workspaces.pop(ws_id, None)
         return True
 
@@ -800,9 +810,11 @@ class AutomaticHistory:
                         for key, scoped in canvas_remaps:
                             scoped['workspaceId'] = new_id
                             globals_changed.add(key)
+                    previous_phase = state.get('sharedHistory', {}).get('reconciliation', {}).get('phase')
                     can_prune = (
                         (incoming.get('reconciliation', {}).get('phase') == 'complete'
-                         and incoming.get('directoryReady', True) is not False)
+                         and incoming.get('directoryReady', True) is not False
+                         and (full_merge or previous_phase != 'complete' or bool(incoming.get('removedProjects'))))
                         if delta_mode else not any(
                             issue.get('kind') in {'unavailable-root', 'unreadable-root', 'unavailable-catalog-cache'}
                             for issue in snapshot.get('issues', [])

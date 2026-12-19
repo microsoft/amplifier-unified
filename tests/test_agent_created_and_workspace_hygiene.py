@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import uuid
 import pytest
@@ -159,24 +160,41 @@ def test_native_history_excludes_session_scratch_and_retires_cached_entries(tmp_
     real_ws.mkdir()
     similar_ws = app_dir / 'sessions' / 'not-a-uuid' / 'scratch'
     similar_ws.mkdir(parents=True)
+    sibling_hyphen_ws = app_dir / 'sessions' / session_uuid / 'scratch-foo'
+    sibling_hyphen_ws.mkdir(parents=True)
+    upper_ws = app_dir / 'sessions' / session_uuid / 'SCRATCH' / 'bar'
+    if os.name != 'nt':
+        upper_ws.mkdir(parents=True)
 
     scratch_slug = project_slug(scratch_ws)
     real_slug = project_slug(real_ws)
     similar_slug = project_slug(similar_ws)
+    sibling_hyphen_slug = project_slug(sibling_hyphen_ws)
 
     assert is_session_scratch_project(scratch_slug, app_dir, str(scratch_ws)) is True
     assert is_session_scratch_project(scratch_slug, app_dir, None) is True
     assert is_session_scratch_project(real_slug, app_dir, str(real_ws)) is False
     assert is_session_scratch_project(similar_slug, app_dir, str(similar_ws)) is False
+    assert is_session_scratch_project(sibling_hyphen_slug, app_dir, str(sibling_hyphen_ws)) is False
+    if os.name != 'nt':
+        upper_slug = project_slug(upper_ws)
+        assert is_session_scratch_project(upper_slug, app_dir, str(upper_ws)) is False
+        assert is_session_scratch_project(upper_slug, app_dir, None) is False
 
     scratch_dir = _write_native_session(home, scratch_ws, str(uuid.uuid4()), title='Leaked Probe')
     _write_native_session(home, real_ws, str(uuid.uuid4()), title='Real Chat')
     _write_native_session(home, similar_ws, str(uuid.uuid4()), title='Similar Name Chat')
+    _write_native_session(home, sibling_hyphen_ws, str(uuid.uuid4()), title='Sibling Hyphen Chat')
+    if os.name != 'nt':
+        _write_native_session(home, upper_ws, str(uuid.uuid4()), title='Uppercase Scratch Chat')
 
     fresh = NativeHistory(home, app_data_dir=app_dir)
     found_projects = {w['nativeProject'] for w in fresh.scan()['workspaces']}
     assert scratch_slug not in found_projects
-    assert {real_slug, similar_slug} <= found_projects
+    expected_present = {real_slug, similar_slug, sibling_hyphen_slug}
+    if os.name != 'nt':
+        expected_present.add(upper_slug)
+    assert expected_present <= found_projects
     fresh.close()
 
     pre = NativeHistory(home, cache_path=cache_path, directory=True)
@@ -195,14 +213,28 @@ def test_native_history_excludes_session_scratch_and_retires_cached_entries(tmp_
                 break
         assert delta['reconciliation']['phase'] == 'complete'
         assert scratch_slug not in post._projects
-        assert {real_slug, similar_slug} <= set(post._projects)
+        assert expected_present <= set(post._projects)
         assert scratch_dir.exists()
+
+        # Incremental/watched arrival of a new scratch project must not admit it either.
+        new_scratch_ws = app_dir / 'sessions' / str(uuid.uuid4()) / 'scratch' / 'tmpwatch1'
+        new_scratch_ws.mkdir(parents=True)
+        new_scratch_slug = project_slug(new_scratch_ws)
+        new_sid = str(uuid.uuid4())
+        _write_native_session(home, new_scratch_ws, new_sid, title='Watched Scratch')
+        post._pending_invalidations.add((new_scratch_slug, new_sid, 'metadata'))
+        for _ in range(10):
+            _, inc_delta = post.scan_changes(force=False)
+            if not post._recovery_urgent and not post._pending_invalidations and post._recovery is None:
+                break
+        assert new_scratch_slug not in post._projects
     finally:
         post.close()
 
     with sqlite3.connect(cache_path) as db:
         assert db.execute('SELECT count(*) FROM native_projects WHERE project=?', (scratch_slug,)).fetchone()[0] == 0
         assert db.execute('SELECT count(*) FROM native_rows WHERE project=?', (scratch_slug,)).fetchone()[0] == 0
+        assert db.execute('SELECT count(*) FROM native_projects WHERE project=?', (new_scratch_slug,)).fetchone()[0] == 0
 
 
 def _ghost_rows(scratch_ws, scratch_slug):
@@ -310,5 +342,64 @@ async def test_workspace_add_stamps_created_at_on_existing_auto_row_while_rename
         await service.dispatch('workspace.add', {'path': str(auto_dir)})
         added_row = next(w for w in service.state['workspaces'] if w['id'] == auto_id)
         assert isinstance(added_row.get('createdAt'), (int, float))
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_pruner_preserves_references_last_workspace_and_skips_routine_deltas(tmp_path):
+    data_dir = tmp_path / 'app'
+    real_ws = tmp_path / 'real'
+    real_ws.mkdir()
+    avail_non_scratch = tmp_path / 'avail-auto'
+    avail_non_scratch.mkdir()
+
+    service = AppService(data_dir, _IdleRuntime(), workspace=real_ws)
+    try:
+        # Local history row protects its workspace even if unavailable & absent from catalog.
+        local_chat = await service.dispatch('session.create', {'workspace': str(real_ws), 'title': 'Local'})
+        local_ws_id = 'local-row-ws'
+        service.db.execute(
+            'UPDATE history_local_rows SET workspace_id=?, native_project=? WHERE id=?',
+            (local_ws_id, '-local-row-proj', local_chat['sessionId']),
+        )
+        service.db.commit()
+
+        service.state['workspaces'].extend([
+            {'id': local_ws_id, 'name': '-local-row-proj', 'path': None, 'available': False,
+             'nativeProject': '-local-row-proj', 'sessionCount': 0},
+            {'id': 'avail-auto-ws', 'name': 'avail-auto', 'path': str(avail_non_scratch), 'available': True,
+             'nativeProject': project_slug(avail_non_scratch), 'sessionCount': 0},
+            {'id': 'explicit-created-ws', 'name': '-explicit-old', 'path': None, 'available': False,
+             'nativeProject': '-explicit-old', 'createdAt': 100.0, 'sessionCount': 0},
+        ])
+        by_id = {w['id']: w for w in service.state['workspaces']}
+        assert service.history._prune_stale_native_workspaces(service.state, by_id, set(), set()) is False
+        assert {local_ws_id, 'avail-auto-ws', 'explicit-created-ws'} <= {w['id'] for w in service.state['workspaces']}
+
+        # Final remaining workspace is never pruned even if otherwise eligible.
+        only_ghost = {'id': 'only-ghost', 'name': '-only-ghost', 'path': None, 'available': False,
+                      'nativeProject': '-only-ghost', 'sessionCount': 0}
+        minimal_state = {'workspaces': [only_ghost], 'sessions': [], 'pinnedWorkspaceIds': []}
+        assert service.history._prune_stale_native_workspaces(minimal_state, {'only-ghost': only_ghost}, set(), set()) is False
+        assert len(minimal_state['workspaces']) == 1
+
+        # Routine non-full delta when phase is already complete must not invoke pruning.
+        service.state['sharedHistory']['reconciliation'] = {'phase': 'complete', 'completedAt': 1.0}
+        service.history._local_revision = service._history_local_revision
+        calls = []
+        service.history._prune_stale_native_workspaces = lambda *a, **kw: calls.append(1) or False
+        orig_scan = service.history.index.scan_changes
+        service.history.index.scan_changes = lambda **kw: (
+            'tok-delta',
+            {'reset': False, 'sessions': [], 'workspaces': [], 'removed': [], 'removedProjects': [], 'issues': [],
+             'projectCount': 0, 'sessionCount': 0, 'workerSessionCount': 0, 'internalSessionCount': 0,
+             'reconciliation': {'phase': 'complete', 'completedAt': 1.0}, 'directoryReady': True},
+        )
+        try:
+            await service.history.refresh_catalog(force=False)
+            assert calls == []
+        finally:
+            service.history.index.scan_changes = orig_scan
     finally:
         await service.close()
