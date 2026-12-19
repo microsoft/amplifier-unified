@@ -18,10 +18,19 @@ MARKER = "# Managed by amplifier-unified; do not edit."
 UNIT_NAME = "amplifier-unified.service"
 LAUNCHD_LABEL = "com.microsoft.amplifier-unified"
 LAUNCHD_MARKER = "amplifier-unified launch agent v1"
+LAUNCHD_THROTTLE_INTERVAL = 30
 MACOS_APP_BUNDLE_ID = "com.microsoft.amplifier.macos"
 MACOS_SERVICE_HELPER_RELATIVE = Path(
     "Amplifier.app/Contents/Helpers/Amplifier Service.app/Contents/MacOS/AmplifierService"
 )
+
+
+def valid_launchd_throttle_interval(plist: dict) -> bool:
+    """Return whether optional ThrottleInterval is absent (legacy) or the exact managed value."""
+    if "ThrottleInterval" not in plist:
+        return True
+    throttle = plist["ThrottleInterval"]
+    return type(throttle) is int and throttle == LAUNCHD_THROTTLE_INTERVAL
 
 
 def macos_service_helper() -> Path | None:
@@ -193,8 +202,9 @@ def _prepare_macos_launchd_helper(data_dir: Path | None = None) -> None:
         return
     required = {"Label", "AmplifierUnifiedMarker", "ProgramArguments", "WorkingDirectory",
                 "EnvironmentVariables", "RunAtLoad", "KeepAlive", "StandardOutPath", "StandardErrorPath"}
-    optional = {"AssociatedBundleIdentifiers"}
+    optional = {"AssociatedBundleIdentifiers", "ThrottleInterval"}
     if (not required.issubset(contents) or (set(contents) - required - optional)
+            or not valid_launchd_throttle_interval(contents)
             or contents.get("Label") != LAUNCHD_LABEL
             or contents.get("AmplifierUnifiedMarker") != LAUNCHD_MARKER):
         return
@@ -427,6 +437,7 @@ def _install_launchd(data_dir: Path, workspace: str | Path | None, *, replace: b
         },
         "RunAtLoad": True,
         "KeepAlive": True,
+        "ThrottleInterval": LAUNCHD_THROTTLE_INTERVAL,
         "StandardOutPath": str(stdout),
         "StandardErrorPath": str(stderr),
     }
@@ -523,6 +534,7 @@ def registration_targets(contents, *, home, launcher, workspace, ownership):
         valid_associated = associated is None or associated == [MACOS_APP_BUNDLE_ID]
         return (value.get("Label") == LAUNCHD_LABEL and value.get("AmplifierUnifiedMarker") == LAUNCHD_MARKER
                 and valid_associated
+                and valid_launchd_throttle_interval(value)
                 and unwrap_macos_service_helper(value.get("ProgramArguments", [])) == command
                 and value.get("WorkingDirectory") == str(workspace)
                 and environment.get("AMPLIFIER_SESSION_STATE_HOME") == str(ownership)

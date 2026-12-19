@@ -660,3 +660,26 @@ def test_macos_does_not_offer_linux_permission_recovery(script, monkeypatch):
     assert found["kind"] == "blocked" and found["selection"] is None
     assert "sharedFolderPrivacy" not in found
     assert script.paths["shared"].stat().st_mode & 0o777 == 0o775
+
+
+@pytest.mark.parametrize("throttle_case,fmt,accepted", [
+    ("absent", plistlib.FMT_XML, True),
+    (services.LAUNCHD_THROTTLE_INTERVAL, plistlib.FMT_XML, True),
+    (1, plistlib.FMT_XML, False),
+    (True, plistlib.FMT_XML, False),
+    (None, plistlib.FMT_BINARY, False),
+])
+def test_macos_launchd_throttle_interval_validation(script, monkeypatch, throttle_case, fmt, accepted):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    plist = plistlib.loads(agent(script.command, script.paths["home"],
+                                 script.paths["workspace"], script.paths["ownership"]))
+    if throttle_case != "absent":
+        plist["ThrottleInterval"] = throttle_case
+    raw = plistlib.dumps(plist, fmt=fmt)
+    if accepted:
+        command, discovered = discovery._definition(raw)
+        assert command == script.command
+        assert discovered["home"] == script.paths["home"]
+    else:
+        with pytest.raises(ValueError, match="customized"):
+            discovery._definition(raw)

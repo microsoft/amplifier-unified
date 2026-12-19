@@ -1131,28 +1131,40 @@ local ownership. DNS resolution uses the operating system's resolver timeout,
 not the per-request HTTP timeout. Normal launch still
 opens the configured public address when one is set; verify it on the client.
 
-Foreground `serve` announces the listener and schedules browser opening only
-after all configured addresses bind successfully. An occupied port, unavailable
-address or permission refusal gives a specific next step. It does not stop an
-existing process, choose another interface, or change the saved configuration.
-Name-resolution failures give hostname guidance rather than a port-conflict
-diagnosis. A configured name may use its available address family, but success
-for one configured entry never substitutes for another unavailable entry.
+Foreground `serve` announces the active listeners and schedules browser opening
+only after startup binds succeed. When a configured non-loopback address (for
+example, a disconnected Tailscale or VPN interface) fails with `EADDRNOTAVAIL`
+while at least one configured loopback listener binds successfully, `serve`
+degrades gracefully: it continues serving on the bound loopback listener(s),
+emits a structured warning log and stderr diagnostic, and retries the deferred
+non-loopback address(es) in the background with bounded backoff (8 attempts over
+about 4 minutes) before stopping retries. Permanent errors (`EADDRINUSE`,
+`EACCES`, `EAFNOSUPPORT`, `EPROTONOSUPPORT`), name-resolution failures,
+unavailable loopback binds, and configurations with no bound loopback fallback
+remain strict startup failures with a specific next step. Startup never stops an
+existing process, chooses an unconfigured interface, or changes the saved
+configuration. Name-resolution failures give hostname guidance rather than a
+port-conflict diagnosis. Within a single configured name, an unavailable address
+family may yield to another available address family of that same name.
 
-The CLI acquires and holds the actual listening sockets before settings migration
-or application construction. A bind failure therefore starts no app controllers
-and creates no new app diagnostic capture. Every held socket is released on a
-failed start; successful startup transfers the same sockets to the HTTP server
-without closing and rebinding. TCP connections may queue during construction:
-a TCP connect alone is **not** readiness. Continue to use the authenticated
-HTTP(S) health checks above. Later application/TLS/filesystem failures keep their
-own identity rather than being reported as bind errors.
+The CLI acquires and holds the initial listening sockets before settings
+migration or application construction. A fatal bind failure therefore starts no
+app controllers and creates no new app diagnostic capture. Every held socket is
+released on a failed start; successful startup transfers the same sockets to the
+HTTP server without closing and rebinding, and deferred secondary addresses that
+recover later are attached dynamically and closed on shutdown. TCP connections
+may queue during construction: a TCP connect alone is **not** readiness. Continue
+to use the authenticated HTTP(S) health checks above. Later
+application/TLS/filesystem failures keep their own identity rather than being
+reported as bind errors.
 
-Service-manager retry policies are unchanged, including launchd's `KeepAlive`.
-An unavailable VPN address still causes failed starts until it returns or the
-operator deliberately changes the configuration or stops the service. This fix
-does not suppress process retries, rewrite service definitions or repair/delete
-historical failed-start captures.
+Generated macOS launchd agents set `ThrottleInterval=30` alongside `KeepAlive`
+so fatal startup failures (such as a non-loopback-only configuration whose VPN
+address is unavailable) cannot spin in tight crash loops while waiting for the
+interface to return or the operator to change the configuration or stop the
+service. Updating the package alone does not rewrite existing launchd plists or
+repair/delete historical failed-start captures; rerun
+`amplifier service install --replace` to adopt the updated definition.
 
 If the generated definition differs, rerun the same install command with `--replace` to save a timestamped private backup and restart with the new definition. The command reports the backup location. Custom service files are preserved unless `--replace` is explicit; review them before replacing. Expected service setup errors are reported without a Python traceback and do not undo a separately completed package installation.
 

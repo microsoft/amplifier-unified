@@ -297,3 +297,419 @@ def test_real_localhost_resolution_uses_only_its_resolved_addresses():
     with cli._listener_sockets(["localhost"], 0) as sockets:
         assert sockets
         assert all(sock.getsockname()[0] in candidates for sock in sockets)
+
+
+@pytest.mark.parametrize("binds", [["100.64.0.1", "127.0.0.1"], ["127.0.0.1", "100.64.0.1"]])
+def test_deferred_secondary_eaddrnotavail_falls_back_to_loopback(network, binds):
+    network.infos["100.64.0.1"] = [_info("100.64.0.1")]
+    network.infos["127.0.0.1"] = [_info("127.0.0.1")]
+    network.errors[("bind", ("100.64.0.1", 8941))] = OSError(errno.EADDRNOTAVAIL, "interface down")
+    deferred = []
+    with cli._listener_sockets(binds, 8941, deferred=deferred) as sockets:
+        assert [sock.address for sock in sockets] == [("127.0.0.1", 8941)]
+        assert deferred == ["100.64.0.1"]
+    assert all(sock.closed for sock in network.sockets)
+
+
+@pytest.mark.parametrize("binds,error", [
+    (["100.64.0.1"], OSError(errno.EADDRNOTAVAIL, "only address unavailable")),
+    (["100.64.0.1", "10.0.0.2"], OSError(errno.EADDRNOTAVAIL, "no loopback fallback")),
+    (["127.0.0.1", "100.64.0.1"], OSError(errno.EADDRINUSE, "port conflict")),
+    (["127.0.0.1", "100.64.0.1"], OSError(errno.EACCES, "denied")),
+    (["127.0.0.1", "100.64.0.1"], OSError(errno.EAFNOSUPPORT, "no family")),
+])
+def test_deferred_mode_stays_strict_for_non_fallback_failures(network, binds, error):
+    network.infos["100.64.0.1"] = [_info("100.64.0.1")]
+    network.infos["10.0.0.2"] = [_info("10.0.0.2")]
+    network.infos["127.0.0.1"] = [_info("127.0.0.1")]
+    phase = "create" if error.errno == errno.EAFNOSUPPORT else "bind"
+    key = socket.AF_INET if phase == "create" else ("100.64.0.1", 8941)
+    if phase == "create":
+        network.infos["100.64.0.1"] = [_info("2001:db8::1", family=socket.AF_INET6)]
+        key = socket.AF_INET6
+    network.errors[(phase, key)] = error
+    deferred = []
+    with pytest.raises(SystemExit):
+        with cli._listener_sockets(binds, 8941, deferred=deferred):
+            pytest.fail("unexpected fallback")
+    assert deferred == []
+    assert all(sock.closed for sock in network.sockets)
+
+
+def test_deferred_mode_never_defers_loopback_eaddrnotavail(network):
+    network.infos["127.0.0.1"] = [_info("127.0.0.1")]
+    network.infos["127.0.0.2"] = [_info("127.0.0.2")]
+    network.errors[("bind", ("127.0.0.1", 8941))] = OSError(errno.EADDRNOTAVAIL, "loopback unavailable")
+    deferred = []
+    with pytest.raises(SystemExit, match="127.0.0.1, port 8941"):
+        with cli._listener_sockets(["127.0.0.1", "127.0.0.2"], 8941, deferred=deferred):
+            pytest.fail("loopback address should not be deferred")
+    assert deferred == []
+    assert all(sock.closed for sock in network.sockets)
+
+
+async def test_deferred_bind_recovery_attaches_listener_when_address_returns(monkeypatch, caplog):
+    import aiohttp
+    from amplifier_web.mcp_oauth import SafeAccessLogger
+
+    monkeypatch.setattr(cli, "_DEFERRED_BIND_DELAYS", (0.01, 0.01, 0.01))
+    with socket.socket() as probe_primary, socket.socket() as probe_secondary:
+        probe_primary.bind(("127.0.0.1", 0))
+        probe_secondary.bind(("127.0.0.2", 0))
+        primary_port = probe_primary.getsockname()[1]
+        recovery_port = probe_secondary.getsockname()[1]
+
+    attempts = {"count": 0}
+    original_bind = cli._bind_recovery_sockets
+
+    async def flaky_bind(host, port):
+        attempts["count"] += 1
+        if attempts["count"] < 2:
+            raise OSError(errno.EADDRNOTAVAIL, "still disconnected")
+        return await original_bind("127.0.0.2", recovery_port)
+
+    monkeypatch.setattr(cli, "_bind_recovery_sockets", flaky_bind)
+
+    async def ping(request):
+        return web.Response(text="pong")
+
+    app = web.Application()
+    app.router.add_get("/ping", ping)
+    app.cleanup_ctx.append(cli._deferred_bind_recovery(["100.64.0.1"], recovery_port, None, SafeAccessLogger))
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    try:
+        with caplog.at_level("INFO", logger="amplifier_web.cli"):
+            site = web.TCPSite(runner, "127.0.0.1", primary_port)
+            await site.start()
+            async with aiohttp.ClientSession() as session:
+                async with session.get(f"http://127.0.0.1:{primary_port}/ping") as resp:
+                    assert resp.status == 200 and await resp.text() == "pong"
+                for _ in range(50):
+                    if attempts["count"] >= 2:
+                        try:
+                            async with session.get(f"http://127.0.0.2:{recovery_port}/ping") as resp:
+                                if resp.status == 200:
+                                    assert await resp.text() == "pong"
+                                    break
+                        except aiohttp.ClientError:
+                            pass
+                    await asyncio.sleep(0.02)
+                else:
+                    pytest.fail("deferred bind recovery did not attach listener")
+        recovered = [r for r in caplog.records if getattr(r, "event", None) == "listener.bind_recovered"]
+        assert len(recovered) == 1
+        assert recovered[0].host == "100.64.0.1"
+        assert recovered[0].attempt == 2
+    finally:
+        await runner.cleanup()
+
+    # After cleanup, the dynamically recovered socket is closed and re-bindable.
+    with socket.socket() as check:
+        check.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, True)
+        check.bind(("127.0.0.2", recovery_port))
+
+
+async def test_deferred_bind_recovery_stops_after_bounded_attempts(monkeypatch, caplog, capsys):
+    from amplifier_web.mcp_oauth import SafeAccessLogger
+
+    monkeypatch.setattr(cli, "_DEFERRED_BIND_DELAYS", (0.01, 0.01, 0.01))
+    attempts = {"count": 0}
+
+    async def always_unavailable(host, port):
+        attempts["count"] += 1
+        raise OSError(errno.EADDRNOTAVAIL, "still disconnected")
+
+    monkeypatch.setattr(cli, "_bind_recovery_sockets", always_unavailable)
+
+    app = web.Application()
+    app.cleanup_ctx.append(cli._deferred_bind_recovery(["100.64.0.1"], 8941, None, SafeAccessLogger))
+    runner = web.AppRunner(app)
+    with caplog.at_level("WARNING", logger="amplifier_web.cli"):
+        await runner.setup()
+        try:
+            for _ in range(50):
+                exhausted = [r for r in caplog.records if getattr(r, "event", None) == "listener.bind_recovery_exhausted"]
+                if exhausted:
+                    break
+                await asyncio.sleep(0.01)
+            else:
+                pytest.fail("bounded recovery did not terminate")
+            await asyncio.sleep(0.05)
+            assert attempts["count"] == 3
+        finally:
+            await runner.cleanup()
+
+    exhausted = [r for r in caplog.records if getattr(r, "event", None) == "listener.bind_recovery_exhausted"]
+    assert len(exhausted) == 1
+    assert exhausted[0].deferred_binds == ["100.64.0.1"]
+    assert exhausted[0].attempts == 3
+    assert "3 retry attempts" in capsys.readouterr().err
+
+
+async def test_deferred_bind_recovery_abandons_permanent_errors_immediately(monkeypatch, caplog):
+    from amplifier_web.mcp_oauth import SafeAccessLogger
+
+    monkeypatch.setattr(cli, "_DEFERRED_BIND_DELAYS", (0.01, 0.01, 0.01))
+    attempts = {"count": 0}
+
+    async def conflict(host, port):
+        attempts["count"] += 1
+        raise OSError(errno.EADDRINUSE, "taken")
+
+    monkeypatch.setattr(cli, "_bind_recovery_sockets", conflict)
+
+    app = web.Application()
+    app.cleanup_ctx.append(cli._deferred_bind_recovery(["100.64.0.1"], 8941, None, SafeAccessLogger))
+    runner = web.AppRunner(app)
+    with caplog.at_level("WARNING", logger="amplifier_web.cli"):
+        await runner.setup()
+        try:
+            for _ in range(50):
+                abandoned = [r for r in caplog.records if getattr(r, "event", None) == "listener.bind_recovery_abandoned"]
+                if abandoned:
+                    break
+                await asyncio.sleep(0.01)
+            else:
+                pytest.fail("permanent error was not abandoned")
+            await asyncio.sleep(0.05)
+            assert attempts["count"] == 1
+        finally:
+            await runner.cleanup()
+
+    abandoned = [r for r in caplog.records if getattr(r, "event", None) == "listener.bind_recovery_abandoned"]
+    assert len(abandoned) == 1
+    assert abandoned[0].errno == errno.EADDRINUSE
+
+
+async def test_deferred_bind_recovery_teardown_completes_promptly_with_live_client_connection(monkeypatch):
+    """Regression: Python 3.13 srv.wait_closed() hangs if awaited before closing client connections."""
+    import aiohttp
+    from amplifier_web.mcp_oauth import SafeAccessLogger
+
+    monkeypatch.setattr(cli, "_DEFERRED_BIND_DELAYS", (0.01,))
+    with socket.socket() as probe_primary, socket.socket() as probe_secondary:
+        probe_primary.bind(("127.0.0.1", 0))
+        probe_secondary.bind(("127.0.0.1", 0))
+        primary_port = probe_primary.getsockname()[1]
+        recovery_port = probe_secondary.getsockname()[1]
+
+    original_bind = cli._bind_recovery_sockets
+    recovered_ready = asyncio.Event()
+
+    async def bind_secondary(host, port):
+        sockets = await original_bind("127.0.0.1", recovery_port)
+        recovered_ready.set()
+        return sockets
+
+    monkeypatch.setattr(cli, "_bind_recovery_sockets", bind_secondary)
+
+    cleanup_events: list[str] = []
+
+    async def on_service_close(_app):
+        cleanup_events.append("service_closed")
+
+    async def ping(_request):
+        return web.Response(text="pong")
+
+    app = web.Application()
+    app.router.add_get("/ping", ping)
+    app.on_cleanup.append(on_service_close)
+    app.cleanup_ctx.append(cli._deferred_bind_recovery(["100.64.0.1"], recovery_port, None, SafeAccessLogger))
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", primary_port)
+    await site.start()
+
+    raw_writer = None
+    session = aiohttp.ClientSession()
+    try:
+        await asyncio.wait_for(recovered_ready.wait(), timeout=2.0)
+        # Exercise a live keep-alive HTTP client AND a live raw TCP connection
+        # held open on the recovered listener while teardown runs.
+        for _ in range(50):
+            try:
+                async with session.get(f"http://127.0.0.1:{recovery_port}/ping") as resp:
+                    if resp.status == 200:
+                        assert await resp.text() == "pong"
+                        break
+            except aiohttp.ClientError:
+                await asyncio.sleep(0.01)
+        else:
+            pytest.fail("recovered listener never answered /ping")
+
+        _raw_reader, raw_writer = await asyncio.open_connection("127.0.0.1", recovery_port)
+        await asyncio.sleep(0.02)
+
+        # Must finish promptly even while both client connections remain open.
+        await asyncio.wait_for(runner.cleanup(), timeout=3.0)
+    finally:
+        if raw_writer is not None:
+            raw_writer.close()
+        await session.close()
+
+    assert cleanup_events == ["service_closed"]
+    with socket.socket() as check:
+        check.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, True)
+        check.bind(("127.0.0.1", recovery_port))
+
+
+async def test_deferred_bind_recovery_cleans_up_host_a_when_host_b_attach_fails(monkeypatch, caplog):
+    """Host A recovers cleanly; Host B fails during create_server attach; Host A and on_cleanup still run."""
+    import aiohttp
+    from amplifier_web.mcp_oauth import SafeAccessLogger
+
+    monkeypatch.setattr(cli, "_DEFERRED_BIND_DELAYS", (0.01,))
+    with socket.socket() as probe_a, socket.socket() as probe_b:
+        probe_a.bind(("127.0.0.1", 0))
+        probe_b.bind(("127.0.0.1", 0))
+        port_a = probe_a.getsockname()[1]
+        port_b = probe_b.getsockname()[1]
+
+    original_bind = cli._bind_recovery_sockets
+
+    async def bind_for_host(host, port):
+        target_port = port_a if host == "100.64.0.1" else port_b
+        return await original_bind("127.0.0.1", target_port)
+
+    monkeypatch.setattr(cli, "_bind_recovery_sockets", bind_for_host)
+
+    loop = asyncio.get_running_loop()
+    original_create_server = loop.create_server
+    attach_calls = {"count": 0}
+    host_b_failed = asyncio.Event()
+
+    async def flaky_create_server(protocol_factory, *args, **kwargs):
+        attach_calls["count"] += 1
+        sock = kwargs.get("sock")
+        if sock is not None and sock.getsockname()[1] == port_b:
+            host_b_failed.set()
+            raise RuntimeError("simulated attach failure on host B")
+        return await original_create_server(protocol_factory, *args, **kwargs)
+
+    monkeypatch.setattr(loop, "create_server", flaky_create_server)
+
+    cleanup_events: list[str] = []
+
+    async def on_service_close(_app):
+        cleanup_events.append("service_closed")
+
+    async def ping(_request):
+        return web.Response(text="pong-a")
+
+    app = web.Application()
+    app.router.add_get("/ping", ping)
+    app.on_cleanup.append(on_service_close)
+    app.cleanup_ctx.append(
+        cli._deferred_bind_recovery(["100.64.0.1", "100.64.0.2"], port_a, None, SafeAccessLogger)
+    )
+
+    runner = web.AppRunner(app)
+    with caplog.at_level("INFO", logger="amplifier_web.cli"):
+        await runner.setup()
+        try:
+            await asyncio.wait_for(host_b_failed.wait(), timeout=2.0)
+            await asyncio.sleep(0.02)
+            # Host A is live and serving, while Host B's failed socket was closed immediately.
+            async with aiohttp.ClientSession() as session:
+                async with session.get(f"http://127.0.0.1:{port_a}/ping") as resp:
+                    assert resp.status == 200 and await resp.text() == "pong-a"
+            with socket.socket() as check_b:
+                check_b.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, True)
+                check_b.bind(("127.0.0.1", port_b))
+        finally:
+            await asyncio.wait_for(runner.cleanup(), timeout=3.0)
+
+    assert cleanup_events == ["service_closed"]
+    abandoned = [r for r in caplog.records if getattr(r, "event", None) == "listener.bind_recovery_abandoned"]
+    assert len(abandoned) == 1 and abandoned[0].host == "100.64.0.2"
+    # Host A's recovered socket is closed and re-bindable after teardown.
+    with socket.socket() as check_a:
+        check_a.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, True)
+        check_a.bind(("127.0.0.1", port_a))
+
+
+async def test_deferred_bind_recovery_outer_finally_cleans_up_after_unexpected_task_error(monkeypatch, caplog):
+    """Even if recover() dies with an unexpected non-OSError after host A recovers, cleanup still runs."""
+    from amplifier_web.mcp_oauth import SafeAccessLogger
+
+    monkeypatch.setattr(cli, "_DEFERRED_BIND_DELAYS", (0.01, 0.01))
+    with socket.socket() as probe_a:
+        probe_a.bind(("127.0.0.1", 0))
+        port_a = probe_a.getsockname()[1]
+
+    original_bind = cli._bind_recovery_sockets
+    crashed = asyncio.Event()
+    calls = {"host_b": 0}
+
+    async def bind_then_crash(host, port):
+        if host == "100.64.0.1":
+            return await original_bind("127.0.0.1", port_a)
+        calls["host_b"] += 1
+        if calls["host_b"] == 1:
+            raise OSError(errno.EADDRNOTAVAIL, "try again")
+        crashed.set()
+        raise RuntimeError("unexpected non-OSError boom")
+
+    monkeypatch.setattr(cli, "_bind_recovery_sockets", bind_then_crash)
+
+    cleanup_events: list[str] = []
+
+    async def on_service_close(_app):
+        cleanup_events.append("service_closed")
+
+    app = web.Application()
+    app.on_cleanup.append(on_service_close)
+    app.cleanup_ctx.append(
+        cli._deferred_bind_recovery(["100.64.0.1", "100.64.0.2"], port_a, None, SafeAccessLogger)
+    )
+
+    runner = web.AppRunner(app)
+    with caplog.at_level("WARNING", logger="amplifier_web.cli"):
+        await runner.setup()
+        try:
+            await asyncio.wait_for(crashed.wait(), timeout=2.0)
+            await asyncio.sleep(0.02)
+        finally:
+            await asyncio.wait_for(runner.cleanup(), timeout=3.0)
+
+    assert cleanup_events == ["service_closed"]
+    errors = [r for r in caplog.records if getattr(r, "event", None) == "listener.bind_recovery_error"]
+    assert len(errors) == 1
+    with socket.socket() as check_a:
+        check_a.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, True)
+        check_a.bind(("127.0.0.1", port_a))
+
+
+async def test_bind_recovery_sockets_uses_loop_getaddrinfo_off_event_loop(monkeypatch):
+    """Recovery DNS resolution uses loop.getaddrinfo instead of blocking socket.getaddrinfo on the loop."""
+    import threading
+
+    loop = asyncio.get_running_loop()
+    original_loop_getaddrinfo = loop.getaddrinfo
+    original_socket_getaddrinfo = socket.getaddrinfo
+    loop_thread = threading.current_thread()
+    observed = {"loop_called": False, "worker_thread": False}
+
+    async def spy_loop_getaddrinfo(host, port, **kwargs):
+        observed["loop_called"] = True
+        return await original_loop_getaddrinfo(host, port, **kwargs)
+
+    def spy_socket_getaddrinfo(*args, **kwargs):
+        assert threading.current_thread() is not loop_thread, "socket.getaddrinfo blocked event-loop thread"
+        observed["worker_thread"] = True
+        return original_socket_getaddrinfo(*args, **kwargs)
+
+    monkeypatch.setattr(loop, "getaddrinfo", spy_loop_getaddrinfo)
+    monkeypatch.setattr(socket, "getaddrinfo", spy_socket_getaddrinfo)
+
+    sockets = await cli._bind_recovery_sockets("127.0.0.1", 0)
+    try:
+        assert sockets
+        assert observed["loop_called"]
+        assert observed["worker_thread"]
+    finally:
+        for sock in sockets:
+            sock.close()
