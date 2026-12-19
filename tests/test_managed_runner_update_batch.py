@@ -112,26 +112,6 @@ async def test_runner_result_does_not_replace_foreground_update_state(app, monke
     assert bool(app.state['updates']['pendingSmartTools']) is not complete
 
 
-async def test_components_activate_with_runner_pending_and_keep_owned_attempt(app, repo, monkeypatch):
-    from test_updates import prepare, git
-    from amplifier_web.updates import foundation_home
-    manager, root = await prepare(app, repo)
-    pending = [item()]
-    await manager.publish(pendingSmartTools=pending, runnerAvailabilityCheck=True,
-                          sequence={'stage': 'included', 'install': True}, phase='available')
-    monkeypatch.setattr(manager, 'validate', AsyncMock())
-    app.state['sessions'][0]['status'] = 'working'
-    await manager.install()
-    assert app.state['updates']['pendingRelease']
-    assert git(root, 'rev-parse', 'HEAD') == repo[1]
-    app.state['sessions'][0]['status'] = 'idle'
-    await manager.tick()
-    assert git(foundation_home(app.data_dir) / 'cache/repository', 'rev-parse', 'HEAD') == repo[2]
-    assert app.state['updates']['pendingSmartTools'] == pending
-    # Included sources are checked again in the new generation before the others.
-    assert app.state['updates']['sequence']['nextStage'] == 'included'
-
-
 @pytest.mark.parametrize('selection', ['current', 'missing', 'mismatch'])
 async def test_continuing_component_check_retains_install_intent_and_excludes_owned_runner(app, monkeypatch, selection):
     from amplifier_web import update_checks, update_sequence

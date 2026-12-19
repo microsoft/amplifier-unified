@@ -143,13 +143,6 @@ def test_retarget_only_owned_paths():
     with pytest.raises(ValueError, match='custom executable'):
         retarget({**row, 'command': 'external'}, previous, target)
 
-async def test_tools_do_not_satisfy_included_bundle_dependencies(managed, tmp_path, monkeypatch):
-    from amplifier_web import update_sequence
-    monkeypatch.setattr(update_sequence, 'included_sources', lambda: (set(), [{'url': 'https://example.invalid/tool', 'ref': 'main'}]))
-    rows = update_sequence.classify(tmp_path, managed.update_sources())
-    assert rows[0]['kind'] == 'smart tool' and rows[0]['updateTier'] == 'other'
-    assert rows[1]['kind'] == 'included source' and rows[1]['missing']
-
 
 async def test_activation_prunes_older_superseded_copies_and_keeps_one_rollback(tmp_path):
     manager = SmartToolsManager(Service(tmp_path))

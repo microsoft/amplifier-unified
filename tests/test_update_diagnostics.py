@@ -10,7 +10,6 @@ from amplifier_web.update_diagnostics import CommandFailure,CommandTimeout,PROBE
 from amplifier_web.service import AppService
 from test_service import Runtime
 from test_app_updates import prepared_activation, synthetic_release_artifact
-from test_runtime_ref_identity import normalized_runtime
 
 
 @pytest.mark.parametrize('code, reason', [(errno.ENOSPC, 'disk-full'), (errno.EDQUOT, 'disk-quota-exceeded'),

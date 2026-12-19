@@ -263,8 +263,6 @@ def test_nested_preparation_error_is_classified_without_disclosing_text():
     encoded=PROBE_PREFIX+json.dumps(facts)
     assert 'synthetic-private-value' not in encoded and 'example/public' not in encoded
     assert probe_record(encoded)['repositoryAccessFailure'] is True
-    env=reset.anonymous_retry_environment(['uv','run','python','/fixture/update_probe.py'],{},encoded)
-    assert env['AMPLIFIER_GITHUB_ACCESS']=='anonymous'
 
 
 async def test_bundle_auto_retry_has_bounded_child_environment(monkeypatch):

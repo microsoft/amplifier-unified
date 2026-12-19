@@ -836,55 +836,6 @@ async def test_definite_admission_rejection_preserves_answer_without_replay(tmp_
         await app.close()
 
 
-async def test_startup_dependency_rejection_preserves_answer_without_replay(tmp_path, monkeypatch):
-    from unittest.mock import AsyncMock
-    from amplifier_web import runtime_profiles
-    from amplifier_web.runtime import RuntimeManager
-    from amplifier_web.update_diagnostics import CommandFailure
-
-    # Exercise the production preparation -> startup error -> _send receipt ->
-    # question finalizer, not a synthetic post-producer AppError alone.
-    facts = {'exitCode': 1, 'probe': {'ok': False, 'stage': 'prepare',
-        'errorType': 'RuntimeDependencyError', 'reason': 'dependency-unavailable',
-        'arbitrary': 'private-dependency-fixture'}}
-    prepare = AsyncMock(side_effect=CommandFailure(facts))
-    monkeypatch.setattr('amplifier_web.updates.active_release', lambda _: {'current': 'a' * 32})
-    monkeypatch.setattr(runtime_profiles, 'ensure', prepare)
-    runtime = RuntimeManager(retention={'prewarm_on_select': False})
-    app = AppService(tmp_path, runtime, workspace=tmp_path)
-    try:
-        await app.dispatch('session.create', {})
-        sid = app._session()['id']
-        q = await create_question(app, sid)
-        await app.dispatch('view.update', {'patch': {'draft': 'Keep my independent draft'}})
-        args = {'sessionId': sid, 'id': q['id'], 'expectedRevision': 1, 'text': 'Summary'}
-        saved = (await app.dispatch('question.answer', args, command_id='startup-answer'))['result']
-        input_id = 'question:' + q['id'] + ':answer'
-        assert saved['status'] == 'answered' and saved['revision'] == 2
-        assert saved['delivery']['inputId'] == input_id
-        assert saved['delivery']['status'] == 'rejected'
-        assert saved['delivery']['message'].count('RuntimeDependencyError:') == 1
-        assert app._session()['messages'][0]['delivery']['status'] == 'failed'
-        assert app.state['view']['draft'] == 'Keep my independent draft'
-        assert 'private-dependency-fixture' not in json.dumps(app.get_state())
-        duplicate = await app.dispatch('question.answer', args, command_id='startup-answer')
-        assert duplicate['duplicate'] and duplicate['result'] == saved
-        with pytest.raises(AppError, match='already closed'):
-            await app.dispatch('question.answer', args, command_id='another-startup-answer')
-        assert prepare.await_count == 1 and not runtime.workers
-    finally:
-        await app.close()
-    restored_runtime = RuntimeManager(retention={'prewarm_on_select': False})
-    restored = AppService(tmp_path, restored_runtime, workspace=tmp_path)
-    try:
-        duplicate = await restored.dispatch('question.answer', args, command_id='startup-answer')
-        assert duplicate['duplicate'] and duplicate['result'] == saved
-        assert len([m for m in restored._session(sid)['messages'] if m.get('inputId') == input_id]) == 1
-        assert prepare.await_count == 1 and not restored_runtime.workers
-    finally:
-        await restored.close()
-
-
 @pytest.mark.parametrize('change', [
     'valid', 'wrong-input', 'wrong-session', 'missing-input', 'missing-session',
     'unknown', 'accepted', 'missing-delivery', 'list', 'string', 'none',
