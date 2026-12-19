@@ -1028,8 +1028,13 @@ def sweep_unindexed(db, state, iterator=None, *, limit=128):
         db.rollback()
 
 
-def sweep_unindexed_locked(db, iterator=None, *, limit=128):
-    """Caller holds writer lock and has established a complete retained graph."""
+def sweep_unindexed_locked(db, iterator=None, *, limit=128, unlink_limit=None):
+    """Caller holds writer lock and has established a complete retained graph.
+
+    ``limit`` bounds total directory entries inspected per lock hold (cheap PK
+    lookups for retained files); ``unlink_limit``, when given, separately bounds
+    actual filesystem ``unlink()`` syscalls per lock hold.
+    """
     if not db.in_transaction:
         raise ValueError('Resource sweep requires writer exclusion.')
     try:
@@ -1037,8 +1042,10 @@ def sweep_unindexed_locked(db, iterator=None, *, limit=128):
         if directory is None or not directory.exists():
             return None, {'blocked': False, 'complete': True, 'inspected': 0, 'removed': 0}
         iterator = iterator or os.scandir(directory)
-        inspected = removed = 0
+        inspected = removed = unlink_attempts = 0
         for _ in range(limit):
+            if unlink_limit is not None and unlink_attempts >= unlink_limit:
+                break
             entry = next(iterator, None)
             if entry is None:
                 iterator.close()
@@ -1051,6 +1058,7 @@ def sweep_unindexed_locked(db, iterator=None, *, limit=128):
             if identity and db.execute('SELECT 1 FROM state_resources WHERE id=?', (identity,)).fetchone():
                 continue
             if identity or temporary:
+                unlink_attempts += 1
                 try:
                     Path(entry.path).unlink()
                 except FileNotFoundError:

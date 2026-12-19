@@ -845,9 +845,10 @@ class HistoryDirectory:
         if self._native_path:
             parameters.append(self._native_namespace)
         if self._native_path and not local_only:
-            # For unscoped root-only scans (e.g. ShellQueryModel with PRAGMA query_only=ON),
-            # compute duplicate native IDs and local shadow keys ONCE as MATERIALIZED
-            # CTEs instead of running correlated EXISTS/location subqueries per row.
+            # For unscoped root-only scans when temp.effective_root_index is unavailable
+            # (e.g. PRAGMA query_only=ON or caller-owned transactions), compute duplicate
+            # native IDs and local shadow keys ONCE as MATERIALIZED CTEs instead of
+            # running correlated EXISTS/location subqueries per row.
             use_bulk_native = roots_only and not scoped and native_root_workspace is None
             if use_bulk_native:
                 native = f'''native_dup_ids AS MATERIALIZED (

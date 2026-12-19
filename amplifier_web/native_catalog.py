@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import threading
 from contextlib import contextmanager
 import fnmatch
 import uuid
@@ -67,6 +68,7 @@ class NativeCatalog:
         self.namespace = hashlib.sha256(str(self.home).encode()).hexdigest()
         self.stop = None
         self.diagnostics = diagnostics
+        self._local = threading.local()
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with self.connect() as db:
             db.execute('PRAGMA journal_mode=WAL')
@@ -171,18 +173,71 @@ class NativeCatalog:
             db.execute('UPDATE native_cache_version SET version=?', (self.VERSION,))
         self.path.chmod(0o600)
 
-    @contextmanager
-    def connect(self):
+    def _open_connection(self):
         db = sqlite3.connect(self.path, timeout=5)
         db.execute('PRAGMA synchronous=NORMAL')
         db.execute('PRAGMA cache_size=-32000')
         db.execute('PRAGMA temp_store=MEMORY')
         db.create_function('native_match', 2, lambda value, pattern: fnmatch.fnmatchcase(value or '', pattern))
+        return db
+
+    @contextmanager
+    def batch_connection(self):
+        """Reuse one SQLite connection across a short bounded recovery slice."""
+        existing = getattr(self._local, 'db', None)
+        if existing is not None:
+            yield existing
+            return
+        db = self._open_connection()
+        self._local.db = db
+        try:
+            yield db
+        finally:
+            self._local.db = None
+            db.close()
+
+    @contextmanager
+    def connect(self):
+        existing = getattr(self._local, 'db', None)
+        if existing is not None:
+            with existing:
+                yield existing
+            return
+        db = self._open_connection()
         try:
             with db:
                 yield db
         finally:
             db.close()
+
+    def project_identities(self, project, *, limit=1025):
+        """Return bounded (identity, kind) rows for a project, or None if over limit."""
+        with self.connect() as db:
+            rows = db.execute(
+                'SELECT identity, kind FROM native_rows WHERE namespace=? AND project=? ORDER BY identity LIMIT ?',
+                (self.namespace, project, limit),
+            ).fetchall()
+        if len(rows) >= limit:
+            return None
+        return [(identity, kind) for identity, kind in rows]
+
+    def existing_identities(self, project, identities):
+        """Return {identity: current_kind} for identities still present in native_rows."""
+        items = list(dict.fromkeys(identities))
+        if not items:
+            return {}
+        present = {}
+        with self.connect() as db:
+            for offset in range(0, len(items), 500):
+                chunk = items[offset:offset + 500]
+                placeholders = ','.join('?' for _ in chunk)
+                rows = db.execute(
+                    f'SELECT identity, kind FROM native_rows WHERE namespace=? AND project=? AND identity IN ({placeholders})',
+                    (self.namespace, project, *chunk),
+                ).fetchall()
+                for ident, kind in rows:
+                    present[ident] = kind
+        return present
 
     @staticmethod
     def _workspace(project, raw):
