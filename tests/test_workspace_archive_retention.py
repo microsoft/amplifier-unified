@@ -8,6 +8,7 @@ import sqlite3
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from filelock import FileLock
 import pytest
@@ -172,7 +173,10 @@ async def test_storage_owner_runs_off_loop_and_unknown_removal_blocks(app, monke
     journal.execute('CREATE TABLE operation_requests(id TEXT,session_id TEXT,value TEXT)')
     journal.execute('INSERT INTO operation_requests VALUES(?,?,?)', ('old', 'root', json.dumps({
         'resourceId': row['id'], 'sessionId': 'root', 'action': 'workspace.environments.remove', 'state': 'outcome_unknown'})))
-    app.operations = SimpleNamespace(requests=SimpleNamespace(journal=SimpleNamespace(lock=threading.RLock(), db=journal)))
+    app.operations = SimpleNamespace(
+        requests=SimpleNamespace(journal=SimpleNamespace(lock=threading.RLock(), db=journal)),
+        expire_outputs=AsyncMock(return_value={'expired': 0, 'nextCursor': None}),
+    )
     original_check = owner.checked_file
     def metadata_only(*args, **kwargs):
         assert not kwargs.get('verify'), 'Unresolved removal must not read archive contents'
@@ -277,6 +281,8 @@ def test_malformed_retention_record_is_skipped_without_holding_later_work(tmp_pa
     saved(tmp_path, 'valid')
     assert set(choice(tmp_path)) == {'valid'}
     assert all(path.exists() for path in paths)
+    with pytest.raises(ValueError):
+        owner.candidate(tmp_path, row, SETTINGS, time.time())
 
 
 async def test_explicit_cleanup_while_disabled_does_not_expire_workspace_archives(app):
@@ -294,10 +300,13 @@ async def test_explicit_cleanup_while_disabled_does_not_expire_workspace_archive
     storage_cleanup.store(app, storage_cleanup.POLICY, {
         **SETTINGS, 'enabled': True, 'keepDays': 3650, 'maxUnusedBytes': 0,
     })
-    app.operations = SimpleNamespace(requests=SimpleNamespace(journal=SimpleNamespace(
-        lock=threading.RLock(),
-        db=sqlite3.connect(':memory:'),
-    )))
+    app.operations = SimpleNamespace(
+        requests=SimpleNamespace(journal=SimpleNamespace(
+            lock=threading.RLock(),
+            db=sqlite3.connect(':memory:'),
+        )),
+        expire_outputs=AsyncMock(return_value={'expired': 0, 'nextCursor': None}),
+    )
     app.operations.requests.journal.db.execute('CREATE TABLE operation_requests(id TEXT,session_id TEXT,value TEXT)')
     result_after = await storage_cleanup.run(app, 'explicit-after-reenable', automatic=False)
     assert any(effect.get('kind') == owner.KIND and effect.get('status') == 'completed' for effect in result_after.get('effects', []))

@@ -767,6 +767,7 @@ async def test_update_trigger_uses_global_cleanup_policy_and_guarded_owner(app,m
     app.db=sqlite3.connect(':memory:')
     app.db.execute('CREATE TABLE commands(id TEXT PRIMARY KEY,fingerprint TEXT,receipt TEXT)')
     app.lock=asyncio.Lock()
+    app.operations=SimpleNamespace(expire_outputs=AsyncMock(return_value={'expired':0,'nextCursor':None}))
     app.update_manager=SimpleNamespace(service=app,home=app.data_dir,directory=app.data_dir/'updates',
         wakeup=asyncio.Event(),lock=asyncio.Lock(),awaiting_restart=lambda:False)
     settings={**storage_cleanup.DEFAULTS,'enabled':policy_case!='disabled',

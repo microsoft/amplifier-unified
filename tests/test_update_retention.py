@@ -592,8 +592,31 @@ async def test_dormant_native_session_settings_protects_generation(tmp_path, mon
         return await retention._probe('references', {'home': str(mgr.home), 'workspaces': []}, timeout=timeout)
 
     monkeypatch.setattr(retention, 'inspect_references', actual)
-    assert (await retention.reclaim(manager, selected={old.name}))['removed'] == 0
+    res = await retention.reclaim(manager, selected={old.name})
+    assert 'referenceFailure' not in res
+    assert res['removed'] == 0
     assert old.exists()
+
+
+async def test_real_inspect_references_probe_populates_and_reuses_plan_cache(tmp_path, monkeypatch):
+    real_inspect = retention.inspect_references
+    manager, names, _ = manager_fixture(tmp_path, monkeypatch)
+    old = manager.directory / 'releases' / names[3]
+    plan = manager.home / 'sessions' / 'chat-cache' / 'configuration.json'
+    plan.parent.mkdir(parents=True)
+    plan.write_text(json.dumps({'bundle': 'work', 'note': 'clean'}))
+    monkeypatch.setenv('AMPLIFIER_HOME', str(tmp_path / 'shared'))
+    manager._reference_plan_cache = {}
+    try:
+        first = await real_inspect(manager, timeout=retention.INITIAL_REFERENCE_SECONDS)
+        assert first == []
+        assert str(plan) in manager._reference_plan_cache
+        # Reusing the populated cache through the real subprocess probe detects a newly edited plan.
+        plan.write_text(json.dumps({'bundle': 'work', 'pin': str(old) + '/module'}))
+        second = await real_inspect(manager, timeout=retention.INITIAL_REFERENCE_SECONDS)
+        assert str(old) in second
+    finally:
+        manager._reference_plan_cache = None
 
 
 async def test_initial_reference_inspection_uses_initial_budget_and_final_keeps_two_second_budget(tmp_path, monkeypatch):

@@ -1216,7 +1216,7 @@ async def test_publish_deliver_isolates_single_client_projection_error(app, monk
         app.unsubscribe(good_queue)
 
 
-async def test_delete_fails_closed_when_workspace_resources_ledger_unreadable_or_missing_schema(app, tmp_path):
+async def test_delete_fails_closed_when_workspace_resources_ledger_unreadable_or_missing_schema(app, tmp_path, monkeypatch):
     import hashlib
     from amplifier_web import managed_deletion as md
     row = await create(app, 'ledger-guard')
@@ -1228,17 +1228,53 @@ async def test_delete_fails_closed_when_workspace_resources_ledger_unreadable_or
     (owned_res / 'keep.txt').write_text('preserved')
     ledger = res_dir / 'reservations.sqlite3'
 
-    # Case 1: Existing ledger missing allocations table -> _idle refuses deletion and _cleanup_workspace_resources retains files.
+    # Case 1: Existing ledger missing allocations table -> _idle refuses deletion and _cleanup_workspace_resources fails closed.
     with sqlite3.connect(ledger) as db:
         db.execute('CREATE TABLE unrelated(x TEXT)')
     with pytest.raises(AppError, match='Workspace resource ledger could not be verified'):
         await command(app, 'web', 'session.delete', {'id': sid})
-    md._cleanup_workspace_resources(app.data_dir, {'ids': [sid]})
+    with pytest.raises(ValueError, match='Workspace resource ledger could not be verified'):
+        md._cleanup_workspace_resources(app.data_dir, {'ids': [sid]})
     assert (owned_res / 'keep.txt').is_file()
 
-    # Case 2: Corrupt/unreadable ledger -> _idle refuses deletion and _cleanup_workspace_resources retains files.
+    # Case 2: Corrupt/unreadable ledger -> _idle refuses deletion and _cleanup_workspace_resources fails closed.
     ledger.write_bytes(b'not-a-valid-sqlite-database')
     with pytest.raises(AppError, match='Workspace resource ledger could not be verified'):
         await command(app, 'web', 'session.delete', {'id': sid})
-    md._cleanup_workspace_resources(app.data_dir, {'ids': [sid]})
+    with pytest.raises(ValueError, match='Workspace resource ledger could not be verified'):
+        md._cleanup_workspace_resources(app.data_dir, {'ids': [sid]})
     assert (owned_res / 'keep.txt').is_file()
+
+    # Case 3: Ledger becomes corrupt AFTER confirmation (during purge & startup recovery) ->
+    # resource files survive and deletion remains confirmed (pending), never compacted to done.
+    ledger.unlink()
+    with sqlite3.connect(ledger) as db:
+        db.execute('CREATE TABLE allocations(id TEXT PRIMARY KEY, workspace TEXT, root TEXT, status TEXT, body TEXT)')
+    real_purge = md._purge
+
+    def corrupt_before_purge(home, plan):
+        ledger.write_bytes(b'corrupted-after-confirmation')
+        return real_purge(home, plan)
+
+    monkeypatch.setattr(md, '_purge', corrupt_before_purge)
+    result = await command(app, 'web', 'session.delete', {'id': sid})
+    assert result['result']['deleted'] is True and result['result']['cleanupPending'] is True
+    assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (sid,)).fetchone()[0] == 'confirmed'
+    # Staged resource directory must still exist (was not deleted by _purge).
+    token = app.db.execute('SELECT token FROM managed_deletions WHERE id=?', (sid,)).fetchone()[0]
+    staged_owned = owned_res.with_name('.unified-delete-' + token + '-' + owned_res.name)
+    assert (owned_res / 'keep.txt').is_file() or (staged_owned / 'keep.txt').is_file()
+
+    # Startup recovery with the ledger still corrupt preserves files and keeps phase='confirmed'.
+    monkeypatch.setattr(md, '_purge', real_purge)
+    md.recover(app.data_dir, app.db, app.state)
+    assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (sid,)).fetchone()[0] == 'confirmed'
+    assert (owned_res / 'keep.txt').is_file() or (staged_owned / 'keep.txt').is_file()
+
+    # Repairing the ledger allows startup recovery to complete cleanly and compact to done.
+    ledger.unlink()
+    with sqlite3.connect(ledger) as db:
+        db.execute('CREATE TABLE allocations(id TEXT PRIMARY KEY, workspace TEXT, root TEXT, status TEXT, body TEXT)')
+    md.recover(app.data_dir, app.db, app.state)
+    assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (sid,)).fetchone()[0] == 'done'
+    assert not owned_res.exists() and not staged_owned.exists()

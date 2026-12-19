@@ -180,46 +180,6 @@ def configuration_references(manager):
     return "\n".join(path.read_text() for path in configuration_paths(manager) if path.exists())
 
 
-def saved_configuration_references(manager):
-    from .host.components import declarations
-    from .runtime_environment_retention import stat_witness
-
-    sessions = Path(manager.home) / 'sessions'
-    if stat_witness(sessions) is None:
-        return
-    workspaces = workspace_paths(manager)
-    inspected = set()  # A later admission gets a fresh probe and resolves links again.
-    # Resume reads the saved plan. A same-bundle fork may inherit the last
-    # effective plan, including explicit module directories in an old release.
-    plans = (session / name for session in sessions.iterdir()
-             if stat_witness(session) is not None and session.is_dir()
-             for name in ('configuration.json', 'effective-configuration.json'))
-    for path in plans:
-        if stat_witness(path) is None:
-            continue
-        # Decode JSON escapes before comparing paths. An unreadable or partial
-        # plan must fail inspection before any storage can be detached.
-        plan = json.loads(path.read_text())
-        if not isinstance(plan, dict):
-            raise ValueError('Saved session configuration could not be verified')
-        pending = [plan]
-        while pending:
-            value = pending.pop()
-            if isinstance(value, list):
-                pending.extend(value)
-            elif isinstance(value, dict):
-                pending.extend(value.values())
-            elif isinstance(value, str):
-                yield value
-        # The loader follows local module sources through symlinks. Only
-        # declarations may cause filesystem lookups; other settings are data.
-        for row in declarations(plan):
-            source = row.get('source') if isinstance(row, dict) else None
-            if isinstance(source, str) and source not in inspected:
-                inspected.add(source)
-                yield from local_source_paths(source, workspaces)
-
-
 def _is_local_source(source):
     if source.startswith('file://'):
         return True
@@ -368,12 +328,10 @@ def storage_references(manager, plan_cache=None):
     found = set()
     for text in (process_references(home), configuration_references(manager)):
         _scan_text_for_roots(text, by_root, found)
-    if plan_cache is None:
-        for text in saved_configuration_references(manager):
-            _scan_text_for_roots(text, by_root, found)
-        return sorted(found)
     candidates_key = hashlib.sha256('\n'.join(sorted(str(p) for p in candidates)).encode()).hexdigest()
-    next_cache = _saved_plan_references(manager, by_root, found, plan_cache, candidates_key)
+    next_cache = _saved_plan_references(manager, by_root, found, plan_cache or {}, candidates_key)
+    if plan_cache is None:
+        return sorted(found)
     return {'references': sorted(found), 'planCache': next_cache}
 
 

@@ -381,6 +381,31 @@ def _scope(app, sid, *, allow_deleting=False):
     return row, marker, list(sessions_by_id.values()), ids
 
 
+def _verify_workspace_resources_ledger(home, ids):
+    """Return active test-environment roots for ids, failing closed if the ledger cannot be verified."""
+    id_list = sorted(set(ids))
+    if not id_list:
+        return set()
+    reservations = Path(home) / 'workspace-resources' / 'reservations.sqlite3'
+    if not reservations.exists():
+        return set()
+    from contextlib import closing
+    _safe(reservations)
+    marks = ','.join('?' * len(id_list))
+    try:
+        with closing(sqlite3.connect(reservations, timeout=5)) as rdb:
+            if 'allocations' not in _tables(rdb):
+                raise ValueError('Workspace resource ledger could not be verified. Existing files were preserved.')
+            return {
+                row[0] for row in rdb.execute(
+                    f"SELECT DISTINCT root FROM allocations WHERE root IN ({marks}) AND status != 'retired' AND json_extract(body, '$.kind') = 'test-environment'",
+                    id_list,
+                ).fetchall()
+            }
+    except sqlite3.Error:
+        raise ValueError('Workspace resource ledger could not be verified. Existing files were preserved.') from None
+
+
 def _idle(app, sessions, ids, *, ignore_deleting=False):
     from .execution_suspension import read, retained
     publishing = getattr(app, 'publishing', None)
@@ -426,24 +451,8 @@ def _idle(app, sessions, ids, *, ignore_deleting=False):
                 raise ValueError(BUSY)
     if (_owned(app.state.get('voice'), ids) and app.state['voice'].get('status') not in {'disconnected', 'error'}) or any(_owned(item, ids) for item in app.state.get('voice', {}).get('calls', [])):
         raise ValueError(BUSY)
-    reservations = app.data_dir / 'workspace-resources' / 'reservations.sqlite3'
-    if reservations.exists() and ids:
-        from contextlib import closing
-        _safe(reservations)
-        id_list = sorted(ids)
-        marks = ','.join('?' * len(id_list))
-        try:
-            with closing(sqlite3.connect(reservations, timeout=5)) as rdb:
-                if 'allocations' not in _tables(rdb):
-                    raise ValueError('Workspace resource ledger could not be verified. Existing files were preserved.')
-                active_env = rdb.execute(
-                    f"SELECT 1 FROM allocations WHERE root IN ({marks}) AND status != 'retired' AND json_extract(body, '$.kind') = 'test-environment' LIMIT 1",
-                    id_list,
-                ).fetchone()
-                if active_env is not None:
-                    raise ValueError('Stop or remove this chat\u2019s active test environment before deleting it.')
-        except sqlite3.Error:
-            raise ValueError('Workspace resource ledger could not be verified. Existing files were preserved.') from None
+    if _verify_workspace_resources_ledger(app.data_dir, ids):
+        raise ValueError('Stop or remove this chat\u2019s active test environment before deleting it.')
 
 
 def _owned_orphan_paths(home, ids):
@@ -1079,32 +1088,20 @@ def _cleanup_workspace_resources(home, plan):
     ids = sorted(set(plan.get('ids', ())))
     if not ids:
         return
-    res_dir = home / 'workspace-resources'
-    reservations = res_dir / 'reservations.sqlite3'
-    active_roots = set()
+    active_roots = _verify_workspace_resources_ledger(home, ids)
+    reservations = Path(home) / 'workspace-resources' / 'reservations.sqlite3'
     if reservations.exists():
+        from contextlib import closing
+        marks = ','.join('?' * len(ids))
         try:
-            from contextlib import closing
-            _safe(reservations)
-            marks = ','.join('?' * len(ids))
             with closing(sqlite3.connect(reservations, timeout=5)) as db:
-                if 'allocations' not in _tables(db):
-                    LOG.warning('Workspace-resources ledger missing allocations table; retaining owned dirs')
-                    return
-                active_roots = {
-                    row[0] for row in db.execute(
-                        f"SELECT DISTINCT root FROM allocations WHERE root IN ({marks}) AND status != 'retired' AND json_extract(body, '$.kind') = 'test-environment'",
-                        ids,
-                    ).fetchall()
-                }
                 db.execute(
                     f"DELETE FROM allocations WHERE root IN ({marks}) AND (status = 'retired' OR json_extract(body, '$.kind') != 'test-environment')",
                     ids,
                 )
                 db.commit()
-        except (OSError, ValueError, sqlite3.Error):
-            LOG.warning('Workspace-resources ledger unreadable; retaining owned dirs', exc_info=True)
-            return
+        except sqlite3.Error:
+            raise ValueError('Workspace resource ledger could not be verified. Existing files were preserved.') from None
     # Remove owned resource/report dirs only for sessions without live allocations.
     for identity in ids:
         if identity in active_roots:
@@ -1332,7 +1329,10 @@ def _stage(plan, *, db=None):
 
 
 def _purge(home, plan):
-    with sqlite3.connect(Path(home) / 'app.sqlite3') as db:
+    home = Path(home)
+    if _verify_workspace_resources_ledger(home, plan.get('ids', ())):
+        raise ValueError('Stop or remove this chat\u2019s active test environment before deleting it.')
+    with sqlite3.connect(home / 'app.sqlite3') as db:
         db.execute('BEGIN IMMEDIATE')
         _stage(plan, db=db)  # recovery rechecks hashes before staging original paths
     for item in plan['paths']:
@@ -1350,7 +1350,7 @@ def _purge(home, plan):
             shutil.rmtree(target)
         else:
             target.unlink()
-    _cleanup_aux(Path(home), plan)
+    _cleanup_aux(home, plan)
 
 
 def recover(home, db, state):
@@ -1825,13 +1825,15 @@ async def dispatch(app, action, args, origin, include_state, history=None):
             # Confirmed deletion stays durable even if staging is interrupted.
             staging_error = None
             try:
+                if _verify_workspace_resources_ledger(app.data_dir, value.get('ids', ())):
+                    raise ValueError('Stop or remove this chat\u2019s active test environment before deleting it.')
                 await _reconcile_resources(app)
                 app.db.execute('BEGIN IMMEDIATE')
                 try:
                     _stage(value, db=app.db)
                 finally:
                     app.db.rollback()
-            except (OSError, ValueError) as exc:
+            except (OSError, ValueError, sqlite3.Error) as exc:
                 staging_error = str(exc)
             app._publish_changes()
 
