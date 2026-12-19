@@ -395,7 +395,7 @@ def _append_rollup(prefix, calls):
 def ingest(session,event):
     tree=ensure_turn(session,None)
     identity=event.get('id')
-    if not identity:return
+    if not identity:return False
     allowed={'id','revision','producerId','budgetRevision','admittedAt','parentId','turnId','admissionInputId','generationId','runtimeOwnerId','purpose','sessionId','rootSessionId','kind','phase','label','toolCallId','provider','model','routing','runId','parentProvider','startedAt','endedAt','usage','summary','input','output','error','lifecycle','failure','liveObservation'}
     safe={k:v for k,v in event.items() if k in allowed}
     if safe.get('kind') == 'llm' and 'modelOutcome' in event:
@@ -418,10 +418,11 @@ def ingest(session,event):
         for key in ('input','output','error'):safe.pop(key,None)
     node=execution_record(session, 'nodes', {'id': identity})
     prior_topology = tuple(node.get(key) for key in ('kind', 'parentId', 'turnId')) if node else None
+    created = node is None
     if node:
-        if safe.get('revision', 0) < node.get('revision', 0): return
-        if node.get('phase') == 'outcome_unknown' and safe.get('phase') in LIVE_PHASES and safe.get('revision', 0) <= node.get('revision', 0): return
-        if node.get('kind') == 'llm' and node.get('endedAt') and not safe.get('endedAt') and safe.get('revision', 0) <= node.get('revision', 0): return
+        if safe.get('revision', 0) < node.get('revision', 0): return False
+        if node.get('phase') == 'outcome_unknown' and safe.get('phase') in LIVE_PHASES and safe.get('revision', 0) <= node.get('revision', 0): return False
+        if node.get('kind') == 'llm' and node.get('endedAt') and not safe.get('endedAt') and safe.get('revision', 0) <= node.get('revision', 0): return False
         if safe.get('kind') == 'worker' and safe.get('runId') and safe['runId'] != node.get('runId'):
             for field in ('provider', 'model', 'parentProvider', 'routing'):
                 node.pop(field, None)
@@ -461,13 +462,14 @@ def ingest(session,event):
         if (prior_topology == topology and node.get('aggregateUsage') is not None
                 and (owner is None or owner.reference.get('unassignedNodes') is False)
                 and all(row.get('turnId') for row in tree['nodes'])):
-            return
+            return 'created' if created else 'updated'
         if (owner is None and prior_topology is None and node.get('turnId')
                 and all(row.get('turnId') and row.get('parentId') != identity
                         for row in tree['nodes'])):
             node['aggregateUsage'] = rollup([])
-            return
+            return 'created' if created else 'updated'
     refresh_session_usage(session)
+    return 'created' if created else 'updated'
 
 
 def refresh_usage(tree):

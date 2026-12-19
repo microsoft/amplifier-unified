@@ -4051,19 +4051,52 @@ def test_context_degradation_clears_when_same_turn_dispatches_clean_foreground_c
         'generationId': 'gen-1',
     }
 
-    # 1. Degraded foreground dispatch sets contextDegradation.
-    svc._ingest_runtime_execution(session, {**base_payload, 'id': 'call-1', 'incompleteHistoryDispatched': True})
+    # 0. Earlier clean call A runs and completes before degraded call B.
+    svc._ingest_runtime_execution(session, {**base_payload, 'id': 'call-a', 'revision': 1, 'startedAt': 100.0})
+    svc._ingest_runtime_execution(
+        session, {**base_payload, 'id': 'call-a', 'phase': 'completed', 'endedAt': 101.0, 'revision': 2, 'startedAt': 100.0}
+    )
+
+    # 1. Degraded foreground dispatch B sets contextDegradation.
+    svc._ingest_runtime_execution(
+        session, {**base_payload, 'id': 'call-b', 'revision': 1, 'startedAt': 102.0, 'incompleteHistoryDispatched': True}
+    )
     assert session.get('contextDegradation') == {'turnId': 'turn-1'}
 
-    # 2. Purpose, background, and child calls must NOT clear contextDegradation.
-    svc._ingest_runtime_execution(session, {**base_payload, 'id': 'call-bg', 'lifecycle': 'background'})
+    # 2. Stale/replayed/streaming-usage/out-of-order observations must NOT clear contextDegradation.
+    # 2a. Late replay of already-ended clean call A (stale revision 1 and equal revision 2).
+    svc._ingest_runtime_execution(session, {**base_payload, 'id': 'call-a', 'revision': 1, 'startedAt': 100.0})
     assert session.get('contextDegradation') == {'turnId': 'turn-1'}
-    svc._ingest_runtime_execution(session, {**base_payload, 'id': 'call-comp', 'purpose': 'context-compaction'})
+    svc._ingest_runtime_execution(session, {**base_payload, 'id': 'call-a', 'revision': 2, 'startedAt': 100.0})
     assert session.get('contextDegradation') == {'turnId': 'turn-1'}
-    svc._ingest_runtime_execution(session, {**base_payload, 'id': 'call-child', 'sessionId': 'child-1'})
+    # 2b. Mid-stream usage update on the same degraded call B (no incompleteHistoryDispatched flag).
+    svc._ingest_runtime_execution(
+        session, {**base_payload, 'id': 'call-b', 'revision': 2, 'startedAt': 102.0, 'usage': {'inputTokens': 500}}
+    )
+    assert session.get('contextDegradation') == {'turnId': 'turn-1'}
+    # 2c. Delayed first sighting of an older clean call with startedAt < degraded call B.
+    svc._ingest_runtime_execution(session, {**base_payload, 'id': 'call-older', 'revision': 1, 'startedAt': 99.0})
     assert session.get('contextDegradation') == {'turnId': 'turn-1'}
 
-    # 3. Clean foreground root dispatch on the same active turn clears contextDegradation.
-    svc._ingest_runtime_execution(session, {**base_payload, 'id': 'call-2'})
+    # 3. Purpose, background, child, other-turn, stale-owner, stale-generation, and stopping calls must NOT clear it.
+    svc._ingest_runtime_execution(session, {**base_payload, 'id': 'call-bg', 'lifecycle': 'background', 'startedAt': 103.0})
+    assert session.get('contextDegradation') == {'turnId': 'turn-1'}
+    svc._ingest_runtime_execution(session, {**base_payload, 'id': 'call-comp', 'purpose': 'context-compaction', 'startedAt': 103.0})
+    assert session.get('contextDegradation') == {'turnId': 'turn-1'}
+    svc._ingest_runtime_execution(session, {**base_payload, 'id': 'call-child', 'sessionId': 'child-1', 'startedAt': 103.0})
+    assert session.get('contextDegradation') == {'turnId': 'turn-1'}
+    svc._ingest_runtime_execution(session, {**base_payload, 'id': 'call-other-turn', 'admissionInputId': 'turn-2', 'startedAt': 103.0})
+    assert session.get('contextDegradation') == {'turnId': 'turn-1'}
+    svc._ingest_runtime_execution(session, {**base_payload, 'id': 'call-stale-owner', 'runtimeOwnerId': 'owner-old', 'startedAt': 103.0})
+    assert session.get('contextDegradation') == {'turnId': 'turn-1'}
+    svc._ingest_runtime_execution(session, {**base_payload, 'id': 'call-stale-gen', 'generationId': 'gen-old', 'startedAt': 103.0})
+    assert session.get('contextDegradation') == {'turnId': 'turn-1'}
+    session['status'] = 'stopping'
+    svc._ingest_runtime_execution(session, {**base_payload, 'id': 'call-while-stopping', 'startedAt': 103.0})
+    assert session.get('contextDegradation') == {'turnId': 'turn-1'}
+    session['status'] = 'working'
+
+    # 4. Brand-new clean foreground root dispatch C on the same active turn clears contextDegradation.
+    svc._ingest_runtime_execution(session, {**base_payload, 'id': 'call-c', 'revision': 1, 'startedAt': 104.0})
     assert 'contextDegradation' not in session
 
