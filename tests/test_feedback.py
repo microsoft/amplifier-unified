@@ -1,7 +1,10 @@
 """No live GitHub calls: verify the shared API, privacy and lost-response boundary."""
 import asyncio
 import json
-from unittest.mock import AsyncMock
+import sys
+import time
+from threading import Event
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -9,6 +12,8 @@ import pytest
 from amplifier_web import feedback
 from amplifier_web.service import AppError, AppService
 from amplifier_web.updates import UpdateManager
+
+REAL_GITHUB_READINESS = feedback.github_readiness
 
 
 def payload(**values):
@@ -218,10 +223,89 @@ async def test_readiness_is_bounded_quiet_and_closed_vocabulary(monkeypatch, exi
     assert result["reason"] == reason and result["available"] is (exit_code == 0)
     assert result["repository"] == feedback.REPOSITORY and result["checkedAt"] > 0
     assert result["newIssueBaseUrl"] == feedback.ISSUES_URL + "/new"
-    assert spawn.call_args.args == ("/fixture/gh", "auth", "status", "--hostname", "github.com", "--active")
+    assert spawn.call_args.args == ("/fixture/gh", "auth", "token", "--hostname", "github.com")
     options = spawn.call_args.kwargs
     assert all(options[name] == asyncio.subprocess.DEVNULL for name in ("stdin", "stdout", "stderr"))
     assert options["env"]["GH_PROMPT_DISABLED"] == "1"
+    assert options["creationflags"] == getattr(feedback.subprocess, "CREATE_NO_WINDOW", 0)
+
+
+async def test_readiness_runs_older_gh_local_token_command_without_capturing_token(tmp_path, monkeypatch, capfd):
+    script = tmp_path / "gh.py"
+    script.write_text(
+        "import sys\n"
+        "if sys.argv[1:] != ['auth', 'token', '--hostname', 'github.com']:\n"
+        "    sys.stderr.write('unknown flag or command')\n"
+        "    sys.exit(1)\n"
+        "print('PRIVATE-FAKE-TOKEN-MUST-NOT-BE-CAPTURED')\n", encoding="utf-8")
+    original_spawn = asyncio.create_subprocess_exec
+
+    async def spawn(*args, **kwargs):
+        return await original_spawn(sys.executable, *args, **kwargs)
+
+    monkeypatch.setattr(feedback.shutil, "which", lambda _: str(script))
+    monkeypatch.setattr(feedback.asyncio, "create_subprocess_exec", spawn)
+    result = await feedback.github_readiness()
+    assert result["reason"] == "ready"
+    assert "PRIVATE-FAKE-TOKEN" not in json.dumps(result)
+    output = capfd.readouterr()
+    assert "PRIVATE-FAKE-TOKEN" not in output.out + output.err
+
+
+async def test_readiness_deadline_includes_lookup_without_blocking_event_loop(monkeypatch):
+    entered, release = Event(), Event()
+    spawn = AsyncMock(side_effect=AssertionError("Never spawn after lookup deadline"))
+
+    def lookup(_):
+        entered.set()
+        release.wait(2)
+        return "/fixture/gh"
+
+    monkeypatch.setattr(feedback.shutil, "which", lookup)
+    monkeypatch.setattr(feedback.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(feedback, "READINESS_TIMEOUT", .05)
+    started = time.monotonic()
+    task = asyncio.create_task(feedback.github_readiness())
+    try:
+        async with asyncio.timeout(1):
+            while not entered.is_set():
+                await asyncio.sleep(.001)
+        result = await asyncio.wait_for(task, .5)
+        assert result["reason"] == "gh-error"
+        assert time.monotonic() - started < .5
+        assert not release.is_set()
+    finally:
+        release.set()
+        await task
+    spawn.assert_not_awaited()
+
+
+async def test_readiness_deadline_includes_process_creation(monkeypatch):
+    async def spawn(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(feedback.shutil, "which", lambda _: "/fixture/gh")
+    monkeypatch.setattr(feedback.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(feedback, "READINESS_TIMEOUT", .05)
+    result = await asyncio.wait_for(feedback.github_readiness(), .5)
+    assert result["reason"] == "gh-error"
+
+
+async def test_readiness_reaping_stays_within_overall_deadline(monkeypatch):
+    child = type("Child", (), {})()
+    child.returncode = None
+    async def wait():
+        await asyncio.Event().wait()
+
+    child.wait = AsyncMock(side_effect=wait)
+    child.kill = Mock()
+    monkeypatch.setattr(feedback.shutil, "which", lambda _: "/fixture/gh")
+    monkeypatch.setattr(feedback.asyncio, "create_subprocess_exec", AsyncMock(return_value=child))
+    monkeypatch.setattr(feedback, "READINESS_TIMEOUT", .05)
+    result = await asyncio.wait_for(feedback.github_readiness(), .5)
+    assert result["reason"] == "gh-error"
+    child.kill.assert_called_once()
+    assert child.wait.await_count == 2
 
 
 @pytest.mark.parametrize("failure", [FileNotFoundError, PermissionError])
@@ -316,6 +400,25 @@ def test_browser_handoff_redacts_known_secrets_credentials_paths_and_private_url
         "/home/private", "user@example.com"))
 
 
+@pytest.mark.parametrize("field", ["title", "body"])
+@pytest.mark.parametrize("sensitive", ["Account 123456789012", "\ud800"], ids=["identifying-number", "lone-surrogate"])
+async def test_sensitive_or_invalid_unicode_reports_keep_original_locally_but_omit_both_url_fields(tmp_path, field, sensitive):
+    app = AppService(tmp_path, workspace=tmp_path)
+    try:
+        args = {"title": "Ordinary title", "body": "Ordinary body", "category": "bug", field: sensitive}
+        result = (await app.dispatch("feedback.report", args))["result"]
+        handoff = result["browserHandoff"]
+        assert sensitive in result["content"]
+        assert not handoff["fullBodyIncluded"] and handoff["requiresClipboardPaste"]
+        query = parse_qs(urlsplit(handoff["url"]).query, keep_blank_values=True)
+        assert query["title"] == [""]
+        assert query["body"] == [feedback.PASTE_NOTE]
+        assert "123456789012" not in handoff["url"]
+        assert handoff["url"].encode("utf-8")
+    finally:
+        await app.close()
+
+
 async def test_readiness_is_lazy_and_waits_without_holding_service_lock(tmp_path, monkeypatch):
     entered, release = asyncio.Event(), asyncio.Event()
     async def observe():
@@ -364,7 +467,7 @@ async def test_preview_agent_and_ui_share_browser_contract_without_publishing_dr
         await app.close()
 
 
-@pytest.mark.parametrize("reason", ["gh-missing", "gh-unauthenticated", "gh-error"])
+@pytest.mark.parametrize("reason", ["gh-missing", "gh-unauthenticated"])
 async def test_preflight_failure_preserves_private_report_and_draft_with_browser_fallback(tmp_path, monkeypatch, reason):
     create = AsyncMock(side_effect=AssertionError("No write after failed preflight"))
     monkeypatch.setattr(feedback, "create_issue", create)
@@ -409,6 +512,8 @@ async def test_preflight_failure_preserves_private_report_and_draft_with_browser
 async def test_failed_short_report_handoff_and_success_delivery_receipt(tmp_path, github):
     app = AppService(tmp_path, workspace=tmp_path)
     try:
+        app.clients.attach("author")
+        app.clients.current.set("author")
         app.feedback.accept(payload())
         await asyncio.gather(app.feedback.send(payload()["requestId"]), app.feedback.send(payload()["requestId"]))
         github.assert_awaited_once()
@@ -442,6 +547,10 @@ async def test_unknown_delivery_keeps_report_but_does_not_authorize_browser_rese
         assert feedback.UNKNOWN in result["browserHandoff"]["disclosure"]
         assert payload()["body"] in result["report"]["content"]
         assert "PRIVATE failure" not in json.dumps(result)
+        assert not result["browserHandoff"]["fullBodyIncluded"]
+        assert result["browserHandoff"]["requiresClipboardPaste"]
+        assert result["browserHandoff"]["url"] == feedback.ISSUES_URL
+        assert result["report"]["browserHandoff"] == result["browserHandoff"]
         await app.dispatch("session.create", {})
         with pytest.raises(AppError, match="unavailable"):
             await app.app_bridge("dispatch", {"action": "feedback.submission",
@@ -450,6 +559,108 @@ async def test_unknown_delivery_keeps_report_but_does_not_authorize_browser_rese
             await app.dispatch("feedback.submission", {"requestId": payload()["requestId"]})
     finally:
         await app.close()
+
+
+@pytest.mark.parametrize("timeout", [False, True], ids=["probe-error", "probe-timeout"])
+async def test_indeterminate_preflight_does_not_block_actual_submission(tmp_path, monkeypatch, github, timeout):
+    if timeout:
+        # Run the actual bounded readiness implementation through a timed-out
+        # executable lookup, rather than returning a fabricated timeout receipt.
+        release = Event()
+
+        def lookup(_):
+            release.wait(1)
+            return "/fixture/gh"
+
+        monkeypatch.setattr(feedback.shutil, "which", lookup)
+        monkeypatch.setattr(feedback, "github_readiness", REAL_GITHUB_READINESS)
+        monkeypatch.setattr(feedback, "READINESS_TIMEOUT", .02)
+    else:
+        monkeypatch.setattr(feedback, "github_readiness", AsyncMock(return_value={
+            "available": False, "reason": "gh-error", "message": "Check unavailable."}))
+    app = AppService(tmp_path, workspace=tmp_path)
+    try:
+        await app.dispatch("feedback.submit", payload())
+        await settle(app)
+        github.assert_awaited_once()
+        assert app.state["feedback"]["requests"][0]["status"] == "submitted"
+    finally:
+        if timeout:
+            release.set()
+        await app.close()
+
+
+async def test_unexpected_preflight_exception_settles_failed_and_preserves_report(tmp_path, github, monkeypatch):
+    monkeypatch.setattr(feedback, "github_readiness", AsyncMock(side_effect=ValueError("PRIVATE preflight failure")))
+    app = AppService(tmp_path, workspace=tmp_path)
+    try:
+        app.clients.attach("author")
+        with app.clients.bind("author"):
+            await app.dispatch("feedback.submit", payload())
+            await settle(app)
+            result = (await app.dispatch("feedback.submission", {"requestId": payload()["requestId"]}))["result"]
+            assert result["status"] == "failed" and "Nothing was sent" in result["message"]
+            assert payload()["body"] in result["report"]["content"]
+            assert result["browserHandoff"]["canSubmit"]
+            assert not UpdateManager(app).busy()
+            assert "PRIVATE preflight failure" not in json.dumps(result)
+        github.assert_not_awaited()
+    finally:
+        await app.close()
+
+
+@pytest.mark.parametrize("owner", [None, {}, {"clientId": None}, {"clientId": ""}, {"sessionId": None}, {"sessionId": ""}])
+async def test_headerless_callers_have_no_shared_private_submission_owner(tmp_path, owner):
+    app = AppService(tmp_path, workspace=tmp_path)
+    try:
+        app.feedback.accept(payload())
+        await app.feedback.update(payload()["requestId"], status="failed")
+        args = json.loads(app.db.execute("SELECT payload FROM feedback_requests").fetchone()[0])
+        args["_feedbackOwner"] = owner
+        app.db.execute("UPDATE feedback_requests SET payload=?", (json.dumps(args),))
+        for _ in range(2):
+            with pytest.raises(AppError) as error:
+                await app.dispatch("feedback.submission", {"requestId": payload()["requestId"]})
+            assert error.value.status == 404
+    finally:
+        await app.close()
+
+
+@pytest.mark.parametrize("status", ["queued", "sending", "failed", "unknown"])
+async def test_resumed_client_transfers_private_submission_custody_durably(tmp_path, status):
+    request = payload(body="Preserved private report")
+    app = AppService(tmp_path, workspace=tmp_path)
+    try:
+        app.clients.attach("author")
+        with app.clients.bind("author"):
+            app.state["view"]["feedbackDraft"] = {"body": request["body"], "pending": request}
+            app.feedback.accept(request)
+            await app.feedback.update(request["requestId"], status=status)
+        app.clients.attach("unrelated")
+        app.clients.attach("resumed", resume="author")
+        with app.clients.bind("resumed"):
+            assert app.state["view"]["feedbackDraft"]["body"] == request["body"]
+            result = (await app.dispatch("feedback.submission", {"requestId": request["requestId"]}))["result"]
+            assert result["status"] == status
+            if status in {"failed", "unknown"}:
+                assert request["body"] in result["report"]["content"]
+        for client in ("author", "unrelated"):
+            with app.clients.bind(client), pytest.raises(AppError) as error:
+                await app.dispatch("feedback.submission", {"requestId": request["requestId"]})
+            assert error.value.status == 404
+        app._save()
+    finally:
+        await app.close()
+    reopened = AppService(tmp_path, workspace=tmp_path)
+    try:
+        with reopened.clients.bind("resumed"):
+            result = (await reopened.dispatch("feedback.submission", {"requestId": request["requestId"]}))["result"]
+            assert request["body"] in result["report"]["content"]
+        with reopened.clients.bind("unrelated"), pytest.raises(AppError) as error:
+            await reopened.dispatch("feedback.submission", {"requestId": request["requestId"]})
+        assert error.value.status == 404
+    finally:
+        await reopened.close()
 
 
 async def test_readiness_and_preview_use_same_http_and_agent_actions(authenticated_client, tmp_path, monkeypatch):
@@ -482,6 +693,27 @@ async def test_readiness_and_preview_use_same_http_and_agent_actions(authenticat
     failed = (await response.json())["result"]
     assert failed["status"] == "failed" and failed["browserHandoff"]["fullBodyIncluded"]
     assert payload()["body"] in failed["report"]["content"]
+    response = await client.post("/api/clients/attach", json={
+        "clientId": "browser-resumed", "resumeClientId": "browser-owner", "includeState": False})
+    assert response.status == 200
+    assert (await response.json())["resumedClientId"] == "browser-owner"
+    response = await client.post("/api/actions", headers={"X-Amplifier-Client": "browser-resumed"}, json={
+        "action": "feedback.submission", "args": {"requestId": payload()["requestId"]}})
+    assert response.status == 200
+    assert payload()["body"] in (await response.json())["result"]["report"]["content"]
+    for headers in ({}, {"X-Amplifier-Client": "browser-owner"}):
+        response = await client.post("/api/actions", headers=headers, json={
+            "action": "feedback.submission", "args": {"requestId": payload()["requestId"]}})
+        assert response.status == 404
+    # Headerless submit remains compatible, but cannot mint a shared owner.
+    anonymous = payload(requestId="headerless-feedback")
+    response = await client.post("/api/actions", json={"action": "feedback.submit", "args": anonymous})
+    assert response.status == 200
+    await settle(app)
+    for _ in range(2):
+        response = await client.post("/api/actions", json={
+            "action": "feedback.submission", "args": {"requestId": anonymous["requestId"]}})
+        assert response.status == 404
     await app.dispatch("session.create", {})
     agent = await app.app_bridge("dispatch", {"action": "feedback.readiness", "args": {}}, app._session()["id"])
     assert agent["result"]["reason"] == "gh-missing"

@@ -37,12 +37,18 @@ async def test_reconcile_binds_unique_owner_marker_without_writes_and_survives_r
     args = {'feedbackId': FEEDBACK_ID, 'requestId': 'reconcile-unique'}
     try:
         await unknown(app)
+        api.issue['created_at'] = '2026-09-20T00:00:00Z'
+        assert app.state['feedback']['requests'][0]['browserHandoff']['canSubmit'] is False
         await app.dispatch('session.create', {})
         await app.app_bridge('dispatch', {'action': 'feedback.reconcile', 'args': args}, app._session()['id'])
         await settle(app)
         receipt = app.state['feedback']['followups'][0]
         assert receipt['outcome'] == 'found' and receipt['url'] == URL
-        assert app.state['feedback']['requests'][0]['status'] == 'submitted'
+        original = app.state['feedback']['requests'][0]
+        assert original['status'] == 'submitted'
+        assert original['number'] == 42 and original['repository'] == feedback.REPOSITORY
+        assert original['url'] == URL and original['submittedAt'] == 1789862400
+        assert 'browserHandoff' not in original and 'report' not in original
         assert all(call.args[1] is None for call in api.call_args_list)
         before = api.call_count
         await app.dispatch('feedback.reconcile', args)
@@ -53,6 +59,10 @@ async def test_reconcile_binds_unique_owner_marker_without_writes_and_survives_r
     app = AppService(tmp_path, workspace=tmp_path)
     try:
         assert app.feedback.followups.target(FEEDBACK_ID)[0] == URL
+        original = app.state['feedback']['requests'][0]
+        assert 'browserHandoff' not in original
+        assert original['number'] == 42 and original['repository'] == feedback.REPOSITORY
+        assert original['submittedAt'] == 1789862400
         await app.dispatch('feedback.get', {'feedbackId': FEEDBACK_ID, 'requestId': 'read-reconciled'})
         await settle(app)
         assert app.state['feedback']['report']['revision'] == revision(api.issue)

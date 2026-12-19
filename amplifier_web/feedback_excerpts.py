@@ -11,6 +11,7 @@ import re
 import time
 
 MAX_BYTES = 64_000
+REVIEW_WARNING = 'Review every line. Detection is incomplete; names, private business information and other sensitive text may remain.'
 
 
 def definitions(schema, string):
@@ -50,7 +51,7 @@ def redact(text, paths=()):
     replace(r'(?<![\w:/])(?:[A-Za-z]:\\|\\\\|/)[^\s\"\'<>`)]+', 'PATH')
     replace(r'(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b', 'EMAIL')
     replace(r'https?://[^\s<>\"`)]+', 'URL')
-    warnings = ['Review every line. Detection is incomplete; names, private business information and other sensitive text may remain.']
+    warnings = [REVIEW_WARNING]
     if re.search(r'\b(?:\d[ -]?){9,16}\b', text):
         warnings.append('Possible phone, account or other identifying number remains; remove it unless essential.')
     return text, [{'kind': key, 'count': value} for key, value in counts.items()], warnings

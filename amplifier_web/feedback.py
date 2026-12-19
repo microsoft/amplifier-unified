@@ -45,7 +45,7 @@ PASTE_NOTE = (
 
 def build_browser_issue_url(title, body, *, labels=(), repo=REPOSITORY, requires_clipboard_paste=False):
     """Only explicit text, never diagnostics/files; never silently shorten a report."""
-    from .feedback_excerpts import redact
+    from .feedback_excerpts import REVIEW_WARNING, redact
 
     if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", repo)
             or len(title) > 200):
@@ -53,16 +53,24 @@ def build_browser_issue_url(title, body, *, labels=(), repo=REPOSITORY, requires
     if (not isinstance(labels, (list, tuple)) or len(labels) > 8
             or any(not isinstance(label, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._:/-]{0,49}", label) for label in labels)):
         raise ValueError("Choose valid GitHub labels.")
-    clean_title, title_redactions, _ = redact(title)
-    clean_body, body_redactions, _ = redact(body)
-    params = {"title": clean_title, "body": clean_body}
+    clean_title, title_redactions, title_warnings = redact(title)
+    clean_body, body_redactions, body_warnings = redact(body)
+    redacted = bool(title_redactions or body_redactions)
+    sensitive = redacted or any(warning != REVIEW_WARNING for warning in (*title_warnings, *body_warnings))
+    try:
+        title.encode("utf-8")
+        body.encode("utf-8")
+    except UnicodeEncodeError:
+        sensitive = True
+    # A warning about text that remains is as important as a replacement.
+    # Never include either original field in the URL when either is sensitive.
+    params = {"title": "" if sensitive else clean_title, "body": PASTE_NOTE if sensitive else clean_body}
     if labels:
         params["labels"] = ",".join(labels)
     base = "https://github.com/" + repo + "/issues/new"
     url = base + "?" + urlencode(params)
     oversized = len(url) > BROWSER_URL_LIMIT
-    redacted = bool(title_redactions or body_redactions)
-    paste = oversized or redacted or requires_clipboard_paste
+    paste = oversized or sensitive or requires_clipboard_paste
     if paste:
         params["body"] = PASTE_NOTE
         url = base + "?" + urlencode(params)
@@ -75,20 +83,29 @@ async def github_readiness():
     """Lazy, bounded CLI sign-in observation. Never retain auth output or tokens."""
     child = None
     reason = "gh-error"
-    try:
-        executable = shutil.which("gh")
+    deadline = asyncio.get_running_loop().time() + READINESS_TIMEOUT
+
+    async def probe():
+        nonlocal child
+        executable = await asyncio.to_thread(shutil.which, "gh")
         if not executable:
-            reason = "gh-missing"
-        else:
-            child = await asyncio.create_subprocess_exec(
-                executable, "auth", "status", "--hostname", "github.com", "--active",
-                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-                env={**os.environ, "GH_PROMPT_DISABLED": "1", "GH_PAGER": "cat"},
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            code = await asyncio.wait_for(child.wait(), READINESS_TIMEOUT)
-            reason = "ready" if code == 0 else "gh-unauthenticated" if code == 1 else "gh-error"
+            return "gh-missing"
+        # Unlike auth status, auth token is local and works on older gh releases.
+        # DEVNULL ensures the credential is never read into the host.
+        child = await asyncio.create_subprocess_exec(
+            executable, "auth", "token", "--hostname", "github.com",
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            env={**os.environ, "GH_PROMPT_DISABLED": "1", "GH_PAGER": "cat"},
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        code = await child.wait()
+        return "ready" if code == 0 else "gh-unauthenticated" if code == 1 else "gh-error"
+
+    try:
+        # Reserve part of the same overall budget for kill/reap, rather than
+        # allowing lookup, creation or cleanup to add an unbounded extra wait.
+        reason = await asyncio.wait_for(probe(), READINESS_TIMEOUT * .8)
     except FileNotFoundError:
         reason = "gh-missing"
     except (OSError, TimeoutError):
@@ -97,14 +114,17 @@ async def github_readiness():
         if child is not None and child.returncode is None:
             try:
                 child.kill()
-            except ProcessLookupError:
+            except OSError:
                 pass
-            await child.wait()
+            try:
+                await asyncio.wait_for(child.wait(), max(0, deadline - asyncio.get_running_loop().time()))
+            except (OSError, TimeoutError):
+                reason = "gh-error"
     messages = {
         "ready": "Direct GitHub submission is available. Repository access is checked when sending.",
         "gh-missing": "Direct submission is unavailable on this computer. Use GitHub in your browser, or copy or save the report.",
         "gh-unauthenticated": "Direct submission needs GitHub sign-in on this computer. You can use your browser's GitHub sign-in instead.",
-        "gh-error": "Direct submission could not be checked. Use GitHub in your browser, or copy or save the report.",
+        "gh-error": "Direct submission could not be checked. You can still try sending, use GitHub in your browser, or copy or save the report.",
     }
     return {"available": reason == "ready", "reason": reason, "message": messages[reason],
             "checkedAt": time.time(), "repository": REPOSITORY, "newIssueBaseUrl": ISSUES_URL + "/new",
@@ -432,9 +452,8 @@ class Feedback:
         from .errors import AppError
         row = self.service.db.execute("SELECT payload,receipt FROM feedback_requests WHERE id=?", (identity,)).fetchone()
         args, receipt = map(json.loads, row) if row else ({}, {})
-        owner = {'sessionId': caller} if origin in {'agent', 'system'} and caller else {
-            'clientId': self.service.clients.current.get()}
-        if not row or args.get('_feedbackOwner') != owner:
+        owner = self.submission_owner(origin, caller)
+        if not row or not owner or args.get('_feedbackOwner') != owner:
             raise AppError('This feedback report is unavailable to this client or conversation.', 404)
         if receipt['status'] in {'failed', 'unknown'}:
             report = self._report(args, args.get('_diagnostics'))
@@ -442,9 +461,26 @@ class Feedback:
             handoff = report['browserHandoff']
             handoff['canSubmit'] = receipt['status'] == 'failed'
             if not handoff['canSubmit']:
+                # An uncertain delivery can only link to verification, not a
+                # prefilled second issue (even if a client ignores canSubmit).
+                handoff.update(build_browser_issue_url("", "", requires_clipboard_paste=True))
+                handoff['url'] = ISSUES_URL
                 handoff['disclosure'] = UNKNOWN + ' ' + handoff['disclosure']
             receipt.update(report=report, browserHandoff=handoff)
         return receipt
+
+    def submission_owner(self, origin, caller):
+        if origin in {'agent', 'system'} and isinstance(caller, str) and caller.strip():
+            return {'sessionId': caller}
+        client = self.service.clients.current.get()
+        return {'clientId': client} if isinstance(client, str) and client.strip() else None
+
+    def capture_on_attach(self, previous, identity):
+        """Transfer receipt custody with the existing private draft resume."""
+        self.service.db.execute(
+            "UPDATE feedback_requests SET payload=json_set(payload,'$._feedbackOwner',json_object('clientId',?)) "
+            "WHERE json_extract(payload,'$._feedbackOwner.clientId')=? "
+            "AND json_extract(payload,'$._feedbackOwner.sessionId') IS NULL", (identity, previous))
 
     def accept(self, args, origin=None, caller=None):
         """Called under service.lock, committed with the shared action receipt."""
@@ -465,8 +501,7 @@ class Feedback:
         if active >= 8:
             raise AppError("Feedback is still sending. Wait for a submission to finish before sending more.", 409)
         authority = feedback_context.capture(self.service, origin, caller)
-        args['_feedbackOwner'] = {'sessionId': caller} if origin in {'agent', 'system'} and caller else {
-            'clientId': self.service.clients.current.get()}
+        args['_feedbackOwner'] = self.submission_owner(origin, caller)
         if args.get("includeDiagnostics", True) and args.get('failureContext'):
             try:
                 args["_diagnostics"] = self.diagnostic_snapshot(args)
@@ -503,6 +538,9 @@ class Feedback:
         async with self.service.lock:
             row = self.service.db.execute("SELECT receipt FROM feedback_requests WHERE id=?", (identity,)).fetchone()
             receipt = {**json.loads(row[0]), **fields, "updatedAt": time.time()}
+            if fields.get('status') == 'submitted':
+                receipt.pop('browserHandoff', None)
+                receipt.pop('report', None)
             if fields.get('status') in {'failed', 'unknown'}:
                 # Shared receipts never acquire the submitted body or diagnostics.
                 receipt['browserHandoff'] = build_browser_issue_url("", "", requires_clipboard_paste=True)
@@ -530,7 +568,10 @@ class Feedback:
         except asyncio.CancelledError:
             await self.update(identity, status="failed", message="The sign-in check stopped. Nothing was sent.")
             raise
-        if not readiness['available']:
+        except Exception:  # noqa: BLE001 -- settle the receipt for any pre-write probe failure.
+            await self.update(identity, status="failed", message="The sign-in check failed. Nothing was sent. Your report was kept.")
+            return
+        if readiness['reason'] in {'gh-missing', 'gh-unauthenticated'}:
             await self.update(identity, status="failed", readiness=readiness,
                               message=readiness['message'] + " Nothing was sent. Your report was kept.")
             return
