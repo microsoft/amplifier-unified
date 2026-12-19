@@ -49,7 +49,7 @@ async def test_replacement_probe_and_worker_process_share_exact_rendered_plan(tm
     shared.mkdir()
     monkeypatch.setenv('AMPLIFIER_HOME', str(shared))
     monkeypatch.setenv('AMPLIFIER_WEB_HOME', str(home))
-    monkeypatch.setenv('AMPLIFIER_UNIFIED_RELEASE', 'stale-parent-release')
+    monkeypatch.setenv('AMPLIFIER_UNIFIED_RELEASE', 'a' * 32)
     monkeypatch.delenv('AMPLIFIER_SOURCE_STORE', raising=False)
     root = tmp_path / 'candidate.yaml'
     root.write_text(yaml.safe_dump({
@@ -70,8 +70,8 @@ async def run():
     return {'ok':True}
 try:
     print(json.dumps(asyncio.run(run())))
-except ValueError:
-    print(json.dumps({'ok':False}))
+except ValueError as exc:
+    print(json.dumps({'ok':False,'error':str(exc)}))
 """
     base_environment = {**worker_environment(), 'AMPLIFIER_WEB_HOME': str(home), 'AMPLIFIER_UNIFIED_RELEASE': '',
                         'PYTHONPATH': str(Path(__file__).resolve().parents[1])}
@@ -89,13 +89,15 @@ except ValueError:
     assert checked['bundle'] == str(root) and checked['fingerprint']
     assert await recheck(checked) == {'ok': True}
     # A worker process whose rendered environment diverges must reject the probe's fingerprint.
-    assert await recheck(checked, env_override={'AMPLIFIER_UNIFIED_RELEASE': 'diverged-release'}) == {'ok': False}
+    diverged = await recheck(checked, env_override={'AMPLIFIER_UNIFIED_RELEASE': 'b' * 32})
+    assert diverged['ok'] is False and 'The replacement configuration changed' in diverged['error']
     assert not (home / 'sessions/old-chat/bundle-transition.json').exists()
     # A genuinely changed source/plan is still refused, before transaction files.
     value = yaml.safe_load(root.read_text())
     value['tools'][0]['source'] = '/different/source'
     root.write_text(yaml.safe_dump(value))
-    assert await recheck(checked) == {'ok': False}
+    changed = await recheck(checked)
+    assert changed['ok'] is False and 'The replacement configuration changed' in changed['error']
     assert not (home / 'sessions/old-chat/bundle-transition.json').exists()
 
 
