@@ -717,8 +717,8 @@ ref for a module's source and commit; with none, or with two different refs,
 the commit stays a fixed version as before.
 
 The first real component update of such an installation makes its first
-generation. Qualification asks the branch of each chat-installed module again
-(`runtime_source_policy.qualify_cache_policies`). A module at the head of its
+generation. Qualification asks the branch of each chat-installed module again.
+A module at the head of its
 branch is recorded with that branch. The sequence installs included components
 first and checks the other components after that. So a chat-installed module of
 the other components that is behind its branch is still behind when an update

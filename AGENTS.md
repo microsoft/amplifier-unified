@@ -412,8 +412,7 @@ must add it in two other states: with a selected generation, which is
 immutable, and with no worker environment, where the first update prepares
 everything. The first real component update then makes the first generation.
 A chat-installed module of the other tier that is behind its branch at that
-moment gets the existing moved-reference record
-(`runtime_source_policy.qualify_cache_policies`). The sequence's next check, of
+moment gets the existing moved-reference record. The sequence's next check, of
 the other tier, lists its source as an update, and that second stage moves the
 module and records its branch again: two stages where one was enough before.
 A full check between them lists the record as "Refresh included components".

@@ -36,6 +36,69 @@ async def test_replacement_probe_uses_worker_source_and_key_environment(tmp_path
     assert 'STALE_FILE_MANAGED_KEY' not in captured['environment']
 
 
+@pytest.mark.parametrize('selection', [{}, {'instance': 'fixture', 'model': 'manual', 'effort': 'high'}])
+async def test_replacement_probe_and_worker_process_share_exact_rendered_plan(tmp_path, monkeypatch, selection):
+    """Offline local snapshot; real cross-process composition and strict guard, no module mount."""
+    import json
+    import sys
+    import yaml
+    from amplifier_web import draft_defaults
+    from amplifier_web.host.config import worker_environment
+    from amplifier_web.bundles import SNAPSHOT_VERSION
+    home, shared = tmp_path / 'app', tmp_path / 'shared'
+    shared.mkdir()
+    monkeypatch.setenv('AMPLIFIER_HOME', str(shared))
+    monkeypatch.setenv('AMPLIFIER_WEB_HOME', str(home))
+    monkeypatch.setenv('AMPLIFIER_UNIFIED_RELEASE', 'stale-parent-release')
+    monkeypatch.delenv('AMPLIFIER_SOURCE_STORE', raising=False)
+    root = tmp_path / 'candidate.yaml'
+    root.write_text(yaml.safe_dump({
+        'bundle': {'name': 'offline', 'version': SNAPSHOT_VERSION},
+        'session': {'orchestrator': {'module': 'loop-live'}, 'context': {'module': 'context-simple'}},
+        'providers': [{'module': 'provider-fixture', 'instance_id': 'fixture'}],
+        'tools': [{'module': 'tool-fixture', 'source': '${AMPLIFIER_SOURCE_STORE}/fixture',
+                   'config': {'generation': '${AMPLIFIER_UNIFIED_RELEASE}'}}]}))
+    checked = await draft_defaults.resolve_defaults(home, str(tmp_path), str(root), session_id='old-chat',
+        replacement={'selection': selection, 'replaceSavedSelection': True})
+    script = """
+import asyncio,json,sys
+from amplifier_web.bundle_selection import begin_replacement
+request=json.load(sys.stdin)
+async def run():
+    journal,_=await begin_replacement(request['home'],request['workspace'],request['config'])
+    journal.restore()
+    return {'ok':True}
+try:
+    print(json.dumps(asyncio.run(run())))
+except ValueError:
+    print(json.dumps({'ok':False}))
+"""
+    base_environment = {**worker_environment(), 'AMPLIFIER_WEB_HOME': str(home), 'AMPLIFIER_UNIFIED_RELEASE': '',
+                        'PYTHONPATH': str(Path(__file__).resolve().parents[1])}
+    async def recheck(value, *, env_override=None):
+        env = {**base_environment, **(env_override or {})}
+        process = await asyncio.create_subprocess_exec(sys.executable, '-c', script,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            env=env)
+        output, error = await asyncio.wait_for(process.communicate(json.dumps({
+            'home': str(home), 'workspace': str(tmp_path), 'config': {
+                'id': 'old-chat', 'selection': selection, 'bundleReplacement': {
+                    **value, 'replaceSavedSelection': True}}}).encode()), 15)
+        assert process.returncode == 0, error.decode()
+        return json.loads(output)
+    assert checked['bundle'] == str(root) and checked['fingerprint']
+    assert await recheck(checked) == {'ok': True}
+    # A worker process whose rendered environment diverges must reject the probe's fingerprint.
+    assert await recheck(checked, env_override={'AMPLIFIER_UNIFIED_RELEASE': 'diverged-release'}) == {'ok': False}
+    assert not (home / 'sessions/old-chat/bundle-transition.json').exists()
+    # A genuinely changed source/plan is still refused, before transaction files.
+    value = yaml.safe_load(root.read_text())
+    value['tools'][0]['source'] = '/different/source'
+    root.write_text(yaml.safe_dump(value))
+    assert await recheck(checked) == {'ok': False}
+    assert not (home / 'sessions/old-chat/bundle-transition.json').exists()
+
+
 @pytest.mark.parametrize('scope', ['shared', 'project', 'local'])
 @pytest.mark.parametrize('explicit', [False, True])
 async def test_draft_precedence_matches_first_provider_dispatch(tmp_path, monkeypatch, scope, explicit):
