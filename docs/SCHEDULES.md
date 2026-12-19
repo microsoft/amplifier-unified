@@ -76,7 +76,7 @@ Each new-task occurrence first durably reserves a deterministic conversation UUI
 in its `creating` receipt, then uses shared `session.create` with `select:false`
 and reviewed configuration inheritance. This copies configuration through the
 existing private override mechanism, never transcript, task/goal, execution
-receipts, approvals, usage, source session-scoped file grants, or workers. For
+receipts, approvals, usage, or workers (and source session-scoped file grants remain constrained by the destination's configured file-access policy). For
 managed chats, inherited file-access allowlists and working directories under the
 source managed folder are rebound to the freshly allocated destination folder,
 while inherited deny paths retain the original source denials alongside the
