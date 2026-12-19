@@ -952,3 +952,132 @@ async def test_cancellation_during_cleanup_settles_thread_before_releasing_lease
         if task:
             await task
         await app.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX ancestor device-id check")
+def test_macos_uniform_ancestor_device_shift_is_tolerated_when_canonical_inodes_match(tmp_path, monkeypatch):
+    home = tmp_path / "data"
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "keep").write_text("safe")
+    with policy.lease(home) as owner:
+        old = completed(owner)
+        latest = completed(owner)
+        # Simulate a macOS APFS volume reboot/snapshot mount where st_dev shifts
+        # consistently across ALL recorded ancestors (including self.root /
+        # path.parent), members, and payload entries while canonical paths,
+        # non-symlink S_IFDIR/S_IFREG modes, and inode numbers stay identical.
+        delta = 99991
+        for stamp in owner.state["ancestors"].values():
+            stamp["device"] += delta
+        for op in (old, latest):
+            for member in owner.state["operations"][op]["members"]:
+                member["device"] += delta
+                for stamp in member["ancestors"].values():
+                    stamp["device"] += delta
+                for stamp in member["payload"].values():
+                    stamp["device"] += delta
+        owner.save()
+
+        # On non-darwin POSIX, any device shift must still fail closed.
+        monkeypatch.setattr(policy.sys, "platform", "linux")
+        with pytest.raises(ValueError, match="Recovery structural root was substituted"):
+            owner.load()
+
+        # On macOS (darwin), a consistent device-only shift across all canonical
+        # non-symlink ancestors/members/payloads with identical inodes and modes
+        # succeeds and cleans up obsolete recovery sets safely.
+        monkeypatch.setattr(policy.sys, "platform", "darwin")
+        owner.load()
+        result = owner.cleanup()
+        assert result["cleanupComplete"]
+        assert not any(path.exists() for path in members(owner, old))
+        assert all(path.exists() for path in members(owner, latest))
+        assert (victim / "keep").read_text() == "safe"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX ancestor device-id security controls")
+@pytest.mark.parametrize("tamper", [
+    "symlink_ancestor",
+    "inode_changed",
+    "mode_changed",
+    "missing_ancestor_key",
+    "inconsistent_device_shift",
+    "path_none_with_dev_shift",
+    "bool_inode_stamp",
+    "bool_device_stamp",
+    "float_inode_stamp",
+])
+def test_macos_ancestor_check_still_rejects_symlink_inode_type_and_substitution_tampering(
+        tmp_path, monkeypatch, tamper):
+    monkeypatch.setattr(policy.sys, "platform", "darwin")
+    home = tmp_path / "data"
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "keep").write_text("untouched")
+    with policy.lease(home) as owner:
+        old = completed(owner)
+        latest = completed(owner)
+        ancestor_key = str(tmp_path)
+        if tamper == "symlink_ancestor":
+            backup = home / "backups"
+            backup.rename(home / "manual-backups")
+            backup.symlink_to(victim, target_is_directory=True)
+            with pytest.raises(ValueError, match="Linked recovery ancestor|Recovery structural root was substituted"):
+                owner.validate(old, owner.state["operations"][old])
+            with pytest.raises(ValueError, match="Linked recovery ancestor|Recovery structural root was substituted"):
+                policy._check_ancestors(owner.state["operations"][old]["members"][0]["ancestors"], backup)
+            assert (home / "manual-backups" / latest).exists()
+        elif tamper == "inode_changed":
+            owner.state["ancestors"][ancestor_key]["inode"] += 1
+            owner.save()
+            with pytest.raises(ValueError, match="Recovery structural root was substituted"):
+                owner.load()
+            assert all(path.exists() for path in members(owner, latest))
+        elif tamper == "mode_changed":
+            owner.state["ancestors"][ancestor_key]["mode"] = 0o120000  # S_IFLNK
+            owner.save()
+            with pytest.raises(ValueError, match="Recovery structural root was substituted"):
+                owner.load()
+            assert all(path.exists() for path in members(owner, latest))
+        elif tamper == "missing_ancestor_key":
+            owner.state["ancestors"].pop(ancestor_key)
+            owner.save()
+            with pytest.raises(ValueError, match="Recovery structural root was substituted"):
+                owner.load()
+            assert all(path.exists() for path in members(owner, latest))
+        elif tamper == "inconsistent_device_shift":
+            # A partial/cross-volume device shift (either 1->2 or 2->1 mapping)
+            # must fail closed even on macOS.
+            owner.state["ancestors"][str(owner.root)]["device"] += 99991
+            owner.save()
+            with pytest.raises(ValueError, match="Recovery structural root was substituted"):
+                owner.load()
+            assert all(path.exists() for path in members(owner, latest))
+        elif tamper == "path_none_with_dev_shift":
+            # Without path verification, even darwin must refuse device shifts.
+            shifted = {k: {**v, "device": v["device"] + 99991} for k, v in owner.state["ancestors"].items()}
+            with pytest.raises(ValueError, match="Recovery structural root was substituted"):
+                policy._check_ancestors(shifted, path=None)
+            assert all(path.exists() for path in members(owner, latest))
+        elif tamper == "bool_inode_stamp":
+            tampered = {k: dict(v) for k, v in owner.state["ancestors"].items()}
+            tampered[ancestor_key]["inode"] = True
+            with pytest.raises(ValueError, match="Recovery structural root was substituted"):
+                policy._check_ancestors(tampered, owner.root)
+            assert all(path.exists() for path in members(owner, latest))
+        elif tamper == "bool_device_stamp":
+            tampered = {k: dict(v) for k, v in owner.state["ancestors"].items()}
+            tampered[ancestor_key]["device"] = True
+            with pytest.raises(ValueError, match="Recovery structural root was substituted"):
+                policy._check_ancestors(tampered, owner.root)
+            assert all(path.exists() for path in members(owner, latest))
+        elif tamper == "float_inode_stamp":
+            tampered = {k: dict(v) for k, v in owner.state["ancestors"].items()}
+            tampered[ancestor_key]["inode"] = float(tampered[ancestor_key]["inode"])
+            with pytest.raises(ValueError, match="Recovery structural root was substituted"):
+                policy._check_ancestors(tampered, owner.root)
+            assert all(path.exists() for path in members(owner, latest))
+        assert (victim / "keep").read_text() == "untouched"
+
+

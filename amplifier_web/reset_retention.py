@@ -149,6 +149,39 @@ def _ancestors(path):
     return {str(parent): _stamp(parent) for parent in (path, *path.parents)}
 
 
+def _darwin_int(value):
+    return type(value) is int
+
+
+def _stamp_matches(actual, expected, *, allow_darwin_dev_shift=False):
+    if not isinstance(expected, dict) or not isinstance(actual, dict):
+        return False
+    if (not _darwin_int(expected.get("device")) or not _darwin_int(expected.get("inode"))
+            or not _darwin_int(expected.get("mode"))):
+        return False
+    if "bytes" in expected and not _darwin_int(expected["bytes"]):
+        return False
+    if actual == expected:
+        return True
+    if not (allow_darwin_dev_shift and sys.platform == "darwin"):
+        return False
+    if set(actual) != set(expected):
+        return False
+    if actual["mode"] != expected["mode"] or actual["inode"] != expected["inode"]:
+        return False
+    if "bytes" in expected and actual["bytes"] != expected["bytes"]:
+        return False
+    return True
+
+
+def _dev_ino_matches(actual_dev, actual_ino, expected_dev, expected_ino, *, allow_darwin_dev_shift=False):
+    if not (_darwin_int(expected_dev) and _darwin_int(expected_ino)):
+        return False
+    if (actual_dev, actual_ino) == (expected_dev, expected_ino):
+        return True
+    return allow_darwin_dev_shift and sys.platform == "darwin" and actual_ino == expected_ino
+
+
 def _check_ancestors(expected, path=None):
     if not isinstance(expected, dict) or not expected:
         raise ValueError("Missing recovery structural identities")
@@ -157,9 +190,42 @@ def _check_ancestors(expected, path=None):
                 or _ancestors(path) != expected):
             raise ValueError("Recovery structural root was substituted")
         return
-    for name, stamp in expected.items():
-        if _stamp(Path(name)) != stamp:
+    allow_dev_shift = False
+    if path is not None:
+        target = Path(path)
+        _no_links(target)
+        if canonical(target) != target:
             raise ValueError("Recovery structural root was substituted")
+        required = {str(parent) for parent in (target, *target.parents)}
+        if set(expected) != required:
+            raise ValueError("Recovery structural root was substituted")
+        allow_dev_shift = sys.platform == "darwin"
+    # On macOS (APFS / firmlinked system volumes), POSIX st_dev can shift
+    # across reboots or volume snapshot mounts while every ancestor remains
+    # the exact same canonical non-symlink directory (same S_IFDIR mode and
+    # inode). Only tolerate a device shift on darwin when path is verified
+    # canonical with no symlinks and every ancestor's inode/mode/schema matches,
+    # and require every ancestor's device mapping to be consistent across the
+    # chain (one old st_dev maps to one new st_dev) so partial or cross-volume
+    # substitution cannot slip past the check.
+    device_map = {}
+    reverse_device_map = {}
+    for name, stamp in expected.items():
+        if not isinstance(stamp, dict):
+            raise ValueError("Recovery structural root was substituted")
+        actual = _stamp(Path(name))
+        if (not _stamp_matches(actual, stamp, allow_darwin_dev_shift=allow_dev_shift)
+                or actual.get("mode") != stat.S_IFDIR):
+            raise ValueError("Recovery structural root was substituted")
+        if allow_dev_shift:
+            mapped = device_map.get(stamp["device"])
+            if mapped is not None and mapped != actual["device"]:
+                raise ValueError("Recovery structural root was substituted")
+            reverse_mapped = reverse_device_map.get(actual["device"])
+            if reverse_mapped is not None and reverse_mapped != stamp["device"]:
+                raise ValueError("Recovery structural root was substituted")
+            device_map[stamp["device"]] = actual["device"]
+            reverse_device_map[actual["device"]] = stamp["device"]
 
 
 def _assert_unused(paths):
@@ -500,7 +566,8 @@ class Retention:
         for member in row["members"]:
             path = Path(member["path"])
             for name, stamp in member["payload"].items():
-                if Path(name).name != name or name in {".", ".."} or _stamp(path / name) != stamp:
+                if (Path(name).name != name or name in {".", ".."}
+                        or not _stamp_matches(_stamp(path / name), stamp, allow_darwin_dev_shift=True)):
                     raise ValueError("Retained reset payload is missing or substituted; older copies preserved")
 
     def _expected(self, operation, row):
@@ -519,8 +586,12 @@ class Retention:
         approved = approvals.get(str(tool), {})
         _no_links(recovery.parent)
         info = recovery.parent.stat()
-        if approved != {"recoveryRoot": str(recovery.parent), "device": info.st_dev,
-                        "inode": info.st_ino, "dataIdentity": identity(self.home)}:
+        if (not isinstance(approved, dict)
+                or set(approved) != {"recoveryRoot", "device", "inode", "dataIdentity"}
+                or approved.get("recoveryRoot") != str(recovery.parent)
+                or approved.get("dataIdentity") != identity(self.home)
+                or not _dev_ino_matches(info.st_dev, info.st_ino, approved.get("device"), approved.get("inode"),
+                                        allow_darwin_dev_shift=True)):
             raise ValueError("Tool recovery root was not enrolled by this data directory's CLI")
         if row.get("toolMembers") != {"previous-installation": str(recovery / "previous"),
                                       "failed-replacement": str(recovery / "failed")}:
@@ -552,7 +623,8 @@ class Retention:
             if path.is_symlink():
                 # A substituted final link may be unlinked, never traversed.
                 continue
-            if (info['device'], info['inode']) != (member.get("device"), member.get("inode")):
+            if not _dev_ino_matches(info['device'], info['inode'], member.get("device"), member.get("inode"),
+                                    allow_darwin_dev_shift=True):
                 raise ValueError("Reset member was substituted")
             marker = path / MARKER
             if member.get("deleting") and not marker.exists() and not marker.is_symlink():
@@ -702,7 +774,8 @@ def remove_member(path, member):
             # Compare the actual opened directory, not a prior pathname stat.
         parent = os.fstat(fd)
         expected = member["ancestors"][str(path.parent)]
-        if (parent.st_dev, parent.st_ino) != (expected["device"], expected["inode"]):
+        if not _dev_ino_matches(parent.st_dev, parent.st_ino, expected["device"], expected["inode"],
+                                allow_darwin_dev_shift=True):
             raise ValueError("Recovery parent changed before deletion")
         try:
             info = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
@@ -714,7 +787,8 @@ def remove_member(path, member):
             owned = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             stack.callback(os.close, owned)
             actual = os.fstat(owned)
-            if (actual.st_dev, actual.st_ino) != (member["device"], member["inode"]):
+            if not _dev_ino_matches(actual.st_dev, actual.st_ino, member["device"], member["inode"],
+                                    allow_darwin_dev_shift=True):
                 raise ValueError("Recovery member changed before deletion")
             # Traverse from the checked inode, not a pathname checked earlier.
             # A concurrent rename cannot redirect this walk into a new root.

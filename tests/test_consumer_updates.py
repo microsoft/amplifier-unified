@@ -17,7 +17,7 @@ SOURCE = "a" * 40
 TARGET = "linux-aarch64"
 
 
-def payload(tmp_path, *, version=VERSION, source=SOURCE, source_bindings=None):
+def payload(tmp_path, *, version=VERSION, source=SOURCE, source_bindings=None, features=()):
     folder = tmp_path / "input"
     python = folder / "python/bin/python3.13"
     python.parent.mkdir(parents=True)
@@ -48,6 +48,7 @@ def payload(tmp_path, *, version=VERSION, source=SOURCE, source_bindings=None):
                   "sha256": hashlib.sha256(site.read_bytes()).hexdigest(), "mode": 0o644})
     manifest = {"schema_version": 1, "product": "amplifier-unified", "version": version,
                 "source": source, "target": TARGET, "python": "python/bin/python3.13", "files": files,
+                "features": list(features),
                 "runtime": {"schema_version": 1, "sources": "runtime/sources.json", "profiles": ["work"],
                             "local_roots": ["python/lib/python3.13/site-packages"]}, "build_inputs": {"wheels": wheels}}
     (folder / "bundle.json").write_text(json.dumps(manifest))
@@ -603,3 +604,170 @@ async def test_feature_provenance_uses_qualified_consumer_graph(tmp_path, monkey
             app_features.running_application(manager)
     else:
         assert app_features.running_application(manager) == candidate["componentGraph"][0]
+
+
+@pytest.mark.parametrize("candidate_features", [[], ["decisions-openai"]])
+async def test_consumer_stage_distinguishes_post_probe_capability_mismatch_and_preserves_decisions_openai(
+        tmp_path, monkeypatch, candidate_features):
+    from amplifier_web import app_updates, update_diagnostics, updates as process_owner
+    archive, delivery, rows = payload(tmp_path, features=candidate_features)
+    run, calls = fake_runner(rows)
+    monkeypatch.setattr(process_owner, "process", run)
+    monkeypatch.setattr(updates.components, "installed_graph", lambda: [])
+    monkeypatch.setattr(app_updates, "installed_extras", lambda: ["decisions-openai"])
+    async def download(*args, **kwargs):
+        return archive
+    monkeypatch.setattr(updates, "download", download)
+    state = {
+        "application": {"status": "update", "latest": "v" + VERSION, "revision": SOURCE, "consumerBundle": delivery},
+        "applicationIntent": {"id": "consumer-update", "scope": "app"},
+        "diagnostics": {},
+    }
+    home = tmp_path / "home"
+    (home / "updates").mkdir(parents=True, exist_ok=True)
+    service = SimpleNamespace(state={"updates": state}, _publish_changes=lambda *a, **kw: None,
+                              _save_changes=lambda *a, **kw: None)
+    async def publish(**changes):
+        state.update(changes)
+    manager = SimpleNamespace(home=home, directory=home / "updates", service=service, publish=publish)
+    diagnostics = update_diagnostics.UpdateDiagnostics(manager)
+    manager.diagnostics = diagnostics
+    validated_glob = lambda: list((home / "updates" / "applications").glob("*/*/validated.json"))
+    if candidate_features:
+        await app_updates.stage(manager)
+        assert state["phase"] == "app-staged"
+        assert state["pendingApp"]["extras"] == ["decisions-openai"]
+        assert diagnostics.state.get("lastFailure") is None
+        assert any(e["phase"] == "candidate-probe" and e["status"] == "succeeded" for e in diagnostics.state["events"])
+        assert any(e["phase"] == "candidate-capabilities" and e["status"] == "succeeded" for e in diagnostics.state["events"])
+        assert any(e["phase"] == "candidate-record" and e["status"] == "succeeded" for e in diagnostics.state["events"])
+        assert calls[0][0][-1] == "decisions-openai"
+        receipts = validated_glob()
+        assert len(receipts) == 1
+        assert json.loads(receipts[0].read_text())["extras"] == ["decisions-openai"]
+    else:
+        with pytest.raises(ValueError, match="preserve the installed optional capabilities"):
+            await app_updates.stage(manager)
+        assert state["phase"] == "error"
+        assert "candidate probe" not in state["error"]
+        assert "candidate capabilities" in state["error"]
+        assert state.get("pendingApp") is None
+        assert diagnostics.state["latest"]["phase"] == "candidate-capabilities"
+        assert diagnostics.state["latest"]["status"] == "failed"
+        assert diagnostics.state["lastFailure"]["phase"] == "candidate-capabilities"
+        assert diagnostics.state["lastFailure"]["status"] == "failed"
+        assert diagnostics.state["lastFailure"]["errorType"] == "ValueError"
+        probe_events = [event for event in diagnostics.state["events"] if event["phase"] == "candidate-probe"]
+        assert any(event["status"] == "succeeded" for event in probe_events)
+        assert not any(event["status"] == "failed" for event in probe_events)
+        assert not any(event["phase"] == "candidate-record" for event in diagnostics.state["events"])
+        assert validated_glob() == []
+
+
+@pytest.mark.parametrize("has_decisions_extra", [True, False])
+async def test_decisions_enabled_openai_worker_startup_and_missing_extra_detection(
+        tmp_path, monkeypatch, has_decisions_extra):
+    """Consolidated #2837 regression: Decisions-enabled OpenAI worker startup and pre-ready missing-extra surfacing."""
+    import sys
+    import venv
+    import subprocess
+    from amplifier_web import decision_accounts as accounts
+    from amplifier_web.module_failures import ConfiguredModuleError
+    from amplifier_web.provider_isolation import ProviderIsolation
+
+    runtime = tmp_path / "packaged-worker"
+    venv.EnvBuilder(with_pip=False).create(runtime)
+    python = runtime / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    site = Path(subprocess.check_output(
+        [str(python), "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+        text=True, timeout=30).strip())
+    if has_decisions_extra:
+        pkg = site / "amplifier_module_provider_openai"
+        pkg.mkdir(parents=True)
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "decisions.py").write_text(
+            "def catalog():\n"
+            "    return {\n"
+            "        'schema_version': 2,\n"
+            "        'validate': lambda value: None,\n"
+            "        'provider_module': 'provider-openai',\n"
+            "        'backends': [{'configuration_key': 'decisions', 'decision_only': True}],\n"
+            "        'runtime': {'kind': 'hook', 'module': 'hooks-openai-decisions'},\n"
+            "    }\n",
+            encoding="utf-8")
+        dist = site / "amplifier_module_provider_openai-1.0.dist-info"
+        dist.mkdir()
+        (dist / "METADATA").write_text(
+            "Metadata-Version: 2.1\nName: amplifier-module-provider-openai\nVersion: 1.0\n",
+            encoding="utf-8")
+        (dist / "entry_points.txt").write_text(
+            "[amplifier.decision_backends]\nopenai = amplifier_module_provider_openai.decisions:catalog\n",
+            encoding="utf-8")
+
+    # Isolated worker catalog discovery must discover the Decisions-enabled OpenAI hook
+    # when the decisions-openai extra is installed, and return empty when missing.
+    with monkeypatch.context() as ctx:
+        ctx.setattr(accounts.sys, "executable", str(python))
+        accounts._catalog_snapshot.cache_clear()
+        try:
+            discovered = accounts.catalogs()
+        finally:
+            accounts._catalog_snapshot.cache_clear()
+
+    openai_source = "git+https://github.com/microsoft/amplifier-module-provider-openai@main"
+    plan = {
+        "session": {"orchestrator": {"module": "loop-live"}},
+        "providers": [{
+            "module": "provider-openai",
+            "instance_id": "openai-decisions",
+            "source": openai_source,
+            "config": {
+                "api_key": "synthetic-openai-key",
+                "decisions": {
+                    "enabled": True,
+                    "backends": {"openai-decisions": {"enabled": True, "model": "gpt-5.2"}},
+                },
+            },
+        }],
+        "hooks": [],
+    }
+
+    if has_decisions_extra:
+        assert discovered == {"provider-openai": "hooks-openai-decisions"}
+        adapter = accounts.DecisionAccounts(
+            plan, ProviderIsolation(), lambda module, source: source or openai_source,
+            definitions=discovered)
+        assert not adapter.failures
+        assert len(adapter.expected) == 1
+        assert [hook["module"] for hook in adapter.plan["hooks"]] == ["hooks-openai-decisions"]
+        binding_id = next(iter(adapter.expected))
+        registered = {}
+        session = SimpleNamespace(
+            coordinator=SimpleNamespace(register_capability=lambda name, fn: registered.__setitem__(name, fn)))
+        await adapter.before_initialize(session)
+        assert await registered["decision.account_lifecycle"](binding_id, "hooks-openai-decisions", "ready") is None
+        adapter.require_complete()
+    else:
+        # Missing decisions-openai extra: isolated catalog discovery returns no
+        # OpenAI decision backend, and startup fails closed before reporting ready
+        # when the host enforces optional capability support / decision projection.
+        assert "provider-openai" not in discovered
+        from amplifier_web import app_features
+        monkeypatch.setattr(app_features.metadata, "distribution", lambda _: SimpleNamespace(entry_points=[]))
+        with pytest.raises(ValueError, match="decisions-openai|component update|preserves existing component revisions"):
+            app_features.require_provider_support("decisions-openai")
+        # Also verify explicit unavailable lifecycle failure surfaces before ready.
+        adapter = accounts.DecisionAccounts(
+            plan, ProviderIsolation(), lambda module, source: source or openai_source,
+            definitions={"provider-openai": None})
+        assert len(adapter.failures) == 1
+        assert adapter.failures[0]["reason_code"] == "provider_mount_failed"
+        assert adapter.failures[0]["module"] == "provider-openai"
+        # And when a hook is expected but never reports ready, require_complete fails closed.
+        pending_adapter = accounts.DecisionAccounts(
+            plan, ProviderIsolation(), lambda module, source: source or openai_source,
+            definitions={"provider-openai": "hooks-openai-decisions"})
+        with pytest.raises(ConfiguredModuleError):
+            pending_adapter.require_complete()
+
+
