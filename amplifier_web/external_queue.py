@@ -119,9 +119,9 @@ async def drain(service, sid, explicit_resume=False):
             if busy(service, session) and not steering:
                 return
             owner.selected(session, captured['queueParticipant'])
+            question = service.questions.for_input(sid, head['id'])
             item, captured = take_for_send(service, session, head['id'], queue['revision'], manual=False)
             revision = session.get('interruptionRevision', 0)
-            question = service.questions.for_input(sid, item['id'])
             extra = {}
             if question:
                 extra['questionId'] = question['id']

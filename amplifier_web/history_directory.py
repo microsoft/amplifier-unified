@@ -337,6 +337,7 @@ class HistoryDirectory:
         self._live_revision = 0
         self._encoded_overlay = None
         self._native_revision = None
+        self._effective_temp_changes = 0
         self._read_frame = ContextVar('directory_read_frame', default=None)
 
     def read_frame(self, project, *args, **kwargs):
@@ -613,7 +614,7 @@ class HistoryDirectory:
         # Exclude read-only TEMP-table maintenance from effective_index so
         # populating nav/root temp tables inside a read_frame does not falsely
         # invalidate the frame and recopy live rows for each derived section.
-        durable_changes = self.db.total_changes - getattr(self, '_effective_temp_changes', 0)
+        durable_changes = self.db.total_changes - self._effective_temp_changes
         boundary = (len(owner[0] or ()), durable_changes)
         if frame is not None and frame['active'] and frame['thread'] == get_ident():
             prior = frame['owner']
