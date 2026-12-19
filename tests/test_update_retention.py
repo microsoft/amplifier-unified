@@ -683,6 +683,13 @@ def test_per_pass_plan_cache_skips_unchanged_json_parses_and_tracks_changes(tmp_
     assert third['references'] == [str(old)] and parse_calls == 3
     cache = third['planCache']
 
+    # Pass 3b: repointing link away still replays plan_b's cached match with zero parses.
+    link.unlink()
+    link.symlink_to(target_a, target_is_directory=True)
+    replayed = retention.storage_references(mgr, plan_cache=cache)
+    assert replayed['references'] == [str(old)] and parse_calls == 3
+    cache = replayed['planCache']
+
     # Pass 4: adding a new candidate release invalidates the candidate key so plans re-scan.
     new_rel = home / 'updates' / 'releases' / ('b' * 32)
     new_rel.mkdir(parents=True)

@@ -386,11 +386,16 @@ def _verify_workspace_resources_ledger(home, ids):
     id_list = sorted(set(ids))
     if not id_list:
         return set()
-    reservations = Path(home) / 'workspace-resources' / 'reservations.sqlite3'
-    if not reservations.exists():
+    reservations = _safe(Path(home) / 'workspace-resources' / 'reservations.sqlite3')
+    try:
+        info = reservations.lstat()
+    except FileNotFoundError:
         return set()
+    except OSError:
+        raise ValueError('Workspace resource ledger could not be verified. Existing files were preserved.') from None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise ValueError('Workspace resource ledger could not be verified. Existing files were preserved.')
     from contextlib import closing
-    _safe(reservations)
     marks = ','.join('?' * len(id_list))
     try:
         with closing(sqlite3.connect(reservations, timeout=5)) as rdb:
@@ -1825,9 +1830,9 @@ async def dispatch(app, action, args, origin, include_state, history=None):
             # Confirmed deletion stays durable even if staging is interrupted.
             staging_error = None
             try:
+                await _reconcile_resources(app)
                 if _verify_workspace_resources_ledger(app.data_dir, value.get('ids', ())):
                     raise ValueError('Stop or remove this chat\u2019s active test environment before deleting it.')
-                await _reconcile_resources(app)
                 app.db.execute('BEGIN IMMEDIATE')
                 try:
                     _stage(value, db=app.db)
