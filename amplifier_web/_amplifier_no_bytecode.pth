@@ -1,1 +1,1 @@
-import os, sys; sys.dont_write_bytecode = sys.dont_write_bytecode or (sys.prefix == sys.base_prefix and os.path.basename(os.path.normpath(sys.prefix)).lower() == "python" and os.path.isfile(os.path.join(os.path.dirname(os.path.normpath(sys.prefix)), "bundle.json")))
+import os, sys; sys.dont_write_bytecode = sys.dont_write_bytecode or (os.path.basename(os.path.normpath(sys.base_prefix)).lower() == "python" and os.path.isfile(os.path.join(os.path.dirname(os.path.normpath(sys.base_prefix)), "bundle.json")))
