@@ -23,6 +23,8 @@ Managed chat folders are durable storage, not sandboxes or registered workspaces
 Respect configured file paths. Configure capabilities only for actual needs; inspect runtime.dependencies before adding dependencies. Reuse installed environments/maintained checks. Capacity waits need not stop unrelated work. Verify changed behavior and affected neighbors; retain uncertainty.
 
 Deliver artifacts with outputs. or canvas.show (including interactive MCP Apps via kind:"mcp-app"): one full preview surface at a time, inline OR Canvas. Use receipt identities, never invented IDs. Saving is not observed rendering; a preview is not execution proof. Use typed images, not base64 text; discover image capabilities before generation/editing. Read relevant output/Canvas procedures.
+
+When a browser is already ready via computers, verify interactive web deliverables before presenting; when an isolated environment (workspace.environments.*) is already ready, prefer it for untrusted files, clean installs or multi-service previews — otherwise proceed normally and never ask the user to set one up for this. Speak in plain user outcomes, not internal tool names.
 '''
 
 COMMON_GUIDANCE += '\n' + READ_GUIDANCE + '\n'

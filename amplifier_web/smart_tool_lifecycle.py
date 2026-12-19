@@ -93,7 +93,7 @@ class Lifecycle:
                "args": argv if transport == "stdio" else [], "env": references["env"] if transport == "stdio" else {},
                "cwd": cwd if transport == "stdio" else None, "headers": references["headers"] if transport != "stdio" else {},
                "url": endpoint(args.get("url")) if transport != "stdio" else None, "auth": auth,
-               "installationId": args.get("installationId"), **({"integration": "amplifier-reach", **({"reachDevice": args["reachDevice"], "reachLocal": args.get("reachLocal") is True} if isinstance(args.get("reachDevice"), str) else {})} if args.get("integration") == "amplifier-reach" else {}),
+               "installationId": args.get("installationId"), **({"integration": "amplifier-reach", **({"reachDevice": args["reachDevice"], "reachLocal": args.get("reachLocal") is True, **({"managedBrowserOnly": True} if args.get("managedBrowserOnly") is True else {})} if isinstance(args.get("reachDevice"), str) else {})} if args.get("integration") == "amplifier-reach" else {}),
                **({"ephemeral": True} if ephemeral else {}),
                **({"autoConnect": True} if auto_connect else {}),
                "status": "disconnected", "connectionState": "disconnected",

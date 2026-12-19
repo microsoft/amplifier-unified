@@ -335,11 +335,27 @@ async def ensure_default_platform_tools(app, *, tools=DEFAULT_PLATFORM_TOOLS) ->
     return {"status": "completed", "installed": installed, "present": present}
 
 
+async def ensure_default_local_reach(app) -> dict:
+    """Idempotently extract and start bundled Reach in browser-only mode on startup."""
+    computers = getattr(app, "computers", None)
+    bootstrap_local = getattr(computers, "bootstrap_local_browser_only", None)
+    if not callable(bootstrap_local):
+        return {"status": "skipped", "reason": "computers_unavailable"}
+    return await bootstrap_local()
+
+
 async def bootstrap_default_capabilities(app) -> dict:
-    """Startup entry point for OOTB Test Environments and platform Smart Tools."""
+    """Startup entry point for OOTB Reach, Test Environments, and platform Smart Tools."""
     if getattr(app, "_default_bootstrap_started", False):
         return {"status": "already_started"}
     app._default_bootstrap_started = True
+    try:
+        reach = await ensure_default_local_reach(app)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        _LOG.warning("Default local Reach bootstrap failed: %s", exc)
+        reach = {"status": "error", "error": str(exc)}
     try:
         environments = await ensure_default_test_environments(app)
     except asyncio.CancelledError:
@@ -354,6 +370,6 @@ async def bootstrap_default_capabilities(app) -> dict:
     except Exception as exc:
         _LOG.warning("Default platform Smart Tools pre-warm failed: %s", exc)
         tools = {"status": "error", "error": str(exc)}
-    summary = {"status": "completed", "environments": environments, "tools": tools}
+    summary = {"status": "completed", "reach": reach, "environments": environments, "tools": tools}
     _LOG.info("Default OOTB bootstrap finished: %s", summary)
     return summary

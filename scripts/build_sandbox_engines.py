@@ -544,6 +544,15 @@ class Producer:
                 copy_contained(source, firmware / name, self.sources['qemu'])
             else:
                 (firmware / name).write_bytes(bz2.decompress(source.with_suffix(source.suffix + '.bz2').read_bytes()))
+        keymaps = self.selection.get('keymaps') or []
+        if keymaps:
+            keymap_dir = firmware / 'keymaps'
+            keymap_dir.mkdir(parents=True)
+            for name in keymaps:
+                if PurePosixPath(name).name != name or name in ('', '.', '..') or '\\' in name:
+                    raise ValueError('Invalid QEMU keymap name: ' + str(name))
+                copy_contained(self.sources['qemu'] / 'pc-bios/keymaps' / name,
+                               keymap_dir / name, self.sources['qemu'])
         for row in self.selection['sources']:
             if self.args.target.split('-')[0] not in row['platforms']:
                 continue
