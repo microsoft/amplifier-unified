@@ -393,6 +393,7 @@ def _append_rollup(prefix, calls):
 
 
 def ingest(session,event):
+    """Ingest an execution event into the session tree; return True if accepted, False if ignored/stale."""
     tree=ensure_turn(session,None)
     identity=event.get('id')
     if not identity:return False
@@ -418,7 +419,6 @@ def ingest(session,event):
         for key in ('input','output','error'):safe.pop(key,None)
     node=execution_record(session, 'nodes', {'id': identity})
     prior_topology = tuple(node.get(key) for key in ('kind', 'parentId', 'turnId')) if node else None
-    created = node is None
     if node:
         if safe.get('revision', 0) < node.get('revision', 0): return False
         if node.get('phase') == 'outcome_unknown' and safe.get('phase') in LIVE_PHASES and safe.get('revision', 0) <= node.get('revision', 0): return False
@@ -462,14 +462,14 @@ def ingest(session,event):
         if (prior_topology == topology and node.get('aggregateUsage') is not None
                 and (owner is None or owner.reference.get('unassignedNodes') is False)
                 and all(row.get('turnId') for row in tree['nodes'])):
-            return 'created' if created else 'updated'
+            return True
         if (owner is None and prior_topology is None and node.get('turnId')
                 and all(row.get('turnId') and row.get('parentId') != identity
                         for row in tree['nodes'])):
             node['aggregateUsage'] = rollup([])
-            return 'created' if created else 'updated'
+            return True
     refresh_session_usage(session)
-    return 'created' if created else 'updated'
+    return True
 
 
 def refresh_usage(tree):

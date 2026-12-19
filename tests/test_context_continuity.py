@@ -4139,3 +4139,26 @@ def test_context_degradation_clears_when_same_turn_dispatches_clean_foreground_c
     assert '_lastForegroundDispatch' not in projected
     assert projected.get('contextDegradation') == {'turnId': 'turn-1'}
 
+    # 7. Fable U2: real production host pre-ingest (capacity.admission calls execution.ingest before
+    #    worker dispatch arrives, so _ingest_runtime_execution sees an existing node) must BOTH set
+    #    contextDegradation on degraded dispatch AND clear it on a subsequent clean dispatch.
+    from amplifier_web.execution import ingest as ingest_execution
+    session.pop('contextDegradation', None)
+    session.pop('_lastForegroundDispatch', None)
+
+    admitted_deg = {**base_payload, 'id': 'call-admitted-deg', 'revision': 1, 'startedAt': 200.0}
+    assert ingest_execution(session, admitted_deg) is True  # mimics capacity.admission pre-ingest
+    svc._ingest_runtime_execution(session, {**admitted_deg, 'incompleteHistoryDispatched': True})
+    assert session.get('contextDegradation') == {'turnId': 'turn-1'}
+
+    # Mid-stream usage update on the same admitted degraded call must NOT clear it.
+    svc._ingest_runtime_execution(
+        session, {**admitted_deg, 'revision': 2, 'usage': {'inputTokens': 900}}
+    )
+    assert session.get('contextDegradation') == {'turnId': 'turn-1'}
+
+    admitted_clean = {**base_payload, 'id': 'call-admitted-clean', 'revision': 1, 'startedAt': 205.0}
+    assert ingest_execution(session, admitted_clean) is True  # mimics capacity.admission pre-ingest
+    svc._ingest_runtime_execution(session, admitted_clean)
+    assert 'contextDegradation' not in session
+

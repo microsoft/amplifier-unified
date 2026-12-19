@@ -6058,8 +6058,11 @@ class AppService:
                     session['lastRequestContext'] = context_limit_summary(payload)
                     session.pop('nextMessageImpact', None)
         turn_id = payload.get('admissionInputId')
-        if (ingest_status == 'created' and foreground_model and payload.get('phase') == 'running'
-                and payload.get('usage') is None and turn_id):
+        call_id = payload.get('id')
+        last_dispatch = session.get('_lastForegroundDispatch') or {}
+        if (ingest_status and foreground_model and payload.get('phase') == 'running'
+                and payload.get('usage') is None and turn_id and call_id
+                and not (last_dispatch.get('turnId') == turn_id and last_dispatch.get('callId') == call_id)):
             from .execution import turns_for_inputs
             active = session.get('collaborationGeneration') or {}
             owner, generation = payload.get('runtimeOwnerId'), payload.get('generationId')
@@ -6070,18 +6073,13 @@ class AppService:
                     and any(turn['id'] == turn_id and turn.get('runtimeOwnerId') == owner
                             and turn.get('generationId') == generation
                             for turn in turns_for_inputs(session, {turn_id}))):
-                call_id = payload.get('id')
                 call_started = payload.get('startedAt')
                 started_num = call_started if isinstance(call_started, (int, float)) else None
-                last_dispatch = session.get('_lastForegroundDispatch') or {}
                 same_turn_prev = last_dispatch if last_dispatch.get('turnId') == turn_id else None
                 prev_started = same_turn_prev.get('startedAt') if same_turn_prev else None
                 is_stale_dispatch = bool(
-                    same_turn_prev and (
-                        call_id == same_turn_prev.get('callId')
-                        or (isinstance(prev_started, (int, float))
-                            and (started_num is None or started_num < prev_started))
-                    )
+                    same_turn_prev and isinstance(prev_started, (int, float))
+                    and (started_num is None or started_num < prev_started)
                 )
                 if not is_stale_dispatch:
                     session['_lastForegroundDispatch'] = {
