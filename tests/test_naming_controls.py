@@ -918,3 +918,83 @@ async def test_reassert_manual_never_overwrites_unclassified_legacy_native_name(
         assert session['title'] == 'Legacy CLI title'
     finally:
         await app.close()
+
+
+async def test_explicit_title_survives_generated_name_and_catalog_refresh_before_naming_event(tmp_path):
+    title = 'Archival Toolbox — Troubleshooting and Code Review'
+    app = AppService(tmp_path, workspace=tmp_path)
+    try:
+        await app.dispatch('session.create', {'title': title})
+        session = app._session()
+        directory = _write_nameless_native_checkpoint(app, session)
+
+        # Worker commits generated name before any persist(), then catalog refresh runs BEFORE session.naming arrives.
+        generated, changed = accept_generated(
+            directory,
+            {'name': 'Repairing Archival Toolbox', 'name_revision': 0, 'name_policy_revision': 0},
+        )
+        assert changed and generated['name'] == 'Repairing Archival Toolbox'
+
+        await app.history.refresh()
+        assert session['title'] == title
+        assert session['titleSource'] == 'manual'
+        assert session['autoName'] is False
+
+        await app.on_runtime_event(
+            'session.naming',
+            {
+                'sessionId': session['id'],
+                'name': generated['name'],
+                'nameRevision': generated['name_revision'],
+            },
+        )
+        assert session['title'] == title
+        assert session['autoName'] is False
+        meta = read(directory)
+        assert meta.get('name') == title
+        assert meta.get('name_source') == 'manual'
+        assert meta.get('name_auto') is False
+    finally:
+        await app.close()
+
+    reloaded = AppService(tmp_path, workspace=tmp_path)
+    try:
+        restored = reloaded._session()
+        assert restored['title'] == title
+        assert restored['autoName'] is False
+    finally:
+        await reloaded.close()
+
+
+async def test_imported_session_without_explicit_auto_optout_preserves_native_generated_metadata(tmp_path):
+    from amplifier_web.naming import persist
+
+    app = AppService(tmp_path, workspace=tmp_path)
+    try:
+        # Mirrors management.py import/shared-open constructor (new_root=False, no explicit autoName=False).
+        imported = app._new_session({'title': 'Imported transcript', 'workspace': str(tmp_path)})
+        assert 'autoName' not in imported
+        app.state['sessions'].insert(0, imported)
+        directory = _write_nameless_native_checkpoint(app, imported)
+        SessionMetadataStore(directory).set_name('Original generated name', source='generated')
+        before = read(directory)
+
+        persist(app.data_dir, imported)
+        after = read(directory)
+        assert after.get('name') == 'Original generated name'
+        assert after.get('name_source') == 'generated'
+        assert after.get('name_revision') == before.get('name_revision')
+        assert after.get('name_policy_revision') == before.get('name_policy_revision')
+        assert imported['title'] == 'Original generated name'
+        assert imported['autoName'] is True
+    finally:
+        await app.close()
+
+    restarted = AppService(tmp_path, workspace=tmp_path)
+    try:
+        meta = read(directory)
+        assert meta.get('name') == 'Original generated name'
+        assert meta.get('name_source') == 'generated'
+        assert meta.get('name_revision') == before.get('name_revision')
+    finally:
+        await restarted.close()

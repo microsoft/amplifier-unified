@@ -784,7 +784,7 @@ class AppService:
                 session['naming'] = {'status': 'error', 'error': 'Name generation was interrupted. You can try again.'}
             session.setdefault('titleSource','automatic' if automatic(session) else 'manual')
             try:
-                if not automatic(session) and session.get('titleSource') == 'manual' and not session.get('historyManaged'):
+                if session.get('autoName') is False and session.get('titleSource') == 'manual' and not session.get('historyManaged'):
                     reassert_manual(self.data_dir, session)
                 refresh(self.data_dir,session,migrate=True)
             except (OSError, ValueError):

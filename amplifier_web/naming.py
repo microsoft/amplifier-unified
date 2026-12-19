@@ -279,9 +279,9 @@ def prepare_regeneration(home, session):
 
 
 def reassert_manual(home, session):
-    """Atomically preserve an explicit manual title unless native metadata already holds a manual name."""
+    """Atomically preserve an explicit manual title unless native metadata already holds a manual name or explicit auto opt-in."""
     if (session.get('externalAgent') or session.get('historyManaged')
-            or automatic(session) or session.get('titleSource') != 'manual'):
+            or session.get('autoName') is not False or session.get('titleSource') != 'manual'):
         return False
     title = (session.get('title') or '').strip()[:200]
     if not title or title in PLACEHOLDERS:
@@ -293,8 +293,10 @@ def reassert_manual(home, session):
         return False
     with metadata_lock(store.history.session_dir):
         current = store.read()
-        if current.get('name_source') == 'manual' or (current.get('name') and not current.get('name_source')):
-            return False  # A concurrent CLI/manual or unclassified legacy name wins; caller refreshes from native metadata.
+        if (current.get('name_source') == 'manual'
+                or (current.get('name') and not current.get('name_source'))
+                or current.get('name_auto') is True):
+            return False  # A concurrent CLI/manual, unclassified legacy, or explicit auto opt-in wins; caller refreshes.
         revision = current.get('name_revision', 0)
         revision = revision if type(revision) is int and revision >= 0 else 0
         policy_revision = current.get('name_policy_revision', 0)
@@ -322,7 +324,7 @@ def persist(home, session, *, shared_rename=False, expected_revision=None):
         return  # Unified's view retains the title until the first native save.
     source = session.get('titleSource', 'automatic')
     title = session.get('title', '')
-    if not shared_rename and source == 'manual' and not session.get('historyManaged') and not automatic(session):
+    if not shared_rename and source == 'manual' and not session.get('historyManaged') and session.get('autoName') is False:
         reassert_manual(home, session)
     elif title and (shared_rename or title not in PLACEHOLDERS):
         store.set_name(title[:200], source='manual' if shared_rename else

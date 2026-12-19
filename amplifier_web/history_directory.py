@@ -514,10 +514,16 @@ class HistoryDirectory:
                     continue
                 row = json.loads(raw)
                 confirmed = (row.get('nativeNameRevision', 0), row.get('nativeNamePolicyRevision', 0), row.get('title')) in (naming_proofs or {}).get((native['nativeProject'], native['nativeIdentity']), ())
-                name_current = confirmed or native.get('nameRevision', 0) >= row.get('nativeNameRevision', 0)
-                nameless_manual = (not native.get('name') and native.get('namePolicyRevision', 0) == 0
-                                   and row.get('titleSource') == 'manual' and not row.get('historyManaged'))
-                policy_current = not nameless_manual and (confirmed or name_current and native.get('namePolicyRevision', 0) >= row.get('nativeNamePolicyRevision', 0))
+                local_manual_optout = (
+                    native.get('nameSource') != 'manual'
+                    and not (native.get('name') and not native.get('nameSource'))
+                    and native.get('namePolicyRevision', 0) == 0
+                    and row.get('titleSource') == 'manual'
+                    and row.get('autoName') is False
+                    and not row.get('historyManaged')
+                )
+                name_current = not local_manual_optout and (confirmed or native.get('nameRevision', 0) >= row.get('nativeNameRevision', 0))
+                policy_current = not local_manual_optout and (confirmed or name_current and native.get('namePolicyRevision', 0) >= row.get('nativeNamePolicyRevision', 0))
                 row.update(nativeProject=native['nativeProject'], nativeIdentity=native['nativeIdentity'],
                            nativeAvailable=True, workspaceId=native.get('workspaceId'))
                 if name_current:
