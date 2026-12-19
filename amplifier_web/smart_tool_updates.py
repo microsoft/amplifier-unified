@@ -35,6 +35,25 @@ def retarget(row, previous, target):
     return result
 
 
+def _configured_environment_backend(data_dir):
+    """Return the enabled local test-environment backend, 'unknown', or None.
+
+    On platforms without POSIX private-file primitives, never open
+    test-environments.json here; return 'unknown' when the file exists so
+    passive unsupported-platform disclosure stays intact.
+    """
+    config_path = data_dir / 'test-environments.json'
+    if not config_path.exists():
+        return None
+    if not all(hasattr(os, name) for name in ('getuid', 'O_NOFOLLOW', 'O_DIRECTORY')):
+        return 'unknown'
+    from .test_environment_setup import read_json
+    raw = read_json(config_path)
+    if not isinstance(raw, dict) or not raw.get('enabled'):
+        return None
+    return raw.get('backend', 'docker')
+
+
 class ManagedUpdates:
     async def discard_update(self, previous_id, revision):
         """Remove only unused candidates belonging to this skipped revision.
@@ -75,15 +94,22 @@ class ManagedUpdates:
                              'label': row['name'], 'status': 'local', 'eligible': False,
                              'updateTier': 'other', 'usage': 'configured', 'usageEvidence': ['External MCP connection'],
                              'detail': 'Updated by its service owner or external package manager.'})
-        from .managed_runner_updates import update_sources
-        runner_rows = update_sources(self.service)
-        selected = {row['installationId'] for row in runner_rows if row.get('installationId')}
-        # The runner has a separate source policy. Never mutate a user's MCP
-        # connection or infer its pin from this runner's installed commit.
-        rows = [row for row in rows if row.get('installationId') not in selected
-                or any(server.get('installationId') == row.get('installationId') for server in self.state['servers'])]
-        from .managed_incus_updates import update_sources as incus_sources
-        return [*rows, *runner_rows, *incus_sources(self.service)]
+        data_dir = Path(self.service.data_dir)
+        backend = _configured_environment_backend(data_dir)
+        runner_rows = []
+        if backend in {'incus', 'unknown'}:
+            from .managed_runner_updates import update_sources
+            runner_rows = update_sources(self.service)
+            selected = {row['installationId'] for row in runner_rows if row.get('installationId')}
+            # The runner has a separate source policy. Never mutate a user's MCP
+            # connection or infer its pin from this runner's installed commit.
+            rows = [row for row in rows if row.get('installationId') not in selected
+                    or any(server.get('installationId') == row.get('installationId') for server in self.state['servers'])]
+        incus_rows = []
+        if backend in {'incus', 'unknown'} or (data_dir / 'test-runners.json').exists():
+            from .managed_incus_updates import update_sources as incus_sources
+            incus_rows = incus_sources(self.service)
+        return [*rows, *runner_rows, *incus_rows]
 
     async def stage_update(self, source):
         if source.get('runnerKind'):

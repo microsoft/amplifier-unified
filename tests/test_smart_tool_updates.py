@@ -186,3 +186,56 @@ async def test_activation_prunes_older_superseded_copies_and_keeps_one_rollback(
         assert (manager.root / 'installs' / v3).exists()
     finally:
         await manager.close()
+
+
+async def test_update_sources_skips_legacy_incus_runner_checks_when_backend_not_incus(managed, tmp_path, monkeypatch):
+    from amplifier_web import managed_incus_updates, managed_runner_updates, test_environment_setup as setup
+
+    runner_calls = []
+    incus_calls = []
+    monkeypatch.setattr(managed_runner_updates, 'update_sources', lambda app: (runner_calls.append(app), [{'id': 'managed-runner:dtu', 'runnerKind': 'managed-dtu-core'}])[1])
+    monkeypatch.setattr(managed_incus_updates, 'update_sources', lambda app: (incus_calls.append(app), [{'id': 'managed-runner:incus:local', 'runnerKind': 'managed-incus-engine'}])[1])
+
+    # Absent test-environments.json and test-runners.json: neither legacy updater runs.
+    rows = managed.update_sources()
+    assert runner_calls == [] and incus_calls == []
+    assert [r['installationId'] for r in rows] == ['old']
+
+    # Docker or Sandbox or disabled config: legacy runner/incus updaters are skipped.
+    for config in (
+        {'enabled': True, 'backend': 'docker', 'installationId': 'old'},
+        {'enabled': True, 'backend': 'sandbox', 'installationId': 'old'},
+        {'enabled': False, 'backend': 'incus', 'installationId': 'old'},
+    ):
+        setup.write_json(tmp_path / 'test-environments.json', config)
+        rows = managed.update_sources()
+        assert runner_calls == [] and incus_calls == []
+        assert [r['installationId'] for r in rows] == ['old']
+
+    # Sandbox + remote test-runners.json: runner_updates still skipped, remote incus_updates runs.
+    setup.write_json(tmp_path / 'test-environments.json', {'enabled': True, 'backend': 'sandbox'})
+    setup.write_json(tmp_path / 'test-runners.json', {'version': 1, 'runners': []})
+    rows = managed.update_sources()
+    assert runner_calls == [] and len(incus_calls) == 1
+    assert any(r.get('runnerKind') == 'managed-incus-engine' for r in rows)
+    (tmp_path / 'test-runners.json').unlink()
+    incus_calls.clear()
+
+    # Enabled Incus backend: both legacy updaters remain 100% preserved.
+    setup.write_json(tmp_path / 'test-environments.json', {'enabled': True, 'backend': 'incus', 'installationId': 'old'})
+    rows = managed.update_sources()
+    assert len(runner_calls) == 1 and len(incus_calls) == 1
+    assert {r.get('runnerKind') for r in rows if r.get('runnerKind')} == {'managed-dtu-core', 'managed-incus-engine'}
+
+
+def test_managed_runner_updates_never_classifies_sandbox_as_dtu_core(tmp_path):
+    from amplifier_web import managed_runner_updates, test_environment_setup as setup
+
+    app = SimpleNamespace(
+        data_dir=tmp_path,
+        smart_tools=SimpleNamespace(state={'installations': [{'id': 'a' * 24, 'commit': 'b' * 40, 'repository': 'https://github.com/bkrabach/amplifier-smart-tool-sandbox'}], 'servers': []}),
+    )
+    setup.write_json(tmp_path / 'test-environments.json', {
+        'enabled': True, 'backend': 'sandbox', 'installationId': 'a' * 24, 'commit': 'b' * 40,
+    })
+    assert managed_runner_updates.update_sources(app) == []
