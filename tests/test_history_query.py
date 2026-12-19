@@ -439,3 +439,56 @@ async def test_history_search_returns_more_than_three_matches():
 
     result = await history.query_history(service, {'action': 'search', 'query': 'needle'}, 's')
     assert len(result['items'][0]['matches']) == 15
+
+
+async def test_history_search_respects_aggregate_snippet_budget_and_tail_includes_newest():
+    from amplifier_web import history_query as history
+
+    # 1. Dense multi-session search stays within the 100k snippet budget and paginates accurately.
+    dense_sessions = [
+        {
+            'id': f's-{idx}',
+            'workspace': '/w',
+            'createdAt': 1000 - idx,
+            'messages': [
+                {'id': f'm-{idx}-{m}', 'role': 'assistant', 'text': ('x' * 120) + ' needle ' + ('y' * 280)}
+                for m in range(25)
+            ],
+        }
+        for idx in range(40)
+    ]
+    dense_service = _query_service(dense_sessions)
+    search_page = await history.query_history(
+        dense_service, {'action': 'search', 'query': 'needle', 'limit': 40}, 's-0'
+    )
+    total_snippet_chars = sum(
+        len(match['snippet']) for item in search_page['items'] for match in item.get('matches', [])
+    )
+    assert total_snippet_chars <= 100_000
+    assert search_page['scanned'] < 40
+    assert search_page['next_offset'] == search_page['scanned']
+
+    # 2. tail=True on oversized messages always returns the actual newest message(s) in order.
+    big_messages = [
+        {'id': f'b-{i}', 'role': 'assistant', 'text': f'MSG-{i}-' + ('Q' * 39_990)}
+        for i in range(10)
+    ]
+    big_session = {'id': 'big', 'workspace': '/w', 'createdAt': 1, 'messages': big_messages}
+    big_service = _query_service([big_session])
+    tail_page = await history.query_history(
+        big_service,
+        {'action': 'read', 'session_id': 'big', 'tail': True, 'limit': 10, 'text_limit': 40000},
+        'big',
+    )
+    assert tail_page['total_messages'] == 10
+    assert tail_page['next_offset'] is None
+    assert [m['index'] for m in tail_page['messages']] == [8, 9]
+    assert tail_page['messages'][-1]['text'].startswith('MSG-9-')
+
+    # 3. tail=True rejects explicit offset and non-read actions.
+    with pytest.raises(ValueError, match='tail'):
+        await history.query_history(
+            big_service, {'action': 'read', 'session_id': 'big', 'tail': True, 'offset': 0}, 'big'
+        )
+    with pytest.raises(ValueError, match='tail'):
+        await history.query_history(big_service, {'action': 'list', 'tail': True}, 'big')

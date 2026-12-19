@@ -31,6 +31,7 @@ SCHEMA = {"type": "object", "properties": {
 }, "required": ["action"], "additionalProperties": False}
 
 _READ_TEXT_BUDGET = 100_000
+_SEARCH_TEXT_BUDGET = 100_000
 _SEARCH_MATCHES_PER_SESSION = 25
 
 
@@ -126,6 +127,8 @@ async def query_history(service, args, caller_id):
     attribution = getattr(service, 'peer_attribution', None)
     resolver = attribution.resolve if attribution is not None else None
     action = args["action"]
+    if args.get("tail") and (action != "read" or "offset" in args):
+        raise ValueError("tail is only supported for read without offset")
     scope = selected_scope(args)
     query = args.get("query", "").casefold().strip()
     if action == "search" and not query:
@@ -216,36 +219,62 @@ async def query_history(service, args, caller_id):
             mark(timing, 'history.read.end')
         require(service, caller_id, session['id'], scope)
         start, requested_size = args.get("text_offset", 0), args.get("text_limit", 16000)
-        page_start = max(0, len(messages) - limit) if args.get("tail") and "offset" not in args else offset
         values = []
         remaining = _READ_TEXT_BUDGET
         from .peer_attribution import derive
-        selected = derive(session, messages[page_start:page_start + limit], resolver)
-        stopped_at = None
-        for i, row in enumerate(selected, page_start):
-            if values and remaining <= 0:
-                stopped_at = i
-                break
-            text = row.get("text", "")
-            take = min(requested_size, max(1, remaining))
-            chunk = text[start:start + take]
-            remaining -= len(chunk)
-            values.append({"index": i, "message_id": row.get("id"), "role": row.get("role"),
-                "text": chunk, "text_offset": start,
-                "next_text_offset": start + take if start + take < len(text) else None})
-            if row.get("attribution"):
-                values[-1]["attribution"] = row["attribution"]
-        next_offset = (
-            stopped_at
-            if stopped_at is not None
-            else (page_start + limit if page_start + limit < len(messages) else None)
-        )
+        if args.get("tail"):
+            window_start = max(0, len(messages) - limit)
+            window = derive(session, messages[window_start:], resolver)
+            reversed_values = []
+            for offset_in_window in range(len(window) - 1, -1, -1):
+                i = window_start + offset_in_window
+                row = window[offset_in_window]
+                text = row.get("text", "")
+                needed = min(requested_size, max(0, len(text) - start))
+                if reversed_values and (remaining <= 0 or needed > remaining):
+                    break
+                take = min(requested_size, max(1, remaining))
+                chunk = text[start:start + take]
+                remaining -= len(chunk)
+                entry = {"index": i, "message_id": row.get("id"), "role": row.get("role"),
+                    "text": chunk, "text_offset": start,
+                    "next_text_offset": start + take if start + take < len(text) else None}
+                if row.get("attribution"):
+                    entry["attribution"] = row["attribution"]
+                reversed_values.append(entry)
+            values = list(reversed(reversed_values))
+            next_offset = None
+        else:
+            selected = derive(session, messages[offset:offset + limit], resolver)
+            stopped_at = None
+            for i, row in enumerate(selected, offset):
+                if values and remaining <= 0:
+                    stopped_at = i
+                    break
+                text = row.get("text", "")
+                take = min(requested_size, max(1, remaining))
+                chunk = text[start:start + take]
+                remaining -= len(chunk)
+                values.append({"index": i, "message_id": row.get("id"), "role": row.get("role"),
+                    "text": chunk, "text_offset": start,
+                    "next_text_offset": start + take if start + take < len(text) else None})
+                if row.get("attribution"):
+                    values[-1]["attribution"] = row["attribution"]
+            next_offset = (
+                stopped_at
+                if stopped_at is not None
+                else (offset + limit if offset + limit < len(messages) else None)
+            )
         return {**base, "session": _identity(session), "revision": revision,
                 "total_messages": len(messages), "messages": values,
                 "next_offset": next_offset}
     page = sessions
     items, errors = [], []
+    remaining_search_budget = _SEARCH_TEXT_BUDGET
+    sessions_scanned = 0
     for session in page:
+        if action == "search" and items and remaining_search_budget <= 0:
+            break
         item = _identity(session)
         if action == "search":
             metadata_match = any(query in str(item.get(k) or "").casefold() for k in ("id", "title", "description", "workspace"))
@@ -259,17 +288,32 @@ async def query_history(service, args, caller_id):
                 require(service, caller_id, session['id'], scope)
             except AppError:
                 errors.append({'session_id':session['id'],'reason':'History scope changed during the read; refresh the catalog.'})
+                sessions_scanned += 1
                 continue
             matches = []
+            matches_truncated = False
+            budget_exhausted_before_session = False
             for i, row in enumerate(rows):
                 text = row.get("text", "")
                 at = text.casefold().find(query)
                 if at >= 0:
+                    snippet = text[max(0, at - 80):at + 240]
+                    if len(snippet) > remaining_search_budget:
+                        if not matches and items:
+                            budget_exhausted_before_session = True
+                            break
+                        if matches:
+                            matches_truncated = True
+                            break
                     matches.append({"index": i, "message_id": row.get("id"), "role": row.get("role"),
-                                    "snippet": text[max(0, at - 80):at + 240]})
+                                    "snippet": snippet})
+                    remaining_search_budget -= len(snippet)
                     if len(matches) == _SEARCH_MATCHES_PER_SESSION:
                         break
+            if budget_exhausted_before_session:
+                break
             if not metadata_match and not matches:
+                sessions_scanned += 1
                 continue
             from .peer_attribution import derive
             matched_rows = [rows[item['index']] for item in matches]
@@ -278,7 +322,10 @@ async def query_history(service, args, caller_id):
                 if row.get('attribution'):
                     match['attribution'] = row['attribution']
             item.update(matches=matches, revision=revision)
+            if matches_truncated:
+                item["matches_truncated"] = True
         items.append(item)
-    return {**base, "items": items, "errors": errors, "scanned": len(page),
-            "next_offset": offset + limit if offset + limit < total else None,
+        sessions_scanned += 1
+    return {**base, "items": items, "errors": errors, "scanned": sessions_scanned,
+            "next_offset": offset + sessions_scanned if offset + sessions_scanned < total else None,
             "pagination": "offset pages catalog sessions, including nonmatches; follow next_offset even if items is empty"}
