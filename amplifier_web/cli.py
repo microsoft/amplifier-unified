@@ -21,6 +21,7 @@ _LOG = logging.getLogger(__name__)
 # Bounded backoff schedule (~4 minutes) for re-binding deferred non-loopback
 # addresses (e.g. a disconnected VPN/Tailscale interface) without infinite polling.
 _DEFERRED_BIND_DELAYS = (2.0, 5.0, 10.0, 20.0, 30.0, 60.0, 60.0, 60.0)
+_DEFERRED_BIND_SHUTDOWN_TIMEOUT = 15.0
 
 
 def _data_dir(value: str | None) -> Path:
@@ -495,9 +496,10 @@ def _listener_sockets(binds, port, *, deferred: list[str] | None = None):
         yield sockets
 
 
-def _bind_recovery_sockets(host: str, port: int) -> list[socket.socket]:
-    """Attempt a single non-fatal bind of a deferred listener host."""
-    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
+async def _bind_recovery_sockets(host: str, port: int) -> list[socket.socket]:
+    """Attempt a single non-fatal bind of a deferred listener host without blocking the loop."""
+    loop = asyncio.get_running_loop()
+    infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
     if not infos:
         raise socket.gaierror(socket.EAI_NONAME, "No listener addresses")
     available: list[socket.socket] = []
@@ -543,6 +545,70 @@ def _warn_stderr(message: str) -> None:
         pass
 
 
+async def _shutdown_recovered_listeners(
+    servers: list[asyncio.AbstractServer],
+    handlers: list,
+    owned: ExitStack,
+    *,
+    timeout: float = _DEFERRED_BIND_SHUTDOWN_TIMEOUT,
+) -> None:
+    """Stop recovered listeners without awaiting unbounded srv.wait_closed().
+
+    Follows aiohttp's TCPSite.stop() / BaseRunner.cleanup() order: stop
+    accepting first, then close active client connections through each handler
+    with a bounded timeout. On Python 3.13, awaiting srv.wait_closed() before
+    closing clients blocks until every open connection drops, hanging teardown
+    and blocking subsequent on_cleanup callbacks such as service.close().
+    """
+    for srv in servers:
+        with suppress(Exception):
+            srv.close()
+    if handlers:
+        with suppress(Exception):
+            await asyncio.sleep(0)
+    for handler in handlers:
+        with suppress(Exception):
+            handler.pre_shutdown()
+    for handler in handlers:
+        with suppress(Exception):
+            await handler.shutdown(timeout)
+    for srv in servers:
+        if hasattr(srv, "close_clients"):
+            with suppress(Exception):
+                srv.close_clients()
+    owned.close()
+
+
+async def _attach_recovered_sockets(app, loop, new_sockets: list[socket.socket], secure, access_log_class):
+    """Attach recovered listening sockets to the running aiohttp application."""
+    attached_servers: list[asyncio.AbstractServer] = []
+    handler = None
+    try:
+        handler = app._make_handler(
+            loop=loop,
+            access_log_class=access_log_class,
+            access_log_format='%a %t "%r" %s %b',
+        )
+        for sock in new_sockets:
+            attached_servers.append(
+                await loop.create_server(handler, sock=sock, ssl=secure, backlog=128)
+            )
+        return handler, attached_servers
+    except BaseException:
+        for srv in attached_servers:
+            with suppress(Exception):
+                srv.close()
+        if handler is not None and attached_servers:
+            with suppress(Exception):
+                handler.pre_shutdown()
+            with suppress(Exception):
+                await handler.shutdown(0)
+        for sock in new_sockets:
+            with suppress(Exception):
+                sock.close()
+        raise
+
+
 def _deferred_bind_recovery(deferred: list[str], port: int, secure, access_log_class):
     """Return an aiohttp cleanup_ctx that retries deferred EADDRNOTAVAIL binds with bounded backoff."""
     async def lifetime(app):
@@ -561,7 +627,8 @@ def _deferred_bind_recovery(deferred: list[str], port: int, secure, access_log_c
                 next_remaining: list[str] = []
                 for host in remaining:
                     try:
-                        new_sockets = _bind_recovery_sockets(host, port)
+                        bound = _bind_recovery_sockets(host, port)
+                        new_sockets = await bound if inspect.isawaitable(bound) else bound
                     except OSError as exc:
                         if exc.errno == errno.EADDRNOTAVAIL:
                             next_remaining.append(host)
@@ -581,23 +648,28 @@ def _deferred_bind_recovery(deferred: list[str], port: int, secure, access_log_c
                             f"after non-transient error ({exc.errno or type(exc).__name__})."
                         )
                         continue
-                    attached_servers: list[asyncio.AbstractServer] = []
                     try:
-                        handler = app._make_handler(
-                            loop=loop,
-                            access_log_class=access_log_class,
-                            access_log_format='%a %t "%r" %s %b',
+                        handler, attached_servers = await _attach_recovered_sockets(
+                            app, loop, new_sockets, secure, access_log_class
                         )
-                        for sock in new_sockets:
-                            attached_servers.append(
-                                await loop.create_server(handler, sock=sock, ssl=secure, backlog=128)
-                            )
-                    except BaseException:
-                        for srv in attached_servers:
-                            srv.close()
-                        for sock in new_sockets:
-                            sock.close()
-                        raise
+                    except Exception as exc:
+                        _LOG.warning(
+                            "Stopped retrying deferred bind address after listener attach failure",
+                            extra={
+                                "event": "listener.bind_recovery_abandoned",
+                                "host": host,
+                                "port": port,
+                                "errno": getattr(exc, "errno", None),
+                                "error": type(exc).__name__,
+                                "attempt": attempt,
+                            },
+                            exc_info=True,
+                        )
+                        _warn_stderr(
+                            f"Warning: stopped retrying bind address {host}, port {port} "
+                            f"after listener attach error ({getattr(exc, 'errno', None) or type(exc).__name__})."
+                        )
+                        continue
                     for sock in new_sockets:
                         owned.callback(sock.close)
                     handlers.append(handler)
@@ -638,19 +710,24 @@ def _deferred_bind_recovery(deferred: list[str], port: int, secure, access_log_c
         try:
             yield
         finally:
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
-            for srv in servers:
-                srv.close()
-            for srv in servers:
-                with suppress(Exception):
-                    await srv.wait_closed()
-            for handler in handlers:
-                with suppress(Exception):
-                    handler.pre_shutdown()
-                    await handler.shutdown(60.0)
-            owned.close()
+            try:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    _LOG.warning(
+                        "Deferred bind recovery task ended with an unexpected error",
+                        extra={
+                            "event": "listener.bind_recovery_error",
+                            "deferred_binds": list(pending),
+                            "port": port,
+                        },
+                        exc_info=True,
+                    )
+            finally:
+                await _shutdown_recovered_listeners(servers, handlers, owned)
 
     return lifetime
 

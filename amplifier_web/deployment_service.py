@@ -25,6 +25,14 @@ MACOS_SERVICE_HELPER_RELATIVE = Path(
 )
 
 
+def valid_launchd_throttle_interval(plist: dict) -> bool:
+    """Return whether optional ThrottleInterval is absent (legacy) or the exact managed value."""
+    if "ThrottleInterval" not in plist:
+        return True
+    throttle = plist["ThrottleInterval"]
+    return type(throttle) is int and throttle == LAUNCHD_THROTTLE_INTERVAL
+
+
 def macos_service_helper() -> Path | None:
     """Return the signed Amplifier Service.app supervisor when installed on macOS."""
     if sys.platform != "darwin":
@@ -195,10 +203,8 @@ def _prepare_macos_launchd_helper(data_dir: Path | None = None) -> None:
     required = {"Label", "AmplifierUnifiedMarker", "ProgramArguments", "WorkingDirectory",
                 "EnvironmentVariables", "RunAtLoad", "KeepAlive", "StandardOutPath", "StandardErrorPath"}
     optional = {"AssociatedBundleIdentifiers", "ThrottleInterval"}
-    throttle = contents.get("ThrottleInterval")
-    valid_throttle = throttle is None or (type(throttle) is int and throttle == LAUNCHD_THROTTLE_INTERVAL)
     if (not required.issubset(contents) or (set(contents) - required - optional)
-            or not valid_throttle
+            or not valid_launchd_throttle_interval(contents)
             or contents.get("Label") != LAUNCHD_LABEL
             or contents.get("AmplifierUnifiedMarker") != LAUNCHD_MARKER):
         return
@@ -526,11 +532,9 @@ def registration_targets(contents, *, home, launcher, workspace, ownership):
         environment = value.get("EnvironmentVariables", {})
         associated = value.get("AssociatedBundleIdentifiers")
         valid_associated = associated is None or associated == [MACOS_APP_BUNDLE_ID]
-        throttle = value.get("ThrottleInterval")
-        valid_throttle = throttle is None or (type(throttle) is int and throttle == LAUNCHD_THROTTLE_INTERVAL)
         return (value.get("Label") == LAUNCHD_LABEL and value.get("AmplifierUnifiedMarker") == LAUNCHD_MARKER
                 and valid_associated
-                and valid_throttle
+                and valid_launchd_throttle_interval(value)
                 and unwrap_macos_service_helper(value.get("ProgramArguments", [])) == command
                 and value.get("WorkingDirectory") == str(workspace)
                 and environment.get("AMPLIFIER_SESSION_STATE_HOME") == str(ownership)
