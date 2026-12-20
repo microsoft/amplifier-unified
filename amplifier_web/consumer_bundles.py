@@ -330,9 +330,11 @@ def stage_bundle(source, destination, *, expected_sha256, target, on_created=Non
     if _io_path(destination.parent).resolve() != _io_path(destination.parent):
         raise ValueError("Staging parent cannot contain links")
     _create_stage_dir(destination)  # No existing directory is ever reused or removed.
+    handed_off = False
     try:
         if on_created is not None:
             on_created(destination)
+            handed_off = True
         for entry in value["files"]:
             relative = _path(entry["path"])
             output = destination / relative
@@ -345,7 +347,7 @@ def stage_bundle(source, destination, *, expected_sha256, target, on_created=Non
         # Detect source changes during copying before giving a caller the stage.
         validate_bundle(destination, expected_sha256=expected_sha256, target=target)
     except BaseException:
-        if on_created is None:
+        if not handed_off:
             shutil.rmtree(_io_path(destination))
         raise
     return {"schema_version": 1, "status": "staged", "version": value["version"],

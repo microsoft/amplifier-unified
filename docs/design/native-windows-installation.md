@@ -805,9 +805,15 @@ terminal.
 **Records**, private, in `config\services`: `launcher-refresh-request.json`
 (hosts write it: the request, the main task's registration, the launcher's
 identity, the target generation, `open` or `closed`, and the hold),
-`launcher-refresh.json` (the helper's state and result) and the journal of the
-refresh. Every journal names the main task's registration; the journal of an
-automatic refresh also names its request.
+`launcher-refresh-prepare.json` (private pre-stop staging ownership record
+binding the sibling `launcher-not-used*` path to its path-independent directory
+identity until ownership transfers to the rollback journal or sweep),
+`launcher-refresh.json` (the helper's state, timing and result) and the journal
+of the refresh. Every journal names the main task's registration; the journal
+of an automatic refresh also names its request. A payload file modified between
+pre-stop qualification and swap is caught by the restarted host's full startup
+inventory (`apply_environment` -> `runtime(root)`), which fails readiness and
+triggers full rollback.
 
 **The rules.** No clock decides safety; time limits decide only when a side
 gives up.

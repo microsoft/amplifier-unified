@@ -340,14 +340,14 @@ async def refresh(root, evidence, group, fixture, *, automatic=False):
     runtime = consumer_updates.selected_runtime(selected['folder'], qualified)
     network = fixture.load('update_network_proof', ROOT / 'tests/fixtures/consumer_windows_network.py')
     network_proof = network.prove(runtime.folder, group)
-    if automatic:
-        # The new launcher uses the same root, but may add executables. Cover
-        # every prospective destination (both final host and pre-stop staging
-        # sibling slots) before either refresh can execute it.
-        rel_exes = [path.relative_to(runtime.folder) for path in sorted(runtime.folder.rglob('*.exe'))]
-        staging_slots = ('launcher-not-used', 'launcher-not-used-2', 'launcher-not-used-3')
-        destinations = [root / slot / rel for slot in ('host', *staging_slots) for rel in rel_exes]
-        assert destinations and int(fixture.firewall('add', group, destinations)) >= len(destinations)
+    # Cover prospective executables in both the final host and pre-stop staging
+    # sibling slots before either manual or automatic refresh can execute them.
+    rel_exes = [path.relative_to(runtime.folder) for path in sorted(runtime.folder.rglob('*.exe'))]
+    next_staging = owner._free_staging(home, root).name
+    staging_slots = dict.fromkeys((next_staging, 'launcher-not-used', 'launcher-not-used-2', 'launcher-not-used-3'))
+    slots = ('host', *staging_slots) if automatic else tuple(staging_slots)
+    destinations = [root / slot / rel for slot in slots for rel in rel_exes]
+    assert destinations and int(fixture.firewall('add', group, destinations)) >= len(destinations)
     os.environ.update(runtime.environment())
     service = owner.TaskService(home)
     owner._task_environment(service, home)

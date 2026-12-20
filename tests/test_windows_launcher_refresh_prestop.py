@@ -536,7 +536,225 @@ async def test_journal_only_staging_leftover_does_not_stop_service_and_rejects_m
     await refresh._undo(t.service, t.home, bad_journal, wait=1, earlier=True)
     assert (outside / "keep.txt").read_text() == "keep"
 
-    # Setup journals must reject staging fields.
-    setup_journal = {**journal, "setup": {"root": str(t.root)}, "wasRunning": False, "setupTask": "<Task/>"}
-    with pytest.raises(refresh.Refused):
-        upgrade._maintenance_journal(t.root, setup_journal["setup"], setup_journal)
+    # Setup journals must reject staging fields independently on an otherwise valid Setup journal.
+    old_ident = generations.bootstrap_identity(t.service.launcher)
+    valid_setup = {
+        **journal,
+        "previous": str(t.root / f"launcher-{t.old[0]}-{old_ident['digest'][:8]}"),
+        "setup": {"root": str(t.root)},
+        "wasRunning": False,
+        "setupTask": "<Task/>",
+    }
+    valid_setup.pop("staging", None)
+    valid_setup.pop("stagingIdentity", None)
+    upgrade._maintenance_journal(t.root, valid_setup["setup"], valid_setup)
+    for bad_key in ("staging", "stagingIdentity"):
+        with pytest.raises(refresh.Refused):
+            upgrade._maintenance_journal(
+                t.root, valid_setup["setup"], {**valid_setup, bad_key: journal[bad_key]}
+            )
+
+
+@pytest.mark.asyncio
+async def test_transient_permission_error_during_staging_retries_cleanly(installed, monkeypatch):
+    t = installed
+    real_stage = consumer_bundles.stage_bundle
+    attempts = {"count": 0}
+
+    def flaky_stage(source, destination, *, expected_sha256, target, on_created=None):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            destination.mkdir()
+            if on_created is not None:
+                on_created(destination)
+            (destination / "partial.txt").write_text("partial")
+            raise PermissionError("transient Windows Defender lock")
+        return real_stage(source, destination, expected_sha256=expected_sha256, target=target, on_created=on_created)
+
+    async def fast_sleep(_):
+        pass
+
+    monkeypatch.setattr(consumer_bundles, "stage_bundle", flaky_stage)
+    monkeypatch.setattr(refresh.asyncio, "sleep", fast_sleep)
+
+    result = await refresh.refresh(t.service, t.home, process=t.process)
+    assert attempts["count"] == 2
+    assert result["ok"] is True and result["state"] == "refreshed"
+    assert native.qualification(t.root)["qualification"]["version"] == t.new[0]
+    assert not (t.root / "launcher-not-used").exists()
+    assert not (t.root / "launcher-not-used-2").exists()
+
+
+@pytest.mark.asyncio
+async def test_on_created_callback_failure_removes_empty_directory(installed, monkeypatch):
+    t = installed
+    real_write = refresh.write_json
+
+    def fail_prepare_write(home, name, value):
+        if name == refresh.PREPARE:
+            raise OSError("disk full writing PREPARE")
+        return real_write(home, name, value)
+
+    monkeypatch.setattr(refresh, "write_json", fail_prepare_write)
+    result = await refresh.refresh(t.service, t.home, process=t.process)
+    assert result["ok"] is False and result["state"] == "unchanged"
+    assert t.service.events == []
+    assert not (t.root / "launcher-not-used").exists()
+    assert refresh.read_json(t.home, refresh.PREPARE) is None
+
+
+@pytest.mark.asyncio
+async def test_post_rename_directory_substitution_preserves_substituted_dir_on_rollback(installed, monkeypatch):
+    t = installed
+    real_move = refresh._move
+    moves = {"count": 0}
+    substituted_sentinel = None
+
+    async def hijacked_move(source, target):
+        nonlocal substituted_sentinel
+        moves["count"] += 1
+        if moves["count"] == 2:
+            # Second move is staging -> host; plant a different directory at host instead.
+            Path(target).mkdir()
+            substituted_sentinel = Path(target) / "unexpected-owner.txt"
+            substituted_sentinel.write_text("must survive rollback")
+            return
+        return await real_move(source, target)
+
+    monkeypatch.setattr(refresh, "_move", hijacked_move)
+    result = await refresh.refresh(t.service, t.home, process=t.process)
+    assert result["ok"] is False and result["rolledBack"] is True and result["ready"] is True
+    assert native.runtime(t.root).manifest["source"] == t.old[1]
+    # The unexpected directory moved from host -> unused must NOT have been deleted.
+    unused = t.root / "launcher-not-used-2"
+    assert (unused / "unexpected-owner.txt").read_text() == "must survive rollback"
+    assert str(unused) in result["message"]
+
+
+@pytest.mark.asyncio
+async def test_public_recover_and_host_not_ready_closure_sweep_abandoned_prepare_while_check_is_readonly(installed, monkeypatch):
+    t = installed
+    abandoned = t.root / "launcher-not-used"
+    abandoned.mkdir()
+    (abandoned / "partial.txt").write_text("partial")
+    ident = refresh._directory_identity(abandoned, owned_root=t.root)
+    refresh.write_json(t.home, refresh.PREPARE, {
+        "schema": 1, "staging": str(abandoned), "manifestSha256": "0" * 64, "dirIdentity": ident,
+    })
+
+    # --check must remain strictly read-only.
+    check_res = await refresh.refresh(t.service, t.home, check=True)
+    assert check_res["ok"] is True and abandoned.exists()
+    assert refresh.read_json(t.home, refresh.PREPARE) is not None
+
+    # Public --recover sweeps abandoned PREPARE under the lock without stopping the service.
+    rec_res = await refresh.refresh(t.service, t.home, recover=True)
+    assert rec_res["ok"] is True and t.service.events == []
+    assert not abandoned.exists()
+    assert refresh.read_json(t.home, refresh.PREPARE) is None
+
+    # Host-side expired not-ready closure via follow._poll_once also sweeps abandoned PREPARE.
+    abandoned2 = t.root / "launcher-not-used"
+    abandoned2.mkdir()
+    ident2 = refresh._directory_identity(abandoned2, owned_root=t.root)
+    refresh.write_json(t.home, refresh.PREPARE, {
+        "schema": 1, "staging": str(abandoned2), "manifestSha256": "0" * 64, "dirIdentity": ident2,
+    })
+    run_id = _attach_run_controls(t)
+    req = _request_for(t, hold=None)
+    req["at"] = 1.0
+    refresh.write_json(t.home, refresh.REQUEST, req)
+    refresh.write_json(t.home, refresh.RECORD, {
+        "schema": 1, "request": req["id"], "state": "preparing", "run": run_id, "prepared": False,
+    })
+
+    class DummyService:
+        lock = asyncio.Lock()
+        state = {"updates": {"launcherRefresh": {}}}
+
+        def _save_changes(self, **kw):
+            pass
+
+    manager = SimpleNamespace(home=t.home, service=DummyService(), closed=False)
+    follow = follow_mod._Follow(
+        spec=SimpleNamespace(registration_id=t.service.registration),
+        run=run_id, request=req, opened_here=True, fence=True, phase="waiting",
+    )
+    monkeypatch.setattr(follow_mod, "_stopping", lambda f: False)
+    async def noop(*a, **kw):
+        pass
+    monkeypatch.setattr(follow_mod, "_publish", noop)
+    monkeypatch.setattr(follow_mod, "_remove", noop)
+    done = await follow_mod._poll_once(manager, follow)
+    assert done is True
+    assert not abandoned2.exists()
+    assert refresh.read_json(t.home, refresh.PREPARE) is None
+
+
+@pytest.mark.asyncio
+async def test_undo_disposes_unpromoted_staging_after_restarting_service(installed, monkeypatch):
+    t = installed
+    order = []
+    orig_start = t.service.start
+    real_dispose = refresh._dispose_staging
+
+    def traced_start():
+        order.append("start")
+        orig_start()
+
+    async def traced_dispose(*args, **kwargs):
+        order.append("dispose")
+        return await real_dispose(*args, **kwargs)
+
+    # Trigger refusal after stop but before swap by mutating consumer-install.json during stop.
+    orig_stop = t.service.stop
+    mutated = {"done": False}
+
+    def mutate_once():
+        orig_stop()
+        if not mutated["done"]:
+            mutated["done"] = True
+            receipt = json.loads((t.root / native.RECEIPT).read_text())
+            (t.root / native.RECEIPT).write_text(json.dumps(receipt, indent=2))
+
+    t.service.stop = mutate_once
+    t.service.start = traced_start
+    monkeypatch.setattr(refresh, "_dispose_staging", traced_dispose)
+
+    result = await refresh.refresh(t.service, t.home, process=t.process)
+    assert result["ok"] is False and result["ready"] is True
+    assert order == ["start", "dispose"]
+
+
+def test_task_time_budget_matches_xml_execution_time_limit():
+    from amplifier_web import windows_launcher_task as task
+    assert task.TASK_EXECUTION_TIME_LIMIT == "PT1H"
+    assert task.TASK_TIME_BUDGET_SECONDS == 3600
+
+
+@pytest.mark.skipif(__import__("os").name != "nt", reason="Requires Windows TokenUser/NTFS/private DACL")
+@pytest.mark.asyncio
+async def test_native_windows_directory_identity_rename_and_extended_discard(tmp_path):
+    """Exercise real Windows NTFS directory identity across rename and \\\\?\\ extended-path discard."""
+    from amplifier_web.windows_files import create_private_directory
+    root = tmp_path / "Amplifier"
+    create_private_directory(root)
+    staging = root / "launcher-not-used"
+    create_private_directory(staging)
+    ident_before = refresh._directory_identity(staging, owned_root=root)
+    # Must round-trip cleanly through JSON with exact equality.
+    assert json.loads(json.dumps(ident_before)) == ident_before
+    # Same-volume rename preserves path-independent NTFS identity & ACL.
+    promoted = root / "host"
+    staging.rename(promoted)
+    assert refresh._directory_identity(promoted, owned_root=root) == ident_before
+    # A distinct directory at the same path has a different NTFS file index.
+    other = root / "launcher-not-used"
+    create_private_directory(other)
+    assert refresh._directory_identity(other, owned_root=root) != ident_before
+    # _discard handles nested paths cleanly via _io_path (\\?\).
+    deep = other / ("a" * 80) / ("b" * 80) / ("c" * 80)
+    deep.mkdir(parents=True)
+    (deep / "file.txt").write_text("ok")
+    assert await refresh._discard(other) is None
+    assert not other.exists()

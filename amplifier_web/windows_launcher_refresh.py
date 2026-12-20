@@ -622,6 +622,7 @@ async def refresh(service, home, *, check=False, recover=False, wait=180, proces
                     + (" Run this command again to refresh the launcher." if result["state"] != "rollback-incomplete" else "")}
         _retire(home)  # Only the record of a finished refresh can be here now.
         if recover:
+            await _sweep_abandoned_staging(home, Path(service.launcher).parent.parent)
             return {"ok": True, "changed": False, "action": "none",
                     "message": "No unfinished launcher refresh was found. Nothing was changed."}
         return await _run(service, home, wait, process)
@@ -713,11 +714,27 @@ async def _prepare_packaged(service, home, selected, root, receipts, process, st
 
     try:
         state["step"] = "copying the complete host"
-        await _settled(lambda: stage_bundle(
-            selected["source"], staging,
-            expected_sha256=delivery["manifestSha256"], target=delivery["target"],
-            on_created=on_created,
-        ))
+        for attempt in range(SETTLE_SECONDS * 2):
+            created_identity = None
+            try:
+                stage_bundle(
+                    selected["source"], staging,
+                    expected_sha256=delivery["manifestSha256"], target=delivery["target"],
+                    on_created=on_created,
+                )
+                break
+            except PermissionError:
+                if created_identity is not None:
+                    await _dispose_staging(
+                        home, root, staging, dir_identity=created_identity,
+                        manifest_sha256=delivery["manifestSha256"], retain_complete=False,
+                    )
+                    _clear_prepare(home, expected_staging=staging)
+                    created_identity = None
+                if attempt == SETTLE_SECONDS * 2 - 1:
+                    raise
+                staging = _free_staging(home, selected["store"])
+                await asyncio.sleep(0.5)
         staged_complete = True
         state["step"] = "checking the new launcher"
         runtime = _load_runtime_for_worker(staging, expected_sha256=delivery["manifestSha256"])
@@ -1265,19 +1282,26 @@ async def _undo(service, home, journal, wait, *, earlier=False):
         # The set-aside new launcher goes only after the disk shows the previous
         # state: until then its record is the list of start programs to remove.
         if not problems and unused.exists():
-            try:
-                proof = await asyncio.to_thread(_unused_proof, unused, journal)
-            except (OSError, ValueError, KeyError, TypeError):
-                # An incomplete install still belongs to this transaction.
-                # If immediate removal cannot finish, retain its identity but
-                # give future retention no authority to guess its contents.
-                leftover = await _discard(unused)
-                proof = {"kind": "unused-launcher", "unverified": True}
-            if unused.exists():
+            expected_staging_id = journal.get("stagingIdentity")
+            if (expected_staging_id is not None and root is not None
+                    and not _staging_matches_identity(unused, root, expected_staging_id)):
+                # The directory moved aside from `host` does not match our recorded
+                # staging identity (e.g. post-rename substitution). Preserve it untouched.
+                leftover = unused
+            else:
                 try:
-                    _retain_for_cleanup(home, unused, proof=proof)
-                except Exception:
-                    problems.append("the unused installation cleanup could not be recorded")
+                    proof = await asyncio.to_thread(_unused_proof, unused, journal)
+                except (OSError, ValueError, KeyError, TypeError):
+                    # An incomplete install still belongs to this transaction.
+                    # If immediate removal cannot finish, retain its identity but
+                    # give future retention no authority to guess its contents.
+                    leftover = await _discard(unused)
+                    proof = {"kind": "unused-launcher", "unverified": True}
+                if unused.exists():
+                    try:
+                        _retain_for_cleanup(home, unused, proof=proof)
+                    except Exception:
+                        problems.append("the unused installation cleanup could not be recorded")
     if problems:
         running, ready = await _observe(service, min(wait, 10))
         return {"rolledBack": False, "state": "rollback-incomplete", "changed": True, "settled": False,
@@ -1294,19 +1318,6 @@ async def _undo(service, home, journal, wait, *, earlier=False):
             Path(journal["wheel"]).unlink(missing_ok=True)
         except OSError:
             pass
-    # Dispose any unpromoted pre-stop staging directory without stopping a healthy service.
-    staging_raw = journal.get("staging")
-    staging_identity = journal.get("stagingIdentity")
-    if (not journal.get("setup") and isinstance(staging_raw, str)
-            and staging_identity is not None and root is not None):
-        staging_leftover = await _dispose_staging(
-            home, root, Path(staging_raw), dir_identity=staging_identity,
-            manifest_sha256=journal.get("replacementManifestSha256"),
-            retain_complete=False, reserved=(previous, unused, storage),
-        )
-        if leftover is None and staging_leftover is not None:
-            leftover = staging_leftover
-        _clear_prepare(home, expected_staging=staging_raw)
     if not journal.get("setup"):
         _retire(home)
     # The previous state is confirmed on disk. Now the app's own running state.
@@ -1321,6 +1332,20 @@ async def _undo(service, home, journal, wait, *, earlier=False):
                 running, ready = await _observe(service, wait)
         except Exception:
             running, ready = None, None
+    # Dispose any unpromoted pre-stop staging directory AFTER restoring the running
+    # app (or without stopping a healthy service when nothing changed).
+    staging_raw = journal.get("staging")
+    staging_identity = journal.get("stagingIdentity")
+    if (not journal.get("setup") and isinstance(staging_raw, str)
+            and staging_identity is not None and root is not None):
+        staging_leftover = await _dispose_staging(
+            home, root, Path(staging_raw), dir_identity=staging_identity,
+            manifest_sha256=journal.get("replacementManifestSha256"),
+            retain_complete=False, reserved=(previous, unused, storage),
+        )
+        if leftover is None and staging_leftover is not None:
+            leftover = staging_leftover
+        _clear_prepare(home, expected_staging=staging_raw)
     settled = bool(running and ready) if was_running else running is not None
     if journal.get("setup"):
         # This exact durable record also authorizes native Setup's later stage
@@ -1627,6 +1652,7 @@ async def automatic(home, request_id, *, service, wait=180, process=None,
                     return {}  # Setup still owns cleanup; never replace its authority.
                 request = read_json(home, REQUEST)
                 if not request or request.get("id") != request_id or request.get("status") != "open":
+                    await _sweep_abandoned_staging(home, Path(service.launcher).parent.parent)
                     return {}
                 if request.get("registration") != service.registration:
                     _retire_task(home)
