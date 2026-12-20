@@ -934,6 +934,8 @@ async def test_request_error_on_connect_is_surfaced_sanitized_and_isolated_from_
     caplog.clear()
     jwt_secret = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.SIGNATURE_SECRET'
     sk_secret = 'sk-ant-1234567890abcdef'
+    env_secret = 'env&KNOWN#SECRET value'
+    monkeypatch.setenv('PROBE_API_TOKEN', env_secret)
 
     async def fail_auth_with_secrets(*_args, **_kwargs):
         raise RequestError(
@@ -942,11 +944,13 @@ async def test_request_error_on_connect_is_surfaced_sanitized_and_isolated_from_
                 'Authentication required\n\x00\u202e'
                 'Bearer TOP_SECRET_BEARER '
                 'Authorization: Basic BASIC_SECRET_B64 '
-                'https://u:PASS_SECRET@h?token=QUERY_SECRET '
-                'token=BARE_TOKEN_SECRET secret=BARE_SECRET_VAL '
+                'https://u:PASS_SECRET@h?token=QUERY_SECRET&auth=AUTH_Q_SECRET '
+                f'token={env_secret} '
+                'token=BARE_TOKEN_SECRET secret=pa&AMP_TAIL_SECRET#HASH_TAIL_SECRET '
                 '{"token": "JSON_TOK_SECRET", "secret": "JSON_SEC_SECRET", '
                 '"api_key": "JSON_KEY_SECRET", "password": "two words secret"} '
-                f'x-api-key: HEADER_KEY_SECRET {sk_secret} {jwt_secret}'
+                f'x-api-key: HEADER_KEY_SECRET {sk_secret} {jwt_secret} '
+                'token="UNTERMINATED_SECRET'
             ),
             data={'secret': 'DATA_SECRET_2'},
         )
@@ -955,9 +959,11 @@ async def test_request_error_on_connect_is_surfaced_sanitized_and_isolated_from_
     with caplog.at_level(logging.WARNING, logger='amplifier_web.external_conversation'):
         await send(app, session, 'second', 'req-err-2')
     for secret in (
-        'TOP_SECRET_BEARER', 'BASIC_SECRET_B64', 'PASS_SECRET', 'QUERY_SECRET', 'DATA_SECRET_2',
-        'BARE_TOKEN_SECRET', 'BARE_SECRET_VAL', 'JSON_TOK_SECRET', 'JSON_SEC_SECRET',
+        'TOP_SECRET_BEARER', 'BASIC_SECRET_B64', 'PASS_SECRET', 'QUERY_SECRET', 'AUTH_Q_SECRET',
+        'DATA_SECRET_2', env_secret, 'KNOWN#SECRET', 'BARE_TOKEN_SECRET',
+        'AMP_TAIL_SECRET', 'HASH_TAIL_SECRET', 'JSON_TOK_SECRET', 'JSON_SEC_SECRET',
         'JSON_KEY_SECRET', 'two words secret', 'HEADER_KEY_SECRET', sk_secret, jwt_secret,
+        'UNTERMINATED_SECRET',
     ):
         assert secret not in session['error']
         assert secret not in caplog.text
