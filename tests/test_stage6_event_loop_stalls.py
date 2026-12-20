@@ -259,15 +259,110 @@ def test_running_idle_and_paused_saved_workers_settle_on_restart_and_resumed_run
         finally:
             await reloaded.close()
 
-        # Reopen a second time and verify BOTH node and retiredUsageNodes receipt agree on run-new
-        # and did not inherit old-provider/old-model from run-old.
+        # Reopen a second time and verify BOTH node and retiredUsageNodes receipt agree on run-new,
+        # did not inherit old-provider/old-model, AND delayed run-old is STILL rejected after reopen.
         reopened = AppService(data_dir=tmp_path / "app", workspace=tmp_path)
         try:
-            after = execution_working_set.snapshot(reopened._session(sid, hydrate=False))
+            reopened_row = reopened._session(sid, hydrate=False)
+            after = execution_working_set.snapshot(reopened_row)
             w_node = next(n for n in after["nodes"] if n["id"] == "worker-paused")
             w_receipt = next(r for r in after["retiredUsageNodes"] if r["id"] == "worker-paused")
             assert w_node["phase"] == "completed" and w_node["runId"] == "run-new" and w_node["revision"] == 2
             assert w_receipt["phase"] == "completed" and w_receipt["runId"] == "run-new" and w_receipt["revision"] == 2
+            assert "provider" not in w_node and "model" not in w_node
+            assert "provider" not in w_receipt and "model" not in w_receipt
+
+            # Delayed run-old event MUST still be rejected after reopen (no reliance on in-memory cache).
+            delayed_after_reopen = _worker_event(
+                sid, "worker-paused", phase="running", child_session_id="child-worker-paused", revision=1
+            )
+            delayed_after_reopen["runId"] = "run-old"
+            assert execution.ingest(reopened_row, delayed_after_reopen) is False
+
+            # Live worker with newer startedAt rejects older-timestamp runId even while running.
+            live_newer = _worker_event(sid, "worker-timed", phase="running", child_session_id="child-timed", revision=5)
+            live_newer.update(runId="run-newer", startedAt=200.0, runtimeOwnerId="rt-owner-1")
+            assert execution.ingest(reopened_row, live_newer) is True
+            older_while_live = _worker_event(sid, "worker-timed", phase="running", child_session_id="child-timed", revision=1)
+            older_while_live.update(runId="run-older", startedAt=100.0)
+            assert execution.ingest(reopened_row, older_while_live) is False
+            reloaded_timed = next(
+                n for n in execution_working_set.snapshot(reopened_row)["nodes"] if n["id"] == "worker-timed"
+            )
+            assert reloaded_timed["runId"] == "run-newer" and reloaded_timed["revision"] == 5
+
+            # Saved worker retains runtimeOwnerId so interrupt_runtime_execution settles it on runtime exit.
+            reopened._publish_changes(sessions={sid})
+            saved_timed = next(
+                n for n in execution_working_set.snapshot(reopened_row)["nodes"] if n["id"] == "worker-timed"
+            )
+            assert saved_timed.get("runtimeOwnerId") == "rt-owner-1"
+            execution.interrupt_runtime_execution(reopened_row, "rt-owner-1")
+            interrupted_timed = next(
+                n for n in execution_working_set.snapshot(reopened_row)["nodes"] if n["id"] == "worker-timed"
+            )
+            assert interrupted_timed["phase"] == "interrupted"
+        finally:
+            await reopened.close()
+
+    asyncio.run(scenario())
+
+
+def test_legacy_run_id_less_worker_receipt_upgrade_does_not_leak_old_provider_or_model(tmp_path: Path):
+    """Upgrading from a pre-PR retiredUsageNodes worker receipt (no runId, no saved node)
+    to a newly admitted named worker run must replace the legacy receipt without leaking
+    old provider/model metadata into the new placement.
+    """
+
+    async def scenario():
+        app = AppService(data_dir=tmp_path / "app", workspace=tmp_path)
+        try:
+            await app.dispatch("session.create", {"title": "Legacy receipt upgrade"})
+            row = app._session(hydrate=False)
+            sid = row["id"]
+            row["status"] = "working"
+            execution.ensure_turn(row, "turn-1")
+            for i in range(130):
+                execution.ingest(row, _llm_event(sid, i))
+            # Pre-PR format: worker receipt in retiredUsageNodes with NO runId and NO saved node.
+            row["execution"].setdefault("retiredUsageNodes", []).append(
+                {
+                    "id": "worker-legacy",
+                    "kind": "worker",
+                    "phase": "completed",
+                    "sessionId": "child-legacy",
+                    "rootSessionId": sid,
+                    "turnId": "turn-1",
+                    "revision": 5,
+                    "endedAt": 1000.0,
+                    "provider": "old-provider",
+                    "model": "old-model",
+                }
+            )
+            app._publish_changes(sessions={sid})
+        finally:
+            await app.close()
+
+        reloaded = AppService(data_dir=tmp_path / "app", workspace=tmp_path)
+        try:
+            row = reloaded._session(sid, hydrate=False)
+            run_evt = _worker_event(sid, "worker-legacy", phase="running", child_session_id="child-legacy", revision=1)
+            run_evt.update(runId="run-new", startedAt=2000.0)
+            assert execution.ingest(row, run_evt) is True
+            done_evt = _worker_event(sid, "worker-legacy", phase="completed", child_session_id="child-legacy", revision=2)
+            done_evt.update(runId="run-new", startedAt=2000.0, endedAt=2010.0)
+            assert execution.ingest(row, done_evt) is True
+            reloaded._publish_changes(sessions={sid})
+        finally:
+            await reloaded.close()
+
+        reopened = AppService(data_dir=tmp_path / "app", workspace=tmp_path)
+        try:
+            snap = execution_working_set.snapshot(reopened._session(sid, hydrate=False))
+            w_node = next(n for n in snap["nodes"] if n["id"] == "worker-legacy")
+            w_receipt = next(r for r in snap["retiredUsageNodes"] if r["id"] == "worker-legacy")
+            assert w_node["runId"] == "run-new" and w_node["revision"] == 2 and w_node["phase"] == "completed"
+            assert w_receipt["runId"] == "run-new" and w_receipt["revision"] == 2 and w_receipt["phase"] == "completed"
             assert "provider" not in w_node and "model" not in w_node
             assert "provider" not in w_receipt and "model" not in w_receipt
         finally:

@@ -2,7 +2,6 @@
 import copy
 import math
 import time
-from collections import OrderedDict
 
 from .execution_working_set import (
     current as current_execution,
@@ -13,8 +12,6 @@ from .execution_working_set import (
 from .token_usage import with_gross_tokens
 
 LIVE_PHASES={'running','working','starting','queued','pending','retrying','idle','pausing','paused','resuming'}
-_SUPERSEDED_WORKER_RUNS: OrderedDict[tuple[int, object, str], set[str]] = OrderedDict()
-_SUPERSEDED_WORKER_RUNS_MAX = 512
 
 
 def _empty_rollup():
@@ -461,32 +458,27 @@ def ingest(session,event):
     prior_topology = tuple(node.get(key) for key in ('kind', 'parentId', 'turnId')) if node else None
     if node:
         new_worker_run = False
-        if safe.get('kind') == 'worker' and safe.get('runId'):
-            run_key = (id(session), session.get('id'), identity)
-            superseded = _SUPERSEDED_WORKER_RUNS.get(run_key)
-            if superseded and safe['runId'] in superseded:
+        if (
+            safe.get('kind') == 'worker'
+            and node.get('kind') == 'worker'
+            and safe.get('runId')
+            and safe['runId'] != node.get('runId')
+        ):
+            safe_start = safe.get('startedAt')
+            node_start = node.get('startedAt')
+            both_timed = isinstance(safe_start, (int, float)) and isinstance(node_start, (int, float))
+            # Reject demonstrably older runs against both live and settled workers.
+            if both_timed and safe_start < node_start:
                 return False
-            if safe['runId'] != node.get('runId'):
-                # Reject an older-timestamp run trying to overwrite a newer settled run.
-                if (
-                    node.get('phase') not in LIVE_PHASES
-                    and node.get('endedAt')
-                    and isinstance(safe.get('startedAt'), (int, float))
-                    and isinstance(node.get('startedAt'), (int, float))
-                    and safe['startedAt'] < node['startedAt']
-                ):
-                    return False
-                new_worker_run = True
-                prior_run_id = node.get('runId')
-                if isinstance(prior_run_id, str) and prior_run_id:
-                    seen_runs = _SUPERSEDED_WORKER_RUNS.get(run_key)
-                    if seen_runs is None:
-                        seen_runs = set()
-                        _SUPERSEDED_WORKER_RUNS[run_key] = seen_runs
-                    seen_runs.add(prior_run_id)
-                    _SUPERSEDED_WORKER_RUNS.move_to_end(run_key)
-                    while len(_SUPERSEDED_WORKER_RUNS) > _SUPERSEDED_WORKER_RUNS_MAX:
-                        _SUPERSEDED_WORKER_RUNS.popitem(last=False)
+            # A settled worker (other than interrupted, which is resumable after restart)
+            # requires a strictly newer startedAt to admit a different runId.
+            if (
+                node.get('phase') not in LIVE_PHASES
+                and node.get('phase') != 'interrupted'
+                and not (both_timed and safe_start > node_start)
+            ):
+                return False
+            new_worker_run = True
         if not new_worker_run and safe.get('revision', 0) < node.get('revision', 0): return False
         if node.get('phase') == 'outcome_unknown' and safe.get('phase') in LIVE_PHASES and safe.get('revision', 0) <= node.get('revision', 0): return False
         if node.get('kind') == 'llm' and node.get('endedAt') and not safe.get('endedAt') and safe.get('revision', 0) <= node.get('revision', 0): return False

@@ -247,8 +247,7 @@ def accounting_projection(tree, *, _retired=None):
             and row.get('kind') == 'worker'
             and prior is not None
             and bool(row.get('runId'))
-            and bool(prior.get('runId'))
-            and row['runId'] != prior['runId']
+            and row['runId'] != prior.get('runId')
         )
         if prior and not new_worker_run and (row.get('revision', 0), bool(row.get('endedAt'))) < (prior.get('revision', 0), bool(prior.get('endedAt'))):
             continue
