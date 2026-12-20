@@ -375,31 +375,45 @@ def test_running_llm_promoted_and_completed_never_reverts_retired_receipt(tmp_pa
     asyncio.run(scenario())
 
 
-def test_voice_seconds_and_matching_key_custom_retired_receipt_refuse_lossy_promotion(tmp_path: Path):
-    """Settled liveObservation nodes with accounting fields stripped by storage (e.g.
-    voiceSeconds) and retiredUsageNodes with custom fields even on matching keys must
-    refuse promotion rather than silently dropping data.
+def test_voice_accounting_lifecycle_and_matching_key_custom_retired_receipt(tmp_path: Path):
+    """Voice accounting fields (voiceSeconds, usageFinalized) must survive active->settled
+    promotion, retirement, subsequent ingests, and reload; matching-key custom retired
+    receipts and non-preserved usage contributions must refuse promotion.
     """
 
     async def scenario():
         app = AppService(data_dir=tmp_path / "app", workspace=tmp_path)
         try:
-            # Case 1: settled liveObservation LLM carrying voiceSeconds.
-            await app.dispatch("session.create", {"title": "Voice accounting"})
+            # Case 1: running liveObservation voice LLM promoted, then completed, retired, and rebuilt.
+            await app.dispatch("session.create", {"title": "Voice lifecycle"})
             row_voice = app._session(hydrate=False)
             sid_voice = row_voice["id"]
+            row_voice["status"] = "working"
             execution.ensure_turn(row_voice, "turn-1")
-            for i in range(130):
-                evt = _llm_event(sid_voice, i)
-                if i == 0:
-                    evt["usage"]["voiceSeconds"] = 12.0
-                    evt["usage"]["usageFinalized"] = True
-                execution.ingest(row_voice, evt)
-            del evt
+            for i in range(129):
+                execution.ingest(row_voice, _llm_event(sid_voice, i))
+            voice_evt = _llm_event(sid_voice, 200, phase="running", input_tokens=0, output_tokens=0, cost=0.0)
+            voice_evt["usage"]["voiceSeconds"] = 12.0
+            voice_evt["usage"]["usageFinalized"] = False
+            execution.ingest(row_voice, voice_evt)
+            del voice_evt
             app._publish_changes(sessions={sid_voice})
-            assert dict.__contains__(row_voice, "execution"), "lossy voiceSeconds node must not promote"
-            execution.ingest(row_voice, _llm_event(sid_voice, 130))
-            assert row_voice["execution"]["aggregateUsage"].get("voiceSeconds") == 12.0
+            assert not dict.__contains__(row_voice, "execution"), "voice chat should promote cleanly"
+
+            # Complete the voice LLM, publish twice (retiring it from RAM), then ingest another LLM.
+            done_evt = _llm_event(sid_voice, 200, phase="completed", input_tokens=0, output_tokens=0, cost=0.0)
+            done_evt["usage"]["voiceSeconds"] = 12.0
+            done_evt["usage"]["usageFinalized"] = True
+            execution.ingest(row_voice, done_evt)
+            del done_evt
+            app._publish_changes(sessions={sid_voice})
+            app._publish_changes(sessions={sid_voice})
+
+            execution.ingest(row_voice, _llm_event(sid_voice, 201))
+            owner = execution_working_set.working(row_voice)
+            assert owner is not None
+            assert owner.current["aggregateUsage"].get("voiceSeconds") == 12.0
+            app._publish_changes(sessions={sid_voice})
 
             # Case 2: higher-revision retired receipt with custom field matching a live node key.
             await app.dispatch("session.create", {"title": "Matching key custom retired"})
@@ -425,12 +439,70 @@ def test_voice_seconds_and_matching_key_custom_retired_receipt_refuse_lossy_prom
         finally:
             await app.close()
 
+        reloaded = AppService(data_dir=tmp_path / "app", workspace=tmp_path)
+        try:
+            snap = execution_working_set.snapshot(reloaded._session(sid_voice, hydrate=False))
+            assert snap["aggregateUsage"].get("voiceSeconds") == 12.0
+            voice_receipt = next(r for r in snap["retiredUsageNodes"] if r["id"] == "llm-200")
+            assert voice_receipt["usage"]["voiceSeconds"] == 12.0
+            assert voice_receipt["usage"]["usageFinalized"] is True
+        finally:
+            await reloaded.close()
+
+    asyncio.run(scenario())
+
+
+def test_borrowed_retired_receipt_alias_keeps_identity_and_persists_late_edit(tmp_path: Path):
+    """When a caller holds a borrowed alias to a WorkingExecution retiredUsageNodes row
+    (via execution_working_set.exact), committed() must preserve its identity and persist
+    subsequent late mutations.
+    """
+
+    async def scenario():
+        app = AppService(data_dir=tmp_path / "app", workspace=tmp_path)
+        try:
+            await app.dispatch("session.create", {"title": "Borrowed receipt alias"})
+            row = app._session(hydrate=False)
+            sid = row["id"]
+            row["status"] = "working"
+            execution.ensure_turn(row, "turn-1")
+            for i in range(130):
+                execution.ingest(row, _llm_event(sid, i))
+            app._publish_changes(sessions={sid})
+            assert not dict.__contains__(row, "execution")
+
+            borrowed = execution_working_set.exact(
+                row, "retiredUsageNodes", {"id": "llm-0", "sessionId": sid}
+            )
+            assert borrowed is not None
+            borrowed_usage = borrowed["usage"]
+            app._publish_changes(sessions={sid})
+
+            owner = execution_working_set.working(row)
+            assert owner is not None
+            in_owner = next(r for r in owner.current["retiredUsageNodes"] if r["id"] == "llm-0")
+            assert in_owner is borrowed, "borrowed receipt lost object identity across save"
+
+            borrowed_usage["inputTokens"] = 777
+            app._publish_changes(sessions={sid})
+            del borrowed, borrowed_usage, in_owner
+        finally:
+            await app.close()
+
+        reloaded = AppService(data_dir=tmp_path / "app", workspace=tmp_path)
+        try:
+            snap = execution_working_set.snapshot(reloaded._session(sid, hydrate=False))
+            saved_receipt = next(r for r in snap["retiredUsageNodes"] if r["id"] == "llm-0")
+            assert saved_receipt["usage"]["inputTokens"] == 777
+        finally:
+            await reloaded.close()
+
     asyncio.run(scenario())
 
 
 def test_browser_detail_project_resident_vs_cold_parity_all_overlay_modes(tmp_path: Path):
-    """browser_detail.project() must produce identical output for resident and cold
-    sessions across all 4 (message_overlay, work_overlay) combinations with zero _cold* leaks.
+    """browser_detail.project() must match resident output for default, message-overlay,
+    and combined-overlay modes, and leak zero _cold* keys across all four overlay modes.
     """
     from copy import deepcopy
 
@@ -517,6 +589,52 @@ def test_transient_local_ref_retry_promotes_after_release(tmp_path: Path):
                 if not dict.__contains__(row, "execution"):
                     break
             assert not dict.__contains__(row, "execution"), "expected promotion after transient ref release"
+        finally:
+            await app.close()
+
+    asyncio.run(scenario())
+
+
+def test_capacity_admission_at_threshold_promotes_immediately(tmp_path: Path):
+    """When step 128 arrives through capacity.admission() (default budget disabled),
+    cleared local references must allow immediate promotion to SQLite v3 + WorkingExecution.
+    """
+    from amplifier_web import capacity
+
+    async def scenario():
+        app = AppService(data_dir=tmp_path / "app", workspace=tmp_path)
+        try:
+            await app.dispatch("session.create", {"title": "Capacity step 128"})
+            row = app._session(hydrate=False)
+            sid = row["id"]
+            row["status"] = "working"
+            execution.ensure_turn(row, "turn-1")
+            for i in range(127):
+                execution.ingest(row, _llm_event(sid, i))
+            assert dict.__contains__(row, "execution")
+
+            result = await capacity.admission(
+                app,
+                sid,
+                {
+                    "call": {
+                        "id": "llm-128",
+                        "kind": "llm",
+                        "phase": "running",
+                        "producerId": "prod-1",
+                        "turnId": "turn-1",
+                        "sessionId": sid,
+                        "rootSessionId": sid,
+                        "liveObservation": True,
+                        "revision": 1,
+                    }
+                },
+            )
+            assert result["allowed"] is True
+            assert not dict.__contains__(row, "execution"), "step-128 capacity admission failed to promote"
+            owner = execution_working_set.working(row)
+            assert owner is not None
+            assert any(n["id"] == "llm-128" for n in owner.current["nodes"])
         finally:
             await app.close()
 

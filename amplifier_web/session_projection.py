@@ -166,7 +166,8 @@ ACCOUNTING_FIELDS = {'id', 'revision', 'producerId', 'budgetRevision', 'admitted
     'assignmentId', 'assignmentRevision', 'assignmentReservation'}
 ACCOUNTING_USAGE_FIELDS = {'inputTokens', 'outputTokens', 'totalTokens',
     'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens', 'grossInputTokens',
-    'grossTotalTokens', 'costUsd', 'costType', 'costSource', 'costUnavailableReason'}
+    'grossTotalTokens', 'costUsd', 'costType', 'costSource', 'costUnavailableReason',
+    'voiceSeconds', 'usageFinalized'}
 
 
 def _accounting_copy(value):
@@ -256,15 +257,19 @@ def accounting_projection(tree, *, _retired=None):
                         # deepcopy-before-filter path, including its hooks.
                         if type(name) is not str or type(amount) not in scalar_types:
                             break
-                        if name in ACCOUNTING_USAGE_FIELDS and type(amount) in (str, int, float):
+                        if ((name == 'usageFinalized' and type(amount) is bool)
+                                or (name in ACCOUNTING_USAGE_FIELDS and name != 'usageFinalized' and type(amount) in (str, int, float))):
                             usage[name] = amount
                     else:
                         record[field] = usage
                         continue
                 usage = copy.deepcopy(value)
                 if isinstance(usage, dict):
-                    record[field] = {name: amount for name, amount in usage.items()
-                                   if name in ACCOUNTING_USAGE_FIELDS and type(amount) in (str, int, float)}
+                    record[field] = {
+                        name: amount for name, amount in usage.items()
+                        if (name == 'usageFinalized' and type(amount) is bool)
+                        or (name in ACCOUNTING_USAGE_FIELDS and name != 'usageFinalized' and type(amount) in (str, int, float))
+                    }
             else:
                 record[field] = value if type(value) in scalar_types else _accounting_copy(value)
         if prior:

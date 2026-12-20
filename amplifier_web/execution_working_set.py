@@ -297,7 +297,7 @@ class WorkingExecution:
                 self.db.execute('RELEASE SAVEPOINT v3_stage')
             raise
         self._usage_stage = (selected, preserves_usage)
-        self._staged_retired = (selected, copy.deepcopy(changes['retiredUsageNodes']))
+        self._staged_retired = (selected, dict(changes['retiredUsageNodes']))
         return selected
 
     def committed(self, reference):
@@ -318,18 +318,18 @@ class WorkingExecution:
             else None
         )
         self._staged_retired = None
-        if staged_retired:
-            reconciled = []
-            for row in self.current['retiredUsageNodes']:
-                identity = records.key('retiredUsageNodes', row)
-                if identity in staged_retired:
-                    updated = staged_retired[identity]
-                    if updated is not None:
-                        reconciled.append(updated)
-                else:
-                    reconciled.append(row)
-            self.current['retiredUsageNodes'] = reconciled
         if exclusive:
+            if staged_retired:
+                reconciled = []
+                for row in self.current['retiredUsageNodes']:
+                    identity = records.key('retiredUsageNodes', row)
+                    if identity in staged_retired:
+                        updated = staged_retired[identity]
+                        if updated is not None:
+                            reconciled.append(updated)
+                    else:
+                        reconciled.append(row)
+                self.current['retiredUsageNodes'] = reconciled
             if self._usage_stage != (reference, True):
                 self.usage_prefix = None
             if self.usage_prefix is not None:

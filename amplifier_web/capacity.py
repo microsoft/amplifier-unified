@@ -349,6 +349,7 @@ async def admission(service, session_id, args, *, guard=None, queue_turn=None, o
             if row.get(key) == session.get('runtimeSessionId'):
                 row[key] = session_id
         nodes = current_execution(session).get('nodes', [])
+        prior = None
         producer = row.get('producerId')
         previous = session.get('capacityProducerId')
         if producer and producer != previous:
@@ -395,7 +396,7 @@ async def admission(service, session_id, args, *, guard=None, queue_turn=None, o
             ingest(session, row)
             # Drop temporary local references to the execution tree before saving so
             # exclusively_owned() can promote newly-large plain trees to WorkingExecution.
-            nodes = history = None
+            nodes = history = usage = prior = None
             try:
                 service._save_changes(sessions={session_id})
             except BaseException:

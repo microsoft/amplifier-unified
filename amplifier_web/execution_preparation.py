@@ -135,15 +135,14 @@ def _is_promotable_live_tree(tree: dict, value: dict) -> bool:
         if raw_node != stored_node:
             if raw_node.get('liveObservation') is not True:
                 return False
-            # Active rows stay verbatim in WorkingExecution.current; settled rows
-            # retire to SQLite, so they must preserve exact accounting contributions
-            # (e.g. voiceSeconds, usageFinalized, token/cost totals).
-            if not records.is_active(raw_node):
-                try:
-                    if not preserves_contribution(raw_node, stored_node):
-                        return False
-                except Rebuild:
+            # Verify both active and settled live-observed rows preserve exact
+            # accounting contributions through storage so settling after promotion
+            # cannot drop accounting-relevant fields.
+            try:
+                if not preserves_contribution(raw_node, stored_node):
                     return False
+            except Rebuild:
+                return False
         if raw_node.get('liveObservation') is True and raw_node.get('kind') in {'llm', 'worker'}:
             try:
                 live_accounting_keys.add(records.key('retiredUsageNodes', raw_node))
@@ -1065,6 +1064,16 @@ class ExecutionPreparation:
                 db.execute('RELEASE SAVEPOINT v3_persist')
                 raise
 
+        same_failed = (
+            prev_sqlite is not None and prev_sqlite.exclusive_failed_tree_id == id(tree)
+        )
+        prev_failed_saves = prev_sqlite.exclusive_failed_saves if same_failed else 0
+        # Periodically retry exclusive ownership on mutated trees so a transient stack-frame
+        # reference during the first SQLite save does not permanently block promotion.
+        retry_exclusive = same_failed and prev_failed_saves >= _EXCLUSIVE_RETRY_INTERVAL
+        prev_failed_id = id(tree) if (same_failed and not retry_exclusive) else None
+        next_failed_saves = (prev_failed_saves + 1) if (same_failed and not retry_exclusive) else 0
+
         if incremental is not None:
             reference, generation, chunk_state, lossless = incremental
             promotable = lossless
@@ -1085,7 +1094,12 @@ class ExecutionPreparation:
                 )
             )
             lossless = bool(base_eligible and tree == value)
-            promotable = lossless or bool(base_eligible and _is_promotable_live_tree(tree, value))
+            # Skip full live-tree promotability scan while exclusive-ownership refusal is latched.
+            promotable = lossless or (
+                bool(prev_sqlite.promotable)
+                if prev_failed_id is not None and prev_sqlite is not None
+                else bool(base_eligible and _is_promotable_live_tree(tree, value))
+            )
             try:
                 reference = execution_store.sync_tree(db, (identity,), value, existing_ref=existing_v3)
                 generation = execution_store.current_generation(db, reference, owner=(identity,))
@@ -1102,15 +1116,6 @@ class ExecutionPreparation:
 
         if eligible_owner:
             tree_keys = frozenset(tree.keys()) if is_plain else frozenset()
-            same_failed = (
-                prev_sqlite is not None and prev_sqlite.exclusive_failed_tree_id == id(tree)
-            )
-            prev_failed_saves = prev_sqlite.exclusive_failed_saves if same_failed else 0
-            # Periodically retry exclusive ownership on mutated trees so a transient stack-frame
-            # reference during the first SQLite save does not permanently block promotion.
-            retry_exclusive = same_failed and prev_failed_saves >= _EXCLUSIVE_RETRY_INTERVAL
-            prev_failed_id = id(tree) if (same_failed and not retry_exclusive) else None
-            next_failed_saves = (prev_failed_saves + 1) if (same_failed and not retry_exclusive) else 0
             entry = SqliteExecutionEntry(
                 owner=owner,
                 input_digest=digest,
