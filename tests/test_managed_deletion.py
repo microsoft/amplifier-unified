@@ -1293,3 +1293,116 @@ async def test_delete_fails_closed_when_workspace_resources_ledger_unreadable_or
     md.recover(app.data_dir, app.db, app.state)
     assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (sid,)).fetchone()[0] == 'done'
     assert not owned_res.exists() and not staged_owned.exists()
+
+
+@pytest.mark.parametrize('voice_status', ['ended', 'disconnected', 'idle', 'error', 'failed', None])
+async def test_inactive_voice_state_allows_delete_and_scrubs_dangling_voice_reference(app, voice_status):
+    row = await create(app)
+    sid = row['id']
+    app.state['voice'] = {
+        'status': voice_status,
+        'sessionId': sid,
+        'calls': [],
+        'command': {'id': 'cmd-end', 'type': 'call.end', 'args': {'callId': 'rtc-1'}},
+    }
+    app.voice_service = SimpleNamespace(call=SimpleNamespace(session_id=sid, closed=True, closing=True, close_result={'ok': True}))
+
+    result = await command(app, 'web', 'session.delete', {'id': sid})
+    assert result['result']['deleted'] is True
+    assert app.state['voice'] == {'status': 'disconnected'}
+
+
+@pytest.mark.parametrize('voice_status', ['starting', 'connecting', 'connected', 'reconnecting', 'unknown_status'])
+async def test_active_or_unknown_voice_status_refuses_delete(app, voice_status):
+    row = await create(app)
+    sid = row['id']
+    app.state['voice'] = {'status': voice_status, 'sessionId': sid, 'calls': []}
+
+    with pytest.raises(AppError, match='active work'):
+        await preview(app, sid)
+    with pytest.raises(AppError, match='active work'):
+        await command(app, 'web', 'session.delete', {'id': sid})
+
+
+@pytest.mark.parametrize('call_attrs', [
+    {'closed': False, 'closing': False, 'close_result': None},
+    {'closed': False, 'closing': True, 'close_result': None},
+    {'closed': True, 'closing': True, 'close_result': None},
+])
+async def test_live_voice_call_refuses_delete_even_if_state_status_ended(app, call_attrs):
+    row = await create(app)
+    sid = row['id']
+    app.state['voice'] = {'status': 'ended', 'sessionId': sid, 'calls': []}
+    app.voice_service = SimpleNamespace(call=SimpleNamespace(session_id=sid, **call_attrs))
+
+    with pytest.raises(AppError, match='active work'):
+        await preview(app, sid)
+    with pytest.raises(AppError, match='active work'):
+        await command(app, 'web', 'session.delete', {'id': sid})
+
+
+async def test_voice_calls_list_blocks_active_and_prunes_inactive_entries(app):
+    row = await create(app)
+    other = await create(app)
+    sid, other_sid = row['id'], other['id']
+
+    # Statusless or active call entry for the deleted session refuses fail-closed.
+    for entry in ({'sessionId': sid}, {'sessionId': sid, 'status': 'connected'}):
+        app.state['voice'] = {'status': 'disconnected', 'calls': [entry, {'sessionId': other_sid, 'status': 'connected'}]}
+        with pytest.raises(AppError, match='active work'):
+            await command(app, 'web', 'session.delete', {'id': sid})
+
+    # Ended top-level call for deleted session with unrelated active call preserves unrelated entry.
+    original_voice = {
+        'status': 'ended',
+        'sessionId': sid,
+        'calls': [
+            {'sessionId': sid, 'status': 'ended'},
+            {'sessionId': other_sid, 'status': 'connected'},
+        ],
+    }
+    app.state['voice'] = original_voice
+    retained = managed_deletion._retained_view(app.state, {'ids': [sid], 'artifactIds': [], 'preserveWorkspace': True, 'workspace': row['workspace']})
+    assert retained['voice'] == {'status': 'disconnected', 'calls': [{'sessionId': other_sid, 'status': 'connected'}]}
+    assert app.state['voice'] is original_voice and len(app.state['voice']['calls']) == 2
+
+    result = await command(app, 'web', 'session.delete', {'id': sid})
+    assert result['result']['deleted'] is True
+    assert app.state['voice'] == {
+        'status': 'disconnected',
+        'calls': [{'sessionId': other_sid, 'status': 'connected'}],
+    }
+
+
+async def test_scrub_voice_handles_command_ownership_and_unrelated_active_voice(app):
+    # Direction 1: ended call for A with pending call.start for B -> deleting A preserves B's command.
+    row_a = await create(app)
+    row_b = await create(app)
+    sid_a, sid_b = row_a['id'], row_b['id']
+    cmd_b = {'id': 'cmd-b', 'type': 'call.start', 'args': {'sessionId': sid_b}}
+    app.state['voice'] = {'status': 'ended', 'sessionId': sid_a, 'calls': None, 'command': cmd_b}
+
+    result = await command(app, 'web', 'session.delete', {'id': sid_a})
+    assert result['result']['deleted'] is True
+    assert app.state['voice'] == {'status': 'disconnected', 'command': cmd_b}
+
+    # Direction 2: ended call for B with pending call.start for C -> deleting C drops C's command only.
+    row_c = await create(app)
+    sid_c = row_c['id']
+    cmd_c = {'id': 'cmd-c', 'type': 'call.start', 'args': {'sessionId': sid_c}}
+    app.state['voice'] = {'status': 'ended', 'sessionId': sid_b, 'command': cmd_c}
+
+    result = await command(app, 'web', 'session.delete', {'id': sid_c})
+    assert result['result']['deleted'] is True
+    assert app.state['voice'] == {'status': 'ended', 'sessionId': sid_b}
+
+    # Unrelated live voice call on B neither blocks deleting D nor gets scrubbed.
+    row_d = await create(app)
+    sid_d = row_d['id']
+    live_b = {'status': 'connected', 'sessionId': sid_b}
+    app.state['voice'] = live_b
+    app.voice_service = SimpleNamespace(call=SimpleNamespace(session_id=sid_b, closed=False, closing=False, close_result=None))
+
+    result = await command(app, 'web', 'session.delete', {'id': sid_d})
+    assert result['result']['deleted'] is True
+    assert app.state['voice'] is live_b
