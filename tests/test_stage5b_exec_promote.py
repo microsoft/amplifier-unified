@@ -639,3 +639,133 @@ def test_capacity_admission_at_threshold_promotes_immediately(tmp_path: Path):
             await app.close()
 
     asyncio.run(scenario())
+
+
+def test_active_retired_receipt_without_node_still_releases_finished_steps_after_restart(tmp_path: Path):
+    """A restarted WorkingExecution with an active retiredUsageNodes receipt (e.g. an idle
+    delegated worker whose display node was not saved) must still release finished steps from
+    RAM on subsequent commits instead of appearing permanently borrowed.
+    """
+
+    async def scenario():
+        app = AppService(data_dir=tmp_path / "app", workspace=tmp_path)
+        try:
+            await app.dispatch("session.create", {"title": "Active retired worker"})
+            row = app._session(hydrate=False)
+            sid = row["id"]
+            row["status"] = "working"
+            execution.ensure_turn(row, "turn-1")
+            for i in range(130):
+                execution.ingest(row, _llm_event(sid, i))
+            # Persist a running worker retired receipt with no matching saved node.
+            row["execution"].setdefault("retiredUsageNodes", []).append(
+                {
+                    "id": "worker-idle-1",
+                    "kind": "worker",
+                    "phase": "running",
+                    "sessionId": sid,
+                    "rootSessionId": sid,
+                    "turnId": "turn-1",
+                    "revision": 1,
+                }
+            )
+            app._publish_changes(sessions={sid})
+        finally:
+            await app.close()
+
+        reloaded = AppService(data_dir=tmp_path / "app", workspace=tmp_path)
+        try:
+            row = reloaded._session(sid, hydrate=False)
+            row["status"] = "working"
+            for i in range(130, 145):
+                execution.ingest(row, _llm_event(sid, i))
+                execution.ingest(row, _tool_event(sid, f"tool-post-{i}"))
+                reloaded._publish_changes(sessions={sid})
+            owner = execution_working_set.working(row)
+            assert owner is not None
+            assert owner.current["nodes"] == [], (
+                f"completed steps leaked in WorkingExecution RAM: {len(owner.current['nodes'])}"
+            )
+            assert any(r["id"] == "worker-idle-1" for r in owner.current["retiredUsageNodes"])
+        finally:
+            await reloaded.close()
+
+    asyncio.run(scenario())
+
+
+def test_latched_refusal_mutation_cannot_promote_equal_replacement_and_canonical_retired_matches(tmp_path: Path):
+    """Mutating a borrowed tree during the ownership-refusal interval must not inherit stale
+    promotable=True onto an equal-content replacement tree; and _canonical_retired() must
+    enforce the same strict usageFinalized bool validation as accounting_projection().
+    """
+    import copy
+
+    from amplifier_web.execution_preparation import ExecutionPreparation
+    from amplifier_web.session_projection import accounting_projection
+
+    async def scenario():
+        app = AppService(data_dir=tmp_path / "app", workspace=tmp_path)
+        try:
+            await app.dispatch("session.create", {"title": "Latched mutation"})
+            row = app._session(hydrate=False)
+            sid = row["id"]
+            row["status"] = "working"
+            execution.ensure_turn(row, "turn-1")
+            for i in range(129):
+                execution.ingest(row, _llm_event(sid, i))
+
+            borrowed = row["execution"]
+            app._publish_changes(sessions={sid})
+            assert dict.__contains__(row, "execution")
+
+            # Mutate during refusal latch with a matching-key custom retired row.
+            borrowed.setdefault("retiredUsageNodes", []).append(
+                {
+                    "id": "llm-0",
+                    "kind": "llm",
+                    "phase": "completed",
+                    "sessionId": sid,
+                    "revision": 10,
+                    "custom": "keep",
+                }
+            )
+            app._publish_changes(sessions={sid})
+            assert dict.__contains__(row, "execution")
+
+            # Replace with an equal-content deepcopy (different object id) and publish.
+            replacement = copy.deepcopy(borrowed)
+            del borrowed
+            row["execution"] = replacement
+            del replacement
+            app._publish_changes(sessions={sid})
+            assert dict.__contains__(row, "execution"), "replacement with custom retired row must not promote"
+            kept = next(r for r in row["execution"]["retiredUsageNodes"] if r["id"] == "llm-0")
+            assert kept.get("custom") == "keep"
+
+            # Verify _canonical_retired fast path matches accounting_projection on usageFinalized.
+            retired = [
+                {
+                    "id": f"r-{i}",
+                    "kind": "llm",
+                    "phase": "completed",
+                    "sessionId": sid,
+                    "usage": {"inputTokens": 10, "usageFinalized": True if i == 0 else (1 if i == 1 else "false")},
+                }
+                for i in range(128)
+            ]
+            tree = {"nodes": [], "turns": [], "retiredUsageNodes": retired}
+            prep = ExecutionPreparation()
+            pending = {}
+            inline_tree, ref = prep.stored(app.db, {"id": "check-canon"}, tree, pending, use_sqlite=False)
+            from amplifier_web.cold_display import load as load_cold
+
+            stored_tree = inline_tree if inline_tree is not None else load_cold(app.db, ref)
+            canonical_retired = accounting_projection(tree)
+            assert stored_tree["retiredUsageNodes"] == canonical_retired
+            assert stored_tree["retiredUsageNodes"][0]["usage"]["usageFinalized"] is True
+            assert "usageFinalized" not in stored_tree["retiredUsageNodes"][1]["usage"]
+            assert "usageFinalized" not in stored_tree["retiredUsageNodes"][2]["usage"]
+        finally:
+            await app.close()
+
+    asyncio.run(scenario())

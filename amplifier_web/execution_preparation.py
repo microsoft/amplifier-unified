@@ -440,7 +440,7 @@ def _canonical_retired(rows):
     here is retained or returned as an inline projection; ordinary callers keep
     detached accounting. Rows needing filtering or ordered reduction fall back.
     """
-    from .session_projection import ACCOUNTING_FIELDS, ACCOUNTING_USAGE_FIELDS
+    from .session_projection import ACCOUNTING_FIELDS, is_accounting_usage_value
     if len(rows) < ExecutionPreparation.CHUNK:
         return None
     identities = set()
@@ -453,8 +453,8 @@ def _canonical_retired(rows):
             return None
         if 'usage' in row:
             usage = row['usage']
-            if (type(usage) is not dict or usage.keys() - ACCOUNTING_USAGE_FIELDS
-                    or any(type(amount) not in (str, int, float) for amount in usage.values())):
+            if (type(usage) is not dict
+                    or not all(is_accounting_usage_value(name, amount) for name, amount in usage.items())):
                 return None
         identity = (row.get('sessionId'), row['id'])
         if identity in identities:
@@ -1094,10 +1094,11 @@ class ExecutionPreparation:
                 )
             )
             lossless = bool(base_eligible and tree == value)
-            # Skip full live-tree promotability scan while exclusive-ownership refusal is latched.
+            # Skip full live-tree promotability scan while exclusive-ownership refusal is latched,
+            # marking the changed entry unverified (False) until the next periodic retry.
             promotable = lossless or (
-                bool(prev_sqlite.promotable)
-                if prev_failed_id is not None and prev_sqlite is not None
+                False
+                if prev_failed_id is not None
                 else bool(base_eligible and _is_promotable_live_tree(tree, value))
             )
             try:

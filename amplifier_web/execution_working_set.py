@@ -243,6 +243,7 @@ class WorkingExecution:
                     row if not row.get('nativeHistory') and not row.get('canonicalHistory') else None)
                 if not records.is_active(row) and changes['turns'][records.key('turns', row)] is None:
                     preserves_usage = False
+            projected_retired = {}
             for row in self.current['nodes']:
                 turn = row.get('turnId')
                 if turn and turn not in turns and records.read_record(
@@ -259,6 +260,7 @@ class WorkingExecution:
                     if projected:
                         receipt = projected[0]
                         changes['retiredUsageNodes'][identity] = receipt
+                        projected_retired[identity] = receipt
                         receipts[(receipt.get('sessionId'), receipt['id'])] = receipt
                 nodes = _stored_nodes([row], turns, receipts)
                 changes['nodes'][records.key('nodes', row)] = nodes[0] if nodes else None
@@ -297,11 +299,17 @@ class WorkingExecution:
                 self.db.execute('RELEASE SAVEPOINT v3_stage')
             raise
         self._usage_stage = (selected, preserves_usage)
-        self._staged_retired = (selected, dict(changes['retiredUsageNodes']))
+        self._staged_retired = (selected, projected_retired) if projected_retired else None
         return selected
 
     def committed(self, reference):
         self.reference = copy.deepcopy(reference)
+        staged_retired = (
+            self._staged_retired[1]
+            if self._staged_retired is not None and self._staged_retired[0] == reference
+            else None
+        )
+        self._staged_retired = None
         # Named canonical writers borrow this whole working set synchronously.
         # If a caller retains any nested alias, keep that exact graph resident.
         # No guessed revision/dirty bit replaces fresh projection of that graph.
@@ -312,12 +320,6 @@ class WorkingExecution:
             exclusive = exclusively_owned(holder, 'current')
         finally:
             self.current = holder['current']
-        staged_retired = (
-            self._staged_retired[1]
-            if self._staged_retired is not None and self._staged_retired[0] == reference
-            else None
-        )
-        self._staged_retired = None
         if exclusive:
             if staged_retired:
                 reconciled = []
