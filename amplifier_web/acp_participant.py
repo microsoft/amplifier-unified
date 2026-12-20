@@ -59,7 +59,7 @@ _REQUEST_ERROR_LIMIT = 300
 _EXTRA_SECRET_PATTERNS = (
     (re.compile(r'(?i)\b(Basic)\s+[^\s"\']+'), r'\1 [REDACTED]'),
     (re.compile(r'([A-Za-z][A-Za-z0-9+.-]*://)[^\s/@:]+:[^\s/@]+@'), r'\1[REDACTED]@'),
-    (re.compile(r'(?i)([?&](?:token|access_token|api_key|apikey|secret|password|auth)=)[^&\s#"\']+'), r'\1[REDACTED]'),
+    (re.compile(r'(?i)(["\']?\b(?:token|secret)\b["\']?\s*[=:]\s*)(?:"[^"]*"|\'[^\']*\'|[^&\s#"\',;}\]]+)'), r'\1[REDACTED]'),
 )
 
 
@@ -75,10 +75,10 @@ def request_error_info(error):
         return None, None
     raw_code = getattr(error, 'code', None)
     code = raw_code if type(raw_code) is int else None
-    raw = str(error)[:2000]
-    cleaned = redact_diagnostic(raw)
+    cleaned = str(error)[:2000]
     for pattern, replacement in _EXTRA_SECRET_PATTERNS:
         cleaned = pattern.sub(replacement, cleaned)
+    cleaned = redact_diagnostic(cleaned)
     cleaned = ''.join(ch if ch.isprintable() else ' ' for ch in cleaned)
     cleaned = ' '.join(cleaned.split())
     if not cleaned:

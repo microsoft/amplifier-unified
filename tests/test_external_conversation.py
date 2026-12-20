@@ -941,8 +941,11 @@ async def test_request_error_on_connect_is_surfaced_sanitized_and_isolated_from_
             (
                 'Authentication required\n\x00\u202e'
                 'Bearer TOP_SECRET_BEARER '
+                'Authorization: Basic BASIC_SECRET_B64 '
                 'https://u:PASS_SECRET@h?token=QUERY_SECRET '
-                '{"api_key": "JSON_KEY_SECRET", "password": "two words secret"} '
+                'token=BARE_TOKEN_SECRET secret=BARE_SECRET_VAL '
+                '{"token": "JSON_TOK_SECRET", "secret": "JSON_SEC_SECRET", '
+                '"api_key": "JSON_KEY_SECRET", "password": "two words secret"} '
                 f'x-api-key: HEADER_KEY_SECRET {sk_secret} {jwt_secret}'
             ),
             data={'secret': 'DATA_SECRET_2'},
@@ -952,7 +955,8 @@ async def test_request_error_on_connect_is_surfaced_sanitized_and_isolated_from_
     with caplog.at_level(logging.WARNING, logger='amplifier_web.external_conversation'):
         await send(app, session, 'second', 'req-err-2')
     for secret in (
-        'TOP_SECRET_BEARER', 'PASS_SECRET', 'QUERY_SECRET', 'DATA_SECRET_2',
+        'TOP_SECRET_BEARER', 'BASIC_SECRET_B64', 'PASS_SECRET', 'QUERY_SECRET', 'DATA_SECRET_2',
+        'BARE_TOKEN_SECRET', 'BARE_SECRET_VAL', 'JSON_TOK_SECRET', 'JSON_SEC_SECRET',
         'JSON_KEY_SECRET', 'two words secret', 'HEADER_KEY_SECRET', sk_secret, jwt_secret,
     ):
         assert secret not in session['error']
