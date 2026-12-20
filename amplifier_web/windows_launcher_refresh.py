@@ -190,9 +190,10 @@ def _copy(source, target):
 async def _discard(folder):
     """Remove a launcher that was never used. Returns the folder if part of it remains."""
     from .consumer_bundles import _io_path
+    from .consumer_setup_operations import _settled_thread
     target = _io_path(folder)
     for _ in range(3):
-        await asyncio.to_thread(shutil.rmtree, target, True)
+        await _settled_thread(shutil.rmtree, target, True)
         if not target.exists():
             return None
         await asyncio.sleep(1)
@@ -1326,9 +1327,11 @@ async def _undo(service, home, journal, wait, *, earlier=False):
         and staging_identity is not None
         and root is not None
     )
+    defer_retire = False
     if has_staging and Path(staging_raw).exists():
         # Durably transfer staging ownership back to PREPARE before retiring JOURNAL
         # so an interruption before post-restart disposal stays recoverable via --recover.
+        # If transferring ownership fails, retain JOURNAL until disposal completes.
         try:
             write_json(home, PREPARE, {
                 "schema": 1,
@@ -1337,8 +1340,8 @@ async def _undo(service, home, journal, wait, *, earlier=False):
                 "dirIdentity": staging_identity,
             })
         except (OSError, ValueError):
-            pass
-    if not journal.get("setup"):
+            defer_retire = True
+    if not journal.get("setup") and not defer_retire:
         _retire(home)
     # The previous state is confirmed on disk. Now the app's own running state.
     restarted = False
@@ -1363,6 +1366,8 @@ async def _undo(service, home, journal, wait, *, earlier=False):
         if leftover is None and staging_leftover is not None:
             leftover = staging_leftover
         _clear_prepare(home, expected_staging=staging_raw)
+        if defer_retire and not Path(staging_raw).exists():
+            _retire(home)
     settled = bool(running and ready) if was_running else running is not None
     if journal.get("setup"):
         # This exact durable record also authorizes native Setup's later stage

@@ -352,7 +352,7 @@ async def _finish(manager, follow, result, step=None):
         try:
             from .windows_consumer_paths import from_home
             root = from_home(manager.home)
-        except (OSError, ValueError):
+        except Exception:
             root = None
         if root is not None:
             try:

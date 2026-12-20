@@ -811,6 +811,99 @@ async def test_interruption_between_journal_retire_and_staging_disposal_recovers
     assert refresh.read_json(t.home, refresh.PREPARE) is None
 
 
+@pytest.mark.asyncio
+async def test_failed_prepare_transfer_during_undo_retains_journal_until_disposal(installed, monkeypatch):
+    t = installed
+    staging = t.root / "launcher-not-used"
+    staging.mkdir()
+    (staging / "payload-file.txt").write_text("data")
+    ident = refresh._directory_identity(staging, owned_root=t.root)
+    pointer = t.home / "updates/application-active.json"
+    import base64
+
+    journal = {
+        "schema": 1,
+        "registration": t.service.registration,
+        "request": None,
+        "prefix": str(t.service.launcher),
+        "previous": str(t.root / "launcher-1.0.0-12345678"),
+        "old": generations.bootstrap_identity(t.service.launcher),
+        "from": {"version": t.old[0], "revision": t.old[1]},
+        "to": {"version": t.new[0], "revision": t.new[1]},
+        "wasRunning": True,
+        "pointer": base64.b64encode(pointer.read_bytes()).decode("ascii"),
+        "root": str(t.root),
+        "consumer": {
+            name: base64.b64encode((t.root / name).read_bytes()).decode("ascii")
+            for name in refresh.RECEIPTS
+        },
+        "entries": {},
+        "unused": str(t.root / "launcher-not-used-2"),
+        "wheel": None,
+        "packaged": True,
+        "settlesAtBootstrap": True,
+        "replacementManifestSha256": "0" * 64,
+        "staging": str(staging),
+        "stagingIdentity": ident,
+    }
+    refresh.write_json(t.home, refresh.JOURNAL, journal)
+
+    real_write = refresh.write_json
+    real_dispose = refresh._dispose_staging
+    journal_present_at_dispose = []
+
+    def fail_prepare(home, name, value):
+        if name == refresh.PREPARE:
+            raise OSError("PREPARE write failed")
+        return real_write(home, name, value)
+
+    async def check_journal_then_dispose(*args, **kwargs):
+        # Journal MUST still be present because PREPARE transfer failed.
+        journal_present_at_dispose.append(refresh.unfinished(t.home) is not None)
+        return await real_dispose(*args, **kwargs)
+
+    monkeypatch.setattr(refresh, "write_json", fail_prepare)
+    monkeypatch.setattr(refresh, "_dispose_staging", check_journal_then_dispose)
+
+    res = await refresh._undo(t.service, t.home, journal, wait=1, earlier=True)
+    assert res["state"] == "unchanged"
+    assert journal_present_at_dispose == [True]
+    # After disposal succeeds, deferred retirement removes JOURNAL.
+    assert not staging.exists()
+    assert refresh.unfinished(t.home) is None
+
+
+@pytest.mark.asyncio
+async def test_discard_cancellation_joins_deletion_thread_before_returning(tmp_path, monkeypatch):
+    import threading
+    folder = tmp_path / "launcher-not-used"
+    folder.mkdir()
+    (folder / "f.txt").write_text("x")
+
+    entered = threading.Event()
+    finished = threading.Event()
+    real_rmtree = refresh.shutil.rmtree
+
+    def slow_rmtree(path, ignore_errors=False):
+        entered.set()
+        import time
+        time.sleep(0.05)
+        real_rmtree(path, ignore_errors=ignore_errors)
+        finished.set()
+
+    monkeypatch.setattr(refresh.shutil, "rmtree", slow_rmtree)
+
+    task = asyncio.create_task(refresh._discard(folder))
+    while not entered.is_set():
+        await asyncio.sleep(0.005)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # Worker thread MUST have completed before CancelledError propagated to release locks.
+    assert finished.is_set()
+    assert not folder.exists()
+
+
 def test_task_time_budget_matches_xml_execution_time_limit():
     from amplifier_web import windows_launcher_task as task
     assert task.TASK_EXECUTION_TIME_LIMIT == "PT1H"
