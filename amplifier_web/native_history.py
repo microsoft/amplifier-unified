@@ -1082,7 +1082,7 @@ class NativeHistory:
     def _recover_cached_project_steps(self, project, known):
         """Probe warm membership without restoring unchanged metadata payloads.
 
-        Projects with at most 1,024 cached sessions track remaining unseen cached
+        Projects with at most 8,192 cached sessions track remaining unseen cached
         identities in a strictly bounded shrinking map (zero SQLite writes). Larger
         projects fall back to the disposable SQL recovery staging tables. Canonical
         parsing and cache mutation use the same targeted path as watcher changes.
@@ -1112,7 +1112,7 @@ class NativeHistory:
             initial_directory = self._directory_stamp(project / 'sessions')
             cached_rows = catalog.project_identities(slug)
             if cached_rows is not None:
-                # Strictly bounded <= 1,024 entries; shrinks as sessions are observed.
+                # Strictly bounded <= 8,192 entries; shrinks as sessions are observed.
                 missing_map = dict(cached_rows)
             else:
                 token = catalog.recovery_begin(slug)

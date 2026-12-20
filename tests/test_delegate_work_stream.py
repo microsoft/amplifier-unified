@@ -292,18 +292,21 @@ async def test_registered_browser_reads_recorded_delegate_exchange_without_body_
     assert len(expected_placements) == trailing_tools + 1
 
     def assert_saved_placement():
-        # Cold history now retains host-proven placement, but never the saved
-        # canonical request/reply bodies. Reopen must preserve exact bindings.
+        # Cold history retains host-proven placement (tool + minimal worker topology),
+        # never the saved canonical request/reply bodies. Reopen must preserve exact bindings.
         rows = session['execution']['nodes']
-        assert len(rows) == trailing_tools + 1
-        assert [tuple(row[key] for key in placement_keys) for row in rows] == expected_placements
+        tool_rows = [row for row in rows if row.get('kind') == 'tool']
+        worker_rows = [row for row in rows if row.get('kind') == 'worker']
+        assert len(tool_rows) == trailing_tools + 1
+        assert len(rows) == len(tool_rows) + len(worker_rows)
+        assert [tuple(row[key] for key in placement_keys) for row in tool_rows] == expected_placements
         assert [{key: row[key] for key in identity_keys if key in row}
-                for row in rows] == expected_identities
+                for row in tool_rows] == expected_identities
         assert all(row.get('liveObservation') is True for row in rows)
         allowed = {*placement_keys, *identity_keys, 'parentId', 'kind', 'phase', 'label', 'tool',
-                   'revision', 'startedAt', 'endedAt', 'runId', 'lifecycle', 'liveObservation'}
+                   'revision', 'startedAt', 'endedAt', 'runId', 'lifecycle', 'liveObservation', 'runtimeOwnerId'}
         assert all(set(row) <= allowed for row in rows)
-        assert all(not set(row) & {'input', 'output', 'exchange', 'delegate'} for row in rows)
+        assert all(not set(row) & {'input', 'output', 'exchange', 'delegate', 'summary', 'report'} for row in rows)
 
     if mode == 'persisted-projection':
         # Exercise the real persistence projection and a fresh window cache.

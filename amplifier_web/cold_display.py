@@ -591,10 +591,13 @@ def compact_execution_references(state, db):
 def pending_execution_nodes(rows):
     """Small facts computed from canonical rows, including encoded fragments."""
     from .capacity import LIVE
-    from .execution import pending_voice_node
+    from .execution import LIVE_PHASES, pending_voice_node
     observation = voice = False
     for row in rows:
-        observation |= bool(row.get('kind') == 'llm' and row.get('producerId') and row.get('phase') in LIVE)
+        observation |= bool(
+            (row.get('kind') == 'worker' and row.get('phase') in LIVE_PHASES)
+            or (row.get('kind') == 'llm' and row.get('producerId') and row.get('phase') in LIVE)
+        )
         voice |= bool(pending_voice_node(row))
         if observation and voice:
             break

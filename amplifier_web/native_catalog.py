@@ -210,7 +210,7 @@ class NativeCatalog:
         finally:
             db.close()
 
-    def project_identities(self, project, *, limit=1025):
+    def project_identities(self, project, *, limit=8193):
         """Return bounded (identity, kind) rows for a project, or None if over limit."""
         with self.connect() as db:
             rows = db.execute(

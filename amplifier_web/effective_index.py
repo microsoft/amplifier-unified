@@ -182,7 +182,20 @@ def _recover_temp_failure(
         invalidate(directory)
     else:
         setattr(directory, fence_attr, None)
+        if fence_attr == '_effective_index_fence':
+            directory._effective_shadow_keys = None
     return snapshot_intact
+
+
+def _read_shadow_keys(db) -> frozenset[tuple[str, str]]:
+    return frozenset(
+        (row[0], row[1])
+        for row in db.execute(
+            'SELECT CAST(native_project AS TEXT), CAST(native_id AS TEXT) '
+            'FROM history_local_rows '
+            'WHERE native_project IS NOT NULL AND native_id IS NOT NULL'
+        )
+    )
 
 
 def ensure_fresh(directory) -> bool:
@@ -210,16 +223,35 @@ def ensure_fresh(directory) -> bool:
     if query_only:
         return False
     fence = _durable_fence(directory)
-    if getattr(directory, '_effective_index_fence', None) == fence:
+    prev_fence = getattr(directory, '_effective_index_fence', None)
+    if prev_fence == fence:
         return True
+    prev_shadows = getattr(directory, '_effective_shadow_keys', None)
+    snapshot_tx = in_tx and bool(getattr(directory, '_allow_snapshot_temp', False))
+    # Only reuse the N:* native partition on read-only snapshot connections inside
+    # a pinned transaction (`ShellQueryModel`): same-connection writes to
+    # `history_native` are impossible there and shadow + local reads share the
+    # exact same snapshot transaction. Read-write connections keep full rebuilds
+    # so same-connection native writes always invalidate via `db.total_changes`.
+    can_refresh_local = (
+        snapshot_tx
+        and prev_fence is not None
+        and prev_fence[1:] == fence[1:]
+        and prev_shadows is not None
+    )
     before_changes = db.total_changes
+    new_shadows = None
     try:
         if in_tx:
             db.execute('SAVEPOINT effective_root_refresh')
-            _rebuild(directory)
+            new_shadows = _sync_effective_rows(
+                directory,
+                prev_shadows if can_refresh_local else None,
+                track_shadows=snapshot_tx,
+            )
             db.execute('RELEASE SAVEPOINT effective_root_refresh')
         else:
-            _rebuild(directory)
+            new_shadows = _sync_effective_rows(directory, None, track_shadows=False)
             db.commit()  # TEMP-only commit: 0 WAL/disk I/O, leaves db.in_transaction == False!
     except sqlite3.OperationalError:
         if not _recover_temp_failure(
@@ -248,11 +280,13 @@ def ensure_fresh(directory) -> bool:
     # Store the PRE-rebuild fence so any concurrent commit on another connection
     # that landed during _rebuild() forces a fresh rebuild on the next read!
     directory._effective_index_fence = fence
+    directory._effective_shadow_keys = new_shadows
     return True
 
 
 def invalidate(directory) -> None:
     directory._effective_index_fence = None
+    directory._effective_shadow_keys = None
     directory._nav_tables_fence = None
 
 
@@ -369,13 +403,11 @@ def sync_nav_tables(
     return True
 
 
-def _rebuild(directory) -> None:
+def _insert_local_rows(directory) -> None:
     db = directory.db
-    _ensure_schema(db)
     cols = ','.join(INDEX_COLUMNS)
     native_path = directory._native_path
     ns = directory._native_namespace
-    db.execute('DELETE FROM temp.effective_root_index')
     if native_path:
         historic = 'n.identity IS NOT NULL AND l.history_managed'
         name_current = 'n.identity IS NOT NULL AND n.name_revision>=l.name_revision'
@@ -415,6 +447,44 @@ def _rebuild(directory) -> None:
                 WHERE merged.session_kind='root' ''',
             (ns,),
         )
+    else:
+        local_select = ','.join("COALESCE(recent,0)" if c == 'recent' else c for c in INDEX_COLUMNS)
+        db.execute(
+            f'''INSERT INTO temp.effective_root_index(row_key,{cols})
+                SELECT 'L:'||id,{local_select} FROM history_local_rows WHERE session_kind='root' '''
+        )
+
+
+def _sync_effective_rows(
+    directory,
+    prev_shadows: frozenset[tuple[str, str]] | None,
+    *,
+    track_shadows: bool = True,
+) -> frozenset[tuple[str, str]] | None:
+    db = directory.db
+    native_path = directory._native_path
+    cur_shadows = (_read_shadow_keys(db) if native_path else frozenset()) if track_shadows else None
+    if prev_shadows is not None and cur_shadows == prev_shadows:
+        # Native catalog, locations, and shadowed native keys are unchanged.
+        # Refresh only the small L:* local partition via PK range delete instead
+        # of rescanning the entire native catalog on every unrelated app.sqlite3 write.
+        _ensure_schema(db)
+        db.execute("DELETE FROM temp.effective_root_index WHERE (row_key >= 'L:' AND row_key < 'L;') OR row_key IS NULL")
+        _insert_local_rows(directory)
+        return cur_shadows
+    _rebuild(directory)
+    return cur_shadows
+
+
+def _rebuild(directory) -> None:
+    db = directory.db
+    _ensure_schema(db)
+    cols = ','.join(INDEX_COLUMNS)
+    native_path = directory._native_path
+    ns = directory._native_namespace
+    db.execute('DELETE FROM temp.effective_root_index')
+    _insert_local_rows(directory)
+    if native_path:
         # COUNT(DISTINCT project) > 1 matches EXISTS(d.project != n.project) even for nullable project values.
         db.execute(
             f'''WITH native_dups AS MATERIALIZED (
@@ -445,12 +515,6 @@ def _rebuild(directory) -> None:
                   AND (n.project IS NULL OR n.identity IS NULL
                        OR json_array(CAST(n.project AS TEXT), CAST(n.identity AS TEXT)) NOT IN (SELECT skey FROM local_shadow))''',
             (ns, ns),
-        )
-    else:
-        local_select = ','.join("COALESCE(recent,0)" if c == 'recent' else c for c in INDEX_COLUMNS)
-        db.execute(
-            f'''INSERT INTO temp.effective_root_index(row_key,{cols})
-                SELECT 'L:'||id,{local_select} FROM history_local_rows WHERE session_kind='root' '''
         )
 
 
