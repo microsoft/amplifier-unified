@@ -119,35 +119,6 @@ def _is_promotable_live_tree(tree: dict, value: dict) -> bool:
         if tkey in seen_turns:
             return False
         seen_turns.add(tkey)
-    seen_nodes: set[str] = set()
-    live_accounting_keys: set[str] = set()
-    for raw_node, stored_node in zip(raw_nodes, stored_nodes):
-        if not isinstance(raw_node, dict):
-            return False
-        try:
-            nkey = records.key('nodes', raw_node)
-            skey = records.key('nodes', stored_node)
-        except (ValueError, AttributeError):
-            return False
-        if nkey != skey or nkey in seen_nodes:
-            return False
-        seen_nodes.add(nkey)
-        if raw_node != stored_node:
-            if raw_node.get('liveObservation') is not True:
-                return False
-            # Verify both active and settled live-observed rows preserve exact
-            # accounting contributions through storage so settling after promotion
-            # cannot drop accounting-relevant fields.
-            try:
-                if not preserves_contribution(raw_node, stored_node):
-                    return False
-            except Rebuild:
-                return False
-        if raw_node.get('liveObservation') is True and raw_node.get('kind') in {'llm', 'worker'}:
-            try:
-                live_accounting_keys.add(records.key('retiredUsageNodes', raw_node))
-            except (ValueError, AttributeError):
-                return False
     stored_retired = value.get('retiredUsageNodes', ())
     if type(stored_retired) is not list:
         return False
@@ -160,6 +131,69 @@ def _is_promotable_live_tree(tree: dict, value: dict) -> bool:
         if rkey in stored_retired_by_key:
             return False
         stored_retired_by_key[rkey] = row
+
+    seen_nodes: set[str] = set()
+    live_accounting_keys: set[str] = set()
+    stored_idx = 0
+    stored_len = len(stored_nodes)
+    for raw_node in raw_nodes:
+        if not isinstance(raw_node, dict):
+            return False
+        try:
+            nkey = records.key('nodes', raw_node)
+        except (ValueError, AttributeError):
+            return False
+        if nkey in seen_nodes:
+            return False
+        seen_nodes.add(nkey)
+        matched_stored = None
+        if stored_idx < stored_len:
+            candidate = stored_nodes[stored_idx]
+            try:
+                skey = records.key('nodes', candidate)
+            except (ValueError, AttributeError):
+                return False
+            if nkey == skey:
+                matched_stored = candidate
+                stored_idx += 1
+        if matched_stored is not None:
+            if raw_node != matched_stored:
+                if raw_node.get('liveObservation') is not True:
+                    return False
+                # Verify both active and settled live-observed rows preserve exact
+                # accounting contributions through storage so settling after promotion
+                # cannot drop accounting-relevant fields.
+                try:
+                    if not preserves_contribution(raw_node, matched_stored):
+                        return False
+                except Rebuild:
+                    return False
+        else:
+            # Delegated-agent worker rows carry no producerId, so _observed_work()
+            # omits them from stored nodes while accounting_projection() retains
+            # their receipt in retiredUsageNodes. Allow promotion when that exact
+            # contract holds (matching WorkingExecution on restarted chats).
+            if (
+                raw_node.get('liveObservation') is not True
+                or raw_node.get('kind') != 'worker'
+                or raw_node.get('producerId')
+                or raw_node.get('canonicalHistory')
+                or raw_node.get('nativeHistory')
+            ):
+                return False
+            try:
+                wkey = records.key('retiredUsageNodes', raw_node)
+            except (ValueError, AttributeError):
+                return False
+            if wkey not in stored_retired_by_key:
+                return False
+        if raw_node.get('liveObservation') is True and raw_node.get('kind') in {'llm', 'worker'}:
+            try:
+                live_accounting_keys.add(records.key('retiredUsageNodes', raw_node))
+            except (ValueError, AttributeError):
+                return False
+    if stored_idx != stored_len:
+        return False
     if 'retiredUsageNodes' in tree:
         raw_retired = tree['retiredUsageNodes']
         if type(raw_retired) is not list:
@@ -1086,7 +1120,7 @@ class ExecutionPreparation:
                 and isinstance(session, ColdRecord)
                 and not session.get('historyManaged')
                 and 'plan' not in tree
-                and len(tree.get('nodes', ())) == len(value.get('nodes', ()))
+                and len(value.get('nodes', ())) <= len(tree.get('nodes', ()))
                 and len(tree.get('turns', ())) == len(value.get('turns', ()))
                 and not any(
                     isinstance(row, dict) and (row.get('canonicalHistory') or row.get('nativeHistory'))
