@@ -1009,3 +1009,49 @@ async def test_request_error_on_connect_is_surfaced_sanitized_and_isolated_from_
     assert 'BAD_JSON_SECRET' not in outcome['error']
     assert 'BAD_JSON_SECRET' not in session['error']
     assert 'BAD_JSON_SECRET' not in caplog.text
+
+
+@pytest.mark.parametrize('raw_message,forbidden', [
+    ('Authorization: Basic BASIC_SECRET_B64', ('BASIC_SECRET_B64',)),
+    ('Proxy-Authorization: Basic PROXY_BASIC_SECRET', ('PROXY_BASIC_SECRET',)),
+    ('Bearer TOP_SECRET_BEARER', ('TOP_SECRET_BEARER',)),
+    ('https://u:PASS_SECRET@host/path', ('PASS_SECRET',)),
+    ('redis://:REDIS_PASS@host/0', ('REDIS_PASS',)),
+    ('https://host/cb?auth=AUTH_Q_SECRET&x=1', ('AUTH_Q_SECRET',)),
+    ('connect failed token=BARE_TOKEN_SECRET', ('BARE_TOKEN_SECRET',)),
+    ('connect failed secret=pa&AMP_TAIL_SECRET#HASH_TAIL_SECRET', ('AMP_TAIL_SECRET', 'HASH_TAIL_SECRET')),
+    ('{"token": "JSON_TOK_SECRET", "secret": "JSON_SEC_SECRET"}', ('JSON_TOK_SECRET', 'JSON_SEC_SECRET')),
+    ('{"api_key": "JSON_KEY_SECRET", "password": "two words secret"}', ('JSON_KEY_SECRET', 'two words secret')),
+    ('x-api-key: HEADER_KEY_SECRET', ('HEADER_KEY_SECRET',)),
+    ('key sk-ant-1234567890abcdef failed', ('sk-ant-1234567890abcdef',)),
+    ('jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.SIGNATURE_SECRET rejected', ('SIGNATURE_SECRET',)),
+    ('truncated token="UNTERMINATED_SECRET', ('UNTERMINATED_SECRET',)),
+])
+def test_request_error_info_redacts_each_secret_shape_without_truncation_masking(raw_message, forbidden):
+    from acp import RequestError
+    from amplifier_web.acp_participant import request_error_info
+
+    code, detail = request_error_info(RequestError(-32000, raw_message, data={'raw': 'DATA_SECRET'}))
+    assert code == -32000
+    assert detail is not None and len(detail) < 300
+    assert 'DATA_SECRET' not in detail
+    for secret in forbidden:
+        assert secret not in detail
+
+
+def test_request_error_info_preserves_env_secret_replacement_and_bounded_runtime(monkeypatch):
+    import time
+    from acp import RequestError
+    from amplifier_web.acp_participant import request_error_info
+
+    env_secret = 'env&KNOWN#SECRET UNIQUE_ENV_TAIL'
+    monkeypatch.setenv('PROBE_API_TOKEN', env_secret)
+    code, detail = request_error_info(RequestError(-32000, f'failed token={env_secret}'))
+    assert code == -32000 and detail is not None
+    assert 'KNOWN#SECRET' not in detail and 'UNIQUE_ENV_TAIL' not in detail
+
+    started = time.monotonic()
+    _, bounded = request_error_info(RequestError(-32603, 'token' * 400))
+    elapsed = time.monotonic() - started
+    assert bounded is not None and len(bounded) <= 300
+    assert elapsed < 0.5

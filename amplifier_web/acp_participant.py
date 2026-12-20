@@ -58,11 +58,11 @@ def stop_reason_notice(stop_reason, stop_cause=None):
 _REQUEST_ERROR_LIMIT = 300
 _PRE_SECRET_PATTERNS = (
     (re.compile(r'(?i)\b(Basic)\s+[^\s"\']+'), r'\1 [REDACTED]'),
-    (re.compile(r'([A-Za-z][A-Za-z0-9+.-]*://)[^\s/@:]+:[^\s/@]+@'), r'\1[REDACTED]@'),
 )
 _POST_SECRET_PATTERNS = (
+    (re.compile(r'([A-Za-z][A-Za-z0-9+.-]*://)[^\s/@:]*:[^\s/@]+@'), r'\1[REDACTED]@'),
     (re.compile(
-        r'''(?i)(["']?(?:[\w-]*(?:token|secret)[\w-]*|\bauth\b)["']?\s*[=:]\s*)'''
+        r'''(?i)(["']?(?:(?<![\w-])[\w-]*(?:token|secret)[\w-]*|\bauth\b)["']?\s*[=:]\s*)'''
         r'''(?:"[^"\n]*"|'[^'\n]*'|[^\s,;}]+)'''
     ), r'\1[REDACTED]'),
     (re.compile(r'(?i)([?&](?:token|access_token|api_key|apikey|secret|password|auth)=)[^&\s#"\']+'), r'\1[REDACTED]'),
@@ -98,8 +98,10 @@ def request_error_info(error):
 
 def log_acp_failure(logger, label, sid, agent_id, dispatched, error):
     """Log an external ACP failure without exposing arbitrary or post-dispatch payloads."""
-    code, detail = request_error_info(error)
     if dispatched:
+        from acp import RequestError
+        raw_code = getattr(error, 'code', None) if isinstance(error, RequestError) else None
+        code = raw_code if type(raw_code) is int else None
         if code is not None:
             logger.warning(
                 '%s (session=%s agent=%s dispatched=%s type=%s code=%s)',
@@ -111,6 +113,7 @@ def log_acp_failure(logger, label, sid, agent_id, dispatched, error):
                 label, sid, agent_id, dispatched, type(error).__name__,
             )
         return None
+    code, detail = request_error_info(error)
     if code is not None or detail is not None:
         logger.warning(
             '%s (session=%s agent=%s dispatched=%s type=%s code=%s detail=%s)',
