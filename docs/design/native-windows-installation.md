@@ -448,6 +448,25 @@ with the exit code, and a launcher from before this change leaves none. A
 later start that leaves neither a receipt nor a record keeps the earlier
 reason visible, with its time.
 
+When the task is not running and an automatic launcher refresh has an open
+request for this registration with a matching `stopped` record written within
+the helper task's 1-hour `ExecutionTimeLimit` (with 300 seconds of forward
+clock-skew tolerance), `service status` and the Start-menu status entry report
+an advisory `activeUpdate` object (`{"kind": "launcher-refresh", "state":
+"stopped", "at": <epoch>, "version": "<X.Y.Z>"}`, with `version` omitted when
+absent or invalid) and a plain update message (`"Updating Amplifier to
+vX.Y.Z..."` or `"Updating Amplifier..."`) instead of an older-or-equal failure
+record. A failure record newer than `activeUpdate.at` always wins so crashes
+are never hidden. When the task is running but not yet listening
+(`process_not_listening`), the same check surfaces an active launcher refresh
+first, or else an in-flight `task-app-recovery.json` handoff (`{"kind":
+"app-recovery", "state": "prepared" | "restoring", "version": "<X.Y.Z>"}`, with
+`"Restoring Amplifier vX.Y.Z..."` for `restoring`). On a healthy (`ok: true`)
+host, neither file is read and `activeUpdate` is omitted. `activeUpdate` is
+advisory only: freshness bounds the time since the last helper write and does
+not prove the helper process is still alive, nor does it alter `ok`, `service`
+or `diagnostics.code`.
+
 The human waived the clean-machine check for the current delivery and selected
 the existing Windows test host only. That coverage is **waived / not executed**,
 not a prerequisite-free installation pass. Signing is deferred separately.

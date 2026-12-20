@@ -4,7 +4,9 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 import json
+import math
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -481,6 +483,85 @@ async def _status_once(home, wait=0, *, expected=None, maintenance=False, comman
             "nextStep": "Run amplifier service logs to see why startup has not completed."}
 
 
+_LAUNCHER_REFRESH_FRESH_SECONDS = 3600
+_LAUNCHER_REFRESH_FUTURE_SKEW_SECONDS = 300
+_UPDATE_VERSION_RE = re.compile(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", re.ASCII)
+
+
+def _update_version(value):
+    return value if isinstance(value, str) and _UPDATE_VERSION_RE.fullmatch(value) else None
+
+
+def _windows_active_launcher_refresh(home, spec):
+    """Advisory, bounded indication of a stopped automatic launcher refresh. Never raises.
+
+    Freshness bounds the time since the helper last wrote `launcher-refresh.json`
+    (matching the helper task's 1-hour `ExecutionTimeLimit`), not proof that the
+    helper process is still alive.
+    """
+    try:
+        registration_id = getattr(spec, "registration_id", None)
+        if not isinstance(registration_id, str) or not registration_id:
+            return None
+        from . import windows_launcher_refresh as refresh
+        request = refresh.read_json(home, refresh.REQUEST)
+        if (not isinstance(request, dict) or request.get("status") != "open"
+                or request.get("registration") != registration_id):
+            return None
+        request_id = request.get("id")
+        if not isinstance(request_id, str) or not request_id:
+            return None
+        record = refresh.read_json(home, refresh.RECORD)
+        if (not isinstance(record, dict) or record.get("request") != request_id
+                or record.get("state") != "stopped"):
+            return None
+        at = record.get("at")
+        if not isinstance(at, (int, float)) or isinstance(at, bool) or not math.isfinite(at):
+            return None
+        now = time.time()
+        if now - at > _LAUNCHER_REFRESH_FRESH_SECONDS or at - now > _LAUNCHER_REFRESH_FUTURE_SKEW_SECONDS:
+            return None
+        to = record.get("to")
+        target = request.get("target")
+        version = (_update_version(to.get("version") if isinstance(to, dict) else None)
+                   or _update_version(target.get("version") if isinstance(target, dict) else None))
+        active = {"kind": "launcher-refresh", "state": "stopped", "at": at}
+        if version is not None:
+            active["version"] = version
+        return active, at
+    except Exception:
+        return None
+
+
+def _windows_active_app_recovery(spec):
+    """Advisory read of an in-flight app handoff or restore while the task is starting. Never raises."""
+    try:
+        from . import windows_app_recovery
+        recovery = windows_app_recovery.read(spec)
+        if not isinstance(recovery, dict):
+            return None
+        status_name = recovery.get("status")
+        if status_name not in {"prepared", "restoring"}:
+            return None
+        source = recovery.get("promoted") if status_name == "prepared" else recovery.get("identity")
+        version = _update_version(source.get("version") if isinstance(source, dict) else None)
+        active = {"kind": "app-recovery", "state": status_name}
+        if version is not None:
+            active["version"] = version
+        return active
+    except Exception:
+        return None
+
+
+def _active_update_notice(active):
+    version = active.get("version")
+    if active.get("kind") == "app-recovery" and active.get("state") == "restoring":
+        message = f"Restoring Amplifier v{version}..." if version else "Restoring Amplifier..."
+    else:
+        message = f"Updating Amplifier to v{version}..." if version else "Updating Amplifier..."
+    return message, "Wait a moment; Amplifier will restart automatically."
+
+
 async def _windows_status(home, expected, state, *, maintenance=False, command=None):
     """Correlate private task receipt, real PID, listener and authenticated app."""
     import aiohttp
@@ -511,13 +592,25 @@ async def _windows_status(home, expected, state, *, maintenance=False, command=N
         return result
 
     async def stopped(spec):
-        """The task is not running: add the saved reason, if no later start exists.
+        """The task is not running: report an active launcher refresh or the saved failure.
 
-        A task that runs without a listening host yet is a host that is starting.
-        An older failure is not its reason, so that case returns the plain result.
+        An active automatic launcher refresh (open request, matching `stopped`
+        record, fresh within 1 hour) takes precedence over an older-or-equal
+        failure record; a newer failure always wins. A task that runs without a
+        listening host yet is a host that is starting; an older failure is not
+        shown there.
         """
         from .windows_task_runtime import last_failure
         failure = await asyncio.to_thread(last_failure, spec) if spec else None
+        refresh_active = await asyncio.to_thread(_windows_active_launcher_refresh, home, spec) if spec else None
+        if refresh_active is not None:
+            active, started_at = refresh_active
+            failure_at = failure.get("at") if isinstance(failure, dict) else None
+            if (not failure or not isinstance(failure_at, (int, float))
+                    or isinstance(failure_at, bool) or failure_at <= started_at):
+                message, next_step = _active_update_notice(active)
+                return {**finish('task_not_running'), "activeUpdate": active,
+                        "message": message, "nextStep": next_step}
         if not failure:
             return finish('task_not_running')
         at = datetime.fromtimestamp(failure["at"])  # This computer's local time.
@@ -533,6 +626,13 @@ async def _windows_status(home, expected, state, *, maintenance=False, command=N
         mark('process')
         record = await asyncio.to_thread(observe, spec)
         if not record or record["phase"] != "listening":
+            refresh_active = await asyncio.to_thread(_windows_active_launcher_refresh, home, spec)
+            active = (refresh_active[0] if refresh_active is not None
+                      else await asyncio.to_thread(_windows_active_app_recovery, spec))
+            if active is not None:
+                message, next_step = _active_update_notice(active)
+                return {**finish('process_not_listening'), "activeUpdate": active,
+                        "message": message, "nextStep": next_step}
             return finish('process_not_listening')
         mark('target')
         config = load_server_config(home)
