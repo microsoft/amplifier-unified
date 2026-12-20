@@ -42,7 +42,11 @@ on:
       - uv.lock
       # What the cases read beside the app: the setup and launcher tools, the
       # release tool, the client selection's tools, and four other workflows.
+      - packaging/consumer/**
       - scripts/install.ps1
+      - scripts/package_consumer_bootstrap.py
+      - scripts/package_consumer_inno.py
+      - scripts/package_consumer_ubuntu.py
       - scripts/windows_*
       - scripts/release.py
       - scripts/web_client_*.py
@@ -63,6 +67,7 @@ on:
       - tests/test_browser_entry.py
       - tests/test_bundle_transaction.py
       - tests/test_conftest.py
+      - tests/test_consumer_bootstrap_packaging.py
       - tests/test_context_maintenance.py
       - tests/test_execution_store_v3.py
       - tests/test_loaded_provenance.py
@@ -172,6 +177,7 @@ jobs:
           tests/test_browser_entry.py
           tests/test_bundle_transaction.py
           tests/test_conftest.py
+          tests/test_consumer_bootstrap_packaging.py
           tests/test_context_maintenance.py
           tests/test_execution_store_v3.py
           tests/test_loaded_provenance.py
@@ -234,6 +240,12 @@ jobs:
                   "tests/test_windows_launcher_refresh_prestop.py::"
                   "test_native_windows_directory_identity_rename_and_extended_discard"
               )
+              CASES.extend("tests/test_consumer_bootstrap_packaging.py::" + name for name in (
+                  "test_bootstrap_accepts_only_complete_original_or_current_inventory",
+                  "test_real_bootstrap_reports_failure_with_only_stdlib_available",
+                  "test_real_bootstrap_pyz_is_self_contained_for_all_modules_and_windows_staging",
+                  "test_bootstrap_modules_import_closure_is_self_contained",
+                  "test_real_bootstrap_emits_failure_line_for_unexpected_import_error"))
           # What the Windows job leaves out, each with its reason. Linux runs it.
           # These files ran on a Windows runner for the first time with this
           # workflow. The reasons say what the failed cases and the code show;
@@ -243,6 +255,8 @@ jobs:
           NO_FILE_MODE = ("the case changes a file's mode with chmod, and on a Windows runner nothing is protected after it; "
                           "by a reading, Windows has no executable bit and Git for Windows records no change of a mode")
           NOT_ON_WINDOWS = {
+              "tests/test_consumer_bootstrap_packaging.py":
+                  "includes Debian dpkg-deb packaging and POSIX symlink/path fixture cases; the native-safe bootstrap packaging and isolated self-containment cases are selected individually above",
               "tests/test_reset.py":
                   "the reset command is for Linux, WSL and macOS; on Windows it says so and stops",
               "tests/test_host_dependencies.py":

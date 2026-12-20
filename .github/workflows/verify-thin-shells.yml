@@ -138,12 +138,41 @@ jobs:
           if (Test-Path -LiteralPath (Join-Path $stage 'host.zip')) { throw 'Unexpected fat host.zip inside thin installer!' }
           $logFile = Join-Path $env:RUNNER_TEMP 'win-fresh-setup.log'
           $pFresh = Start-Process -FilePath $thin -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/NOOPEN","/NOSTART","/CHANNEL=$($env:CHANNEL)","/LOG=$logFile" -Wait -PassThru
-          if (Test-Path -LiteralPath $logFile) { Get-Content -LiteralPath $logFile -Tail 40 }
-          if ($pFresh.ExitCode -ne 0) { throw "Windows thin fresh install failed with exit code $($pFresh.ExitCode)" }
+          if (Test-Path -LiteralPath $logFile) {
+            $markers = Select-String -LiteralPath $logFile -Pattern 'AmplifierSetupFailure\||AmplifierSetupWrapper\|'
+            if ($markers) {
+              Write-Host '--- Amplifier setup diagnostic markers ---'
+              $markers | ForEach-Object { $_.Line }
+            }
+            Write-Host '--- Inno Setup log tail (last 80 lines) ---'
+            Get-Content -LiteralPath $logFile -Tail 80
+          }
+          if ($pFresh.ExitCode -ne 0) {
+            $diagDir = Join-Path $env:RUNNER_TEMP 'win-fresh-diagnostics'
+            New-Item -ItemType Directory -Force -Path $diagDir | Out-Null
+            $tempDir = Join-Path (Join-Path $env:LOCALAPPDATA 'Amplifier') 'temp'
+            if (Test-Path -LiteralPath $tempDir) {
+              Get-ChildItem -LiteralPath $tempDir -Filter '*-failure.json' -File -ErrorAction SilentlyContinue | ForEach-Object {
+                Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $diagDir $_.Name) -Force
+              }
+            }
+            throw "Windows thin fresh install failed with exit code $($pFresh.ExitCode)"
+          }
           $root = Join-Path $env:LOCALAPPDATA 'Amplifier'
           Get-ChildItem -Path $root | Format-Table Name
           if (-not (Test-Path -LiteralPath (Join-Path $root 'consumer-install.json'))) { throw "Missing consumer-install.json in $root" }
           Get-Content -LiteralPath (Join-Path $root 'consumer-install.json')
+
+      - name: Upload Windows fresh setup failure diagnostics (${{ matrix.target }})
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-fresh-setup-diagnostics-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/win-fresh-setup.log
+            ${{ runner.temp }}/win-fresh-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 14
 
   verify-windows-upgrade:
     # Runs the real prior-fat -> thin upgrade inside a disposable non-admin
