@@ -84,6 +84,9 @@ async def test_feedback_closes_on_durable_acceptance_and_result_is_visible_elsew
         await release.wait()
         return feedback.ISSUES_URL+'/42'
     monkeypatch.setattr(feedback,'create_issue',create_issue)
+    async def ready():
+        return {'available': True, 'reason': 'ready'}
+    monkeypatch.setattr(feedback,'github_readiness',ready)
     monkeypatch.setattr(feedback.shutil,'which',lambda _: '/fixture/gh')
     app=AppService(tmp_path,workspace=tmp_path)
     payload={'requestId':'feedback-test-123','title':'Test','body':'Body','category':'bug'}

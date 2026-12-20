@@ -62,6 +62,9 @@ def github(monkeypatch):
         return {'sha': 'c' * 40 if endpoint.endswith('/git/commits') else 'a' * 40}
 
     monkeypatch.setattr(feedback, 'github_api', api)
+    async def ready():
+        return {'available': True, 'reason': 'ready'}
+    monkeypatch.setattr(feedback, 'github_readiness', ready)
     monkeypatch.setattr(feedback.shutil, 'which', lambda _: '/fixture/gh')
     return calls, target, hooks
 

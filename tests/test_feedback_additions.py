@@ -1050,6 +1050,9 @@ async def test_initial_upload_and_correction_comment_wire_remain_unchanged(tmp_p
             return {"html_url": url}
         return {"sha": "c" * 40 if endpoint.endswith("/git/commits") else "a" * 40}
     monkeypatch.setattr(feedback, "github_api", initial_wire)
+    async def ready():
+        return {"available": True, "reason": "ready"}
+    monkeypatch.setattr(feedback, "github_readiness", ready)
     monkeypatch.setattr(feedback.shutil, "which", lambda _: "/fixture/gh")
     try:
         await app.dispatch("feedback.attachment.add", {"requestId": "initial-stage-file", "name": "initial.txt",

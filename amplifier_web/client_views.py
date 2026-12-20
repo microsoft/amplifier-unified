@@ -126,6 +126,8 @@ class ClientViews:
                 # previous document. Fresh clients never receive this binding.
                 record.pop('questionAttachments', None)
                 record['questionAttachmentClientId'] = previous.get('questionAttachmentClientId', resume)
+                if feedback := getattr(self.service, "feedback", None):
+                    feedback.capture_on_attach(resume, identity)
                 if additions := getattr(getattr(self.service, "feedback", None), "additions", None):
                     additions.capture_on_attach(resume, previous, record)
                 if handoffs := getattr(self.service, "handoffs", None):

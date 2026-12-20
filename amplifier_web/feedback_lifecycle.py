@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import time
+from datetime import datetime
 from urllib.parse import urlencode
 
 from . import feedback
@@ -59,7 +60,16 @@ async def reconcile(followups, identity, args):
             original = json.loads(raw[0])
             if original.get('status') != 'unknown':
                 raise ValueError('Submission changed during reconciliation')
+            submitted_at = time.time()
+            try:
+                submitted_at = datetime.fromisoformat(issue.get('created_at', '')).timestamp()
+            except (TypeError, ValueError, OverflowError, OSError):
+                pass
+            original.pop('browserHandoff', None)
+            original.pop('report', None)
             original.update(status='submitted', url=issue['html_url'], reconciliationRequestId=identity, updatedAt=time.time(),
+                            number=issue['number'], repository=issue['html_url'].removeprefix('https://github.com/').rsplit('/issues/', 1)[0],
+                            submittedAt=submitted_at,
                             message='Delivery confirmed by the original feedback marker and current GitHub owner.')
             followups.service.db.execute('UPDATE feedback_requests SET receipt=? WHERE id=?', (json.dumps(original), args['feedbackId']))
             row = followups.service.db.execute('SELECT receipt FROM feedback_followups WHERE id=?', (identity,)).fetchone()

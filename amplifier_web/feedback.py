@@ -16,6 +16,7 @@ import re
 import shutil
 import subprocess
 import time
+from urllib.parse import urlencode
 
 from . import __version__
 from . import attachments, feedback_attachments, feedback_context, feedback_diagnostics
@@ -27,10 +28,116 @@ RECEIPT_REPOSITORIES = (REPOSITORY, "bkrabach/amplifier-unified")
 CATEGORIES = {"bug": "Bug report", "idea": "Feature idea", "question": "Question", "other": "Other feedback"}
 UNKNOWN = "GitHub may have received this feedback. Check the repository issues before starting a new submission; this request will not be posted again."
 UNKNOWN_FILES = "Files may have been stored in the repository, and an issue may have been created. Check the repository issues and attachment branch before starting a new submission; this request will not be posted again."
+READINESS_TIMEOUT = 3
+BROWSER_URL_LIMIT = 7500
+BROWSER_DISCLOSURE = (
+    "Opening this link shares its title and description with GitHub and may save "
+    "them in browser history. GitHub sign-in and repository access are still required. "
+    "Diagnostics, attachments and conversation excerpts are not included in the link. "
+    "Secret detection is incomplete: review the text before opening or pasting it. "
+    "Opening the form does not submit feedback."
+)
+PASTE_NOTE = (
+    "Copy the full report from Amplifier, review it for sensitive information, "
+    "and paste it here. The report was preserved, not shortened."
+)
+
+
+def build_browser_issue_url(title, body, *, labels=(), repo=REPOSITORY, requires_clipboard_paste=False):
+    """Only explicit text, never diagnostics/files; never silently shorten a report."""
+    from .feedback_excerpts import REVIEW_WARNING, redact
+
+    if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", repo)
+            or len(title) > 200):
+        raise ValueError("Choose a valid GitHub repository and a title up to 200 characters.")
+    if (not isinstance(labels, (list, tuple)) or len(labels) > 8
+            or any(not isinstance(label, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._:/-]{0,49}", label) for label in labels)):
+        raise ValueError("Choose valid GitHub labels.")
+    clean_title, title_redactions, title_warnings = redact(title)
+    clean_body, body_redactions, body_warnings = redact(body)
+    redacted = bool(title_redactions or body_redactions)
+    sensitive = redacted or any(warning != REVIEW_WARNING for warning in (*title_warnings, *body_warnings))
+    try:
+        title.encode("utf-8")
+        body.encode("utf-8")
+    except UnicodeEncodeError:
+        sensitive = True
+    # A warning about text that remains is as important as a replacement.
+    # Never include either original field in the URL when either is sensitive.
+    params = {"title": "" if sensitive else clean_title, "body": PASTE_NOTE if sensitive else clean_body}
+    if labels:
+        params["labels"] = ",".join(labels)
+    base = "https://github.com/" + repo + "/issues/new"
+    url = base + "?" + urlencode(params)
+    oversized = len(url) > BROWSER_URL_LIMIT
+    paste = oversized or sensitive or requires_clipboard_paste
+    if paste:
+        params["body"] = PASTE_NOTE
+        url = base + "?" + urlencode(params)
+    return {"url": url, "repository": repo, "fullBodyIncluded": not paste,
+            "bodyTruncated": oversized, "requiresClipboardPaste": paste, "redacted": redacted,
+            "disclosure": BROWSER_DISCLOSURE}
+
+
+async def github_readiness():
+    """Advisory, bounded CLI sign-in observation. Never retain auth output or tokens."""
+    child = None
+    reason = "gh-error"
+    deadline = asyncio.get_running_loop().time() + READINESS_TIMEOUT
+
+    async def probe():
+        nonlocal child
+        executable = await asyncio.to_thread(shutil.which, "gh")
+        if not executable:
+            return "gh-missing"
+        # auth token is local, but absent before gh 2.17 and ignores environment
+        # tokens before 2.22. A nonzero result cannot rule out a usable gh api.
+        # This probe is advisory; DEVNULL keeps credentials out of the host.
+        child = await asyncio.create_subprocess_exec(
+            executable, "auth", "token", "--hostname", "github.com",
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            env={**os.environ, "GH_PROMPT_DISABLED": "1", "GH_PAGER": "cat"},
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        code = await child.wait()
+        return "ready" if code == 0 else "gh-unauthenticated" if code == 1 else "gh-error"
+
+    try:
+        # Reserve part of the same overall budget for kill/reap, rather than
+        # allowing lookup, creation or cleanup to add an unbounded extra wait.
+        reason = await asyncio.wait_for(probe(), READINESS_TIMEOUT * .8)
+    except FileNotFoundError:
+        reason = "gh-missing"
+    except (OSError, TimeoutError):
+        reason = "gh-error"
+    finally:
+        if child is not None and child.returncode is None:
+            try:
+                child.kill()
+            except OSError:
+                pass
+            try:
+                await asyncio.wait_for(child.wait(), max(0, deadline - asyncio.get_running_loop().time()))
+            except (OSError, TimeoutError):
+                reason = "gh-error"
+    messages = {
+        "ready": "Direct GitHub submission is available. Repository access is checked when sending.",
+        "gh-missing": "Direct submission is unavailable on this computer. Use GitHub in your browser, or copy or save the report.",
+        "gh-unauthenticated": "Direct submission could not confirm GitHub sign-in on this computer. You can still try sending or use your browser's GitHub sign-in instead.",
+        "gh-error": "Direct submission could not be checked. You can still try sending, use GitHub in your browser, or copy or save the report.",
+    }
+    return {"available": reason == "ready", "reason": reason, "message": messages[reason],
+            "checkedAt": time.time(), "repository": REPOSITORY, "newIssueBaseUrl": ISSUES_URL + "/new",
+            "browserHandoff": build_browser_issue_url("", "", requires_clipboard_paste=True)}
 
 
 class ExcerptConsentError(ValueError):
     """A safe, actionable consent error with no user text or file paths."""
+
+
+class GitHubAuthenticationError(RuntimeError):
+    """The CLI refused this request before sending it to GitHub."""
 
 
 def definitions(schema, string):
@@ -46,6 +153,12 @@ def definitions(schema, string):
         **excerpt_definitions(schema, string),
         **followup_definitions(schema, string),
         **addition_definitions(schema, string),
+        "feedback.readiness": (
+            "Check direct GitHub CLI sign-in on demand (bounded to 3 seconds). No issue, upload, draft read or sign-in prompt. Browser GitHub sign-in is separate. Returns available/reason/message/checkedAt and a browser handoff; readiness is an observation, not a delivery guarantee.",
+            schema({}, [])),
+        "feedback.submission": (
+            "Read an exact local feedback.submit receipt by requestId. Failed or uncertain submissions include the full preserved Markdown report and browserHandoff. Only the originating client or calling conversation can read the report; no other draft is read. Unknown delivery must be reconciled before any browser resend. No GitHub request or publication.",
+            schema({"requestId": request_id}, ["requestId"])),
         "feedback.destination": (
             "Read the exact repository identity, visibility and selected ordinary-file hashes. Full autonomous callers read only their conversation-owned staging; this optional read does not publish.", schema({}, [])),
         "feedback.diagnostics": (
@@ -54,7 +167,7 @@ def definitions(schema, string):
                     "failureContext": failure_context}, []),
         ),
         "feedback.report": (
-            "Prepare the supplied feedback text as a local Markdown report, optionally downloading it. No GitHub CLI, account, network, issue submission, conversation execution or attachment upload. Diagnostics require includeDiagnostics:true; only allowlisted facts are added. Attachments/excerpts are not included. A download effect means started, not proof the file was saved.",
+            "Prepare the supplied feedback text as a local Markdown report, optionally downloading it. Includes browserHandoff for GitHub's prefilled issue form, never opening or submitting it. Links are bounded to 7500 characters; long, sensitive or diagnostics-bearing reports require copying and reviewing the preserved content before pasting. No GitHub CLI, account, network, issue submission, conversation execution or attachment upload. Diagnostics require includeDiagnostics:true; only allowlisted facts are added. Attachments/excerpts are not included. A download effect means started, not proof the file was saved.",
             schema({"title": {**string(200), "minLength": 1}, "body": {**string(16000), "minLength": 1},
                     "category": {"enum": list(CATEGORIES)}, "includeDiagnostics": {"type": "boolean"},
                     "deviceDiagnostics": feedback_diagnostics.DEVICE_SCHEMA,
@@ -112,6 +225,10 @@ async def github_api(endpoint, payload, *, method=None):
             child.kill()
         await child.wait()
         raise
+    if child.returncode == 4:
+        # gh api uses exit 4 for a pre-request sign-in refusal, including on
+        # releases that cannot answer the advisory auth token probe.
+        raise GitHubAuthenticationError("Direct submission needs GitHub sign-in on this computer. Nothing was sent.")
     if child.returncode:
         # Do not publish CLI stderr, credentials, paths, or a false failure claim
         # after a request may already have reached GitHub.
@@ -323,15 +440,56 @@ class Feedback:
         """Caller-supplied text only; no saved draft or transcript is read."""
         if not args['title'].strip() or not args['body'].strip():
             raise ValueError('Enter a title and feedback before preparing a report.')
+        facts = self.diagnostic_snapshot(args) if args.get('includeDiagnostics') is True else None
+        return self._report(args, facts)
+
+    @staticmethod
+    def _report(args, facts):
+        body = args['body'] + '\n\n---\nCategory: ' + CATEGORIES[args['category']]
         content = '# ' + args['title'].strip() + '\n\n' + args['body']
         content += '\n\n---\nCategory: ' + CATEGORIES[args['category']]
-        if args.get('includeDiagnostics') is True:
-            facts = self.diagnostic_snapshot(args)
+        if facts:
             content += feedback_diagnostics.markdown(facts)
-        content += '\n\nLocal report only. No feedback was submitted and no attachments were uploaded.\n'
+        content += '\n\nPreparing this local report did not submit feedback or upload attachments.\n'
         return {'filename': 'amplifier-feedback.md', 'mime': 'text/markdown',
-                'content': content, 'diagnosticsIncluded': args.get('includeDiagnostics') is True,
+                'content': content, 'diagnosticsIncluded': facts is not None,
+                'browserHandoff': build_browser_issue_url(args['title'], body, requires_clipboard_paste=facts is not None),
                 'submitted': False}
+
+    def submission(self, identity, origin, caller):
+        """Explicit owner-scoped read, never a body added to shared broadcasts."""
+        from .errors import AppError
+        row = self.service.db.execute("SELECT payload,receipt FROM feedback_requests WHERE id=?", (identity,)).fetchone()
+        args, receipt = map(json.loads, row) if row else ({}, {})
+        owner = self.submission_owner(origin, caller)
+        if not row or not owner or args.get('_feedbackOwner') != owner:
+            raise AppError('This feedback report is unavailable to this client or conversation.', 404)
+        if receipt['status'] in {'failed', 'unknown'}:
+            report = self._report(args, args.get('_diagnostics'))
+            report['deliveryStatus'] = receipt['status']
+            handoff = report['browserHandoff']
+            handoff['canSubmit'] = receipt['status'] == 'failed'
+            if not handoff['canSubmit']:
+                # An uncertain delivery can only link to verification, not a
+                # prefilled second issue (even if a client ignores canSubmit).
+                handoff.update(build_browser_issue_url("", "", requires_clipboard_paste=True))
+                handoff['url'] = ISSUES_URL
+                handoff['disclosure'] = UNKNOWN + ' ' + handoff['disclosure']
+            receipt.update(report=report, browserHandoff=handoff)
+        return receipt
+
+    def submission_owner(self, origin, caller):
+        if origin in {'agent', 'system'} and isinstance(caller, str) and caller.strip():
+            return {'sessionId': caller}
+        client = self.service.clients.current.get()
+        return {'clientId': client} if isinstance(client, str) and client.strip() else None
+
+    def capture_on_attach(self, previous, identity):
+        """Transfer receipt custody with the existing private draft resume."""
+        self.service.db.execute(
+            "UPDATE feedback_requests SET payload=json_set(payload,'$._feedbackOwner',json_object('clientId',?)) "
+            "WHERE json_extract(payload,'$._feedbackOwner.clientId')=? "
+            "AND json_extract(payload,'$._feedbackOwner.sessionId') IS NULL", (identity, previous))
 
     def accept(self, args, origin=None, caller=None):
         """Called under service.lock, committed with the shared action receipt."""
@@ -352,6 +510,7 @@ class Feedback:
         if active >= 8:
             raise AppError("Feedback is still sending. Wait for a submission to finish before sending more.", 409)
         authority = feedback_context.capture(self.service, origin, caller)
+        args['_feedbackOwner'] = self.submission_owner(origin, caller)
         if args.get("includeDiagnostics", True) and args.get('failureContext'):
             try:
                 args["_diagnostics"] = self.diagnostic_snapshot(args)
@@ -388,19 +547,44 @@ class Feedback:
         async with self.service.lock:
             row = self.service.db.execute("SELECT receipt FROM feedback_requests WHERE id=?", (identity,)).fetchone()
             receipt = {**json.loads(row[0]), **fields, "updatedAt": time.time()}
+            if fields.get('status') == 'submitted':
+                receipt.pop('browserHandoff', None)
+                receipt.pop('report', None)
+            if fields.get('status') in {'failed', 'unknown'}:
+                # Shared receipts never acquire the submitted body or diagnostics.
+                receipt['browserHandoff'] = build_browser_issue_url("", "", requires_clipboard_paste=True)
+                receipt['browserHandoff']['canSubmit'] = fields['status'] == 'failed'
+                if fields['status'] == 'unknown':
+                    receipt['browserHandoff']['url'] = ISSUES_URL
+                    receipt['browserHandoff']['disclosure'] = UNKNOWN + ' ' + BROWSER_DISCLOSURE
             self.service.db.execute("UPDATE feedback_requests SET receipt=? WHERE id=?", (json.dumps(receipt), identity))
             self.refresh(identity)
             self.service._publish_changes(globals={'feedback'})
 
     async def send(self, identity):
-        row = self.service.db.execute("SELECT payload,receipt FROM feedback_requests WHERE id=?", (identity,)).fetchone()
-        args, receipt = map(json.loads, row)
-        if receipt["status"] != "queued":
+        # Claim before the first preflight await; concurrent exact retries cannot
+        # both pass a queued check and create two issues.
+        async with self.service.lock:
+            row = self.service.db.execute("SELECT payload,receipt FROM feedback_requests WHERE id=?", (identity,)).fetchone()
+            args, receipt = map(json.loads, row)
+            if receipt["status"] != "queued":
+                return
+            receipt.update(status="sending", updatedAt=time.time())
+            self.service.db.execute("UPDATE feedback_requests SET receipt=? WHERE id=?", (json.dumps(receipt), identity))
+            self.refresh(identity)
+            self.service._publish_changes(globals={'feedback'})
+        try:
+            readiness = await github_readiness()
+        except asyncio.CancelledError:
+            await self.update(identity, status="failed", message="The sign-in check stopped. Nothing was sent.")
+            raise
+        except Exception:  # noqa: BLE001 -- settle the receipt for any pre-write probe failure.
+            await self.update(identity, status="failed", message="The sign-in check failed. Nothing was sent. Your report was kept.")
             return
-        if not shutil.which("gh"):
-            await self.update(identity, status="failed", message="Direct submission is unavailable without the host’s GitHub CLI sign-in. Nothing was sent. Copy or save the report and use the issue form in your browser instead.")
+        if readiness['reason'] == 'gh-missing':
+            await self.update(identity, status="failed", readiness=readiness,
+                              message=readiness['message'] + " Nothing was sent. Your report was kept.")
             return
-        await self.update(identity, status="sending")
         try:
             files = [(row, feedback_attachments.read_verified(self.service.data_dir, row)) for row in args.get("_attachments", [])]
         except (OSError, ValueError):
@@ -416,6 +600,7 @@ class Feedback:
         body += "\n\n<!-- amplifier-feedback:" + identity + " -->"
         authority = args.get('_authority')
         attempted = False
+        wrote = False
 
         def admit_write():
             nonlocal attempted
@@ -424,9 +609,13 @@ class Feedback:
             attempted = True
 
         async def guarded_api(endpoint, payload):
+            nonlocal wrote
             if payload is not None:
                 admit_write()
-            return await github_api(endpoint, payload)
+            result = await github_api(endpoint, payload)
+            if payload is not None:
+                wrote = True
+            return result
 
         try:
             destination = None
@@ -446,13 +635,18 @@ class Feedback:
             if files:
                 await self.update(identity, message="Uploading the selected attachments…")
                 uploaded = await feedback_attachments.upload(REPOSITORY, identity, files,
-                    guarded_api if authority else github_api, prepared_destination=destination)
+                    guarded_api, prepared_destination=destination)
                 await self.update(identity, attachments=uploaded, message="Creating the issue with your attachment links…")
                 body += feedback_attachments.markdown(uploaded)
             admit_write()
             url = await create_issue(args["title"], body)
         except feedback_attachments.BeforeUploadError as exc:
             await self.update(identity, status="failed", message=str(exc))
+        except GitHubAuthenticationError as exc:
+            # This request was not sent, but earlier attachment writes may have
+            # completed. Never describe those files as definitively unsent.
+            await self.update(identity, status="unknown" if wrote else "failed",
+                              message=UNKNOWN_FILES if wrote else str(exc))
         except asyncio.CancelledError:
             await self.update(identity, status="failed" if authority and not attempted else "unknown",
                               message="Delivery stopped before any write. Nothing was sent." if authority and not attempted else UNKNOWN_FILES if files else UNKNOWN)
@@ -461,4 +655,5 @@ class Feedback:
             await self.update(identity, status="failed" if authority and not attempted else "unknown",
                               message="Delivery could not proceed before any write. Nothing was sent." if authority and not attempted else UNKNOWN_FILES if files else UNKNOWN)
         else:
-            await self.update(identity, status="submitted", message="Feedback sent. Thank you.", url=url)
+            await self.update(identity, status="submitted", message="Feedback sent. Thank you.", url=url,
+                              number=int(url.rsplit("/", 1)[1]), repository=REPOSITORY, submittedAt=time.time())
