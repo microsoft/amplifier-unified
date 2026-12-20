@@ -558,7 +558,18 @@ def inspect_session(home, session):
     # An explicit cleared report must win over an older native diagnostic.
     report['moduleFailures'] = read_failures(current if (current / 'module-load-failures.json').exists() else directory)
     if session.get('failure') or session.get('error'):
-        report['failure'] = session.get('failure') or failure_details(session['error'], 'RuntimeError')
+        from .external_conversation import is_external
+        if not session.get('failure') and is_external(session):
+            report['failure'] = {
+                'category': 'external_agent',
+                'errorType': 'ExternalAgentError',
+                'summary': session['error'],
+                'guidance': 'Check the external agent connection and configuration in Settings > External agents.',
+                'replayed': False,
+                'retryable': False,
+            }
+        else:
+            report['failure'] = session.get('failure') or failure_details(session['error'], 'RuntimeError')
         # Saved facts cross the same closed boundary on read. A legacy failure
         # does not acquire facts from a newer worker, receipt or log.
         saved = report['failure']

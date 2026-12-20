@@ -6,15 +6,20 @@ import copy
 from dataclasses import dataclass, field
 import hashlib
 import json
+import logging
 import math
 import time
 import uuid
 
-from .acp_participant import ACPParticipant, ProjectWorkspaceError, endpoint, runtime_meta, stop_reason_notice
+from .acp_participant import (
+    ACPParticipant, ProjectWorkspaceError, endpoint, log_acp_failure, runtime_meta, stop_reason_notice,
+)
 from .errors import AppError
 from .execution import ensure_turn, finish, ingest
 from .shared_conversation import SharedConversations, is_shared
 from .tool_observations import _secret_key, bounded, input_hints
+
+logger = logging.getLogger(__name__)
 
 _TOOL_PAYLOAD_LIMIT = 4096
 _TOOL_PHASES = {'pending': 'running', 'in_progress': 'running', 'completed': 'completed', 'failed': 'error'}
@@ -494,7 +499,7 @@ class ExternalConversations:
             from .agent_instance import room_source
             origins = getattr(self.service, 'server_config', {}).get('public_origins', [])
             source_ref = copy.deepcopy(binding.get('instanceSource') or room_source(sid, origins[0] if origins else None))
-            providers = self._mcp_providers(sid, turn.agent_id)
+            providers = self._mcp_providers(sid, turn.agent_id, turn.participant)
             await asyncio.wait_for(turn.participant.connect(
                 dict(binding), lambda value: self._binding(sid, turn.agent_id, value),
                 mcp_providers=providers or None, source=source_ref), 30)
@@ -504,7 +509,7 @@ class ExternalConversations:
                     raise asyncio.CancelledError()
                 _, selected, _ = self.selected(session, turn.agent_id)
                 if selected.get('externalReturns') is not True:
-                    raise ValueError('External requested returns are no longer enabled.')
+                    raise ProjectWorkspaceError('External requested returns are no longer enabled.')
                 ensure_turn(session, turn.input_id, 'Requested return')
                 session['externalAgent']['status'] = 'working'
                 addressed(session, turn.agent_id)['status'] = 'working'
@@ -526,11 +531,17 @@ class ExternalConversations:
             raise
         except Exception as error:
             turn.stop = True
+            detail = log_acp_failure(logger, 'External ACP requested return failed', sid, turn.agent_id, turn.dispatched, error)
             message = 'The external agent could not connect or resume. Its binding was preserved.'
             if turn.dispatched:
                 message = 'External delivery could not be confirmed. Work was not replayed.'
-            elif isinstance(error, (ProjectWorkspaceError, ValueError)):
+            elif isinstance(error, ProjectWorkspaceError):
                 message = str(error)
+            elif detail:
+                message = (
+                    f'The external agent could not connect or resume. '
+                    f'The agent reported: "{detail}". Its binding was preserved.'
+                )
             outcome = await self._settle_requested_return(sid, turn, error=message, uncertain=turn.dispatched)
             if not getattr(turn.participant, '_retirement_uncertain', False):
                 await turn.participant.close()
@@ -668,7 +679,7 @@ class ExternalConversations:
             options = {'source': copy.deepcopy(binding.get('instanceSource') or room_source(sid, origins[0] if origins else None))}
             if is_shared(session) and getattr(self.service, 'room_context', None):
                 options['room_context'] = lambda: self.service.room_context.descriptor(sid, identity)
-            providers = self._mcp_providers(sid, identity)
+            providers = self._mcp_providers(sid, identity, participant)
             if providers:
                 options['mcp_providers'] = providers
             saved = dict(binding)
@@ -699,10 +710,12 @@ class ExternalConversations:
                     self.service._task(self.service.collaboration.drain(sid))
                 self.consider_retirement(session, identity, participant)
 
-    def _mcp_providers(self, sid, identity):
+    def _mcp_providers(self, sid, identity, participant):
         canvas = getattr(self.service, 'external_canvas', None)
         if canvas is None:
             return ()
+        if participant.endpoint.get('externalCanvas') is False:
+            return (('externalCanvas', lambda: None),)
 
         async def descriptor():
             await canvas.ensure_loopback()
@@ -729,7 +742,7 @@ class ExternalConversations:
             original = next(row for row in reversed(session['messages'])
                             if row.get('inputId') == turn.input_id and row['role'] == 'user')
             source_proof = copy.deepcopy(original)
-            providers = self._mcp_providers(sid, turn.agent_id)
+            providers = self._mcp_providers(sid, turn.agent_id, turn.participant)
             await asyncio.wait_for(turn.participant.connect(
                 dict(binding), lambda value: self._binding(sid, turn.agent_id, value),
                 mcp_providers=providers or None, source=source_ref), 30)
@@ -794,13 +807,20 @@ class ExternalConversations:
         except Exception as error:
             turn.stop = True
             uncertain = turn.dispatched or turn.prior_uncertain
-            message = 'The external agent could not connect or resume. Its binding was preserved.'
+            detail = log_acp_failure(logger, 'External ACP turn failed', sid, turn.agent_id, turn.dispatched, error)
+            generic_connect = 'The external agent could not connect or resume. Its binding was preserved.'
+            message = generic_connect
             if turn.dispatched:
                 message = 'External delivery could not be confirmed. Work was not replayed.'
             elif isinstance(error, ProjectWorkspaceError):
                 message = str(error)
+            elif detail:
+                message = (
+                    f'The external agent could not connect or resume. '
+                    f'The agent reported: "{detail}". Its binding was preserved.'
+                )
             if not turn.dispatched and getattr(self.service, 'collaboration', None) is not None:
-                safe_reason = str(error) if isinstance(error, (PeerDispatchRefusal, ProjectWorkspaceError)) else message
+                safe_reason = str(error) if isinstance(error, (PeerDispatchRefusal, ProjectWorkspaceError)) else generic_connect
                 async with self.service.lock:
                     self.service.collaboration.observe_external_failure(turn.input_id, safe_reason)
             await self._settle(sid, turn, 'unknown' if uncertain else 'failed',

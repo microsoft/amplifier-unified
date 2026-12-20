@@ -557,7 +557,7 @@ async def test_shared_room_peer_receives_both_room_context_and_canvas_and_plain_
         await peer.connect(
             binding, save,
             room_context=lambda: service.room_context.descriptor(room_id, 'alpha'),
-            mcp_providers=service.external_conversations._mcp_providers(room_id, 'alpha'),
+            mcp_providers=service.external_conversations._mcp_providers(room_id, 'alpha', peer),
         )
         assert binding['capabilities']['roomContext'] is True
         assert binding['capabilities']['externalCanvas'] is True
@@ -763,3 +763,79 @@ async def test_https_public_origin_with_custom_cert_uses_public_origin_without_l
     descriptor = service.external_canvas.descriptor(sid, 'public-peer')
     assert descriptor is not None
     assert descriptor['url'] == f'https://canvas.example:{unused_tcp_port}{PATH}'
+
+
+async def test_external_canvas_false_skips_loopback_listener_and_omits_mcp_server_on_new_and_resume(
+    tmp_path, aiohttp_server, unused_tcp_port, monkeypatch,
+):
+    bind_calls = 0
+    real_bind = external_canvas_mod._bind_loopback_socket
+
+    def counted_bind(cfg):
+        nonlocal bind_calls
+        bind_calls += 1
+        return real_bind(cfg)
+
+    monkeypatch.setattr(external_canvas_mod, '_bind_loopback_socket', counted_bind)
+    config = setup_local_ca(tmp_path, validate_server({
+        'port': unused_tcp_port,
+        'mcp_sandbox': False,
+        'public_origins': [f'https://127.0.0.1:{unused_tcp_port}'],
+    }))
+    app = await create_app(
+        tmp_path, workspace=tmp_path, runtime=Runtime(), server_config=config,
+        voice=False, background_work=False, background_updates=False, preload_providers=False,
+    )
+    await aiohttp_server(app, host='127.0.0.1', port=unused_tcp_port, ssl=ssl_context(tmp_path, config))
+    service = app['service']
+    # Opaque wrapper script (like spader-acp.py) with explicit externalCanvas: False
+    service.server_config['externalAgents'] = [{
+        'id': 'remote-wrapper',
+        'label': 'Remote SSH Wrapper',
+        'command': sys.executable,
+        'args': [str(Path(__file__).parent / 'fixtures/external_canvas_acp_agent.py'), str(tmp_path / 'remote-wrapper')],
+        'externalCanvas': False,
+    }]
+    receipt = await service.dispatch(
+        'session.create',
+        {'workspace': str(tmp_path), 'externalAgentId': 'remote-wrapper'},
+        command_id='create-remote-wrapper',
+    )
+    sid = receipt['result']['sessionId']
+    session = service._session(sid)
+
+    # First turn (session/new): no loopback listener, no bearer token, no amplifier-canvas MCP server
+    await service.dispatch(
+        'conversation.send',
+        {'sessionId': sid, 'text': 'Hello remote peer'},
+        command_id='send-remote-new',
+    )
+    await until(lambda: sid not in service.external_conversations.turns)
+    assert bind_calls == 0
+    assert service.external_canvas.loopback_origin is None
+    assert service.external_canvas.bindings == {}
+    assert session['externalAgent']['capabilities']['externalCanvas'] is False
+    assert session['status'] == 'idle'
+
+    # Close participant transport and send a second turn (session/resume): still no loopback or MCP server
+    participant = service.external_conversations.participants[(sid, 'remote-wrapper')]
+    await participant.close()
+    await service.dispatch(
+        'conversation.send',
+        {'sessionId': sid, 'text': 'Resume remote peer'},
+        command_id='send-remote-resume',
+    )
+    await until(lambda: sid not in service.external_conversations.turns)
+    assert bind_calls == 0
+    assert service.external_canvas.loopback_origin is None
+    assert service.external_canvas.bindings == {}
+    assert session['externalAgent']['capabilities']['externalCanvas'] is False
+
+    operations = [
+        json.loads(line)
+        for line in (tmp_path / 'remote-wrapper/operations.jsonl').read_text().splitlines()
+    ]
+    new_mcp = next(row for row in operations if row['kind'] == 'new-mcp')
+    resume_mcp = next(row for row in operations if row['kind'] == 'resume-mcp')
+    assert new_mcp['servers'] == []
+    assert resume_mcp['servers'] == []

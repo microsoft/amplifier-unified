@@ -55,6 +55,53 @@ def stop_reason_notice(stop_reason, stop_cause=None):
     return f'Stopped before finishing ({detail}).'
 
 
+_REQUEST_ERROR_LIMIT = 300
+_SECRET_PATTERNS = (
+    (re.compile(r'(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+'), r'\1 [redacted]'),
+    (re.compile(r'://[^\s/@:]+:[^\s/@]+@'), '://[redacted]@'),
+    (re.compile(r'(?i)\b(token|access_token|api_key|apikey|authorization|secret|password)\s*([=:])\s*[^\s,;]+'), r'\1\2[redacted]'),
+)
+
+
+def request_error_info(error):
+    """Extract a bounded, credential-scrubbed diagnostic from an ACP RequestError.
+
+    Returns ``(code, detail)`` when ``error`` is an ``acp.RequestError`` and
+    ``(None, None)`` otherwise. Never reads ``error.data``.
+    """
+    from acp import RequestError
+    if not isinstance(error, RequestError):
+        return None, None
+    raw_code = getattr(error, 'code', None)
+    code = raw_code if type(raw_code) is int else None
+    raw = str(error)[:2000]
+    cleaned = ''.join(' ' if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in raw)
+    for pattern, replacement in _SECRET_PATTERNS:
+        cleaned = pattern.sub(replacement, cleaned)
+    cleaned = ' '.join(cleaned.split())
+    if not cleaned:
+        return code, None
+    if len(cleaned) > _REQUEST_ERROR_LIMIT:
+        cleaned = cleaned[:_REQUEST_ERROR_LIMIT - 1].rstrip() + '…'
+    return code, cleaned
+
+
+def log_acp_failure(logger, label, sid, agent_id, dispatched, error):
+    """Log an external ACP failure without exposing arbitrary non-RequestError payloads."""
+    code, detail = request_error_info(error)
+    if code is not None or detail is not None:
+        logger.warning(
+            '%s (session=%s agent=%s dispatched=%s type=%s code=%s detail=%s)',
+            label, sid, agent_id, dispatched, type(error).__name__, code, detail or '',
+        )
+    else:
+        logger.warning(
+            '%s (session=%s agent=%s dispatched=%s type=%s)',
+            label, sid, agent_id, dispatched, type(error).__name__,
+        )
+    return detail
+
+
 class ProjectWorkspaceError(ValueError):
     """Public setup guidance; the peer's private diagnostic stays out of chat."""
 
@@ -398,12 +445,21 @@ def endpoint(config, identity):
     if 'includeChatWorkspace' in selected and (type(selected['includeChatWorkspace']) is not bool
             or (selected['includeChatWorkspace'] and not selected.get('sessionCwd'))):
         raise ValueError('Sharing the selected project requires a configured agent workspace.')
+    if 'externalCanvas' in selected and type(selected['externalCanvas']) is not bool:
+        raise ValueError('External experience capabilities must be explicit booleans.')
     for key in ('externalOutputs', 'externalQuestions', 'externalReturns'):
         if key in selected and type(selected[key]) is not bool:
             raise ValueError('External experience capabilities must be explicit booleans.')
+    if selected.get('externalCanvas') is False and any(
+            selected.get(key) is True for key in ('externalOutputs', 'externalQuestions', 'externalReturns')):
+        raise ValueError('External outputs, questions and returns require externalCanvas to be enabled.')
     if 'instanceId' in selected and (not isinstance(selected['instanceId'], str)
                                      or not re.fullmatch(r'[A-Za-z0-9_.-]{1,100}', selected['instanceId'])):
         raise ValueError('Choose an exact Instance identity.')
     # Legacy externalOutbox/outbox keys in older server.yaml files are ignored and omitted.
-    return {key: selected[key] for key in ('id', 'label', 'command', 'args', 'cwd', 'sessionCwd', 'includeChatWorkspace',
-                                          'externalOutputs', 'externalQuestions', 'externalReturns', 'instanceId') if key in selected}
+    # Normalize externalCanvas to two-state: store only explicit False so omitted and True share one fingerprint.
+    normalized = {key: selected[key] for key in ('id', 'label', 'command', 'args', 'cwd', 'sessionCwd', 'includeChatWorkspace',
+                                                 'externalOutputs', 'externalQuestions', 'externalReturns', 'instanceId') if key in selected}
+    if selected.get('externalCanvas') is False:
+        normalized['externalCanvas'] = False
+    return normalized

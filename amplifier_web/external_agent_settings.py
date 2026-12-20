@@ -13,7 +13,7 @@ from .errors import AppError
 
 _AGENT_FIELDS = (
     'id', 'label', 'command', 'args', 'cwd', 'sessionCwd', 'includeChatWorkspace',
-    'externalOutputs', 'externalQuestions', 'externalReturns', 'instanceId',
+    'externalCanvas', 'externalOutputs', 'externalQuestions', 'externalReturns', 'instanceId',
 )
 # Retired keys from older server.yaml files are ignored on load and omitted on save.
 _LEGACY_IGNORED_FIELDS = frozenset({'externalOutbox', 'outbox'})
@@ -26,6 +26,7 @@ def definitions(schema, string):
         'command': {**string(4000), 'minLength': 1},
         'args': {'type': 'array', 'maxItems': 256, 'items': string(4000)},
         'cwd': string(4000), 'sessionCwd': string(4000), 'includeChatWorkspace': {'type': 'boolean'},
+        'externalCanvas': {'type': 'boolean'},
         'externalOutputs': {'type': 'boolean'}, 'externalQuestions': {'type': 'boolean'},
         'externalReturns': {'type': 'boolean'},
         'instanceId': string(100),
@@ -118,6 +119,13 @@ def mutate(service, action, args, command_id=None):
         rows.append(selected)
     else:
         previous = rows[index]
+        # Clients that do not yet expose an externalCanvas toggle omit the key on edit.
+        # Preserve an explicit False unless the caller explicitly passed externalCanvas.
+        if 'externalCanvas' not in args['agent'] and previous.get('externalCanvas') is False:
+            try:
+                selected = endpoint({'externalAgents': [{**selected, 'externalCanvas': False}]}, identity)
+            except ValueError as exc:
+                raise AppError(str(exc)) from None
         # An editor's empty argument list is equivalent to omitted arguments.
         # Keep the existing representation so a name-only edit retains identity.
         if 'args' not in previous and selected.get('args') == []:
