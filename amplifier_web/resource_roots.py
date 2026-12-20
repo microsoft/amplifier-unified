@@ -161,7 +161,7 @@ def _validate_base(base_text: str, records: tuple | None) -> int:
         if rid not in overridden_runtime:
             containers += _scan_json_value(rrow, extract_refs=False)[1]
     for gkey, gval in base_state.items():
-        if gkey not in {'sessions', 'runtimeControl', 'revision'} and gkey not in overridden_globals:
+        if gkey not in {'sessions', 'runtimeControl'} and gkey not in overridden_globals:
             containers += _scan_json_value(gval, extract_refs=False)[1]
     return containers
 
@@ -206,13 +206,13 @@ def references(snapshot):
             found.update(walk(state))
         else:
             total_containers = _validate_base(snapshot.base, snapshot.records)
-            if total_containers >= _TRAVERSAL_LIMIT:
+            if total_containers > _TRAVERSAL_LIMIT:
                 raise ValueError('Resource reference graph exceeds the traversal limit.')
             if snapshot.records:
                 for kind, identity, text in snapshot.records:
                     refs, containers = _record_references(kind, identity, text, prev_cache, next_cache, budget)
                     total_containers += containers
-                    if total_containers >= _TRAVERSAL_LIMIT:
+                    if total_containers > _TRAVERSAL_LIMIT:
                         raise ValueError('Resource reference graph exceeds the traversal limit.')
                     found.update(refs)
     for _, rows in snapshot.stores:

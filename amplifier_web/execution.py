@@ -313,6 +313,26 @@ def interrupt_unfinished(session):
         }
     return True
 
+
+def interrupt_unfinished_workers(session):
+    """Settle saved live/idle/paused worker rows when a non-suspended host restarts."""
+    reference = dict.get(session, '_coldFields', {}).get('execution', {})
+    if (not dict.__contains__(session, 'execution')
+            and getattr(session, '_working_execution', None) is None
+            and reference.get('executionProjection') in {1, 2, 3}
+            and reference.get('pendingObservation') is False):
+        return False
+    tree = current_execution(session)
+    ended = time.time()
+    changed = False
+    for row in tree.get('nodes', []) + tree.get('retiredUsageNodes', []):
+        if row.get('kind') == 'worker' and row.get('phase') in LIVE_PHASES:
+            row['phase'] = 'interrupted'
+            if not row.get('endedAt'):
+                row['endedAt'] = ended
+            changed = True
+    return changed
+
 USAGE_KEYS=('inputTokens','outputTokens','cacheReadTokens','cacheWriteTokens','totalTokens','grossInputTokens','grossTotalTokens','reasoningTokens')
 
 def ensure_turn(session,identity,label='', *, started_at=None):
@@ -437,10 +457,15 @@ def ingest(session,event):
     node=execution_record(session, 'nodes', {'id': identity})
     prior_topology = tuple(node.get(key) for key in ('kind', 'parentId', 'turnId')) if node else None
     if node:
-        if safe.get('revision', 0) < node.get('revision', 0): return False
+        new_worker_run = (
+            safe.get('kind') == 'worker'
+            and bool(safe.get('runId'))
+            and safe['runId'] != node.get('runId')
+        )
+        if not new_worker_run and safe.get('revision', 0) < node.get('revision', 0): return False
         if node.get('phase') == 'outcome_unknown' and safe.get('phase') in LIVE_PHASES and safe.get('revision', 0) <= node.get('revision', 0): return False
         if node.get('kind') == 'llm' and node.get('endedAt') and not safe.get('endedAt') and safe.get('revision', 0) <= node.get('revision', 0): return False
-        if safe.get('kind') == 'worker' and safe.get('runId') and safe['runId'] != node.get('runId'):
+        if new_worker_run:
             for field in ('provider', 'model', 'parentProvider', 'routing'):
                 node.pop(field, None)
         if (safe.get('kind') == 'tool' and safe.get('toolObservationId')

@@ -742,6 +742,8 @@ class AppService:
                 paused_on_restore.add(session['id'])
             if not native_paused:
                 interrupt_unfinished(session)
+                from .execution import interrupt_unfinished_workers
+                interrupt_unfinished_workers(session)
             if not native_paused and session["status"] in {"working", "starting", "ready", "stopping", "paused", "pausing", "resuming"}:
                 session["status"] = "interrupted"
                 session["activity"] = {"phase": "interrupted", "label": "Previous work was interrupted; it has not been replayed.", "activeTools": [], "updatedAt": time.time()}
@@ -1969,6 +1971,8 @@ class AppService:
                 native_paused = restore_suspension(session, self.data_dir)
                 if not native_paused:
                     interrupt_unfinished(session)
+                    from .execution import interrupt_unfinished_workers
+                    interrupt_unfinished_workers(session)
                 from .management import Management
                 session['configurationBusy'] = Management.unresolved_configuration(session)
                 if not native_paused and session.get('status') in {'working', 'starting', 'ready', 'stopping', 'paused', 'pausing', 'resuming'}:

@@ -183,23 +183,33 @@ def test_delegated_agent_chat_promotes_keeps_ownership_revision_protection_and_u
     asyncio.run(scenario())
 
 
-def test_running_saved_worker_settles_to_interrupted_on_host_restart(tmp_path: Path):
-    """A delegated worker that was phase='running' when the host stopped must settle to
-    'interrupted' with an endedAt timestamp on restart (both node and retired receipt),
-    even when no LLM call was running.
+def test_running_idle_and_paused_saved_workers_settle_on_restart_and_resumed_run_id_accepts_fresh_revisions(
+    tmp_path: Path,
+):
+    """Saved worker rows in any LIVE_PHASES state (running, idle, paused) must settle to
+    'interrupted' with endedAt on a non-suspended host restart; and when a child resumes
+    under a new runId after restart, its fresh per-process revisions (1..N) are accepted
+    while same-runId stale revisions are still rejected.
     """
 
     async def scenario():
         app = AppService(data_dir=tmp_path / "app", workspace=tmp_path)
         try:
-            await app.dispatch("session.create", {"title": "Restart mid-worker"})
+            await app.dispatch("session.create", {"title": "Restart mid-workers"})
             row = app._session(hydrate=False)
             sid = row["id"]
             row["status"] = "working"
             execution.ensure_turn(row, "turn-1")
             for i in range(130):
                 execution.ingest(row, _llm_event(sid, i))
-            execution.ingest(row, _worker_event(sid, "worker-inflight", phase="running", child_session_id="child-inflight"))
+            for wid, phase, rev in (
+                ("worker-running", "running", 2),
+                ("worker-idle", "idle", 4),
+                ("worker-paused", "paused", 5),
+            ):
+                evt = _worker_event(sid, wid, phase=phase, child_session_id=f"child-{wid}", revision=rev)
+                evt["runId"] = "run-old"
+                execution.ingest(row, evt)
             app._publish_changes(sessions={sid})
             assert not dict.__contains__(row, "execution")
             ref = dict.get(row, "_coldFields", {}).get("execution", {})
@@ -211,10 +221,34 @@ def test_running_saved_worker_settles_to_interrupted_on_host_restart(tmp_path: P
         try:
             reloaded_row = reloaded._session(sid, hydrate=False)
             snap = execution_working_set.snapshot(reloaded_row)
-            wnode = next(n for n in snap["nodes"] if n["id"] == "worker-inflight")
-            wreceipt = next(r for r in snap["retiredUsageNodes"] if r["id"] == "worker-inflight")
-            assert wnode["phase"] == "interrupted" and wnode.get("endedAt")
-            assert wreceipt["phase"] == "interrupted" and wreceipt.get("endedAt")
+            nodes_by_id = {n["id"]: n for n in snap["nodes"]}
+            receipts_by_id = {r["id"]: r for r in snap["retiredUsageNodes"]}
+            for wid in ("worker-running", "worker-idle", "worker-paused"):
+                assert nodes_by_id[wid]["phase"] == "interrupted" and nodes_by_id[wid].get("endedAt")
+                assert receipts_by_id[wid]["phase"] == "interrupted" and receipts_by_id[wid].get("endedAt")
+
+            # Same runId with lower revision is STILL rejected as stale.
+            stale_same_run = _worker_event(
+                sid, "worker-paused", phase="running", child_session_id="child-worker-paused", revision=1
+            )
+            stale_same_run["runId"] = "run-old"
+            assert execution.ingest(reloaded_row, stale_same_run) is False
+
+            # New runId (resumed child in fresh runtime process) with revision 1..2 IS accepted!
+            resumed_running = _worker_event(
+                sid, "worker-paused", phase="running", child_session_id="child-worker-paused", revision=1
+            )
+            resumed_running["runId"] = "run-new"
+            assert execution.ingest(reloaded_row, resumed_running) is True
+            resumed_done = _worker_event(
+                sid, "worker-paused", phase="completed", child_session_id="child-worker-paused", revision=2
+            )
+            resumed_done["runId"] = "run-new"
+            assert execution.ingest(reloaded_row, resumed_done) is True
+            reloaded._publish_changes(sessions={sid})
+            after = execution_working_set.snapshot(reloaded_row)
+            w_after = next(n for n in after["nodes"] if n["id"] == "worker-paused")
+            assert w_after["phase"] == "completed" and w_after["runId"] == "run-new"
         finally:
             await reloaded.close()
 
@@ -345,21 +379,35 @@ def test_resource_roots_carry_forward_cache_and_exact_restore_parity(monkeypatch
     assert resource_roots.references(resource_roots.Snapshot(base=empty_base, records=(), stores=())) == set()
     assert resource_roots._PREV_CACHE == {}
 
-    # Combined complete-state container traversal limit is enforced on both cold and warm passes.
+    # Exact boundary (== _TRAVERSAL_LIMIT accepted, > _TRAVERSAL_LIMIT rejected) on cold & warm,
+    # plus malformed container base['revision'] counted toward traversal limit.
     monkeypatch.setattr(resource_roots, "_TRAVERSAL_LIMIT", 20)
-    half_rec = json.dumps({"present": True, "value": [[], [], [], [], [], [], [], [], [], {"$resource": "r1"}]})
+    # base contributes 3 containers (state, sessions, runtimeControl);
+    # g1 has 10 containers (outer list + 9 children); g2 has 7 (exact total = 20 -> accepted) vs 8 (21 -> rejected).
+    rec_10 = json.dumps({"present": True, "value": [[], [], [], [], [], [], [], [], {"$resource": "r1"}]})
+    rec_7 = json.dumps({"present": True, "value": [[], [], [], [], [], []]})
+    rec_8 = json.dumps({"present": True, "value": [[], [], [], [], [], [], []]})
+    exact_limit_snap = resource_roots.Snapshot(
+        base=empty_base,
+        records=(("global", "g1", rec_10), ("global", "g2", rec_7)),
+        stores=(),
+    )
+    assert resource_roots.references(exact_limit_snap) == {"r1"}  # cold == 20 accepted
+    assert resource_roots.references(exact_limit_snap) == {"r1"}  # warm == 20 accepted
+
     over_limit_snap = resource_roots.Snapshot(
         base=empty_base,
-        records=(("global", "g1", half_rec), ("global", "g2", half_rec)),
+        records=(("global", "g1", rec_10), ("global", "g2", rec_8)),
         stores=(),
     )
     with pytest.raises(ValueError, match="traversal limit"):
-        resource_roots.references(over_limit_snap)
-    # Warm the single-record entry first (under limit), then re-test combined over-limit on warm cache!
-    single_snap = resource_roots.Snapshot(base=empty_base, records=(("global", "g1", half_rec),), stores=())
-    assert resource_roots.references(single_snap) == {"r1"}
+        resource_roots.references(over_limit_snap)  # warm g1 + cold g2 == 21 rejected
     with pytest.raises(ValueError, match="traversal limit"):
-        resource_roots.references(over_limit_snap)
+        resource_roots.references(over_limit_snap)  # cold/warm == 21 rejected
+
+    bad_rev_base = json.dumps({"revision": [[] for _ in range(20)], "sessions": [], "runtimeControl": {}})
+    with pytest.raises(ValueError, match="traversal limit"):
+        resource_roots.references(resource_roots.Snapshot(base=bad_rev_base, records=(), stores=()))
     monkeypatch.setattr(resource_roots, "_TRAVERSAL_LIMIT", 1_000_000)
 
     # Unhashable base session ID must fail closed just like state_records.restore().
