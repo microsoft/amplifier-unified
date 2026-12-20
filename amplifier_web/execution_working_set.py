@@ -68,6 +68,29 @@ class WorkingExecution:
                          for kind in records.COLLECTIONS}
         self.usage_prefix = None
         self._usage_stage = None
+        self._staged_retired = None
+
+    @classmethod
+    def from_promoted(cls, session, reference, active_nodes, active_turns):
+        """Attach directly to a freshly promoted cold SQLite v3 execution without losing active live fields."""
+        self = cls(session, reference)
+        self.current['nodes'] = list(active_nodes)
+        self.current['turns'] = list(active_turns)
+        # Drop any active receipt already represented by a resident live llm/worker node so
+        # stage() always derives it from the live node rather than re-writing a stale copy.
+        live_accounting_keys = {
+            records.key('retiredUsageNodes', row)
+            for row in self.current['nodes']
+            if row.get('kind') in {'llm', 'worker'}
+        }
+        if live_accounting_keys and self.current.get('retiredUsageNodes'):
+            self.current['retiredUsageNodes'] = [
+                row for row in self.current['retiredUsageNodes']
+                if records.key('retiredUsageNodes', row) not in live_accounting_keys
+            ]
+        self.admitted = {kind: {records.key(kind, row) for row in self.current[kind]}
+                         for kind in records.COLLECTIONS}
+        return self
 
     def _stored(self, *, detach=True):
         if self._legacy_read is not None and self._legacy_read[0] == self.reference:
@@ -157,6 +180,7 @@ class WorkingExecution:
         value.admitted = {kind: set(identities) for kind, identities in self.admitted.items()}
         value.usage_prefix = None
         value._usage_stage = None
+        value._staged_retired = None
         value._legacy_read = None
         if self.reference.get('executionProjection') == 3 and value._expected_generation is None:
             from . import execution_store
@@ -219,6 +243,7 @@ class WorkingExecution:
                     row if not row.get('nativeHistory') and not row.get('canonicalHistory') else None)
                 if not records.is_active(row) and changes['turns'][records.key('turns', row)] is None:
                     preserves_usage = False
+            projected_retired = {}
             for row in self.current['nodes']:
                 turn = row.get('turnId')
                 if turn and turn not in turns and records.read_record(
@@ -235,6 +260,7 @@ class WorkingExecution:
                     if projected:
                         receipt = projected[0]
                         changes['retiredUsageNodes'][identity] = receipt
+                        projected_retired[identity] = receipt
                         receipts[(receipt.get('sessionId'), receipt['id'])] = receipt
                 nodes = _stored_nodes([row], turns, receipts)
                 changes['nodes'][records.key('nodes', row)] = nodes[0] if nodes else None
@@ -273,10 +299,17 @@ class WorkingExecution:
                 self.db.execute('RELEASE SAVEPOINT v3_stage')
             raise
         self._usage_stage = (selected, preserves_usage)
+        self._staged_retired = (selected, projected_retired) if projected_retired else None
         return selected
 
     def committed(self, reference):
         self.reference = copy.deepcopy(reference)
+        staged_retired = (
+            self._staged_retired[1]
+            if self._staged_retired is not None and self._staged_retired[0] == reference
+            else None
+        )
+        self._staged_retired = None
         # Named canonical writers borrow this whole working set synchronously.
         # If a caller retains any nested alias, keep that exact graph resident.
         # No guessed revision/dirty bit replaces fresh projection of that graph.
@@ -288,6 +321,17 @@ class WorkingExecution:
         finally:
             self.current = holder['current']
         if exclusive:
+            if staged_retired:
+                reconciled = []
+                for row in self.current['retiredUsageNodes']:
+                    identity = records.key('retiredUsageNodes', row)
+                    if identity in staged_retired:
+                        updated = staged_retired[identity]
+                        if updated is not None:
+                            reconciled.append(updated)
+                    else:
+                        reconciled.append(row)
+                self.current['retiredUsageNodes'] = reconciled
             if self._usage_stage != (reference, True):
                 self.usage_prefix = None
             if self.usage_prefix is not None:

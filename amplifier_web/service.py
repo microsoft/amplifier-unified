@@ -3175,7 +3175,7 @@ class AppService:
         if action == 'session.inspect':
             from .session_health import inspect_session, causal_timeline
             async with self.lock:
-                snapshot = copy.deepcopy(self._session(args['id']))
+                snapshot = copy.deepcopy(self._session(args['id'], hydrate=False))
                 captured_at = time.time()
             prepared_health = await asyncio.to_thread(inspect_session, self.data_dir, snapshot)
             bridge_events = await asyncio.to_thread(self.diagnostics.bridge_events, snapshot)
@@ -3887,7 +3887,7 @@ class AppService:
                     from .conversation_models import request_browse
                     pending.append((request_browse, (self.management, session)))
             elif action == "session.warm":
-                session = self._session(args['id'])
+                session = self._session(args['id'], hydrate=False)
                 if not session.get('externalAgent'):
                     pending.append((self.warmup.schedule, (session['id'],)))
             elif action == 'runtime.retention.update':
@@ -4059,8 +4059,9 @@ class AppService:
             elif action == 'session.inspect':
                 diagnostic_result = prepared_health
                 from .session_health import inspection_stamp
-                if inspection_stamp(self._session(args['id'])) == inspection_stamp(snapshot):
-                    self._session(args['id'])['health'] = diagnostic_result
+                target_session = self._session(args['id'], hydrate=False)
+                if inspection_stamp(target_session) == inspection_stamp(snapshot):
+                    target_session['health'] = diagnostic_result
                 else:
                     # A lifecycle/failure can change while the bounded disk
                     # inspection runs. Never cache that older view as current.
@@ -4409,7 +4410,7 @@ class AppService:
                 call_args = (session["id"], args["id"]) + ((args["text"], command_id) if action == "worker.message" else (args["text"],) if action == "worker.steer" else ())
                 pending.append((method, call_args))
             elif action == "approval.respond":
-                session = self._session(args.get("sessionId"))
+                session = self._session(args.get("sessionId"), hydrate=False)
                 if 'optionId' in args:
                     raise AppError('This request does not offer external agent choices.', 409)
                 approval = next((a for a in session["approvals"] if a["id"] == args["id"]), None)
@@ -5149,7 +5150,7 @@ class AppService:
             await self.runtime.start(source, emit, preserve_emit=True)
             candidate = await self.runtime.control(identity, 'session.naming', {})
             async with self.lock:
-                session = self._session(identity)
+                session = self._session(identity, hydrate=False)
                 # Preparation can be slow. Protect edits made after the click,
                 # including edits before the naming model took its snapshot.
                 same_base = all(base.get(key, 0) == candidate.get(key, 0)
@@ -5161,7 +5162,7 @@ class AppService:
                 self._publish_changes(sessions={identity})
         except Exception as exc:
             async with self.lock:
-                self._session(identity)['naming'] = {'status': 'error', 'error': str(exc)}
+                self._session(identity, hydrate=False)['naming'] = {'status': 'error', 'error': str(exc)}
                 self._publish_changes(sessions={identity})
         finally:
             active = False
@@ -5204,7 +5205,7 @@ class AppService:
             await self.on_runtime_event("runtime.error", {"sessionId": sid, "error": str(exc), **diagnostic_reference(exc)})
 
     async def history_page(self, session_id, before, limit):
-        if self._session(session_id).get('externalAgent'):
+        if self._session(session_id, hydrate=False).get('externalAgent'):
             return
         await self.history.load(session_id, before=before, limit=limit, canonical=True)
 
@@ -7195,7 +7196,7 @@ class AppService:
                     raise AppError('Tool invocation must target the calling conversation.', 409)
                 action_args['sessionId'] = session_id
             if args['action'] == 'bundle.default' and action_args.get('scope') == 'workspace':
-                action_args.setdefault('workspace', self._session(session_id)['workspace'])
+                action_args.setdefault('workspace', self._session(session_id, hydrate=False)['workspace'])
             if args['action'].startswith(('operations.', 'kernels.')):
                 if action_args.get('sessionId', session_id) != session_id:
                     raise AppError('Operation actions must target the calling conversation.', 409)
@@ -7419,8 +7420,8 @@ class AppService:
         # Persist acceptance before scheduling, just like typed commands. A repeated
         # provider event or reconnect must never execute the same tool request twice.
         async with self.lock:
-            self._check_voice_owner(self._session(session_id)['id'], transfer_id)
-        input_context = await self.surface_context.checkpoint(self._session(session_id)['id'])
+            self._check_voice_owner(self._session(session_id, hydrate=False)['id'], transfer_id)
+        input_context = await self.surface_context.checkpoint(self._session(session_id, hydrate=False)['id'])
         async with self.lock:
             if work_paused(self.state):
                 raise AppError("An ecosystem update is activating. Please retry in a moment.",409)

@@ -186,8 +186,20 @@ class StateProjections:
         self.detail_bodies[row['id']] = body
         while len(self.detail_bodies) > 32:
             self.detail_bodies.popitem(last=False)
-        result = {key: value for key, value in row.items()
-                  if key not in fields and key not in {'messageQuotes', '_reportedPlan'}}
+        from .cold_display import ColdRecord, MARKER, raw, load as load_cold
+        excluded = {*fields, 'messageQuotes', '_reportedPlan'}
+        if isinstance(row, ColdRecord):
+            # Keep cold payloads (especially execution/messages/workers) cold on
+            # detail hits instead of calling row.items() just to discard them.
+            resident = raw(row)
+            result = {key: value for key, value in resident.items()
+                      if not key.startswith('_cold') and key not in excluded}
+            for key, ref in resident.get(MARKER, {}).items():
+                if key not in result and key not in excluded:
+                    result[key] = load_cold(row.db, ref)
+        else:
+            result = {key: value for key, value in row.items()
+                      if key not in excluded}
         result.update(body)
         from .peer_attribution import display_annotations
         result['messageAnnotations'] = display_annotations(row, (message.get('id') for message in result.get('messages', [])))

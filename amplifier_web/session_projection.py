@@ -166,7 +166,14 @@ ACCOUNTING_FIELDS = {'id', 'revision', 'producerId', 'budgetRevision', 'admitted
     'assignmentId', 'assignmentRevision', 'assignmentReservation'}
 ACCOUNTING_USAGE_FIELDS = {'inputTokens', 'outputTokens', 'totalTokens',
     'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens', 'grossInputTokens',
-    'grossTotalTokens', 'costUsd', 'costType', 'costSource', 'costUnavailableReason'}
+    'grossTotalTokens', 'costUsd', 'costType', 'costSource', 'costUnavailableReason',
+    'voiceSeconds', 'usageFinalized'}
+
+
+def is_accounting_usage_value(name, amount) -> bool:
+    if name == 'usageFinalized':
+        return type(amount) is bool
+    return name in ACCOUNTING_USAGE_FIELDS and type(amount) in (str, int, float)
 
 
 def _accounting_copy(value):
@@ -256,15 +263,17 @@ def accounting_projection(tree, *, _retired=None):
                         # deepcopy-before-filter path, including its hooks.
                         if type(name) is not str or type(amount) not in scalar_types:
                             break
-                        if name in ACCOUNTING_USAGE_FIELDS and type(amount) in (str, int, float):
+                        if is_accounting_usage_value(name, amount):
                             usage[name] = amount
                     else:
                         record[field] = usage
                         continue
                 usage = copy.deepcopy(value)
                 if isinstance(usage, dict):
-                    record[field] = {name: amount for name, amount in usage.items()
-                                   if name in ACCOUNTING_USAGE_FIELDS and type(amount) in (str, int, float)}
+                    record[field] = {
+                        name: amount for name, amount in usage.items()
+                        if is_accounting_usage_value(name, amount)
+                    }
             else:
                 record[field] = value if type(value) in scalar_types else _accounting_copy(value)
         if prior:
