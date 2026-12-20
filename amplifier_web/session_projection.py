@@ -162,7 +162,7 @@ def migrate(home, state):
 # never persist action bodies or lazy event-file references here.
 ACCOUNTING_FIELDS = {'id', 'revision', 'producerId', 'budgetRevision', 'admittedAt',
     'parentId', 'turnId', 'admissionInputId', 'generationId', 'purpose', 'sessionId', 'rootSessionId', 'kind', 'phase', 'provider',
-    'model', 'startedAt', 'endedAt', 'usage', 'lifecycle', 'failure', 'modelOutcome',
+    'model', 'startedAt', 'endedAt', 'usage', 'lifecycle', 'failure', 'modelOutcome', 'runId',
     'assignmentId', 'assignmentRevision', 'assignmentReservation'}
 ACCOUNTING_USAGE_FIELDS = {'inputTokens', 'outputTokens', 'totalTokens',
     'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens', 'grossInputTokens',
@@ -242,7 +242,15 @@ def accounting_projection(tree, *, _retired=None):
             # A display row may acquire a later live observation, but a lazy
             # canonical read cannot mint admission or replace saved accounting.
             continue
-        if prior and (row.get('revision', 0), bool(row.get('endedAt'))) < (prior.get('revision', 0), bool(prior.get('endedAt'))):
+        new_worker_run = (
+            display
+            and row.get('kind') == 'worker'
+            and prior is not None
+            and bool(row.get('runId'))
+            and bool(prior.get('runId'))
+            and row['runId'] != prior['runId']
+        )
+        if prior and not new_worker_run and (row.get('revision', 0), bool(row.get('endedAt'))) < (prior.get('revision', 0), bool(prior.get('endedAt'))):
             continue
         # Scalar fields are already immutable. Retain deep isolation for any
         # structured/custom value, but avoid copying every primitive in every
@@ -322,7 +330,7 @@ def _observed_work(row, turns, accounting):
         return None
     fields = {'id', 'parentId', 'turnId', 'admissionInputId', 'generationId', 'purpose', 'sessionId', 'rootSessionId', 'kind',
               'phase', 'label', 'tool', 'toolCallId', 'toolObservationId',
-              'revision', 'startedAt', 'endedAt', 'runId', 'lifecycle'}
+              'revision', 'startedAt', 'endedAt', 'runId', 'lifecycle', 'runtimeOwnerId'}
     result.update({key: value for key, value in row.items() if key in fields
                    and (value is None or type(value) in (bool, int, float)
                         or type(value) is str and len(value) <= 200)})

@@ -304,7 +304,7 @@ async def test_registered_browser_reads_recorded_delegate_exchange_without_body_
                 for row in tool_rows] == expected_identities
         assert all(row.get('liveObservation') is True for row in rows)
         allowed = {*placement_keys, *identity_keys, 'parentId', 'kind', 'phase', 'label', 'tool',
-                   'revision', 'startedAt', 'endedAt', 'runId', 'lifecycle', 'liveObservation'}
+                   'revision', 'startedAt', 'endedAt', 'runId', 'lifecycle', 'liveObservation', 'runtimeOwnerId'}
         assert all(set(row) <= allowed for row in rows)
         assert all(not set(row) & {'input', 'output', 'exchange', 'delegate', 'summary', 'report'} for row in rows)
 

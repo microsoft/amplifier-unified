@@ -209,6 +209,8 @@ def test_running_idle_and_paused_saved_workers_settle_on_restart_and_resumed_run
             ):
                 evt = _worker_event(sid, wid, phase=phase, child_session_id=f"child-{wid}", revision=rev)
                 evt["runId"] = "run-old"
+                evt["provider"] = "old-provider"
+                evt["model"] = "old-model"
                 execution.ingest(row, evt)
             app._publish_changes(sessions={sid})
             assert not dict.__contains__(row, "execution")
@@ -245,12 +247,31 @@ def test_running_idle_and_paused_saved_workers_settle_on_restart_and_resumed_run
             )
             resumed_done["runId"] = "run-new"
             assert execution.ingest(reloaded_row, resumed_done) is True
+
+            # A delayed event from the superseded run-old must be rejected after run-new is admitted.
+            delayed_old = _worker_event(
+                sid, "worker-paused", phase="running", child_session_id="child-worker-paused", revision=1
+            )
+            delayed_old["runId"] = "run-old"
+            assert execution.ingest(reloaded_row, delayed_old) is False
+
             reloaded._publish_changes(sessions={sid})
-            after = execution_working_set.snapshot(reloaded_row)
-            w_after = next(n for n in after["nodes"] if n["id"] == "worker-paused")
-            assert w_after["phase"] == "completed" and w_after["runId"] == "run-new"
         finally:
             await reloaded.close()
+
+        # Reopen a second time and verify BOTH node and retiredUsageNodes receipt agree on run-new
+        # and did not inherit old-provider/old-model from run-old.
+        reopened = AppService(data_dir=tmp_path / "app", workspace=tmp_path)
+        try:
+            after = execution_working_set.snapshot(reopened._session(sid, hydrate=False))
+            w_node = next(n for n in after["nodes"] if n["id"] == "worker-paused")
+            w_receipt = next(r for r in after["retiredUsageNodes"] if r["id"] == "worker-paused")
+            assert w_node["phase"] == "completed" and w_node["runId"] == "run-new" and w_node["revision"] == 2
+            assert w_receipt["phase"] == "completed" and w_receipt["runId"] == "run-new" and w_receipt["revision"] == 2
+            assert "provider" not in w_node and "model" not in w_node
+            assert "provider" not in w_receipt and "model" not in w_receipt
+        finally:
+            await reopened.close()
 
     asyncio.run(scenario())
 
