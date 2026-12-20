@@ -39,7 +39,8 @@ def blocked_configuration_refresh(session):
         and not session.get('configurationOperationFence')
         and (session.get('configurationRefresh') or {}).get('phase') in {None, 'pending'}
         and (session.get('executionSuspension') or {}).get('state') not in {'pausing', 'paused', 'resuming'}
-        and _settled_receipts(session.get('approvals', []), 'status', ('allow', 'deny', 'expired', 'revoked'))
+        and (session.get('collaborationGeneration') or {}).get('terminal') is not False
+        and _settled_receipts(session.get('approvals', []), 'status', ('allow', 'deny', 'expired', 'revoked', 'retired'))
         and _settled_receipts(session.get('worktreeHandoffs', []), 'phase', ('applied', 'reconciled', 'rejected'))
         and not configuration_work(session))
 
@@ -81,8 +82,6 @@ def configuration_work(session, runtime=None):
         return _hold('checkout-handoff-unknown', 'Checkout handoff needs inspection; restarting will not resolve it')
     if any(row.get('phase') == 'pending' for row in handoffs):
         return _hold('checkout-handoff-pending', 'Checkout handoff has not settled')
-    if (session.get('collaborationGeneration') or {}).get('terminal') is False:
-        return _hold('active-generation', 'Conversation has an unfinished generation')
     if any(turn.get('phase') == 'running' for turn in current_execution(session).get('turns', [])):
         return _hold('running-turn', 'Conversation has a running turn')
     for worker in session.get('workers', []):

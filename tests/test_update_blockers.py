@@ -94,7 +94,7 @@ def test_blocked_cli_freshness_is_a_saved_hold_not_an_operation_or_an_ownership_
     assert session == expected
 
 
-@pytest.mark.parametrize('approval_status', ['allow', 'deny', 'expired', 'revoked'])
+@pytest.mark.parametrize('approval_status', ['allow', 'deny', 'expired', 'revoked', 'retired'])
 @pytest.mark.parametrize('handoff_phase', ['applied', 'reconciled', 'rejected'])
 @pytest.mark.parametrize('file_access_pending', [False, True])
 def test_blocked_cli_refresh_clears_only_freshness_and_preserves_settled_history(
@@ -115,6 +115,44 @@ def test_blocked_cli_refresh_clears_only_freshness_and_preserves_settled_history
     assert session == expected
     assert AppService._claim_configuration_refresh(service, session) is None
     assert session == expected
+
+
+@pytest.mark.parametrize('released', [False, True])
+def test_paused_nonterminal_generation_waits_only_for_runtime_release(released):
+    from amplifier_web.update_blockers import (
+        assess,
+        blocked_configuration_refresh,
+        configuration_work,
+    )
+
+    service, session = blocked_refresh_service()
+    session.update(status='paused', collaborationGeneration={'terminal': False},
+        executionSuspension={'epoch': 'update-pause'},
+        execution={'turns': [{'phase': 'paused'}]})
+    service.runtime.execution_status = lambda row: {
+        'supported': True, 'state': 'paused', 'epoch': 'update-pause', 'released': released}
+    before = copy.deepcopy(session)
+    work = configuration_work(session, service.runtime)
+    assert work is None if released else work['reasonCode'] == 'paused-execution-pending'
+    observed = assess(service, session_id=session['id'])
+    assert observed['selectedHold']['quiescent'] is released
+    assert bool(observed['blockers']) is not released
+    assert not blocked_configuration_refresh(session)
+    assert session == before
+
+
+def test_stopped_blocked_refresh_still_refuses_a_nonterminal_generation():
+    from amplifier_web.update_blockers import (
+        blocked_configuration_refresh,
+        configuration_work,
+    )
+
+    _, session = blocked_refresh_service()
+    session['collaborationGeneration'] = {'terminal': False}
+    assert configuration_work(session) is None
+    assert not blocked_configuration_refresh(session)
+    session['collaborationGeneration']['terminal'] = True
+    assert blocked_configuration_refresh(session)
 
 
 @pytest.mark.parametrize('phase', ['ready', 'cancelled', 'queued', 'applying', 'error', 'running', 'unknown', '', None])

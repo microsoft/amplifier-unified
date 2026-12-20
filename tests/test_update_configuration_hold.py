@@ -126,6 +126,33 @@ async def test_cold_legacy_hold_allows_tool_update_but_retains_chat_fence_and_pa
         await reopened.close()
 
 
+@pytest.mark.parametrize('released', [False, True])
+async def test_pause_and_update_with_pending_settings_waits_only_for_runtime_release(held, monkeypatch, released):
+    from amplifier_web import update_drain
+
+    app, sid, path, payload = held
+    session = app._session(sid)
+    session.pop('pendingConfiguration')
+    session.pop('configurationOperationFence', None)
+    session.update(status='paused', configurationBusy=False, configurationPending=True,
+        collaborationGeneration={'id': 'unfinished-generation', 'terminal': False},
+        executionSuspension={'epoch': 'update-pause'},
+        execution={'turns': [{'id': 'original-turn', 'phase': 'paused'}]})
+    monkeypatch.setattr(app.runtime, 'execution_status', lambda row: {
+        'supported': True, 'state': 'paused', 'epoch': 'update-pause', 'released': released})
+    release = {'attemptId': 'prepared-update', 'revision': 'candidate-revision', 'generation': 'candidate-generation'}
+    app.state['updates'].update(pendingApp=release, drain={
+        'phase': 'waiting', 'hostInstanceId': app.instance_id, 'target': release,
+        'workers': {sid: {'ready': True, 'state': 'paused', 'epoch': 'update-pause'}}})
+    before = copy.deepcopy(session)
+
+    assert await update_drain.prepare(app.update_manager, release) is released
+    assert session == before
+    assert session['configurationPending'] is True
+    assert session['collaborationGeneration']['terminal'] is False
+    assert path.read_bytes() == payload
+
+
 @pytest.mark.parametrize('guard', [
     'mounted-idle', 'mounted-exited', 'preparing', 'other-inflight',
     'settings-task', 'cancelling-task', 'management-lock',
