@@ -13,6 +13,18 @@ import uuid
 from amplifier_worktrees.git import atomic
 from filelock import FileLock
 
+# Compute descriptor-pinning capability once at import so runtime monkeypatches
+# in POSIX tests cannot silently downgrade to the path-based fallback.
+_PINNED_DIR_FD = (
+    hasattr(os, 'O_DIRECTORY')
+    and hasattr(os, 'O_NOFOLLOW')
+    and {os.open, os.mkdir, os.stat} <= os.supports_dir_fd
+)
+
+
+def _is_link(path: Path) -> bool:
+    return path.is_symlink() or path.is_junction()
+
 
 def defaults(service):
     configured = service.state['settings'].get('workspaces', {}).get('defaultRoot', '')
@@ -61,12 +73,82 @@ def _validate_created_directory(receipt):
     try:
         info = path.lstat()
         unchanged = (stat.S_ISDIR(info.st_mode)
+                     and not _is_link(path)
                      and [info.st_dev, info.st_ino] == receipt.get('directoryIdentity')
                      and path.resolve(strict=True) == path)
     except (OSError, RuntimeError):
         unchanged = False
     if not unchanged:
         raise ValueError('The created folder changed. Inspect it before attaching it again.')
+
+
+def _create_directory_posix(ancestor: Path, relative_parts: tuple[str, ...], target: Path, ancestor_identity: list[int]) -> list[int]:
+    """Pin each directory descriptor so concurrent symlink substitution cannot redirect creation."""
+    fd = None
+    try:
+        fd = os.open(ancestor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        opened = os.fstat(fd)
+        if [opened.st_dev, opened.st_ino] != ancestor_identity:
+            raise OSError('The destination changed before creation.')
+        for part in relative_parts:
+            try:
+                os.mkdir(part, mode=0o755, dir_fd=fd)
+            except FileExistsError:
+                pass
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        os.mkdir(target.name, mode=0o755, dir_fd=fd)
+        created = os.stat(target.name, dir_fd=fd, follow_symlinks=False)
+        actual = target.stat()
+        if target.resolve(strict=True) != target or (actual.st_dev, actual.st_ino) != (created.st_dev, created.st_ino):
+            raise OSError('The destination moved during creation.')
+        return [created.st_dev, created.st_ino]
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _create_directory_path(ancestor: Path, relative_parts: tuple[str, ...], target: Path, ancestor_identity: list[int]) -> list[int]:
+    """Pathname-based fallback when POSIX dir_fd/O_DIRECTORY pinning is unavailable (e.g. Windows).
+
+    Provides best-effort detection of changed destinations and fails closed by
+    raising OSError (so the receipt becomes 'unknown' without automatic cleanup).
+    Unlike descriptor-pinned POSIX creation, pathname checks cannot guarantee
+    detection of every concurrent same-user substitution or prevent a stray
+    directory from being created elsewhere during a race.
+    """
+    opened = ancestor.stat()
+    if (not stat.S_ISDIR(opened.st_mode)
+            or [opened.st_dev, opened.st_ino] != ancestor_identity
+            or ancestor.resolve(strict=True) != ancestor):
+        raise OSError('The destination changed before creation.')
+    current = ancestor
+    for part in relative_parts:
+        current = current / part
+        try:
+            os.mkdir(current, mode=0o755)
+        except FileExistsError:
+            pass
+        part_info = current.lstat()
+        if (not stat.S_ISDIR(part_info.st_mode)
+                or _is_link(current)
+                or current.resolve(strict=True) != current):
+            raise OSError('A workspace parent folder is not a real directory.')
+    if target.parent != current:
+        raise OSError('The destination moved during creation.')
+    os.mkdir(target, mode=0o755)
+    created = target.lstat()
+    if not stat.S_ISDIR(created.st_mode) or _is_link(target):
+        raise OSError('The destination is not a real directory.')
+    ancestor_after = ancestor.stat()
+    actual = target.stat()
+    if ([ancestor_after.st_dev, ancestor_after.st_ino] != ancestor_identity
+            or ancestor.resolve(strict=True) != ancestor
+            or target.resolve(strict=True) != target
+            or (actual.st_dev, actual.st_ino) != (created.st_dev, created.st_ino)):
+        raise OSError('The destination moved during creation.')
+    return [created.st_dev, created.st_ino]
 
 
 def prepare(service, args):
@@ -83,12 +165,14 @@ def prepare(service, args):
         collisions = [p for p in root.iterdir() if unicodedata.normalize('NFKC', p.name).casefold() == slug]
         if collisions:
             path = collisions[0]
-    if path.is_symlink():
-        raise ValueError('A symbolic link uses this workspace name. Use existing folder to choose its destination explicitly.')
+    if _is_link(path):
+        raise ValueError('A symbolic link or junction uses this workspace name. Use existing folder to choose its destination explicitly.')
     registered = next((w for w in service.state['workspaces'] if w.get('path') == str(path)), None)
     disposition = 'open' if registered and path.is_dir() else 'attach' if path.is_dir() else 'blocked' if path.exists() else 'create'
     ancestor = root
     while not ancestor.exists():
+        if ancestor.parent == ancestor:
+            raise ValueError("The workspace root's drive or network location is unavailable.")
         ancestor = ancestor.parent
     info = ancestor.stat()
     result = {'planId': str(uuid.uuid4()), 'name': name, 'path': str(path), 'root': str(root),
@@ -96,6 +180,8 @@ def prepare(service, args):
               'workspaceId': registered['id'] if registered else None,
               'ancestor': str(ancestor), 'ancestorIdentity': [info.st_dev, info.st_ino]}
     if args.get('starterId') and args['starterId'] != 'blank':
+        if not _PINNED_DIR_FD:
+            raise ValueError('Workspace starters are not yet supported on this platform. Choose Blank workspace.')
         from .workspace_starters import configured_catalog
         result['starter'] = configured_catalog(service).snapshot(args['starterId'])
     atomic(_directory(service) / (result['planId'] + '.json'), result)
@@ -136,6 +222,8 @@ def create(service, plan_id, command_id):
             raise ValueError('The default folder changed. Review the workspace location again.')
         if plan['disposition'] != 'create':
             raise ValueError('This folder already exists. Open its workspace or choose Use existing folder.')
+        if plan.get('starter') and not _PINNED_DIR_FD:
+            raise ValueError('Workspace starters are not yet supported on this platform. Review a new plan with Blank workspace.')
         from .bundle_defaults import automatic_starter, shipped_bundle
         starter = plan.get('starter', {})
         bundle = shipped_bundle(starter['id']) if automatic_starter(starter) else starter.get('bundle')
@@ -147,36 +235,22 @@ def create(service, plan_id, command_id):
             if bundle and bundle not in catalog.bundle_names:
                 raise ValueError('The prepared starter bundle is no longer an enabled standalone choice. Review a new plan; the original plan was preserved.')
         ancestor = Path(plan['ancestor'])
+        root = Path(plan['root'])
+        target = Path(plan['path'])
+        relative_parts = root.relative_to(ancestor).parts
         info = ancestor.stat()
-        if [info.st_dev, info.st_ino] != plan['ancestorIdentity'] or str(ancestor.resolve()) != str(ancestor):
+        if [info.st_dev, info.st_ino] != plan['ancestorIdentity'] or ancestor.resolve(strict=True) != ancestor:
             raise ValueError('The destination changed. Review the workspace location again.')
         receipt = {**plan, 'outcome': 'pending', 'receiptId': command_id}
         atomic(receipt_path, receipt)
         atomic(_directory(service) / (plan_id + '.json'), {**plan, 'attempt': receipt_path.name})
-        # Pin each directory descriptor. A concurrent symlink substitution may
-        # fail creation but cannot redirect it outside the reviewed root.
-        fd = os.open(ancestor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            opened = os.fstat(fd)
-            if [opened.st_dev, opened.st_ino] != plan['ancestorIdentity']:
-                raise OSError('The destination changed before creation.')
-            for part in Path(plan['root']).relative_to(ancestor).parts:
-                try: os.mkdir(part, mode=0o755, dir_fd=fd)
-                except FileExistsError: pass
-                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-                os.close(fd); fd = child
-            os.mkdir(Path(plan['path']).name, mode=0o755, dir_fd=fd)
-            created = os.stat(Path(plan['path']).name, dir_fd=fd, follow_symlinks=False)
-            actual = Path(plan['path']).stat()
-            if Path(plan['path']).resolve() != Path(plan['path']) or (actual.st_dev, actual.st_ino) != (created.st_dev, created.st_ino):
-                raise OSError('The destination moved during creation.')
-            receipt['directoryIdentity'] = [created.st_dev, created.st_ino]
+            creator = _create_directory_posix if _PINNED_DIR_FD else _create_directory_path
+            receipt['directoryIdentity'] = creator(ancestor, relative_parts, target, plan['ancestorIdentity'])
         except OSError as exc:
             receipt['outcome'] = 'unknown'
             atomic(receipt_path, receipt)
             raise ValueError('Could not create this workspace. Inspect the destination before trying again: ' + str(exc)) from None
-        finally:
-            os.close(fd)
         receipt['outcome'] = 'created'
         atomic(receipt_path, receipt)
         return receipt
