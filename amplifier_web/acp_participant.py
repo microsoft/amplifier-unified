@@ -56,10 +56,10 @@ def stop_reason_notice(stop_reason, stop_cause=None):
 
 
 _REQUEST_ERROR_LIMIT = 300
-_SECRET_PATTERNS = (
-    (re.compile(r'(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+'), r'\1 [redacted]'),
-    (re.compile(r'://[^\s/@:]+:[^\s/@]+@'), '://[redacted]@'),
-    (re.compile(r'(?i)\b(token|access_token|api_key|apikey|authorization|secret|password)\s*([=:])\s*[^\s,;]+'), r'\1\2[redacted]'),
+_EXTRA_SECRET_PATTERNS = (
+    (re.compile(r'(?i)\b(Basic)\s+[^\s"\']+'), r'\1 [REDACTED]'),
+    (re.compile(r'([A-Za-z][A-Za-z0-9+.-]*://)[^\s/@:]+:[^\s/@]+@'), r'\1[REDACTED]@'),
+    (re.compile(r'(?i)([?&](?:token|access_token|api_key|apikey|secret|password|auth)=)[^&\s#"\']+'), r'\1[REDACTED]'),
 )
 
 
@@ -70,14 +70,16 @@ def request_error_info(error):
     ``(None, None)`` otherwise. Never reads ``error.data``.
     """
     from acp import RequestError
+    from .worker_diagnostics import redact_diagnostic
     if not isinstance(error, RequestError):
         return None, None
     raw_code = getattr(error, 'code', None)
     code = raw_code if type(raw_code) is int else None
     raw = str(error)[:2000]
-    cleaned = ''.join(' ' if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in raw)
-    for pattern, replacement in _SECRET_PATTERNS:
+    cleaned = redact_diagnostic(raw)
+    for pattern, replacement in _EXTRA_SECRET_PATTERNS:
         cleaned = pattern.sub(replacement, cleaned)
+    cleaned = ''.join(ch if ch.isprintable() else ' ' for ch in cleaned)
     cleaned = ' '.join(cleaned.split())
     if not cleaned:
         return code, None
@@ -87,8 +89,20 @@ def request_error_info(error):
 
 
 def log_acp_failure(logger, label, sid, agent_id, dispatched, error):
-    """Log an external ACP failure without exposing arbitrary non-RequestError payloads."""
+    """Log an external ACP failure without exposing arbitrary or post-dispatch payloads."""
     code, detail = request_error_info(error)
+    if dispatched:
+        if code is not None:
+            logger.warning(
+                '%s (session=%s agent=%s dispatched=%s type=%s code=%s)',
+                label, sid, agent_id, dispatched, type(error).__name__, code,
+            )
+        else:
+            logger.warning(
+                '%s (session=%s agent=%s dispatched=%s type=%s)',
+                label, sid, agent_id, dispatched, type(error).__name__,
+            )
+        return None
     if code is not None or detail is not None:
         logger.warning(
             '%s (session=%s agent=%s dispatched=%s type=%s code=%s detail=%s)',
