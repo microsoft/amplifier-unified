@@ -42,6 +42,7 @@ on:
       - uv.lock
       # What the cases read beside the app: the setup and launcher tools, the
       # release tool, the client selection's tools, and four other workflows.
+      - packaging/consumer/**
       - scripts/install.ps1
       - scripts/package_consumer_bootstrap.py
       - scripts/package_consumer_inno.py

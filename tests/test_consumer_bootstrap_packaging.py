@@ -107,36 +107,63 @@ def test_real_bootstrap_pyz_is_self_contained_for_all_modules_and_windows_stagin
 
 def test_bootstrap_modules_import_closure_is_self_contained():
     import ast
-    # Lazy sibling imports inside non-bootstrap code paths that bootstrap.pyz never calls:
-    # - consumer_composition.compose_runtime -> consumer_runtime
-    # - update_diagnostics.{sanitized_application_extras,probe_failure,UpdateDiagnostics}
-    #   -> app_updates, reset, update_health, updates, update_command_details
-    # - windows_files.PinnedDirectory.open_payload -> windows_read_files
-    non_bootstrap_lazy_siblings = {
-        'consumer_runtime', 'app_updates', 'reset', 'update_health',
-        'updates', 'update_command_details', 'windows_read_files',
+    # Exact (module, enclosing_scope) -> {sibling_modules} exemptions for lazy
+    # imports inside non-bootstrap code paths that bootstrap.pyz never calls.
+    unreached_lazy_siblings = {
+        ('consumer_composition', 'compose_runtime'): {'consumer_runtime'},
+        ('update_diagnostics', 'sanitized_application_extras'): {'app_updates'},
+        ('update_diagnostics', 'probe_failure'): {'reset'},
+        ('update_diagnostics', 'UpdateDiagnostics.__init__'): {'update_health'},
+        ('update_diagnostics', 'UpdateDiagnostics.retain_selected_activation'): {'updates'},
+        ('update_diagnostics', 'UpdateDiagnostics.begin'): {'update_health'},
+        ('update_diagnostics', 'UpdateDiagnostics.run'): {'update_command_details'},
+        ('windows_files', 'PinnedDirectory.open_payload'): {'windows_read_files'},
     }
-    allowed_siblings = set(shared.MODULES) | non_bootstrap_lazy_siblings
+    packaged = set(shared.MODULES)
     allowed_external = sys.stdlib_module_names | {'msvcrt', 'winreg', 'certifi'}
+    used_exemptions = set()
+
+    def walk(module_name, node, scope):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            scope = (*scope, node.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split('.', 1)[0]
+                assert top in allowed_external, f'{module_name}.py:{node.lineno} imports non-stdlib module {alias.name!r}'
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                targets = [node.module.split('.', 1)[0]] if node.module else [a.name for a in node.names]
+                scope_name = '.'.join(scope)
+                exempt = unreached_lazy_siblings.get((module_name, scope_name), set())
+                for target in targets:
+                    if target in packaged:
+                        continue
+                    if target in exempt:
+                        used_exemptions.add((module_name, scope_name, target))
+                        continue
+                    raise AssertionError(
+                        f'{module_name}.py:{node.lineno} ({scope_name or "<module>"}) imports unpackaged sibling '
+                        f'amplifier_web.{target!r}; add it to package_consumer_bootstrap.MODULES if reachable from bootstrap.pyz'
+                    )
+            else:
+                top = (node.module or '').split('.', 1)[0]
+                assert top in allowed_external, f'{module_name}.py:{node.lineno} imports non-stdlib module {node.module!r}'
+        for child in ast.iter_child_nodes(node):
+            walk(module_name, child, scope)
+
     for name in shared.MODULES:
         source = (shared.ROOT / f'amplifier_web/{name}.py').read_text(encoding='utf-8')
         tree = ast.parse(source, filename=f'amplifier_web/{name}.py')
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    top = alias.name.split('.', 1)[0]
-                    assert top in allowed_external, f'{name}.py imports non-stdlib module {alias.name!r}'
-            elif isinstance(node, ast.ImportFrom):
-                if node.level > 0:
-                    targets = [node.module.split('.', 1)[0]] if node.module else [a.name for a in node.names]
-                    for target in targets:
-                        assert target in allowed_siblings, (
-                            f'{name}.py imports unpackaged sibling amplifier_web.{target!r}; '
-                            f'add it to package_consumer_bootstrap.MODULES if reachable from bootstrap.pyz'
-                        )
-                else:
-                    top = (node.module or '').split('.', 1)[0]
-                    assert top in allowed_external, f'{name}.py imports non-stdlib module {node.module!r}'
+        walk(name, tree, ())
+
+    expected_exemptions = {
+        (mod, scope, target)
+        for (mod, scope), targets in unreached_lazy_siblings.items()
+        for target in targets
+    }
+    assert used_exemptions == expected_exemptions, (
+        f'Stale unreached_lazy_siblings entries: {sorted(expected_exemptions - used_exemptions)}'
+    )
 
 
 @pytest.mark.parametrize('with_result_file', [True, False])

@@ -150,9 +150,6 @@ jobs:
           if ($pFresh.ExitCode -ne 0) {
             $diagDir = Join-Path $env:RUNNER_TEMP 'win-fresh-diagnostics'
             New-Item -ItemType Directory -Force -Path $diagDir | Out-Null
-            if (Test-Path -LiteralPath $logFile) {
-              Copy-Item -LiteralPath $logFile -Destination (Join-Path $diagDir 'win-fresh-setup.log') -Force
-            }
             $tempDir = Join-Path (Join-Path $env:LOCALAPPDATA 'Amplifier') 'temp'
             if (Test-Path -LiteralPath $tempDir) {
               Get-ChildItem -LiteralPath $tempDir -Filter '*-failure.json' -File -ErrorAction SilentlyContinue | ForEach-Object {
