@@ -117,59 +117,59 @@
       },
       "linux-aarch64": {
         "installer": {
-          "sha256": "c08a2d0189fcf36ecf573c6232fcfe2ef27a47cf21d193f24924d59bb6050ccd",
-          "size": 89383468,
-          "url": "https://github.com/microsoft/amplifier/releases/download/v1.0.1/amplifier_1.0.1_arm64.deb"
+          "sha256": "352d558842ee4f2def5b76bda15be95b98715369c636bde3380735d97537a9a2",
+          "size": 89478424,
+          "url": "https://github.com/microsoft/amplifier/releases/download/v1.0.4/amplifier_1.0.4_arm64.deb"
         },
         "manifestSha256": "f0215e9f069cb7d0584774375e043601073e774f3f7e1d629e1c1bc38bb83ebd",
         "packageKind": "ubuntu-thin-installer",
         "preview": false,
         "product": "amplifier-client-linux",
-        "sequence": 2,
+        "sequence": 3,
         "source": "3f7427898357d018bf69e39b4ccb09f4874d01a5",
-        "version": "0.1.3"
+        "version": "1.0.4"
       },
       "linux-x86_64": {
         "installer": {
-          "sha256": "476b187e97de014d966981b09401e74011f3ff9dac3b2941d7d876257e3f60cf",
-          "size": 119772310,
-          "url": "https://github.com/microsoft/amplifier/releases/download/v1.0.1/amplifier_1.0.1_amd64.deb"
+          "sha256": "e2e0559b1807841c57bbc0e663c49e46601906c55b0611315fd26e7703f99798",
+          "size": 119858272,
+          "url": "https://github.com/microsoft/amplifier/releases/download/v1.0.4/amplifier_1.0.4_amd64.deb"
         },
         "manifestSha256": "f0215e9f069cb7d0584774375e043601073e774f3f7e1d629e1c1bc38bb83ebd",
         "packageKind": "ubuntu-thin-installer",
         "preview": false,
         "product": "amplifier-client-linux",
-        "sequence": 2,
+        "sequence": 3,
         "source": "3f7427898357d018bf69e39b4ccb09f4874d01a5",
-        "version": "0.1.3"
+        "version": "1.0.4"
       },
       "windows-aarch64": {
         "installer": {
-          "sha256": "6e057329aef8c1f186f8497c83b1195920b84e0a7ab5f5dc6be3358163c16726",
-          "size": 205292036,
-          "url": "https://github.com/microsoft/amplifier/releases/download/v1.0.3/AmplifierSetup-1.0.3-windows-aarch64.exe"
+          "sha256": "8c1beedefac6d56b01607ef8ea977089519cf0ac6e35991e11f4742563fc31d6",
+          "size": 205278703,
+          "url": "https://github.com/microsoft/amplifier/releases/download/v1.0.4/AmplifierSetup-1.0.4-windows-aarch64.exe"
         },
-        "manifestSha256": "00921971f1e52400f258263f8a0901065424126d8757e0795e36582ea0e967be",
+        "manifestSha256": "3d8f1216081809ed4b65a6b04ff53771b841a24bee571f663f8b43e16d54d30a",
         "packageKind": "windows-inno-thin-installer",
         "preview": false,
         "product": "amplifier-client-windows",
-        "sequence": 3,
-        "source": "79015b2ecebc525744eb8be227c6db5fe0de55ff",
-        "version": "0.1.0-preview.5"
+        "sequence": 4,
+        "source": "2ded45107f0e04aaf9f2ea6822c41424a0e67b42",
+        "version": "1.0.4"
       },
       "windows-x86_64": {
         "installer": {
-          "sha256": "fc6e81f5ba4e3db180a5f2742fec1325358a39abf835d10b9d2276183b5df99e",
-          "size": 211671097,
-          "url": "https://github.com/microsoft/amplifier/releases/download/v1.0.3/AmplifierSetup-1.0.3-windows-x86_64.exe"
+          "sha256": "065d6ffc204c712e35406ac0fa0b65712ae53fbd9d4714a6914419820ddd2095",
+          "size": 211657841,
+          "url": "https://github.com/microsoft/amplifier/releases/download/v1.0.4/AmplifierSetup-1.0.4-windows-x86_64.exe"
         },
-        "manifestSha256": "7e369468534f35593602b7aeb248921f7a1846059966851d06227a43bfb1c68b",
+        "manifestSha256": "30178958b791cd1a7b84222b0e2a607d5d588790d9756f708a42154b25082bca",
         "packageKind": "windows-inno-thin-installer",
         "preview": false,
         "product": "amplifier-client-windows",
-        "sequence": 3,
-        "source": "79015b2ecebc525744eb8be227c6db5fe0de55ff",
-        "version": "0.1.0-preview.5"
+        "sequence": 4,
+        "source": "2ded45107f0e04aaf9f2ea6822c41424a0e67b42",
+        "version": "1.0.4"
       }
     },
     "recommended": {
@@ -203,59 +203,59 @@
       },
       "linux-aarch64": {
         "installer": {
-          "sha256": "c08a2d0189fcf36ecf573c6232fcfe2ef27a47cf21d193f24924d59bb6050ccd",
-          "size": 89383468,
-          "url": "https://github.com/microsoft/amplifier/releases/download/v1.0.1/amplifier_1.0.1_arm64.deb"
+          "sha256": "352d558842ee4f2def5b76bda15be95b98715369c636bde3380735d97537a9a2",
+          "size": 89478424,
+          "url": "https://github.com/microsoft/amplifier/releases/download/v1.0.4/amplifier_1.0.4_arm64.deb"
         },
         "manifestSha256": "f0215e9f069cb7d0584774375e043601073e774f3f7e1d629e1c1bc38bb83ebd",
         "packageKind": "ubuntu-thin-installer",
         "preview": false,
         "product": "amplifier-client-linux",
-        "sequence": 2,
+        "sequence": 3,
         "source": "3f7427898357d018bf69e39b4ccb09f4874d01a5",
-        "version": "0.1.3"
+        "version": "1.0.4"
       },
       "linux-x86_64": {
         "installer": {
-          "sha256": "476b187e97de014d966981b09401e74011f3ff9dac3b2941d7d876257e3f60cf",
-          "size": 119772310,
-          "url": "https://github.com/microsoft/amplifier/releases/download/v1.0.1/amplifier_1.0.1_amd64.deb"
+          "sha256": "e2e0559b1807841c57bbc0e663c49e46601906c55b0611315fd26e7703f99798",
+          "size": 119858272,
+          "url": "https://github.com/microsoft/amplifier/releases/download/v1.0.4/amplifier_1.0.4_amd64.deb"
         },
         "manifestSha256": "f0215e9f069cb7d0584774375e043601073e774f3f7e1d629e1c1bc38bb83ebd",
         "packageKind": "ubuntu-thin-installer",
         "preview": false,
         "product": "amplifier-client-linux",
-        "sequence": 2,
+        "sequence": 3,
         "source": "3f7427898357d018bf69e39b4ccb09f4874d01a5",
-        "version": "0.1.3"
+        "version": "1.0.4"
       },
       "windows-aarch64": {
         "installer": {
-          "sha256": "6e057329aef8c1f186f8497c83b1195920b84e0a7ab5f5dc6be3358163c16726",
-          "size": 205292036,
-          "url": "https://github.com/microsoft/amplifier/releases/download/v1.0.3/AmplifierSetup-1.0.3-windows-aarch64.exe"
+          "sha256": "8c1beedefac6d56b01607ef8ea977089519cf0ac6e35991e11f4742563fc31d6",
+          "size": 205278703,
+          "url": "https://github.com/microsoft/amplifier/releases/download/v1.0.4/AmplifierSetup-1.0.4-windows-aarch64.exe"
         },
-        "manifestSha256": "00921971f1e52400f258263f8a0901065424126d8757e0795e36582ea0e967be",
+        "manifestSha256": "3d8f1216081809ed4b65a6b04ff53771b841a24bee571f663f8b43e16d54d30a",
         "packageKind": "windows-inno-thin-installer",
         "preview": false,
         "product": "amplifier-client-windows",
-        "sequence": 3,
-        "source": "79015b2ecebc525744eb8be227c6db5fe0de55ff",
-        "version": "0.1.0-preview.5"
+        "sequence": 4,
+        "source": "2ded45107f0e04aaf9f2ea6822c41424a0e67b42",
+        "version": "1.0.4"
       },
       "windows-x86_64": {
         "installer": {
-          "sha256": "fc6e81f5ba4e3db180a5f2742fec1325358a39abf835d10b9d2276183b5df99e",
-          "size": 211671097,
-          "url": "https://github.com/microsoft/amplifier/releases/download/v1.0.3/AmplifierSetup-1.0.3-windows-x86_64.exe"
+          "sha256": "065d6ffc204c712e35406ac0fa0b65712ae53fbd9d4714a6914419820ddd2095",
+          "size": 211657841,
+          "url": "https://github.com/microsoft/amplifier/releases/download/v1.0.4/AmplifierSetup-1.0.4-windows-x86_64.exe"
         },
-        "manifestSha256": "7e369468534f35593602b7aeb248921f7a1846059966851d06227a43bfb1c68b",
+        "manifestSha256": "30178958b791cd1a7b84222b0e2a607d5d588790d9756f708a42154b25082bca",
         "packageKind": "windows-inno-thin-installer",
         "preview": false,
         "product": "amplifier-client-windows",
-        "sequence": 3,
-        "source": "79015b2ecebc525744eb8be227c6db5fe0de55ff",
-        "version": "0.1.0-preview.5"
+        "sequence": 4,
+        "source": "2ded45107f0e04aaf9f2ea6822c41424a0e67b42",
+        "version": "1.0.4"
       }
     }
   },
