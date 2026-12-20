@@ -350,7 +350,7 @@ def test_native_catalog_batch_connection_and_zero_write_warm_recovery(tmp_path, 
     base = home / 'projects' / project / 'sessions'
     shutil.rmtree(base / 'saved-00002')
 
-    # Spy on recovery_begin to prove small projects (<= 1024 rows) take the 0-write path.
+    # Spy on recovery_begin to prove bounded projects (<= 8192 rows) take the 0-write path.
     begin_calls = []
     orig_begin = NativeCatalog.recovery_begin
 
@@ -379,7 +379,7 @@ def test_native_catalog_batch_connection_and_zero_write_warm_recovery(tmp_path, 
 
     # Giant project fallback: when project_identities returns None, SQL staging is used.
     shutil.rmtree(base / 'saved-00003')
-    monkeypatch.setattr(NativeCatalog, 'project_identities', lambda self, project, *, limit=1025: None)
+    monkeypatch.setattr(NativeCatalog, 'project_identities', lambda self, project, *, limit=8193: None)
     index2 = warm(home, catalog_path, monkeypatch)
     try:
         token = None

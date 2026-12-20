@@ -7,12 +7,15 @@ before any index or file can be removed. No body values survive the sweep.
 import hashlib
 import json
 import threading
-from collections import OrderedDict
 from dataclasses import dataclass
 
-_REF_CACHE_MAX = 16384
-_REF_CACHE: OrderedDict[tuple[str, str, int, bytes], frozenset[str]] = OrderedDict()
-_REF_CACHE_LOCK = threading.Lock()
+# Carry-forward cache of the previous pass's validated row references.
+# Avoids LRU thrashing on >16k-row DBs, retains zero stale rows across passes,
+# and bounds both entry count and total cached reference strings.
+_PREV_CACHE_MAX_ENTRIES = 65536
+_PREV_CACHE_MAX_REFS = 200_000
+_PREV_CACHE: dict[tuple[str, str, int, bytes], frozenset[str]] = {}
+_PREV_CACHE_LOCK = threading.Lock()
 _EMPTY_REFS: frozenset[str] = frozenset()
 
 
@@ -25,64 +28,68 @@ def _has_resource_marker(text: str | None) -> bool:
     return '$resource' in text or '\\u' in text
 
 
-def _cache_get(key: tuple[str, str, int, bytes]) -> frozenset[str] | None:
-    with _REF_CACHE_LOCK:
-        cached = _REF_CACHE.get(key)
-        if cached is not None:
-            _REF_CACHE.move_to_end(key)
-        return cached
-
-
-def _cache_put(key: tuple[str, str, int, bytes], refs: frozenset[str]) -> frozenset[str]:
-    with _REF_CACHE_LOCK:
-        _REF_CACHE[key] = refs
-        _REF_CACHE.move_to_end(key)
-        while len(_REF_CACHE) > _REF_CACHE_MAX:
-            _REF_CACHE.popitem(last=False)
+def _remember(
+    next_cache: dict[tuple[str, str, int, bytes], frozenset[str]],
+    budget: list[int],
+    key: tuple[str, str, int, bytes],
+    refs: frozenset[str],
+) -> frozenset[str]:
+    if key not in next_cache and len(next_cache) < _PREV_CACHE_MAX_ENTRIES and budget[0] + len(refs) <= _PREV_CACHE_MAX_REFS:
+        next_cache[key] = refs
+        budget[0] += len(refs)
     return refs
 
 
-def _store_references(text: str, walk) -> frozenset[str]:
+def _store_references(text: str, walk, prev_cache: dict, next_cache: dict, budget: list[int]) -> frozenset[str]:
     digest = hashlib.sha256(text.encode('utf-8')).digest()
     key = ('store', '', len(text), digest)
-    cached = _cache_get(key)
-    if cached is not None:
-        return cached
-    # Always validate JSON on a cache miss so corrupted durable rows fail closed
-    # and never authorize collection.
-    parsed = json.loads(text)
-    refs = frozenset(walk(parsed)) if _has_resource_marker(text) else _EMPTY_REFS
-    return _cache_put(key, refs)
+    cached = prev_cache.get(key)
+    if cached is None:
+        cached = next_cache.get(key)
+    if cached is None:
+        # Always validate JSON on a cache miss so corrupted durable rows fail closed
+        # and never authorize collection.
+        parsed = json.loads(text)
+        cached = frozenset(walk(parsed)) if _has_resource_marker(text) else _EMPTY_REFS
+    return _remember(next_cache, budget, key, cached)
 
 
-def _record_references(kind: str, identity: str, text: str, walk) -> frozenset[str]:
-    digest = hashlib.sha256(text.encode('utf-8')).digest()
-    key = (kind, identity, len(text), digest)
-    cached = _cache_get(key)
-    if cached is not None:
-        return cached
-    value = json.loads(text)
+def _validate_record(kind: str, identity: str, value) -> tuple[object, str | None]:
     if kind == 'session':
         if value is not None and (not isinstance(value, dict) or value.get('id') != identity):
             raise ValueError('Invalid saved session record; original records were preserved.')
-        target = value
-    elif kind == 'runtime':
+        return value, None
+    if kind == 'runtime':
         if value is not None and not isinstance(value, dict):
             raise ValueError('Invalid saved runtime record; original records were preserved.')
-        target = value
-    elif kind == 'global':
+        return value, None
+    if kind == 'global':
         if (identity in {'sessions', 'runtimeControl', 'revision'} or not isinstance(value, dict)
                 or set(value) != {'present', 'value'} or type(value['present']) is not bool):
             raise ValueError('Invalid saved global record; original records were preserved.')
         target = value['value'] if value['present'] else None
-    elif kind == 'revision':
-        if identity != '' or type(value) is not int or value < 0:
-            raise ValueError('Invalid saved state revision; original records were preserved.')
-        target = None
-    else:
-        target = None
-    refs = frozenset(walk(target)) if (target is not None and _has_resource_marker(text)) else _EMPTY_REFS
-    return _cache_put(key, refs)
+        # In canonical restore(), a global record with identity '$resource' places
+        # state['$resource'] = value['value'], which walk(state) retains if str.
+        direct_ref = target if (identity == '$resource' and isinstance(target, str)) else None
+        return target, direct_ref
+    raise ValueError('Invalid saved state record kind; original records were preserved.')
+
+
+def _record_references(
+    kind: str, identity: str, text: str, walk, prev_cache: dict, next_cache: dict, budget: list[int],
+) -> frozenset[str]:
+    digest = hashlib.sha256(text.encode('utf-8')).digest()
+    key = (kind, identity, len(text), digest)
+    cached = prev_cache.get(key)
+    if cached is None:
+        cached = next_cache.get(key)
+    if cached is None:
+        target, direct_ref = _validate_record(kind, identity, json.loads(text))
+        found_refs = set(walk(target)) if (target is not None and _has_resource_marker(text)) else set()
+        if direct_ref is not None:
+            found_refs.add(direct_ref)
+        cached = frozenset(found_refs) if found_refs else _EMPTY_REFS
+    return _remember(next_cache, budget, key, cached)
 
 
 def _validate_base(base_text: str, has_records: bool) -> None:
@@ -93,8 +100,10 @@ def _validate_base(base_text: str, has_records: bool) -> None:
     if not has_records:
         return
     sessions = base_state.get('sessions', [])
-    if not isinstance(sessions, list) or any(not isinstance(row, dict) or 'id' not in row for row in sessions):
+    if not isinstance(sessions, list):
         raise ValueError('Invalid saved state base; original records were preserved.')
+    # Build the id set just like state_records.restore() so unhashable/missing IDs fail closed.
+    _ = {row['id'] for row in sessions}
     if 'runtimeControl' in base_state and not isinstance(base_state['runtimeControl'], dict):
         raise ValueError('Invalid saved state base; original records were preserved.')
 
@@ -122,19 +131,30 @@ def capture(db):
 def references(snapshot):
     from .resource_files import references as walk
     from .state_records import restore
+    global _PREV_CACHE
+    with _PREV_CACHE_LOCK:
+        prev_cache = _PREV_CACHE
+    next_cache: dict[tuple[str, str, int, bytes], frozenset[str]] = {}
+    budget = [0]
     found = set()
     if snapshot.base is not None:
-        if _has_resource_marker(snapshot.base):
-            # Base carries a potential $resource marker; restore records over
-            # base so overrides that removed a base reference stay exact.
+        has_revision_record = bool(
+            snapshot.records and any(kind == 'revision' for kind, _, _ in snapshot.records)
+        )
+        if _has_resource_marker(snapshot.base) or has_revision_record:
+            # Base carries a potential $resource marker or explicit revision overlays;
+            # run canonical restore() so overrides and revision checks stay exact.
             state = restore(snapshot.base, snapshot.records)
             found.update(walk(state))
         else:
             _validate_base(snapshot.base, snapshot.records is not None)
             if snapshot.records:
                 for kind, identity, text in snapshot.records:
-                    found.update(_record_references(kind, identity, text, walk))
+                    found.update(_record_references(kind, identity, text, walk, prev_cache, next_cache, budget))
     for _, rows in snapshot.stores:
         for _, text in rows:
-            found.update(_store_references(text, walk))
+            found.update(_store_references(text, walk, prev_cache, next_cache, budget))
+    if next_cache:
+        with _PREV_CACHE_LOCK:
+            _PREV_CACHE = next_cache
     return found

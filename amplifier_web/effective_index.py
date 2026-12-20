@@ -227,8 +227,15 @@ def ensure_fresh(directory) -> bool:
     if prev_fence == fence:
         return True
     prev_shadows = getattr(directory, '_effective_shadow_keys', None)
+    # Only reuse the N:* native partition on read-only snapshot connections inside
+    # a pinned transaction (`ShellQueryModel`): same-connection writes to
+    # `history_native` are impossible there and shadow + local reads share the
+    # exact same snapshot transaction. Read-write connections keep full rebuilds
+    # so same-connection native writes always invalidate via `db.total_changes`.
     can_refresh_local = (
-        prev_fence is not None
+        in_tx
+        and bool(getattr(directory, '_allow_snapshot_temp', False))
+        and prev_fence is not None
         and prev_fence[1:] == fence[1:]
         and prev_shadows is not None
     )
@@ -453,7 +460,7 @@ def _sync_effective_rows(directory, prev_shadows: frozenset[tuple[str, str]] | N
         # Refresh only the small L:* local partition via PK range delete instead
         # of rescanning the entire native catalog on every unrelated app.sqlite3 write.
         _ensure_schema(db)
-        db.execute("DELETE FROM temp.effective_root_index WHERE row_key >= 'L:' AND row_key < 'L;'")
+        db.execute("DELETE FROM temp.effective_root_index WHERE (row_key >= 'L:' AND row_key < 'L;') OR row_key IS NULL")
         _insert_local_rows(directory)
         return cur_shadows
     _rebuild(directory)

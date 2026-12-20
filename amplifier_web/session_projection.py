@@ -311,8 +311,11 @@ def _observed_work(row, turns, accounting):
         result = {}
     elif kind in {'llm', 'worker'}:
         # Use the same already-owned receipt as accounting, not model payloads.
+        # LLM placements require producerId from capacity admission; delegated
+        # worker placements are emitted by the host without producerId and must
+        # retain minimal topology/revision metadata for ownership and stale-event checks.
         receipt = accounting.get((row['sessionId'], row['id']))
-        if not receipt or not receipt.get('producerId'):
+        if not receipt or (kind == 'llm' and not receipt.get('producerId')):
             return None
         result = _receipt_copy(receipt)
     else:
