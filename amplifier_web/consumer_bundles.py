@@ -319,7 +319,7 @@ def _stage_directory(path, root):
             raise
 
 
-def stage_bundle(source, destination, *, expected_sha256, target):
+def stage_bundle(source, destination, *, expected_sha256, target, on_created=None):
     """Copy a verified payload into a new owned stage; never touch a live host."""
     if expected_sha256 is None:
         raise ValueError("Staging requires the selected release digest")
@@ -330,7 +330,11 @@ def stage_bundle(source, destination, *, expected_sha256, target):
     if _io_path(destination.parent).resolve() != _io_path(destination.parent):
         raise ValueError("Staging parent cannot contain links")
     _create_stage_dir(destination)  # No existing directory is ever reused or removed.
+    handed_off = False
     try:
+        if on_created is not None:
+            on_created(destination)
+            handed_off = True
         for entry in value["files"]:
             relative = _path(entry["path"])
             output = destination / relative
@@ -343,7 +347,15 @@ def stage_bundle(source, destination, *, expected_sha256, target):
         # Detect source changes during copying before giving a caller the stage.
         validate_bundle(destination, expected_sha256=expected_sha256, target=target)
     except BaseException:
-        shutil.rmtree(_io_path(destination))
+        if on_created is None:
+            shutil.rmtree(_io_path(destination))
+        elif not handed_off:
+            # Only remove the empty directory we just created; never recursively
+            # delete if the callback failed after a directory substitution.
+            try:
+                os.rmdir(_io_path(destination))
+            except OSError:
+                pass
         raise
     return {"schema_version": 1, "status": "staged", "version": value["version"],
             "source": value["source"], "target": target, "manifest_sha256": expected_sha256,

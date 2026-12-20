@@ -208,6 +208,7 @@ jobs:
           tests/test_windows_launcher_follow.py
           tests/test_windows_launcher_follow_workflow.py
           tests/test_windows_launcher_refresh.py
+          tests/test_windows_launcher_refresh_prestop.py
           tests/test_windows_launcher_start_boundary.py
           tests/test_windows_launcher_ancestry.py
           tests/test_windows_launcher_task.py
@@ -229,6 +230,10 @@ jobs:
                   "test_native_database_refuses_unsafe_named_file_without_mutation",
                   "test_native_database_refuses_junction_home",
                   "test_native_database_connection_failure_releases_named_file_pins"))
+              CASES.append(
+                  "tests/test_windows_launcher_refresh_prestop.py::"
+                  "test_native_windows_directory_identity_rename_and_extended_discard"
+              )
           # What the Windows job leaves out, each with its reason. Linux runs it.
           # These files ran on a Windows runner for the first time with this
           # workflow. The reasons say what the failed cases and the code show;
@@ -245,6 +250,9 @@ jobs:
               "tests/test_windows_launcher_refresh.py":
                   "the cases turn the refresh module's Windows switch off, and the app's file writer on Windows "
                   "then refuses their writes; windows-launcher-refresh.yml runs the native case",
+              "tests/test_windows_launcher_refresh_prestop.py":
+                  "portable pre-stop refresh cases use the portable packaged fixture; the real native NTFS "
+                  "directory-identity and extended-path discard case is selected individually above",
               "tests/test_windows_packaged_host.py":
                   "portable transaction fixture replaces the Windows private-file transport; native packaged acceptance owns actual Windows writes",
               "tests/test_windows_consumer_upgrade.py":

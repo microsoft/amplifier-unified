@@ -17,12 +17,15 @@ then run from the stable installation directly, without a second active copy.
 The previous launcher is temporary rollback material until startup succeeds.
 The task definition, port, certificates, settings and chats are not touched.
 
-Before its first effect it saves everything that a rollback needs in one
-private record. After any failure it puts the previous launcher and launch
-record back, restores the app's running state, and says in plain words what is
-true. If this command itself is ended part-way (a closed window, a lost
-connection), run it again: it finds that record and first puts the previous
-state back. --recover does only that. --check reports and changes nothing.
+For packaged installations, staging and runtime qualification run in a private
+sibling directory while Amplifier remains live. Before its first live effect
+(stopping Amplifier or modifying the installed host) it saves everything that a
+rollback needs in one private record. After any failure it puts the previous
+launcher and launch record back, restores the app's running state, and says in
+plain words what is true. If this command itself is ended part-way (a closed
+window, a lost connection), run it again: it finds that record and first puts
+the previous state back. --recover does only that. --check reports and changes
+nothing.
 """
 from __future__ import annotations
 
@@ -36,12 +39,14 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
 import time
 import tomllib
 
 RECORD = "launcher-refresh.json"
 JOURNAL = "launcher-refresh-journal.json"
+PREPARE = "launcher-refresh-prepare.json"
 REQUEST = "launcher-refresh-request.json"
 KEPT = "launcher-refresh-kept.json"
 RUN_FIELDS = ("schema", "registration", "run", "pid", "created", "image")
@@ -52,6 +57,11 @@ RECEIPTS = ("consumer-install.json", "consumer-qualified.json")
 # consumer hardware; 30 minutes avoids spurious CommandTimeout rollbacks while
 # still bounding wedged child processes inside Setup's 2-hour maintenance budget.
 AUDIT_TIMEOUT = 1800
+# Reserve headroom inside the helper task's 1-hour ExecutionTimeLimit so the
+# critical stop -> swap -> start -> ready (or rollback) section never begins
+# without time to finish safely.
+MIN_SWAP_BUDGET = 900
+_STAGING_NAME_RE = re.compile(r"launcher-not-used(?:-(?:[2-9]|[1-9][0-9]+))?")
 _WINDOWS = os.name == "nt"
 
 
@@ -179,12 +189,151 @@ def _copy(source, target):
 
 async def _discard(folder):
     """Remove a launcher that was never used. Returns the folder if part of it remains."""
+    from .consumer_bundles import _io_path
+    from .consumer_setup_operations import _settled_thread
+    target = _io_path(folder)
     for _ in range(3):
-        shutil.rmtree(folder, ignore_errors=True)
-        if not Path(folder).exists():
+        await _settled_thread(shutil.rmtree, target, True)
+        if not target.exists():
             return None
         await asyncio.sleep(1)
     return folder
+
+
+def _normalize_identity(value):
+    if isinstance(value, (tuple, list)):
+        return [_normalize_identity(item) for item in value]
+    if isinstance(value, bytes):
+        return base64.b64encode(value).decode("ascii")
+    return value
+
+
+def _directory_identity(path, *, owned_root):
+    """Path-independent private directory identity that survives a same-volume rename."""
+    path = Path(path)
+    if _WINDOWS:
+        from .windows_files import directory
+        with directory(path, owned_root=owned_root, create=False) as pinned:
+            _, ident, acl = pinned.identity()[-1]
+            return _normalize_identity((ident, acl))
+    _assert_not_link(path)
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"Expected a directory: {path}")
+    return [st.st_dev, st.st_ino]
+
+
+def _kept_paths(home):
+    try:
+        kept = read_json(home, KEPT) or {}
+    except (OSError, ValueError):
+        return set()
+    paths = kept.get("paths")
+    if not isinstance(paths, list):
+        return set()
+    return {os.path.normcase(str(Path(item))) for item in paths if isinstance(item, str)}
+
+
+def _free_staging(home, store, *, exclude=()):
+    """Choose a free `launcher-not-used*` sibling name, skipping names in KEPT."""
+    blocked = _kept_paths(home) | {os.path.normcase(str(Path(item))) for item in exclude}
+    base = Path(store) / "launcher-not-used"
+    candidate, count = base, 1
+    while candidate.exists() or os.path.normcase(str(candidate)) in blocked:
+        count += 1
+        candidate = Path(f"{base}-{count}")
+    return candidate
+
+
+def _valid_staging_path(folder, store, *, home=None, reserved=()):
+    try:
+        folder, store = Path(folder), Path(store)
+        if folder.parent != store or not _STAGING_NAME_RE.fullmatch(folder.name):
+            return False
+        _assert_not_link(folder)
+        norm = os.path.normcase(str(folder))
+        if any(os.path.normcase(str(Path(item))) == norm for item in reserved if item is not None):
+            return False
+        if home is not None and norm in _kept_paths(home):
+            return False
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _staging_matches_identity(folder, store, expected_identity):
+    if expected_identity is None:
+        return False
+    try:
+        return _directory_identity(folder, owned_root=store) == expected_identity
+    except (OSError, ValueError, PermissionError):
+        return False
+
+
+def _clear_prepare(home, *, expected_staging=None):
+    try:
+        if expected_staging is not None:
+            saved = read_json(home, PREPARE)
+            if not saved or saved.get("staging") != str(expected_staging):
+                return
+        remove_json(home, PREPARE)
+    except (OSError, ValueError):
+        pass
+
+
+async def _dispose_staging(home, store, folder, *, dir_identity, manifest_sha256=None,
+                           retain_complete=False, reserved=()):
+    """Identity-verified disposal of a staging directory. Never touches unrelated directories."""
+    folder = Path(folder)
+    if not _valid_staging_path(folder, store, home=home, reserved=reserved):
+        return None
+    if not folder.exists():
+        return None
+    if not _staging_matches_identity(folder, store, dir_identity):
+        return None
+    if retain_complete and manifest_sha256:
+        try:
+            proof = await asyncio.to_thread(
+                _unused_proof, folder, {"packaged": True, "replacementManifestSha256": manifest_sha256}
+            )
+        except (OSError, ValueError, KeyError, TypeError):
+            proof = None
+        if proof is not None:
+            _retain_for_cleanup(home, folder, proof=proof)
+            return None
+    leftover = await _discard(folder)
+    if folder.exists():
+        try:
+            _retain_for_cleanup(home, folder, proof={"kind": "unused-launcher", "unverified": True})
+        except (OSError, ValueError, TypeError):
+            pass
+    return leftover
+
+
+async def _sweep_abandoned_staging(home, store):
+    """Dispose an abandoned pre-journal staging directory whose recorded identity still matches."""
+    try:
+        saved = read_json(home, PREPARE)
+    except (OSError, ValueError):
+        _clear_prepare(home)
+        return
+    if not saved:
+        return
+    staging = saved.get("staging")
+    dir_identity = saved.get("dirIdentity")
+    try:
+        active_journal = read_json(home, JOURNAL)
+    except (OSError, ValueError):
+        active_journal = None
+    if (isinstance(active_journal, dict) and not active_journal.get("done")
+            and isinstance(staging, str) and active_journal.get("staging") == staging):
+        return  # Owned by the active rollback journal.
+    if isinstance(staging, str) and dir_identity is not None:
+        await _dispose_staging(
+            home, store, Path(staging), dir_identity=dir_identity,
+            manifest_sha256=saved.get("manifestSha256"), retain_complete=False,
+        )
+    _clear_prepare(home)
 
 
 def _sha(path):
@@ -192,7 +341,7 @@ def _sha(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def plan(service, home):
+def plan(service, home, *, verify_files=True):
     """Decide without changing anything. Raises Refused with a plain reason."""
     from . import app_component_graph as components, application_generations as generations
     from .app_release_artifacts import filename, verify
@@ -231,10 +380,17 @@ def plan(service, home):
     if packaged:
         if not validated.get("consumerBundle"):
             raise Refused("A complete host launcher requires a complete qualified host update.")
-        generations.verify_candidate(target)
         from .consumer_updates import selected_runtime
         from .windows_consumer_payload import target as native_target
-        runtime = selected_runtime(target["folder"], validated)
+        if verify_files:
+            runtime = generations.verify_candidate(target)
+            if runtime is None:
+                runtime = selected_runtime(target["folder"], validated)
+        else:
+            runtime = selected_runtime(target["folder"], validated, verify_files=False)
+            if (Path(target["prefix"]) != runtime.folder / "python"
+                    or target["componentDigest"] != validated["componentDigest"]):
+                raise Refused("Consumer launch target differs from its qualified receipt.")
         if runtime.manifest["target"] != native_target():
             raise Refused("The selected launcher update is for another platform.")
         return {"action": "refresh", "packaged": True, "old": old, "target": target,
@@ -467,6 +623,7 @@ async def refresh(service, home, *, check=False, recover=False, wait=180, proces
                     + (" Run this command again to refresh the launcher." if result["state"] != "rollback-incomplete" else "")}
         _retire(home)  # Only the record of a finished refresh can be here now.
         if recover:
+            await _sweep_abandoned_staging(home, Path(service.launcher).parent.parent)
             return {"ok": True, "changed": False, "action": "none",
                     "message": "No unfinished launcher refresh was found. Nothing was changed."}
         return await _run(service, home, wait, process)
@@ -512,8 +669,112 @@ def _report(selected):
                        "and start Amplifier again. Nothing was changed now."}
 
 
+def _selection_matches_prepared(current, prepared, *, home, root):
+    expected = prepared["selected"]
+    pointer = home / "updates/application-active.json"
+    return (
+        current["action"] == "refresh"
+        and current.get("packaged") is True
+        and current["new"] == expected["new"]
+        and current["old"] == expected["old"]
+        and current["validated"]["consumerBundle"] == expected["validated"]["consumerBundle"]
+        and current["validated"]["componentDigest"] == expected["validated"]["componentDigest"]
+        and _current(pointer) == prepared["pointerBytes"]
+        and root is not None
+        and _current(root / "consumer-install.json") == prepared["installReceiptBytes"]
+    )
+
+
+async def _prepare_packaged(service, home, selected, root, receipts, process, state):
+    """Stage and qualify a complete host payload in a private sibling while the app stays live."""
+    from .consumer_bundles import stage_bundle
+    from .consumer_runtime import _load_runtime_for_worker
+    from .consumer_updates import qualify_runtime
+    from .windows_consumer_payload import read as read_receipt
+    if root is None or not receipts.get("consumer-install.json"):
+        raise Refused("The packaged installation receipt is missing.")
+    validated = selected["validated"]
+    delivery = validated["consumerBundle"]
+    await _sweep_abandoned_staging(home, root)
+    read_receipt(root)
+    pointer_bytes = _current(home / "updates/application-active.json")
+    install_receipt_bytes = receipts["consumer-install.json"]
+    staging = _free_staging(home, selected["store"])
+    created_identity = None
+    staged_complete = False
+
+    def on_created(destination):
+        nonlocal created_identity
+        created_identity = _directory_identity(destination, owned_root=root)
+        write_json(home, PREPARE, {
+            "schema": 1,
+            "staging": str(destination),
+            "manifestSha256": delivery["manifestSha256"],
+            "dirIdentity": created_identity,
+        })
+
+    try:
+        state["step"] = "copying the complete host"
+        for attempt in range(SETTLE_SECONDS * 2):
+            created_identity = None
+            try:
+                stage_bundle(
+                    selected["source"], staging,
+                    expected_sha256=delivery["manifestSha256"], target=delivery["target"],
+                    on_created=on_created,
+                )
+                break
+            except PermissionError:
+                if created_identity is not None:
+                    await _dispose_staging(
+                        home, root, staging, dir_identity=created_identity,
+                        manifest_sha256=delivery["manifestSha256"], retain_complete=False,
+                    )
+                    _clear_prepare(home, expected_staging=staging)
+                    created_identity = None
+                if attempt == SETTLE_SECONDS * 2 - 1:
+                    raise
+                staging = _free_staging(home, selected["store"])
+                await asyncio.sleep(0.5)
+        staged_complete = True
+        state["step"] = "checking the new launcher"
+        runtime = _load_runtime_for_worker(staging, expected_sha256=delivery["manifestSha256"])
+        if (runtime.manifest["target"] != delivery["target"]
+                or runtime.manifest["version"] != selected["new"]["version"]
+                or runtime.manifest["source"] != selected["new"]["revision"]):
+            raise ValueError("The staged host differs from the selected release.")
+        staged_facts = launcher_facts(staging / "python")
+        if (staged_facts["revision"] != selected["new"]["revision"]
+                or staged_facts["version"] != selected["new"]["version"]):
+            raise ValueError("The complete launcher identity is not the expected one.")
+        state["step"] = "qualifying the new launcher"
+        checked = await qualify_runtime(runtime, run=process)
+        if checked["componentDigest"] != validated["componentDigest"]:
+            raise ValueError("The complete launcher's packages differ from the active app.")
+        if _directory_identity(staging, owned_root=root) != created_identity:
+            raise ValueError("The staged launcher directory changed during qualification.")
+    except BaseException:
+        if created_identity is not None:
+            await _dispose_staging(
+                home, root, staging, dir_identity=created_identity,
+                manifest_sha256=delivery["manifestSha256"], retain_complete=staged_complete,
+            )
+            _clear_prepare(home, expected_staging=staging)
+        raise
+    return {
+        "staging": staging,
+        "dirIdentity": created_identity,
+        "manifestSha256": delivery["manifestSha256"],
+        "installationDigest": staged_facts["identity"]["digest"],
+        "qualification": checked,
+        "selected": selected,
+        "pointerBytes": pointer_bytes,
+        "installReceiptBytes": install_receipt_bytes,
+    }
+
+
 async def _run(service, home, wait, process, *, request=None, setup=None, setup_task=None, select=None,
-               replace_completed=None):
+               replace_completed=None, prepared=None):
     from . import app_component_graph as components, application_generations as generations
     from .app_updates import PROBE, install_requirement
     from .update_diagnostics import probe_record
@@ -524,7 +785,10 @@ async def _run(service, home, wait, process, *, request=None, setup=None, setup_
         if await asyncio.to_thread(service.running):
             raise RuntimeError("The app is running.")
 
-    selected = select() if select is not None else plan(service, home)
+    if prepared is not None:
+        selected = select() if select is not None else plan(service, home, verify_files=False)
+    else:
+        selected = select() if select is not None else plan(service, home)
     if request is not None:
         _matches_request(selected, request)
     report = _report(selected)
@@ -539,7 +803,42 @@ async def _run(service, home, wait, process, *, request=None, setup=None, setup_
     root = _consumer(home, prefix)
     receipts = {name: (root / name).read_bytes() if (root / name).is_file() else None
                 for name in RECEIPTS} if root is not None else {}
+    if prepared is not None:
+        if not _selection_matches_prepared(selected, prepared, home=home, root=root):
+            raise Refused("The installation changed while preparing the launcher update.")
+    elif setup is None and selected.get("packaged"):
+        prep_state = {"step": "preparing the update"}
+        try:
+            prepared = await _prepare_packaged(service, home, selected, root, receipts, process, prep_state)
+            selected = select() if select is not None else plan(service, home, verify_files=False)
+            if request is not None:
+                _matches_request(selected, request)
+            if not _selection_matches_prepared(selected, prepared, home=home, root=root):
+                raise Refused("The installation changed while preparing the launcher update.")
+        except BaseException as error:
+            if prepared is not None:
+                await _dispose_staging(
+                    home, root, prepared["staging"], dir_identity=prepared["dirIdentity"],
+                    manifest_sha256=prepared["manifestSha256"], retain_complete=False,
+                )
+                _clear_prepare(home, expected_staging=prepared["staging"])
+            if not isinstance(error, Exception):
+                raise
+            running, ready = await _observe(service, min(wait, 10))
+            if request is None:
+                _record(home, {"result": "unchanged", "step": prep_state["step"],
+                               "errorType": type(error).__name__, "from": facts["launcher"], "to": facts["app"]})
+            return {"ok": False, "action": "refresh", **facts, "step": prep_state["step"],
+                    "errorType": type(error).__name__, "rolledBack": False, "state": "unchanged",
+                    "changed": False, "settled": running is not None, "running": running, "ready": ready,
+                    "message": (str(error) + " " if isinstance(error, Refused) else
+                                f"The launcher refresh did not finish. It stopped at this step: {prep_state['step']}. ")
+                               + "Nothing was changed. " + _state_text(running, ready)}
+        old, target, validated = selected["old"], selected["target"], selected["validated"]
+        receipts = {name: (root / name).read_bytes() if (root / name).is_file() else None
+                    for name in RECEIPTS} if root is not None else {}
     previous = _free(selected["store"] / f"launcher-{old['version']}-{old['identity']['digest'][:8]}")
+    unused = _free_staging(home, selected["store"], exclude=([prepared["staging"]] if prepared is not None else ()))
     journal = {"schema": 1, "registration": service.registration,
                "request": request["id"] if request else None,
                "prefix": str(prefix), "previous": str(previous), "old": old["identity"],
@@ -551,11 +850,14 @@ async def _run(service, home, wait, process, *, request=None, setup=None, setup_
                "consumer": {name: None if raw is None else base64.b64encode(raw).decode("ascii")
                             for name, raw in receipts.items()},
                "entries": {str(path): _digest(path) for path in selected["entries"]},
-               "unused": str(_free(selected["store"] / "launcher-not-used")),
+               "unused": str(unused),
                "wheel": None if wheel is None or wheel.exists() else str(wheel)}
     if selected.get("packaged"):
         journal["packaged"] = True
         journal["replacementManifestSha256"] = validated["consumerBundle"]["manifestSha256"]
+    if prepared is not None:
+        journal["staging"] = str(prepared["staging"])
+        journal["stagingIdentity"] = prepared["dirIdentity"]
     if setup is None:
         # The selected app ends at the stable command's own runtime. Older
         # saved journals still describe a pointer rebind.
@@ -575,29 +877,40 @@ async def _run(service, home, wait, process, *, request=None, setup=None, setup_
         if (again["action"] != "refresh" or again["new"] != selected["new"] or again["old"] != old
                 or _current(pointer) != _saved_pointer(journal)):
             raise Refused("The installation changed while Amplifier stopped.")
-    # Everything that a rollback needs is saved before the first effect. If this
-    # process is ended, the next run puts the previous state back from it.
+    # Everything that a rollback needs is saved before the first live effect.
+    # If this process is ended, the next run puts the previous state back from it.
     if replace_completed is not None and _current(_services(home) / JOURNAL) != replace_completed:
         raise Refused("The previous repair result changed before the new repair began.")
     _write(home, _services(home) / JOURNAL, json.dumps(journal))
+    if prepared is not None:
+        # Ownership of staging now lives in JOURNAL; drop PREPARE best-effort.
+        _clear_prepare(home, expected_staging=prepared["staging"])
     if request is not None:
         _automatic_record(home, request, state="stopped", stoppedApp=True, previous=str(previous))
     state = {"step": "stopping Amplifier"}
+    stop_started = None
+    stop_to_start = None
+    stop_to_ready = None
 
     try:
         if setup is None:
+            stop_started = time.monotonic()
             if journal["wasRunning"]:
                 await asyncio.to_thread(service.stop)
             await stopped()
             # Decide again with the app stopped: an update could have finished meanwhile.
             state["step"] = "checking again after the stop"
-            again = select() if select is not None else plan(service, home)
+            again = select() if select is not None else (
+                plan(service, home, verify_files=False) if prepared is not None else plan(service, home)
+            )
             if (again["action"] != "refresh" or again["new"] != selected["new"] or again["old"] != old
-                    or _current(pointer) != _saved_pointer(journal)):
+                    or _current(pointer) != _saved_pointer(journal)
+                    or (prepared is not None and not _selection_matches_prepared(again, prepared, home=home, root=root))):
                 raise Refused("The installation changed while Amplifier stopped.")
         state["step"] = "copying the release file"
         if selected.get("packaged"):
-            await _refresh_payload(service, home, selected, previous, root, receipts, process, stopped, state)
+            payload_selected = {**selected, "_prepared": prepared} if prepared is not None else selected
+            await _refresh_payload(service, home, payload_selected, previous, root, receipts, process, stopped, state)
         elif wheel.exists():
             if _sha(wheel) != selected["source"]["sha256"]:
                 raise ValueError("Another file has the release file's name.")
@@ -609,10 +922,14 @@ async def _run(service, home, wait, process, *, request=None, setup=None, setup_
         if setup is None:
             state["step"] = "starting Amplifier"
             await asyncio.to_thread(service.start)
+            if stop_started is not None:
+                stop_to_start = round(time.monotonic() - stop_started, 3)
             # A first start of new files can be slow: one more wait while the task still runs.
             if not (await service.ready(wait) or (await asyncio.to_thread(service.running)
                                                   and await service.ready(wait))):
                 raise RuntimeError("The app did not become ready with the new launcher.")
+            if stop_started is not None:
+                stop_to_ready = round(time.monotonic() - stop_started, 3)
         else:
             await stopped()
         state["step"] = "recording the result"
@@ -629,12 +946,18 @@ async def _run(service, home, wait, process, *, request=None, setup=None, setup_
                 "message": (str(error) + " " if isinstance(error, Refused) else
                             f"The launcher refresh did not finish. It stopped at this step: {state['step']}. ")
                            + result["message"]}
+    timing = {}
+    if stop_to_start is not None:
+        timing["stopToStartSeconds"] = stop_to_start
+    if stop_to_ready is not None:
+        timing["stopToReadySeconds"] = stop_to_ready
     try:
         if request is not None:
             # Same-version dependency replacements can keep identical app
             # metadata. Save their actual result before discarding rollback
             # evidence; a restarted helper must not infer it from the version.
-            _automatic_record(home, request, state="settled", result="refreshed", previous=str(previous))
+            _automatic_record(home, request, state="settled", result="refreshed",
+                              previous=str(previous), prepared=False, **timing)
         _retain_for_cleanup(home, previous, proof=journal.get("setupBaseline"))
     except (OSError, ValueError, TypeError):
         # The completed journal still names this owned backup. Its failure
@@ -645,7 +968,8 @@ async def _run(service, home, wait, process, *, request=None, setup=None, setup_
             _retire(home)
     fresh = {"version": selected["new"]["version"], "revision": selected["new"]["revision"]}
     if request is None:
-        _record(home, {"result": "refreshed", "from": facts["launcher"], "to": fresh, "previous": str(previous)})
+        _record(home, {"result": "refreshed", "from": facts["launcher"], "to": fresh,
+                       "previous": str(previous), **timing})
     if setup is not None:
         return {"ok": True, "changed": True, "committed": True, "action": "refresh", **fresh,
                 "previousLauncher": str(previous), "state": "refreshed", "dataPreserved": True,
@@ -655,17 +979,19 @@ async def _run(service, home, wait, process, *, request=None, setup=None, setup_
     await asyncio.to_thread(_notify_desktop_ready, root)
     return {"ok": True, "changed": True, "action": "refresh", "launcher": fresh, "app": fresh,
             "previousLauncher": str(previous), "state": "refreshed", "running": True, "ready": True,
+            **timing,
             "message": "The launcher was updated and Amplifier is ready."}
 
 
 async def _refresh_payload(service, home, selected, previous, root, receipts, process, stopped, state):
     """Replace a complete payload inside the existing refresh transaction."""
     from . import application_generations as generations
-    from .consumer_bundles import stage_bundle
+    from .consumer_bundles import manifest_digest, stage_bundle
     from .consumer_runtime import load_runtime
-    from .windows_consumer_payload import qualification
+    from .windows_consumer_payload import build_qualification_proof, qualification
     prefix, validated = Path(service.launcher), selected["validated"]
     delivery = validated["consumerBundle"]
+    prepared = selected.get("_prepared")
     await stopped()
     # External Setup and the ordinary refresh share this last pre-swap check.
     # Ending a worker process does not release its saved continuation.
@@ -676,29 +1002,58 @@ async def _refresh_payload(service, home, selected, previous, root, receipts, pr
         # pointer owner retains the old selection for exact rollback.
         generations.retire_for_adoption(home, selected["pointer"],
                                        selected["old"]["identity"])
-    state["step"] = "keeping the previous launcher"
-    await _move(prefix.parent, previous)
-    await stopped()
-    state["step"] = "copying the complete host"
-    await _settled(lambda: stage_bundle(selected["source"], prefix.parent,
-        expected_sha256=delivery["manifestSha256"], target=delivery["target"]))
-    runtime = load_runtime(prefix.parent, expected_sha256=delivery["manifestSha256"])
-    state["step"] = "checking the new launcher"
-    fresh = launcher_facts(prefix)
-    if fresh["revision"] != selected["new"]["revision"] or fresh["version"] != selected["new"]["version"]:
-        raise ValueError("The complete launcher identity is not the expected one.")
-    await stopped()
-    state["step"] = "updating setup's records"
-    receipt = json.loads(receipts["consumer-install.json"])
-    receipt.update(version=selected["new"]["version"], revision=selected["new"]["revision"], delivery=delivery)
-    await _settled(_write, root, root / "consumer-install.json", json.dumps(receipt))
-    await process(runtime.python, "-B", "-I", "-m", "amplifier_web.windows_consumer", "--root", str(root),
-                  "--audit", env={**os.environ, **runtime.environment()}, timeout=AUDIT_TIMEOUT)
-    # The installed audit owns package probes, the final inventory check and
-    # their receipt. Compare its bound result inside this rollback transaction.
-    qualified = qualification(root)["qualification"]
-    if qualified["componentDigest"] != validated["componentDigest"]:
-        raise ValueError("The complete launcher's packages differ from the active app.")
+    if prepared is not None:
+        staging = Path(prepared["staging"])
+        if _directory_identity(staging, owned_root=root) != prepared["dirIdentity"]:
+            raise ValueError("The staged launcher directory changed before swap.")
+        state["step"] = "keeping the previous launcher"
+        await _move(prefix.parent, previous)
+        await stopped()
+        state["step"] = "activating the staged host"
+        await _move(staging, prefix.parent)
+        if _directory_identity(prefix.parent, owned_root=root) != prepared["dirIdentity"]:
+            raise ValueError("The activated launcher directory identity changed.")
+        if manifest_digest(prefix.parent) != delivery["manifestSha256"]:
+            raise ValueError("The activated launcher manifest differs from the selected release.")
+        state["step"] = "checking the new launcher"
+        fresh = launcher_facts(prefix)
+        if (fresh["revision"] != selected["new"]["revision"] or fresh["version"] != selected["new"]["version"]
+                or fresh["identity"]["digest"] != prepared["installationDigest"]):
+            raise ValueError("The complete launcher identity is not the expected one.")
+        await stopped()
+        state["step"] = "updating setup's records"
+        receipt = json.loads(receipts["consumer-install.json"])
+        receipt.update(version=selected["new"]["version"], revision=selected["new"]["revision"], delivery=delivery)
+        await _settled(_write, root, root / "consumer-install.json", json.dumps(receipt))
+        proof = build_qualification_proof(root, receipt, prepared["qualification"], installation=fresh["identity"])
+        await _settled(_write, root, root / "consumer-qualified.json", json.dumps(proof))
+        qualified = qualification(root)["qualification"]
+        if qualified["componentDigest"] != validated["componentDigest"]:
+            raise ValueError("The complete launcher's packages differ from the active app.")
+    else:
+        state["step"] = "keeping the previous launcher"
+        await _move(prefix.parent, previous)
+        await stopped()
+        state["step"] = "copying the complete host"
+        await _settled(lambda: stage_bundle(selected["source"], prefix.parent,
+            expected_sha256=delivery["manifestSha256"], target=delivery["target"]))
+        runtime = load_runtime(prefix.parent, expected_sha256=delivery["manifestSha256"])
+        state["step"] = "checking the new launcher"
+        fresh = launcher_facts(prefix)
+        if fresh["revision"] != selected["new"]["revision"] or fresh["version"] != selected["new"]["version"]:
+            raise ValueError("The complete launcher identity is not the expected one.")
+        await stopped()
+        state["step"] = "updating setup's records"
+        receipt = json.loads(receipts["consumer-install.json"])
+        receipt.update(version=selected["new"]["version"], revision=selected["new"]["revision"], delivery=delivery)
+        await _settled(_write, root, root / "consumer-install.json", json.dumps(receipt))
+        await process(runtime.python, "-B", "-I", "-m", "amplifier_web.windows_consumer", "--root", str(root),
+                      "--audit", env={**os.environ, **runtime.environment()}, timeout=AUDIT_TIMEOUT)
+        # The installed audit owns package probes, the final inventory check and
+        # their receipt. Compare its bound result inside this rollback transaction.
+        qualified = qualification(root)["qualification"]
+        if qualified["componentDigest"] != validated["componentDigest"]:
+            raise ValueError("The complete launcher's packages differ from the active app.")
     if selected.get("setup"):
         await stopped()
         if _current(home / "updates/application-active.json") is not None:
@@ -928,19 +1283,26 @@ async def _undo(service, home, journal, wait, *, earlier=False):
         # The set-aside new launcher goes only after the disk shows the previous
         # state: until then its record is the list of start programs to remove.
         if not problems and unused.exists():
-            try:
-                proof = await asyncio.to_thread(_unused_proof, unused, journal)
-            except (OSError, ValueError, KeyError, TypeError):
-                # An incomplete install still belongs to this transaction.
-                # If immediate removal cannot finish, retain its identity but
-                # give future retention no authority to guess its contents.
-                leftover = await _discard(unused)
-                proof = {"kind": "unused-launcher", "unverified": True}
-            if unused.exists():
+            expected_staging_id = journal.get("stagingIdentity")
+            if (expected_staging_id is not None and root is not None
+                    and not _staging_matches_identity(unused, root, expected_staging_id)):
+                # The directory moved aside from `host` does not match our recorded
+                # staging identity (e.g. post-rename substitution). Preserve it untouched.
+                leftover = unused
+            else:
                 try:
-                    _retain_for_cleanup(home, unused, proof=proof)
-                except Exception:
-                    problems.append("the unused installation cleanup could not be recorded")
+                    proof = await asyncio.to_thread(_unused_proof, unused, journal)
+                except (OSError, ValueError, KeyError, TypeError):
+                    # An incomplete install still belongs to this transaction.
+                    # If immediate removal cannot finish, retain its identity but
+                    # give future retention no authority to guess its contents.
+                    leftover = await _discard(unused)
+                    proof = {"kind": "unused-launcher", "unverified": True}
+                if unused.exists():
+                    try:
+                        _retain_for_cleanup(home, unused, proof=proof)
+                    except Exception:
+                        problems.append("the unused installation cleanup could not be recorded")
     if problems:
         running, ready = await _observe(service, min(wait, 10))
         return {"rolledBack": False, "state": "rollback-incomplete", "changed": True, "settled": False,
@@ -957,7 +1319,29 @@ async def _undo(service, home, journal, wait, *, earlier=False):
             Path(journal["wheel"]).unlink(missing_ok=True)
         except OSError:
             pass
-    if not journal.get("setup"):
+    staging_raw = journal.get("staging")
+    staging_identity = journal.get("stagingIdentity")
+    has_staging = (
+        not journal.get("setup")
+        and isinstance(staging_raw, str)
+        and staging_identity is not None
+        and root is not None
+    )
+    defer_retire = False
+    if has_staging and Path(staging_raw).exists():
+        # Durably transfer staging ownership back to PREPARE before retiring JOURNAL
+        # so an interruption before post-restart disposal stays recoverable via --recover.
+        # If transferring ownership fails, retain JOURNAL until disposal completes.
+        try:
+            write_json(home, PREPARE, {
+                "schema": 1,
+                "staging": staging_raw,
+                "manifestSha256": journal.get("replacementManifestSha256"),
+                "dirIdentity": staging_identity,
+            })
+        except (OSError, ValueError):
+            defer_retire = True
+    if not journal.get("setup") and not defer_retire:
         _retire(home)
     # The previous state is confirmed on disk. Now the app's own running state.
     restarted = False
@@ -971,6 +1355,19 @@ async def _undo(service, home, journal, wait, *, earlier=False):
                 running, ready = await _observe(service, wait)
         except Exception:
             running, ready = None, None
+    # Dispose any unpromoted pre-stop staging directory AFTER restoring the running
+    # app (or without stopping a healthy service when nothing changed).
+    if has_staging:
+        staging_leftover = await _dispose_staging(
+            home, root, Path(staging_raw), dir_identity=staging_identity,
+            manifest_sha256=journal.get("replacementManifestSha256"),
+            retain_complete=False, reserved=(previous, unused, storage),
+        )
+        if leftover is None and staging_leftover is not None:
+            leftover = staging_leftover
+        _clear_prepare(home, expected_staging=staging_raw)
+        if defer_retire and not Path(staging_raw).exists():
+            _retire(home)
     settled = bool(running and ready) if was_running else running is not None
     if journal.get("setup"):
         # This exact durable record also authorizes native Setup's later stage
@@ -1119,6 +1516,9 @@ async def _recover_automatic(service, home, request, journal, record, wait, reco
 
 async def _settle_automatic(service, home, request, record, wait):
     from .application_generations import bootstrap_identity
+    if record.get("state") == "preparing" or record.get("prepared"):
+        store = Path(service.launcher).parent.parent
+        await _sweep_abandoned_staging(home, store)
     completed = read_json(home, JOURNAL) or {}
     confirmed = (completed.get("done") is True and completed.get("result") == "refreshed"
                  and completed.get("registration") == service.registration
@@ -1134,13 +1534,19 @@ async def _settle_automatic(service, home, request, record, wait):
             return _automatic_record(home, request, state="waiting", errorType=type(error).__name__)
         if not service.running():
             return _automatic_record(home, request, state="waiting")
-    settled = _automatic_record(home, request, state="settled", result=result)
+    settled = _automatic_record(home, request, state="settled", result=result, prepared=False)
     if ready:
         await asyncio.to_thread(_notify_desktop_ready_for_home, home, service.launcher)
     return settled
 
 
-async def _first_automatic(service, home, request, wait, process, hold_wait, poll):
+async def _first_automatic(service, home, request, wait, process, hold_wait, poll, *,
+                           started_at=None, task_budget=None, swap_budget=MIN_SWAP_BUDGET):
+    from .windows_launcher_task import TASK_TIME_BUDGET_SECONDS
+    if started_at is None:
+        started_at = time.monotonic()
+    if task_budget is None:
+        task_budget = TASK_TIME_BUDGET_SECONDS
     try:
         selected = plan(service, home)
         _matches_request(selected, request)
@@ -1150,34 +1556,80 @@ async def _first_automatic(service, home, request, wait, process, hold_wait, pol
     run = service.run()
     if not service.running() or run is None:
         return _automatic_record(home, request, state="settled", result="withdrawn")
-    _automatic_record(home, request, state="ready", run=run,
-                      **{"from": {key: selected["old"][key] for key in ("version", "revision")}})
-    deadline = time.monotonic() + hold_wait
-    while True:
-        current = _open_request(home, request["id"], service.registration)
-        if current is None or service.run() != run:
-            return _automatic_record(home, request, state="settled", result="withdrawn")
-        if current.get("hold") == run:
-            break
-        left = deadline - time.monotonic()
-        if left <= 0:
-            return _automatic_record(home, request, state="settled", result="not-started")
-        await asyncio.sleep(min(poll, left))
-    if service.run() != run or service.handoff_in_flight():
-        return _automatic_record(home, request, state="settled", result="withdrawn")
+    from_facts = {key: selected["old"][key] for key in ("version", "revision")}
+    prepared = None
+    root = _consumer(home, Path(service.launcher))
+    owned_prepared = False
     try:
-        result = await _run(service, home, wait, process, request=request)
-    except Refused as error:
-        return _automatic_record(home, request, state="settled", result="refused",
-                                 errorType=type(error).__name__)
+        if selected.get("packaged"):
+            _automatic_record(home, request, state="preparing", run=run, prepared=False,
+                              **{"from": from_facts})
+            receipts = {name: (root / name).read_bytes() if (root / name).is_file() else None
+                        for name in RECEIPTS} if root is not None else {}
+            prep_state = {"step": "preparing the update"}
+            try:
+                prepared = await _prepare_packaged(service, home, selected, root, receipts, process, prep_state)
+                owned_prepared = True
+            except Exception as error:
+                return _automatic_record(home, request, state="settled", result="refused",
+                                         step=prep_state["step"], errorType=type(error).__name__,
+                                         prepared=False)
+            remaining = task_budget - (time.monotonic() - started_at)
+            if remaining < swap_budget:
+                # Preparation itself exhausted the task budget: record a counted failure
+                # so slow hardware does not loop on full 47k-file copies every 5 minutes.
+                return _automatic_record(home, request, state="settled", result="not-started",
+                                         step="preparing the update", prepared=False)
+            current = _open_request(home, request["id"], service.registration)
+            if current is None or service.run() != run:
+                return _automatic_record(home, request, state="settled", result="withdrawn", prepared=False)
+            _automatic_record(home, request, state="ready", run=run, prepared=True,
+                              **{"from": from_facts})
+            budget_hold = max(0.0, task_budget - (time.monotonic() - started_at) - swap_budget)
+            effective_hold_wait = budget_hold if hold_wait is None else min(hold_wait, budget_hold)
+        else:
+            _automatic_record(home, request, state="ready", run=run, **{"from": from_facts})
+            effective_hold_wait = 300 if hold_wait is None else hold_wait
+        deadline = time.monotonic() + effective_hold_wait
+        while True:
+            current = _open_request(home, request["id"], service.registration)
+            if current is None or service.run() != run:
+                return _automatic_record(home, request, state="settled", result="withdrawn", prepared=False)
+            if current.get("hold") == run:
+                break
+            left = deadline - time.monotonic()
+            if left <= 0:
+                if prepared is not None:
+                    return _automatic_record(home, request, state="settled", result="withdrawn", prepared=False)
+                return _automatic_record(home, request, state="settled", result="not-started")
+            await asyncio.sleep(min(poll, left))
+        if service.run() != run or service.handoff_in_flight():
+            return _automatic_record(home, request, state="settled", result="withdrawn", prepared=False)
+        if prepared is not None and task_budget - (time.monotonic() - started_at) < swap_budget:
+            return _automatic_record(home, request, state="settled", result="withdrawn", prepared=False)
+        try:
+            result = await _run(service, home, wait, process, request=request, prepared=prepared)
+            owned_prepared = False
+        except Refused as error:
+            return _automatic_record(home, request, state="settled", result="refused",
+                                     errorType=type(error).__name__, prepared=False)
+    finally:
+        if owned_prepared and prepared is not None and root is not None:
+            await _dispose_staging(
+                home, root, prepared["staging"], dir_identity=prepared["dirIdentity"],
+                manifest_sha256=prepared["manifestSha256"], retain_complete=False,
+            )
+            _clear_prepare(home, expected_staging=prepared["staging"])
     if result["state"] == "refreshed":
+        timing = {k: result[k] for k in ("stopToStartSeconds", "stopToReadySeconds") if k in result}
         return _automatic_record(home, request, state="settled", result="refreshed",
-                                 previous=result["previousLauncher"])
+                                 previous=result["previousLauncher"], prepared=False, **timing)
     details = {key: result.get(key) for key in ("step", "errorType")}
     if result["state"] == "rollback-incomplete" or not service.running():
-        return _automatic_record(home, request, state="waiting", **details)
+        return _automatic_record(home, request, state="waiting", prepared=False, **details)
     return _automatic_record(home, request, state="settled",
-                             result="rolled-back" if result["rolledBack"] else "refused", **details)
+                             result="rolled-back" if result["rolledBack"] else "refused",
+                             prepared=False, **details)
 
 
 def _retain_for_cleanup(home, previous, *, proof=None):
@@ -1204,13 +1656,15 @@ def _retain_for_cleanup(home, previous, *, proof=None):
 
 
 async def automatic(home, request_id, *, service, wait=180, process=None,
-                    hold_wait=300, recover_wait=600, stop_wait=90, poll=5.0):
+                    hold_wait=None, recover_wait=600, stop_wait=90, poll=5.0,
+                    task_budget=None, swap_budget=MIN_SWAP_BUDGET):
     """Run or recover one host request, with all decisions under the refresh lock.
 
     Each look at the app is a Task Scheduler query, and that is a PowerShell
     process. A wait can last 10 minutes: one look in 5 seconds, not one a second.
     """
-    home, deadline = Path(home), time.monotonic() + 15
+    started_at = time.monotonic()
+    home, deadline = Path(home), started_at + 15
     result = {}
     while True:
         with try_lock(home) as held:
@@ -1220,6 +1674,7 @@ async def automatic(home, request_id, *, service, wait=180, process=None,
                     return {}  # Setup still owns cleanup; never replace its authority.
                 request = read_json(home, REQUEST)
                 if not request or request.get("id") != request_id or request.get("status") != "open":
+                    await _sweep_abandoned_staging(home, Path(service.launcher).parent.parent)
                     return {}
                 if request.get("registration") != service.registration:
                     _retire_task(home)
@@ -1259,7 +1714,10 @@ async def automatic(home, request_id, *, service, wait=180, process=None,
                         return record
                     result = await _settle_automatic(guarded, home, request, record, wait)
                 else:
-                    result = await _first_automatic(guarded, home, request, wait, process, hold_wait, poll)
+                    result = await _first_automatic(
+                        guarded, home, request, wait, process, hold_wait, poll,
+                        started_at=started_at, task_budget=task_budget, swap_budget=swap_budget,
+                    )
                 break
         left = deadline - time.monotonic()
         if left <= 0:

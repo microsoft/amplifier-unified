@@ -349,6 +349,16 @@ async def _finish(manager, follow, result, step=None):
             return False
         request = {**follow.request, 'status': 'closed', 'result': result, 'hold': None}
         refresh.write_json(manager.home, refresh.REQUEST, request)
+        try:
+            from .windows_consumer_paths import from_home
+            root = from_home(manager.home)
+        except Exception:
+            root = None
+        if root is not None:
+            try:
+                await refresh._sweep_abandoned_staging(manager.home, root)
+            except Exception:
+                pass
         await _release(manager)
     # Do not retain the refresh lock during publication or Scheduler calls.
     follow.request, follow.fence, follow.hold_pending = None, False, False
@@ -379,12 +389,14 @@ async def _remove(manager, follow):
         follow.remove_after = time.time() + 3600 if follow.remove_tries >= 10 else 0
 
 
-async def _go(manager, follow, *, repair=False):
+async def _go(manager, follow, *, repair=False, wait_for_idle=False):
     from . import windows_launcher_refresh as refresh
     async with manager.service.lock:
         attempt = _saved(manager).get('attempt') or {}
         button = follow.opened_here and attempt.get('id') == follow.request['id'] and attempt.get('automatic') is False
-        if not _idle(manager) or not (repair or button or _allowed(manager, follow.request['target']['generation'])):
+        policy_allowed = repair or button or _allowed(manager, follow.request['target']['generation'])
+        idle = _idle(manager)
+        if not idle or not policy_allowed:
             allowed = False
         else:
             allowed = True
@@ -392,7 +404,7 @@ async def _go(manager, follow, *, repair=False):
             follow.phase, follow.reopened = 'restarting', False
             # publish() takes service.lock itself.
     if not allowed:
-        if repair:
+        if repair or (wait_for_idle and policy_allowed and not idle):
             return
         follow.request = {**follow.request, 'status': 'closed', 'result': 'withdrawn'}
         refresh.write_json(manager.home, refresh.REQUEST, follow.request)
@@ -500,7 +512,8 @@ async def _poll_once(manager, follow):
     elif not follow.opened_here:
         return await _finish(manager, follow, 'withdrawn')
     elif record.get('state') == 'ready' and record.get('run') == follow.run:
-        await _go(manager, follow, repair=follow.request.get('repair', False))
+        await _go(manager, follow, repair=follow.request.get('repair', False),
+                  wait_for_idle=bool(record.get('prepared')))
     elif time.time() - follow.request['at'] >= 300:
         return await _finish(manager, follow, 'not-ready')
     if follow.request is None:
