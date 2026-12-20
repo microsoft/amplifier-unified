@@ -1407,3 +1407,250 @@ async def test_fork_and_recovery_never_fallback_on_explicit_override_tampered_or
     finally:
         if locked_dir is not None:
             locked_dir.chmod(0o700)
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("\\\\?\\C:\\Users\\alice\\payload", "C:\\Users\\alice\\payload"),
+    ("\\\\?\\d:\\short", "d:\\short"),
+    ("\\\\?\\UNC\\server\\share\\payload", "\\\\server\\share\\payload"),
+    ("\\\\?\\Volume{12345678-1234-1234-1234-1234567890ab}\\payload",
+     "\\\\?\\Volume{12345678-1234-1234-1234-1234567890ab}\\payload"),
+    ("\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\payload",
+     "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\payload"),
+    ("\\\\?\\C:relative", "\\\\?\\C:relative"),
+    ("C:\\Users\\alice\\payload", "C:\\Users\\alice\\payload"),
+    ("/home/alice/payload", "/home/alice/payload"),
+])
+def test_strip_windows_io_prefix_only_strips_drive_and_unc(raw, expected):
+    from amplifier_web.consumer_runtime import _strip_windows_io_prefix
+
+    assert _strip_windows_io_prefix(raw) == expected
+
+
+def test_runtime_verification_routes_io_through_io_path_and_fails_closed_on_walk_error(
+        tmp_path, monkeypatch):
+    from amplifier_foundation.sources.policy import SourceResolutionDenied
+    from amplifier_web import consumer_bundles, consumer_runtime
+
+    payload, uri = bundle(tmp_path)
+    digest = manifest_digest(payload)
+
+    seen = []
+    real_io_path = consumer_bundles._io_path
+
+    def record_io_path(path):
+        seen.append(Path(path))
+        return real_io_path(path)
+
+    monkeypatch.setattr(consumer_runtime, "_io_path", record_io_path)
+    monkeypatch.setattr(consumer_bundles, "_io_path", record_io_path)
+
+    runtime = consumer_runtime._load_runtime_for_worker(payload, expected_sha256=digest)
+    source_root = payload / runtime.sources[0]["root"]
+    site_root = payload / "python/lib/python3.13/site-packages"
+    assert payload / "runtime/sources.json" in seen
+    assert source_root in seen
+    assert site_root in seen
+
+    seen.clear()
+    admitted = runtime.admit(uri, base_path=tmp_path)
+    assert admitted.active_path == source_root
+    assert source_root in seen
+
+    seen.clear()
+    host_bundle = site_root / "host_component/behaviors/resource.yaml"
+    admitted_local = runtime.admit(host_bundle.as_uri(), base_path=tmp_path)
+    assert admitted_local.active_path == host_bundle
+    assert site_root / "host_component" in seen
+
+    def failing_walk(top, *, followlinks=False, onerror=None):
+        if onerror is not None:
+            onerror(PermissionError(13, "Simulated unreadable subtree", str(top)))
+        return iter(())
+
+    monkeypatch.setattr(consumer_runtime.os, "walk", failing_walk)
+    with pytest.raises(SourceResolutionDenied, match="Simulated unreadable subtree"):
+        runtime.admit(uri, base_path=tmp_path)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Real Windows long-path I/O requires native Windows")
+def test_windows_long_paths_off_runtime_admission_and_tamper_detection(tmp_path):
+    import _winapi
+    import shutil
+    from amplifier_foundation.sources.policy import SourceResolutionDenied
+    from amplifier_web.consumer_runtime import _load_runtime_for_worker
+
+    def native(path: Path) -> Path:
+        return Path("\\\\?\\" + str(path.absolute()))
+
+    # Establish that LongPathsEnabled=0 is enforced in this process.
+    control_parent = tmp_path / "rt-lp-control"
+    while len(str(control_parent)) < 270:
+        control_parent /= "nested-control-dir"
+    native(control_parent).mkdir(parents=True)
+    try:
+        control_file = control_parent / "control.bin"
+        native(control_file).write_bytes(b"long-path control")
+        try:
+            control_file.read_bytes()
+        except OSError as error:
+            assert error.winerror in (3, 206) or error.errno == 2, error
+        else:
+            reason = "This Windows process accepts ordinary paths over 260 characters"
+            if os.environ.get("AMPLIFIER_REQUIRE_LONG_PATHS_OFF") == "1":
+                pytest.fail(reason)
+            pytest.skip(reason)
+    finally:
+        shutil.rmtree(native(tmp_path / "rt-lp-control"))
+
+    def make_windows_payload(payload_dir: Path, *, deep_suffix: str) -> tuple[str, str, Path, Path]:
+        source_rel = "runtime/sources/" + "b" * 24
+        site_rel = "python/Lib/site-packages"
+        uri = "git+https://github.com/example/packaged-example@main"
+        wheel = {"name": "packaged-example", "version": "1.0.0", "sha256": "c" * 64}
+        deep_source_rel = f"{source_rel}/{deep_suffix}/deep_fixture.py"
+        deep_site_rel = f"{site_rel}/host_component/{deep_suffix}/deep_resource.yaml"
+        sources_doc = json.dumps({"schema_version": 1, "sources": [{
+            "uri": uri, "revision": "b" * 40, "root": source_rel,
+            "packages": [{"path": ".", "name": wheel["name"], "version": wheel["version"],
+                          "wheel_sha256": wheel["sha256"]}],
+        }]}).encode()
+        bodies = {
+            "python/python.exe": b"fixture interpreter, never invoked\n",
+            "runtime/sources.json": sources_doc,
+            f"{source_rel}/pyproject.toml": b'[project]\nname="packaged-example"\nversion="1.0.0"\ndependencies=[]\n',
+            f"{source_rel}/bundle.md": b"---\nbundle:\n  name: packaged-example\n  version: 1.0.0\n---\nIncluded.\n",
+            f"{source_rel}/packaged_example/__init__.py": b'VALUE = "ok"\n',
+            deep_source_rel: b"DEEP_FIXTURE = True\n",
+            f"{site_rel}/host_component/__init__.py": b"# host component\n",
+            f"{site_rel}/host_component/bundle.yaml": b"bundle: {name: shipped}\n",
+            deep_site_rel: b"bundle: {name: deep-resource, namespace_root: '..'}\n",
+        }
+        files = []
+        for rel, body in sorted(bodies.items()):
+            target = payload_dir / rel
+            native(target.parent).mkdir(parents=True, exist_ok=True)
+            native(target).write_bytes(body)
+            files.append({
+                "path": rel,
+                "size": len(body),
+                "mode": 0o644,
+                "sha256": hashlib.sha256(body).hexdigest(),
+            })
+        manifest = {
+            "schema_version": 1, "product": "amplifier-unified", "version": "0.145.15",
+            "source": "a" * 40, "target": "windows-x86_64", "python": "python/python.exe",
+            "files": files,
+            "runtime": {"schema_version": 1, "sources": "runtime/sources.json",
+                        "profiles": ["work"], "local_roots": [site_rel]},
+            "build_inputs": {"wheels": [wheel]},
+        }
+        native(payload_dir / "bundle.json").write_bytes(json.dumps(manifest).encode())
+        return uri, source_rel, payload_dir / deep_source_rel, payload_dir / deep_site_rel
+
+    # Case A: short payload root (< 160 chars) with deep descendants >= 280 chars (real 0.145.15 shape).
+    short_root = tmp_path.resolve(strict=True) / "a" / "payload"
+    deep_segments = "/".join(f"nested-segment-{i:02d}" for i in range(12))
+    junction_path = None
+    try:
+        uri, source_rel, deep_source_file, deep_site_file = make_windows_payload(
+            short_root, deep_suffix=deep_segments,
+        )
+        assert len(str(short_root)) < 160
+        assert len(str(deep_source_file)) >= 280
+        assert len(str(deep_site_file)) >= 280
+        # Confirm ordinary Win32 APIs cannot see or read the deep file.
+        assert not deep_source_file.is_file()
+        with pytest.raises(OSError):
+            deep_source_file.read_bytes()
+
+        digest = manifest_digest(short_root)
+        runtime = load_runtime(short_root, expected_sha256=digest)
+        worker_runtime = _load_runtime_for_worker(short_root, expected_sha256=digest)
+        source_root = short_root / source_rel
+        site_component = short_root / "python/Lib/site-packages/host_component"
+
+        # 1. git+ root admission verifies the full tree including >= 280-char files.
+        admitted = worker_runtime.admit(uri, base_path=tmp_path)
+        assert admitted.active_path == source_root
+        assert admitted.source_root == source_root
+        assert not str(admitted.active_path).startswith("\\\\?\\")
+        assert admitted.active_path.as_uri().startswith("file:///")
+
+        # 2. git+ deep #subdirectory pointing directly at a >= 280-char file.
+        deep_sub = f"{deep_segments}/deep_fixture.py"
+        admitted_deep = runtime.admit(f"{uri}#subdirectory={deep_sub}", base_path=tmp_path)
+        assert admitted_deep.active_path == deep_source_file
+        assert admitted_deep.source_root == source_root
+        assert not str(admitted_deep.active_path).startswith("\\\\?\\")
+        assert admitted_deep.active_path.as_uri().startswith("file:///")
+
+        # 3. file:// URI containing '..' that resolves onto a >= 280-char packaged file.
+        traversal_uri = f"{source_root.as_uri()}/packaged_example/../{deep_sub}"
+        admitted_traversal = worker_runtime.admit(traversal_uri, base_path=tmp_path)
+        assert admitted_traversal.active_path == deep_source_file
+        assert admitted_traversal.source_root == source_root
+        assert not str(admitted_traversal.active_path).startswith("\\\\?\\")
+
+        # 4. file:// URI into packaged site-packages with >= 280-char member preserves namespace root.
+        site_uri = f"{site_component.as_uri()}#subdirectory={deep_segments}/deep_resource.yaml"
+        admitted_site = worker_runtime.admit(site_uri, base_path=tmp_path)
+        assert admitted_site.active_path == deep_site_file
+        assert admitted_site.source_root == site_component
+        assert not str(admitted_site.active_path).startswith("\\\\?\\")
+        assert admitted_site.source_root.as_uri().startswith("file:///")
+
+        # 5. Tamper detection on the >= 280-char file: same-size byte modification.
+        original_bytes = native(deep_source_file).read_bytes()
+        native(deep_source_file).write_bytes(b"!" + original_bytes[1:])
+        with pytest.raises(SourceResolutionDenied, match="bytes changed"):
+            worker_runtime.admit(uri, base_path=tmp_path)
+        native(deep_source_file).write_bytes(original_bytes)
+
+        # 6. Tamper detection: unlisted extra file beside the >= 280-char file.
+        extra_file = deep_source_file.parent / "unlisted.txt"
+        native(extra_file).write_bytes(b"extra")
+        with pytest.raises(SourceResolutionDenied, match="inventory changed"):
+            worker_runtime.admit(uri, base_path=tmp_path)
+        native(extra_file).unlink()
+
+        # 7. Tamper detection: missing >= 280-char file.
+        native(deep_source_file).unlink()
+        with pytest.raises(SourceResolutionDenied, match="incomplete"):
+            worker_runtime.admit(uri, base_path=tmp_path)
+        native(deep_source_file).write_bytes(original_bytes)
+
+        # 8. Directory junction inside the source tree must be denied.
+        junction_target = tmp_path / "junction-target"
+        junction_target.mkdir()
+        junction_path = source_root / "linked-dir"
+        _winapi.CreateJunction(str(junction_target), str(junction_path))
+        with pytest.raises(SourceResolutionDenied, match="link"):
+            worker_runtime.admit(uri, base_path=tmp_path)
+        os.rmdir(junction_path)
+        junction_path = None
+    finally:
+        if junction_path is not None and junction_path.exists():
+            os.rmdir(junction_path)
+        if native(tmp_path.resolve(strict=True) / "a").exists():
+            shutil.rmtree(native(tmp_path.resolve(strict=True) / "a"))
+
+    # Case B: deep payload root (> 250 chars) so runtime/sources.json and source root exceed 260 chars.
+    deep_parent = tmp_path.resolve(strict=True) / "deep-root"
+    while len(str(deep_parent)) < 255:
+        deep_parent /= "nested-payload-root"
+    deep_payload = deep_parent / "payload"
+    try:
+        uri, source_rel, deep_source_file, _ = make_windows_payload(
+            deep_payload, deep_suffix="sub",
+        )
+        assert len(str(deep_payload / "runtime/sources.json")) >= 260
+        assert len(str(deep_payload / source_rel)) >= 260
+        deep_digest = manifest_digest(deep_payload)
+        deep_runtime = _load_runtime_for_worker(deep_payload, expected_sha256=deep_digest)
+        admitted = deep_runtime.admit(uri, base_path=tmp_path)
+        assert admitted.active_path == deep_payload / source_rel
+        assert not str(admitted.active_path).startswith("\\\\?\\")
+    finally:
+        if native(tmp_path.resolve(strict=True) / "deep-root").exists():
+            shutil.rmtree(native(tmp_path.resolve(strict=True) / "deep-root"))

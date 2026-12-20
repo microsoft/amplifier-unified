@@ -26,8 +26,40 @@ import tomllib
 from urllib.parse import unquote, urlsplit
 
 from .consumer_bundles import (
-    _object, _path, _regular, _verify_member, is_generated_bytecode, load_manifest, validate_bundle,
+    _io_path, _object, _path, _regular, _verify_member, is_generated_bytecode, load_manifest, validate_bundle,
 )
+
+
+def _strip_windows_io_prefix(value: str) -> str:
+    """Strip Windows extended-length drive or UNC prefixes; leave device/volume namespaces intact."""
+    if value.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + value[8:]
+    if (len(value) >= 7 and value.startswith("\\\\?\\")
+            and value[4].isascii() and value[4].isalpha() and value[5:7] == ":\\"):
+        return value[4:]
+    return value
+
+
+def _ordinary_path(path: Path | str) -> Path:
+    """Return a normalized ordinary path identity without resolving symlinks."""
+    path = Path(path)
+    if os.name != "nt":
+        return path.absolute()
+    raw = _strip_windows_io_prefix(str(path))
+    if raw.startswith("\\\\?\\"):
+        return Path(raw)
+    return Path(_strip_windows_io_prefix(os.path.abspath(raw)))
+
+
+def _resolve_path(path: Path) -> Path:
+    """Resolve symlinks strictly, tolerating Windows paths >= MAX_PATH when LongPathsEnabled=0."""
+    if os.name != "nt":
+        return path.resolve(strict=True)
+    raw = str(path)
+    if not raw.startswith("\\\\?\\"):
+        raw = os.path.abspath(raw)
+    resolved = _io_path(raw).resolve(strict=True)
+    return Path(_strip_windows_io_prefix(str(resolved)))
 
 PREBUILT_UNAVAILABLE = (
     "No packaged update covers your configured components yet. "
@@ -155,26 +187,40 @@ class PackagedRuntime:
         prefix = root.relative_to(self.folder).as_posix() + "/"
         wanted = {row["path"]: row for row in self.manifest["files"]
                   if row["path"].startswith(prefix)}
+        io_root = _io_path(root)
+        if io_root.is_symlink() or io_root.is_junction():
+            raise ValueError("Packaged runtime source became a link")
+        if not io_root.is_dir():
+            raise ValueError("Packaged runtime source is incomplete")
         actual = set()
-        for path in root.rglob("*"):
-            if path.is_symlink():
-                raise ValueError("Packaged runtime source became a link")
-            if not path.is_file():
-                continue
-            name = path.relative_to(self.folder).as_posix()
-            row = wanted.get(name)
-            info = _regular(path)
-            if row is None:
-                if is_generated_bytecode(name, wanted):
-                    continue
-                raise ValueError(f"Packaged runtime source inventory changed: {name}")
-            if row["size"] != info.st_size:
-                raise ValueError(f"Packaged runtime source inventory changed: {name}")
-            with path.open("rb") as stream:
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            if digest != row["sha256"]:
-                raise ValueError("Packaged runtime source bytes changed")
-            actual.add(name)
+
+        def _raise_walk_error(error: OSError) -> None:
+            raise error
+
+        for directory, dirs, names in os.walk(io_root, followlinks=False, onerror=_raise_walk_error):
+            dir_path = Path(directory)
+            for name in dirs:
+                child = dir_path / name
+                if child.is_symlink() or child.is_junction():
+                    raise ValueError("Packaged runtime source became a link")
+            for name in names:
+                io_file = dir_path / name
+                if io_file.is_symlink():
+                    raise ValueError("Packaged runtime source became a link")
+                rel = prefix + io_file.relative_to(io_root).as_posix()
+                row = wanted.get(rel)
+                info = _regular(io_file)
+                if row is None:
+                    if is_generated_bytecode(rel, wanted):
+                        continue
+                    raise ValueError(f"Packaged runtime source inventory changed: {rel}")
+                if row["size"] != info.st_size:
+                    raise ValueError(f"Packaged runtime source inventory changed: {rel}")
+                with io_file.open("rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                if digest != row["sha256"]:
+                    raise ValueError("Packaged runtime source bytes changed")
+                actual.add(rel)
         if actual != set(wanted):
             raise ValueError("Packaged runtime source is incomplete")
 
@@ -220,9 +266,9 @@ class PackagedRuntime:
                 if not path.is_absolute():
                     path = Path(base_path) / path
                 try:
-                    requested_root = path.resolve(strict=True)
+                    requested_root = _resolve_path(path)
                     target = path / str(_path(parsed.subpath)) if parsed.subpath else path
-                    active = target.resolve(strict=True)
+                    active = _resolve_path(target)
                 except OSError:
                     if purpose == "source":
                         return None
@@ -244,14 +290,14 @@ class PackagedRuntime:
                 elif selected:
                     source_root = root
                 else:
-                    source_root = active if active.is_dir() else active.parent
+                    source_root = active if _io_path(active).is_dir() else active.parent
                     for candidate in (source_root, *source_root.parents):
                         if not candidate.is_relative_to(root):
                             break
-                        if any((candidate / name).is_file() for name in ("bundle.md", "bundle.yaml")):
+                        if any(_io_path(candidate / name).is_file() for name in ("bundle.md", "bundle.yaml")):
                             source_root = candidate
                             break
-            active = active.resolve(strict=True)
+            active = _resolve_path(active)
             if not active.is_relative_to(root) or not source_root.is_relative_to(root):
                 raise ValueError("Source escaped its packaged root")
             # Reading bundle metadata from an application repository does not
@@ -259,11 +305,11 @@ class PackagedRuntime:
             # package admission only for actual modules and their needed roots,
             # including cached/prepared paths and install_deps=False.
             if selected and purpose == "package":
-                for parent in (active if active.is_dir() else active.parent, *active.parents):
+                for parent in (active if _io_path(active).is_dir() else active.parent, *active.parents):
                     if not parent.is_relative_to(root):
                         break
-                    if (parent / "pyproject.toml").is_file():
-                        declaration = tomllib.loads((parent / "pyproject.toml").read_text())
+                    if _io_path(parent / "pyproject.toml").is_file():
+                        declaration = tomllib.loads(_io_path(parent / "pyproject.toml").read_text(encoding="utf-8"))
                         project = declaration.get("project", {})
                         # Work and other composition-only repositories declare
                         # development dependencies but deliberately no package.
@@ -282,7 +328,7 @@ class PackagedRuntime:
                 # again for each module resolution.
                 relative = active.relative_to(root)
                 checked = root / relative.parts[0] if relative.parts else root
-                if checked.is_file():
+                if _io_path(checked).is_file():
                     checked = checked.parent
                 self._verify_tree(checked)
             return ResolvedSource(active_path=active, source_root=source_root)
@@ -296,7 +342,7 @@ def load_runtime(folder: Path, *, expected_sha256: str, check_cancelled=None) ->
     A profile list describes intended coverage, not evidence of a passed chat.
     A consumer installation must separately run its normal runtime qualification.
     """
-    folder = Path(folder).absolute()
+    folder = _ordinary_path(folder)
     manifest = validate_bundle(folder, expected_sha256=expected_sha256, check_cancelled=check_cancelled)
     return _from_verified_manifest(folder, manifest, expected_sha256, check_cancelled=check_cancelled)
 
@@ -307,7 +353,7 @@ def _load_runtime_for_worker(folder: Path, *, expected_sha256: str) -> PackagedR
     Verifies bundle.json against expected_sha256 and runtime/sources.json against its
     manifest entry; admit() verifies each admitted source tree on demand.
     """
-    folder = Path(folder).absolute()
+    folder = _ordinary_path(folder)
     manifest, wanted = load_manifest(folder, expected_sha256=expected_sha256)
     sources_entry = wanted.get("runtime/sources.json")
     if sources_entry is None:
@@ -329,7 +375,7 @@ def _from_verified_manifest(folder, manifest, expected_sha256, *, check_cancelle
     source_manifest = folder / descriptor["sources"]
     if _regular(source_manifest).st_size > 4 * 1024 * 1024:
         raise ValueError("Runtime source descriptor is too large")
-    document = json.loads(source_manifest.read_bytes(), object_pairs_hook=_object)
+    document = json.loads(_io_path(source_manifest).read_bytes(), object_pairs_hook=_object)
     if (not isinstance(document, dict) or set(document) != {"schema_version", "sources"}
             or document["schema_version"] != 1 or not isinstance(document["sources"], list)
             or not document["sources"] or len(document["sources"]) > 1024):
@@ -350,7 +396,7 @@ def _from_verified_manifest(folder, manifest, expected_sha256, *, check_cancelle
         authored_ref = authored_path.rsplit("@", 1)[1] if "@" in authored_path else ""
         if re.fullmatch(r"[a-f0-9]{40}", authored_ref) and authored_ref != row["revision"]:
             raise ValueError("Runtime source changes an authored commit")
-        if not (folder / root).is_dir() or not isinstance(row["packages"], list):
+        if not _io_path(folder / root).is_dir() or not isinstance(row["packages"], list):
             raise ValueError("Runtime source root or package declarations missing")
         packages = set()
         for package in row["packages"]:
@@ -369,7 +415,7 @@ def _from_verified_manifest(folder, manifest, expected_sha256, *, check_cancelle
         roots.add(root)
     allowed_local = ("python/Lib/site-packages" if manifest["target"].startswith("windows-")
                      else "python/lib/python3.13/site-packages")
-    if descriptor["local_roots"] != [allowed_local] or not (folder / allowed_local).is_dir():
+    if descriptor["local_roots"] != [allowed_local] or not _io_path(folder / allowed_local).is_dir():
         raise ValueError("Runtime local sources must be the packaged site-packages")
     return PackagedRuntime(folder, manifest, expected_sha256, tuple(sources), (folder / allowed_local,))
 
