@@ -10,15 +10,17 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from test_smart_tool_update_cleanup import OLD, configure, package
+from test_updates import app as app  # noqa: PLC0414 — pytest fixture
+from test_updates import git, prepare  # noqa: F401 — isolated Git/app fixtures
+from test_updates import repo as repo  # noqa: PLC0414 — pytest fixture
 
 from amplifier_web.management import Management
 from amplifier_web.runtime import RuntimeManager
-from amplifier_web.service import AppService, AppError
+from amplifier_web.service import AppError, AppService
 from amplifier_web.smart_tools import SmartToolsManager
 from amplifier_web.update_blockers import blockers
 from amplifier_web.updates import UpdateManager
-from test_smart_tool_update_cleanup import OLD, configure, package
-from test_updates import app, repo, prepare, git  # noqa: F401 — isolated Git/app fixtures
 
 
 @pytest.fixture
@@ -122,6 +124,33 @@ async def test_cold_legacy_hold_allows_tool_update_but_retains_chat_fence_and_pa
         assert path.read_bytes() == payload
     finally:
         await reopened.close()
+
+
+@pytest.mark.parametrize('released', [False, True])
+async def test_pause_and_update_with_pending_settings_waits_only_for_runtime_release(held, monkeypatch, released):
+    from amplifier_web import update_drain
+
+    app, sid, path, payload = held
+    session = app._session(sid)
+    session.pop('pendingConfiguration')
+    session.pop('configurationOperationFence', None)
+    session.update(status='paused', configurationBusy=False, configurationPending=True,
+        collaborationGeneration={'id': 'unfinished-generation', 'terminal': False},
+        executionSuspension={'epoch': 'update-pause'},
+        execution={'turns': [{'id': 'original-turn', 'phase': 'paused'}]})
+    monkeypatch.setattr(app.runtime, 'execution_status', lambda row: {
+        'supported': True, 'state': 'paused', 'epoch': 'update-pause', 'released': released})
+    release = {'attemptId': 'prepared-update', 'revision': 'candidate-revision', 'generation': 'candidate-generation'}
+    app.state['updates'].update(pendingApp=release, drain={
+        'phase': 'waiting', 'hostInstanceId': app.instance_id, 'target': release,
+        'workers': {sid: {'ready': True, 'state': 'paused', 'epoch': 'update-pause'}}})
+    before = copy.deepcopy(session)
+
+    assert await update_drain.prepare(app.update_manager, release) is released
+    assert session == before
+    assert session['configurationPending'] is True
+    assert session['collaborationGeneration']['terminal'] is False
+    assert path.read_bytes() == payload
 
 
 @pytest.mark.parametrize('guard', [
@@ -249,6 +278,109 @@ async def test_settled_held_refresh_only_clears_freshness_and_is_idempotent(held
     assert not app.update_manager.busy()
     await app.refresh_configuration(sid)
     assert session == expected and path.read_bytes() == payload
+
+
+@pytest.mark.parametrize('file_access_pending', [False, True])
+async def test_blocked_stopped_chat_retires_only_freshness_without_touching_unreadable_history(
+        held, monkeypatch, file_access_pending):
+    from unittest.mock import AsyncMock
+
+    from amplifier_web.automatic_history import merge_web_history
+    from amplifier_web.session_files import sessions_dir
+
+    app, sid, path, payload = held
+    session = app._session(sid)
+    session.pop('pendingConfiguration')
+    session.pop('configurationOperationFence', None)
+    session.update(status='stopped', configurationBusy=False, configurationPending=True,
+        configurationPendingRevision=47, configurationRefresh={'phase': 'pending', 'revision': 47},
+        ownership={'source': 'Amplifier CLI', 'status': 'blocked', 'supportsTakeover': True},
+        historyManaged=False, fileAccessPending=file_access_pending,
+        approvals=[{'id': 'old-expired', 'status': 'expired'}, {'id': 'old-resolved', 'status': 'allow'}],
+        messages=[{'id': 'saved-web-input', 'role': 'user', 'text': 'Original web message',
+                   'inputId': 'original-input', 'nativeIndex': 0, 'nativeMessageId': 'original-native-id'}])
+    session.update(workingDirectory=session['workspace'], executionRevision=2)
+    receipt = {'id': '11111111-1111-4111-8111-111111111111', 'sessionId': sid,
+               'phase': 'applied', 'revision': 1, 'createdAt': 1, 'executionRevision': 1,
+               'historyHome': session['workspace'], 'source': str(app.data_dir / 'old-checkout'),
+               'target': session['workspace']}
+    app.worktrees.save(receipt)
+    app.worktrees.sync()
+    receipt_path = app.worktrees.receipt_dir / (receipt['id'] + '.json')
+    receipt_bytes = receipt_path.read_bytes()
+    incoming = [{'id': 'rewritten-id', 'nativeIndex': 1, 'nativeInputId': 'original-input',
+                 'role': 'user', 'text': 'Expanded native message'}]
+    native = sessions_dir(session['workspace']) / sid / 'transcript.jsonl'
+    native.parent.mkdir(parents=True, exist_ok=True)
+    native.write_text(json.dumps(incoming[0]) + '\n')
+    native_bytes = native.read_bytes()
+    before = copy.deepcopy(session)
+    with pytest.raises(ValueError, match='saved conversation was rewritten'):
+        merge_web_history(session, incoming)
+    assert session == before
+    stop = AsyncMock(side_effect=AssertionError('No runtime retirement or ownership change'))
+    monkeypatch.setattr(app.runtime, 'stop', stop)
+    monkeypatch.setattr(app.management, 'apply_queued', AsyncMock(side_effect=AssertionError('No settings operation')))
+    monkeypatch.setattr(app.history, 'ensure_loaded', AsyncMock(side_effect=AssertionError('No history read')))
+    await app.refresh_configuration(sid)
+    expected = {**before, 'configurationPending': False}
+    expected.pop('configurationRefresh')
+    expected.pop('fileAccessPending')
+    assert session == expected
+    assert native.read_bytes() == native_bytes and path.read_bytes() == payload
+    assert receipt_path.read_bytes() == receipt_bytes
+    stop.assert_not_awaited()
+    # Persisted recovery must not depend on repairing the failed merge.
+    app._save_changes(sessions={sid})
+    home, workspace = app.data_dir, app.default_workspace
+    await app.close()
+    reopened = AppService(home, RuntimeManager(), workspace=workspace)
+    try:
+        current = reopened._session(sid)
+        assert current['configurationPending'] is False and current['configurationPendingRevision'] == 47
+        assert current['ownership'] == before['ownership'] and current['messages'] == before['messages']
+        assert current['status'] == 'stopped' and not current.get('configurationBusy')
+        assert current['approvals'] == before['approvals'] and current['worktreeHandoffs'] == before['worktreeHandoffs']
+        assert 'fileAccessPending' not in current
+        assert native.read_bytes() == native_bytes
+        assert receipt_path.read_bytes() == receipt_bytes
+        with pytest.raises(ValueError, match='saved conversation was rewritten'):
+            merge_web_history(current, incoming)
+    finally:
+        await reopened.close()
+
+
+@pytest.mark.parametrize('changes', [
+    {'workers': [{'id': 'pausing-worker', 'status': 'pausing'}]},
+    {'workers': [{'id': 'resuming-worker', 'status': 'resuming'}]},
+    {'collaborationGeneration': {'id': 'live-generation', 'terminal': False}},
+    {'approvals': [{'id': 'pending-approval', 'status': 'pending'}]},
+    {'approvals': [{'id': 'unknown-approval', 'status': 'unknown'}]},
+    {'worktreeHandoffs': [{'id': 'pending-handoff', 'phase': 'pending'}]},
+    {'worktreeHandoffs': [{'id': 'unknown-handoff', 'phase': 'unknown'}]},
+], ids=['pausing-worker', 'resuming-worker', 'nonterminal-generation',
+        'pending-approval', 'unknown-approval', 'pending-handoff', 'unknown-handoff'])
+async def test_blocked_chat_live_refresh_keeps_active_work_and_unresolved_receipts(held, monkeypatch, changes):
+    from unittest.mock import AsyncMock
+
+    from amplifier_web.update_blockers import blocked_configuration_refresh
+
+    app, sid, path, payload = held
+    session = app._session(sid)
+    session.pop('pendingConfiguration')
+    session.pop('configurationOperationFence', None)
+    session.update({'status': 'stopped', 'configurationBusy': False, 'configurationPending': True,
+        'configurationPendingRevision': 47, 'configurationRefresh': {'phase': 'pending', 'revision': 47},
+        'fileAccessPending': True, 'historyManaged': False, 'ownership': {'status': 'blocked'},
+        'approvals': [], 'worktreeHandoffs': [], **changes})
+    before = copy.deepcopy(session)
+    stop = AsyncMock(side_effect=AssertionError('No runtime retirement'))
+    monkeypatch.setattr(app.runtime, 'stop', stop)
+    monkeypatch.setattr(app.management, 'apply_queued', AsyncMock(side_effect=AssertionError('No settings operation')))
+    assert not blocked_configuration_refresh(session)
+    await app.refresh_configuration(sid)
+    assert session == before and path.read_bytes() == payload
+    stop.assert_not_awaited()
 
 
 @pytest.mark.parametrize('guard', ['settings-task', 'cancelling-task', 'management-lock', 'runtime', 'other-runtime',

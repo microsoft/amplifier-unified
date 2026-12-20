@@ -468,7 +468,10 @@ async def test_actual_system_returns_preserve_original_configuration_authority(a
         async def unavailable(*args):
             raise RuntimeError('Fixture preparation failed before root creation')
         monkeypatch.setattr(app.collaboration, '_finish_create', unavailable)
-        original = await agent(app, source, 'coordination.create', {'title':'Unavailable helper','text':'Inspect a dependency'}, 'observed')
+        # Exercise the injected preparation failure, not concurrent-writer Git
+        # isolation: this authority-only fixture has no repository or writes.
+        original = await agent(app, source, 'coordination.create', {
+            'title': 'Unavailable helper', 'text': 'Inspect a dependency', 'isolation': 'shared'}, 'observed')
         await until(lambda: app.collaboration.receipt('observed')['subscription']['status'] == 'claimed')
         original = app.collaboration.receipt('observed')
     assert original['sourceInputIds'] == original_inputs

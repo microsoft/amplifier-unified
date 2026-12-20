@@ -62,6 +62,163 @@ def legacy_service():
                                 stopped_boundary=lambda: None))
 
 
+def blocked_refresh_service():
+    service = legacy_service()
+    service.state['sessions'] = [{'id': 'blocked-cli-chat', 'status': 'stopped',
+        'configurationBusy': False, 'configurationPending': True, 'configurationPendingRevision': 47,
+        'configurationRefresh': {'phase': 'pending', 'revision': 47},
+        'ownership': {'source': 'Amplifier CLI', 'status': 'blocked', 'supportsTakeover': True},
+        'historyManaged': False, 'approvals': [], 'worktreeHandoffs': [],
+        'messages': [{'id': 'saved-message', 'role': 'user', 'text': 'PRIVATE_MESSAGE'}]}]
+    service.runtime.has_input_admission = lambda sid: False
+    service._unmounted_held_refresh = lambda session: False
+    return service, service.state['sessions'][0]
+
+
+def test_blocked_cli_freshness_is_a_saved_hold_not_an_operation_or_an_ownership_grant():
+    from amplifier_web.service import AppService
+    from amplifier_web.update_blockers import assess, blocked_configuration_refresh
+    service, session = blocked_refresh_service()
+    before = copy.deepcopy(session)
+    assert blocked_configuration_refresh(session)
+    observation = assess(service, session_id=session['id'])
+    assert not observation['blockers']
+    assert observation['selectedHold']['quiescent']
+    assert session == before  # Assessment never repairs or reads history.
+    assert AppService._claim_configuration_refresh(service, session) is None
+    expected = {**before, 'configurationPending': False}
+    expected.pop('configurationRefresh')
+    assert session == expected
+    assert not blocked_configuration_refresh(session)
+    assert AppService._claim_configuration_refresh(service, session) is None
+    assert session == expected
+
+
+@pytest.mark.parametrize('approval_status', ['allow', 'deny', 'expired', 'revoked', 'retired'])
+@pytest.mark.parametrize('handoff_phase', ['applied', 'reconciled', 'rejected'])
+@pytest.mark.parametrize('file_access_pending', [False, True])
+def test_blocked_cli_refresh_clears_only_freshness_and_preserves_settled_history(
+        approval_status, handoff_phase, file_access_pending):
+    from amplifier_web.service import AppService
+    from amplifier_web.update_blockers import blocked_configuration_refresh
+
+    service, session = blocked_refresh_service()
+    session.update(fileAccessPending=file_access_pending,
+        approvals=[{'id': 'retained-approval', 'status': approval_status}],
+        worktreeHandoffs=[{'id': 'retained-handoff', 'phase': handoff_phase}])
+    before = copy.deepcopy(session)
+    assert blocked_configuration_refresh(session)
+    assert AppService._claim_configuration_refresh(service, session) is None
+    expected = {**before, 'configurationPending': False}
+    expected.pop('fileAccessPending')
+    expected.pop('configurationRefresh')
+    assert session == expected
+    assert AppService._claim_configuration_refresh(service, session) is None
+    assert session == expected
+
+
+@pytest.mark.parametrize('released', [False, True])
+def test_paused_nonterminal_generation_waits_only_for_runtime_release(released):
+    from amplifier_web.update_blockers import (
+        assess,
+        blocked_configuration_refresh,
+        configuration_work,
+    )
+
+    service, session = blocked_refresh_service()
+    session.update(status='paused', collaborationGeneration={'terminal': False},
+        executionSuspension={'epoch': 'update-pause'},
+        execution={'turns': [{'phase': 'paused'}]})
+    service.runtime.execution_status = lambda row: {
+        'supported': True, 'state': 'paused', 'epoch': 'update-pause', 'released': released}
+    before = copy.deepcopy(session)
+    work = configuration_work(session, service.runtime)
+    assert work is None if released else work['reasonCode'] == 'paused-execution-pending'
+    observed = assess(service, session_id=session['id'])
+    assert observed['selectedHold']['quiescent'] is released
+    assert bool(observed['blockers']) is not released
+    assert not blocked_configuration_refresh(session)
+    assert session == before
+
+
+def test_stopped_blocked_refresh_still_refuses_a_nonterminal_generation():
+    from amplifier_web.update_blockers import (
+        blocked_configuration_refresh,
+        configuration_work,
+    )
+
+    _, session = blocked_refresh_service()
+    session['collaborationGeneration'] = {'terminal': False}
+    assert configuration_work(session) is None
+    assert not blocked_configuration_refresh(session)
+    session['collaborationGeneration']['terminal'] = True
+    assert blocked_configuration_refresh(session)
+
+
+@pytest.mark.parametrize('phase', ['ready', 'cancelled', 'queued', 'applying', 'error', 'running', 'unknown', '', None])
+def test_only_ready_and_cancelled_configuration_operations_are_settled(phase):
+    from amplifier_web.update_blockers import _configuration_owner
+
+    session = {'pendingConfiguration': {'phase': phase}}
+    assert _configuration_owner(session) == (phase not in {'ready', 'cancelled'})
+    session['configurationOperationFence'] = 'retained-operation'
+    assert _configuration_owner(session), 'A terminal display phase cannot override a retained fence'
+
+
+def unavailable_runtime():
+    raise OSError('Unobservable runtime')
+
+
+@pytest.mark.parametrize('target,changes', [
+    ('session', {'configurationBusy': True}),
+    *[('session', {'pendingConfiguration': value}) for value in
+      ({'phase': 'running'}, {'phase': 'unknown'}, {'phase': 'applying'}, {'phase': 'queued'}, {}, None)],
+    ('session', {'configurationOperationFence': 'retained-operation'}),
+    ('session', {'status': 'idle'}),
+    ('session', {'status': 'working'}),
+    ('session', {'approvals': [{'status': 'pending'}]}),
+    *[('session', {'approvals': value}) for value in
+      ([{'status': 'unknown'}], [{'status': 'future-status'}], [{}], [None], ['pending'], [{'status': []}], None, {})],
+    ('session', {'worktreeHandoffs': [{'phase': 'pending'}]}),
+    ('session', {'worktreeHandoffs': [{'phase': 'unknown'}]}),
+    *[('session', {'worktreeHandoffs': value}) for value in
+      ([{'phase': 'future-phase'}], [{}], [None], ['pending'], [{'phase': []}], None, {})],
+    ('session', {'execution': {'turns': [{'phase': 'running'}]}}),
+    ('session', {'workers': [{'status': 'working'}]}),
+    ('session', {'workers': [{'status': 'pausing'}]}),
+    ('session', {'workers': [{'status': 'resuming'}]}),
+    ('session', {'collaborationGeneration': {'terminal': False}}),
+    ('session', {'workers': [{'status': 'idle', 'persistent': True}]}),
+    ('runtime', {'workers': {'blocked-cli-chat': {'process': SimpleNamespace(returncode=None)}}}),
+    ('runtime', {'workers': {'blocked-cli-chat': {'process': SimpleNamespace(returncode=0)}}}),
+    ('runtime', {'_preparations': {'blocked-cli-chat': {}}}),
+    ('session', {'configurationRefresh': {'phase': 'applying'}}),
+    ('session', {'configurationRefresh': {'phase': 'error'}}),
+    ('session', {'executionSuspension': {'state': 'paused'}}),
+    ('runtime', {'has_input_admission': lambda sid: True}),
+    ('management', {'pending_config_tasks': {'blocked-cli-chat': SimpleNamespace(done=lambda: False)}}),
+    ('management', {'lock': SimpleNamespace(locked=lambda: True)}),
+    ('runtime', {'has_pending_operations': lambda: True}),
+    ('runtime', {'has_pending_operations': lambda: None}),
+    ('runtime', {'has_pending_operations': unavailable_runtime}),
+    ('runtime', {'workers': None}),
+    ('management', {'pending_config_tasks': None}),
+    ('management', {'lock': None}),
+    ('runtime', {'has_input_admission': None}),
+])
+def test_blocked_cli_refresh_never_settles_active_or_unobserved_work(target, changes):
+    from amplifier_web.service import AppService
+    from amplifier_web.update_blockers import blocked_configuration_refresh
+
+    service, session = blocked_refresh_service()
+    (session if target == 'session' else vars(getattr(service, target))).update(copy.deepcopy(changes))
+    before = copy.deepcopy(session)
+    if target == 'session':
+        assert not blocked_configuration_refresh(session)
+    assert AppService._claim_configuration_refresh(service, session) is None
+    assert session == before
+
+
 @pytest.mark.parametrize('identified', [False, True])
 def test_runtime_wait_has_one_explanation_and_keeps_private_configuration_hold(identified):
     from amplifier_web.update_blockers import assess

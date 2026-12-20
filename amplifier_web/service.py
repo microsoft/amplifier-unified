@@ -6833,7 +6833,28 @@ class AppService:
         has_input_admission = getattr(self.runtime, 'has_input_admission', None)
         if callable(has_input_admission) and has_input_admission(session['id']):return
         if session.get('configurationBusy') and not self._unmounted_held_refresh(session):return
-        if session.get('ownership', {}).get('status') in {'blocked', 'yielding', 'yielded', 'yield-failed', 'taking-over'}:return
+        if (session.get('ownership') or {}).get('status') == 'blocked':
+            from .update_blockers import (
+                _configuration_activity,
+                blocked_configuration_refresh,
+            )
+            workers = getattr(self.runtime, 'workers', None)
+            if (not blocked_configuration_refresh(session) or not isinstance(workers, dict)
+                    or session['id'] in workers or not callable(has_input_admission)):
+                return
+            # A settings invalidation can queue freshness while CLI ownership
+            # is blocked. Nothing was mounted or applied; never attempt takeover
+            # or read/repair history to retire this obsolete mount marker.
+            try:
+                if self.runtime.has_pending_operations() is not False or _configuration_activity(self, 'clear'):
+                    return
+            except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+                return  # Missing task/runtime evidence cannot settle freshness.
+            session['configurationPending'] = False
+            session.pop('fileAccessPending', None)
+            session.pop('configurationRefresh', None)
+            return
+        if session.get('ownership', {}).get('status') in {'yielding', 'yielded', 'yield-failed', 'taking-over'}:return
         workers=getattr(self.runtime,'workers',None)
         if session.get('executionSuspension', {}).get('state') in {'pausing', 'paused', 'resuming'}:
             inspect_suspension = getattr(self.runtime, 'execution_status', None)

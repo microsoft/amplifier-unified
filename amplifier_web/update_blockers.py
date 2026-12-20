@@ -15,7 +15,34 @@ def _configuration_owner(session):
     """Saved adoption and unresolved operations need writer exclusion, not recovery."""
     return bool(session.get('configurationBusy') or session.get('configurationPending')
         or session.get('configurationOperationFence')
-        or session.get('pendingConfiguration', {}).get('phase') in {'queued', 'applying', 'error'})
+        or 'pendingConfiguration' in session and (session.get('pendingConfiguration') or {}).get('phase') not in {'ready', 'cancelled'})
+
+
+def _settled_receipts(rows, field, settled):
+    """Only known terminal receipts are history; unknown shapes stay held."""
+    return isinstance(rows, list) and all(
+        isinstance(row, dict) and row.get(field) in settled for row in rows)
+
+
+def blocked_configuration_refresh(session):
+    """A stopped read-only chat has no mount to refresh, not a settings operation.
+
+    This row predicate grants neither ownership nor writer exclusion. The live
+    service must also observe its tasks/runtime; Setup keeps its stopped-host
+    lock and native leases. Keep the queued revision and history untouched.
+    """
+    return bool(session.get('status') == 'stopped'
+        and (session.get('ownership') or {}).get('status') == 'blocked'
+        and session.get('configurationPending')
+        and not session.get('configurationBusy')
+        and 'pendingConfiguration' not in session
+        and not session.get('configurationOperationFence')
+        and (session.get('configurationRefresh') or {}).get('phase') in {None, 'pending'}
+        and (session.get('executionSuspension') or {}).get('state') not in {'pausing', 'paused', 'resuming'}
+        and (session.get('collaborationGeneration') or {}).get('terminal') is not False
+        and _settled_receipts(session.get('approvals', []), 'status', ('allow', 'deny', 'expired', 'revoked', 'retired'))
+        and _settled_receipts(session.get('worktreeHandoffs', []), 'phase', ('applied', 'reconciled', 'rejected'))
+        and not configuration_work(session))
 
 
 def _configuration_activity(service, runtime_observation):
@@ -50,12 +77,15 @@ def configuration_work(session, runtime=None):
         return _hold('session-not-quiescent', 'Conversation has not reached a quiescent state')
     if session.get('status') == 'paused' and _conversation_working(session, runtime):
         return _hold('paused-execution-pending', 'Paused conversation has not released its runtime')
-    if any(row.get('phase') == 'pending' for row in session.get('worktreeHandoffs', [])):
+    handoffs = session.get('worktreeHandoffs', [])
+    if not isinstance(handoffs, list) or any(not isinstance(row, dict) for row in handoffs):
+        return _hold('checkout-handoff-unknown', 'Checkout handoff needs inspection; restarting will not resolve it')
+    if any(row.get('phase') == 'pending' for row in handoffs):
         return _hold('checkout-handoff-pending', 'Checkout handoff has not settled')
     if any(turn.get('phase') == 'running' for turn in current_execution(session).get('turns', [])):
         return _hold('running-turn', 'Conversation has a running turn')
     for worker in session.get('workers', []):
-        if worker.get('status') in {'queued', 'starting', 'running', 'working', 'stopping'}:
+        if _worker_working(worker) or worker.get('status') == 'working':
             return _hold('active-worker', 'Conversation has active or queued background work')
         if worker.get('persistent') and worker.get('status') == 'idle':
             return _hold('persistent-worker', 'Conversation has an open persistent background worker')
@@ -181,7 +211,9 @@ def assess(service, *, session_id=None):
     for session in sessions.values():
         sid = session['id']
         if _configuration_owner(session):
-            unknown = any(row.get('phase') == 'unknown' for row in session.get('worktreeHandoffs', []))
+            handoffs = session.get('worktreeHandoffs', [])
+            unknown = not isinstance(handoffs, list) or any(
+                not isinstance(row, dict) or row.get('phase') == 'unknown' for row in handoffs)
             if unknown:
                 hold = _hold('checkout-handoff-unknown', 'Checkout handoff needs inspection; restarting will not resolve it')
                 add('checkout-handoff', 'Checkout handoff needs inspection; restarting will not resolve it', sid)

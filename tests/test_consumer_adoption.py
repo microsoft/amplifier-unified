@@ -1,18 +1,24 @@
 """Failure boundaries for explicit same-home setup; no host or provider starts."""
+import copy
 import hashlib
 import json
 import os
 import sqlite3
 
 import pytest
+from test_consumer_installation import delivery as delivery  # noqa: PLC0414 — pytest fixture
+from test_consumer_repair import current as current  # noqa: PLC0414 — pytest fixture
+from test_consumer_repair import prepare as prepare_repair
+from test_consumer_uninstall import installed as installed  # noqa: PLC0414 — pytest fixture
+from test_consumer_updates import SOURCE, TARGET, VERSION, fake_runner
 
-from amplifier_web import consumer_adoption as adoption, consumer_installation as setup
-from amplifier_web import consumer_updates, deployment_service as services, application_generations as generations
+from amplifier_web import application_generations as generations
+from amplifier_web import consumer_adoption as adoption
+from amplifier_web import consumer_installation as setup
+from amplifier_web import consumer_updates
+from amplifier_web import deployment_service as services
+from amplifier_web.app_component_graph import digest, normalized
 from amplifier_web.consumer_network import prepare_consumer_network
-from amplifier_web.app_component_graph import normalized, digest
-from test_consumer_installation import delivery
-from test_consumer_updates import fake_runner, SOURCE, VERSION, TARGET
-
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="Existing POSIX installation setup")
 
@@ -97,6 +103,219 @@ def held_configuration(legacy, **changes):
     with sqlite3.connect(legacy['home'] / 'app.sqlite3') as db:
         db.execute("update state_records set value=? where kind='session'", (json.dumps(row),))
     return row
+
+
+@pytest.fixture
+def blocked_refresh(legacy):
+    """The #3168 CLI chat: freshness was queued, but no operation was admitted."""
+    row = {**legacy['session'], 'configurationBusy': False,
+           'configurationPending': True, 'configurationPendingRevision': 47,
+           'configurationRefresh': {'phase': 'pending', 'revision': 47},
+           'ownership': {'source': 'Amplifier CLI', 'status': 'blocked', 'supportsTakeover': True},
+           'historyManaged': False, 'approvals': [], 'worktreeHandoffs': [],
+           'title': 'SECRET_CHAT_TITLE',
+           'messages': [{'id': 'web-input', 'role': 'user', 'inputId': 'retained-input',
+                         'nativeIndex': 0, 'nativeMessageId': 'original-native-input',
+                         'text': 'SECRET_WEB_MESSAGE'}]}
+    def save(**changes):
+        value = copy.deepcopy({**row, **changes})
+        with sqlite3.connect(legacy['home'] / 'app.sqlite3') as db:
+            db.execute("update state_records set value=? where kind='session'", (json.dumps(value),))
+        return value
+    save()
+    return save
+
+
+async def test_stopped_blocked_cli_freshness_allows_adoption_without_history_repair(
+        legacy, delivery, blocked_refresh, monkeypatch):
+    from amplifier_web.automatic_history import merge_web_history
+    from amplifier_web.session_files import sessions_dir
+
+    monkeypatch.setenv('AMPLIFIER_HOME', str(legacy['shared']))
+    original = blocked_refresh()
+    native = sessions_dir(legacy['workspace']) / original['id'] / 'transcript.jsonl'
+    native.parent.mkdir(parents=True, mode=0o700)
+    incoming = [{'id': 'rewritten-native-input', 'nativeIndex': 1, 'role': 'user',
+                 'nativeInputId': 'retained-input', 'text': 'SECRET_NATIVE_MESSAGE'}]
+    native.write_text(json.dumps(incoming[0]) + '\n')
+    # Exercise the real integrity guard; this task must not make takeover work.
+    with pytest.raises(ValueError, match='saved conversation was rewritten'):
+        merge_web_history(original, incoming)
+    assert original == blocked_refresh()
+    before = {path: path.read_bytes() for path in (native, legacy['home'] / 'app.sqlite3')}
+    await prepare(legacy, delivery)
+    saved = setup._read(legacy['root'] / setup.RECORD)['adoption']['snapshot']['sessions'][0]
+    assert saved['configurationHoldSha256'] and saved['configurationPendingRevision'] == 47
+    await adoption.activate_existing(legacy['root'], startup=False)
+    assert legacy['state']['installs'] == 1
+    assert all(path.read_bytes() == raw for path, raw in before.items())
+    adoption.rollback_existing(legacy['root'])
+    assert all(path.read_bytes() == raw for path, raw in before.items())
+    with pytest.raises(ValueError, match='saved conversation was rewritten'):
+        merge_web_history(original, incoming)
+
+
+@pytest.mark.parametrize('approval_status', ['allow', 'deny', 'expired', 'revoked'])
+@pytest.mark.parametrize('handoff_phase', ['applied', 'reconciled', 'rejected'])
+async def test_blocked_cli_adoption_preserves_settled_receipts_and_file_access_intent(
+        legacy, delivery, blocked_refresh, approval_status, handoff_phase):
+    original = blocked_refresh(fileAccessPending=True,
+        approvals=[{'id': 'old-approval', 'status': approval_status, 'prompt': 'Retained request'}],
+        worktreeHandoffs=[{'id': 'old-handoff', 'phase': handoff_phase, 'source': '/old', 'target': '/new'}])
+    database = legacy['home'] / 'app.sqlite3'
+    before = database.read_bytes()
+    await prepare(legacy, delivery)
+    await adoption.activate_existing(legacy['root'], startup=False)
+    assert legacy['state']['installs'] == 1
+    with sqlite3.connect(database) as db:
+        assert json.loads(db.execute("select value from state_records where kind='session'").fetchone()[0]) == original
+    assert database.read_bytes() == before
+    adoption.rollback_existing(legacy['root'])
+    assert database.read_bytes() == before
+
+
+@pytest.fixture(params=['cancelled', 'blocked-error', 'idle-approval'])
+def retained_setup_fields(request):
+    """Settled operations and idle approval cards never became Setup work."""
+    if request.param == 'cancelled':
+        return {'status': 'stopped', 'configurationBusy': False, 'configurationPending': False,
+                'pendingConfiguration': {'phase': 'cancelled', 'stage': 'cancelled', 'effect': 'none',
+                                         'recoveryNoInput': {'generationId': 'original-generation'}}}
+    if request.param == 'blocked-error':
+        return {'status': 'stopped', 'configurationBusy': True, 'configurationPending': True,
+                'ownership': {'status': 'blocked'}, 'configurationOperationFence': 'retained-operation',
+                'pendingConfiguration': {'phase': 'error', 'operationId': 'retained-operation', 'effect': 'unknown'}}
+    return {'status': 'idle', 'approvals': [{'id': 'retained-approval', 'status': 'pending',
+                                           'prompt': 'Waiting for a future user decision'}]}
+
+
+async def test_setup_adoption_preserves_settled_or_idle_configuration(legacy, delivery, retained_setup_fields):
+    original = {**legacy['session'], **retained_setup_fields}
+    database = legacy['home'] / 'app.sqlite3'
+    with sqlite3.connect(database) as db:
+        db.execute("update state_records set value=? where kind='session'", (json.dumps(original),))
+    before = database.read_bytes()
+    await prepare(legacy, delivery)
+    await adoption.activate_existing(legacy['root'], startup=False)
+    assert legacy['state']['installs'] == 1
+    assert database.read_bytes() == before
+    adoption.rollback_existing(legacy['root'])
+    assert database.read_bytes() == before
+
+
+async def test_setup_repair_preserves_settled_or_idle_configuration(current, delivery, retained_setup_fields):
+    from amplifier_web import consumer_setup_operations as operations
+
+    _, home, state, before, _ = current
+    with sqlite3.connect(home / 'app.sqlite3') as db:
+        original = json.loads(db.execute("select value from state_records where kind='session'").fetchone()[0])
+        original.update(retained_setup_fields)
+        db.execute("update state_records set value=? where kind='session'", (json.dumps(original),))
+    before[home / 'app.sqlite3'] = (home / 'app.sqlite3').read_bytes()
+    prepared = await prepare_repair(current, delivery)
+    result = await operations.activate(prepared['operation'])
+    assert result['status'] == 'installed' and result['canStart']
+    assert state['stops'] == state['starts'] == 0
+    assert all(path.read_bytes() == raw for path, raw in before.items())
+
+
+async def test_setup_uninstall_preserves_settled_or_idle_configuration(installed, retained_setup_fields):
+    from amplifier_web import consumer_uninstall as removal
+
+    root, _, _ = installed
+    database = root / 'app/app.sqlite3'
+    original = {'id': 'retained-chat', 'workspace': str(root / 'workspace'), **retained_setup_fields}
+    with sqlite3.connect(database) as db:
+        db.execute('create table state_records(kind text,id text,value text,primary key(kind,id))')
+        db.execute('insert into state_records values(?,?,?)', ('session', original['id'], json.dumps(original)))
+        db.execute('insert into state_records values(?,?,?)', ('global', 'settings', '{"present": true, "value": {}}'))
+    before = database.read_bytes()
+    offered = removal.plan(root)
+    result = await removal.remove(root, offered['plan'])
+    assert result['status'] == 'removed' and result['softwareRemoved'] and not result['dataRemoved']
+    assert database.read_bytes() == before
+
+
+@pytest.mark.parametrize('changes', [
+    {'configurationBusy': True},
+    {'pendingConfiguration': {'phase': 'running'}},
+    {'pendingConfiguration': {'phase': 'unknown'}},
+    {'pendingConfiguration': {'phase': 'applying'}},
+    {'pendingConfiguration': {}},
+    {'configurationOperationFence': 'unsettled-operation'},
+    {'configurationRefresh': {'phase': 'applying'}},
+    {'status': 'working'},
+    {'status': 'idle', 'workers': [{'status': 'running'}]},
+    {'workers': [{'status': 'pausing'}]},
+    {'workers': [{'status': 'resuming'}]},
+    {'collaborationGeneration': {'terminal': False}},
+    {'approvals': [{'status': 'pending', 'prompt': 'SECRET_APPROVAL'}]},
+    {'approvals': [{'status': 'unknown'}]},
+    {'approvals': [{'status': 'future-status'}]},
+    {'approvals': [{}]},
+    {'approvals': [None]},
+    {'approvals': [{'status': []}]},
+    {'worktreeHandoffs': [{'phase': 'pending', 'path': '/SECRET_CHECKOUT'}]},
+    {'worktreeHandoffs': [{'phase': 'unknown'}]},
+    {'worktreeHandoffs': [{'phase': 'future-phase'}]},
+    {'worktreeHandoffs': [{}]},
+    {'worktreeHandoffs': [None]},
+    {'worktreeHandoffs': [{'phase': []}]},
+    {'ownership': {'status': 'available'}},
+    {'ownership': {'status': 'available'}, 'configurationPending': False,
+     'pendingConfiguration': {'phase': 'running'}},
+    {'ownership': {'status': 'available'}, 'configurationPending': False,
+     'pendingConfiguration': {'phase': 'unknown'}},
+    {'configurationPending': False, 'pendingConfiguration': {}},
+    {'configurationPending': False, 'pendingConfiguration': None},
+], ids=['busy', 'running-operation', 'unknown-operation', 'applying-operation',
+        'missing-operation-phase', 'operation-fence', 'applying-refresh',
+        'working-chat', 'active-child', 'pausing-child', 'resuming-child', 'nonterminal-generation',
+        'approval', 'unknown-approval', 'future-approval', 'missing-approval-status', 'null-approval',
+        'malformed-approval-status', 'handoff', 'unknown-handoff', 'future-handoff', 'missing-handoff-phase',
+        'null-handoff', 'malformed-handoff-phase',
+        'claimable-owner', 'running-without-freshness', 'unknown-without-freshness',
+        'empty-operation-without-freshness', 'null-operation-without-freshness'])
+async def test_blocked_cli_refresh_exception_never_bypasses_work_and_names_only_id_and_reason(
+        legacy, delivery, blocked_refresh, changes):
+    row = blocked_refresh(**changes)
+    before = (legacy['home'] / 'app.sqlite3').read_bytes()
+    with pytest.raises(ValueError, match='existing work|Existing configuration work') as refused:
+        await prepare(legacy, delivery)
+    text = str(refused.value)
+    assert row['id'] in text
+    assert 'Conversation' in text
+    if changes.get('configurationBusy'):
+        assert 'Configuration is busy' in text
+    if 'pendingConfiguration' in changes:
+        assert 'Configuration operation has not settled' in text
+    assert all(secret not in text for secret in
+               ('SECRET_CHAT_TITLE', 'SECRET_WEB_MESSAGE', 'SECRET_APPROVAL', '/SECRET_CHECKOUT', str(legacy['workspace'])))
+    assert (legacy['home'] / 'app.sqlite3').read_bytes() == before
+    assert not legacy['state']['installs'] and not (legacy['root'] / setup.RECORD).exists()
+
+
+async def test_blocked_cli_freshness_keeps_native_writer_exclusion(legacy, delivery, blocked_refresh):
+    from amplifier_foundation.session import SessionBusyError, SharedSessionStore
+    blocked_refresh()
+    await prepare(legacy, delivery)
+    store = SharedSessionStore(legacy['workspace'], legacy['session']['id'], root=legacy['ownership'])
+    writer = store.acquire(app='test-detached-CLI')
+    try:
+        with pytest.raises(SessionBusyError):
+            await adoption.activate_existing(legacy['root'], startup=False)
+    finally:
+        writer.release()
+    assert not legacy['state']['installs'] and not (legacy['home'] / setup.BINDING).exists()
+
+
+async def test_blocked_cli_freshness_still_rechecks_changed_intent(legacy, delivery, blocked_refresh):
+    blocked_refresh()
+    await prepare(legacy, delivery)
+    blocked_refresh(configurationPendingRevision=48, configurationRefresh={'phase': 'pending', 'revision': 48})
+    with pytest.raises(ValueError, match='Work, Stop or settings changed'):
+        await adoption.activate_existing(legacy['root'], startup=False)
+    assert not legacy['state']['installs']
 
 
 @pytest.mark.parametrize('changed', [False, True], ids=['preserve', 'changed-hold'])
