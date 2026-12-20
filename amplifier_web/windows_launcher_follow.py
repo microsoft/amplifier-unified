@@ -349,17 +349,16 @@ async def _finish(manager, follow, result, step=None):
             return False
         request = {**follow.request, 'status': 'closed', 'result': result, 'hold': None}
         refresh.write_json(manager.home, refresh.REQUEST, request)
-        if result in {'not-ready', 'withdrawn'}:
+        try:
+            from .windows_consumer_paths import from_home
+            root = from_home(manager.home)
+        except (OSError, ValueError):
+            root = None
+        if root is not None:
             try:
-                from .windows_consumer_paths import from_home
-                root = from_home(manager.home)
-            except (OSError, ValueError):
-                root = None
-            if root is not None:
-                try:
-                    await refresh._sweep_abandoned_staging(manager.home, root)
-                except Exception:
-                    pass
+                await refresh._sweep_abandoned_staging(manager.home, root)
+            except Exception:
+                pass
         await _release(manager)
     # Do not retain the refresh lock during publication or Scheduler calls.
     follow.request, follow.fence, follow.hold_pending = None, False, False

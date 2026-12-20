@@ -347,8 +347,15 @@ def stage_bundle(source, destination, *, expected_sha256, target, on_created=Non
         # Detect source changes during copying before giving a caller the stage.
         validate_bundle(destination, expected_sha256=expected_sha256, target=target)
     except BaseException:
-        if not handed_off:
+        if on_created is None:
             shutil.rmtree(_io_path(destination))
+        elif not handed_off:
+            # Only remove the empty directory we just created; never recursively
+            # delete if the callback failed after a directory substitution.
+            try:
+                os.rmdir(_io_path(destination))
+            except OSError:
+                pass
         raise
     return {"schema_version": 1, "status": "staged", "version": value["version"],
             "source": value["source"], "target": target, "manifest_sha256": expected_sha256,

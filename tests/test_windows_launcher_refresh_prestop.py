@@ -726,6 +726,91 @@ async def test_undo_disposes_unpromoted_staging_after_restarting_service(install
     assert order == ["start", "dispose"]
 
 
+@pytest.mark.asyncio
+async def test_on_created_callback_failure_preserves_substituted_directory_sentinel(installed, monkeypatch):
+    t = installed
+    real_write = refresh.write_json
+    sentinel = None
+
+    def substitute_and_fail(home, name, value):
+        nonlocal sentinel
+        if name == refresh.PREPARE:
+            staging = Path(value["staging"])
+            staging.rename(t.root / "moved-by-attacker")
+            staging.mkdir()
+            sentinel = staging / "sentinel.txt"
+            sentinel.write_text("must not be recursively deleted")
+            raise OSError("failed persisting PREPARE after substitution")
+        return real_write(home, name, value)
+
+    monkeypatch.setattr(refresh, "write_json", substitute_and_fail)
+    result = await refresh.refresh(t.service, t.home, process=t.process)
+    assert result["ok"] is False and result["state"] == "unchanged"
+    assert t.service.events == []
+    assert sentinel is not None and sentinel.read_text() == "must not be recursively deleted"
+    assert refresh.read_json(t.home, refresh.PREPARE) is None
+
+
+@pytest.mark.asyncio
+async def test_interruption_between_journal_retire_and_staging_disposal_recovers_via_public_recover(installed, monkeypatch):
+    t = installed
+    staging = t.root / "launcher-not-used"
+    staging.mkdir()
+    (staging / "payload-file.txt").write_text("data")
+    ident = refresh._directory_identity(staging, owned_root=t.root)
+    pointer = t.home / "updates/application-active.json"
+    import base64
+
+    journal = {
+        "schema": 1,
+        "registration": t.service.registration,
+        "request": None,
+        "prefix": str(t.service.launcher),
+        "previous": str(t.root / "launcher-1.0.0-12345678"),
+        "old": generations.bootstrap_identity(t.service.launcher),
+        "from": {"version": t.old[0], "revision": t.old[1]},
+        "to": {"version": t.new[0], "revision": t.new[1]},
+        "wasRunning": True,
+        "pointer": base64.b64encode(pointer.read_bytes()).decode("ascii"),
+        "root": str(t.root),
+        "consumer": {
+            name: base64.b64encode((t.root / name).read_bytes()).decode("ascii")
+            for name in refresh.RECEIPTS
+        },
+        "entries": {},
+        "unused": str(t.root / "launcher-not-used-2"),
+        "wheel": None,
+        "packaged": True,
+        "settlesAtBootstrap": True,
+        "replacementManifestSha256": "0" * 64,
+        "staging": str(staging),
+        "stagingIdentity": ident,
+    }
+    refresh.write_json(t.home, refresh.JOURNAL, journal)
+
+    class Interrupted(BaseException):
+        pass
+
+    async def abort_at_dispose(*args, **kwargs):
+        raise Interrupted("process killed right after _retire and before disposal")
+
+    real_dispose = refresh._dispose_staging
+    monkeypatch.setattr(refresh, "_dispose_staging", abort_at_dispose)
+    with pytest.raises(Interrupted):
+        await refresh._undo(t.service, t.home, journal, wait=1, earlier=True)
+
+    # Journal was retired, but PREPARE durably owns staging for public --recover.
+    assert refresh.unfinished(t.home) is None
+    assert refresh.read_json(t.home, refresh.PREPARE)["staging"] == str(staging)
+    assert staging.exists()
+
+    monkeypatch.setattr(refresh, "_dispose_staging", real_dispose)
+    rec = await refresh.refresh(t.service, t.home, recover=True)
+    assert rec["ok"] is True and t.service.events == []
+    assert not staging.exists()
+    assert refresh.read_json(t.home, refresh.PREPARE) is None
+
+
 def test_task_time_budget_matches_xml_execution_time_limit():
     from amplifier_web import windows_launcher_task as task
     assert task.TASK_EXECUTION_TIME_LIMIT == "PT1H"

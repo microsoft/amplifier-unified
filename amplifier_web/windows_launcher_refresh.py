@@ -192,7 +192,7 @@ async def _discard(folder):
     from .consumer_bundles import _io_path
     target = _io_path(folder)
     for _ in range(3):
-        shutil.rmtree(target, ignore_errors=True)
+        await asyncio.to_thread(shutil.rmtree, target, True)
         if not target.exists():
             return None
         await asyncio.sleep(1)
@@ -1318,6 +1318,26 @@ async def _undo(service, home, journal, wait, *, earlier=False):
             Path(journal["wheel"]).unlink(missing_ok=True)
         except OSError:
             pass
+    staging_raw = journal.get("staging")
+    staging_identity = journal.get("stagingIdentity")
+    has_staging = (
+        not journal.get("setup")
+        and isinstance(staging_raw, str)
+        and staging_identity is not None
+        and root is not None
+    )
+    if has_staging and Path(staging_raw).exists():
+        # Durably transfer staging ownership back to PREPARE before retiring JOURNAL
+        # so an interruption before post-restart disposal stays recoverable via --recover.
+        try:
+            write_json(home, PREPARE, {
+                "schema": 1,
+                "staging": staging_raw,
+                "manifestSha256": journal.get("replacementManifestSha256"),
+                "dirIdentity": staging_identity,
+            })
+        except (OSError, ValueError):
+            pass
     if not journal.get("setup"):
         _retire(home)
     # The previous state is confirmed on disk. Now the app's own running state.
@@ -1334,10 +1354,7 @@ async def _undo(service, home, journal, wait, *, earlier=False):
             running, ready = None, None
     # Dispose any unpromoted pre-stop staging directory AFTER restoring the running
     # app (or without stopping a healthy service when nothing changed).
-    staging_raw = journal.get("staging")
-    staging_identity = journal.get("stagingIdentity")
-    if (not journal.get("setup") and isinstance(staging_raw, str)
-            and staging_identity is not None and root is not None):
+    if has_staging:
         staging_leftover = await _dispose_staging(
             home, root, Path(staging_raw), dir_identity=staging_identity,
             manifest_sha256=journal.get("replacementManifestSha256"),
