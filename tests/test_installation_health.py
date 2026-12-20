@@ -1213,18 +1213,20 @@ def test_windows_status_surfaces_active_launcher_refresh_and_respects_newer_fail
     state["spec"].registration_id = "reg-1"
     now = _time.time()
     _write_refresh_state(state["home"], at=now)
-    # An older failure from before the refresh stopped the app is suppressed.
-    older_failure = {"source": "host", "at": now - 60, "errorType": "WindowsServiceError",
-                     "message": "Old failure."}
-    monkeypatch.setattr(windows_task_runtime, "last_failure", lambda spec: dict(older_failure))
-    result = asyncio.run(health._windows_status(state["home"],
-                         {"version": "0.145.14", "revision": None}, "stopped"))
-    assert result["ok"] is False and result["service"] == "stopped"
-    assert result["diagnostics"]["code"] == "task_not_running"
-    assert result["activeUpdate"] == {"kind": "launcher-refresh", "state": "stopped", "version": "0.145.15"}
-    assert result["message"] == "Updating Amplifier to v0.145.15..."
-    assert result["nextStep"] == "Wait a moment; Amplifier will restart automatically."
-    assert "lastFailure" not in result
+    # An older or equal-timestamp failure from before the refresh stopped the app is suppressed.
+    for delta in (-60, 0):
+        prior_failure = {"source": "host", "at": now + delta, "errorType": "WindowsServiceError",
+                         "message": "Old failure."}
+        monkeypatch.setattr(windows_task_runtime, "last_failure", lambda spec, f=prior_failure: dict(f))
+        result = asyncio.run(health._windows_status(state["home"],
+                             {"version": "0.145.14", "revision": None}, "stopped"))
+        assert result["ok"] is False and result["service"] == "stopped"
+        assert result["diagnostics"]["code"] == "task_not_running"
+        assert result["activeUpdate"] == {
+            "kind": "launcher-refresh", "state": "stopped", "at": now, "version": "0.145.15"}
+        assert result["message"] == "Updating Amplifier to v0.145.15..."
+        assert result["nextStep"] == "Wait a moment; Amplifier will restart automatically."
+        assert "lastFailure" not in result
 
     # A failure newer than record.at must never be hidden behind an active-update message.
     newer_failure = {"source": "host", "at": now + 10, "errorType": "WindowsServiceError",
@@ -1317,7 +1319,8 @@ def test_windows_status_handles_malformed_version_and_corrupt_refresh_files(
                          request_target={"version": "0.145.16"})
     result = asyncio.run(health._windows_status(state["home"],
                          {"version": "0.145.14", "revision": None}, "stopped"))
-    assert result["activeUpdate"] == {"kind": "launcher-refresh", "state": "stopped", "version": "0.145.16"}
+    assert result["activeUpdate"] == {
+        "kind": "launcher-refresh", "state": "stopped", "at": now, "version": "0.145.16"}
     assert result["message"] == "Updating Amplifier to v0.145.16..."
 
     # Invalid/oversized versions omit version instead of injecting untrusted text.
@@ -1326,7 +1329,7 @@ def test_windows_status_handles_malformed_version_and_corrupt_refresh_files(
                          request_target={"version": "0.145.15; rm -rf"})
     result = asyncio.run(health._windows_status(state["home"],
                          {"version": "0.145.14", "revision": None}, "stopped"))
-    assert result["activeUpdate"] == {"kind": "launcher-refresh", "state": "stopped"}
+    assert result["activeUpdate"] == {"kind": "launcher-refresh", "state": "stopped", "at": now}
     assert result["message"] == "Updating Amplifier..."
     assert "rm -rf" not in result["message"]
 
@@ -1391,11 +1394,16 @@ def test_windows_status_process_not_listening_surfaces_refresh_and_app_recovery(
     assert "activeUpdate" not in result
     assert result["message"] == "Windows background host is not ready."
 
-    # Active launcher refresh also surfaces while the restarted host is starting up.
-    _write_refresh_state(state["home"], at=_time.time())
+    # Active launcher refresh also surfaces while the restarted host is starting up,
+    # and takes precedence over an in-flight app-recovery record if both are present.
+    now = _time.time()
+    _write_refresh_state(state["home"], at=now)
+    monkeypatch.setattr(windows_app_recovery, "read", lambda spec: {
+        "status": "prepared", "promoted": {"version": "0.145.16"}, "identity": {"version": "0.145.15"}})
     result = asyncio.run(health._windows_status(state["home"],
                          {"version": "0.145.15", "revision": None}, "running"))
-    assert result["activeUpdate"] == {"kind": "launcher-refresh", "state": "stopped", "version": "0.145.15"}
+    assert result["activeUpdate"] == {
+        "kind": "launcher-refresh", "state": "stopped", "at": now, "version": "0.145.15"}
     assert result["message"] == "Updating Amplifier to v0.145.15..."
 
     # On the stopped path, stale app-recovery receipts are NOT reported as active updates.
@@ -1458,5 +1466,4 @@ def test_observe_installed_propagates_active_update_status(tmp_path, monkeypatch
     assert observed["ok"] is False and observed["service"]["ready"] is False
     assert observed["service"]["message"] == "Updating Amplifier to v0.145.15..."
     assert observed["service"]["health"]["activeUpdate"] == active
-
 

@@ -525,7 +525,7 @@ def _windows_active_launcher_refresh(home, spec):
         target = request.get("target")
         version = (_update_version(to.get("version") if isinstance(to, dict) else None)
                    or _update_version(target.get("version") if isinstance(target, dict) else None))
-        active = {"kind": "launcher-refresh", "state": "stopped"}
+        active = {"kind": "launcher-refresh", "state": "stopped", "at": at}
         if version is not None:
             active["version"] = version
         return active, at
@@ -592,10 +592,13 @@ async def _windows_status(home, expected, state, *, maintenance=False, command=N
         return result
 
     async def stopped(spec):
-        """The task is not running: add the saved reason, if no later start exists.
+        """The task is not running: report an active launcher refresh or the saved failure.
 
-        A task that runs without a listening host yet is a host that is starting.
-        An older failure is not its reason, so that case returns the plain result.
+        An active automatic launcher refresh (open request, matching `stopped`
+        record, fresh within 1 hour) takes precedence over an older-or-equal
+        failure record; a newer failure always wins. A task that runs without a
+        listening host yet is a host that is starting; an older failure is not
+        shown there.
         """
         from .windows_task_runtime import last_failure
         failure = await asyncio.to_thread(last_failure, spec) if spec else None
