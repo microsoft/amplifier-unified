@@ -11,13 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from amplifier_web import (
-    browser_detail,
-    effective_index,
-    execution,
-    execution_working_set,
-    resource_roots,
-)
+from amplifier_web import browser_detail, effective_index, execution, execution_working_set, resource_roots
 from amplifier_web import history_directory_query as query
 from amplifier_web.history_directory import HistoryDirectory
 from amplifier_web.native_catalog import NativeCatalog
@@ -189,6 +183,44 @@ def test_delegated_agent_chat_promotes_keeps_ownership_revision_protection_and_u
     asyncio.run(scenario())
 
 
+def test_running_saved_worker_settles_to_interrupted_on_host_restart(tmp_path: Path):
+    """A delegated worker that was phase='running' when the host stopped must settle to
+    'interrupted' with an endedAt timestamp on restart (both node and retired receipt),
+    even when no LLM call was running.
+    """
+
+    async def scenario():
+        app = AppService(data_dir=tmp_path / "app", workspace=tmp_path)
+        try:
+            await app.dispatch("session.create", {"title": "Restart mid-worker"})
+            row = app._session(hydrate=False)
+            sid = row["id"]
+            row["status"] = "working"
+            execution.ensure_turn(row, "turn-1")
+            for i in range(130):
+                execution.ingest(row, _llm_event(sid, i))
+            execution.ingest(row, _worker_event(sid, "worker-inflight", phase="running", child_session_id="child-inflight"))
+            app._publish_changes(sessions={sid})
+            assert not dict.__contains__(row, "execution")
+            ref = dict.get(row, "_coldFields", {}).get("execution", {})
+            assert ref.get("pendingObservation") is True
+        finally:
+            await app.close()
+
+        reloaded = AppService(data_dir=tmp_path / "app", workspace=tmp_path)
+        try:
+            reloaded_row = reloaded._session(sid, hydrate=False)
+            snap = execution_working_set.snapshot(reloaded_row)
+            wnode = next(n for n in snap["nodes"] if n["id"] == "worker-inflight")
+            wreceipt = next(r for r in snap["retiredUsageNodes"] if r["id"] == "worker-inflight")
+            assert wnode["phase"] == "interrupted" and wnode.get("endedAt")
+            assert wreceipt["phase"] == "interrupted" and wreceipt.get("endedAt")
+        finally:
+            await reloaded.close()
+
+    asyncio.run(scenario())
+
+
 def test_omitted_llm_without_producer_still_refuses_promotion(tmp_path: Path):
     """LLM placements without producerId remain dropped by _observed_work() and refuse promotion."""
 
@@ -289,7 +321,7 @@ def test_resource_roots_carry_forward_cache_and_exact_restore_parity(monkeypatch
     )
     assert resource_roots.references(override_snap) == set()
 
-    # Unknown record kind must fail closed and NEVER poison the store cache.
+    # Unknown record kind must fail closed in BOTH orderings (cold AND after warm store cache).
     poison_text = '{"$resource":"live-store-ref"}'
     poison_snap = resource_roots.Snapshot(
         base=empty_base,
@@ -304,6 +336,31 @@ def test_resource_roots_carry_forward_cache_and_exact_restore_parity(monkeypatch
         stores=(("client_views", (("v1", poison_text),)),),
     )
     assert resource_roots.references(clean_store_snap) == {"live-store-ref"}
+    # Reverse order: after warming store cache with poison_text, invalid record still raises!
+    with pytest.raises(ValueError):
+        resource_roots.references(poison_snap)
+
+    # Empty pass unconditionally clears the carry-forward cache (zero stale retention).
+    assert len(resource_roots._PREV_CACHE) > 0
+    assert resource_roots.references(resource_roots.Snapshot(base=empty_base, records=(), stores=())) == set()
+    assert resource_roots._PREV_CACHE == {}
+
+    # Combined complete-state container traversal limit is enforced on both cold and warm passes.
+    monkeypatch.setattr(resource_roots, "_TRAVERSAL_LIMIT", 20)
+    half_rec = json.dumps({"present": True, "value": [[], [], [], [], [], [], [], [], [], {"$resource": "r1"}]})
+    over_limit_snap = resource_roots.Snapshot(
+        base=empty_base,
+        records=(("global", "g1", half_rec), ("global", "g2", half_rec)),
+        stores=(),
+    )
+    with pytest.raises(ValueError, match="traversal limit"):
+        resource_roots.references(over_limit_snap)
+    # Warm the single-record entry first (under limit), then re-test combined over-limit on warm cache!
+    single_snap = resource_roots.Snapshot(base=empty_base, records=(("global", "g1", half_rec),), stores=())
+    assert resource_roots.references(single_snap) == {"r1"}
+    with pytest.raises(ValueError, match="traversal limit"):
+        resource_roots.references(over_limit_snap)
+    monkeypatch.setattr(resource_roots, "_TRAVERSAL_LIMIT", 1_000_000)
 
     # Unhashable base session ID must fail closed just like state_records.restore().
     unhashable_base = resource_roots.Snapshot(

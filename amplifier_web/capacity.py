@@ -283,6 +283,11 @@ def restore_observation(session):
         if row.get('kind') == 'llm' and row.get('producerId') and row.get('phase') in LIVE:
             row['phase'] = 'outcome_unknown'
             changed = True
+        elif row.get('kind') == 'worker' and row.get('phase') in LIVE:
+            row['phase'] = 'interrupted'
+            if not row.get('endedAt'):
+                row['endedAt'] = time.time()
+            changed = True
     if changed:
         refresh_session_usage(session)
 

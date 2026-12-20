@@ -227,14 +227,14 @@ def ensure_fresh(directory) -> bool:
     if prev_fence == fence:
         return True
     prev_shadows = getattr(directory, '_effective_shadow_keys', None)
+    snapshot_tx = in_tx and bool(getattr(directory, '_allow_snapshot_temp', False))
     # Only reuse the N:* native partition on read-only snapshot connections inside
     # a pinned transaction (`ShellQueryModel`): same-connection writes to
     # `history_native` are impossible there and shadow + local reads share the
     # exact same snapshot transaction. Read-write connections keep full rebuilds
     # so same-connection native writes always invalidate via `db.total_changes`.
     can_refresh_local = (
-        in_tx
-        and bool(getattr(directory, '_allow_snapshot_temp', False))
+        snapshot_tx
         and prev_fence is not None
         and prev_fence[1:] == fence[1:]
         and prev_shadows is not None
@@ -244,10 +244,14 @@ def ensure_fresh(directory) -> bool:
     try:
         if in_tx:
             db.execute('SAVEPOINT effective_root_refresh')
-            new_shadows = _sync_effective_rows(directory, prev_shadows if can_refresh_local else None)
+            new_shadows = _sync_effective_rows(
+                directory,
+                prev_shadows if can_refresh_local else None,
+                track_shadows=snapshot_tx,
+            )
             db.execute('RELEASE SAVEPOINT effective_root_refresh')
         else:
-            new_shadows = _sync_effective_rows(directory, prev_shadows if can_refresh_local else None)
+            new_shadows = _sync_effective_rows(directory, None, track_shadows=False)
             db.commit()  # TEMP-only commit: 0 WAL/disk I/O, leaves db.in_transaction == False!
     except sqlite3.OperationalError:
         if not _recover_temp_failure(
@@ -451,10 +455,15 @@ def _insert_local_rows(directory) -> None:
         )
 
 
-def _sync_effective_rows(directory, prev_shadows: frozenset[tuple[str, str]] | None) -> frozenset[tuple[str, str]]:
+def _sync_effective_rows(
+    directory,
+    prev_shadows: frozenset[tuple[str, str]] | None,
+    *,
+    track_shadows: bool = True,
+) -> frozenset[tuple[str, str]] | None:
     db = directory.db
     native_path = directory._native_path
-    cur_shadows = _read_shadow_keys(db) if native_path else frozenset()
+    cur_shadows = (_read_shadow_keys(db) if native_path else frozenset()) if track_shadows else None
     if prev_shadows is not None and cur_shadows == prev_shadows:
         # Native catalog, locations, and shadowed native keys are unchanged.
         # Refresh only the small L:* local partition via PK range delete instead

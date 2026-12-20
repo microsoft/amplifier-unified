@@ -657,11 +657,12 @@ def test_active_retired_receipt_without_node_still_releases_finished_steps_after
             execution.ensure_turn(row, "turn-1")
             for i in range(130):
                 execution.ingest(row, _llm_event(sid, i))
-            # Persist a running worker retired receipt with no matching saved node.
+            # Persist an active retired receipt with no matching saved node (no producerId
+            # so restore_observation leaves it active across restart, exercising _staged_retired).
             row["execution"].setdefault("retiredUsageNodes", []).append(
                 {
-                    "id": "worker-idle-1",
-                    "kind": "worker",
+                    "id": "retired-active-1",
+                    "kind": "llm",
                     "phase": "running",
                     "sessionId": sid,
                     "rootSessionId": sid,
@@ -686,7 +687,7 @@ def test_active_retired_receipt_without_node_still_releases_finished_steps_after
             assert owner.current["nodes"] == [], (
                 f"completed steps leaked in WorkingExecution RAM: {len(owner.current['nodes'])}"
             )
-            assert any(r["id"] == "worker-idle-1" for r in owner.current["retiredUsageNodes"])
+            assert any(r["id"] == "retired-active-1" for r in owner.current["retiredUsageNodes"])
         finally:
             await reloaded.close()
 

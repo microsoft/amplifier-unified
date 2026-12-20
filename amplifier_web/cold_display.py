@@ -594,7 +594,10 @@ def pending_execution_nodes(rows):
     from .execution import pending_voice_node
     observation = voice = False
     for row in rows:
-        observation |= bool(row.get('kind') == 'llm' and row.get('producerId') and row.get('phase') in LIVE)
+        observation |= bool(
+            row.get('phase') in LIVE
+            and (row.get('kind') == 'worker' or (row.get('kind') == 'llm' and row.get('producerId')))
+        )
         voice |= bool(pending_voice_node(row))
         if observation and voice:
             break
