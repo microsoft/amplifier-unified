@@ -158,7 +158,7 @@ dev = [
     # Same real QuickJS dispatcher used by the maintained native-check workflow.
     "amplifier-module-tool-exec @ git+https://github.com/microsoft/amplifier-module-tool-exec@1a0400af942f4c0c7864b04697678a7375eee592",
     # Ordinary-root switch fixtures retain the real local capture hook offline.
-    "amplifier-module-hook-context-intelligence @ git+https://github.com/microsoft/amplifier-bundle-context-intelligence@e46c09fa262136f96e648a4aa905ad3afd62b7ac#subdirectory=modules/hook-context-intelligence",
+    "amplifier-module-hook-context-intelligence @ git+https://github.com/microsoft/amplifier-bundle-context-intelligence@4cfa5a8da9960fce87ddc368a5abb1ec1aab90e9#subdirectory=modules/hook-context-intelligence",
     # Published session image staging, including qualified static GIF/WebP.
     "amplifier-module-tool-filesystem @ git+https://github.com/microsoft/amplifier-module-tool-filesystem@0445ed4241bff95fa9c57dedfea34316cc050a0f",
     # File-policy checks must execute the real patch engines, not skip at import.
