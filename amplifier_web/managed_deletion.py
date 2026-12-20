@@ -26,6 +26,8 @@ from .managed_chats import is_managed, metadata
 from .session_files import amplifier_home, project_slug, validate_id
 
 ACTIVE = {'working', 'running', 'starting', 'ready', 'queued', 'pending', 'stopping', 'cancel_requested'}
+VOICE_INACTIVE = {None, 'disconnected', 'idle', 'ended', 'error', 'failed'}
+VOICE_CALL_INACTIVE = VOICE_INACTIVE - {None}
 BUSY = 'Finish or stop this chat\u2019s active work and pending interactions before deleting it.'
 UNOWNED = 'The saved chat ownership could not be verified. Its files were preserved.'
 LOG = logging.getLogger(__name__)
@@ -411,6 +413,38 @@ def _verify_workspace_resources_ledger(home, ids):
         raise ValueError('Workspace resource ledger could not be verified. Existing files were preserved.') from None
 
 
+def _voice_active(app, ids):
+    voice = app.state.get('voice') or {}
+    manager = getattr(app, 'voice_service', None)
+    call = getattr(manager, 'call', None)
+    if (
+        call is not None
+        and getattr(call, 'session_id', None) in ids
+        and (not getattr(call, 'closed', False) or (getattr(call, 'closing', False) and not getattr(call, 'close_result', None)))
+    ):
+        return True
+    if _owned(voice, ids) and voice.get('status') not in VOICE_INACTIVE:
+        return True
+    return any(
+        _owned(item, ids) and item.get('status') not in VOICE_CALL_INACTIVE
+        for item in voice.get('calls', [])
+    )
+
+
+def _scrub_voice(voice, ids):
+    if not isinstance(voice, dict):
+        return voice
+    calls = [item for item in voice.get('calls', []) if not _owned(item, ids)] if 'calls' in voice else None
+    if _owned(voice, ids):
+        result = {'status': 'disconnected'}
+        if calls:
+            result['calls'] = calls
+        return result
+    if calls is not None and len(calls) != len(voice.get('calls', [])):
+        return {**voice, 'calls': calls}
+    return voice
+
+
 def _idle(app, sessions, ids, *, ignore_deleting=False):
     from .execution_suspension import read, retained
     publishing = getattr(app, 'publishing', None)
@@ -454,7 +488,7 @@ def _idle(app, sessions, ids, *, ignore_deleting=False):
             item = json.loads(encoded)
             if _owned(item, ids) and item.get('status', item.get('phase')) in ACTIVE:
                 raise ValueError(BUSY)
-    if (_owned(app.state.get('voice'), ids) and app.state['voice'].get('status') not in {'disconnected', 'error'}) or any(_owned(item, ids) for item in app.state.get('voice', {}).get('calls', [])):
+    if _voice_active(app, ids):
         raise ValueError(BUSY)
     if _verify_workspace_resources_ledger(app.data_dir, ids):
         raise ValueError('Stop or remove this chat\u2019s active test environment before deleting it.')
@@ -651,6 +685,8 @@ def _retained_view(state, plan):
     for key in ('canvasViews', 'canvasTabs'):
         if key in state:
             retained[key] = _prune(state[key], ids, artifacts)
+    if 'voice' in state:
+        retained['voice'] = _scrub_voice(state['voice'], ids)
     return retained
 
 
@@ -667,6 +703,8 @@ def scrub_state(state, plan):
         if key in state:
             state[key] = _prune(state[key], ids, artifacts)
     state['events'] = [row for row in state.get('events', []) if not _mentions(row, ids)]
+    if 'voice' in state:
+        state['voice'] = _scrub_voice(state['voice'], ids)
     for key, value in _scrub_local(state, ids, artifacts).items():
         if key in ('selectedSessionId', 'selectedWorkspaceId', 'view', 'canvas', 'canvasTabs', 'canvasViews'):
             state[key] = value

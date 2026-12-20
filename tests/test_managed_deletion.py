@@ -1293,3 +1293,70 @@ async def test_delete_fails_closed_when_workspace_resources_ledger_unreadable_or
     md.recover(app.data_dir, app.db, app.state)
     assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (sid,)).fetchone()[0] == 'done'
     assert not owned_res.exists() and not staged_owned.exists()
+
+
+@pytest.mark.parametrize('voice_status', ['ended', 'disconnected', 'idle', 'error', 'failed', None])
+async def test_inactive_voice_state_allows_delete_and_scrubs_dangling_voice_reference(app, voice_status):
+    row = await create(app)
+    sid = row['id']
+    app.state['voice'] = {'status': voice_status, 'sessionId': sid, 'calls': []}
+    app.voice_service = SimpleNamespace(call=SimpleNamespace(session_id=sid, closed=True, closing=False, close_result={'ok': True}))
+
+    result = await command(app, 'web', 'session.delete', {'id': sid})
+    assert result['result']['deleted'] is True
+    assert app.state['voice'] == {'status': 'disconnected'}
+
+
+@pytest.mark.parametrize('voice_status', ['starting', 'connecting', 'connected', 'reconnecting'])
+async def test_active_voice_status_refuses_delete(app, voice_status):
+    row = await create(app)
+    sid = row['id']
+    app.state['voice'] = {'status': voice_status, 'sessionId': sid, 'calls': []}
+
+    with pytest.raises(AppError, match='active work'):
+        await preview(app, sid)
+    with pytest.raises(AppError, match='active work'):
+        await command(app, 'web', 'session.delete', {'id': sid})
+
+
+@pytest.mark.parametrize('call_attrs', [
+    {'closed': False, 'closing': False, 'close_result': None},
+    {'closed': True, 'closing': True, 'close_result': None},
+])
+async def test_live_voice_call_refuses_delete_even_if_state_status_ended(app, call_attrs):
+    row = await create(app)
+    sid = row['id']
+    app.state['voice'] = {'status': 'ended', 'sessionId': sid, 'calls': []}
+    app.voice_service = SimpleNamespace(call=SimpleNamespace(session_id=sid, **call_attrs))
+
+    with pytest.raises(AppError, match='active work'):
+        await preview(app, sid)
+    with pytest.raises(AppError, match='active work'):
+        await command(app, 'web', 'session.delete', {'id': sid})
+
+
+async def test_voice_calls_list_blocks_active_and_prunes_inactive_entries(app):
+    row = await create(app)
+    other = await create(app)
+    sid, other_sid = row['id'], other['id']
+
+    # Statusless or active call entry for the deleted session refuses fail-closed.
+    for entry in ({'sessionId': sid}, {'sessionId': sid, 'status': 'connected'}):
+        app.state['voice'] = {'status': 'disconnected', 'calls': [entry, {'sessionId': other_sid, 'status': 'connected'}]}
+        with pytest.raises(AppError, match='active work'):
+            await command(app, 'web', 'session.delete', {'id': sid})
+
+    # Ended call entry for the deleted session allows deletion and preserves unrelated calls.
+    app.state['voice'] = {
+        'status': 'disconnected',
+        'calls': [
+            {'sessionId': sid, 'status': 'ended'},
+            {'sessionId': other_sid, 'status': 'connected'},
+        ],
+    }
+    result = await command(app, 'web', 'session.delete', {'id': sid})
+    assert result['result']['deleted'] is True
+    assert app.state['voice'] == {
+        'status': 'disconnected',
+        'calls': [{'sessionId': other_sid, 'status': 'connected'}],
+    }
