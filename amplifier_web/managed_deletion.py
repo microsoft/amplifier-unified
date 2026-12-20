@@ -419,30 +419,52 @@ def _voice_active(app, ids):
     call = getattr(manager, 'call', None)
     if (
         call is not None
-        and getattr(call, 'session_id', None) in ids
-        and (not getattr(call, 'closed', False) or (getattr(call, 'closing', False) and not getattr(call, 'close_result', None)))
+        and call.session_id in ids
+        and (not call.closed or (getattr(call, 'closing', False) and not getattr(call, 'close_result', None)))
     ):
         return True
     if _owned(voice, ids) and voice.get('status') not in VOICE_INACTIVE:
         return True
     return any(
         _owned(item, ids) and item.get('status') not in VOICE_CALL_INACTIVE
-        for item in voice.get('calls', [])
+        for item in (voice.get('calls') or [])
     )
+
+
+def _command_session_ids(command):
+    if not isinstance(command, dict):
+        return set()
+    args = command.get('args')
+    sources = (command, args) if isinstance(args, dict) else (command,)
+    return {
+        value for source in sources
+        for key in ('sessionId', 'rootSessionId', 'parentSessionId')
+        for value in (source.get(key),) if isinstance(value, str) and value
+    }
 
 
 def _scrub_voice(voice, ids):
     if not isinstance(voice, dict):
         return voice
-    calls = [item for item in voice.get('calls', []) if not _owned(item, ids)] if 'calls' in voice else None
+    raw_calls = voice.get('calls')
+    calls = [item for item in raw_calls if not _owned(item, ids)] if isinstance(raw_calls, list) else None
+    command = voice.get('command')
+    command_ids = _command_session_ids(command)
+    command_owned = bool(command_ids & ids)
     if _owned(voice, ids):
         result = {'status': 'disconnected'}
         if calls:
             result['calls'] = calls
+        if command_ids and not command_owned:
+            result['command'] = command
         return result
-    if calls is not None and len(calls) != len(voice.get('calls', [])):
-        return {**voice, 'calls': calls}
-    return voice
+    updated = None
+    if calls is not None and len(calls) != len(raw_calls):
+        updated = {**voice, 'calls': calls}
+    if command_owned:
+        updated = dict(voice if updated is None else updated)
+        updated.pop('command', None)
+    return voice if updated is None else updated
 
 
 def _idle(app, sessions, ids, *, ignore_deleting=False):
