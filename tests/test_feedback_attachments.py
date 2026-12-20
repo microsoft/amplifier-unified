@@ -187,6 +187,49 @@ async def test_lost_upload_response_keeps_unknown_receipt_and_never_replays(tmp_
         await app.close()
 
 
+@pytest.mark.parametrize("refusal", ["first-blob", "second-blob", "issue"])
+async def test_auth_refusal_only_claims_nothing_sent_before_any_attachment_write(tmp_path, github, refusal):
+    api, issue, _ = github
+    original_api = api.side_effect
+    blobs = 0
+
+    async def authenticated(endpoint, payload):
+        nonlocal blobs
+        if endpoint.endswith("/git/blobs"):
+            blobs += 1
+            if refusal == "first-blob" or refusal == "second-blob" and blobs == 2:
+                raise feedback.GitHubAuthenticationError(
+                    "Direct submission needs GitHub sign-in on this computer. Nothing was sent.")
+        return await original_api(endpoint, payload)
+
+    api.side_effect = authenticated
+    if refusal == "issue":
+        issue.side_effect = feedback.GitHubAuthenticationError(
+            "Direct submission needs GitHub sign-in on this computer. Nothing was sent.")
+    app = AppService(tmp_path, workspace=tmp_path)
+    try:
+        first, _ = await stage(app)
+        second, _ = await stage(app, identity="stage-request-2")
+        args = submission(attachmentIds=[first["id"], second["id"]])
+        await app.dispatch("feedback.submit", args)
+        await settle(app)
+        receipt = app.state["feedback"]["requests"][0]
+        failed = refusal == "first-blob"
+        assert receipt["status"] == ("failed" if failed else "unknown")
+        assert ("Nothing was sent." in receipt["message"]) is failed
+        assert receipt["browserHandoff"]["canSubmit"] is failed
+        if not failed:
+            assert receipt["message"] == feedback.UNKNOWN_FILES
+            assert receipt["browserHandoff"]["url"] == feedback.ISSUES_URL
+        count = api.await_count
+        await app.dispatch("feedback.submit", args)
+        await settle(app)
+        assert api.await_count == count
+        assert issue.await_count == (1 if refusal == "issue" else 0)
+    finally:
+        await app.close()
+
+
 async def test_public_destination_refused_before_upload(tmp_path, github):
     api, issue, _ = github
     api.side_effect = None

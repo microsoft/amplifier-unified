@@ -80,7 +80,7 @@ def build_browser_issue_url(title, body, *, labels=(), repo=REPOSITORY, requires
 
 
 async def github_readiness():
-    """Lazy, bounded CLI sign-in observation. Never retain auth output or tokens."""
+    """Advisory, bounded CLI sign-in observation. Never retain auth output or tokens."""
     child = None
     reason = "gh-error"
     deadline = asyncio.get_running_loop().time() + READINESS_TIMEOUT
@@ -90,8 +90,9 @@ async def github_readiness():
         executable = await asyncio.to_thread(shutil.which, "gh")
         if not executable:
             return "gh-missing"
-        # Unlike auth status, auth token is local and works on older gh releases.
-        # DEVNULL ensures the credential is never read into the host.
+        # auth token is local, but absent before gh 2.17 and ignores environment
+        # tokens before 2.22. A nonzero result cannot rule out a usable gh api.
+        # This probe is advisory; DEVNULL keeps credentials out of the host.
         child = await asyncio.create_subprocess_exec(
             executable, "auth", "token", "--hostname", "github.com",
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
@@ -123,7 +124,7 @@ async def github_readiness():
     messages = {
         "ready": "Direct GitHub submission is available. Repository access is checked when sending.",
         "gh-missing": "Direct submission is unavailable on this computer. Use GitHub in your browser, or copy or save the report.",
-        "gh-unauthenticated": "Direct submission needs GitHub sign-in on this computer. You can use your browser's GitHub sign-in instead.",
+        "gh-unauthenticated": "Direct submission could not confirm GitHub sign-in on this computer. You can still try sending or use your browser's GitHub sign-in instead.",
         "gh-error": "Direct submission could not be checked. You can still try sending, use GitHub in your browser, or copy or save the report.",
     }
     return {"available": reason == "ready", "reason": reason, "message": messages[reason],
@@ -133,6 +134,10 @@ async def github_readiness():
 
 class ExcerptConsentError(ValueError):
     """A safe, actionable consent error with no user text or file paths."""
+
+
+class GitHubAuthenticationError(RuntimeError):
+    """The CLI refused this request before sending it to GitHub."""
 
 
 def definitions(schema, string):
@@ -220,6 +225,10 @@ async def github_api(endpoint, payload, *, method=None):
             child.kill()
         await child.wait()
         raise
+    if child.returncode == 4:
+        # gh api uses exit 4 for a pre-request sign-in refusal, including on
+        # releases that cannot answer the advisory auth token probe.
+        raise GitHubAuthenticationError("Direct submission needs GitHub sign-in on this computer. Nothing was sent.")
     if child.returncode:
         # Do not publish CLI stderr, credentials, paths, or a false failure claim
         # after a request may already have reached GitHub.
@@ -546,6 +555,7 @@ class Feedback:
                 receipt['browserHandoff'] = build_browser_issue_url("", "", requires_clipboard_paste=True)
                 receipt['browserHandoff']['canSubmit'] = fields['status'] == 'failed'
                 if fields['status'] == 'unknown':
+                    receipt['browserHandoff']['url'] = ISSUES_URL
                     receipt['browserHandoff']['disclosure'] = UNKNOWN + ' ' + BROWSER_DISCLOSURE
             self.service.db.execute("UPDATE feedback_requests SET receipt=? WHERE id=?", (json.dumps(receipt), identity))
             self.refresh(identity)
@@ -571,7 +581,7 @@ class Feedback:
         except Exception:  # noqa: BLE001 -- settle the receipt for any pre-write probe failure.
             await self.update(identity, status="failed", message="The sign-in check failed. Nothing was sent. Your report was kept.")
             return
-        if readiness['reason'] in {'gh-missing', 'gh-unauthenticated'}:
+        if readiness['reason'] == 'gh-missing':
             await self.update(identity, status="failed", readiness=readiness,
                               message=readiness['message'] + " Nothing was sent. Your report was kept.")
             return
@@ -590,6 +600,7 @@ class Feedback:
         body += "\n\n<!-- amplifier-feedback:" + identity + " -->"
         authority = args.get('_authority')
         attempted = False
+        wrote = False
 
         def admit_write():
             nonlocal attempted
@@ -598,9 +609,13 @@ class Feedback:
             attempted = True
 
         async def guarded_api(endpoint, payload):
+            nonlocal wrote
             if payload is not None:
                 admit_write()
-            return await github_api(endpoint, payload)
+            result = await github_api(endpoint, payload)
+            if payload is not None:
+                wrote = True
+            return result
 
         try:
             destination = None
@@ -620,13 +635,18 @@ class Feedback:
             if files:
                 await self.update(identity, message="Uploading the selected attachments…")
                 uploaded = await feedback_attachments.upload(REPOSITORY, identity, files,
-                    guarded_api if authority else github_api, prepared_destination=destination)
+                    guarded_api, prepared_destination=destination)
                 await self.update(identity, attachments=uploaded, message="Creating the issue with your attachment links…")
                 body += feedback_attachments.markdown(uploaded)
             admit_write()
             url = await create_issue(args["title"], body)
         except feedback_attachments.BeforeUploadError as exc:
             await self.update(identity, status="failed", message=str(exc))
+        except GitHubAuthenticationError as exc:
+            # This request was not sent, but earlier attachment writes may have
+            # completed. Never describe those files as definitively unsent.
+            await self.update(identity, status="unknown" if wrote else "failed",
+                              message=UNKNOWN_FILES if wrote else str(exc))
         except asyncio.CancelledError:
             await self.update(identity, status="failed" if authority and not attempted else "unknown",
                               message="Delivery stopped before any write. Nothing was sent." if authority and not attempted else UNKNOWN_FILES if files else UNKNOWN)
