@@ -18,12 +18,19 @@ from scripts import package_consumer_ubuntu as ubuntu
 from tests.test_online_installer_script import fixture_bootstrap
 
 
-@pytest.mark.parametrize('change', ['original', 'new', 'missing', 'extra', 'duplicate'])
+@pytest.mark.parametrize('change', [
+    'original', 'diagnostics-only', 'new', 'windows-without-diagnostics', 'missing', 'extra', 'duplicate',
+])
 def test_bootstrap_accepts_only_complete_original_or_current_inventory(tmp_path, change):
     archive, _ = fixture_bootstrap(tmp_path)
     with zipfile.ZipFile(archive) as package:
         entries = {name: package.read(name) for name in package.namelist()}
     if change == 'original':
+        entries.pop('amplifier_web/update_diagnostics.py')
+        entries.pop('amplifier_web/windows_files.py')
+    elif change == 'diagnostics-only':
+        entries.pop('amplifier_web/windows_files.py')
+    elif change == 'windows-without-diagnostics':
         entries.pop('amplifier_web/update_diagnostics.py')
     elif change == 'missing':
         entries.pop('amplifier_web/consumer_bundles.py')
@@ -36,9 +43,9 @@ def test_bootstrap_accepts_only_complete_original_or_current_inventory(tmp_path,
         if change == 'duplicate':
             with pytest.warns(UserWarning, match='Duplicate name'):
                 package.writestr('bootstrap.json', entries['bootstrap.json'])
-    if change in {'original', 'new'}:
+    if change in {'original', 'diagnostics-only', 'new'}:
         assert shared.bootstrap(selected, shared.digest(selected))['version'] == '1.2.3'
-        # Retained original composition is still supported without rebuilding it.
+        # Retained historical compositions are still supported without rebuilding.
         result = inno.compose(archive=selected, archive_sha256=shared.digest(selected),
                               target='windows-x86_64', output=tmp_path / 'inno')
         assert result['bootstrapSha256'] == shared.digest(selected)
@@ -60,6 +67,105 @@ def test_real_bootstrap_reports_failure_with_only_stdlib_available(tmp_path):
     assert value['failurePhase'] == 'validate' and value['errorType'] == 'ValueError'
     assert result.stderr.startswith('AmplifierSetupFailure|validate|ValueError|-|amplifier_web.consumer_online:')
     assert result.stderr.count('\n') == 1
+
+
+def test_real_bootstrap_pyz_is_self_contained_for_all_modules_and_windows_staging(tmp_path):
+    archive = tmp_path / 'real.pyz'
+    shared.build(archive, version='1.2.3', source='a' * 40)
+    stage_target = tmp_path / 'staged-dir'
+    probe = (
+        "import importlib, json, sys\n"
+        "from pathlib import Path\n"
+        "from types import SimpleNamespace\n"
+        "archive = Path(sys.argv[1]).resolve()\n"
+        "stage_target = Path(sys.argv[2])\n"
+        "modules = sys.argv[3:]\n"
+        "sys.path.insert(0, str(archive))\n"
+        "loaded = {}\n"
+        "for name in modules:\n"
+        "    mod = importlib.import_module(f'amplifier_web.{name}')\n"
+        "    mod_path = Path(mod.__file__).resolve()\n"
+        "    assert mod_path.is_relative_to(archive), (name, mod.__file__, str(archive))\n"
+        "    loaded[name] = str(mod_path)\n"
+        "bundles = importlib.import_module('amplifier_web.consumer_bundles')\n"
+        "if sys.platform != 'win32':\n"
+        "    bundles.sys = SimpleNamespace(platform='win32')\n"
+        "bundles._create_stage_dir(stage_target)\n"
+        "assert stage_target.is_dir(), f'Expected stage dir: {stage_target}'\n"
+        "win_files = sys.modules['amplifier_web.windows_files']\n"
+        "assert Path(win_files.__file__).resolve().is_relative_to(archive)\n"
+        "print(json.dumps({'modules': sorted(loaded), 'staged': stage_target.is_dir()}))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, '-I', '-S', '-B', '-c', probe, str(archive), str(stage_target), *shared.MODULES],
+        cwd=tmp_path, capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload == {'modules': sorted(shared.MODULES), 'staged': True}
+
+
+def test_bootstrap_modules_import_closure_is_self_contained():
+    import ast
+    # Lazy sibling imports inside non-bootstrap code paths that bootstrap.pyz never calls:
+    # - consumer_composition.compose_runtime -> consumer_runtime
+    # - update_diagnostics.{sanitized_application_extras,probe_failure,UpdateDiagnostics}
+    #   -> app_updates, reset, update_health, updates, update_command_details
+    # - windows_files.PinnedDirectory.open_payload -> windows_read_files
+    non_bootstrap_lazy_siblings = {
+        'consumer_runtime', 'app_updates', 'reset', 'update_health',
+        'updates', 'update_command_details', 'windows_read_files',
+    }
+    allowed_siblings = set(shared.MODULES) | non_bootstrap_lazy_siblings
+    allowed_external = sys.stdlib_module_names | {'msvcrt', 'winreg', 'certifi'}
+    for name in shared.MODULES:
+        source = (shared.ROOT / f'amplifier_web/{name}.py').read_text(encoding='utf-8')
+        tree = ast.parse(source, filename=f'amplifier_web/{name}.py')
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split('.', 1)[0]
+                    assert top in allowed_external, f'{name}.py imports non-stdlib module {alias.name!r}'
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    targets = [node.module.split('.', 1)[0]] if node.module else [a.name for a in node.names]
+                    for target in targets:
+                        assert target in allowed_siblings, (
+                            f'{name}.py imports unpackaged sibling amplifier_web.{target!r}; '
+                            f'add it to package_consumer_bootstrap.MODULES if reachable from bootstrap.pyz'
+                        )
+                else:
+                    top = (node.module or '').split('.', 1)[0]
+                    assert top in allowed_external, f'{name}.py imports non-stdlib module {node.module!r}'
+
+
+@pytest.mark.parametrize('with_result_file', [True, False])
+def test_real_bootstrap_emits_failure_line_for_unexpected_import_error(tmp_path, monkeypatch, capsys, with_result_file):
+    from amplifier_web import consumer_online
+    sentinel = 'secret_sentinel_missing_module_xyz'
+
+    def boom(args):
+        args._phase = 'prepare'
+        raise ModuleNotFoundError(f"No module named '{sentinel}'")
+
+    monkeypatch.setattr(consumer_online, 'install', boom)
+    argv = ['--yes', '--json']
+    result_file = tmp_path / 'result.json'
+    if with_result_file:
+        argv += ['--result-file', str(result_file)]
+    assert consumer_online.main(argv) == 1
+    captured = capsys.readouterr()
+    assert captured.err.startswith('AmplifierSetupFailure|prepare|ModuleNotFoundError|-|')
+    assert captured.err.count('\n') == 1
+    assert sentinel not in captured.err
+    assert sentinel not in captured.out
+    payload = json.loads(captured.out)
+    assert payload['ok'] is False and payload['failurePhase'] == 'prepare'
+    assert payload['errorType'] == 'ModuleNotFoundError'
+    assert 'unexpected error' in payload['message'].lower()
+    if with_result_file:
+        assert json.loads(result_file.read_bytes()) == payload
+        assert sentinel not in result_file.read_text(encoding='utf-8')
 
 
 def test_inno_keeps_failure_exit_and_logs_only_validated_closed_facts(tmp_path):

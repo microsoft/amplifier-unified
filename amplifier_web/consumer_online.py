@@ -709,6 +709,7 @@ def main(argv=None, *, expected_home=None):
 
 def _complete(args):
     args._phase = "validate"
+    unexpected_error = False
     try:
         if args.result_file and not args.result_file.is_absolute():
             raise ValueError("The setup result file must be an absolute path.")
@@ -722,9 +723,15 @@ def _complete(args):
                   "failurePhase": args._phase, **diagnostics.exception_facts(error),
                   "message": (str(error) if isinstance(error, ValueError) else
                               "Setup could not finish. Check the connection and any saved installation result before trying again.")}
+    except Exception as error:
+        unexpected_error = True
+        result = {"schemaVersion": 1, "ok": False, "status": "failed",
+                  "failurePhase": args._phase, **diagnostics.exception_facts(error),
+                  "message": "Setup encountered an unexpected error. For help, share the Setup log or diagnostic line."}
     completed = {"removed"} if args.remove or args.remove_request is not None else {"ready", "installed"}
     exit_code = 1 if result.get("ok") is False else (0 if result.get("status") in completed else 2)
     failure = result
+    emitted_failure_line = False
     if args.result_file:
         try:
             _write_new(args.result_file, result, directory=_check_result_parent(args))
@@ -739,6 +746,11 @@ def _complete(args):
             line = _failure_line(failure)
             if line:
                 print(line, file=sys.stderr)
+                emitted_failure_line = True
+    if unexpected_error and exit_code and not emitted_failure_line:
+        line = _failure_line(failure)
+        if line:
+            print(line, file=sys.stderr)
     message = result.get("message", result.get("status", ""))
     if "resultFileError" in result:
         message = "Setup could not save its result. Check the installation before trying again."
