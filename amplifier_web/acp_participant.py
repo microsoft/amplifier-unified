@@ -55,6 +55,78 @@ def stop_reason_notice(stop_reason, stop_cause=None):
     return f'Stopped before finishing ({detail}).'
 
 
+_REQUEST_ERROR_LIMIT = 300
+_PRE_SECRET_PATTERNS = (
+    (re.compile(r'(?i)\b(Basic)\s+[^\s"\']+'), r'\1 [REDACTED]'),
+)
+_POST_SECRET_PATTERNS = (
+    (re.compile(r'([A-Za-z][A-Za-z0-9+.-]*://)[^\s/@:]*:[^\s/@]+@'), r'\1[REDACTED]@'),
+    (re.compile(
+        r'''(?i)(["']?(?:(?<![\w-])[\w-]*(?:token|secret)[\w-]*|\bauth\b)["']?\s*[=:]\s*)'''
+        r'''(?:"[^"\n]*"|'[^'\n]*'|[^\s,;}]+)'''
+    ), r'\1[REDACTED]'),
+    (re.compile(r'(?i)([?&](?:token|access_token|api_key|apikey|secret|password|auth)=)[^&\s#"\']+'), r'\1[REDACTED]'),
+)
+
+
+def request_error_info(error):
+    """Extract a bounded, credential-scrubbed diagnostic from an ACP RequestError.
+
+    Returns ``(code, detail)`` when ``error`` is an ``acp.RequestError`` and
+    ``(None, None)`` otherwise. Never reads ``error.data``.
+    """
+    from acp import RequestError
+    from .worker_diagnostics import redact_diagnostic
+    if not isinstance(error, RequestError):
+        return None, None
+    raw_code = getattr(error, 'code', None)
+    code = raw_code if type(raw_code) is int else None
+    cleaned = str(error)[:2000]
+    for pattern, replacement in _PRE_SECRET_PATTERNS:
+        cleaned = pattern.sub(replacement, cleaned)
+    cleaned = redact_diagnostic(cleaned)
+    for pattern, replacement in _POST_SECRET_PATTERNS:
+        cleaned = pattern.sub(replacement, cleaned)
+    cleaned = ''.join(ch if ch.isprintable() else ' ' for ch in cleaned)
+    cleaned = ' '.join(cleaned.split())
+    if not cleaned:
+        return code, None
+    if len(cleaned) > _REQUEST_ERROR_LIMIT:
+        cleaned = cleaned[:_REQUEST_ERROR_LIMIT - 1].rstrip() + '…'
+    return code, cleaned
+
+
+def log_acp_failure(logger, label, sid, agent_id, dispatched, error):
+    """Log an external ACP failure without exposing arbitrary or post-dispatch payloads."""
+    if dispatched:
+        from acp import RequestError
+        raw_code = getattr(error, 'code', None) if isinstance(error, RequestError) else None
+        code = raw_code if type(raw_code) is int else None
+        if code is not None:
+            logger.warning(
+                '%s (session=%s agent=%s dispatched=%s type=%s code=%s)',
+                label, sid, agent_id, dispatched, type(error).__name__, code,
+            )
+        else:
+            logger.warning(
+                '%s (session=%s agent=%s dispatched=%s type=%s)',
+                label, sid, agent_id, dispatched, type(error).__name__,
+            )
+        return None
+    code, detail = request_error_info(error)
+    if code is not None or detail is not None:
+        logger.warning(
+            '%s (session=%s agent=%s dispatched=%s type=%s code=%s detail=%s)',
+            label, sid, agent_id, dispatched, type(error).__name__, code, detail or '',
+        )
+    else:
+        logger.warning(
+            '%s (session=%s agent=%s dispatched=%s type=%s)',
+            label, sid, agent_id, dispatched, type(error).__name__,
+        )
+    return detail
+
+
 class ProjectWorkspaceError(ValueError):
     """Public setup guidance; the peer's private diagnostic stays out of chat."""
 
@@ -398,12 +470,21 @@ def endpoint(config, identity):
     if 'includeChatWorkspace' in selected and (type(selected['includeChatWorkspace']) is not bool
             or (selected['includeChatWorkspace'] and not selected.get('sessionCwd'))):
         raise ValueError('Sharing the selected project requires a configured agent workspace.')
+    if 'externalCanvas' in selected and type(selected['externalCanvas']) is not bool:
+        raise ValueError('External experience capabilities must be explicit booleans.')
     for key in ('externalOutputs', 'externalQuestions', 'externalReturns'):
         if key in selected and type(selected[key]) is not bool:
             raise ValueError('External experience capabilities must be explicit booleans.')
+    if selected.get('externalCanvas') is False and any(
+            selected.get(key) is True for key in ('externalOutputs', 'externalQuestions', 'externalReturns')):
+        raise ValueError('External outputs, questions and returns require externalCanvas to be enabled.')
     if 'instanceId' in selected and (not isinstance(selected['instanceId'], str)
                                      or not re.fullmatch(r'[A-Za-z0-9_.-]{1,100}', selected['instanceId'])):
         raise ValueError('Choose an exact Instance identity.')
     # Legacy externalOutbox/outbox keys in older server.yaml files are ignored and omitted.
-    return {key: selected[key] for key in ('id', 'label', 'command', 'args', 'cwd', 'sessionCwd', 'includeChatWorkspace',
-                                          'externalOutputs', 'externalQuestions', 'externalReturns', 'instanceId') if key in selected}
+    # Normalize externalCanvas to two-state: store only explicit False so omitted and True share one fingerprint.
+    normalized = {key: selected[key] for key in ('id', 'label', 'command', 'args', 'cwd', 'sessionCwd', 'includeChatWorkspace',
+                                                 'externalOutputs', 'externalQuestions', 'externalReturns', 'instanceId') if key in selected}
+    if selected.get('externalCanvas') is False:
+        normalized['externalCanvas'] = False
+    return normalized

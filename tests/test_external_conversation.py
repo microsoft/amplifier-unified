@@ -892,3 +892,166 @@ async def test_external_non_clean_or_empty_turns_do_not_record_completion(app_fa
     assert not any(row['id'] == 'completion:' + sid for row in app.get_state()['attention']['items'])
     assert sid in app.get_state()['attention']['sessions']
     assert notified == []
+
+
+async def test_request_error_on_connect_is_surfaced_sanitized_and_isolated_from_health_and_peers(
+    app_factory, tmp_path, caplog, monkeypatch,
+):
+    import json as _json
+    import logging
+    from acp import RequestError
+    from amplifier_web.acp_participant import ACPParticipant
+    from amplifier_web.session_health import inspect_session
+
+    app = app_factory()
+    app.server_config = {'externalAgents': [peer(tmp_path)]}
+    created = await app.dispatch('session.create', {'workspace': str(tmp_path), 'externalAgentId': 'fixture'})
+    sid = created['sessionId']
+    session = app._session(sid)
+
+    # 1. Pre-dispatch RequestError surfaces the agent's reason without leaking error.data.
+    async def fail_mcp(*_args, **_kwargs):
+        raise RequestError(
+            -32603,
+            'Required MCP server amplifier-canvas could not connect',
+            data={'raw': 'DATA_SECRET_1'},
+        )
+
+    monkeypatch.setattr(ACPParticipant, 'connect', fail_mcp)
+    with caplog.at_level(logging.WARNING, logger='amplifier_web.external_conversation'):
+        await send(app, session, 'first', 'req-err-1')
+    assert session['status'] == 'error'
+    assert 'could not connect or resume' in session['error']
+    assert 'The agent reported: "Required MCP server amplifier-canvas could not connect"' in session['error']
+    assert 'DATA_SECRET_1' not in session['error']
+    assert 'DATA_SECRET_1' not in caplog.text
+    assert 'Required MCP server amplifier-canvas could not connect' in caplog.text
+    assert '-32603' in caplog.text
+
+    # 2. Secrets (including structured JSON, quoted values with spaces, sk- keys, JWTs, query tokens)
+    #    and control/bidi characters in RequestError.message are scrubbed; session_health does not
+    #    misclassify an external agent's "Authentication required" as a native provider error.
+    caplog.clear()
+    jwt_secret = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.SIGNATURE_SECRET'
+    sk_secret = 'sk-ant-1234567890abcdef'
+    env_secret = 'env&KNOWN#SECRET value'
+    monkeypatch.setenv('PROBE_API_TOKEN', env_secret)
+
+    async def fail_auth_with_secrets(*_args, **_kwargs):
+        raise RequestError(
+            -32000,
+            (
+                'Authentication required\n\x00\u202e'
+                'Bearer TOP_SECRET_BEARER '
+                'Authorization: Basic BASIC_SECRET_B64 '
+                'https://u:PASS_SECRET@h?token=QUERY_SECRET&auth=AUTH_Q_SECRET '
+                f'token={env_secret} '
+                'token=BARE_TOKEN_SECRET secret=pa&AMP_TAIL_SECRET#HASH_TAIL_SECRET '
+                '{"token": "JSON_TOK_SECRET", "secret": "JSON_SEC_SECRET", '
+                '"api_key": "JSON_KEY_SECRET", "password": "two words secret"} '
+                f'x-api-key: HEADER_KEY_SECRET {sk_secret} {jwt_secret} '
+                'token="UNTERMINATED_SECRET'
+            ),
+            data={'secret': 'DATA_SECRET_2'},
+        )
+
+    monkeypatch.setattr(ACPParticipant, 'connect', fail_auth_with_secrets)
+    with caplog.at_level(logging.WARNING, logger='amplifier_web.external_conversation'):
+        await send(app, session, 'second', 'req-err-2')
+    for secret in (
+        'TOP_SECRET_BEARER', 'BASIC_SECRET_B64', 'PASS_SECRET', 'QUERY_SECRET', 'AUTH_Q_SECRET',
+        'DATA_SECRET_2', env_secret, 'KNOWN#SECRET', 'BARE_TOKEN_SECRET',
+        'AMP_TAIL_SECRET', 'HASH_TAIL_SECRET', 'JSON_TOK_SECRET', 'JSON_SEC_SECRET',
+        'JSON_KEY_SECRET', 'two words secret', 'HEADER_KEY_SECRET', sk_secret, jwt_secret,
+        'UNTERMINATED_SECRET',
+    ):
+        assert secret not in session['error']
+        assert secret not in caplog.text
+    assert '\n' not in session['error'] and '\x00' not in session['error'] and '\u202e' not in session['error']
+    assert 'Authentication required' in session['error']
+    report = inspect_session(app.data_dir, session)
+    assert report['failure']['category'] == 'external_agent'
+    assert report['failure']['category'] != 'authentication'
+
+    # 3. Post-dispatch RequestError during prompt() does NOT surface or log raw prompt error text.
+    caplog.clear()
+
+    async def ok_connect(self, *_args, **_kwargs):
+        self.capabilities = {'text': True, 'streaming': True, 'stop': True, 'resume': True, 'nativeControls': False}
+
+    async def fail_prompt(*_args, **_kwargs):
+        raise RequestError(-32603, 'POST_DISPATCH_PAYLOAD_SENTINEL')
+
+    monkeypatch.setattr(ACPParticipant, 'connect', ok_connect)
+    monkeypatch.setattr(ACPParticipant, 'prompt', fail_prompt)
+    with caplog.at_level(logging.WARNING, logger='amplifier_web.external_conversation'):
+        await send(app, session, 'third', 'req-err-3')
+    assert session['externalAgent']['status'] == 'unknown'
+    assert session['error'] == 'External delivery could not be confirmed. Work was not replayed.'
+    assert 'POST_DISPATCH_PAYLOAD_SENTINEL' not in session['error']
+    assert 'POST_DISPATCH_PAYLOAD_SENTINEL' not in caplog.text
+    assert 'code=-32603' in caplog.text
+
+    # 4. run_requested_return does not leak arbitrary ValueError subclasses (e.g., JSONDecodeError).
+    caplog.clear()
+
+    async def fail_json_decode(*_args, **_kwargs):
+        raise _json.JSONDecodeError('BAD_JSON_SECRET', 'BAD_JSON_SECRET', 0)
+
+    monkeypatch.setattr(ACPParticipant, 'connect', fail_json_decode)
+    async with app.lock:
+        turn = app.external_conversations.begin_requested_return(
+            session, {'id': 'ret-1', 'participant_id': 'fixture', 'interruption_revision': session.get('interruptionRevision', 0)},
+        )
+    with caplog.at_level(logging.WARNING, logger='amplifier_web.external_conversation'):
+        outcome = await app.external_conversations.run_requested_return(sid, 'wake up', turn)
+    assert outcome['status'] == 'failed'
+    assert 'BAD_JSON_SECRET' not in outcome['error']
+    assert 'BAD_JSON_SECRET' not in session['error']
+    assert 'BAD_JSON_SECRET' not in caplog.text
+
+
+@pytest.mark.parametrize('raw_message,forbidden', [
+    ('Authorization: Basic BASIC_SECRET_B64', ('BASIC_SECRET_B64',)),
+    ('Proxy-Authorization: Basic PROXY_BASIC_SECRET', ('PROXY_BASIC_SECRET',)),
+    ('Bearer TOP_SECRET_BEARER', ('TOP_SECRET_BEARER',)),
+    ('https://u:PASS_SECRET@host/path', ('PASS_SECRET',)),
+    ('redis://:REDIS_PASS@host/0', ('REDIS_PASS',)),
+    ('https://host/cb?auth=AUTH_Q_SECRET&x=1', ('AUTH_Q_SECRET',)),
+    ('connect failed token=BARE_TOKEN_SECRET', ('BARE_TOKEN_SECRET',)),
+    ('connect failed secret=pa&AMP_TAIL_SECRET#HASH_TAIL_SECRET', ('AMP_TAIL_SECRET', 'HASH_TAIL_SECRET')),
+    ('{"token": "JSON_TOK_SECRET", "secret": "JSON_SEC_SECRET"}', ('JSON_TOK_SECRET', 'JSON_SEC_SECRET')),
+    ('{"api_key": "JSON_KEY_SECRET", "password": "two words secret"}', ('JSON_KEY_SECRET', 'two words secret')),
+    ('x-api-key: HEADER_KEY_SECRET', ('HEADER_KEY_SECRET',)),
+    ('key sk-ant-1234567890abcdef failed', ('sk-ant-1234567890abcdef',)),
+    ('jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.SIGNATURE_SECRET rejected', ('SIGNATURE_SECRET',)),
+    ('truncated token="UNTERMINATED_SECRET', ('UNTERMINATED_SECRET',)),
+])
+def test_request_error_info_redacts_each_secret_shape_without_truncation_masking(raw_message, forbidden):
+    from acp import RequestError
+    from amplifier_web.acp_participant import request_error_info
+
+    code, detail = request_error_info(RequestError(-32000, raw_message, data={'raw': 'DATA_SECRET'}))
+    assert code == -32000
+    assert detail is not None and len(detail) < 300
+    assert 'DATA_SECRET' not in detail
+    for secret in forbidden:
+        assert secret not in detail
+
+
+def test_request_error_info_preserves_env_secret_replacement_and_bounded_runtime(monkeypatch):
+    import time
+    from acp import RequestError
+    from amplifier_web.acp_participant import request_error_info
+
+    env_secret = 'env&KNOWN#SECRET UNIQUE_ENV_TAIL'
+    monkeypatch.setenv('PROBE_API_TOKEN', env_secret)
+    code, detail = request_error_info(RequestError(-32000, f'failed token={env_secret}'))
+    assert code == -32000 and detail is not None
+    assert 'KNOWN#SECRET' not in detail and 'UNIQUE_ENV_TAIL' not in detail
+
+    started = time.monotonic()
+    _, bounded = request_error_info(RequestError(-32603, 'token' * 400))
+    elapsed = time.monotonic() - started
+    assert bounded is not None and len(bounded) <= 300
+    assert elapsed < 0.5

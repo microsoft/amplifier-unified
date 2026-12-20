@@ -149,11 +149,16 @@ support. Shared rooms retain their separate existing public-input semantics.
 
 The existing `amplifier-canvas` HTTP MCP descriptor remains the single desk.
 No global `app_control`, administrator API, filesystem callback or provider
-registry is exposed. Three opt-in booleans in a saved external-agent entry
-enable additional tools: `externalOutputs`, `externalQuestions` and
-`externalReturns`. They default off and participate in the saved endpoint
-fingerprint; configure them before creating a chat. Capability receipts require
-the peer's HTTP MCP support and successful descriptor attachment.
+registry is exposed. By default, `amplifier-canvas` is attached when the peer
+advertises HTTP MCP support; set `externalCanvas: false` on an external agent
+entry when the peer runs remotely (for example, over an SSH wrapper) and cannot
+reach this host's loopback Canvas MCP endpoint. Three opt-in booleans in a saved
+external-agent entry enable additional tools: `externalOutputs`,
+`externalQuestions` and `externalReturns`. They default off, require
+`externalCanvas` to be enabled, and participate alongside `externalCanvas` in
+the saved endpoint fingerprint; configure them before creating a chat (changing
+them on an existing agent requires a new chat). Capability receipts require the
+peer's HTTP MCP support and successful descriptor attachment.
 
 - `outputs_write(requestId, title, content, variant, subject?)` saves a typed
   writing/document/email/chat/social output through the existing Outputs owner.

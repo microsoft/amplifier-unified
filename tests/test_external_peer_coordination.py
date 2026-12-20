@@ -502,3 +502,37 @@ async def test_value_error_subclass_during_connect_does_not_leak_agent_payload_t
         assert "could not connect or resume" in saved.get("detail", "")
     finally:
         await service.close()
+
+
+async def test_peer_coordination_receipt_does_not_leak_request_error_detail(tmp_path):
+    """Pre-dispatch ACP RequestError text stays in the chat error, never in a peer coordination receipt."""
+    import json as _json
+    from unittest.mock import patch
+    from acp import RequestError
+
+    service = _make_service(tmp_path)
+    try:
+        source_session, ext_id = await _create_source_and_external(service, tmp_path)
+        remote_detail = "Required MCP server amplifier-canvas could not connect"
+
+        async def bad_connect(*args, **kwargs):
+            raise RequestError(-32603, remote_detail)
+
+        with patch("amplifier_web.acp_participant.ACPParticipant.connect", side_effect=bad_connect):
+            peer_res = await agent_action(
+                service, source_session, "coordination.followup",
+                {"sessionId": ext_id, "text": "Trigger RequestError on connect", "mode": "queue"},
+                "req-reqerr-leak-1",
+            )
+            req_id = peer_res["requestId"]
+            await until(lambda: service.collaboration.receipt(req_id)["delivery"] == "suppressed")
+
+        saved = service.collaboration.receipt(req_id)
+        serialized = _json.dumps(saved)
+        assert remote_detail not in serialized
+        assert saved["delivery"] == "suppressed"
+        assert saved["detail"] == "The external agent could not connect or resume. Its binding was preserved."
+        assert saved.get("admission", {}).get("reason") == "The external agent could not connect or resume. Its binding was preserved."
+        assert remote_detail in service._session(ext_id).get("error", "")
+    finally:
+        await service.close()

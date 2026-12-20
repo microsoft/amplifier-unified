@@ -721,3 +721,36 @@ async def test_shared_room_completion_marks_unread_notifies_and_skips_stopped_tu
     await asyncio.gather(*list(app.tasks))
     assert session['completion']['id'] != first_completion['id']
     assert app.get_state()['attention']['sessions'] == {sid: 1}
+
+
+async def test_shared_room_surfaces_sanitized_request_error_on_connect_failure(
+    app_factory, tmp_path, caplog, monkeypatch,
+):
+    import logging
+    from acp import RequestError
+    from amplifier_web.acp_participant import ACPParticipant
+
+    app = app_factory()
+    session = await room(app, tmp_path)
+    sid = session['id']
+
+    async def fail_connect(*_args, **_kwargs):
+        raise RequestError(
+            -32603,
+            'Required MCP server amplifier-canvas could not connect Bearer SHARED_SECRET',
+            data={'secret': 'SHARED_DATA_SECRET'},
+        )
+
+    monkeypatch.setattr(ACPParticipant, 'connect', fail_connect)
+    with caplog.at_level(logging.WARNING, logger='amplifier_web.shared_conversation'):
+        await send(app, sid, 'hello shared', 'shared-req-err')
+        await idle(app, sid)
+
+    for binding in bindings(session):
+        assert binding['status'] == 'error'
+        assert 'Required MCP server amplifier-canvas could not connect' in binding['error']
+        assert 'The agent reported:' in binding['error']
+        assert 'SHARED_SECRET' not in binding['error']
+        assert 'SHARED_DATA_SECRET' not in binding['error']
+    assert 'SHARED_SECRET' not in caplog.text
+    assert 'SHARED_DATA_SECRET' not in caplog.text

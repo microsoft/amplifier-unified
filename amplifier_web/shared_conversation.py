@@ -5,11 +5,16 @@ import asyncio
 import copy
 from dataclasses import dataclass
 import json
+import logging
 import time
 import uuid
 
-from .acp_participant import ACPParticipant, ProjectWorkspaceError, runtime_meta, stop_reason_notice
+from .acp_participant import (
+    ACPParticipant, ProjectWorkspaceError, log_acp_failure, runtime_meta, stop_reason_notice,
+)
 from .errors import AppError
+
+logger = logging.getLogger(__name__)
 
 
 def is_shared(session):
@@ -298,7 +303,7 @@ class SharedConversations:
             context_source = getattr(self.service, 'room_context', None)
             options = ({'room_context': lambda: context_source.descriptor(sid, turn.agent_id)}
                        if context_source is not None else {})
-            providers = self.owner._mcp_providers(sid, turn.agent_id)
+            providers = self.owner._mcp_providers(sid, turn.agent_id, turn.participant)
             if providers:
                 options['mcp_providers'] = providers
             binding = self.participant(session, turn.agent_id)
@@ -379,9 +384,19 @@ class SharedConversations:
             raise
         except Exception as error:
             turn.stop = turn.retiring = True
+            detail = log_acp_failure(logger, 'External ACP shared turn failed', sid, turn.agent_id, turn.attempted, error)
+            error_message = None
+            if not turn.attempted:
+                if isinstance(error, ProjectWorkspaceError):
+                    error_message = str(error)
+                elif detail:
+                    error_message = (
+                        f'The participant could not connect or resume. '
+                        f'The agent reported: "{detail}". Nothing was sent; its binding was preserved.'
+                    )
             async with self.service.lock:
                 self._settle(self.service._session(sid), turn, 'unknown' if turn.attempted else 'failed',
-                             error=str(error) if isinstance(error, ProjectWorkspaceError) else None)
+                             error=error_message)
             if not getattr(turn.participant, '_retirement_uncertain', False):
                 await turn.participant.close()
         finally:

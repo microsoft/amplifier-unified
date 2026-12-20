@@ -299,3 +299,63 @@ async def test_legacy_server_yaml_outbox_keys_are_ignored_on_load_and_omitted_on
     assert (persisted['externalOutputs'] is True and persisted['externalQuestions'] is True
             and persisted['externalReturns'] is True)
     assert persisted['futureKey'] == {'keep': True}
+
+
+async def test_external_canvas_setting_validation_normalization_and_edit_preservation(app_factory, tmp_path):
+    from amplifier_web.acp_participant import endpoint
+    from amplifier_web.external_conversation import source_identity
+
+    service = app_factory()
+    base = peer(tmp_path)
+
+    # Omitted externalCanvas and explicit True normalize to the same dict and fingerprint.
+    omitted_ep = endpoint({'externalAgents': [base]}, 'fixture')
+    true_ep = endpoint({'externalAgents': [{**base, 'externalCanvas': True}]}, 'fixture')
+    assert 'externalCanvas' not in omitted_ep and 'externalCanvas' not in true_ep
+    assert source_identity(omitted_ep) == source_identity(true_ep)
+
+    # Reject non-boolean externalCanvas and invalid combinations with experience tools.
+    for invalid in (
+        {'externalCanvas': 'false'},
+        {'externalCanvas': False, 'externalOutputs': True},
+        {'externalCanvas': False, 'externalQuestions': True},
+        {'externalCanvas': False, 'externalReturns': True},
+    ):
+        with pytest.raises(AppError):
+            await save(service, {**base, **invalid})
+
+    # Save with externalCanvas: False and create a chat.
+    await save(service, {**base, 'externalCanvas': False})
+    inspected = await detail(service, 'fixture')
+    assert inspected['agent']['externalCanvas'] is False
+    created = await service.dispatch(
+        'session.create',
+        {'workspace': service.default_workspace, 'externalAgentId': 'fixture'},
+    )
+    session = service._session(created['sessionId'])
+
+    # A Settings edit payload that omits externalCanvas (e.g., rename from an older UI)
+    # must preserve externalCanvas: False and keep the existing chat binding valid.
+    edit_without_key = {k: v for k, v in inspected['agent'].items() if k != 'externalCanvas'}
+    edit_without_key['label'] = 'Renamed Remote Peer'
+    await save(service, edit_without_key, expectedRevision=inspected['revision'])
+    after_rename = await detail(service, 'fixture')
+    assert after_rename['agent']['label'] == 'Renamed Remote Peer'
+    assert after_rename['agent']['externalCanvas'] is False
+    service.external_conversations.selected(session)
+
+    # Enabling externalOutputs while omitting externalCanvas on an externalCanvas: False row fails loudly.
+    with pytest.raises(AppError, match='externalCanvas'):
+        await save(
+            service,
+            {**{k: v for k, v in after_rename['agent'].items() if k != 'externalCanvas'}, 'externalOutputs': True},
+            expectedRevision=after_rename['revision'],
+        )
+
+    # Explicitly setting externalCanvas: True clears False and changes the fingerprint (409 on old chat).
+    await save(service, {**after_rename['agent'], 'externalCanvas': True}, expectedRevision=after_rename['revision'])
+    after_enable = await detail(service, 'fixture')
+    assert 'externalCanvas' not in after_enable['agent']
+    with pytest.raises(AppError, match='endpoint changed') as changed:
+        service.external_conversations.selected(session)
+    assert changed.value.status == 409
