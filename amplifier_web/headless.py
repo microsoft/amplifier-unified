@@ -256,7 +256,8 @@ async def run(args, *, config=None):
                     print(json.dumps(current, ensure_ascii=False))
                 else:
                     saved = current['overrides'][args.scope]['mode']
-                    print(f"{args.scope.capitalize()} preference: {saved}. Effective access: {current['mode']} ({current['source']}).")
+                    label = 'External agent' if args.scope == 'externalAgent' else args.scope.capitalize()
+                    print(f"{label} preference: {saved}. Effective access: {current['mode']} ({current['source']}).")
                 return 0
             snapshot=await state()
             identity=getattr(args,'resume',None)

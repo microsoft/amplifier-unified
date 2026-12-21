@@ -343,13 +343,18 @@ explicit chat choice still wins and a trusted personal assistant works across
 workspaces without widening workspace or app defaults. This scope supports only
 `full` and `inherit`, never widens generic host Full authority or native task
 lineage, and does not apply to shared multi-party rooms, peer-originated
-(`coordination.send`) turns, or agent-requested return turns (all of which remain on
+(`coordination.send`) turns, agent-requested return turns, or question-answer,
+scheduled, voice, ACP, agent, or unknown-origin turns (all of which remain on
 `session` > `workspace` > `app`). Trust is bound to the agent's canonical
 `source_identity` endpoint fingerprint and is permanently revoked before saving when
 the external agent is removed or its execution endpoint changes (command, arguments,
-working directories, `instanceId`, or `externalCanvas`); harmless label edits and
-`includeChatWorkspace` toggles preserve `source_identity` (note that toggling
-`includeChatWorkspace` widens the directories passed to a trusted agent). Note also
+working directories, `instanceId`, or `externalCanvas`); out-of-band hand edits to
+`server.yaml` suspend trust as `stale` rather than deleting the record. When the
+configured endpoint pins an `instanceId`, standing trust applies only after the chat
+is bound to or has verified that exact pin. Harmless label edits, `includeChatWorkspace`,
+and additive capability toggles (`externalOutputs`, `externalQuestions`, `externalReturns`)
+preserve `source_identity` (note that toggling `includeChatWorkspace` widens the
+directories passed to a trusted agent). Note also
 that peer content from an earlier turn remains in the external agent's conversation
 context on later human turns. Requests that do not offer an `allow_once` option
 remain pending for explicit human review; the host never synthesizes `allow_always`

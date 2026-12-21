@@ -53,9 +53,11 @@ def _configured_external_endpoint(service, external_agent_id):
     config = getattr(service, 'server_config', None)
     if config is None:
         config = load_server_config(service.data_dir)
+    if not isinstance(config, dict) or not isinstance(config.get('externalAgents'), list):
+        return None
     try:
         return endpoint(config, external_agent_id)
-    except ValueError:
+    except (ValueError, TypeError, AttributeError):
         return None
 
 
@@ -347,8 +349,8 @@ class AccessMode:
             'overrides': overrides,
         }
 
-    def external_approval_policy(self, session, *, human_origin=False):
-        base = self.snapshot(session)
+    def external_approval_policy(self, session, *, human_origin=False, base=None):
+        base = self.snapshot(session) if base is None else base
         agent_id = _direct_external_agent_id(session)
         if agent_id is None or not human_origin:
             return base
@@ -357,14 +359,23 @@ class AccessMode:
         current_fp = source_identity(selected) if selected is not None else None
         saved_source = session.get('_externalAgentSource')
         pinned = (session.get('_externalAgentPins') or {}).get(agent_id)
+        enrolled = selected.get('instanceId') if selected is not None else None
+        pin_verified = (
+            not enrolled
+            or pinned == enrolled
+            or (isinstance(saved_source, dict) and saved_source.get('fingerprint') == current_fp)
+        )
         saved_matches = (
             selected is not None
+            and pin_verified
             and isinstance(saved_source, dict)
             and isinstance(saved_source.get('fingerprint'), str)
             and (not pinned or selected.get('instanceId') == pinned)
             and _matches_saved_source(selected, saved_source['fingerprint'])
         )
         record, effective_mode, status = _external_agent_state(self.service.db, agent_id, current_fp)
+        if effective_mode == 'full' and not saved_matches:
+            status = 'stale'
         active = effective_mode == 'full' and saved_matches
         if base['overrides']['session']['mode'] != 'inherit':
             mode, source = base['overrides']['session']['mode'], 'session'
@@ -498,8 +509,11 @@ class AccessMode:
                 key = keys('/', '')['app'] if global_only else keys(session['workspace'], execution_id(session))[args['scope']]
                 record = {'mode': args['mode'], 'revision': current['overrides'][args['scope']]['revision'] + 1,
                           'updatedAt': time.time(), 'approvedBy': 'user', 'commandId': identity}
-            affected = {row['id']: (self.snapshot(row), self.external_approval_policy(row, human_origin=True))
-                        for row in self.service.state['sessions']}
+            def _pair(row):
+                base = self.snapshot(row)
+                ext = self.external_approval_policy(row, human_origin=True, base=base) if _direct_external_agent_id(row) else base
+                return base, ext
+            affected = {row['id']: _pair(row) for row in self.service.state['sessions']}
             fields = ('fileAccessPending', 'configurationPending', 'configurationPendingRevision')
             before = {row['id']: {name: row[name] for name in fields if name in row}
                       for row in self.service.state['sessions']}
@@ -509,8 +523,7 @@ class AccessMode:
                     (key, 'host-access-policy', json.dumps({'commandAction': 'access.record', 'result': record})))
                 changed = set()
                 for row in self.service.state['sessions']:
-                    after_base = self.snapshot(row)
-                    after_ext = self.external_approval_policy(row, human_origin=True)
+                    after_base, after_ext = _pair(row)
                     before_base, before_ext = affected[row['id']]
                     if after_base['revision'] != before_base['revision'] or after_ext['revision'] != before_ext['revision']:
                         changed.add(row['id'])

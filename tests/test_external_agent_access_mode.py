@@ -392,3 +392,212 @@ async def test_cold_cli_external_agent_access(tmp_path, monkeypatch, capsys):
         assert payload['externalAgentId'] == 'fixture'
         assert payload['mode'] == expected_mode
         assert payload['source'] == expected_source
+
+
+async def test_null_external_agents_in_server_config_does_not_break_access_set(app_factory, tmp_path):
+    app = app_factory()
+    ext_chat = await create(app, tmp_path)
+    native = app._session((await app.dispatch('session.create', {
+        'workspace': app.default_workspace}))['sessionId'])
+    # Simulate server.yaml with a bare `externalAgents:` line (loads as None).
+    app.server_config = {**app.server_config, 'externalAgents': None}
+
+    app_report = (await app.dispatch('access.get', {'scope': 'app'}))['result']
+    saved_app = (await app.dispatch('access.set', {
+        'scope': 'app', 'mode': 'full', 'expectedRevision': app_report['revision'],
+    }))['result']
+    assert saved_app['mode'] == 'full'
+
+    native_report = (await app.dispatch('access.get', {'sessionId': native['id']}))['result']
+    saved_native = (await app.dispatch('access.set', {
+        'sessionId': native['id'], 'scope': 'session', 'mode': 'ask',
+        'expectedRevision': native_report['revision'],
+    }))['result']
+    assert saved_native['mode'] == 'ask' and ext_chat['id']
+
+
+async def test_true_default_stale_standalone_revision_rejects_endpoint_change(app_factory, tmp_path):
+    app = app_factory()
+    base = peer(tmp_path)
+    await app.dispatch('externalAgents.save', {'agent': base})
+    # True default: no access-policy record has EVER been written for 'fixture'.
+    assert app.db.execute('SELECT 1 FROM commands WHERE id=?', (external_agent_key('fixture'),)).fetchone() is None
+    before = (await app.dispatch('access.get', {'scope': 'externalAgent', 'externalAgentId': 'fixture'}))['result']
+    assert before['overrides']['externalAgent']['revision'] == 0
+
+    detail = (await app.dispatch('externalAgents.get', {'id': 'fixture'}))['result']
+    await app.dispatch('externalAgents.save', {
+        'agent': {**detail['agent'], 'args': detail['agent']['args'] + ['--replaced']},
+        'expectedRevision': detail['revision'],
+    })
+    with pytest.raises(AppError, match='changed') as exc_info:
+        await app.dispatch('access.set', {
+            'scope': 'externalAgent', 'externalAgentId': 'fixture',
+            'mode': 'full', 'expectedRevision': before['revision'],
+        })
+    assert exc_info.value.status == 409
+
+
+async def test_granting_trust_does_not_settle_pending_peer_card_or_non_external_card(
+        app_factory, tmp_path, monkeypatch):
+    app = app_factory()
+    session = await create(app, tmp_path)
+
+    # Start a peer-originated turn while externalAgent is NOT yet trusted.
+    with monkeypatch.context() as patch:
+        patch.setattr(app, 'collaboration', None)
+        peer_input_id = 'peer-pending-1'
+        app._message(session, 'user', 'permission-options', 'peer',
+                     inputId=peer_input_id, inputOrigin='peer',
+                     recipientAgentId='fixture', recipientAgentLabel='External fixture',
+                     delivery={'status': 'sending'})
+        app.external_conversations.admit(session, session['messages'][-1])
+        await app.external_conversations.send(session, 'permission-options', peer_input_id)
+        await until(lambda: len(session['approvals']) == 1)
+    peer_card = session['approvals'][-1]
+    assert peer_card['status'] == 'pending'
+
+    # Also plant a non-external pending approval card on the same session to verify
+    # trust-only _settle_once skips non-external cards.
+    native_card = {'id': 'native-approval-1', 'status': 'pending', 'options': ['allow', 'deny']}
+    session['approvals'].append(native_card)
+
+    # Grant externalAgent=full and run settle explicitly.
+    await _grant_external_agent(app, 'fixture', 'full')
+    await app.access_mode.settle(session['id'], wait=True)
+
+    assert peer_card['status'] == 'pending' and 'approvedBy' not in peer_card
+    assert native_card['status'] == 'pending' and 'approvedBy' not in native_card
+
+    await app.dispatch('approval.respond', choice(session, peer_card, 'deny-this'))
+    await until(lambda: session['id'] not in app.external_conversations.turns)
+
+
+@pytest.mark.parametrize('origin,extra', [
+    ('agent', {}),
+    ('acp', {}),
+    ('voice', {}),
+    ('scheduler', {}),
+    ('ui', {'questionId': 'q-1'}),
+    ('ui', {'scheduledRunId': 'run-1'}),
+])
+async def test_question_scheduled_and_other_non_human_origins_do_not_inherit_trust(
+        app_factory, tmp_path, origin, extra):
+    app = app_factory()
+    session = await create(app, tmp_path)
+    await _grant_external_agent(app, 'fixture', 'full')
+
+    input_id = f'non-human-{origin}-{len(extra)}'
+    app._message(session, 'user', 'permission-options', 'chat',
+                 inputId=input_id, inputOrigin=origin,
+                 recipientAgentId='fixture', recipientAgentLabel='External fixture',
+                 delivery={'status': 'sending'}, **extra)
+    app.external_conversations.admit(session, session['messages'][-1])
+    await app.external_conversations.send(session, 'permission-options', input_id)
+    await until(lambda: len(session['approvals']) == 1)
+    card = session['approvals'][-1]
+    assert card['status'] == 'pending'
+    await app.dispatch('approval.respond', choice(session, card, 'deny-this'))
+    await until(lambda: session['id'] not in app.external_conversations.turns)
+
+
+async def test_unpinned_active_turn_does_not_receive_trust_granted_to_newly_pinned_instance(
+        app_factory, tmp_path):
+    app = app_factory()
+    base = peer(tmp_path)
+    await app.dispatch('externalAgents.save', {'agent': base})
+    session = app._session((await app.dispatch('session.create', {
+        'workspace': app.default_workspace, 'externalAgentId': 'fixture'}))['sessionId'])
+
+    # Start an unpinned turn and pause at a pending permission request.
+    card = await offer(app, session)
+    assert card['status'] == 'pending'
+    assert not session.get('_externalAgentPins')
+
+    # User adds an instanceId pin while the unpinned turn is awaiting permission,
+    # then grants standing Full access to the newly pinned configuration.
+    detail = (await app.dispatch('externalAgents.get', {'id': 'fixture'}))['result']
+    await app.dispatch('externalAgents.save', {
+        'agent': {**detail['agent'], 'instanceId': 'verified-instance-1'},
+        'expectedRevision': detail['revision'],
+    })
+    await _grant_external_agent(app, 'fixture', 'full')
+    await app.access_mode.settle(session['id'], wait=True)
+
+    # The unverified unpinned connection MUST NOT be settled or auto-approved.
+    assert card['status'] == 'pending' and 'approvedBy' not in card
+    report = (await app.dispatch('access.get', {'sessionId': session['id']}))['result']
+    assert report['mode'] == 'ask' and report['externalAgentStatus'] == 'stale'
+
+    await app.dispatch('approval.respond', choice(session, card, 'deny-this'))
+    await until(lambda: session['id'] not in app.external_conversations.turns)
+
+
+async def test_queued_message_with_missing_origin_remains_pending_under_external_agent_full(
+        app_factory, tmp_path):
+    from amplifier_web import external_queue
+    from amplifier_web.message_queue import enqueue
+
+    app = app_factory()
+    session = await create(app, tmp_path)
+    await _grant_external_agent(app, 'fixture', 'full')
+
+    # Plant a queued item missing queueOrigin (simulating legacy/corrupted queue entry).
+    enqueue(app, session, {'text': 'permission-options'}, 'queued-missing-origin', 'ui')
+    session['_queuedMessageInputs']['queued-missing-origin'].pop('queueOrigin', None)
+    await external_queue.drain(app, session['id'])
+    await until(lambda: len(session['approvals']) == 1)
+    card = session['approvals'][-1]
+    assert card['status'] == 'pending'
+    assert session['messages'][-1]['inputOrigin'] == 'unknown'
+    await app.dispatch('approval.respond', choice(session, card, 'deny-this'))
+    await until(lambda: session['id'] not in app.external_conversations.turns)
+
+
+async def test_failed_save_server_config_still_leaves_standing_grant_durably_revoked(
+        app_factory, tmp_path, monkeypatch):
+    from amplifier_web import external_agent_settings
+
+    app = app_factory()
+    base = peer(tmp_path)
+    await app.dispatch('externalAgents.save', {'agent': base})
+    await _grant_external_agent(app, 'fixture', 'full')
+
+    detail = (await app.dispatch('externalAgents.get', {'id': 'fixture'}))['result']
+
+    def fail_write(*_args, **_kwargs):
+        raise OSError('synthetic config write failure')
+
+    monkeypatch.setattr(external_agent_settings, 'save_server_config', fail_write)
+    with pytest.raises(AppError, match='could not save'):
+        await app.dispatch('externalAgents.remove', {
+            'id': 'fixture', 'expectedRevision': detail['revision'],
+        })
+    # Even though server.yaml failed to write, the standing grant was already durably revoked.
+    assert app.db.execute('SELECT 1 FROM commands WHERE id=?', (external_agent_key('fixture'),)).fetchone() is None
+    status = (await app.dispatch('access.get', {'scope': 'externalAgent', 'externalAgentId': 'fixture'}))['result']
+    assert status['mode'] == 'ask' and status['externalAgentStatus'] == 'default'
+
+
+def test_cli_access_external_agent_argument_parsing(monkeypatch):
+    import sys
+    from amplifier_web import cli
+
+    monkeypatch.setattr(sys, 'argv', [
+        'amplifier-unified', 'access', 'full', '--scope', 'externalAgent', '--external-agent', 'spader', '--json',
+    ])
+    parsed = cli._parse()
+    assert parsed.command == 'access' and parsed.mode == 'full'
+    assert parsed.scope == 'externalAgent' and parsed.external_agent == 'spader' and parsed.json is True
+
+    for bad_argv in [
+        ['amplifier-unified', 'access', 'full', '--scope', 'externalAgent'],
+        ['amplifier-unified', 'access', 'full', '--scope', 'externalAgent', '--external-agent', 'spader', '--session', 's1'],
+        ['amplifier-unified', 'access', 'ask', '--scope', 'externalAgent', '--external-agent', 'spader'],
+        ['amplifier-unified', 'access', 'full', '--scope', 'app', '--external-agent', 'spader'],
+    ]:
+        monkeypatch.setattr(sys, 'argv', bad_argv)
+        with pytest.raises(SystemExit) as exc_info:
+            cli._parse()
+        assert exc_info.value.code == 2
+
