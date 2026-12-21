@@ -82,8 +82,10 @@ def _parse() -> argparse.Namespace:
     _access_options(command)
     access = subcommands.add_parser("access", help="Read or save standing access without starting work")
     access.add_argument("mode", nargs="?", choices=["status", "ask", "full", "inherit"], default="status")
-    access.add_argument("--scope", choices=["app", "workspace", "session"], default="app")
+    access.add_argument("--scope", choices=["app", "workspace", "session", "externalAgent"], default="app")
     access.add_argument("--session", help="Exact chat ID; required for workspace or session scope")
+    access.add_argument("--external-agent", dest="external_agent",
+                        help="Configured external agent ID; required for externalAgent scope")
     access.add_argument("--json", action="store_true")
     tui = subcommands.add_parser("tui", help="Attach the optional terminal client to an existing service")
     tui.add_argument('tui_command', nargs='?', choices=['open', 'install', 'status'], default='open')
@@ -161,8 +163,18 @@ def _parse() -> argparse.Namespace:
     args = parser.parse_args()
     if args.command == "open" and args.next_path is not None and not args.native_json:
         parser.error("--next requires native entry")
-    if args.command == "access" and args.scope != "app" and not args.session:
-        parser.error("access --scope workspace/session requires --session ID")
+    if args.command == "access":
+        if args.scope in {"workspace", "session"} and not args.session:
+            parser.error("access --scope workspace/session requires --session ID")
+        if args.scope == "externalAgent":
+            if args.session:
+                parser.error("access --scope externalAgent cannot be combined with --session")
+            if not args.external_agent:
+                parser.error("access --scope externalAgent requires --external-agent ID")
+            if args.mode == "ask":
+                parser.error("access --scope externalAgent supports status, full, or inherit only")
+        elif args.external_agent:
+            parser.error("--external-agent requires --scope externalAgent")
     if args.command == 'channel' and args.resolve and args.name is not None:
         parser.error('Read the selected channel with --resolve; change it in a separate command.')
     if args.command == 'update':

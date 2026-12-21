@@ -32,6 +32,57 @@ def keys(workspace, session_id):
         ('session', ['session', workspace, session_id]), ('workspace', ['workspace', workspace]), ('app', ['app']))}
 
 
+def external_agent_key(external_agent_id):
+    return 'access-policy:' + digest(['externalAgent', external_agent_id])
+
+
+def _direct_external_agent_id(session):
+    from .shared_conversation import is_shared
+    if not isinstance(session, dict) or is_shared(session):
+        return None
+    external = session.get('externalAgent')
+    if (isinstance(external, dict) and isinstance(external.get('id'), str)
+            and external['id'] and not external.get('participants')):
+        return external['id']
+    return None
+
+
+def _configured_external_endpoint(service, external_agent_id):
+    from .acp_participant import endpoint
+    from .deployment import load_server_config
+    config = getattr(service, 'server_config', None)
+    if config is None:
+        config = load_server_config(service.data_dir)
+    if not isinstance(config, dict) or not isinstance(config.get('externalAgents'), list):
+        return None
+    try:
+        return endpoint(config, external_agent_id)
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def _external_agent_record(db, external_agent_id):
+    row = db.execute('SELECT receipt FROM commands WHERE id=?',
+                     (external_agent_key(external_agent_id),)).fetchone()
+    return json.loads(row[0])['result'] if row else None
+
+
+def _external_agent_state(db, external_agent_id, current_fingerprint):
+    raw = _external_agent_record(db, external_agent_id)
+    if raw is None:
+        return ({'mode': 'inherit', 'revision': 0},
+                'inherit',
+                'unconfigured' if current_fingerprint is None else 'default')
+    record = dict(raw)
+    if record.get('mode') != 'full':
+        return record, 'inherit', 'unconfigured' if current_fingerprint is None else 'default'
+    if current_fingerprint is None:
+        return record, 'inherit', 'unconfigured'
+    if record.get('endpointFingerprint') != current_fingerprint:
+        return record, 'inherit', 'stale'
+    return record, 'full', 'active'
+
+
 def _records(db, workspace, session_id, *, global_only=False):
     records = {}
     for scope, identity in keys(workspace, session_id).items():
@@ -244,10 +295,12 @@ def full_file_policy(bundle):
 
 def definitions(schema, string):
     sid = {'sessionId': string(200)}
+    ext = {'externalAgentId': {**string(100), 'minLength': 1}}
     return {
-        'access.get': ('Read this chat’s saved access mode and inherited defaults. Passive.', schema({**sid, 'scope': {'enum': ['app']}}, [])),
-        'access.set': ('User-only: save Ask when needed or Full access for this chat, workspace, or app. Full access preauthorizes tool and configuration approvals; it never starts or replays work.',
-            schema({**sid, 'scope': {'enum': ['session', 'workspace', 'app']},
+        'access.get': ('Read saved access mode and inherited defaults for a chat, an external agent, or the app. Passive.',
+            schema({**sid, **ext, 'scope': {'enum': ['app', 'externalAgent']}}, [])),
+        'access.set': ('User-only: save Ask when needed or Full access for this chat, workspace, or app, or Full access / Inherit for a configured external agent. Full access preauthorizes tool and configuration approvals; external-agent defaults apply only to direct user-originated turns for that exact endpoint and never start or replay work.',
+            schema({**sid, **ext, 'scope': {'enum': ['session', 'externalAgent', 'workspace', 'app']},
                     'mode': {'enum': ['ask', 'full', 'inherit']}, 'expectedRevision': string(100)},
                    ['scope', 'mode', 'expectedRevision'])),
     }
@@ -267,6 +320,96 @@ class AccessMode:
     def full(self, session, revision=None):
         current = self.snapshot(session)
         return current['mode'] == 'full' and (revision is None or current['revision'] == revision)
+
+    def external_agent_snapshot(self, external_agent_id):
+        from .errors import AppError
+        from .external_conversation import source_identity
+        selected = _configured_external_endpoint(self.service, external_agent_id)
+        current_fp = source_identity(selected) if selected is not None else None
+        raw = _external_agent_record(self.service.db, external_agent_id)
+        if selected is None and raw is None:
+            raise AppError('This external agent is not configured on this host.', 404)
+        record, effective_mode, status = _external_agent_state(self.service.db, external_agent_id, current_fp)
+        app_record = _records(self.service.db, '/', '', global_only=True)['app']
+        if effective_mode == 'full':
+            mode, source = 'full', 'externalAgent'
+        elif app_record['mode'] != 'inherit':
+            mode, source = app_record['mode'], 'app'
+        else:
+            mode, source = 'ask', 'default'
+        overrides = {'externalAgent': record, 'app': app_record}
+        return {
+            'externalAgentId': external_agent_id,
+            'externalAgentStatus': status,
+            'mode': mode,
+            'source': source,
+            'revision': digest({'externalAgentId': external_agent_id,
+                                'endpointFingerprint': current_fp,
+                                'overrides': overrides}),
+            'overrides': overrides,
+        }
+
+    def external_approval_policy(self, session, *, human_origin=False, base=None):
+        base = self.snapshot(session) if base is None else base
+        agent_id = _direct_external_agent_id(session)
+        if agent_id is None or not human_origin:
+            return base
+        from .external_conversation import _matches_saved_source, source_identity
+        selected = _configured_external_endpoint(self.service, agent_id)
+        current_fp = source_identity(selected) if selected is not None else None
+        saved_source = session.get('_externalAgentSource')
+        pinned = (session.get('_externalAgentPins') or {}).get(agent_id)
+        enrolled = selected.get('instanceId') if selected is not None else None
+        pin_verified = (
+            not enrolled
+            or pinned == enrolled
+            or (isinstance(saved_source, dict) and saved_source.get('fingerprint') == current_fp)
+        )
+        saved_matches = (
+            selected is not None
+            and pin_verified
+            and isinstance(saved_source, dict)
+            and isinstance(saved_source.get('fingerprint'), str)
+            and (not pinned or selected.get('instanceId') == pinned)
+            and _matches_saved_source(selected, saved_source['fingerprint'])
+        )
+        record, effective_mode, status = _external_agent_state(self.service.db, agent_id, current_fp)
+        if effective_mode == 'full' and not saved_matches:
+            status = 'stale'
+        active = effective_mode == 'full' and saved_matches
+        if base['overrides']['session']['mode'] != 'inherit':
+            mode, source = base['overrides']['session']['mode'], 'session'
+        elif active:
+            mode, source = 'full', 'externalAgent'
+        else:
+            mode, source = base['mode'], base['source']
+        revision = (digest({'base': base['revision'], 'externalAgentId': agent_id, 'externalAgent': record})
+                    if active else base['revision'])
+        return {
+            **base,
+            'externalAgentId': agent_id,
+            'externalAgentStatus': status,
+            'mode': mode,
+            'source': source,
+            'revision': revision,
+            'overrides': {**base['overrides'], 'externalAgent': record},
+        }
+
+    def external_approval_full(self, session, revision=None, *, human_origin=False):
+        if self.full(session, revision):
+            return True
+        current = self.external_approval_policy(session, human_origin=human_origin)
+        return current['mode'] == 'full' and (revision is None or current['revision'] == revision)
+
+    def session_report(self, session, *, sanitize_external=False):
+        if _direct_external_agent_id(session) is None:
+            return self.snapshot(session)
+        report = self.external_approval_policy(session, human_origin=True)
+        if sanitize_external and 'externalAgent' in report.get('overrides', {}):
+            report = copy.deepcopy(report)
+            report['overrides']['externalAgent'].pop('endpointFingerprint', None)
+            report['overrides']['externalAgent'].pop('commandId', None)
+        return report
 
     def capture_full(self, session, origin):
         """Capture standing authority; effect owners retain their own facts.
@@ -300,16 +443,36 @@ class AccessMode:
         from .errors import AppError
         if action == 'access.set' and origin not in {'ui', 'user'}:
             raise AppError('Only the user can change access mode.', 403)
-        global_only = args.get('scope') == 'app' and not args.get('sessionId')
-        if global_only and origin not in {'ui', 'user'}:
-            raise AppError('Only the user can manage app-wide access defaults.', 403)
-        if not global_only and not args.get('sessionId'):
-            raise AppError('Choose a chat or the app-wide access settings.', 400)
-        session = None if global_only else (
+        has_session = bool(args.get('sessionId'))
+        has_external = bool(args.get('externalAgentId'))
+        req_scope = args.get('scope')
+        external_only = req_scope == 'externalAgent'
+        global_only = req_scope == 'app' and not has_session
+        if external_only:
+            if origin not in {'ui', 'user'}:
+                raise AppError('Only the user can manage external agent access defaults.', 403)
+            if has_session:
+                raise AppError('Manage external agent access defaults with externalAgentId, without sessionId.', 400)
+            if not has_external:
+                raise AppError('Choose an externalAgentId for externalAgent access settings.', 400)
+            if action == 'access.set' and args['mode'] == 'ask':
+                raise AppError('External agent defaults support Full access or Inherit only.', 400)
+        else:
+            if has_external:
+                raise AppError('externalAgentId is only used with scope externalAgent.', 400)
+            if global_only and origin not in {'ui', 'user'}:
+                raise AppError('Only the user can manage app-wide access defaults.', 403)
+            if not global_only and not has_session:
+                raise AppError('Choose a chat, an external agent, or the app-wide access settings.', 400)
+        session = None if (global_only or external_only) else (
             self.service._session(args['sessionId']) if origin in {'ui', 'user'}
             else self.service.configuration_authority.source(args, origin, caller, allow_descendant=action == 'access.get'))
         def snapshot():
-            return policy(self.service.db, '/', '', global_only=True) if global_only else self.snapshot(session)
+            if external_only:
+                return self.external_agent_snapshot(args['externalAgentId'])
+            if global_only:
+                return policy(self.service.db, '/', '', global_only=True)
+            return self.session_report(session, sanitize_external=origin not in {'ui', 'user'})
         if action == 'access.get':
             return {'accepted': True, 'result': snapshot()}
         identity = command_id or str(uuid.uuid4())
@@ -324,15 +487,33 @@ class AccessMode:
                 admission_check()
             if expected_revision is not None and expected_revision != self.service.state['revision']:
                 raise AppError('The app changed. Refresh its state and retry.', 409)
-            if not global_only:
+            if not global_only and not external_only:
                 session = self.service._session(args['sessionId'])
             current = snapshot()
             if current['revision'] != args['expectedRevision']:
                 raise AppError('Access settings changed. Reload them before saving.', 409)
-            key = keys('/', '')['app'] if global_only else keys(session['workspace'], execution_id(session))[args['scope']]
-            affected = {row['id']: self.snapshot(row) for row in self.service.state['sessions']}
-            record = {'mode': args['mode'], 'revision': current['overrides'][args['scope']]['revision'] + 1,
-                      'updatedAt': time.time(), 'approvedBy': 'user', 'commandId': identity}
+            if external_only:
+                ext_id = args['externalAgentId']
+                fp = None
+                if args['mode'] == 'full':
+                    from .external_conversation import source_identity
+                    selected = _configured_external_endpoint(self.service, ext_id)
+                    if selected is None:
+                        raise AppError('This external agent is not configured on this host.', 404)
+                    fp = source_identity(selected)
+                key = external_agent_key(ext_id)
+                record = {'mode': args['mode'], 'revision': current['overrides']['externalAgent']['revision'] + 1,
+                          'updatedAt': time.time(), 'approvedBy': 'user', 'commandId': identity,
+                          **({'endpointFingerprint': fp} if fp is not None else {})}
+            else:
+                key = keys('/', '')['app'] if global_only else keys(session['workspace'], execution_id(session))[args['scope']]
+                record = {'mode': args['mode'], 'revision': current['overrides'][args['scope']]['revision'] + 1,
+                          'updatedAt': time.time(), 'approvedBy': 'user', 'commandId': identity}
+            def _pair(row):
+                base = self.snapshot(row)
+                ext = self.external_approval_policy(row, human_origin=True, base=base) if _direct_external_agent_id(row) else base
+                return base, ext
+            affected = {row['id']: _pair(row) for row in self.service.state['sessions']}
             fields = ('fileAccessPending', 'configurationPending', 'configurationPendingRevision')
             before = {row['id']: {name: row[name] for name in fields if name in row}
                       for row in self.service.state['sessions']}
@@ -342,13 +523,14 @@ class AccessMode:
                     (key, 'host-access-policy', json.dumps({'commandAction': 'access.record', 'result': record})))
                 changed = set()
                 for row in self.service.state['sessions']:
-                    after = self.snapshot(row)
-                    if after['revision'] != affected[row['id']]['revision']:
+                    after_base, after_ext = _pair(row)
+                    before_base, before_ext = affected[row['id']]
+                    if after_base['revision'] != before_base['revision'] or after_ext['revision'] != before_ext['revision']:
                         changed.add(row['id'])
-                        if after['mode'] != affected[row['id']]['mode'] and not row.get('externalAgent'):
+                        if after_base['mode'] != before_base['mode'] and not row.get('externalAgent'):
                             row.update(fileAccessPending=True, configurationPending=True,
                                 configurationPendingRevision=row.get('configurationPendingRevision', 0) + 1)
-                        if after['mode'] == 'full':
+                        if after_base['mode'] == 'full' or after_ext['mode'] == 'full':
                             self.service._task(self.settle(row['id']))
                 receipt = {'accepted': True, 'commandAction': action, 'result': snapshot()}
                 self.service.db.execute('INSERT INTO commands VALUES(?,?,?)', (identity, fingerprint, json.dumps(receipt)))
@@ -398,7 +580,9 @@ class AccessMode:
     async def _settle_once(self, sid):
         async with self.service.lock:
             session = self.service._session(sid)
-            if not self.full(session):
+            session_full = self.full(session)
+            ext_full = self.external_approval_full(session, human_origin=True)
+            if not session_full and not ext_full:
                 return False
             revision = self.snapshot(session)['revision']
             interruption = session.get('interruptionRevision', 0)
@@ -412,10 +596,24 @@ class AccessMode:
                     continue
                 identity = approval['id']
                 if approval.get('source') == 'external':
+                    current_waiter = self.service.external_conversations.approvals.pending.get(identity)
+                    if current_waiter is None:
+                        continue
+                    if session_full:
+                        ext_revision = revision
+                    else:
+                        human_origin = bool(getattr(current_waiter[2], 'human_origin', False))
+                        ext_policy = self.external_approval_policy(session, human_origin=human_origin)
+                        if ext_policy['mode'] != 'full':
+                            continue
+                        ext_revision = ext_policy['revision']
                     external_before.append((approval, copy.deepcopy(approval)))
-                    reply = self.service.external_conversations.approvals.allow_once(session, approval)
+                    reply = self.service.external_conversations.approvals.allow_once(
+                        session, approval, access_revision=ext_revision)
                     if reply:
                         external_replies.append(reply)
+                    continue
+                if not session_full:
                     continue
                 if identity.startswith('capability:'):
                     grant = authority.record(identity)

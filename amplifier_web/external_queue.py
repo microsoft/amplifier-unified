@@ -129,7 +129,7 @@ async def drain(service, sid, explicit_resume=False):
                 if provenance:
                     extra['answerProvenance'] = copy.deepcopy(provenance)
             message = service._message(session, 'user', item['text'], 'question' if question else 'chat',
-                inputId=item['id'], inputOrigin=captured.get('queueOrigin', 'ui'),
+                inputId=item['id'], inputOrigin=captured.get('queueOrigin') or 'unknown',
                 attachments=copy.deepcopy(item.get('attachments', [])),
                 delivery={'status': 'sending'}, interruptionRevision=revision, **extra)
             owner.capture_recipient(session, message, captured['queueParticipant'])

@@ -64,7 +64,8 @@ class ExternalApprovals:
                         raise asyncio.CancelledError()
                     return copy.deepcopy(CANCELLED)
                 self.expire(session, turn=turn, tool_call_id=tool['toolCallId'])
-                if self.service.access_mode.full(session):
+                human_origin = bool(getattr(turn, 'human_origin', False))
+                if self.service.access_mode.external_approval_full(session, human_origin=human_origin):
                     # Host Full access authorizes this action, never a new
                     # remembered rule in another agent's policy store.
                     once = next((row for row in choices if row['kind'] == 'allow_once'), None)
@@ -170,9 +171,10 @@ class ExternalApprovals:
 
     def commit_full(self, session, replies, snapshots):
         identity = 'external-approval:' + str(uuid.uuid4())
+        revisions = [card.get('accessRevision') for card, _ in snapshots]
         fingerprint = hashlib.sha256(json.dumps(
             ['access.full.settle', session['id'], replies,
-             self.service.access_mode.snapshot(session)['revision']], sort_keys=True).encode()).hexdigest()
+             self.service.access_mode.snapshot(session)['revision'], revisions], sort_keys=True).encode()).hexdigest()
         receipt = {'accepted': True, 'commandAction': 'access.full.settle',
                    'result': {'selected': [{'id': reply[1], 'optionId': reply[2]} for reply in replies]}}
         return self.commit(session, replies, snapshots, identity, fingerprint, receipt)
@@ -202,7 +204,7 @@ class ExternalApprovals:
         # callback. This records a decision, not proof of an executed effect.
         return session['id'], args['id'], choice['optionId']
 
-    def allow_once(self, session, card):
+    def allow_once(self, session, card, *, access_revision=None):
         current = self.pending.get(card['id'])
         if current is None or current[-1] is not card or current[0] != session['id']:
             return None
@@ -213,8 +215,12 @@ class ExternalApprovals:
         choice = next((row for row in card['options'] if row['kind'] == 'allow_once'), None)
         if choice is None:
             return None
+        if access_revision is None:
+            human_origin = bool(getattr(turn, 'human_origin', False))
+            access_revision = self.service.access_mode.external_approval_policy(
+                session, human_origin=human_origin)['revision']
         card.update(status='allow', selectedOptionId=choice['optionId'], selectedOptionKind='allow_once',
-                    approvedBy='full-access', accessRevision=self.service.access_mode.snapshot(session)['revision'])
+                    approvedBy='full-access', accessRevision=access_revision)
         return session['id'], card['id'], choice['optionId']
 
     async def deliver(self, sid, identity, option_id):
@@ -226,9 +232,11 @@ class ExternalApprovals:
             if future.done():
                 return
             session = self.service._session(sid)
+            human_origin = bool(getattr(turn, 'human_origin', False))
             if (not self._current(session, agent_id, turn, remote)
                     or card.get('approvedBy') == 'full-access'
-                    and not self.service.access_mode.full(session, card['accessRevision'])):
+                    and not self.service.access_mode.external_approval_full(
+                        session, card['accessRevision'], human_origin=human_origin)):
                 card.update(status='expired', resolutionReason='external_request_ended')
                 if not self.owner.closing and not self._stopped(session, turn):
                     future.set_result(copy.deepcopy(CANCELLED))
