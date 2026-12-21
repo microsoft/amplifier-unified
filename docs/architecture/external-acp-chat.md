@@ -154,10 +154,15 @@ advertises HTTP MCP support; set `externalCanvas: false` on an external agent
 entry when the peer runs remotely (for example, over an SSH wrapper) and cannot
 reach this host's loopback Canvas MCP endpoint. Three opt-in booleans in a saved
 external-agent entry enable additional tools: `externalOutputs`,
-`externalQuestions` and `externalReturns`. They default off, require
-`externalCanvas` to be enabled, and participate alongside `externalCanvas` in
-the saved endpoint fingerprint; configure them before creating a chat (changing
-them on an existing agent requires a new chat). Capability receipts require the
+`externalQuestions` and `externalReturns`. They default off and require
+`externalCanvas` to be enabled. Unlike `externalCanvas` (whose `false` boundary
+remains pinned in `source_identity()`), these three additive opt-in capabilities
+are excluded from `source_identity()` so toggling them in Settings applies to
+existing chats without requiring a new chat (and legacy pre-change chat
+fingerprints remain compatible). Adding an initial `instanceId` pin to an
+existing unpinned chat is also permitted: the host verifies the connected peer's
+enrolled Instance identity before dispatching and locks that verified pin for
+subsequent turns (refusing later pin swaps or removal with HTTP 409). Capability receipts require the
 peer's HTTP MCP support and successful descriptor attachment.
 
 - `outputs_write(requestId, title, content, variant, subject?)` saves a typed
