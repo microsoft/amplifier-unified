@@ -1071,3 +1071,140 @@ async def test_app_service_sandbox_vm_staging_verify_export_pinning_and_revocati
     finally:
         await app.close()
         srv.close()
+
+
+def test_attach_sandbox_guest_reach_starts_bridge_and_wires_default_qga_transfer(monkeypatch, tmp_path):
+    srv = _UnixReachServer(token="attached-start-token-999")
+    events: list[str] = []
+
+    class _FakeReachBridge:
+        local_socket = srv.socket_path
+
+        def start(self) -> Path:
+            events.append("bridge.start")
+            return self.local_socket
+
+        def close(self) -> None:
+            events.append("bridge.close")
+
+    guest_files: dict[str, bytes] = {}
+
+    def _fake_execute(instance_id, argv, timeout, input_data=None):
+        assert instance_id == "vm-qga-1"
+        assert argv[:3] == ["/usr/bin/python3", "-I", "-c"]
+        assert isinstance(input_data, (bytes, bytearray))
+        header_line, body = input_data.split(b"\n", 1)
+        header = json.loads(header_line.decode("utf-8"))
+        if header["direction"] == "upload":
+            guest_files[header["path"]] = body
+            return SimpleNamespace(
+                exit_code=0,
+                stdout=json.dumps({
+                    "direction": "upload",
+                    "bytes": len(body),
+                    "sha256": hashlib.sha256(body).hexdigest(),
+                }),
+                stderr="",
+            )
+        exported = guest_files[header["path"]]
+        import base64 as _b64
+
+        return SimpleNamespace(
+            exit_code=0,
+            stdout=json.dumps({
+                "direction": "export",
+                "bytes": len(exported),
+                "sha256": hashlib.sha256(exported).hexdigest(),
+                "data": _b64.b64encode(exported).decode("ascii"),
+            }),
+            stderr="",
+        )
+
+    fake_engine = SimpleNamespace(
+        open_reach_bridge=lambda identity, connect_timeout=5.0: _FakeReachBridge(),
+        execute=_fake_execute,
+    )
+
+    from sandbox_computer.engines import reach_bridge as sb_rb
+
+    real_wait = sb_rb.wait_for_reach_health
+
+    def _recording_wait(socket_path, **kw):
+        events.append("wait_for_reach_health")
+        assert "bridge.start" in events, "ReachBridge.start() must run before wait_for_reach_health()"
+        return real_wait(socket_path, **kw)
+
+    monkeypatch.setattr(sb_rb, "wait_for_reach_health", _recording_wait)
+    monkeypatch.setattr(
+        sb_rb,
+        "read_guest_reach_connection",
+        lambda engine, identity, **kw: {"token": "attached-start-token-999", "device_id": "guest-dev-qga"},
+    )
+
+    registered: dict[str, Any] = {}
+    fake_computers = SimpleNamespace(
+        register_guest_bridge=lambda b: registered.__setitem__(b.device_id, b) or b.device_id,
+        unregister_guest_bridge=lambda did: registered.pop(did, None),
+    )
+
+    src = tmp_path / "demo.txt"
+    src.write_bytes(b"hello-from-host")
+    try:
+        with sgr.attach_sandbox_guest_reach(
+            fake_computers,
+            engine=fake_engine,
+            instance_id="vm-qga-1",
+            owner="owner-qga",
+            health_timeout=5.0,
+        ) as attachment:
+            assert events[:2] == ["bridge.start", "wait_for_reach_health"]
+            upload_fn = attachment.bridge.upload_transfer_fn()
+            export_fn = attachment.bridge.export_transfer_fn()
+            assert upload_fn is not None and export_fn is not None
+
+            up_receipt = upload_fn(src, "/workspace/stage-1/demo.txt")
+            assert up_receipt["bytes"] == len(b"hello-from-host")
+            assert up_receipt["sha256"] == hashlib.sha256(b"hello-from-host").hexdigest()
+
+            exp_receipt = export_fn("/workspace/stage-1/demo.txt")
+            assert exp_receipt["data"] == b"hello-from-host"
+            assert exp_receipt["sha256"] == up_receipt["sha256"]
+        assert "bridge.close" in events
+    finally:
+        srv.close()
+
+
+def test_make_engine_qga_transfer_fn_rejects_bad_inputs_and_corrupted_responses(tmp_path):
+    good = tmp_path / "good.txt"
+    good.write_bytes(b"payload")
+    link = tmp_path / "link.txt"
+    link.symlink_to(good)
+
+    bad_exit_engine = SimpleNamespace(
+        execute=lambda *a, **k: SimpleNamespace(exit_code=1, stdout="", stderr="permission denied")
+    )
+    fn_bad_exit = sgr.make_engine_qga_transfer_fn(bad_exit_engine, "vm-1")
+    with pytest.raises(ValueError, match="Unsupported transfer direction"):
+        fn_bad_exit("delete", "/workspace/a.txt", None)
+    with pytest.raises(ValueError, match="must be a normalized file under /workspace/"):
+        fn_bad_exit("export", "/etc/passwd", None)
+    with pytest.raises(ValueError, match="could not be opened safely"):
+        fn_bad_exit("upload", "/workspace/a.txt", link)
+    with pytest.raises(ValueError, match="Guest QGA export failed"):
+        fn_bad_exit("export", "/workspace/a.txt", None)
+
+    corrupt_sha_engine = SimpleNamespace(
+        execute=lambda *a, **k: SimpleNamespace(
+            exit_code=0,
+            stdout=json.dumps({
+                "direction": "export",
+                "bytes": 7,
+                "sha256": "0" * 64,
+                "data": "cGF5bG9hZA==",
+            }),
+            stderr="",
+        )
+    )
+    fn_corrupt = sgr.make_engine_qga_transfer_fn(corrupt_sha_engine, "vm-1")
+    with pytest.raises(ValueError, match="SHA-256 verification"):
+        fn_corrupt("export", "/workspace/a.txt", None)
