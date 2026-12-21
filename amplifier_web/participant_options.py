@@ -62,7 +62,7 @@ def advertised(service, session):
             elif isinstance(item, dict) and item.get('id'):
                 models[item['id']] = item.get('display_name') or item.get('displayName') or item.get('name') or item['id']
         if models:
-            providers[row['id']] = (row.get('displayName') or row['id'], models, entry)
+            providers[row['id']] = (row.get('displayName') or row['id'], models, entry, row)
     if not providers:
         return [], {}
     options, changes = [], {}
@@ -75,19 +75,20 @@ def advertised(service, session):
     if instance not in connections:
         connections[instance or ''] = instance or 'Agent default'
     add('provider', 'Connection', 'model_config', instance or '', connections)
-    for name, (_, models, _) in providers.items():
+    for name, (_, models, _, _) in providers.items():
         changes['provider', name] = {'selection': {'instance': name, 'model': model if model in models else next(iter(models))}}
     if instance not in providers:
         return options, changes
-    _, models, entry = providers[instance]
+    _, models, entry, provider_row = providers[instance]
     display_models = dict(models)
     if model not in models:
         display_models[model or ''] = model or 'Agent default'
     add('model', 'Model', 'model', model or '', display_models)
     for value in models:
         changes['model', value] = {'selection': {'instance': instance, 'model': value}}
+    from .provider_catalog import model_request_efforts
     metadata = entry.get('metadata') or {}
-    efforts = metadata.get('modelListInfo', {}).get('request_reasoning_efforts', {}).get(model)
+    efforts = model_request_efforts(entry, model, provider_row)
     if efforts is None:
         # Only unconditional provider-wide overrides are valid without exact model metadata.
         fields = (metadata.get('configSchema') or {}).get('fields', [])

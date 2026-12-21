@@ -576,3 +576,31 @@ def test_disabled_source_does_not_override_enabled_connection_without_snapshot(t
         result = conversation_bindings(home, tmp_path, 'no-snapshot',
                                        [{'id': 'one', 'connectionKey': expected}])
         assert result['one']['eligible'] is False, patch
+
+
+def test_anthropic_filtered_policy_stripped_from_connection_key_but_kept_in_configuration_key(tmp_path, monkeypatch):
+    from amplifier_web.provider_catalog import connection_key, configuration_key, fingerprint
+    from amplifier_web.setup import PROVIDER_ENV
+    for name in PROVIDER_ENV['provider-anthropic']:
+        monkeypatch.delenv(name, raising=False)
+    base = {'api_key': 'synthetic-anthropic-key'}
+    source = 'git+https://fixture.invalid/anthropic@' + 'a' * 40
+    # Stripping 'filtered' keeps connection_key identical regardless of listing filter value.
+    assert connection_key(tmp_path, 'provider-anthropic', {**base, 'filtered': False}, source) == connection_key(
+        tmp_path, 'provider-anthropic', base, source)
+    assert connection_key(tmp_path, 'provider-anthropic', {**base, 'filtered': True}, source) == connection_key(
+        tmp_path, 'provider-anthropic', base, source)
+    # Non-Anthropic policy key 'hide_dated_models' is NOT stripped for Anthropic.
+    assert connection_key(tmp_path, 'provider-anthropic', {**base, 'hide_dated_models': True}, source) != connection_key(
+        tmp_path, 'provider-anthropic', base, source)
+    # Toggling 'filtered' still invalidates configuration_key when model_filters is absent.
+    assert configuration_key(tmp_path, 'provider-anthropic', {**base, 'filtered': True}, source) != configuration_key(
+        tmp_path, 'provider-anthropic', {**base, 'filtered': False}, source)
+    # Pre-fix binding pair retains exact legacy digest alongside stripped current digest.
+    cfg = {**base, 'filtered': False}
+    previous = fingerprint(['provider-connection-v1', None, 'provider-anthropic', source, cfg,
+                            {name: None for name in PROVIDER_ENV['provider-anthropic']}, {}])
+    current, paired_previous = connection_key(tmp_path, 'provider-anthropic', cfg, source, _binding_pair=True)
+    assert paired_previous == previous
+    assert current == connection_key(tmp_path, 'provider-anthropic', cfg, source)
+    assert current != previous

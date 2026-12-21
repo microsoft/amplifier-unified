@@ -437,3 +437,43 @@ async def test_agent_options_target_exact_attachment_and_use_cached_choices(host
     finally:
         await peer.socket.close()
         await other.socket.close()
+
+
+def test_participant_options_uses_model_defaults_supported_efforts_and_respects_empty_exact_list():
+    from types import SimpleNamespace
+    from amplifier_web.participant_options import advertised
+
+    def build(model, metadata, models):
+        service = SimpleNamespace(state={
+            'runtimeControl': {'s1': {'configuration.catalog': {
+                'providers': [{'id': 'anth', 'displayName': 'Anthropic', 'sharedCatalogKey': 'anth-key'}],
+                'effective': {'instance': 'anth', 'model': model},
+            }}},
+            'modelCatalogs': {'anth-key': {'models': models, 'metadata': metadata}},
+        })
+        return advertised(service, {'id': 's1'})
+
+    # 1) Dynamic model falls back to defaults.supported_reasoning_efforts even when configSchema has show_when.
+    options, _ = build(
+        'claude-opus-6-0',
+        {
+            'modelListInfo': {'request_reasoning_efforts': {'claude-opus-5-6': ['low', 'medium', 'high', 'xhigh', 'max']}},
+            'configSchema': {'fields': [{'id': 'reasoning_effort', 'choices': ['low', 'high'],
+                                         'show_when': {'default_model': 'contains:opus'}}]},
+        },
+        [{'id': 'claude-opus-6-0', 'defaults': {'supported_reasoning_efforts': ['low', 'medium', 'high', 'max']}}],
+    )
+    effort_opt = next((opt for opt in options if opt.id == 'effort'), None)
+    assert effort_opt is not None
+    assert [choice.value for choice in effort_opt.options] == ['default', 'low', 'medium', 'high', 'max']
+
+    # 2) Explicit empty request_reasoning_efforts suppresses effort option despite unconditional configSchema field.
+    options_empty, _ = build(
+        'claude-haiku-3-5',
+        {
+            'modelListInfo': {'request_reasoning_efforts': {'claude-haiku-3-5': []}},
+            'configSchema': {'fields': [{'id': 'reasoning_effort', 'choices': ['low', 'high']}]},
+        },
+        [{'id': 'claude-haiku-3-5'}],
+    )
+    assert all(opt.id != 'effort' for opt in options_empty)
