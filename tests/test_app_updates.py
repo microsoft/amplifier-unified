@@ -1383,7 +1383,8 @@ async def test_restart_preserves_effective_server_overrides_without_saving_them(
     saved=(tmp_path/'config/server.yaml').read_text()
     service.port=9443
     service.server_config=validate_server({**before,'bind':['127.0.0.1','192.0.2.5'],'port':9443,
-        'public_origins':['https://app.example:9443'],'session_ttl_seconds':300,
+        'public_origins':['https://app.example:9443'],'trusted_proxies':['127.0.0.1','10.0.0.0/8'],
+        'session_ttl_seconds':300,
         'tls':{'method':'ca','cert':'custom-cert.pem','key':'custom-key.pem'}})
     options=app_updates.restart_arguments(manager,'/fixture/launcher')
     monkeypatch.setattr(sys,'argv',options)

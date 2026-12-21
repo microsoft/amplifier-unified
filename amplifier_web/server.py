@@ -11,7 +11,8 @@ from aiohttp import web
 from . import __version__
 from .attachments import MAX_REQUEST_BYTES
 from .auth import auth_required, control_token, data_identity, login_page, post_login, session_secret, validated_data_dir, with_history_scope
-from .deployment import canonical_host, load_server_config, validate_origin, validate_server
+from .deployment import canonical_host, is_loopback, load_server_config, validate_origin, validate_server
+from .trusted_proxies import ProxyHeaderError, is_proxied, parse_trusted_networks, resolve_proxied_request
 from .service import AppError, AppService
 from .runtime import RuntimeOperationPending
 from .live_clients import client_context
@@ -60,13 +61,26 @@ def _set_response_headers(response: web.StreamResponse, request: web.Request) ->
 
 @web.middleware
 async def boundaries(request, handler):
-    """Reject rebinding hosts and cross-origin callers before app actions."""
+    """Resolve trusted reverse-proxy headers and reject rebinding hosts before app actions."""
+    try:
+        request = resolve_proxied_request(request, request.app.get("trusted_proxy_networks", ()))
+    except ProxyHeaderError as exc:
+        return web.json_response({"error": str(exc)}, status=400)
     try:
         host = canonical_host(urlsplit("//" + request.host).hostname or "")
     except ValueError:
         host = ""
     if host not in request.app["permitted_hosts"]:
         return web.json_response({"error": "This Host is not configured."}, status=403)
+    if is_proxied(request):
+        try:
+            effective_origin = validate_origin(f"{request.scheme}://{request.host}")
+        except ValueError:
+            return web.json_response({"error": "This Host is not configured."}, status=403)
+        if effective_origin not in request.app["public_origins"]:
+            return web.json_response({"error": "This Host is not configured."}, status=403)
+        if not request.secure and not is_loopback(host):
+            return web.json_response({"error": "HTTPS is required for proxied non-loopback origins."}, status=403)
     try:
         response = await handler(request)
     except web.HTTPException as exc:
@@ -107,6 +121,8 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
     app = web.Application(middlewares=[request_timing, boundaries, auth_required, client_context], client_max_size=MAX_REQUEST_BYTES)
     app["windows_socket_cleanup"] = socket_cleanup
     app["server_config"] = config
+    app["trusted_proxy_networks"] = parse_trusted_networks(config["trusted_proxies"])
+    app["public_origins"] = frozenset(config["public_origins"])
     app["permitted_hosts"] = frozenset({"localhost", "127.0.0.1", "::1"} |
                                        {canonical_host(urlsplit(origin).hostname) for origin in config["public_origins"]})
     app["allowed_origins"] = frozenset(config["public_origins"]) | frozenset(

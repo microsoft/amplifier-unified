@@ -79,7 +79,10 @@ def is_windows() -> bool:
 
 
 def _local_sockets(request) -> bool:
-    """Both real socket ends are this computer's own addresses."""
+    """Both real socket ends are this computer's own addresses, and not forwarded by a reverse proxy."""
+    from .trusted_proxies import is_proxied
+    if is_proxied(request):
+        return False
     if request.transport is None:
         return False
     for name in ("peername", "sockname"):

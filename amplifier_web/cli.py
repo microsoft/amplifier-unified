@@ -41,6 +41,7 @@ def _connection_options(parser):
     binding.add_argument("--bind", action="append", default=None, help="Address to bind (may be repeated)")
     binding.add_argument("--host", help="Alias for one --bind address")
     parser.add_argument("--public-origin", action="append", default=None, help="Exact public HTTP(S) origin (may be repeated)")
+    parser.add_argument("--trusted-proxy", action="append", default=None, help="Trusted reverse-proxy IP or CIDR range (may be repeated)")
     parser.add_argument("--tls-cert")
     parser.add_argument("--tls-key")
     parser.add_argument("--session-ttl", dest="session_ttl_seconds", type=int)
@@ -206,6 +207,7 @@ def _server_overrides(args: argparse.Namespace) -> dict:
     overrides = {
         "port": args.port,
         "public_origins": args.public_origin,
+        "trusted_proxies": getattr(args, "trusted_proxy", None),
         "session_ttl_seconds": args.session_ttl_seconds,
     }
     if args.bind is not None:
@@ -224,7 +226,7 @@ def _server_overrides(args: argparse.Namespace) -> dict:
 
 
 def _print_completion(shell: str) -> None:
-    words = "serve open tui acp run continue tool access doctor reset config service update channel setup-tls browsers completion password key sign-out --username --stdin --remove --port --workspace --data-dir --no-open --bind --host --public-origin --tls-cert --tls-key --session-ttl --version"
+    words = "serve open tui acp run continue tool access doctor reset config service update channel setup-tls browsers completion password key sign-out --username --stdin --remove --port --workspace --data-dir --no-open --bind --host --public-origin --trusted-proxy --tls-cert --tls-key --session-ttl --version"
     if shell == "bash":
         print('complete -W "' + words + '" amplifier')
     elif shell == "zsh":
