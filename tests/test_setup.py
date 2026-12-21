@@ -618,6 +618,26 @@ async def test_guided_default_effort_is_narrow_and_provider_default_differs_from
         assert manager.store.read(workspace,'local')==before
 
 @pytest.mark.asyncio
+async def test_guided_setup_validates_dynamically_discovered_model_efforts(manager,tmp_path):
+    workspace=str(tmp_path)
+    await manager.perform('providers.save',{'workspace':workspace,'id':'first','module':'provider-anthropic',
+        'config':{'default_model':'claude-future-6-0'}})
+    from amplifier_web.provider_catalog import model_key
+    key=model_key(manager.catalog_key({'id':'first'},workspace))
+    async def load():
+        return {
+            'providerMetadata':{'configSchema':{'fields':[{'id':'reasoning_effort','choices':['low','high']}]}},
+            'models':[{'id':'claude-future-6-0','defaults':{'supported_reasoning_efforts':['low','medium','xhigh']}}],
+        }
+    await manager.catalog.get(key,load)
+    await manager.perform('providers.finishSetup',{'workspace':workspace,'id':'first',
+        'model':'claude-future-6-0','effort':'xhigh','scope':'local'})
+    assert manager.config(workspace).providers[0]['config']['reasoning_effort']=='xhigh'
+    with pytest.raises(ValueError,match='unavailable for this model'):
+        await manager.perform('providers.finishSetup',{'workspace':workspace,'id':'first',
+            'model':'claude-future-6-0','effort':'high','scope':'local'})
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('protection',['custom-balanced','explicit-profile','multiple-providers'])
 async def test_guided_setup_never_replaces_existing_routing(manager,tmp_path,protection):
     workspace=str(tmp_path)
