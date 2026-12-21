@@ -43,6 +43,7 @@ from .sandbox_guest_reach import (
     is_guest_workspace_file_url,
     plan_guest_artifact_exports,
     plan_workspace_staging,
+    prune_verification_exports,
     stage_single_workspace_file,
     validate_guest_export_path,
     validate_relative_stage_path,
@@ -1361,6 +1362,13 @@ async def verify_web_deliverable_fast(
                 if guest_bridge is None:
                     return _unknown("Sandbox VM guest bridge is unavailable for artifact export.")
                 assert resolved_export_dir is not None
+                if export_root is None:
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(
+                            prune_verification_exports,
+                            resolved_export_dir.parent,
+                            keep_names={resolved_export_dir.name},
+                        )
                 try:
                     export_root_path, validated_exports = await asyncio.to_thread(
                         plan_guest_artifact_exports,

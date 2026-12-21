@@ -1581,3 +1581,282 @@ async def test_portable_entry_file_percent_encoding_and_per_file_cancellation_pa
     assert exported_paths == ["/workspace/out/one.txt"]
     assert partial_export_res["exportedArtifacts"]["partial"] is True
     assert [f["guestPath"] for f in partial_export_res["exportedArtifacts"]["files"]] == ["/workspace/out/one.txt"]
+
+
+def test_portable_computers_environment_attachment_lifecycle_and_close_guest_bridges(tmp_path):
+    """Portable check: environment attachment tracking, superseding, detach, and idempotent close_guest_bridges."""
+    from amplifier_web.computers import Computers
+
+    computers = Computers(SimpleNamespace(state={}, smart_tools=None, db=None))
+    events: list[tuple[str, str]] = []
+
+    def _make_bridge(device_id: str):
+        return SimpleNamespace(
+            device_id=device_id,
+            close=lambda: events.append(("bridge_close", device_id)),
+        )
+
+    def _make_attachment(device_id: str):
+        bridge = _make_bridge(device_id)
+        computers.register_guest_bridge(bridge)
+        return sgr.GuestReachAttachment(
+            computers=computers,
+            bridge=bridge,
+            reach_bridge=SimpleNamespace(close=lambda: events.append(("reach_close", device_id))),
+            health={"status": "ok"},
+        )
+
+    first = _make_attachment("sandbox-vm-env1-a")
+    computers.attach_environment_guest_reach("env1", first)
+    assert computers.environment_guest_attachment("env1") is first
+
+    # Superseding env1 detaches the previous attachment cleanly without disturbing the new one.
+    second = _make_attachment("sandbox-vm-env1-b")
+    computers.attach_environment_guest_reach("env1", second)
+    assert computers.environment_guest_attachment("env1") is second
+    assert computers.guest_bridge("sandbox-vm-env1-a") is None
+    assert computers.guest_bridge("sandbox-vm-env1-b") is second.bridge
+    assert ("reach_close", "sandbox-vm-env1-a") in events
+
+    # Detaching an unknown env returns False; detaching env1 cleans up and returns True.
+    assert computers.detach_environment_guest_reach("missing-env") is False
+    assert computers.detach_environment_guest_reach("env1") is True
+    assert computers.environment_guest_attachment("env1") is None
+    assert computers.guest_bridge("sandbox-vm-env1-b") is None
+    assert ("reach_close", "sandbox-vm-env1-b") in events
+
+    # close_guest_bridges detaches tracked environment attachments AND closes standalone bridges idempotently.
+    tracked = _make_attachment("sandbox-vm-env2")
+    computers.attach_environment_guest_reach("env2", tracked)
+    standalone = _make_bridge("sandbox-vm-standalone")
+    computers.register_guest_bridge(standalone)
+
+    closed = computers.close_guest_bridges()
+    assert closed == 2
+    assert computers.environment_guest_attachment("env2") is None
+    assert computers.guest_bridges() == ()
+    assert ("reach_close", "sandbox-vm-env2") in events
+    assert ("bridge_close", "sandbox-vm-standalone") in events
+    assert computers.close_guest_bridges() == 0
+
+
+def test_portable_prune_verification_exports_age_count_bytes_and_keep_names(tmp_path):
+    """Portable check: prune_verification_exports enforces age/count/bytes oldest-first and keeps unrelated/active dirs."""
+    # Missing base or regular-file base returns zero cleanly.
+    assert sgr.prune_verification_exports(tmp_path / "does-not-exist") == {
+        "removed": 0, "removedBytes": 0, "kept": 0, "keptBytes": 0,
+    }
+    regular_file = tmp_path / "not-a-dir"
+    regular_file.write_text("hi", encoding="utf-8")
+    assert sgr.prune_verification_exports(regular_file) == {
+        "removed": 0, "removedBytes": 0, "kept": 0, "keptBytes": 0,
+    }
+
+    with pytest.raises(ValueError):
+        sgr.prune_verification_exports(tmp_path, max_runs=-1)
+    with pytest.raises(ValueError):
+        sgr.prune_verification_exports(tmp_path, max_age_seconds=-1.0)
+    with pytest.raises(ValueError):
+        sgr.prune_verification_exports(tmp_path, max_total_bytes=-1)
+    with pytest.raises(ValueError):
+        sgr.prune_verification_exports(tmp_path, max_runs=True)
+
+    base = tmp_path / "verification-exports"
+    base.mkdir()
+    unrelated_dir = base / "notes"
+    unrelated_dir.mkdir()
+    (unrelated_dir / "keep.txt").write_bytes(b"u" * 500)
+    unrelated_file = base / "README.txt"
+    unrelated_file.write_bytes(b"readme")
+
+    now = 1_700_000_000.0
+
+    def _mk_run(name: str, age_s: float, size: int) -> Path:
+        run_dir = base / name
+        sub = run_dir / "sub"
+        sub.mkdir(parents=True)
+        (sub / "artifact.bin").write_bytes(b"x" * size)
+        ts = now - age_s
+        os.utime(run_dir, (ts, ts))
+        return run_dir
+
+    r_expired = _mk_run("sess1-run-000000000001", age_s=7200, size=100)
+    r_old = _mk_run("sess1-run-000000000002", age_s=300, size=200)
+    r_mid = _mk_run("run-000000000003", age_s=200, size=300)
+    r_new = _mk_run("sess2-run-000000000004", age_s=100, size=250)
+    r_active = _mk_run("sess2-run-000000000005", age_s=5000, size=400)  # older than max_age, but in keep_names!
+
+    # 1. Age + count + total bytes pruning while keeping active run and unrelated entries.
+    summary = sgr.prune_verification_exports(
+        base,
+        max_runs=3,
+        max_age_seconds=3600,
+        max_total_bytes=700,
+        keep_names={r_active.name},
+        now=now,
+    )
+    # r_expired evicted by age (100B); remaining: r_active(400), r_old(200), r_mid(300), r_new(250) -> 4 > max_runs=3
+    # -> r_old(200B) evicted by count; remaining bytes = 400+300+250 = 950 > 700 -> r_mid(300B) evicted by bytes;
+    # kept: r_active(400) + r_new(250) = 650 <= 700.
+    assert summary == {"removed": 3, "removedBytes": 600, "kept": 2, "keptBytes": 650}
+    assert not r_expired.exists()
+    assert not r_old.exists()
+    assert not r_mid.exists()
+    assert r_new.exists()
+    assert r_active.exists()
+    assert unrelated_dir.exists() and (unrelated_dir / "keep.txt").read_bytes() == b"u" * 500
+    assert unrelated_file.exists()
+
+    # 2. Even with max_runs=0 and max_total_bytes=0, keep_names is strictly preserved.
+    summary2 = sgr.prune_verification_exports(
+        base,
+        max_runs=0,
+        max_age_seconds=0,
+        max_total_bytes=0,
+        keep_names={r_active.name},
+        now=now,
+    )
+    assert summary2 == {"removed": 1, "removedBytes": 250, "kept": 1, "keptBytes": 400}
+    assert not r_new.exists()
+    assert r_active.exists()
+
+
+@_POSIX_ONLY
+def test_prune_verification_exports_refuses_symlinks_without_following(tmp_path):
+    """POSIX check: prune_verification_exports never follows symlinked export_base, child dirs, or nested links."""
+    real_target = tmp_path / "real-target"
+    real_target.mkdir()
+    target_run = real_target / "run-aaaaaaaaaaaa"
+    target_run.mkdir()
+    (target_run / "data.txt").write_bytes(b"precious")
+
+    # 1. Symlinked export_base is refused with zero side effects.
+    base_link = tmp_path / "base-link"
+    base_link.symlink_to(real_target, target_is_directory=True)
+    res = sgr.prune_verification_exports(base_link, max_runs=0, max_age_seconds=0)
+    assert res == {"removed": 0, "removedBytes": 0, "kept": 0, "keptBytes": 0}
+    assert (target_run / "data.txt").read_bytes() == b"precious"
+
+    # 2. Symlinked child matching run-dir pattern is skipped; external target untouched.
+    base = tmp_path / "verification-exports"
+    base.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_bytes(b"keep-me")
+    child_link = base / "run-bbbbbbbbbbbb"
+    child_link.symlink_to(outside, target_is_directory=True)
+
+    # 3. Regular run dir containing symlinks to outside files/dirs unlinks only the symlinks, never outside targets.
+    regular_run = base / "run-cccccccccccc"
+    regular_run.mkdir()
+    (regular_run / "ok.txt").write_bytes(b"hello")
+    (regular_run / "link-file").symlink_to(outside / "secret.txt")
+    (regular_run / "link-dir").symlink_to(outside, target_is_directory=True)
+
+    res2 = sgr.prune_verification_exports(base, max_runs=0, max_age_seconds=0)
+    assert res2 == {"removed": 1, "removedBytes": 5, "kept": 0, "keptBytes": 0}
+    assert not regular_run.exists()
+    assert child_link.is_symlink()
+    assert (outside / "secret.txt").read_bytes() == b"keep-me"
+
+
+@pytest.mark.asyncio
+async def test_portable_app_service_close_detaches_guest_bridges_and_prunes_exports(tmp_path):
+    """Portable check: AppService.close() detaches guest bridges and runs best-effort verification export pruning."""
+    data_dir = tmp_path / "app-data"
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    app = AppService(data_dir, workspace=ws)
+
+    closed: list[str] = []
+    tracked_bridge = SimpleNamespace(device_id="sandbox-vm-close-tracked", close=lambda: closed.append("tracked-bridge"))
+    app.computers.register_guest_bridge(tracked_bridge)
+    attachment = sgr.GuestReachAttachment(
+        computers=app.computers,
+        bridge=tracked_bridge,
+        reach_bridge=SimpleNamespace(close=lambda: closed.append("tracked-reach")),
+        health={"status": "ok"},
+    )
+    app.computers.attach_environment_guest_reach("env-close-1", attachment)
+
+    standalone_bridge = SimpleNamespace(
+        device_id="sandbox-vm-close-standalone",
+        close=lambda: closed.append("standalone-bridge"),
+    )
+    app.computers.register_guest_bridge(standalone_bridge)
+
+    exports_base = data_dir / "artifacts" / "verification-exports"
+    old_run = exports_base / "sess-run-111122223333"
+    old_run.mkdir(parents=True)
+    (old_run / "old.txt").write_bytes(b"expired")
+    ancient = 1_000_000_000.0
+    os.utime(old_run, (ancient, ancient))
+    unrelated = exports_base / "keep-notes"
+    unrelated.mkdir()
+    (unrelated / "note.txt").write_bytes(b"stay")
+
+    await app.close()
+
+    assert app.computers.guest_bridges() == ()
+    assert app.computers.environment_guest_attachment("env-close-1") is None
+    assert "tracked-reach" in closed
+    assert "standalone-bridge" in closed
+    assert not old_run.exists()
+    assert (unrelated / "note.txt").read_bytes() == b"stay"
+
+
+@pytest.mark.asyncio
+async def test_portable_deliverable_verification_prunes_old_managed_exports_keeping_active_run(tmp_path):
+    """Portable check: managed export path prunes expired runs before exporting while preserving active run."""
+    data_dir = tmp_path / "data"
+    exports_base = data_dir / "artifacts" / "verification-exports"
+    expired_run = exports_base / "sess_1-run-abcdef012345"
+    expired_run.mkdir(parents=True)
+    (expired_run / "stale.txt").write_bytes(b"stale")
+    os.utime(expired_run, (1_000_000_000.0, 1_000_000_000.0))
+
+    async def _fake_call(_device_id, method, params=None, **_kwargs):
+        params = params or {}
+        if method == "browser.open":
+            return {"structuredContent": {"request_id": "r1", "result": {"status": "completed", "target": {"id": "tab-1", "url": params["url"]}}}}
+        if method == "browser.observe":
+            return {"structuredContent": {"request_id": "r2", "result": {"status": "completed", "target": {"id": "tab-1"}, "title": "OK", "text": "Count: 1"}}}
+        if method == "browser.action" and params.get("action") == "console":
+            return {"structuredContent": {"request_id": "r3", "result": {"status": "completed", "pageerror_captured": True, "errors_dropped": 0, "entries": []}}}
+        if method == "browser.action":
+            return {"structuredContent": {"request_id": "r4", "result": {"status": "completed", "target": {"id": "tab-1"}, "result": []}}}
+        return {"structuredContent": {"request_id": "r5", "result": {"status": "completed"}}}
+
+    bridge = SimpleNamespace(
+        device_id="sandbox-vm-prune",
+        session_id="sess_1",
+        browser_ready=True,
+        vm_isolated=True,
+        disposable=True,
+        network_policy="none",
+        socket_ready=lambda: True,
+        upload_transfer_fn=lambda: None,
+        export_transfer_fn=lambda: (lambda guest_path: {"data": b"fresh-artifact"}),
+    )
+    computers = SimpleNamespace(
+        rows=list,
+        call=_fake_call,
+        guest_bridge=lambda did: bridge if did == bridge.device_id else None,
+        guest_bridges=lambda: (bridge,),
+        project=lambda _sid=None: {"devices": []},
+    )
+    fake_app = SimpleNamespace(computers=computers, data_dir=data_dir)
+
+    res = await dv.verify_web_deliverable_fast(
+        fake_app,
+        session_id="sess_1",
+        surface="sandbox_vm",
+        url="file:///workspace/stage-1/index.html",
+        interactions=[{"action": "click", "selector": "#inc", "expectText": "Count: 1"}],
+        export_artifacts=["/workspace/out/fresh.txt"],
+    )
+    assert res["state"] == "verified_fast"
+    assert not expired_run.exists()
+    exported_path = Path(res["exportedArtifacts"]["files"][0]["hostPath"])
+    assert exported_path.is_file()
+    assert exported_path.read_bytes() == b"fresh-artifact"

@@ -18,6 +18,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
+import time
 from typing import Any, Callable, Mapping, Sequence
 import uuid
 
@@ -35,6 +36,7 @@ MAX_EXPORT_TOTAL_BYTES = 32 * 1024 * 1024  # 32 MiB
 
 _DEVICE_ID_RE = re.compile(r"^[!-~]{1,200}$")
 _STAGE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
+_EXPORT_RUN_DIR_RE = re.compile(r"^(?:[A-Za-z0-9._-]{1,32}-)?run-[0-9a-f]{12}$")
 _METHOD_RE = re.compile(r"^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$")
 _BROWSER_METHOD_RE = re.compile(r"^browser\.[a-z][a-z0-9_]*$")
 
@@ -1679,6 +1681,158 @@ def export_guest_artifacts(
         "exportRoot": str(root),
         "files": exported_files,
         "totalBytes": total_bytes,
+    }
+
+
+def _dir_regular_bytes_nofollow(directory: Path) -> int:
+    """Sum regular-file byte sizes under ``directory`` without following any symbolic links."""
+    total = 0
+    for root, _dirs, files in os.walk(directory, topdown=True, followlinks=False):
+        root_path = Path(root)
+        for filename in files:
+            try:
+                info = (root_path / filename).lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                total += info.st_size
+    return total
+
+
+def _rmtree_nofollow(directory: Path) -> bool:
+    """Delete ``directory`` without following any symbolic links; returns True on confirmed removal."""
+    try:
+        info = directory.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return False
+    try:
+        for root, dirs, files in os.walk(directory, topdown=False, followlinks=False):
+            root_path = Path(root)
+            for filename in files:
+                os.unlink(root_path / filename)
+            for dirname in dirs:
+                child = root_path / dirname
+                child_info = child.lstat()
+                if stat.S_ISLNK(child_info.st_mode):
+                    os.unlink(child)
+                else:
+                    os.rmdir(child)
+        os.rmdir(directory)
+        return True
+    except OSError:
+        return False
+
+
+def _scan_export_runs(base: Path, keep: set[str]) -> list[tuple[float, str, Path, int, bool]]:
+    runs: list[tuple[float, str, Path, int, bool]] = []
+    with os.scandir(base) as entries:
+        for entry in entries:
+            if entry.is_symlink() or not _EXPORT_RUN_DIR_RE.fullmatch(entry.name):
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                continue
+            entry_path = Path(entry.path)
+            size_bytes = _dir_regular_bytes_nofollow(entry_path)
+            runs.append((info.st_mtime, entry.name, entry_path, size_bytes, entry.name in keep))
+    runs.sort(key=lambda item: (item[0], item[1]))
+    return runs
+
+
+def _select_evicted_runs(
+    runs: list[tuple[float, str, Path, int, bool]],
+    *,
+    current_time: float,
+    max_runs: int,
+    max_age_seconds: float,
+    max_total_bytes: int,
+) -> tuple[list[tuple[float, str, Path, int, bool]], list[tuple[float, str, Path, int, bool]]]:
+    evict: list[tuple[float, str, Path, int, bool]] = []
+    remaining: list[tuple[float, str, Path, int, bool]] = []
+    for run in runs:
+        mtime, _name, _path, _size, is_kept = run
+        if not is_kept and (current_time - mtime) > max_age_seconds:
+            evict.append(run)
+        else:
+            remaining.append(run)
+
+    while len(remaining) > max_runs:
+        victim_idx = next((idx for idx, item in enumerate(remaining) if not item[4]), None)
+        if victim_idx is None:
+            break
+        evict.append(remaining.pop(victim_idx))
+
+    remaining_bytes = sum(item[3] for item in remaining)
+    while remaining_bytes > max_total_bytes:
+        victim_idx = next((idx for idx, item in enumerate(remaining) if not item[4]), None)
+        if victim_idx is None:
+            break
+        victim = remaining.pop(victim_idx)
+        remaining_bytes -= victim[3]
+        evict.append(victim)
+
+    return evict, remaining
+
+
+def prune_verification_exports(
+    export_base: Path | str,
+    *,
+    max_runs: int = 20,
+    max_age_seconds: float = 24 * 3600,
+    max_total_bytes: int = 128 * 1024 * 1024,
+    keep_names: set[str] | frozenset[str] | None = None,
+    now: float | None = None,
+) -> dict[str, int]:
+    """Prune old managed verification-export run directories safely without following symlinks."""
+    if type(max_runs) is not int or max_runs < 0:
+        raise ValueError("max_runs must be a non-negative integer.")
+    if isinstance(max_age_seconds, bool) or not isinstance(max_age_seconds, (int, float)) or not math.isfinite(max_age_seconds) or max_age_seconds < 0:
+        raise ValueError("max_age_seconds must be a non-negative finite number.")
+    if type(max_total_bytes) is not int or max_total_bytes < 0:
+        raise ValueError("max_total_bytes must be a non-negative integer.")
+    current_time = time.time() if now is None else float(now)
+    if isinstance(now, bool) or not math.isfinite(current_time):
+        raise ValueError("now must be a finite timestamp.")
+
+    base = Path(export_base)
+    try:
+        base_info = base.lstat()
+    except OSError:
+        return {"removed": 0, "removedBytes": 0, "kept": 0, "keptBytes": 0}
+    if stat.S_ISLNK(base_info.st_mode) or not stat.S_ISDIR(base_info.st_mode):
+        return {"removed": 0, "removedBytes": 0, "kept": 0, "keptBytes": 0}
+
+    keep = set(keep_names) if keep_names else set()
+    runs = _scan_export_runs(base, keep)
+    to_evict, remaining = _select_evicted_runs(
+        runs,
+        current_time=current_time,
+        max_runs=max_runs,
+        max_age_seconds=float(max_age_seconds),
+        max_total_bytes=max_total_bytes,
+    )
+
+    removed = 0
+    removed_bytes = 0
+    for run in to_evict:
+        if _rmtree_nofollow(run[2]):
+            removed += 1
+            removed_bytes += run[3]
+        else:
+            remaining.append(run)
+
+    return {
+        "removed": removed,
+        "removedBytes": removed_bytes,
+        "kept": len(remaining),
+        "keptBytes": sum(item[3] for item in remaining),
     }
 
 
