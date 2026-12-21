@@ -129,6 +129,8 @@ def pins(path):
     require(data['schemaVersion'] == 1 and data['platform'] == 'linux/amd64', 'Unsupported pin format/platform')
     names = set()
     for row in data['repositories']:
+        owner = row.get('owner', 'microsoft')
+        require(owner in ('microsoft', 'bkrabach'), 'Unexpected repository owner')
         require(re.fullmatch(r'amplifier[-a-z0-9]+', row['name']) and row['name'] not in names, 'Invalid/duplicate repository')
         names.add(row['name'])
         require(re.fullmatch(r'[a-f0-9]{40}', row['commit']), 'Exact repository revision required')
@@ -592,7 +594,7 @@ def guest_prepare():
     sources = {}
     for row in data['repositories']:
         target = GUEST / 'repos' / row['name']
-        remote = 'https://github.com/microsoft/' + row['name']
+        remote = f"https://github.com/{row.get('owner', 'microsoft')}/{row['name']}"
         if row.get('private'):
             require(digest(GUEST / 'loop.bundle') == identity['loopBundleSha256'], 'Loop bundle mismatch')
             command(['git', 'clone', '--quiet', GUEST / 'loop.bundle', target], env=env)

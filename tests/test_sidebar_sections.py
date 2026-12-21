@@ -1,5 +1,6 @@
 """Sidebar sections share history, keep filters independent, and bound pages."""
 from copy import deepcopy
+import time
 
 import pytest
 
@@ -71,7 +72,10 @@ def test_rejects_invalid_section_state(patch):
 
 
 async def test_sections_are_agent_visible_client_local_and_do_not_fork_history(service):
-    service.state['sessions'] += [{**chat(f'alpha-{i}', recent=i), 'workspace':service.state['workspaces'][0]['path'], 'messages':[]} for i in range(60)]
+    now = int(time.time())
+    for row in service.state['sessions']:
+        row.update(recentActivityAt=now - 100, navigationActivityAt=now - 100)
+    service.state['sessions'] += [{**chat(f'alpha-{i}', recent=now - 60 + i), 'workspace':service.state['workspaces'][0]['path'], 'messages':[]} for i in range(60)]
     service.state['pinnedSessionIds'] = ['alpha', 'beta']
     service._save()
     before = deepcopy(service.state['sessions'])

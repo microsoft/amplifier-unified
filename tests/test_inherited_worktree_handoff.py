@@ -34,7 +34,7 @@ async def test_commissioned_root_can_leave_inherited_checkout_without_adopting_i
     app, creator, peer, borrowed = inherited
     if nested:
         await generation(app, peer, 'nested-creator', ['commission:brief'])
-        created = await commission(app, peer, 'nested-commission', returnNotification=False)
+        created = await commission(app, peer, 'nested-commission', returnNotification=False, isolation='shared')
         await initial_accepted(app, created['initialInputId'])
         peer = app._session(created['sessionId'])
     # The captured placement remains valid after the original owner moves away.

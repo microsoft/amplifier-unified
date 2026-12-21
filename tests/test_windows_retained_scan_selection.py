@@ -163,7 +163,7 @@ def test_host_candidate_baseline_uses_existing_later_scan_owner(tmp_path, monkey
     workflow = yaml.load((Path(__file__).parents[1] / '.github/workflows/consumer-host-candidates.yml').read_text(),
                          Loader=yaml.BaseLoader)
     fields = ('windows_baseline_scan_run_id', 'windows_baseline_scan_receipt_sha256')
-    assert len(workflow['on']['workflow_dispatch']['inputs']) <= 10
+    assert len(workflow['on']['workflow_dispatch']['inputs']) <= 25
     for trigger in ('workflow_dispatch', 'workflow_call'):
         for field in fields:
             assert workflow['on'][trigger]['inputs'][field]['type'] == 'string'

@@ -194,7 +194,9 @@ async def test_cache_never_retains_raw_provider_failure_body(tmp_path):
     async def bad():raise RuntimeError('https://secret-user:secret-password@private.test')
     with pytest.raises(RuntimeError):await cache.get(('providers.models','key'),bad)
     assert 'secret' not in cache.path.read_text()
-    assert 'RuntimeError' in cache.entry(('providers.models','key'))['error']
+    entry = cache.entry(('providers.models','key'))
+    assert "Couldn't load the model list right now" in entry['error']
+    assert entry['diagnostic']['category'] == 'RuntimeError'
 
 
 async def test_shared_roster_marks_conversation_override_ineligible(catalog_app):

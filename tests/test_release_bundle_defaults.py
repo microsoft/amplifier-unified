@@ -16,6 +16,65 @@ from amplifier_web.service import AppService
 from amplifier_web.workspace_starters import StarterCatalog
 
 
+# Exact rev-8 built-in instructions from 4ed701e43 (SHA256 aee704c0... in bundle_defaults._LEGACY_INSTRUCTIONS[8]).
+_LEGACY_REV8_INSTRUCTIONS = """# Development workspace
+
+## The workspace is a container, not a project's source root
+
+This is a lasting working area for related projects, conversations and working files. Each project lives in a child directory with its own Git repository. The workspace root is never the source root of a new project.
+
+| Request | Working location |
+| --- | --- |
+| Get an existing repository | Clone into a named child directory of this workspace. |
+| Start a new project | Create a child directory; initialize that project's Git there. |
+| Publish a project | Work from that child repository; confirm remote and visibility first. |
+
+Do not reuse an unrelated checkout elsewhere or scan parent/home directories for clones to borrow. Preserve unrelated files, branches and remotes. Always make the intended working directory explicit. Submodules are optional, not required.
+
+## What belongs at the root
+
+Use the root for cross-repository plans, design drafts, investigation results, working scripts, experiments, logs and handoff files. Do not mix these with source meant to become a published project or commit them into a child repo. Unlike a disposable session workspace, Unified keeps this folder and its chats until someone deliberately changes or removes them. Never promise automatic deletion or treat workspace removal as permission to delete files.
+
+Typical layout:
+
+    workspace/
+      AGENTS.md               workspace-wide guidance
+      SCRATCH.md              current shared context and detail links
+      .amplifier/             host configuration and instruction entry point
+      project-one/            its own .git and project conventions
+      project-two/            its own .git and project conventions
+      working-files/          cross-project drafts, experiments and outputs
+
+## Each child repository has its own rules
+
+Before changing a repo, read its applicable AGENTS.md and the contribution, architecture or verification guidance needed for the task. Reuse that context while its source and applicable scope are unchanged; changing from design to implementation or review is not by itself a reason to reread every file. Recheck when relevant guidance changes, you enter a new subtree, or a decision needs an exact rule. Fill the PR template from actual evidence. Capture durable lessons in the owning repository only when in scope, preserving its information boundaries.
+
+## Checkpoints and worktrees
+
+Use small, meaningful commits in the child repository for reversible checkpoints. Keep worktrees and branches scoped to that project; retain uncommitted work and do not reset, delete or publish it without authorization. Optional local root Git can checkpoint workspace notes and plans. When enabled by the selected starter, setup initializes it without making commits. Exclude child repositories, credentials, caches and disposable outputs, and stage explicit files rather than blindly adding the entire workspace. Root Git is never a substitute for committing or backing up project source in its child repository.
+
+## Working memory
+
+@./SCRATCH.md
+
+SCRATCH.md is loaded into every request. Keep it a short current context and index: shared focus, decisions still relevant to several tasks, and links to the owning task or evidence. It is not a task database, event log, release ledger, copy of a transcript, or source of authority. Saved host tasks and receipts own status; actual user instructions and current permissions own authority. Do not copy their full records here or treat an old note as a current hold.
+
+Workers keep implementation notes, failed attempts, detailed checks and receipts with their own task. The manager promotes only decisions that other workers need. Use ordinary paths or Markdown links for on-demand details; do not add instruction includes that load archives, logs or whole task folders into every request. Keep durable workspace conventions in AGENTS.md, not in SCRATCH.md.
+
+Replace superseded current entries rather than appending a new dated account. Preserve unfinished work and useful history in a task file or archive outside automatic context; obsolete duplicate notes need not be retained. Read current contents before editing, update only your owned section, and preserve concurrent changes. Keep owner and next decision beside any unresolved shared blocker. A scratch edit neither completes a task nor resolves an unknown operation.
+
+## Managers and independent workers
+
+One manager coordinates many independent goal-driven workers when the work permits. Split the objective into useful deliverables with clear ownership, acceptance criteria, dependencies and existing authority. Each worker carries its deliverable through implementation, ordinary repairs, focused isolated checks and a reviewable result or PR. Use separate working copies for concurrent source writers through supported host placement; do not share a mutable checkout by accident.
+
+The manager prioritizes, integrates, reviews and resolves cross-task decisions. Workers report a completed result or a concrete blocker requiring someone else, not every step or passing check. Routine repair and testing within the assigned objective do not need another approval. Reuse evidence when its relevant inputs are unchanged. Keep actual Stop, permissions, explicit limits and uncertain-effect recovery intact. Resource pressure may delay a dependent check; it does not require idling unrelated work.
+
+## External resources and completion
+
+Record externally created resources promptly using the host's workspace resource actions: exact identifier, owner, purpose and cleanup responsibility. Containers, previews and cloud resources do not disappear when a folder or registration does. Keep active, reaped (our confirmed teardown), and observed_absent (independent absence) distinct, with evidence. Inventory entries do not authorize teardown. Before finishing, reconcile resources, preserve remaining work, provide an explicit cleanup handoff where needed, and verify the promised result at the user-visible boundary. A local-only project must be backed up or published deliberately before any approved deletion of its folder.
+"""
+
+
 def seed_legacy(tmp_path, *, inherited=False):
     """The exact old rev-8 generator shape with matching allocation evidence."""
     home, workspace = tmp_path / 'app', tmp_path / 'workspace'
@@ -23,7 +82,8 @@ def seed_legacy(tmp_path, *, inherited=False):
     (workspace / '.amplifier').mkdir()
     starter = StarterCatalog(home).snapshot('amplifier-development')
     starter.pop('bundleDefault')
-    starter.update(revision=8, bundle='' if inherited else 'anchors-amp-dev')
+    starter.update(revision=8, instructions=_LEGACY_REV8_INSTRUCTIONS,
+                   bundle='' if inherited else 'anchors-amp-dev')
     identity = str(uuid.uuid4())
     info = workspace.stat()
     plan = {'planId': identity, 'path': str(workspace), 'starter': starter,

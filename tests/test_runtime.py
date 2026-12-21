@@ -202,14 +202,6 @@ async def test_restart_authority_is_rechecked_after_startup_waits(tmp_path, monk
         if boundary == 'spawn': entered.set(); await release.wait()
         return proc
     monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
-    if boundary == 'qualification':
-        command = manager.command
-        manager.command = None
-        monkeypatch.setattr(manager, '_command', lambda *args, **kwargs: command)
-        async def qualify(*args, **kwargs):
-            entered.set(); await release.wait()
-            return None
-        monkeypatch.setattr('amplifier_web.runtime_profiles.ensure', qualify)
     if boundary == 'admission':
         lock = manager._locks.setdefault(session['id'], asyncio.Lock())
         await lock.acquire()

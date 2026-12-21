@@ -360,8 +360,11 @@ async def test_provider_probe_errors_are_visible(manager,tmp_path):
     import sys
     child=tmp_path/'probe.py';child.write_text("import json; print(json.dumps({'error':'private-provider-body', 'diagnostic':{'stage':'metadata','category':'AuthenticationError'}}))")
     manager.probe_command=[sys.executable,str(child)]
-    with pytest.raises(ValueError,match='AuthenticationError'):
+    with pytest.raises(ValueError,match="Couldn't load the model list right now") as raised:
         await manager.perform('providers.schema',{'module':'provider-openai','workspace':str(tmp_path)})
+    assert 'private-provider-body' not in str(raised.value)
+    entry = manager.catalog.entry(('providers.schema', manager.catalog_key({'module':'provider-openai'}, str(tmp_path))))
+    assert entry['diagnostic'] == {'stage': 'metadata', 'category': 'AuthenticationError'}
 
 
 @pytest.mark.parametrize('exit_code,output', [(1, ''), (0, 'not-json')])
@@ -697,7 +700,7 @@ async def test_removed_connections_are_excluded_from_preference_order(manager,tm
     for identity in ('a','b','c'):await manager.perform('providers.save',{**args,'id':identity})
     await manager.perform('providers.remove',{'workspace':str(tmp_path),'id':'b'})
     result=await manager.perform('providers.reorder',{'workspace':str(tmp_path),'ids':['c','a'],'expectedIds':['a','c']})
-    assert not next(row for row in result['providers'] if row['id']=='b')['enabled']
+    assert [row['id'] for row in result['providers']]==['c','a']
 
 
 async def test_explicit_test_retries_failed_probe_without_waiting_for_catalog_ttl(manager, tmp_path):
@@ -819,7 +822,8 @@ else:
         if outcome!='timeout':gate.touch()
         await asyncio.wait_for(manager.logins['chatgpt']['task'],3)
     login=manager.login_state('chatgpt')
-    saved=manager.store.read(tmp_path,'local')['config']['providers'][0]
+    providers=manager.store.read(tmp_path,'local').get('config',{}).get('providers',[])
+    saved=providers[0] if providers else None
     assert json.loads(original.read_text())['access_token']=='legacy-private'
     if outcome in {'success','permission-missing'}:
         assert login['status']=='completed'
@@ -834,7 +838,7 @@ else:
         if outcome not in {'removed','adopted'}:assert saved['config']['token_file_path']==str(original)
         if outcome=='failure':assert manager.store.read(tmp_path,'local')==before
         if outcome=='edited':assert saved['config']['default_model']=='changed'
-        if outcome=='removed':assert 'chatgpt' in manager.store.read(tmp_path,'local')['configurator']['disabled']['providers']
+        if outcome=='removed':assert saved is None
     assert candidate.exists() is (outcome in {'success','permission-missing','adopted','adopted-disabled'})
     assert list(candidate.parent.glob('registration-*.json'))
     assert (tmp_path/'import-host.json' if existing_mode=='chatgpt_plan' else manager.home/'config'/'chatgpt-host.json').exists()

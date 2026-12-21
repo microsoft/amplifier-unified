@@ -184,6 +184,7 @@ async def test_release_check_requires_exact_recipe_revision(monkeypatch):
         calls.append(name)
         return {'channel': name, 'recipe': selected, 'artifact': artifact('recipe.json')}
     monkeypatch.setattr(release_channels, 'resolve', resolve)
+    monkeypatch.setattr(release_channels, 'resolve_shell', lambda _: None)
     monkeypatch.setattr(consumer_updates, 'current_delivery', lambda: None)
     monkeypatch.setattr(app_updates, '_composed_bootstrap_ready', AsyncMock(return_value=True))
     monkeypatch.setattr(release_channels, 'read_public', lambda _, *, limit: (_ for _ in ()).throw(OSError('notes unavailable')))
@@ -222,6 +223,7 @@ async def test_same_application_version_tracks_selected_runtime_recipe(monkeypat
                         lambda: {'current': '1.2.3', 'status': 'not_checked', 'canInstall': True})
     monkeypatch.setattr(consumer_updates, 'current_delivery', lambda: {'recipe': current})
     monkeypatch.setattr(release_channels, 'resolve', resolve)
+    monkeypatch.setattr(release_channels, 'resolve_shell', lambda _: None)
     monkeypatch.setattr(release_channels, 'read_public', no_public_read)
     monkeypatch.setattr(app_updates, '_composed_bootstrap_ready', AsyncMock(return_value=True))
     no_fallback = AsyncMock(side_effect=AssertionError('The selected recipe owns the runtime'))
@@ -836,6 +838,7 @@ async def test_release_check_keeps_closed_failure_boundary_and_recovery(error,re
         if failing:raise error
         return {'channel':name,'recipe':selected,'artifact':artifact('recipe.json')}
     monkeypatch.setattr(release_channels,'resolve',resolve)
+    monkeypatch.setattr(release_channels,'resolve_shell',lambda _:None)
     result=await app_updates.check()
     assert result['status']=='check_failed'
     assert result['checkStage']=='release_metadata' and result['checkReason']==reason
@@ -1361,6 +1364,7 @@ async def test_installed_ahead_of_release_is_explicit_and_never_tracks_main(monk
     selected=recipe('0.0.1' if ahead else __version__, sequence=1 if ahead else 2)
     current=recipe(__version__)
     monkeypatch.setattr(release_channels,'resolve',lambda name:{'channel':name,'recipe':selected,'artifact':artifact('recipe.json')})
+    monkeypatch.setattr(release_channels,'resolve_shell',lambda _:None)
     monkeypatch.setattr(consumer_updates,'current_delivery',lambda:{'recipe':current})
     monkeypatch.setattr(app_updates,'process',AsyncMock(side_effect=AssertionError('No moving branch lookup')))
     result=await app_updates.check()

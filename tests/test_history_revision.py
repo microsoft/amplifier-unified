@@ -315,13 +315,10 @@ async def test_revision_preserves_earlier_execution_and_reconciles_after_restart
     original_receipt = path.read_bytes()
     native = controls.store.directory(identity) / 'transcript.jsonl'
     native_before = native.read_bytes()
-    # Existing assistance and uncertain paid claims are not recovery inputs.
-    app.db.execute("INSERT INTO suggestion_requests VALUES ('old-request','old-source')")
-    app.db.execute('UPDATE suggestion_cache_policy SET legacy=1')
-    app.db.execute('INSERT INTO suggestion_success_cache VALUES (?,?,?,?,?)',
-                   ('owner', identity, 'prior-source', '{"status":"empty","suggestion":null}', 1))
-    tables = ('suggestion_requests', 'suggestion_cache_policy',
-              'suggestion_success_cache', 'suggestion_fresh_completion')
+    # Existing assistance cache entries are not recovery inputs.
+    app.db.execute('INSERT INTO suggestion_cache VALUES (?,?,?,?)',
+                   (identity, 'prior-source', 'Old suggestion', 1.0))
+    tables = ('suggestion_cache',)
     suggestions = {table: list(app.db.execute(f'SELECT * FROM {table}')) for table in tables}
     app._publish();await app.close()
     from test_automatic_history import ObservedRuntime
@@ -339,7 +336,7 @@ async def test_revision_preserves_earlier_execution_and_reconciles_after_restart
     assert native.read_bytes() == native_before and path.read_bytes() == original_receipt
     assert runtime.started == runtime.sent == []
     assert {table: list(app.db.execute(f'SELECT * FROM {table}')) for table in tables} == suggestions
-    assert not app.prompt_suggestions.jobs and app.prompt_suggestions._manager is None
+    assert not app.prompt_suggestions.jobs and not app.prompt_suggestions.records
     await app.close()
 
 

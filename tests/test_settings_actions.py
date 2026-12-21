@@ -14,8 +14,8 @@ from test_agent_canvas_scope import app, caller, command
 async def test_settings_catalog_is_single_passive_call(app, monkeypatch):
     monkeypatch.setattr(app, '_flush_pending_progress', AsyncMock(side_effect=AssertionError('not needed')))
     result = await app.app_bridge('get_state', {'path': '/settings/catalog', 'query': 'chat width'}, caller(app))
-    assert result['total'] == 1
-    row = result['entries'][0]
+    assert result['total'] == 2
+    row = next(item for item in result['entries'] if item['id'] == 'appearance.chat-width')
     assert row['label'] == 'Chat width' and row['pageId'] == 'appearance'
     assert row['breadcrumbs'][0] == 'Settings' and result['revision']
 

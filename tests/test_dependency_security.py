@@ -5,7 +5,6 @@ the artifact group) in AMPLIFIER_SECURITY_WHEELS. It never accesses the network
 or a serving runtime. The projection deliberately qualifies these dependencies,
 not the unrelated Git provider/bundle graph or live adoption.
 """
-import asyncio
 import hashlib
 import json
 import os
@@ -14,7 +13,6 @@ import shutil
 import subprocess
 import sys
 import tomllib
-from types import SimpleNamespace
 
 from packaging.requirements import Requirement
 from packaging.version import Version
@@ -100,7 +98,75 @@ print(json.dumps({name:version(name) for name in ("Pillow", "filelock", "python-
 '''
 
 
-async def test_real_worker_resolution_fresh_and_supported_upgrade(tmp_path, monkeypatch):
+def test_packaged_generation_upgrade_and_rollback_preserve_baseline_receipts(tmp_path):
+    """Live packaged generation promotion and rollback preserve baseline receipts and reject tampering."""
+    from amplifier_web import application_generations as generations
+
+    home = tmp_path / "home"
+    bootstrap = tmp_path / "bootstrap"
+    dist_info = bootstrap / "lib/python3.13/site-packages/amplifier_unified-0.1.0.dist-info"
+    dist_info.mkdir(parents=True)
+    (dist_info / "METADATA").write_text("Name: amplifier-unified\nVersion: 0.1.0\n", encoding="utf-8")
+
+    def seed_generation(revision, generation, version, digest):
+        folder = generations.directory(home, revision, generation)
+        (folder / "payload/runtime").mkdir(parents=True)
+        (folder / "payload/runtime/manifest.json").write_text(
+            json.dumps({"version": version, "revision": revision, "digest": digest}), encoding="utf-8",
+        )
+        validated = {
+            "revision": revision,
+            "generation": generation,
+            "version": version,
+            "componentDigest": digest,
+            "consumerBundle": {
+                "version": version,
+                "revision": revision,
+                "target": "linux-x86_64",
+                "manifestSha256": digest,
+            },
+        }
+        (folder / "validated.json").write_text(json.dumps(validated), encoding="utf-8")
+        return folder, validated
+
+    def snapshot_tree(root):
+        return {
+            str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(root.rglob("*")) if p.is_file()
+        }
+
+    old_folder, old_validated = seed_generation("a" * 40, "1" * 32, "0.1.0", "c" * 64)
+    new_folder, new_validated = seed_generation("b" * 40, "2" * 32, "0.2.0", "d" * 64)
+    baseline_before = snapshot_tree(old_folder)
+
+    previous = generations.promote(home, old_validated, bootstrap)
+    assert generations.active(home) == previous
+    assert previous["folder"] == old_folder and previous["prefix"] == old_folder / "payload/python"
+
+    promoted = generations.promote(home, new_validated, bootstrap, retain_previous=True)
+    assert generations.active(home) == promoted
+    assert promoted["folder"] == new_folder and promoted["version"] == "0.2.0"
+    assert promoted["previous"]["generation"] == old_validated["generation"]
+    assert snapshot_tree(old_folder) == baseline_before
+    upgraded_before = snapshot_tree(new_folder)
+
+    expected_bootstrap = generations.bootstrap_identity(bootstrap)
+    with pytest.raises(ValueError, match="previous application generation"):
+        generations.restore(home, promoted, {**previous, "version": "9.9.9"},
+                            bootstrap, expected_bootstrap=expected_bootstrap)
+    with pytest.raises(ValueError, match="changed during recovery"):
+        generations.restore(home, promoted, previous, bootstrap,
+                            expected_bootstrap={**expected_bootstrap, "digest": "0" * 64})
+    assert generations.active(home) == promoted
+
+    generations.restore(home, promoted, previous, bootstrap, expected_bootstrap=expected_bootstrap)
+    assert generations.active(home) == previous
+    assert snapshot_tree(old_folder) == baseline_before
+    assert snapshot_tree(new_folder) == upgraded_before
+
+
+async def test_real_worker_fresh_resolution_excludes_vulnerable_versions(tmp_path, monkeypatch):
+    """Opt-in offline wheel resolution proves fresh worker graphs resolve above security floors."""
     wheelhouse = os.environ.get("AMPLIFIER_SECURITY_WHEELS")
     uv = shutil.which("uv")
     if not wheelhouse:
@@ -142,71 +208,21 @@ async def test_real_worker_resolution_fresh_and_supported_upgrade(tmp_path, monk
     current = environments.prepare_project(home, content=old)
     _, old_versions = await sync(current)
     assert old_versions == {"Pillow": "12.3.0", "filelock": "4.2.1"}
-    baseline = environments.receipt_directory(home)
-    baseline.mkdir(parents=True)
-    (baseline / "runtime.toml").write_bytes(old)
-    (baseline / "runtime.lock").write_bytes((current / "uv.lock").read_bytes())
-    before = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in baseline.iterdir()}
-    old_lock = (current / "uv.lock").read_bytes()
-    monkeypatch.setattr("amplifier_web.update_sequence.included_sources", lambda: (set(), []))
-    offered = next(row for row in environments.inventory(home) if row["kind"] == "runtime environment")
-    assert offered["eligible"] and offered["status"] == "update"
-
-    class Diagnostics:
-        async def run(self, _label, function, *args, **kwargs):
-            result = function(*args, **kwargs)
-            return await result if asyncio.iscoroutine(result) else result
-
-    generation = "a" * 32
-    manager = SimpleNamespace(home=home, diagnostics=Diagnostics())
-    prepared = await environments.stage(manager, generation, [offered], finalize=False)
-    staged_lock = (prepared / "uv.lock").read_bytes()
-    _, upgraded_versions = await sync(prepared, locked=True)
-    assert (prepared / "uv.lock").read_bytes() == staged_lock
-    assert prepared != current
-    assert fresh_versions == upgraded_versions == {"Pillow": "13.0.0", "filelock": "4.3.3"}
-    from amplifier_web.runtime_qualification import freeze, verify_recorded
-    final = await freeze(manager, generation, prepared)
-    receipt = environments.receipt_directory(home, generation)
-    verify_recorded(final, receipt)
-    assert (final / "uv.lock").read_bytes() == (receipt / "runtime.lock").read_bytes()
-    upgraded_python, frozen_versions = await sync(final, locked=True)
-    assert frozen_versions == upgraded_versions
+    assert fresh_versions == {"Pillow": "13.0.0", "filelock": "4.3.3"}
     # This oracle must reject the old interpreter even though its image APIs work.
     assert all(Version(old_versions[name]) < Version(fixed_version)
                for name, fixed_version in (("Pillow", "13.0.0"), ("filelock", "4.3.3")))
-    assert (current / "uv.lock").read_bytes() == old_lock
-    assert {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in baseline.iterdir()} == before
-    for label, python in (("fresh", fresh_python), ("upgrade", upgraded_python)):
-        (tmp_path / label).mkdir(exist_ok=True)
-        artifact_result = subprocess.run(
-            [str(python), "-I", "-c", ARTIFACT_SMOKE, str(tmp_path / label / "artifacts")],
-            capture_output=True, text=True, timeout=30)
-        assert artifact_result.returncode == 0, artifact_result.stderr
-        subprocess.run([str(python), "-I", str(ROOT / "tests/test_filelock_compatibility.py")],
-                       check=True, timeout=30)
-    # No active pointer or old environment was changed by preparation. Exercise
-    # actual launch selection on synthetic pointers only, then restore baseline.
-    assert not (home / "updates/active.json").exists()
-    from amplifier_web.runtime import RuntimeManager
-    pointer = home / "updates/active.json"
-    pointer.write_text(json.dumps({"current": generation, "previous": None}))
-    selected_command = RuntimeManager()._command(home=home)
-    assert Path(RuntimeManager.project_path(selected_command)) == final
-    assert "--locked" in selected_command
-    pointer.write_text(json.dumps({"current": None, "previous": generation}))
-    rollback_command = RuntimeManager()._command(home=home)
-    assert Path(RuntimeManager.project_path(rollback_command)) == current
-    assert "--locked" in rollback_command
-    _, still_old = await sync(current, locked=True)
-    assert still_old == old_versions
-    assert {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in baseline.iterdir()} == before
+    (tmp_path / "fresh-artifacts").mkdir(exist_ok=True)
+    artifact_result = subprocess.run(
+        [str(fresh_python), "-I", "-c", ARTIFACT_SMOKE, str(tmp_path / "fresh-artifacts" / "artifacts")],
+        capture_output=True, text=True, timeout=30)
+    assert artifact_result.returncode == 0, artifact_result.stderr
+    subprocess.run([str(fresh_python), "-I", str(ROOT / "tests/test_filelock_compatibility.py")],
+                   check=True, timeout=30)
     if output := os.environ.get("AMPLIFIER_TEST_ARTIFACTS"):
         Path(output, "security-runtime.json").write_text(json.dumps({
-            "scope": "Offline dependency-focused worker projection, not full Git graph or live adoption",
-            "old": old_versions, "fresh": fresh_versions, "upgrade": upgraded_versions,
-            "baselineReceiptSha256": before, "baselinePreserved": True,
-            "frozenGraphVerified": True, "generationAndRollbackCommandSelection": True,
+            "scope": "Offline fresh-resolution worker wheel projection, not upgrade/rollback or live adoption",
+            "old": old_versions, "fresh": fresh_versions,
             "artifactSmoke": ["PNG", "JPEG", "GIF", "TIFF", "docx", "pptx", "xlsx", "pdf"],
-            "filelockSmoke": "fresh and upgraded interpreters; sync contention/nesting and async timeout/cancellation/exception",
+            "filelockSmoke": "fresh interpreter; sync contention/nesting and async timeout/cancellation/exception",
         }, indent=2) + "\n")

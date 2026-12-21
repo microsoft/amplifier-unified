@@ -60,7 +60,7 @@ def test_current_host_direct_dependency_packages_are_in_qualification_manifest(t
     # The lock maps distribution names to source packages (memory's distribution
     # differs from its repository). Historical qualification revisions may differ;
     # every active host direct dependency must still have an explicit build.
-    selected = {('https://github.com/microsoft/' + row['name'], package)
+    selected = {(f"https://github.com/{row.get('owner', 'microsoft')}/{row['name']}", package)
                 for row in data['repositories'] for package in row['packages']}
     names = ['amplifier-unified', 'amplifier-core']
     for row in lock['package']:
@@ -215,7 +215,7 @@ def test_catalog_preparation_requires_real_discovery_provenance_and_cache(tmp_pa
     dist = SimpleNamespace(files=[] if change == 'missing-record' else [Record()],
                            locate_file=lambda row: helper)
     modules = {}
-    fake_sys = SimpleNamespace(executable='/owned/python', modules=modules)
+    fake_sys = SimpleNamespace(executable='/owned/python', modules=modules, dont_write_bytecode=False)
     environment = {'PATH': '/owned/bin', 'TMPDIR': '/owned/tmp', 'API_KEY': 'must-not-cross'}
     gate = None
 
@@ -285,6 +285,7 @@ def test_catalog_preparation_requires_real_discovery_provenance_and_cache(tmp_pa
 
         accounts = CanonicalAccounts()
         fake_sys.executable = sys.executable
+        fake_sys.dont_write_bytecode = sys.dont_write_bytecode
         environment = dict(os.environ)
     if change == 'warm-cache':
         snapshot()
@@ -552,6 +553,16 @@ def test_pins_require_exact_sources(tmp_path):
     path = tmp_path / 'pins.json'
     path.write_text(json.dumps(data))
     with pytest.raises(ValueError, match='Exact repository'):
+        adapter.pins(path)
+
+
+@pytest.mark.parametrize('owner', ['evil', 'octocat', 'Microsoft', '', None])
+def test_pins_reject_unknown_repository_owner(tmp_path, owner):
+    data = json.loads((ROOT / 'scripts/default-installed-pins.json').read_text())
+    data['repositories'][0]['owner'] = owner
+    path = tmp_path / 'pins-bad-owner.json'
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match='Unexpected repository owner'):
         adapter.pins(path)
 
 

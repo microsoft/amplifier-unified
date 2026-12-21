@@ -867,7 +867,7 @@ def test_autonomous_handoff_provenance_classification_and_malformed_shapes():
                 'mode': 'full', 'origin': 'agent', 'intent': 'autonomous', **overrides}
 
     state = state_fixture()
-    state['view']['navChatScope'] = 'all'
+    state['view'].update(navChatScope='all', navAge='all')
     state['sessions'] = [
         chat('human', recent=20),
         chat('full-auto-agent', recent=19, handoffProvenance=prov()),
