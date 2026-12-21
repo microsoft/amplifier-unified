@@ -7080,7 +7080,8 @@ class AppService:
             if input_origin is not None:
                 origin_id = input_origin['clientId']
                 live = origin_id in snapshot['canvasContext']['connectedClientIds']
-                snapshot['inputOrigin'] = {**input_origin, 'status': 'client' if live else 'unavailable'}
+                meta = self.clients.transport_metadata(origin_id)
+                snapshot['inputOrigin'] = {**input_origin, 'status': 'client' if live else 'unavailable', **meta}
                 if not live or snapshot['canvasContext']['clientId'] != origin_id:
                     snapshot['computerVisual'] = {'available': False, 'captureMode': 'explicit-frame',
                                                  'reason': 'Screen consent requires the connected originating browser.'}

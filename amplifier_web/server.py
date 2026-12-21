@@ -210,6 +210,7 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
         # Revoke pending in-memory enrollment before it could mint a new device
         # credential; the persisted device owner has already revoked old tokens.
         app['device_pairing'].pending.clear()
+        service.clients.clear_transport_metadata()
         from .auth import refresh_sessions
         refresh_sessions(app, streams)  # Its owner also clears Windows entry grants.
 
