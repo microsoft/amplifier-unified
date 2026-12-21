@@ -9,6 +9,7 @@ import copy
 from collections.abc import MutableMapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+import ipaddress
 import json
 import re
 import time
@@ -85,6 +86,7 @@ class ClientViews:
         self.saved_raw = {}
         self._pending_raw = {}
         self.startup_selections = {}
+        self.transport_meta = {}
         service.db.execute("CREATE TABLE IF NOT EXISTS client_views (id TEXT PRIMARY KEY, value TEXT NOT NULL)")
         for identity, value in service.db.execute("SELECT id,value FROM client_views"):
             self.records[identity] = json.loads(value)
@@ -95,6 +97,80 @@ class ClientViews:
             self.startup_selections[identity] = (
                 self.records[identity].get('selectedSessionId'),
                 self.records[identity].get('selectedWorkspaceId'))
+
+    @staticmethod
+    def _has_ip_peer(remote) -> bool:
+        if not isinstance(remote, str):
+            return False
+        addr = remote.strip()
+        if not addr:
+            return False
+        if addr.lower() == "localhost":
+            return True
+        try:
+            ipaddress.ip_address(addr)
+            return True
+        except ValueError:
+            return False
+
+    def observe_transport(self, identity, request=None, *, remote=None, host=None, user_agent=None):
+        """Record ephemeral, non-identifying client locality and platform in memory only.
+
+        Informational hint only, never an authorization signal. Replaces prior metadata
+        atomically on each observation so stale values never survive an unknown transport.
+        Reuses ``browser_entry._on_this_computer`` when an HTTP request is supplied so
+        loopback-forwarded remote browsers (e.g. ``tailscale serve --tcp``) with a
+        non-loopback ``Host`` report ``remote`` instead of a false ``local``. A local
+        port forward using a ``localhost`` Host (such as ``ssh -L``) cannot be told apart
+        from a local browser; a same-machine browser using a LAN/Tailscale hostname
+        safely reports ``remote``. Never persists to SQLite and never stores raw IP
+        addresses or raw User-Agent headers.
+        """
+        if not isinstance(identity, str) or identity not in self.records:
+            return
+        from .browser_entry import _on_this_computer, loopback_host
+        from .deployment import canonical_host, is_loopback
+        from .setup_page import detect_platform
+        from urllib.parse import urlsplit
+
+        meta = {}
+        if request is not None:
+            peer = request.remote
+            transport = getattr(request, "transport", None)
+            if transport is not None:
+                peername = transport.get_extra_info("peername")
+                if isinstance(peername, tuple) and peername and isinstance(peername[0], str):
+                    peer = peername[0]
+            if self._has_ip_peer(peer):
+                meta["locality"] = "local" if _on_this_computer(request) else "remote"
+            ua = request.headers.get("User-Agent")
+        else:
+            if self._has_ip_peer(remote):
+                peer_local = loopback_host(remote.strip())
+                host_local = True
+                if host is not None:
+                    try:
+                        host_local = is_loopback(canonical_host(urlsplit("//" + host).hostname or ""))
+                    except ValueError:
+                        host_local = False
+                meta["locality"] = "local" if (peer_local and host_local) else "remote"
+            ua = user_agent
+
+        if isinstance(ua, str) and ua.strip():
+            meta["platform"] = detect_platform(ua).value
+
+        if meta:
+            self.transport_meta[identity] = meta
+        else:
+            self.transport_meta.pop(identity, None)
+
+    def clear_transport_metadata(self):
+        self.transport_meta.clear()
+
+    def transport_metadata(self, identity) -> dict[str, str]:
+        if not isinstance(identity, str) or identity not in self.records:
+            return {}
+        return dict(self.transport_meta.get(identity) or {})
 
     @staticmethod
     def validate(identity):

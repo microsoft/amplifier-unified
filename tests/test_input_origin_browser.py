@@ -222,3 +222,148 @@ async def test_origin_capture_and_private_read_use_same_browser(origin):
     result = await task
     retained = await bridge('computer.visual.read', {'captureId': result['result']['id']})
     assert retained['_image'] == png and retained['source']['label'] == 'input-browser'
+
+
+async def test_input_origin_reports_ephemeral_locality_and_platform_without_leaking_raw_fields(origin):
+    app, sid, worker = origin
+    bridge = main_bridge(worker)
+    # 1. Local loopback IPv4 + Linux user-agent
+    app.clients.observe_transport(
+        'input-browser',
+        remote='127.0.0.1',
+        host='127.0.0.1:8765',
+        user_agent='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/135.0.0.0 Safari/537.36',
+    )
+    state = await bridge('get_state', {})
+    assert state['inputOrigin'] == {
+        'clientId': 'input-browser',
+        'status': 'client',
+        'locality': 'local',
+        'platform': 'linux',
+    }
+
+    # 2. Loopback peer with a non-loopback Host (e.g. tailscale serve --tcp) MUST report remote.
+    app.clients.observe_transport(
+        'input-browser',
+        remote='127.0.0.1',
+        host='thinkstation.tailnet.ts.net:8443',
+        user_agent='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36',
+    )
+    assert (await bridge('get_state', {}))['inputOrigin'] == {
+        'clientId': 'input-browser',
+        'status': 'client',
+        'locality': 'remote',
+        'platform': 'macos',
+    }
+
+    # 3. IPv6 loopback & IPv4-mapped loopback with loopback host classify as local
+    for addr in ('::1', '::ffff:127.0.0.1', 'localhost'):
+        app.clients.observe_transport('input-browser', remote=addr, host='localhost:8765')
+        assert (await bridge('get_state', {}))['inputOrigin']['locality'] == 'local'
+
+    # 4. Remote Tailscale/LAN peer + macOS user-agent -> locality='remote', platform='macos'
+    remote_ip = '100.64.0.42'
+    raw_ua = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/135.0.0.0 Safari/537.36'
+    app.clients.observe_transport('input-browser', remote=remote_ip, user_agent=raw_ua)
+    remote_state = await bridge('get_state', {})
+    assert remote_state['inputOrigin'] == {
+        'clientId': 'input-browser',
+        'status': 'client',
+        'locality': 'remote',
+        'platform': 'macos',
+    }
+    # Raw IP and raw User-Agent must NEVER appear in inputOrigin or persisted SQLite client_views.
+    app.clients.save()
+    rows = app.db.execute('SELECT value FROM client_views').fetchall()
+    persisted = '\n'.join(row[0] for row in rows)
+    assert remote_ip not in persisted
+    assert 'Macintosh' not in persisted
+    assert 'locality' not in persisted
+    assert 'platform' not in persisted
+
+    # 5. Transition from known -> unknown transport replaces metadata atomically (no stale carry-over).
+    app.clients.observe_transport('input-browser', remote=None, user_agent=None)
+    assert (await bridge('get_state', {}))['inputOrigin'] == {'clientId': 'input-browser', 'status': 'client'}
+
+    app.clients.observe_transport('input-browser', remote='100.64.0.42', user_agent=raw_ua)
+    app.clients.observe_transport('input-browser', remote='/var/run/amplifier.sock', user_agent=None)
+    assert (await bridge('get_state', {}))['inputOrigin'] == {'clientId': 'input-browser', 'status': 'client'}
+
+    # 6. Disconnected origin preserves last observed transport hint alongside status='unavailable'.
+    app.clients.observe_transport('input-browser', remote='100.64.0.42', user_agent=raw_ua)
+    for queue in list(app.queues):
+        app.unsubscribe(queue)
+    assert (await bridge('get_state', {}))['inputOrigin'] == {
+        'clientId': 'input-browser',
+        'status': 'unavailable',
+        'locality': 'remote',
+        'platform': 'macos',
+    }
+
+    # 7. Unattached / unknown client IDs cannot accumulate transport_meta
+    app.clients.observe_transport('unknown-client', remote='192.168.1.9', user_agent='Windows')
+    assert 'unknown-client' not in app.clients.transport_meta
+    assert app.clients.transport_metadata('unknown-client') == {}
+
+
+async def test_live_http_attach_tcp_forward_and_reset_clear_transport_metadata(authenticated_client, tmp_path):
+    from aiohttp.test_utils import make_mocked_request
+    from amplifier_web.live_clients import client_context
+    from amplifier_web.server import create_app
+    from test_service import Runtime
+
+    app = await create_app(tmp_path, preload_providers=False, workspace=tmp_path,
+                           runtime=Runtime(), voice=False, background_updates=False)
+    service = app['service']
+    client = await authenticated_client(app)
+
+    # 1. Real /api/clients/attach over loopback socket with loopback Host -> local + linux
+    attach_res = await client.post(
+        '/api/clients/attach',
+        json={'clientId': 'live-browser', 'kind': 'web', 'protocolVersion': 1, 'includeState': False},
+        headers={'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36'},
+    )
+    assert attach_res.status == 200
+    assert service.clients.transport_metadata('live-browser') == {'locality': 'local', 'platform': 'linux'}
+
+    # 2. Unauthenticated public route with X-Amplifier-Client cannot spoof or overwrite transport_meta.
+    unauth = await client.get(
+        '/api/health',
+        headers={
+            'X-Amplifier-Client': 'live-browser',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+        },
+        cookies={},
+    )
+    assert unauth.status == 200
+    assert service.clients.transport_metadata('live-browser') == {'locality': 'local', 'platform': 'linux'}
+
+    # 3. Authenticated middleware request arriving on loopback peer with non-loopback Host
+    #    (tailscale serve --tcp) and spoofed X-Forwarded-For MUST report remote + macos.
+    class _FakeTransport:
+        def get_extra_info(self, name):
+            if name in ('peername', 'sockname'):
+                return ('127.0.0.1', 54321)
+            return None
+
+    async def ok_handler(_req):
+        return 'ok'
+
+    fwd_req = make_mocked_request(
+        'GET', '/api/state',
+        headers={
+            'Host': 'thinkstation.tailnet.ts.net:8443',
+            'X-Amplifier-Client': 'live-browser',
+            'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) Safari/605.1.15',
+            'X-Forwarded-For': '127.0.0.1',
+        },
+        transport=_FakeTransport(),
+        app=app,
+    )
+    fwd_req['history_scope'] = 'a' * 64
+    await client_context(fwd_req, ok_handler)
+    assert service.clients.transport_metadata('live-browser') == {'locality': 'remote', 'platform': 'macos'}
+
+    # 4. Reset transient access clears cached transport metadata explicitly.
+    service.clear_reset_access()
+    assert service.clients.transport_metadata('live-browser') == {}
