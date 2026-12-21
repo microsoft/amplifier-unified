@@ -159,7 +159,10 @@ external-agent entry enable additional tools: `externalOutputs`,
 remains pinned in `source_identity()`), these three additive opt-in capabilities
 are excluded from `source_identity()` so toggling them in Settings applies to
 existing chats without requiring a new chat (and legacy pre-change chat
-fingerprints remain compatible). Capability receipts require the
+fingerprints remain compatible). Adding an initial `instanceId` pin to an
+existing unpinned chat is also permitted: the host verifies the connected peer's
+enrolled Instance identity before dispatching and locks that verified pin for
+subsequent turns (refusing later pin swaps or removal with HTTP 409). Capability receipts require the
 peer's HTTP MCP support and successful descriptor attachment.
 
 - `outputs_write(requestId, title, content, variant, subject?)` saves a typed

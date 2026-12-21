@@ -370,20 +370,27 @@ class ExternalConversations:
             raise AppError(str(exc), 409) from None
         sources = session['_externalAgentSource']
         source = sources['participants'][binding['id']] if 'participants' in sources else sources
+        pinned = (session.get('_externalAgentPins') or {}).get(binding['id'])
+        if pinned and selected.get('instanceId') != pinned:
+            raise AppError('The selected external endpoint changed. The saved execution binding was preserved.', 409)
         if not _matches_saved_source(selected, source['fingerprint']):
             raise AppError('The selected external endpoint changed. The saved execution binding was preserved.', 409)
         return binding, selected, source
 
     def _reconcile_connected_participant(self, session, identity, participant):
-        """Refresh endpoint on a connected participant, enforce any newly added pin, and ratchet it."""
+        """Refresh endpoint on a connected participant, enforce any newly added pin, and lock it once verified."""
         from .acp_participant import INSTANCE
         binding, selected, source = self.selected(session, identity)
         participant.sync_endpoint(selected)
         participant.verify_enrolled_instance()
-        if (selected.get('instanceId')
-                and participant.initialization_metadata.get(INSTANCE, {}).get('instanceId') == selected['instanceId']
-                and source['fingerprint'] != source_identity(selected)):
-            source['fingerprint'] = source_identity(selected)
+        enrolled = selected.get('instanceId')
+        if (enrolled
+                and participant.initialization_metadata.get(INSTANCE, {}).get('instanceId') == enrolled
+                and (session.get('_externalAgentPins') or {}).get(binding['id']) != enrolled):
+            # Keep source['fingerprint'] immutable so live desk/room credentials and queued
+            # follow-ups referencing this source snapshot remain valid; enforce the verified
+            # pin via _externalAgentPins in selected().
+            session.setdefault('_externalAgentPins', {})[binding['id']] = enrolled
             self.service._publish_changes(sessions={session['id']})
         return binding, selected, source
 

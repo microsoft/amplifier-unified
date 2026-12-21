@@ -504,11 +504,23 @@ async def test_cached_participant_enforces_newly_added_instance_pin_and_ratchets
     cached.initialization_metadata['io.github.bkrabach.agent-instance'] = {'instanceId': 'matched-instance'}
     inspected2 = await detail(service, 'fixture')
     await save(service, {**inspected2['agent'], 'instanceId': 'matched-instance'}, expectedRevision=inspected2['revision'])
-    # Reconnect stub: connect() spawns a fresh peer process (which does not advertise instanceId), so
-    # test live-connection enforcement & ratcheting directly against the live verified participant.
+    # Mint a live Canvas desk token BEFORE reconciling the newly verified pin; ratcheting must
+    # NOT mutate _externalAgentSource or revoke the active connection's desk credential.
+    from amplifier_web.external_canvas import ExternalCanvas
+    canvas_desk = ExternalCanvas(service)
+    canvas_desk.loopback_origin = 'http://127.0.0.1:1'
+    source_before = copy.deepcopy(session['_externalAgentSource'])
+    descriptor = canvas_desk.descriptor(session['id'], 'fixture')
+    assert descriptor is not None
+    access = canvas_desk.tokens[canvas_desk.bindings[(session['id'], 'fixture')]]
+    canvas_desk.validate(access)
+
     cached.sync_endpoint(service.external_conversations.selected(session)[1])
     cached.verify_enrolled_instance()
     service.external_conversations._reconcile_connected_participant(session, 'fixture', cached)
+    assert session['_externalAgentSource'] == source_before
+    assert session['_externalAgentPins'] == {'fixture': 'matched-instance'}
+    canvas_desk.validate(access)  # Desk credential remains valid after pin lock!
 
     # Once ratcheted, swapping instanceId A -> B or removing instanceId MUST return 409.
     inspected3 = await detail(service, 'fixture')
