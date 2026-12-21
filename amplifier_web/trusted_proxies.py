@@ -44,6 +44,8 @@ def validate_trusted_proxy_entry(value: str) -> str:
             network = ipaddress.ip_network(value, strict=True)
         except ValueError as exc:
             raise ValueError(f"Invalid trusted_proxies CIDR range: {value}") from exc
+        if str(network) != value:
+            raise ValueError(f"trusted_proxies CIDR range must use canonical format: {value}")
         if isinstance(network, ipaddress.IPv6Network):
             mapped_root = ipaddress.IPv6Network("::ffff:0:0/96")
             if network.prefixlen == 0 or network.subnet_of(mapped_root) or mapped_root.subnet_of(network):
@@ -61,9 +63,16 @@ def validate_trusted_proxy_entry(value: str) -> str:
             raise ValueError("trusted_proxies must not include a wildcard network.")
         return str(network)
     try:
-        addr = normalize_ip(value)
+        raw_addr = ipaddress.ip_address(value)
     except ValueError as exc:
         raise ValueError(f"Invalid trusted_proxies IP address: {value}") from exc
+    if str(raw_addr) != value:
+        raise ValueError(f"trusted_proxies IP address must use canonical format: {value}")
+    addr = (
+        raw_addr.ipv4_mapped
+        if isinstance(raw_addr, ipaddress.IPv6Address) and raw_addr.ipv4_mapped is not None
+        else raw_addr
+    )
     if addr.is_unspecified:
         raise ValueError("trusted_proxies must not include an unspecified address (0.0.0.0 or ::).")
     return str(addr)
@@ -152,16 +161,47 @@ def _resolve_proto(request: web.BaseRequest) -> str:
     return proto
 
 
+def _parse_port(value: str, header_name: str) -> int:
+    if (
+        not value
+        or not value.isascii()
+        or not value.isdigit()
+        or value.startswith("0")
+        or len(value) > 5
+    ):
+        raise ProxyHeaderError(f"Invalid {header_name} header.")
+    try:
+        port = int(value)
+    except ValueError as exc:
+        raise ProxyHeaderError(f"Invalid {header_name} header.") from exc
+    if not 1 <= port <= 65535:
+        raise ProxyHeaderError(f"Invalid {header_name} header.")
+    return port
+
+
 def _resolve_port(request: web.BaseRequest) -> int | None:
     value = _single_header_value(request, "X-Forwarded-Port")
     if value is None:
         return None
-    if not value.isascii() or not value.isdigit():
-        raise ProxyHeaderError("Invalid X-Forwarded-Port header.")
-    port = int(value)
-    if not 1 <= port <= 65535:
-        raise ProxyHeaderError("Invalid X-Forwarded-Port header.")
-    return port
+    return _parse_port(value, "X-Forwarded-Port")
+
+
+def _extract_host_port(candidate: str) -> int | None:
+    if candidate.startswith("["):
+        if "]" not in candidate:
+            raise ProxyHeaderError("Invalid forwarded host header.")
+        after = candidate.split("]", 1)[1]
+        if not after:
+            return None
+        if not after.startswith(":"):
+            raise ProxyHeaderError("Invalid forwarded host header.")
+        return _parse_port(after[1:], "forwarded host")
+    if ":" in candidate:
+        if candidate.count(":") > 1:
+            raise ProxyHeaderError("Invalid forwarded host header.")
+        _, raw_port = candidate.rsplit(":", 1)
+        return _parse_port(raw_port, "forwarded host")
+    return None
 
 
 def _resolve_host(request: web.BaseRequest, effective_scheme: str) -> str:
@@ -172,11 +212,14 @@ def _resolve_host(request: web.BaseRequest, effective_scheme: str) -> str:
     candidate = raw_host if raw_host is not None else request.host
     if not candidate or not candidate.isascii() or any(ch.isspace() or ch in {"@", "/", "\\", "?", "#"} for ch in candidate):
         raise ProxyHeaderError("Invalid forwarded host header.")
+    explicit_port = _extract_host_port(candidate)
     try:
         parsed = urlsplit(f"{effective_scheme}://{candidate}")
-        explicit_port = parsed.port
+        parsed_port = parsed.port
     except ValueError as exc:
         raise ProxyHeaderError("Invalid forwarded host header.") from exc
+    if parsed_port != explicit_port:
+        raise ProxyHeaderError("Invalid forwarded host header.")
     if not parsed.hostname or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment:
         raise ProxyHeaderError("Invalid forwarded host header.")
     if explicit_port is not None and port_override is not None and explicit_port != port_override:
@@ -194,25 +237,24 @@ def _resolve_host(request: web.BaseRequest, effective_scheme: str) -> str:
 
 
 def _resolve_client_ip(request: web.BaseRequest, networks: tuple[IPNetwork, ...]) -> str:
-    """Resolve the client IP right-to-left from X-Forwarded-For, peeling only trusted proxies."""
+    """Validate every X-Forwarded-For hop and select the nearest untrusted hop right-to-left."""
     raw_lines = request.headers.getall("X-Forwarded-For", ())
     if not raw_lines:
         # Proxied request without X-Forwarded-For: never preserve loopback peer IP.
         return ""
     tokens = _header_values(request, "X-Forwarded-For")
     parsed_ips: list[IPAddress] = []
-    # Walk right-to-left: validate every trusted hop and stop at the first non-trusted IP.
-    for token in reversed(tokens):
+    for token in tokens:
         try:
-            addr = normalize_ip(token)
+            parsed_ips.append(normalize_ip(token))
         except ValueError as exc:
             raise ProxyHeaderError("Invalid IP address in X-Forwarded-For.") from exc
+    for addr in reversed(parsed_ips):
         if not matches_trusted_proxy(addr, networks):
             return str(addr)
-        parsed_ips.append(addr)
     # Every entry in X-Forwarded-For matched a trusted proxy; return the leftmost trusted hop
     # (the request remains marked trusted_proxy_forwarded=True so it never receives loopback privilege).
-    return str(parsed_ips[-1])
+    return str(parsed_ips[0])
 
 
 def resolve_proxied_request(request: web.Request, networks: tuple[IPNetwork, ...]) -> web.Request:

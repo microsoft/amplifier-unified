@@ -11,7 +11,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 import pytest
 
-from amplifier_web import auth, browser_entry, cli, deployment, ink_overlay, mcp_sandbox, server, terminal_setup
+from amplifier_web import app_updates, auth, browser_entry, cli, deployment, ink_overlay, mcp_sandbox, server, terminal_setup
 from amplifier_web.trusted_proxies import (
     ProxyHeaderError,
     is_proxied,
@@ -107,16 +107,28 @@ def test_validate_trusted_proxies_accepts_and_canonicalizes_valid_ips_and_cidrs(
         ["localhost"],          # hostname
         ["proxy.example.com"],  # hostname
         ["*"],                  # wildcard
-        ["0.0.0.0/0"],          # IPv4 wildcard CIDR
-        ["::/0"],               # IPv6 wildcard CIDR
-        ["::ffff:0:0/96"],      # IPv4-mapped IPv6 wildcard CIDR
-        ["::/1"],               # overlaps ::ffff:0:0/96
-        ["0.0.0.0"],            # unspecified IPv4
-        ["::"],                 # unspecified IPv6
-        ["10.0.0.5/8"],         # host bits set (strict=True)
-        ["fe80::1%eth0"],       # IPv6 zone/scope ID
-        ["127.0.0.1:8080"],     # port attached
-        ["http://127.0.0.1"],   # URL
+        ["0.0.0.0/0"],              # IPv4 wildcard CIDR
+        ["::/0"],                   # IPv6 wildcard CIDR
+        ["::ffff:0:0/96"],          # IPv4-mapped IPv6 wildcard CIDR (non-canonical)
+        ["::ffff:0.0.0.0/96"],      # IPv4-mapped IPv6 wildcard CIDR (canonical)
+        ["::/1"],                   # overlaps ::ffff:0:0/96
+        ["0.0.0.0"],                # unspecified IPv4
+        ["::"],                     # unspecified IPv6
+        ["::ffff:0.0.0.0"],         # unspecified IPv4-mapped IPv6
+        ["10.0.0.5/8"],             # host bits set (strict=True)
+        ["10.0.0.0/255.0.0.0"],     # netmask syntax instead of canonical prefix length
+        ["10.0.0.0/0.255.255.255"], # hostmask syntax
+        ["10.0.0.0/08"],            # leading-zero prefix length
+        ["2001:0db8::/32"],         # non-canonical IPv6 CIDR
+        ["2001:db8::/032"],         # leading-zero IPv6 prefix length
+        ["2001:0db8::1"],           # non-canonical IPv6 address
+        ["2001:DB8::1"],            # uppercase non-canonical IPv6 address
+        ["0000::1"],                # uncompressed non-canonical IPv6 loopback
+        ["::ffff:7f00:1"],          # non-canonical hex IPv4-mapped IPv6
+        ["::ffff:a00:0/104"],       # non-canonical hex IPv4-mapped IPv6 CIDR
+        ["fe80::1%eth0"],           # IPv6 zone/scope ID
+        ["127.0.0.1:8080"],         # port attached
+        ["http://127.0.0.1"],       # URL
     ],
 )
 def test_validate_trusted_proxies_rejects_invalid_and_wildcard_entries(bad):
@@ -186,6 +198,32 @@ def test_config_cli_get_set_reset_and_serve_flags_for_trusted_proxies(tmp_path, 
     # config reset clears trusted_proxies
     cli._config(SimpleNamespace(config_command="reset", key="trusted_proxies"), tmp_path)
     assert deployment.load_server_config(tmp_path)["trusted_proxies"] == []
+
+
+def test_restart_arguments_preserve_trusted_proxy_flags(tmp_path, monkeypatch):
+    config = deployment.validate_server({
+        **copy.deepcopy(deployment.DEFAULT_SERVER),
+        "public_origins": ["https://unified.example"],
+        "trusted_proxies": ["127.0.0.1", "10.0.0.0/8", "::1"],
+    })
+    manager = SimpleNamespace(
+        home=tmp_path,
+        service=SimpleNamespace(
+            port=8941,
+            default_workspace=str(tmp_path),
+            server_config=config,
+        ),
+    )
+    options = app_updates.restart_arguments(manager, "/fixture/amplifier")
+    monkeypatch.setattr(sys, "argv", options)
+    parsed = cli._parse()
+    overrides = cli._server_overrides(parsed)
+    assert overrides["trusted_proxies"] == ["127.0.0.1", "10.0.0.0/8", "::1"]
+    assert deployment.load_server_config(tmp_path, overrides=overrides)["trusted_proxies"] == [
+        "127.0.0.1",
+        "10.0.0.0/8",
+        "::1",
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -316,15 +354,32 @@ def test_trusted_proxy_uses_x_forwarded_port_for_non_default_port():
         {"Host": "127.0.0.1:8941", "X-Forwarded-Host": "unified.example;evil"},
         # Conflicting explicit port vs X-Forwarded-Port
         {"Host": "127.0.0.1:8941", "X-Forwarded-Host": "unified.example:8443", "X-Forwarded-Port": "9443"},
-        # Invalid X-Forwarded-Port (including non-ASCII Unicode digits)
+        # Invalid X-Forwarded-Port (non-ASCII digits, signs, leading zeros, out-of-range, oversized)
         {"Host": "127.0.0.1:8941", "X-Forwarded-Host": "unified.example", "X-Forwarded-Port": "abc"},
+        {"Host": "127.0.0.1:8941", "X-Forwarded-Host": "unified.example", "X-Forwarded-Port": "0"},
+        {"Host": "127.0.0.1:8941", "X-Forwarded-Host": "unified.example", "X-Forwarded-Port": "0443"},
+        {"Host": "127.0.0.1:8941", "X-Forwarded-Host": "unified.example", "X-Forwarded-Port": "080"},
+        {"Host": "127.0.0.1:8941", "X-Forwarded-Host": "unified.example", "X-Forwarded-Port": "+443"},
+        {"Host": "127.0.0.1:8941", "X-Forwarded-Host": "unified.example", "X-Forwarded-Port": "-443"},
+        {"Host": "127.0.0.1:8941", "X-Forwarded-Host": "unified.example", "X-Forwarded-Port": "65536"},
         {"Host": "127.0.0.1:8941", "X-Forwarded-Host": "unified.example", "X-Forwarded-Port": "99999"},
+        {"Host": "127.0.0.1:8941", "X-Forwarded-Host": "unified.example", "X-Forwarded-Port": "9" * 5000},
         {"Host": "127.0.0.1:8941", "X-Forwarded-Host": "unified.example", "X-Forwarded-Port": "\u0664\u0664\u0663"},
         {"Host": "127.0.0.1:8941", "X-Forwarded-Host": "unified.example", "X-Forwarded-Port": "\uff14\uff14\uff13"},
+        # Invalid explicit port in X-Forwarded-Host
         {"Host": "127.0.0.1:8941", "X-Forwarded-Host": "unified.example:\u0664\u0664\u0663"},
-        # Malformed IP in X-Forwarded-For
+        {"Host": "127.0.0.1:8941", "X-Forwarded-Host": "unified.example:0443"},
+        {"Host": "127.0.0.1:8941", "X-Forwarded-Host": "unified.example:+443"},
+        {"Host": "127.0.0.1:8941", "X-Forwarded-Host": "unified.example:"},
+        {"Host": "127.0.0.1:8941", "X-Forwarded-Host": "unified.example:" + "9" * 5000},
+        {"Host": "127.0.0.1:8941", "X-Forwarded-Host": "[2001:db8::1]:08443"},
+        {"Host": "127.0.0.1:8941", "X-Forwarded-Host": "2001:db8::1"},
+        # Malformed IP in X-Forwarded-For (single hop, trailing comma, or malformed early hop in multi-hop chain)
         {"Host": "unified.example", "X-Forwarded-Proto": "https", "X-Forwarded-For": "not-an-ip"},
         {"Host": "unified.example", "X-Forwarded-Proto": "https", "X-Forwarded-For": "203.0.113.5, "},
+        {"Host": "unified.example", "X-Forwarded-Proto": "https", "X-Forwarded-For": "not-an-ip, 203.0.113.42, 127.0.0.1"},
+        {"Host": "unified.example", "X-Forwarded-Proto": "https", "X-Forwarded-For": "198.51.100.1, bad-hop, 203.0.113.42"},
+        [("Host", "unified.example"), ("X-Forwarded-Proto", "https"), ("X-Forwarded-For", "garbage"), ("X-Forwarded-For", "203.0.113.42")],
     ],
 )
 def test_trusted_proxy_fails_closed_on_malformed_or_ambiguous_headers(headers):
@@ -332,6 +387,70 @@ def test_trusted_proxy_fails_closed_on_malformed_or_ambiguous_headers(headers):
     req = _mock_request(peername=("127.0.0.1", 40000), headers=headers)
     with pytest.raises(ProxyHeaderError):
         resolve_proxied_request(req, networks)
+
+
+@pytest.mark.parametrize(
+    "headers,expected_host,expected_remote",
+    [
+        # ::1 peer + IPv6 X-Forwarded-For + bracketed IPv6 X-Forwarded-Host with explicit port
+        (
+            {
+                "Host": "[::1]:8941",
+                "X-Forwarded-Proto": "https",
+                "X-Forwarded-Host": "[2001:db8::10]:8443",
+                "X-Forwarded-For": "2001:db8::5, ::1",
+            },
+            "[2001:db8::10]:8443",
+            "2001:db8::5",
+        ),
+        # ::1 peer + bracketed IPv6 X-Forwarded-Host + X-Forwarded-Port (default 443 normalized away)
+        (
+            {
+                "Host": "[::1]:8941",
+                "X-Forwarded-Proto": "https",
+                "X-Forwarded-Host": "[2001:db8::10]",
+                "X-Forwarded-Port": "443",
+                "X-Forwarded-For": "2001:db8::99, fd00::2",
+            },
+            "[2001:db8::10]",
+            "2001:db8::99",
+        ),
+        # Repeated X-Forwarded-For header lines with trusted proxy peeling right-to-left
+        (
+            [
+                ("Host", "[::1]:8941"),
+                ("X-Forwarded-Proto", "https"),
+                ("X-Forwarded-Host", "unified.example"),
+                ("X-Forwarded-For", "198.51.100.1, 203.0.113.42"),
+                ("X-Forwarded-For", "fd00::1, ::1"),
+            ],
+            "unified.example",
+            "203.0.113.42",
+        ),
+        # All-trusted X-Forwarded-For chain returns leftmost trusted hop (still marked proxied)
+        (
+            {
+                "Host": "[::1]:8941",
+                "X-Forwarded-Proto": "https",
+                "X-Forwarded-Host": "unified.example",
+                "X-Forwarded-For": "fd00::1, ::1",
+            },
+            "unified.example",
+            "fd00::1",
+        ),
+    ],
+)
+def test_trusted_proxy_ipv6_peer_repeated_xff_and_all_trusted_chain(headers, expected_host, expected_remote):
+    networks = parse_trusted_networks(["::1", "fd00::/8"])
+    req = _mock_request(peername=("::1", 40000, 0, 0), sockname=("::1", 8941, 0, 0), headers=headers)
+    resolved = resolve_proxied_request(req, networks)
+    assert is_proxied(resolved)
+    assert resolved.scheme == "https"
+    assert resolved.host == expected_host
+    assert resolved.headers["Host"] == expected_host
+    assert resolved.remote == expected_remote
+    assert browser_entry._local_sockets(resolved) is False
+    assert ink_overlay._loopback(resolved) is False
 
 
 # ---------------------------------------------------------------------------
@@ -685,6 +804,31 @@ async def test_live_http_negative_controls_spoofed_and_untrusted_headers(tmp_pat
         )
         assert r_unicode_port.status == 400
 
+        # Proxied request with malformed X-Forwarded-Port (leading zero, sign, oversized digits) -> 400 (never 500)
+        for bad_port in ("0443", "+443", "0", "99999", "9" * 5000):
+            r_bad_port = await client.get(
+                "/api/health",
+                headers={
+                    "Host": "127.0.0.1:8941",
+                    "X-Forwarded-Proto": "https",
+                    "X-Forwarded-Host": "unified.example",
+                    "X-Forwarded-Port": bad_port,
+                },
+            )
+            assert r_bad_port.status == 400
+
+        # Proxied request with malformed early hop in multi-hop X-Forwarded-For -> 400
+        r_bad_early_xff = await client.get(
+            "/api/health",
+            headers={
+                "Host": "127.0.0.1:8941",
+                "X-Forwarded-Proto": "https",
+                "X-Forwarded-Host": "unified.example",
+                "X-Forwarded-For": "not-an-ip, 203.0.113.42, 127.0.0.1",
+            },
+        )
+        assert r_bad_early_xff.status == 400
+
         # Proxied request with valid ASCII X-Forwarded-Port: 443 -> 200
         r_ascii_port = await client.get(
             "/api/health",
@@ -747,7 +891,7 @@ async def test_live_proxied_request_denied_on_ink_overlay_and_windows_local_entr
         tmp_path,
         bind=["127.0.0.1"],
         tls={"method": "none", "cert": "", "key": ""},
-        public_origins=["https://unified.example"],
+        public_origins=["https://unified.example", "https://127.0.0.1:8941"],
         trusted_proxies=["127.0.0.1"],
     )
     proxy_headers = {
@@ -756,14 +900,32 @@ async def test_live_proxied_request_denied_on_ink_overlay_and_windows_local_entr
         "X-Forwarded-Host": "unified.example",
         "X-Forwarded-For": "127.0.0.1",  # Even if proxy sent 127.0.0.1 in XFF
     }
+    owner_auth = {"Authorization": f"Bearer {app['control_token']}"}
     async with TestClient(TestServer(app)) as client:
-        # Windows local browser entry ticket issuance must refuse proxied request
+        # Windows local browser entry ticket issuance with owner bearer token must be rejected by
+        # local_origin/_local_sockets (not missing auth), both for public host and proxied loopback origin.
         issue_resp = await client.post(
             browser_entry.ISSUE_PATH,
-            headers={**proxy_headers, "Origin": "https://unified.example"},
+            headers={**proxy_headers, **owner_auth, "Origin": "https://unified.example"},
             json={},
         )
         assert issue_resp.status == 403
+        assert (await issue_resp.json())["error"] == "Use the exact HTTPS local owner origin."
+
+        issue_loopback_proxied = await client.post(
+            browser_entry.ISSUE_PATH,
+            headers={
+                **owner_auth,
+                "Host": "127.0.0.1:8941",
+                "X-Forwarded-Proto": "https",
+                "X-Forwarded-Host": "127.0.0.1:8941",
+                "X-Forwarded-For": "127.0.0.1",
+                "Origin": "https://127.0.0.1:8941",
+            },
+            json={},
+        )
+        assert issue_loopback_proxied.status == 403
+        assert (await issue_loopback_proxied.json())["error"] == "Use the exact HTTPS local owner origin."
 
         # Windows /login through proxy must render remote login page (not local launcher page)
         login_resp = await client.get("/login", headers=proxy_headers)
@@ -771,17 +933,34 @@ async def test_live_proxied_request_denied_on_ink_overlay_and_windows_local_entr
         body = await login_resp.text()
         assert 'src="/browser-entry.js"' not in body
 
-        # Ink overlay loopback endpoint must refuse proxied request (403, not 401/200)
+        # Attach a real native client and confirm direct unproxied loopback /api/ink/windows succeeds
+        attach_resp = await client.post(
+            "/api/clients/attach",
+            headers={**owner_auth, "Host": "127.0.0.1:8941"},
+            json={"clientId": "native-proxy-test", "kind": "native", "includeState": False},
+        )
+        assert attach_resp.status == 200
+        direct_ink = await client.post(
+            "/api/ink/windows",
+            headers={**owner_auth, "Host": "127.0.0.1:8941", "X-Amplifier-Client": "native-proxy-test"},
+            json={"deviceId": "local", "windowIds": [1]},
+        )
+        assert direct_ink.status == 200
+
+        # Same authenticated native client through the trusted proxy passes require_native and hits
+        # ink_overlay._loopback, which refuses deviceId="local" with 403.
         ink_resp = await client.post(
             "/api/ink/windows",
             headers={
                 **proxy_headers,
+                **owner_auth,
                 "Origin": "https://unified.example",
-                "Authorization": f"Bearer {app['control_token']}",
+                "X-Amplifier-Client": "native-proxy-test",
             },
-            json={},
+            json={"deviceId": "local", "windowIds": [1]},
         )
         assert ink_resp.status == 403
+        assert (await ink_resp.json())["error"] == "Remote native clients must supply an explicit computer deviceId."
 
 
 # ---------------------------------------------------------------------------

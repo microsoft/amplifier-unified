@@ -1546,6 +1546,7 @@ def restart_arguments(manager, executable):
              '--workspace',manager.service.default_workspace,'--session-ttl',str(config['session_ttl_seconds'])]
     for bind in config['bind']:options.extend(['--bind',bind])
     for origin in config['public_origins']:options.extend(['--public-origin',origin])
+    for proxy in config['trusted_proxies']:options.extend(['--trusted-proxy',proxy])
     if config['tls']['method']!='none':
         for field in ('cert','key'):
             if config['tls'][field]:options.extend(['--tls-'+field,config['tls'][field]])
