@@ -145,8 +145,30 @@ class ACPParticipant:
         self._prompt_running = False
         self.instance_binding = {}
         self._instance_refresh = False
+        self._endpoint_refresh = False
         self.retirement_available = None
         self._retirement_uncertain = False
+
+    def sync_endpoint(self, selected, binding=None):
+        """Adopt updated non-identity endpoint settings on a cached participant."""
+        previous = self.endpoint
+        self.endpoint = selected
+        if (previous.get('externalCanvas') != selected.get('externalCanvas')
+                or previous.get('instanceId') != selected.get('instanceId')):
+            if self.connection is not None:
+                self._endpoint_refresh = True
+        elif self.capabilities:
+            updated = False
+            for capability in ('externalOutputs', 'externalQuestions', 'externalReturns'):
+                value = bool(self.capabilities.get('externalCanvas') and selected.get(capability))
+                if self.capabilities.get(capability) != value:
+                    self.capabilities[capability] = value
+                    updated = True
+            if updated and isinstance(binding, dict) and isinstance(binding.get('capabilities'), dict):
+                binding['capabilities'].update({
+                    capability: self.capabilities[capability]
+                    for capability in ('externalOutputs', 'externalQuestions', 'externalReturns')
+                })
 
     @property
     def supports_retirement(self):
@@ -224,7 +246,7 @@ class ACPParticipant:
         from acp.schema import ClientCapabilities
 
         if self.connection is not None and self.process.returncode is None:
-            if not self._retirement_uncertain and not self._instance_refresh:
+            if not self._retirement_uncertain and not self._instance_refresh and not self._endpoint_refresh:
                 return
             # Reconcile cleanup, never replay an input. A lost successful
             # acknowledgement is repeatable for this exact attachment.
@@ -447,6 +469,7 @@ class ACPParticipant:
         self.initialization_metadata = {}
         self.instance_binding = {}
         self._instance_refresh = False
+        self._endpoint_refresh = False
         self._active_prompt_id = None
         self._retirement_uncertain = False
         if context is not None:
@@ -482,7 +505,7 @@ def endpoint(config, identity):
                                      or not re.fullmatch(r'[A-Za-z0-9_.-]{1,100}', selected['instanceId'])):
         raise ValueError('Choose an exact Instance identity.')
     # Legacy externalOutbox/outbox keys in older server.yaml files are ignored and omitted.
-    # Normalize externalCanvas to two-state: store only explicit False so omitted and True share one fingerprint.
+    # Normalize externalCanvas to two-state: store only explicit False so omitted and True share one representation.
     normalized = {key: selected[key] for key in ('id', 'label', 'command', 'args', 'cwd', 'sessionCwd', 'includeChatWorkspace',
                                                  'externalOutputs', 'externalQuestions', 'externalReturns', 'instanceId') if key in selected}
     if selected.get('externalCanvas') is False:

@@ -154,10 +154,16 @@ advertises HTTP MCP support; set `externalCanvas: false` on an external agent
 entry when the peer runs remotely (for example, over an SSH wrapper) and cannot
 reach this host's loopback Canvas MCP endpoint. Three opt-in booleans in a saved
 external-agent entry enable additional tools: `externalOutputs`,
-`externalQuestions` and `externalReturns`. They default off, require
-`externalCanvas` to be enabled, and participate alongside `externalCanvas` in
-the saved endpoint fingerprint; configure them before creating a chat (changing
-them on an existing agent requires a new chat). Capability receipts require the
+`externalQuestions` and `externalReturns`. They default off and require
+`externalCanvas` to be enabled. The saved endpoint fingerprint pins execution
+identity (`id`, `command`, `args`, `cwd`, `sessionCwd`) rather than experience
+capability toggles (`externalCanvas`, `externalOutputs`, `externalQuestions`,
+`externalReturns`) or enrollment metadata (`instanceId`), so toggling
+capabilities on an existing external agent preserves existing chat bindings.
+Experience-desk capabilities are revalidated live on each MCP request and
+requested-return execution; disabling `externalCanvas` immediately revokes
+active Canvas tokens, and toggling `externalCanvas` or changing `instanceId`
+refreshes a cached transport on the next turn. Capability receipts require the
 peer's HTTP MCP support and successful descriptor attachment.
 
 - `outputs_write(requestId, title, content, variant, subject?)` saves a typed

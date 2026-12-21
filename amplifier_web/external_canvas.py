@@ -217,7 +217,9 @@ class ExternalCanvas:
                 or session.get('historyReadOnlyReason')
                 or session.get('ownership', {}).get('status') in _READ_ONLY_OWNERSHIP):
             raise PermissionError('External canvas is unavailable.')
-        _, _, source = self.service.external_conversations.selected(session, participant)
+        _, selected, source = self.service.external_conversations.selected(session, participant)
+        if selected.get('externalCanvas') is False:
+            raise PermissionError('External canvas is disabled.')
         configured, origin = self._origin_pair(getattr(self.service, 'server_config', None))
         if origin is None:
             raise PermissionError('External canvas endpoint is unavailable.')

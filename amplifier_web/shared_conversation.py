@@ -166,6 +166,8 @@ class SharedConversations:
                     permission=lambda tool, options, agent=delivery['agentId']: self._permission(sid, agent, options, tool))
                 self.owner.participants[key] = participant
                 self.owner.watch_retirement(sid, delivery['agentId'], participant)
+            else:
+                participant.sync_endpoint(selected, binding)
             turn = Participation(delivery['id'], delivery['inputId'], delivery['agentId'],
                                  delivery['interruptionRevision'], participant)
             self.turns[key] = turn
@@ -347,8 +349,12 @@ class SharedConversations:
                 if self.message(session, delivery['sourceMessageId']) != source_proof:
                     self._record(session, delivery, 'failed')
                     return
-                self.owner.selected(session, turn.agent_id)  # Recheck the current endpoint after attention awaits.
+                _, current_selected, _ = self.owner.selected(session, turn.agent_id)  # Recheck the current endpoint after attention awaits.
                 binding = self.participant(session, turn.agent_id)
+                if (current_selected.get('externalCanvas') != turn.participant.endpoint.get('externalCanvas')
+                        or current_selected.get('instanceId') != turn.participant.endpoint.get('instanceId')):
+                    turn.participant.sync_endpoint(current_selected, binding)
+                    raise ProjectWorkspaceError('External agent connection settings changed before dispatch.')
                 if not speak:
                     self._record(session, delivery, 'listening')
                     binding['status'] = 'idle'

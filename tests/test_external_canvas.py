@@ -839,3 +839,57 @@ async def test_external_canvas_false_skips_loopback_listener_and_omits_mcp_serve
     resume_mcp = next(row for row in operations if row['kind'] == 'resume-mcp')
     assert new_mcp['servers'] == []
     assert resume_mcp['servers'] == []
+
+
+async def test_toggling_external_canvas_on_existing_chat_revokes_token_and_refreshes_transport(
+    loopback_host, tmp_path,
+):
+    _, service, _, _ = loopback_host
+    receipt = await service.dispatch(
+        'session.create',
+        {'workspace': str(tmp_path), 'externalAgentId': 'canvas-peer'},
+        command_id='create-toggle-canvas',
+    )
+    sid = receipt['result']['sessionId']
+    session = service._session(sid)
+
+    # Turn 1: canvas enabled by default -> MCP server attached and bearer token valid.
+    await service.dispatch(
+        'conversation.send',
+        {'sessionId': sid, 'text': 'Turn with canvas enabled'},
+        command_id='send-toggle-1',
+    )
+    await until(lambda: sid not in service.external_conversations.turns)
+    assert session['externalAgent']['capabilities']['externalCanvas'] is True
+    token = service.external_canvas.bindings[(sid, 'canvas-peer')]
+    access = service.external_canvas.tokens[token]
+    service.external_canvas.validate(access)
+
+    # Disable externalCanvas on the existing agent: existing bearer token is immediately rejected & revoked.
+    service.server_config['externalAgents'][0]['externalCanvas'] = False
+    with pytest.raises(PermissionError):
+        service.external_canvas.validate(access)
+    assert (sid, 'canvas-peer') not in service.external_canvas.bindings
+
+    # Turn 2 on the SAME existing chat succeeds (no 409) and reconnects without Canvas MCP attached.
+    await service.dispatch(
+        'conversation.send',
+        {'sessionId': sid, 'text': 'Turn with canvas disabled'},
+        command_id='send-toggle-2',
+    )
+    await until(lambda: sid not in service.external_conversations.turns)
+    assert session['status'] == 'idle'
+    assert session['externalAgent']['capabilities']['externalCanvas'] is False
+    assert (sid, 'canvas-peer') not in service.external_canvas.bindings
+
+    # Re-enable externalCanvas on the SAME existing chat: reconnects with Canvas MCP attached again.
+    service.server_config['externalAgents'][0].pop('externalCanvas', None)
+    await service.dispatch(
+        'conversation.send',
+        {'sessionId': sid, 'text': 'Turn with canvas re-enabled'},
+        command_id='send-toggle-3',
+    )
+    await until(lambda: sid not in service.external_conversations.turns)
+    assert session['status'] == 'idle'
+    assert session['externalAgent']['capabilities']['externalCanvas'] is True
+    assert (sid, 'canvas-peer') in service.external_canvas.bindings

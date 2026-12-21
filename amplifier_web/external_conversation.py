@@ -191,8 +191,21 @@ def shared_context(session, input_id):
                           'earlierMessagesOmitted': end > len(rows)}, ensure_ascii=False))
 
 
+# Capability toggles and display/enrollment metadata are enforced live on
+# connect and per-request rather than invalidating saved chat bindings.
+_NON_IDENTITY_ENDPOINT_KEYS = frozenset({
+    'label',
+    'includeChatWorkspace',
+    'externalCanvas',
+    'externalOutputs',
+    'externalQuestions',
+    'externalReturns',
+    'instanceId',
+})
+
+
 def source_identity(selected):
-    source = {key: value for key, value in selected.items() if key not in {'label', 'includeChatWorkspace'}}
+    source = {key: value for key, value in selected.items() if key not in _NON_IDENTITY_ENDPOINT_KEYS}
     return hashlib.sha256(json.dumps(source, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
@@ -450,6 +463,8 @@ class ExternalConversations:
                     permission=lambda tool, options: self._permission(sid, binding['id'], options, tool))
                 self.participants[key] = participant
                 self.watch_retirement(sid, binding['id'], participant)
+            else:
+                participant.sync_endpoint(selected, binding)
             event_seq = (max((row.get('revision', 0) for row in current.get('execution', {}).get('nodes', [])
                               if row.get('turnId') == input_id), default=0) if retry else 0)
             turn = Turn(input_id, current.get('interruptionRevision', 0), participant, binding['id'],
@@ -477,6 +492,8 @@ class ExternalConversations:
                 permission=lambda tool, options: self._permission(sid, binding['id'], options, tool))
             self.participants[key] = participant
             self.watch_retirement(sid, binding['id'], participant)
+        else:
+            participant.sync_endpoint(selected, binding)
         input_id = f"requested-return:{row['id']}"
         turn = Turn(input_id, row['interruption_revision'], participant, binding['id'],
                     requested_return_id=row['id'])
@@ -510,6 +527,10 @@ class ExternalConversations:
                 _, selected, _ = self.selected(session, turn.agent_id)
                 if selected.get('externalReturns') is not True:
                     raise ProjectWorkspaceError('External requested returns are no longer enabled.')
+                if (selected.get('externalCanvas') != turn.participant.endpoint.get('externalCanvas')
+                        or selected.get('instanceId') != turn.participant.endpoint.get('instanceId')):
+                    turn.participant.sync_endpoint(selected, addressed(session, turn.agent_id))
+                    raise ProjectWorkspaceError('External agent connection settings changed before dispatch.')
                 ensure_turn(session, turn.input_id, 'Requested return')
                 session['externalAgent']['status'] = 'working'
                 addressed(session, turn.agent_id)['status'] = 'working'
@@ -675,6 +696,8 @@ class ExternalConversations:
                     permission=lambda tool, options: room._permission(sid, identity, options, tool))
                 self.participants[key] = participant
                 self.watch_retirement(sid, identity, participant)
+            else:
+                participant.sync_endpoint(endpoint, binding)
             origins = getattr(self.service, 'server_config', {}).get('public_origins', [])
             options = {'source': copy.deepcopy(binding.get('instanceSource') or room_source(sid, origins[0] if origins else None))}
             if is_shared(session) and getattr(self.service, 'room_context', None):
@@ -758,7 +781,11 @@ class ExternalConversations:
                 session = self.service._session(sid)
                 if turn.stop or session.get('interruptionRevision', 0) != turn.revision:
                     raise asyncio.CancelledError()
-                self.selected(session, turn.agent_id)
+                _, current_selected, _ = self.selected(session, turn.agent_id)
+                if (current_selected.get('externalCanvas') != turn.participant.endpoint.get('externalCanvas')
+                        or current_selected.get('instanceId') != turn.participant.endpoint.get('instanceId')):
+                    turn.participant.sync_endpoint(current_selected, addressed(session, turn.agent_id))
+                    raise ProjectWorkspaceError('External agent connection settings changed before dispatch. Send again to reconnect.')
                 current_source = next(row for row in reversed(session['messages'])
                                       if row.get('inputId') == turn.input_id and row['role'] == 'user')
                 if current_source != source_proof:

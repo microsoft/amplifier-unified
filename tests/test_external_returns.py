@@ -399,3 +399,76 @@ async def test_external_returns_setting_persistence_and_restart_non_replay(app_f
     assert 'not replayed' in listed['items'][0]['error']
     assert await reopened.external_returns.tick() == []
     await reopened.close()
+
+
+async def test_enabling_external_returns_on_existing_chat_survives_binding_and_delivers(loopback_host, tmp_path):
+    _, service, _, _ = loopback_host
+    now = [1_800_000_000.0]
+    service.external_returns.clock = lambda: now[0]
+
+    # Create the chat BEFORE externalReturns / externalOutputs / externalQuestions are enabled
+    # using the HTTP-MCP-capable canvas-peer fixture.
+    row = service.server_config['externalAgents'][0]
+    for cap in ('externalOutputs', 'externalQuestions', 'externalReturns'):
+        row.pop(cap, None)
+    receipt = await service.dispatch(
+        'session.create',
+        {'workspace': str(tmp_path), 'externalAgentId': 'canvas-peer'},
+        command_id='pre-returns-chat',
+    )
+    sid = receipt['result']['sessionId']
+    session = service._session(sid)
+    await service.dispatch(
+        'conversation.send',
+        {'sessionId': sid, 'text': 'Initial message before enabling returns'},
+        command_id='pre-returns-turn-1',
+    )
+    await until(lambda: sid not in service.external_conversations.turns)
+    assert session['externalAgent']['capabilities']['externalCanvas'] is True
+    assert session['externalAgent']['capabilities']['externalReturns'] is False
+
+    # Enable capability flags on the existing agent without creating a new chat.
+    row['externalOutputs'] = True
+    row['externalQuestions'] = True
+    row['externalReturns'] = True
+
+    # Follow-up on the SAME existing chat succeeds (no 409) and updates live capabilities.
+    await service.dispatch(
+        'conversation.send',
+        {'sessionId': sid, 'text': 'Follow-up after enabling returns'},
+        command_id='pre-returns-turn-2',
+    )
+    await until(lambda: sid not in service.external_conversations.turns)
+    assert session['status'] == 'idle'
+    assert session['externalAgent']['capabilities']['externalOutputs'] is True
+    assert session['externalAgent']['capabilities']['externalQuestions'] is True
+    assert session['externalAgent']['capabilities']['externalReturns'] is True
+
+    # Agent can now schedule and fire a requested return on the existing chat.
+    async with mcp_client(service, sid, 'canvas-peer') as (client, _, _):
+        scheduled = await call_tool(
+            client, 'requested_return_schedule',
+            requestId='req-post-toggle', purpose='Verify post-toggle proactive return', afterSeconds=15,
+        )
+        assert not scheduled['isError'], scheduled
+        rec = scheduled['structuredContent']['requestedReturn']
+        assert rec['status'] == 'pending'
+
+        now[0] += 20
+        fired = await service.external_returns.tick()
+        assert fired == [rec['id']]
+        assert any(
+            m.get('requestedReturnId') == rec['id'] and m.get('role') == 'assistant'
+            for m in session['messages']
+        )
+
+    # Updating instanceId on a warm connected participant forces reconnect and re-verifies identity.
+    row['instanceId'] = 'mismatched-enrolled-instance'
+    await service.dispatch(
+        'conversation.send',
+        {'sessionId': sid, 'text': 'Should fail identity verification on reconnect'},
+        command_id='post-instance-id-mismatch',
+    )
+    await until(lambda: sid not in service.external_conversations.turns)
+    assert session['status'] == 'error'
+    assert 'does not match the enrolled Instance' in (session.get('error') or '')

@@ -352,10 +352,42 @@ async def test_external_canvas_setting_validation_normalization_and_edit_preserv
             expectedRevision=after_rename['revision'],
         )
 
-    # Explicitly setting externalCanvas: True clears False and changes the fingerprint (409 on old chat).
+    # Explicitly setting externalCanvas: True clears False while keeping the existing chat binding valid.
     await save(service, {**after_rename['agent'], 'externalCanvas': True}, expectedRevision=after_rename['revision'])
     after_enable = await detail(service, 'fixture')
     assert 'externalCanvas' not in after_enable['agent']
+    service.external_conversations.selected(session)
+
+    # Toggling experience capabilities and adding/updating instanceId preserve the saved binding.
+    await save(
+        service,
+        {
+            **after_enable['agent'],
+            'externalOutputs': True,
+            'externalQuestions': True,
+            'externalReturns': True,
+            'instanceId': 'instance-alpha',
+        },
+        expectedRevision=after_enable['revision'],
+    )
+    after_caps = await detail(service, 'fixture')
+    service.external_conversations.selected(session)
+
+    # Changing execution identity (args, command, cwd, sessionCwd) still invalidates the binding with 409.
+    for key, value in (
+        ('args', [*after_caps['agent']['args'], '--changed']),
+        ('command', '/bin/echo'),
+        ('cwd', str(tmp_path)),
+        ('sessionCwd', str(tmp_path)),
+    ):
+        candidate = endpoint({'externalAgents': [{**after_caps['agent'], key: value}]}, 'fixture')
+        assert source_identity(candidate) != source_identity(endpoint({'externalAgents': [after_caps['agent']]}, 'fixture'))
+
+    await save(
+        service,
+        {**after_caps['agent'], 'args': [*after_caps['agent']['args'], '--changed']},
+        expectedRevision=after_caps['revision'],
+    )
     with pytest.raises(AppError, match='endpoint changed') as changed:
         service.external_conversations.selected(session)
     assert changed.value.status == 409
