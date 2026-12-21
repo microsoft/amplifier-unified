@@ -1687,7 +1687,7 @@ def export_guest_artifacts(
 
 
 _ACTIVE_EXPORT_LOCK = threading.Lock()
-_ACTIVE_EXPORT_RUNS: dict[Path, set[str]] = {}
+_ACTIVE_EXPORT_RUNS: dict[Path, dict[str, int]] = {}
 
 
 def _active_export_base_key(export_base: Path | str) -> Path:
@@ -1695,24 +1695,44 @@ def _active_export_base_key(export_base: Path | str) -> Path:
 
 
 @contextmanager
-def active_verification_export_run(export_base: Path | str, run_name: str) -> Iterator[None]:
-    """Register ``run_name`` under ``export_base`` while active so concurrent pruning never evicts it."""
+def active_verification_export_run(
+    export_base: Path | str,
+    run_name: str,
+    *,
+    prune_on_final_release: bool = False,
+    prune_fn: Callable[..., Any] | None = None,
+) -> Iterator[None]:
+    """Register ``run_name`` under ``export_base`` while active so concurrent pruning never evicts it.
+
+    Reference-counted per ``(export_base, run_name)`` so an outer coroutine and worker threads
+    can hold overlapping guards; ``run_name`` stays protected until the final holder exits.
+    When ``prune_on_final_release`` is True, best-effort post-settlement pruning runs once the
+    final holder releases ``run_name`` (never raising out of cleanup).
+    """
     key = _active_export_base_key(export_base)
     name = str(run_name)
     with _ACTIVE_EXPORT_LOCK:
-        names = _ACTIVE_EXPORT_RUNS.setdefault(key, set())
-        added = name not in names
-        names.add(name)
+        counts = _ACTIVE_EXPORT_RUNS.setdefault(key, {})
+        counts[name] = counts.get(name, 0) + 1
     try:
         yield
     finally:
-        if added:
-            with _ACTIVE_EXPORT_LOCK:
-                names = _ACTIVE_EXPORT_RUNS.get(key)
-                if names is not None:
-                    names.discard(name)
-                    if not names:
+        became_idle = False
+        with _ACTIVE_EXPORT_LOCK:
+            counts = _ACTIVE_EXPORT_RUNS.get(key)
+            if counts is not None and name in counts:
+                remaining = counts[name] - 1
+                if remaining <= 0:
+                    counts.pop(name, None)
+                    became_idle = True
+                    if not counts:
                         _ACTIVE_EXPORT_RUNS.pop(key, None)
+                else:
+                    counts[name] = remaining
+        if became_idle and prune_on_final_release:
+            pruner = prune_fn if callable(prune_fn) else prune_verification_exports
+            with suppress(Exception):
+                pruner(export_base, keep_names={name})
 
 
 def _dir_regular_bytes_nofollow(directory: Path) -> int:
@@ -1836,7 +1856,7 @@ def prune_verification_exports(
     resolved_base = _active_export_base_key(base)
     keep = set(keep_names) if keep_names else set()
     with _ACTIVE_EXPORT_LOCK:
-        keep.update(_ACTIVE_EXPORT_RUNS.get(resolved_base, set()))
+        keep.update(_ACTIVE_EXPORT_RUNS.get(resolved_base, ()))
     runs = _scan_export_runs(base, keep)
     to_evict, remaining = _select_evicted_runs(
         runs,
@@ -1850,7 +1870,7 @@ def prune_verification_exports(
     removed_bytes = 0
     for run in to_evict:
         with _ACTIVE_EXPORT_LOCK:
-            if run[1] in _ACTIVE_EXPORT_RUNS.get(resolved_base, set()):
+            if run[1] in _ACTIVE_EXPORT_RUNS.get(resolved_base, ()):
                 remaining.append(run)
                 continue
         if _remove_export_run_dir(base, run[2]):

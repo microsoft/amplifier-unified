@@ -2037,3 +2037,172 @@ async def test_portable_deliverable_verification_post_settlement_pruning_and_uni
     cleanup = sgr.prune_verification_exports(exports_base, max_runs=0, max_age_seconds=0)
     assert cleanup == {"removed": 1, "removedBytes": 100, "kept": 0, "keptBytes": 0}
     assert not export_root.exists()
+
+
+@pytest.mark.asyncio
+async def test_portable_delayed_export_cancellation_protects_worker_and_prunes_on_settlement(
+    tmp_path,
+    monkeypatch,
+):
+    """Portable check: cancelling during a worker-thread export keeps the run protected until the worker settles,
+    then triggers post-settlement pruning on final release (for both cancelled and failed exports)."""
+    data_dir = tmp_path / "data"
+    exports_base = data_dir / "artifacts" / "verification-exports"
+    exports_base.mkdir(parents=True)
+
+    # Pre-seed two expired runs: one evicted during the manual concurrent prune, and one preserved
+    # during that manual check so we can prove automatic post-settlement cleanup prunes it after cancel.
+    other_stale = exports_base / "prev-run-aaaaaaaaaaaa"
+    other_stale.mkdir()
+    (other_stale / "old.bin").write_bytes(b"o" * 40)
+    os.utime(other_stale, (1_000_000_000.0, 1_000_000_000.0))
+
+    stale_for_settlement = exports_base / "prev-run-bbbbbbbbbbbb"
+    stale_for_settlement.mkdir()
+    (stale_for_settlement / "stale.bin").write_bytes(b"s" * 50)
+    os.utime(stale_for_settlement, (1_000_000_000.0, 1_000_000_000.0))
+
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    post_prune_done = threading.Event()
+    post_prune_calls: list[dict[str, int]] = []
+
+    def _observing_prune(base_arg, **kwargs):
+        try:
+            res = sgr.prune_verification_exports(base_arg, **kwargs)
+            post_prune_calls.append(res)
+            return res
+        finally:
+            post_prune_done.set()
+
+    monkeypatch.setattr(dv, "prune_verification_exports", _observing_prune)
+
+    async def _fake_call(_device_id, method, params=None, **_kwargs):
+        params = params or {}
+        if method == "browser.open":
+            return {"structuredContent": {"request_id": "r1", "result": {"status": "completed", "target": {"id": "tab-1", "url": params["url"]}}}}
+        if method == "browser.observe":
+            return {"structuredContent": {"request_id": "r2", "result": {"status": "completed", "target": {"id": "tab-1"}, "title": "OK", "text": "Count: 1"}}}
+        if method == "browser.action" and params.get("action") == "console":
+            return {"structuredContent": {"request_id": "r3", "result": {"status": "completed", "pageerror_captured": True, "errors_dropped": 0, "entries": []}}}
+        if method == "browser.action":
+            return {"structuredContent": {"request_id": "r4", "result": {"status": "completed", "target": {"id": "tab-1"}, "result": []}}}
+        return {"structuredContent": {"request_id": "r5", "result": {"status": "completed"}}}
+
+    def _delayed_export(_guest_path: str):
+        started.set()
+        try:
+            assert release.wait(timeout=5.0)
+            return {"data": b"delayed-export-bytes"}
+        finally:
+            finished.set()
+
+    bridge = SimpleNamespace(
+        device_id="sandbox-vm-cancel-export",
+        session_id="sess_cancel",
+        browser_ready=True,
+        vm_isolated=True,
+        disposable=True,
+        network_policy="none",
+        socket_ready=lambda: True,
+        upload_transfer_fn=lambda: None,
+        export_transfer_fn=lambda: _delayed_export,
+    )
+    computers = SimpleNamespace(
+        rows=list,
+        call=_fake_call,
+        guest_bridge=lambda did: bridge if did == bridge.device_id else None,
+        guest_bridges=lambda: (bridge,),
+        project=lambda _sid=None: {"devices": []},
+    )
+    fake_app = SimpleNamespace(computers=computers, data_dir=data_dir)
+
+    task = asyncio.create_task(
+        dv.verify_web_deliverable_fast(
+            fake_app,
+            session_id="sess_cancel",
+            surface="sandbox_vm",
+            url="file:///workspace/stage-1/index.html",
+            interactions=[{"action": "click", "selector": "#inc", "expectText": "Count: 1"}],
+            export_artifacts=["/workspace/out/delayed.bin"],
+        )
+    )
+    try:
+        # 1. Wait until the worker thread is actively inside export_fn, then cancel the outer coroutine.
+        deadline = time.monotonic() + 5.0
+        while not started.is_set() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert started.is_set(), "Worker thread never entered delayed export_fn."
+
+        inflight_dirs = [
+            p for p in exports_base.iterdir()
+            if p.is_dir() and p.name.startswith("sess_cancel-run-")
+        ]
+        assert len(inflight_dirs) == 1
+        inflight_dir = inflight_dirs[0]
+        run_slug = inflight_dir.name
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # 2. Outer coroutine has exited, but worker is still blocked (release unset):
+        #    refcount must stay 1, post-settlement prune must NOT have fired yet, and concurrent
+        #    prune_verification_exports(..., max_runs=0) MUST NOT evict the in-flight run directory.
+        assert not post_prune_done.is_set()
+        assert sgr._ACTIVE_EXPORT_RUNS.get(exports_base.resolve(), {}).get(run_slug) == 1
+
+        inflight_prune = sgr.prune_verification_exports(
+            exports_base,
+            max_runs=0,
+            max_age_seconds=0,
+            keep_names={stale_for_settlement.name},
+        )
+        assert inflight_prune["removed"] == 1
+        assert not other_stale.exists()
+        assert inflight_prune["kept"] == 2
+        assert inflight_dir.is_dir()
+        assert stale_for_settlement.is_dir()
+
+        # 3. Release worker thread and wait for settlement + automatic post-settlement pruning.
+        release.set()
+        assert finished.wait(timeout=5.0)
+        assert post_prune_done.wait(timeout=5.0)
+
+        assert len(post_prune_calls) == 1
+        assert not stale_for_settlement.exists()
+        assert exports_base.resolve() not in sgr._ACTIVE_EXPORT_RUNS
+
+        # Confirm the settled run directory is now unlocked and prunable.
+        final_cleanup = sgr.prune_verification_exports(exports_base, max_runs=0, max_age_seconds=0)
+        assert final_cleanup["removed"] == 1
+        assert final_cleanup["kept"] == 0
+        assert not inflight_dir.exists()
+    finally:
+        release.set()
+
+    # 4. Failed export also triggers best-effort post-settlement pruning and releases _ACTIVE_EXPORT_RUNS.
+    stale_after_fail = exports_base / "prev-run-cccccccccccc"
+    stale_after_fail.mkdir()
+    (stale_after_fail / "stale.bin").write_bytes(b"f" * 30)
+    os.utime(stale_after_fail, (1_000_000_000.0, 1_000_000_000.0))
+
+    post_prune_done.clear()
+    post_prune_calls.clear()
+    bridge.export_transfer_fn = lambda: (lambda _guest_path: (_ for _ in ()).throw(RuntimeError("guest export broke")))
+
+    failed_res = await dv.verify_web_deliverable_fast(
+        fake_app,
+        session_id="sess_cancel",
+        surface="sandbox_vm",
+        url="file:///workspace/stage-1/index.html",
+        interactions=[{"action": "click", "selector": "#inc", "expectText": "Count: 1"}],
+        export_artifacts=["/workspace/out/broken.bin"],
+    )
+    assert failed_res["state"] == "unknown"
+    assert "guest export broke" in failed_res["reason"]
+    assert post_prune_done.is_set()
+    assert len(post_prune_calls) == 1
+    assert not stale_after_fail.exists()
+    assert exports_base.resolve() not in sgr._ACTIVE_EXPORT_RUNS
