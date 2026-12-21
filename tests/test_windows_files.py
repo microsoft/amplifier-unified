@@ -500,7 +500,7 @@ class SnapshotTests(unittest.TestCase):
 
         def info(self, handle, path, *, directory):
             node = self.handles[handle]
-            return wf.FILE_INFO(volume=1, links=1, index_low=node["id"],
+            return wf.FILE_INFO(volume=node.get("volume", 1), links=1, index_low=node["id"],
                                 attributes=0x10 if directory else 0,
                                 size_low=len(node.get("data", b"")),
                                 write=wf.FILETIME(low=node.get("write", 0)))
@@ -658,6 +658,29 @@ class SnapshotTests(unittest.TestCase):
                         api.open(wf.PureWindowsPath(r"C:\private\file"), **{option: True, incompatible: True})
         with self.assertRaises(ValueError):
             api.open(wf.PureWindowsPath(r"C:\private\file"), metadata=True, lock_pin=True)
+
+    def test_pin_private_pins_read_only_and_enforces_bounds(self):
+        api = self.API()
+        pinned = self.pinned(api)
+        with pinned.pin_private("key", limit=64) as raw:
+            self.assertEqual(raw, b"secret")
+            self.assertGreater(len(api.handles), 1)
+            self.assertEqual(api.events[0], ("open", "key", {"exclusive": True}))
+        self.assertEqual(list(api.handles), [1])
+        with self.assertRaises(ValueError):
+            with pinned.pin_private("key", limit=-1):
+                pass
+        with self.assertRaises(ValueError):
+            with pinned.pin_private("key", limit=True):
+                pass
+        with self.assertRaises(ValueError):
+            with pinned.pin_private("bad/name", limit=64):
+                pass
+        api.file["volume"] = 99
+        with self.assertRaisesRegex(PermissionError, "volumes"):
+            with pinned.pin_private("key", limit=64):
+                pass
+        self.assertEqual(list(api.handles), [1])
 
 
 class PublicationTests(unittest.TestCase):
@@ -1411,6 +1434,37 @@ class NativeTests(unittest.TestCase):
             finally:
                 api.close(handle)
             self.assertEqual(pinned.read_private(name, limit=64), b"unchanged")
+
+    def test_pin_private_allows_concurrent_reader_blocks_writes_and_releases_for_removal(self):
+        import ctypes
+        import hashlib
+        name, content = "pinned-shortcut.lnk", b"shortcut-bytes"
+        with wf.directory(self.path, owned_root=self.root) as pinned:
+            pinned.publish_private(name, content)
+            api = wf._API()
+            target = str(self.path / name)
+            with pinned.pin_private(name, limit=65536) as raw:
+                self.assertEqual(raw, content)
+                # Concurrent read-only open with read+write sharing (like COM IPersistFile::Load) succeeds.
+                reader = api.CreateFileW(target, 0x80000000, 3, None, 3, 0x200000, None)
+                self.assertNotEqual(reader, wf._INVALID)
+                api.close(reader)
+                # Write open is refused with ERROR_SHARING_VIOLATION (32).
+                writer = api.CreateFileW(target, 0x40000000, 3, None, 3, 0x200000, None)
+                self.assertEqual(writer, wf._INVALID)
+                self.assertEqual(ctypes.get_last_error(), 32)
+                # Delete open is refused with ERROR_SHARING_VIOLATION (32).
+                deleter = api.CreateFileW(target, 0x10000, 7, None, 3, 0x200000, None)
+                self.assertEqual(deleter, wf._INVALID)
+                self.assertEqual(ctypes.get_last_error(), 32)
+                # Atomic replacement is refused with ERROR_SHARING_VIOLATION (32).
+                with self.assertRaises(PermissionError) as err:
+                    pinned.publish_private(name, b"replaced", replace=True)
+                self.assertEqual(err.exception.winerror, 32)
+            # After pin release, exact-byte removal_private succeeds.
+            with pinned.removal_private(name, hashlib.sha256(content).hexdigest()) as remove:
+                remove()
+        self.assertFalse((self.path / name).exists())
 
     def test_reset_database_identity_observes_live_sqlite_without_reading_or_blocking_it(self):
         import sqlite3

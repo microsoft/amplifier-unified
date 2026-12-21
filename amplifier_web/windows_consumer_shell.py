@@ -293,7 +293,10 @@ def _entry_record(root):
             or type(row["schema"]) is not int or row["schema"] != 1
             or row["root"] != str(root) or row["folder"] != str(folder)
             or row["status"] not in ("installed", "removed") or not isinstance(row["links"], dict)
-            or set(row["links"]) != set(links) or not isinstance(row["registry"], dict)):
+            or set(row["links"]) != set(links)
+            or any(not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                   for digest in row["links"].values())
+            or not isinstance(row["registry"], dict)):
         raise ValueError("The Windows app entry receipt is incomplete; inspect before removal.")
     expected = registration_values(root, row["registry"].get("DisplayVersion"))
     if legacy:
@@ -550,7 +553,7 @@ def install(root, version):
 
 
 def preserve(root, version, *, home):
-    """Keep current entries; explicit reinstall replaces exact old branded entries."""
+    """Keep current entries and update DisplayVersion; legacy branded entries still rename."""
     from .windows_files import address, directory
     root, home = address(root), address(home)
     row = _entry_record(root)
@@ -576,12 +579,14 @@ def preserve(root, version, *, home):
         owned = pins.enter_context(directory(folder, owned_root=folder))
         pin = _held(32)
         for name, args in links.items():
+            # Pin each private shortcut read-only before COM inspects it so no
+            # write or replacement can race between semantic verification and
+            # the version transaction, while allowing non-binding .lnk metadata
+            # updates that keep the exact private target and arguments intact.
+            pin(lambda: pins.enter_context(owned.pin_private(name, limit=65536)))
             with shell_link() as link:
                 if link.read(folder / name) != (str(python), args):
                     raise ValueError('A Windows shortcut target changed; its entries were kept.')
-            # Use the existing verified-byte pin without invoking its remover.
-            # All four shortcuts stay pinned through the version transaction.
-            pin(lambda: pins.enter_context(owned.removal_private(name, row['links'][name])))
         if _entry_record(root) != row or registry(root) != _typed_registry(row['registry']):
             raise ValueError('The Windows app entries changed; nothing was overwritten.')
         result = set_version(root, version, home=home)

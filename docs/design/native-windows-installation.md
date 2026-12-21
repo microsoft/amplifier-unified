@@ -922,8 +922,12 @@ Amplifier's shipped `favicon.ico` from the stable launcher package. The shell
 owner reads back each shortcut's target, arguments and icon before recording its
 exact bytes; the registry receipt includes the exact `DisplayIcon`. Earlier
 iconless receipts keep their original shape for version updates and removal.
-This does not rewrite existing shortcuts or add a taskbar window. Changed
-shortcuts or registry entries retain the existing refusal protections.
+This does not rewrite existing shortcuts or add a taskbar window. Non-destructive
+`preserve()` pins each private shortcut read-only (`pin_private`) and verifies its
+exact target and arguments before updating `DisplayVersion`, without refusing
+shortcuts whose non-binding `.lnk` metadata bytes drifted after installation.
+Destructive removal (`removal()`) and registry updates retain the existing
+exact-byte and exact-value refusal protections.
 
 **The kept launcher folder.** An automatic refresh keeps the launcher that it
 replaced, as the manual command does. After a later automatic refresh is

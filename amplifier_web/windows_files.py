@@ -780,6 +780,29 @@ class PinnedDirectory:
             self._check()
 
     @contextmanager
+    def pin_private(self, name: str, *, limit: int):
+        """Pin an owned private file read-only, denying writes/replacement while held.
+
+        Enforces the byte limit by reading up to ``limit`` bytes before yielding
+        them, without requesting DELETE access so concurrent read-only openers
+        (such as Windows ShellLink COM) can inspect the pinned file.
+        """
+        _component(name)
+        if type(limit) is not int or not 0 <= limit <= _MAX_CONTENT:
+            raise ValueError("private-file read limit must be between zero and 1 MiB")
+        self._check()
+        path = self.path / name
+        handle = self._api.open(path, exclusive=True)
+        try:
+            self._api.validate_acl(handle, private=True)
+            identity = _identity(self._api.info(handle, path, directory=False))
+            if identity[0] != self._pins[-1][2][0]:
+                raise PermissionError("Windows private file crosses volumes")
+            yield self._api.read(handle, limit=limit)
+        finally:
+            self._api.close(handle)
+
+    @contextmanager
     def removal_private(self, name: str, expected_sha256: str, *, expected_identity=None):
         """Pin verified bytes, denying writes/replacement until exact deletion.
 
