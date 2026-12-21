@@ -1217,6 +1217,94 @@ async def test_existing_consumer_finish_preserves_shell_entries(tmp_path, monkey
     assert calls == [(root, '2.0.0', {'home': root / 'app'})]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('startup', [True, False])
+async def test_existing_consumer_finish_succeeds_with_drifted_shortcut_bytes(
+        tmp_path, monkeypatch, private, startup):
+    from amplifier_web import windows_consumer_shell as shell, windows_files, deployment
+    root = tmp_path / 'install'
+    home = root / 'app'
+    (home / 'config/services').mkdir(parents=True)
+    programs = tmp_path / 'programs'
+    programs.mkdir()
+    state = {'registry': None, 'links': {}, 'icons': {}}
+
+    monkeypatch.setattr(shell, 'programs', lambda: programs)
+    monkeypatch.setattr(windows_files, 'address', lambda path: Path(path))
+    monkeypatch.setattr(deployment, 'write_private',
+                        lambda path, raw, **kw: (path.parent.mkdir(parents=True, exist_ok=True), path.write_text(raw)))
+
+    @contextmanager
+    def fake_dir(path, *, owned_root, create=False):
+        path = Path(path)
+        if create:
+            path.mkdir(parents=True, exist_ok=True)
+        def read_private(name, *, limit):
+            raw = (path / name).read_bytes()
+            assert len(raw) <= limit
+            return raw
+        def publish_private(name, content, *, replace=False):
+            mode = 'wb' if replace else 'xb'
+            with (path / name).open(mode) as stream:
+                stream.write(content)
+        @contextmanager
+        def pin_private(name, *, limit):
+            yield read_private(name, limit=limit)
+        yield SimpleNamespace(read_private=read_private, publish_private=publish_private,
+                              pin_private=pin_private)
+    monkeypatch.setattr(windows_files, 'directory', fake_dir)
+
+    @contextmanager
+    def fake_link():
+        def create(path, python, args, cwd, *, icon=None):
+            state['links'][str(path)] = (str(python), args)
+            state['icons'][str(path)] = (str(icon), 0) if icon is not None else ('', 0)
+            Path(path).write_bytes(json.dumps({'python': str(python), 'args': args}).encode())
+        def read(path, *, with_icon=False):
+            return state['links'][str(path)] + (state['icons'][str(path)] if with_icon else ())
+        yield SimpleNamespace(create=create, read=read)
+    monkeypatch.setattr(shell, 'shell_link', fake_link)
+
+    def fake_registry(target_root, values=None, *, remove=False):
+        if values is not None:
+            state['registry'] = dict(values)
+        if state['registry'] is not None:
+            return {name: (val, 4 if type(val) is int else 1) for name, val in state['registry'].items()}
+    monkeypatch.setattr(shell, 'registry', fake_registry)
+    monkeypatch.setattr(shell, 'registry_version',
+                        lambda target_root, earlier, version: state.__setitem__(
+                            'registry', {**earlier, 'DisplayVersion': version}))
+
+    shell.install(root, '0.145.15')
+    folder = programs / ('Amplifier - ' + shell.identity(root))
+    shortcut = folder / 'Amplifier.lnk'
+    drifted = shortcut.read_bytes() + b'\n# drifted-metadata'
+    shortcut.write_bytes(drifted)
+
+    monkeypatch.setattr(online.payload, 'record', lambda h: {
+        'version': '0.145.16', 'revision': 'b' * 40, 'delivery': {}})
+    monkeypatch.setattr(consumer, 'audit', lambda r: pytest.fail('existing qualification is retained'))
+    monkeypatch.setattr(consumer, 'integrate', lambda r: pytest.fail('keep existing entries'))
+    launched = []
+    async def fake_launch(r, *, open_browser=True):
+        launched.append((r, open_browser))
+        return {'native': {'opened': True}}
+    monkeypatch.setattr(consumer, 'launch', fake_launch)
+    async def fake_observe(r):
+        return {'ok': True}
+    monkeypatch.setattr(online.payload, 'observe_installed', fake_observe)
+
+    value = {'kind': 'consumer', 'operation': 'e' * 32, 'version': '0.145.16', 'revision': 'b' * 40,
+             'channel': 'recommended', 'startup': startup, 'delivery': {}}
+    result = await online._finish(root, value, fresh=False)
+    assert result['installationComplete'] is True
+    assert result['status'] == ('ready' if startup else 'installed')
+    assert json.loads((root / online.uninstall.COMPLETE).read_text())['version'] == '0.145.16'
+    assert json.loads((root / shell.FILE).read_text())['registry']['DisplayVersion'] == '0.145.16'
+    assert shortcut.read_bytes() == drifted
+    assert launched == ([(root, True)] if startup else [])
+
+
 @pytest.fixture
 def finished_repair(tmp_path, monkeypatch, private, selected):
     from amplifier_web import windows_launcher_refresh as refresh, windows_consumer_shell as shell

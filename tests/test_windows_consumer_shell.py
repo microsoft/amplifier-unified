@@ -70,7 +70,18 @@ def model(tmp_path, monkeypatch):
                 yield remove
             finally:
                 state["pins"].remove(name)
-        yield SimpleNamespace(read_private=read, removal_private=removal, publish_private=publish)
+        @contextmanager
+        def pin_private(name, *, limit):
+            if state.get("before_pin"):
+                state["before_pin"](path, name)
+            raw = read(name, limit)
+            state["pins"].add(name)
+            try:
+                yield raw
+            finally:
+                state["pins"].remove(name)
+        yield SimpleNamespace(read_private=read, pin_private=pin_private,
+                              removal_private=removal, publish_private=publish)
     monkeypatch.setattr(windows_files, "directory", directory)
     def write_private(path, raw, **kw):
         state["writes"].append((path, raw, kw))
@@ -2376,13 +2387,15 @@ def test_repair_preserves_earlier_receipt_without_an_icon(versioned):
     assert {path: path.read_bytes() for path in saved.shortcuts} == saved.shortcuts
 
 
-@pytest.mark.parametrize('change', ['missing-link', 'bytes', 'target', 'registry', 'type', 'removed', 'note'])
+@pytest.mark.parametrize('change', ['missing-link', 'bad-digest', 'target', 'registry', 'type', 'removed', 'note'])
 def test_repair_refuses_changed_or_unsettled_shell_entries_without_replacement(versioned, change):
     saved = versioned
     (saved.home / 'config/services').mkdir(parents=True)
     path = next(iter(saved.shortcuts))
     if change == 'missing-link': path.unlink()
-    elif change == 'bytes': path.write_bytes(b'changed')
+    elif change == 'bad-digest':
+        bad = {**saved.row, 'links': {**saved.row['links'], path.name: 'not-a-sha256'}}
+        (saved.root / shell.FILE).write_text(json.dumps(bad))
     elif change == 'target': saved.state['links'][str(path)] = ('foreign.exe', '')
     elif change == 'registry': saved.state['registry']['DisplayName'] = 'Other app'
     elif change == 'type': saved.state['registry_types'] = {'DisplayVersion': 2}
@@ -2394,6 +2407,37 @@ def test_repair_refuses_changed_or_unsettled_shell_entries_without_replacement(v
         shell.preserve(saved.root, '2.0.0', home=saved.home)
     assert (saved.root / shell.FILE).read_bytes() == before
     assert saved.state['calls'] == [] and saved.state['writes'] == [] and not saved.state['pins']
+
+
+def test_repair_preserves_drifted_shortcut_bytes_when_pinned_target_matches(versioned, monkeypatch):
+    saved = versioned
+    (saved.home / 'config/services').mkdir(parents=True)
+    path = next(iter(saved.shortcuts))
+    drifted = saved.shortcuts[path] + b'\n# windows-metadata-refresh'
+    path.write_bytes(drifted)
+    seen_pinned_during_read = []
+    original_link = shell.shell_link
+    @contextmanager
+    def checking_link():
+        with original_link() as inner:
+            def read(target, *, with_icon=False):
+                seen_pinned_during_read.append((Path(target).name, Path(target).name in saved.state['pins']))
+                return inner.read(target, with_icon=with_icon)
+            yield SimpleNamespace(create=inner.create, read=read)
+    monkeypatch.setattr(shell, 'shell_link', checking_link)
+    pinned_during_version = []
+    saved.state['before_version'] = lambda: pinned_during_version.append(set(saved.state['pins']))
+    result = shell.preserve(saved.root, '2.0.0', home=saved.home)
+    assert result['preserved'] is True and result['shortcuts'] == 4
+    # Semantic COM read ran while each shortcut was already pinned read-only.
+    assert seen_pinned_during_read == [(name, True) for name in shell.LINKS]
+    assert pinned_during_version == [set(shell.LINKS)]
+    assert not saved.state['pins']
+    # Shortcut bytes and recorded install-time digests stay untouched; only DisplayVersion changes.
+    assert path.read_bytes() == drifted
+    row = json.loads((saved.root / shell.FILE).read_text())
+    assert row['links'] == saved.row['links']
+    assert row['registry']['DisplayVersion'] == '2.0.0'
 
 
 def test_repair_keeps_all_shortcuts_pinned_through_existing_version_owner(versioned):
@@ -2462,5 +2506,98 @@ def test_native_explicit_finish_keeps_exact_private_records_pinned_through_shell
     assert online._raw(root, online.uninstall.COMPLETE) == complete
     assert online._raw(root, online.uninstall.STARTED) is None and not path.exists()
     assert {path: path.read_bytes() for path in native.folder.iterdir()} == before
+    assert shell.registry(root)['DisplayVersion'][0] == '2.0.0'
+    assert not native.events
+
+
+def _resave_shortcut_with_same_binding(root, path):
+    """Re-save a real Windows .lnk with identical target/args but changed metadata bytes."""
+    python, links = shell.entries(root)
+    before = path.read_bytes()
+    with shell.shell_link() as link:
+        # Changing the working directory alters the saved .lnk binary bytes while
+        # keeping the exact (target, args) binding identical.
+        link.create(path, python, links[path.name], root, icon=shell._icon(root, python))
+    after = path.read_bytes()
+    assert after != before
+    return after
+
+
+def test_native_repair_preserves_drifted_shortcut_metadata_and_keeps_removal_strict(native_uninstall):
+    native = native_uninstall
+    row = _native_record(native.root)
+    drifted_path = native.folder / 'Amplifier.lnk'
+    drifted_bytes = _resave_shortcut_with_same_binding(native.root, drifted_path)
+    before_all = _native_entries(native.folder)
+    result = shell.preserve(native.root, '2.0.0', home=native.root / 'app')
+    assert result['preserved'] is True and result['shortcuts'] == 4
+    assert _native_entries(native.folder) == before_all
+    assert drifted_path.read_bytes() == drifted_bytes
+    expected = {**row, 'registry': {**row['registry'], 'DisplayVersion': '2.0.0'}}
+    assert _native_record(native.root) == expected
+    assert shell.registry(native.root) == shell._typed_registry(expected['registry'])
+    assert not (native.root / 'app/config/services' / shell.NOTE).exists()
+    # Destructive removal still refuses the drifted shortcut bytes.
+    with pytest.raises(ValueError, match='removal refused'):
+        with shell.removal(native.root):
+            pass
+    assert not native.events
+
+
+@pytest.mark.parametrize('change', ['corrupt', 'target'])
+def test_native_repair_refuses_corrupt_or_retargeted_shortcut(native_uninstall, change):
+    native = native_uninstall
+    before_record = (native.root / shell.FILE).read_bytes()
+    before_registry = shell.registry(native.root)
+    path = native.folder / 'Amplifier.lnk'
+    if change == 'corrupt':
+        path.write_bytes(b'not a valid windows shortcut')
+    else:
+        with shell.shell_link() as link:
+            link.create(path, Path(sys.executable), '--other', native.root)
+    with pytest.raises((OSError, ValueError)):
+        shell.preserve(native.root, '2.0.0', home=native.root / 'app')
+    assert (native.root / shell.FILE).read_bytes() == before_record
+    assert shell.registry(native.root) == before_registry
+    assert not native.events
+
+
+def test_native_explicit_finish_accepts_drifted_shortcut_bytes(native_uninstall, monkeypatch):
+    from amplifier_web import consumer_online_windows as online, windows_launcher_refresh as refresh
+    from amplifier_web import windows_files, windows_consumer as consumer, windows_service as service
+    from amplifier_web import application_generations as generations, release_channels
+    from tests.test_release_channels import recipe
+    native = native_uninstall
+    root, home = native.root, native.root / 'app'
+    _resave_shortcut_with_same_binding(root, native.folder / 'Amplifier.lnk')
+    target = release_channels.target()
+    delivery = release_channels.delivery({
+        "recipe": {**recipe("2.0.0", 8), "target": target, "revision": "b" * 40}})
+    value = {'schemaVersion': 1, 'action': 'install', 'root': str(root), 'phase': 'finish',
+             'kind': 'consumer', 'operation': 'd' * 32, 'version': '2.0.0', 'revision': 'b' * 40,
+             'target': target, 'delivery': delivery, 'channel': 'recommended', 'startup': True}
+    path = root / 'temp/online-dddddddddddddddddddddddddddddddd-finish.json'
+    started = {'schema': 1, 'kind': 'online-setup', 'id': value['operation'], 'root': str(root),
+               'selection': delivery, 'phase': 'preparing'}
+    with windows_files.directory(root, owned_root=root) as owned:
+        for name, content in ((online.uninstall.STARTED, started), (online.uninstall.COMPLETE, online._complete(value)),
+                              (online.payload.RECEIPT, {}), (online.payload.QUALIFICATION, {})):
+            owned.publish_private(name, json.dumps(content).encode())
+    with windows_files.directory(root / 'temp', owned_root=root, create=True) as owned:
+        owned.publish_private(path.name, json.dumps(value).encode())
+    current = {name: value[name] for name in ('version', 'revision', 'delivery')}
+    monkeypatch.setattr(online.payload, 'record', lambda home: current)
+    monkeypatch.setattr(online.payload, 'runtime', lambda root: None)
+    spec = SimpleNamespace(registration_id='c' * 32)
+    owner = SimpleNamespace(spec=spec, launcher=online.payload.prefix(root), handoff_in_flight=lambda: False)
+    monkeypatch.setattr(refresh, 'TaskService', lambda home: owner)
+    monkeypatch.setattr(service, '_read', lambda home: ({'state': 3, 'instances': 0}, spec))
+    monkeypatch.setattr(generations, 'active', lambda home: None)
+    monkeypatch.setattr(consumer, 'launch', lambda *args, **kwargs: pytest.fail('no start'))
+    before = {item: item.read_bytes() for item in native.folder.iterdir()}
+    result = online.continue_finish(path)
+    assert result['installationComplete'] is True and result['continued'] is True
+    assert online._raw(root, online.uninstall.STARTED) is None and not path.exists()
+    assert {item: item.read_bytes() for item in native.folder.iterdir()} == before
     assert shell.registry(root)['DisplayVersion'][0] == '2.0.0'
     assert not native.events
