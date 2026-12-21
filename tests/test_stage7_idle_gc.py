@@ -336,12 +336,63 @@ async def test_idle_maintenance_skips_o1_bounds_at_max_interval_backs_off_and_re
         assert service._gc_clean_witness is None
         assert service._gc_clean_streak == 0
 
-        # Explicit test override (_last_storage_sweep = 0) always runs immediately.
+        # Explicit test override (_last_storage_sweep = 0) always runs immediately,
+        # even when monotonic uptime is < 60s.
+        clock[0] = 10.0
         service._last_storage_sweep = 0
         prev_task = service._storage_maintenance_task
         storage_migration.maintenance(service)
         assert service._storage_maintenance_task is not prev_task
         await service._storage_maintenance_task
+    finally:
+        await storage_migration.close_maintenance(service)
+        if getattr(service, "_resource_scan", None):
+            service._resource_scan.close()
+        db.close()
+
+
+async def test_resumed_directory_scan_never_certifies_clean(tmp_path):
+    db = database(tmp_path / "resumed-scan.sqlite3")
+    try:
+        refs = [files.put(db, {"n": i}) for i in range(3)]
+        db.commit()
+        service = SimpleNamespace(
+            db=db,
+            _state={"refs": refs},
+            closed=False,
+            lock=asyncio.Lock(),
+            performance_diagnostics=PerformanceDiagnostics(),
+        )
+        # Simulate a prior pass that exhausted its drain budget mid-directory-scan,
+        # leaving an open _resource_scan iterator at the tail of artifacts/.
+        scan_iter = iter(())
+
+        class _ClosableEmptyScan:
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                return next(scan_iter)
+
+            def close(self):
+                pass
+
+        service._resource_scan = _ClosableEmptyScan()
+        # Add an orphan in the already-scanned portion of artifacts/ before pass 2 resumes.
+        orphan = files.root(db) / ("b" * 64 + ".json")
+        orphan.write_text("{}", encoding="utf-8")
+
+        # Pass 2 finishes the old iterator without observing the orphan; it MUST NOT
+        # certify cleanliness or skip the next sweep.
+        await storage_migration._maintenance_async(service)
+        assert service._resource_scan is None
+        assert service._gc_clean_witness is None
+        assert service._gc_clean_streak == 0
+        assert orphan.exists()
+
+        # Pass 3 starts a fresh full directory scan and removes the orphan.
+        await storage_migration._maintenance_async(service)
+        assert not orphan.exists()
     finally:
         await storage_migration.close_maintenance(service)
         if getattr(service, "_resource_scan", None):

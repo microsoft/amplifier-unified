@@ -199,10 +199,10 @@ def _should_skip_idle_sweep(service, now):
     if last is None:
         return False
     # Explicit test/caller resets (e.g. _last_storage_sweep = 0 or -1e30)
-    # always bypass idle backoff and run immediately.
+    # always bypass idle backoff and run immediately, even if uptime < 60s.
     if last <= 0:
         _reset_idle_gc_state(service)
-        return now - last < BACKGROUND_SWEEP_INTERVAL
+        return False
     if now - last < BACKGROUND_SWEEP_INTERVAL:
         return True
     # Enforce a bounded periodic full reconciliation regardless of stamps so
@@ -374,6 +374,7 @@ async def _maintenance_async(service):
     drain_deadline = None
     after = getattr(service, '_resource_prune_after', '')
     started_after = after
+    started_with_scan = False
     complete = False
     scan_complete = False
     removed = {}
@@ -413,11 +414,11 @@ async def _maintenance_async(service):
     def capture_clean_post():
         nonlocal clean_post_witness, clean_post_resources
         # Only certify cleanliness when the full keyspace from '' to EOF and
-        # the full unindexed scan completed with zero removals, zero catchups,
-        # and an unchanged DB witness and artifacts directory stamp across the
-        # entire proven pass.
+        # a fresh full unindexed scan completed with zero removals, zero
+        # catchups, and an unchanged DB witness and artifacts directory stamp
+        # across the entire proven pass.
         if (outcome == 'completed' and complete and scan_complete
-                and started_after == '' and catchups == 0
+                and started_after == '' and not started_with_scan and catchups == 0
                 and not any(removed.values()) and not getattr(service, '_resource_prune_after', '')
                 and snapshot_witness is not None and scan_start_dir_stamp is not None
                 and not service.db.in_transaction):
@@ -493,6 +494,7 @@ async def _maintenance_async(service):
         async with service.lock:
             if unavailable():
                 return
+            started_with_scan = getattr(service, '_resource_scan', None) is not None
             with measure(service, 'storage.gc.roots', synchronous=True):
                 initial = live_roots()
                 snapshot_witness = db_witness() if not service.db.in_transaction else None
