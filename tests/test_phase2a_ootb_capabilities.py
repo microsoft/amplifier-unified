@@ -783,7 +783,8 @@ def test_execution_placement_read_only_resolver_and_recommendations(tmp_path, mo
     assert placement.recommend_surface("clean_install", inventory) is None
     assert placement.recommend_surface("desktop_control", inventory) is None
 
-    # Ready Sandbox IS available and recommended for untrusted files / clean installs.
+    # Ready Sandbox without explicit vmIsolated/disposable/networkPolicy MUST fail closed
+    # for untrusted_file and clean_install (only explicitly verified attributes qualify).
     monkeypatch.setattr(
         owner,
         "sandbox_configuration",
@@ -792,8 +793,50 @@ def test_execution_placement_read_only_resolver_and_recommendations(tmp_path, mo
     ready_inventory = placement.resolve_local_surfaces(fake_app)
     assert ready_inventory["available"] == ["separate_browser", "host_docker", "sandbox_vm"]
     assert ready_inventory["surfaces"]["sandbox_vm"]["status"] == "ready"
-    assert placement.recommend_surface("untrusted_file", ready_inventory)["surface"] == "sandbox_vm"
-    assert placement.recommend_surface("clean_install", ready_inventory)["surface"] == "sandbox_vm"
+    assert placement.recommend_surface("untrusted_file", ready_inventory) is None
+    assert placement.recommend_surface("clean_install", ready_inventory) is None
+
+    # Synthetic sandbox_vm entry with unspecified vmIsolated/disposable/networkPolicy fails closed
+    # for untrusted_file and clean_install, while still qualifying for app_preview/container_build.
+    unspecified_sb_inv = {
+        "surfaces": {
+            "sandbox_vm": {"available": True, "status": "ready"},
+        }
+    }
+    assert placement.recommend_surface("untrusted_file", unspecified_sb_inv) is None
+    assert placement.recommend_surface("clean_install", unspecified_sb_inv) is None
+    assert placement.recommend_surface("verify_web", unspecified_sb_inv) is None
+    assert placement.recommend_surface("app_preview", unspecified_sb_inv)["surface"] == "sandbox_vm"
+    assert placement.recommend_surface("container_build", unspecified_sb_inv)["surface"] == "sandbox_vm"
+
+    # Synthetic sandbox_vm entries with explicit EE1/EE2 attributes match their exact intents.
+    explicit_untrusted_inv = {
+        "surfaces": {
+            "sandbox_vm": {
+                "available": True,
+                "status": "ready",
+                "vmIsolated": True,
+                "disposable": True,
+                "networkPolicy": "none",
+            },
+        }
+    }
+    assert placement.recommend_surface("untrusted_file", explicit_untrusted_inv)["surface"] == "sandbox_vm"
+    assert placement.recommend_surface("clean_install", explicit_untrusted_inv) is None
+
+    explicit_clean_install_inv = {
+        "surfaces": {
+            "sandbox_vm": {
+                "available": True,
+                "status": "ready",
+                "vmIsolated": True,
+                "disposable": True,
+                "networkPolicy": "internet-only",
+            },
+        }
+    }
+    assert placement.recommend_surface("clean_install", explicit_clean_install_inv)["surface"] == "sandbox_vm"
+    assert placement.recommend_surface("untrusted_file", explicit_clean_install_inv) is None
 
     # A browser-only device with browserReady=False MUST NOT be reported as available/ready.
     unready_browser_app = SimpleNamespace(
@@ -885,6 +928,147 @@ def test_execution_placement_read_only_resolver_and_recommendations(tmp_path, mo
     assert mixed_inv["surfaces"]["separate_browser"]["available"] is True
     assert mixed_inv["surfaces"]["separate_browser"]["deviceId"] == "reach-local-2"
     assert placement.recommend_surface("verify_web", mixed_inv)["deviceId"] == "reach-local-2"
+
+    # A ready Sandbox VM guest-Reach bridge projects socketReady + observed browserReady
+    # and respects EE1/EE2 vmIsolated, disposable, networkPolicy, and session scoping rules.
+    fake_bridge = SimpleNamespace(
+        device_id="sandbox-vm-inst-1",
+        instance_id="inst-1",
+        access_mode="browser-only",
+        browser_ready=True,
+        vm_isolated=True,
+        session_id=None,
+        disposable=True,
+        network_policy="internet-only",
+        socket_ready=lambda: True,
+    )
+    sandbox_vs_personal_app = SimpleNamespace(
+        data_dir=tmp_path,
+        computers=SimpleNamespace(
+            guest_bridges=lambda: (fake_bridge,),
+            rows=lambda: [{"id": "personal-1", "reachLocal": True, "connectionState": "ready"}],
+            project=lambda _sid=None: {
+                "devices": [
+                    {
+                        "id": "personal-1",
+                        "state": "ready",
+                        "accessMode": "full-computer",
+                        "browserReady": True,
+                        "desktopReady": True,
+                    }
+                ]
+            },
+        ),
+    )
+    sb_inv = placement.resolve_local_surfaces(sandbox_vs_personal_app)
+    assert sb_inv["surfaces"]["sandbox_vm"]["available"] is True
+    assert sb_inv["surfaces"]["sandbox_vm"]["status"] == "ready"
+    assert sb_inv["surfaces"]["sandbox_vm"]["socketReady"] is True
+    assert sb_inv["surfaces"]["sandbox_vm"]["browserReady"] is True
+    assert sb_inv["surfaces"]["sandbox_vm"]["vmIsolated"] is True
+    assert sb_inv["surfaces"]["sandbox_vm"]["deviceId"] == "sandbox-vm-inst-1"
+
+    sandbox_only_app = SimpleNamespace(
+        data_dir=tmp_path,
+        computers=SimpleNamespace(
+            guest_bridges=lambda: (fake_bridge,),
+            rows=lambda: [],
+            project=lambda _sid=None: {"devices": []},
+        ),
+    )
+    sb_only_inv = placement.resolve_local_surfaces(sandbox_only_app)
+    assert placement.recommend_surface("verify_web", sb_only_inv)["surface"] == "sandbox_vm"
+    assert placement.recommend_surface("verify_web", sb_only_inv)["deviceId"] == "sandbox-vm-inst-1"
+    # EE1/EE2: internet-only disposable hardware-virtualized bridge qualifies for clean_install,
+    # NOT untrusted_file (which requires networkPolicy == "none").
+    assert placement.recommend_surface("clean_install", sb_only_inv)["surface"] == "sandbox_vm"
+    assert placement.recommend_surface("untrusted_file", sb_only_inv) is None
+
+    # A persistent (disposable=False) bridge MUST NOT be recommended for clean_install or untrusted_file.
+    persistent_bridge = SimpleNamespace(
+        device_id="sandbox-vm-persist",
+        instance_id="inst-persist",
+        access_mode="browser-only",
+        browser_ready=True,
+        vm_isolated=True,
+        session_id=None,
+        disposable=False,
+        network_policy="internet-only",
+        socket_ready=lambda: True,
+    )
+    persist_inv = placement.resolve_local_surfaces(
+        SimpleNamespace(
+            data_dir=tmp_path,
+            computers=SimpleNamespace(guest_bridges=lambda: (persistent_bridge,), rows=lambda: [], project=lambda _sid=None: {"devices": []}),
+        )
+    )
+    assert placement.recommend_surface("clean_install", persist_inv) is None
+    assert placement.recommend_surface("untrusted_file", persist_inv) is None
+
+    # A disposable, offline (networkPolicy="none"), hardware-virtualized bridge IS recommended for untrusted_file.
+    offline_bridge = SimpleNamespace(
+        device_id="sandbox-vm-offline",
+        instance_id="inst-offline",
+        access_mode="browser-only",
+        browser_ready=True,
+        vm_isolated=True,
+        session_id="sess-only",
+        disposable=True,
+        network_policy="none",
+        socket_ready=lambda: True,
+    )
+    offline_app = SimpleNamespace(
+        data_dir=tmp_path,
+        computers=SimpleNamespace(guest_bridges=lambda: (offline_bridge,), rows=lambda: [], project=lambda _sid=None: {"devices": []}),
+    )
+    offline_inv = placement.resolve_local_surfaces(offline_app, session_id="sess-only")
+    assert placement.recommend_surface("untrusted_file", offline_inv)["surface"] == "sandbox_vm"
+    assert placement.recommend_surface("clean_install", offline_inv) is None
+    # Session-scoped bridge MUST NOT be visible to other sessions or unscoped queries.
+    other_session_inv = placement.resolve_local_surfaces(offline_app, session_id="sess-other")
+    assert other_session_inv["surfaces"]["sandbox_vm"].get("deviceId") is None
+
+    # Unprobed bridge (socket_ready=True, browser_ready=False) projects socketReady=True, browserReady=False
+    # and MUST NOT be selected for verify_web; non-vm_isolated bridge MUST NOT be selected for untrusted_file.
+    unprobed_tcg_bridge = SimpleNamespace(
+        device_id="sandbox-vm-tcg",
+        instance_id="inst-tcg",
+        access_mode="browser-only",
+        browser_ready=False,
+        vm_isolated=False,
+        session_id=None,
+        disposable=True,
+        network_policy="none",
+        socket_ready=lambda: True,
+    )
+    tcg_inv = placement.resolve_local_surfaces(
+        SimpleNamespace(
+            data_dir=tmp_path,
+            computers=SimpleNamespace(guest_bridges=lambda: (unprobed_tcg_bridge,), rows=lambda: [], project=lambda _sid=None: {"devices": []}),
+        )
+    )
+    assert tcg_inv["surfaces"]["sandbox_vm"]["socketReady"] is True
+    assert tcg_inv["surfaces"]["sandbox_vm"]["browserReady"] is False
+    assert tcg_inv["surfaces"]["sandbox_vm"]["vmIsolated"] is False
+    assert placement.recommend_surface("verify_web", tcg_inv) is None
+    assert placement.recommend_surface("untrusted_file", tcg_inv) is None
+
+    # Without observed browserReady=True or explicit vmIsolated/disposable/networkPolicy,
+    # a CLI-only Sandbox VM MUST NOT be selected for verify_web, untrusted_file, or clean_install.
+    monkeypatch.setattr(
+        owner,
+        "sandbox_configuration",
+        lambda _app: ({"enabled": True, "backend": "sandbox", "sandbox": {"name": "Ubuntu"}}, "ready", "Sandbox ready"),
+    )
+    cli_only_sb_app = SimpleNamespace(
+        data_dir=tmp_path,
+        computers=SimpleNamespace(guest_bridges=lambda: (), rows=lambda: [], project=lambda _sid=None: {"devices": []}),
+    )
+    cli_only_inv = placement.resolve_local_surfaces(cli_only_sb_app)
+    assert cli_only_inv["surfaces"]["sandbox_vm"]["status"] == "ready"
+    assert placement.recommend_surface("untrusted_file", cli_only_inv) is None
+    assert placement.recommend_surface("clean_install", cli_only_inv) is None
+    assert placement.recommend_surface("verify_web", cli_only_inv) is None
 
 
 def test_common_guidance_includes_conditional_ootb_verification_and_isolation_within_budget():

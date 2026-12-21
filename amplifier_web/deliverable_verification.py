@@ -22,17 +22,31 @@ from datetime import UTC, datetime
 import hashlib
 import importlib
 import inspect
+import ipaddress
 import math
 from pathlib import Path
+import socket
 import sys
 import time
 from typing import Any, AsyncIterator, Awaitable, Callable, Literal, Mapping, Sequence
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 import uuid
 
 from .computers import payload as unwrap_computer_payload
 from .errors import AppError
 from .execution_placement import recommend_surface, resolve_local_surfaces
+from .sandbox_guest_reach import (
+    MAX_EXPORT_FILES,
+    MAX_EXPORT_TOTAL_BYTES,
+    MAX_STAGED_FILES,
+    export_single_guest_artifact,
+    is_guest_workspace_file_url,
+    plan_guest_artifact_exports,
+    plan_workspace_staging,
+    stage_single_workspace_file,
+    validate_guest_export_path,
+    validate_relative_stage_path,
+)
 
 VerificationState = Literal["verified_fast", "verified_deep", "failed", "not_checked", "unknown"]
 
@@ -207,6 +221,8 @@ class VerificationResult:
     page_errors: tuple[str, ...] = ()
     surface: str | None = None
     duration_ms: int = 0
+    staged_files: dict[str, Any] | None = None
+    exported_artifacts: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.state not in VERIFICATION_STATES:
@@ -215,7 +231,7 @@ class VerificationResult:
             raise ValueError("duration_ms must be a non-negative integer.")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "state": self.state,
             "label": VERIFICATION_STATE_LABELS[self.state],
             "reason": self.reason,
@@ -225,6 +241,11 @@ class VerificationResult:
             "surface": self.surface,
             "durationMs": self.duration_ms,
         }
+        if self.staged_files is not None:
+            payload["stagedFiles"] = dict(self.staged_files)
+        if self.exported_artifacts is not None:
+            payload["exportedArtifacts"] = dict(self.exported_artifacts)
+        return payload
 
 
 def make_verification_result(
@@ -236,6 +257,8 @@ def make_verification_result(
     page_errors: Sequence[str] = (),
     surface: str | None = None,
     duration_ms: int = 0,
+    staged_files: Mapping[str, Any] | None = None,
+    exported_artifacts: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build and validate a canonical EE5 verification result dict."""
     return VerificationResult(
@@ -246,6 +269,8 @@ def make_verification_result(
         page_errors=tuple(str(item) for item in page_errors),
         surface=surface,
         duration_ms=max(0, int(duration_ms)),
+        staged_files=dict(staged_files) if staged_files is not None else None,
+        exported_artifacts=dict(exported_artifacts) if exported_artifacts is not None else None,
     ).to_dict()
 
 
@@ -684,7 +709,14 @@ async def _inspect_console_and_page_errors(session: _FastVerifySession) -> str |
     return None
 
 
-def _finalize_fast_outcome(session: _FastVerifySession, *, surface: str, started: float) -> dict[str, Any]:
+def _finalize_fast_outcome(
+    session: _FastVerifySession,
+    *,
+    surface: str,
+    started: float,
+    staged_files: Mapping[str, Any] | None = None,
+    exported_artifacts: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     deduped_console = _dedupe_strings(session.console_errors)
     deduped_page = _dedupe_strings(session.page_errors)
     session.checks.append({"name": "console", "status": "failed" if deduped_console else "passed", "errorCount": len(deduped_console)})
@@ -723,6 +755,19 @@ def _finalize_fast_outcome(session: _FastVerifySession, *, surface: str, started
             "detail": telemetry_reason,
         })
 
+    def _finish(state: VerificationState, reason: str) -> dict[str, Any]:
+        return make_verification_result(
+            state=state,
+            reason=reason,
+            checks=session.checks,
+            console_errors=deduped_console,
+            page_errors=deduped_page,
+            surface=surface,
+            duration_ms=_elapsed_ms(started),
+            staged_files=staged_files,
+            exported_artifacts=exported_artifacts,
+        )
+
     if session.had_failure or deduped_console or deduped_page:
         reasons: list[str] = []
         if deduped_console:
@@ -732,68 +777,26 @@ def _finalize_fast_outcome(session: _FastVerifySession, *, surface: str, started
         for failed in session.checks:
             if failed.get("status") == "failed" and failed.get("name") not in {"console", "page_errors"}:
                 reasons.append(str(failed.get("detail") or f"{failed.get('name')} failed"))
-        return make_verification_result(
-            state="failed",
-            reason="Verification failed: " + "; ".join(reasons) + ".",
-            checks=session.checks,
-            console_errors=deduped_console,
-            page_errors=deduped_page,
-            surface=surface,
-            duration_ms=_elapsed_ms(started),
-        )
+        return _finish("failed", "Verification failed: " + "; ".join(reasons) + ".")
 
     if not session.pageerror_covered:
-        return make_verification_result(
-            state="unknown",
-            reason="Uncaught page-error capture is unavailable on this browser helper.",
-            checks=session.checks,
-            console_errors=deduped_console,
-            page_errors=deduped_page,
-            surface=surface,
-            duration_ms=_elapsed_ms(started),
-        )
+        return _finish("unknown", "Uncaught page-error capture is unavailable on this browser helper.")
 
     if telemetry_reason is not None:
-        return make_verification_result(
-            state="unknown",
-            reason=telemetry_reason,
-            checks=session.checks,
-            console_errors=deduped_console,
-            page_errors=deduped_page,
-            surface=surface,
-            duration_ms=_elapsed_ms(started),
-        )
+        return _finish("unknown", telemetry_reason)
 
     if not session.has_interactions:
-        return make_verification_result(
-            state="not_checked",
-            reason="Page loaded without errors, but no primary-control interaction was supplied to certify fast verification.",
-            checks=session.checks,
-            console_errors=deduped_console,
-            page_errors=deduped_page,
-            surface=surface,
-            duration_ms=_elapsed_ms(started),
+        return _finish(
+            "not_checked",
+            "Page loaded without errors, but no primary-control interaction was supplied to certify fast verification.",
         )
 
     if session.verified_interactions == 0 or session.verified_postconditions == 0:
-        return make_verification_result(
-            state="not_checked",
-            reason="No primary-control interaction with an observable postcondition was verified.",
-            checks=session.checks,
-            console_errors=deduped_console,
-            page_errors=deduped_page,
-            surface=surface,
-            duration_ms=_elapsed_ms(started),
-        )
+        return _finish("not_checked", "No primary-control interaction with an observable postcondition was verified.")
 
-    return make_verification_result(
-        state="verified_fast",
-        reason="Page loaded and passed deterministic browser checks with no console or page errors.",
-        checks=session.checks,
-        console_errors=deduped_console,
-        page_errors=deduped_page,
-        surface=surface,
-        duration_ms=_elapsed_ms(started),
+    return _finish(
+        "verified_fast",
+        "Page loaded and passed deterministic browser checks with no console or page errors.",
     )
 
 
@@ -825,27 +828,307 @@ def _publish_computer_activity(app: Any) -> None:
             publish(globals={"computerSelections"})
 
 
+_ALLOWED_FAST_SURFACES = ("auto", "separate_browser", "sandbox_vm")
+
+
+def _validate_fast_surface_and_transfers(
+    *,
+    surface: str,
+    stage_files: Sequence[str] | None,
+    entry_file: str | None,
+    export_artifacts: Sequence[str] | None,
+) -> tuple[tuple[str, ...], str | None, tuple[str, ...]]:
+    if not isinstance(surface, str) or surface not in _ALLOWED_FAST_SURFACES:
+        raise ValueError(f"surface must be one of {', '.join(_ALLOWED_FAST_SURFACES)}.")
+
+    norm_stage: list[str] = []
+    if stage_files is not None:
+        if isinstance(stage_files, (str, bytes)) or not isinstance(stage_files, Sequence):
+            raise ValueError("stageFiles must be an array of workspace-relative file paths.")
+        if not (1 <= len(stage_files) <= MAX_STAGED_FILES):
+            raise ValueError(f"stageFiles must contain between 1 and {MAX_STAGED_FILES} paths.")
+        seen_stage: set[str] = set()
+        for raw in stage_files:
+            norm = validate_relative_stage_path(raw)
+            if norm in seen_stage:
+                raise ValueError(f"Duplicate staged file path: {norm!r}")
+            seen_stage.add(norm)
+            norm_stage.append(norm)
+
+    norm_entry: str | None = None
+    if entry_file is not None:
+        if not norm_stage:
+            raise ValueError("entryFile requires stageFiles.")
+        norm_entry = validate_relative_stage_path(entry_file)
+        if norm_entry not in norm_stage:
+            raise ValueError(f"entryFile {norm_entry!r} must be listed in stageFiles.")
+
+    norm_exports: list[str] = []
+    if export_artifacts is not None:
+        if isinstance(export_artifacts, (str, bytes)) or not isinstance(export_artifacts, Sequence):
+            raise ValueError("exportArtifacts must be an array of /workspace/... guest paths.")
+        if not (1 <= len(export_artifacts) <= MAX_EXPORT_FILES):
+            raise ValueError(f"exportArtifacts must contain between 1 and {MAX_EXPORT_FILES} paths.")
+        seen_exports: set[str] = set()
+        for raw in export_artifacts:
+            guest_path, rel = validate_guest_export_path(raw)
+            if rel in seen_exports:
+                raise ValueError(f"Duplicate guest export path: {guest_path!r}")
+            seen_exports.add(rel)
+            norm_exports.append(guest_path)
+
+    if surface == "separate_browser" and (norm_stage or norm_exports):
+        raise ValueError("stageFiles and exportArtifacts are only supported on the sandbox_vm surface.")
+
+    return tuple(norm_stage), norm_entry, tuple(norm_exports)
+
+
+_SANDBOX_REFUSED_IPV4_NETS = (
+    ipaddress.IPv4Network("0.0.0.0/8"),
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("100.64.0.0/10"),  # RFC 6598 shared CGNAT
+    ipaddress.IPv4Network("127.0.0.0/8"),
+    ipaddress.IPv4Network("169.254.0.0/16"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("224.0.0.0/4"),
+    ipaddress.IPv4Network("240.0.0.0/4"),
+)
+_SANDBOX_REFUSED_IPV6_NETS = (
+    ipaddress.IPv6Network("::/128"),
+    ipaddress.IPv6Network("::1/128"),
+    ipaddress.IPv6Network("fc00::/7"),
+    ipaddress.IPv6Network("fe80::/10"),
+    ipaddress.IPv6Network("ff00::/8"),
+)
+_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
+
+
+def _is_refused_sandbox_ipv4(addr: ipaddress.IPv4Address) -> bool:
+    if (
+        addr.is_loopback
+        or addr.is_private
+        or addr.is_link_local
+        or addr.is_unspecified
+        or addr.is_multicast
+        or addr.is_reserved
+    ):
+        return True
+    return any(addr in net for net in _SANDBOX_REFUSED_IPV4_NETS)
+
+
+def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    ip_text = host.split("%", 1)[0]
+    try:
+        return ipaddress.ip_address(ip_text)
+    except ValueError:
+        pass
+    try:
+        packed = socket.inet_aton(ip_text)
+    except OSError:
+        return None
+    return ipaddress.IPv4Address(packed)
+
+
+def _is_host_local_or_private_host(hostname: str | None) -> bool:
+    if not hostname:
+        return False
+    norm = hostname.strip().lower().rstrip(".")
+    if norm == "localhost" or norm.endswith(".localhost"):
+        return True
+    addr = _parse_ip_literal(norm)
+    if addr is None:
+        return False
+    if isinstance(addr, ipaddress.IPv4Address):
+        return _is_refused_sandbox_ipv4(addr)
+    if (
+        addr.is_loopback
+        or addr.is_private
+        or addr.is_link_local
+        or addr.is_unspecified
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_site_local
+        or any(addr in net for net in _SANDBOX_REFUSED_IPV6_NETS)
+    ):
+        return True
+    if addr.ipv4_mapped is not None and _is_refused_sandbox_ipv4(addr.ipv4_mapped):
+        return True
+    if addr.sixtofour is not None and _is_refused_sandbox_ipv4(addr.sixtofour):
+        return True
+    if addr.teredo is not None and any(_is_refused_sandbox_ipv4(part) for part in addr.teredo):
+        return True
+    if addr in _NAT64_WELL_KNOWN or addr in _NAT64_LOCAL:
+        embedded = ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
+        if _is_refused_sandbox_ipv4(embedded):
+            return True
+    return False
+
+
+def _sandbox_vm_unreachable_url_reason(url: str, *, network_policy: str | None) -> str | None:
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme == "file":
+        if not is_guest_workspace_file_url(url):
+            return (
+                "Host file:// URLs cannot be opened directly inside an isolated Sandbox VM; "
+                "supply stageFiles and entryFile to stage workspace files into /workspace/ first."
+            )
+        return None
+    if scheme in {"http", "https"}:
+        if _is_host_local_or_private_host(parsed.hostname):
+            return "Host-local or private-network URLs are unreachable from an isolated Sandbox VM."
+        if network_policy == "none":
+            return "Offline isolated environment cannot reach external http(s) URLs."
+    return None
+
+
+def _select_fast_surface(
+    inventory: Mapping[str, Any],
+    *,
+    surface: str,
+    needs_sandbox: bool,
+) -> tuple[dict[str, Any] | None, str]:
+    surfaces = inventory.get("surfaces") if isinstance(inventory, Mapping) else None
+    if not isinstance(surfaces, Mapping):
+        return None, "No ready browser is available on this computer."
+    if surface == "sandbox_vm" or (surface == "auto" and needs_sandbox):
+        entry = surfaces.get("sandbox_vm")
+        if (
+            isinstance(entry, Mapping)
+            and entry.get("available") is True
+            and entry.get("status") == "ready"
+            and entry.get("socketReady") is not False
+            and entry.get("browserReady") is True
+            and entry.get("deviceId")
+        ):
+            return {**entry, "surface": "sandbox_vm"}, ""
+        return None, "No ready Sandbox VM browser surface is available on this computer."
+    if surface == "separate_browser":
+        entry = surfaces.get("separate_browser")
+        if (
+            isinstance(entry, Mapping)
+            and entry.get("available") is True
+            and entry.get("status") == "ready"
+            and entry.get("deviceId")
+        ):
+            return {**entry, "surface": "separate_browser"}, ""
+        return None, "No ready separate browser surface is available on this computer."
+    chosen = recommend_surface("verify_web", dict(inventory))
+    if chosen is None:
+        return None, "No ready browser is available on this computer."
+    return chosen, ""
+
+
+def _resolve_workspace_root(app: Any, session_id: str | None, explicit: Path | str | None) -> Path:
+    if explicit is not None:
+        return Path(explicit)
+    if session_id:
+        session_fn = getattr(app, "_session", None)
+        if callable(session_fn):
+            try:
+                session_row = session_fn(session_id, hydrate=False)
+            except TypeError:
+                session_row = session_fn(session_id)
+            if isinstance(session_row, Mapping) and isinstance(session_row.get("workspace"), str) and session_row["workspace"]:
+                return Path(session_row["workspace"])
+    default_ws = getattr(app, "default_workspace", None)
+    if isinstance(default_ws, (str, Path)) and str(default_ws):
+        return Path(default_ws)
+    raise ValueError("A workspace directory is required to stage workspace files.")
+
+
+def _resolve_export_root(
+    app: Any,
+    session_id: str | None,
+    explicit: Path | str | None,
+    workspace_root: Path | None,
+) -> Path:
+    if explicit is not None:
+        return Path(explicit)
+    run_slug = f"run-{uuid.uuid4().hex[:12]}"
+    if session_id:
+        safe_sid = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in str(session_id))[:32]
+        if safe_sid:
+            run_slug = f"{safe_sid}-{run_slug}"
+    outputs_dir = getattr(app, "outputs_dir", None)
+    if isinstance(outputs_dir, (str, Path)) and str(outputs_dir):
+        return Path(outputs_dir) / "verification-exports" / run_slug
+    data_dir = getattr(app, "data_dir", None)
+    if isinstance(data_dir, (str, Path)) and str(data_dir):
+        return Path(data_dir) / "artifacts" / "verification-exports" / run_slug
+    if workspace_root is not None:
+        return workspace_root / ".amplifier" / "verification-exports" / run_slug
+    raise ValueError("An export directory is required for exportArtifacts.")
+
+
+def _surface_still_admitted(inventory: Mapping[str, Any], surface_kind: str, device_id: str) -> bool:
+    surfaces = inventory.get("surfaces") if isinstance(inventory, Mapping) else None
+    entry = surfaces.get(surface_kind) if isinstance(surfaces, Mapping) else None
+    if not isinstance(entry, Mapping):
+        return False
+    if entry.get("available") is not True or entry.get("status") != "ready":
+        return False
+    if surface_kind == "sandbox_vm" and (entry.get("socketReady") is False or entry.get("browserReady") is not True):
+        return False
+    if surface_kind != "separate_browser" and entry.get("browserReady") is not True:
+        return False
+    return str(entry.get("deviceId") or "") == str(device_id)
+
+
+def _snapshot_transfer_receipt(receipt: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if receipt is None:
+        return None
+    snap = dict(receipt)
+    if isinstance(receipt.get("files"), list):
+        snap["files"] = [dict(item) for item in receipt["files"]]
+    return snap
+
+
 async def verify_web_deliverable_fast(
     app: Any,
     *,
-    url: str,
+    url: str | None = None,
     session_id: str | None = None,
     interactions: Sequence[Mapping[str, Any]] | None = None,
     timeout_s: float = 15.0,
     admission_check: Callable[[], None] | None = None,
+    surface: str = "auto",
+    stage_files: Sequence[str] | None = None,
+    entry_file: str | None = None,
+    export_artifacts: Sequence[str] | None = None,
+    workspace_root: Path | str | None = None,
+    export_root: Path | str | None = None,
 ) -> dict[str, Any]:
     """Run a bounded deterministic browser verification over Amplifier's ready local Reach surface.
 
     Resolves local readiness through ``execution_placement.resolve_local_surfaces`` first.
     If no ready local browser surface exists, returns ``not_checked`` immediately without
     stalling, prompting setup, or synthesizing a pass. Re-verifies admission, interrupt
-    epoch, and local browser readiness before every browser step so mid-run revocation
-    or interruption immediately aborts subsequent steps.
+    epoch, and the pinned ``(surface, device_id)`` readiness before every browser step so
+    mid-run revocation or interruption immediately aborts subsequent steps.
     """
     started = time.monotonic()
     _validate_fast_inputs(interactions, timeout_s)
+    norm_stage, norm_entry, norm_exports = _validate_fast_surface_and_transfers(
+        surface=surface,
+        stage_files=stage_files,
+        entry_file=entry_file,
+        export_artifacts=export_artifacts,
+    )
 
-    if not _is_verifiable_url(url):
+    raw_url = url.strip() if isinstance(url, str) else ""
+    relative_url_entry: str | None = None
+    if not norm_entry and raw_url and not _is_verifiable_url(raw_url) and norm_stage:
+        try:
+            candidate_rel = validate_relative_stage_path(raw_url)
+        except ValueError:
+            candidate_rel = None
+        if candidate_rel is not None and candidate_rel in norm_stage:
+            relative_url_entry = candidate_rel
+
+    if not norm_entry and relative_url_entry is None and not _is_verifiable_url(raw_url):
         return make_verification_result(
             state="not_checked",
             reason="Deliverable URL is missing or unsupported for browser verification.",
@@ -853,8 +1136,9 @@ async def verify_web_deliverable_fast(
             duration_ms=_elapsed_ms(started),
         )
 
+    needs_sandbox = bool(norm_stage or norm_exports)
     inventory = resolve_local_surfaces(app, session_id=session_id)
-    chosen = recommend_surface("verify_web", inventory)
+    chosen, unavailable_reason = _select_fast_surface(inventory, surface=surface, needs_sandbox=needs_sandbox)
     computers = getattr(app, "computers", None)
     call_fn = getattr(computers, "call", None)
     device_id = chosen.get("deviceId") if isinstance(chosen, dict) else None
@@ -862,17 +1146,50 @@ async def verify_web_deliverable_fast(
     if chosen is None or not device_id or not callable(call_fn):
         return make_verification_result(
             state="not_checked",
-            reason="No ready browser is available on this computer.",
+            reason=unavailable_reason or "No ready browser is available on this computer.",
             surface=None,
             duration_ms=_elapsed_ms(started),
         )
 
-    surface = str(chosen["surface"])
+    selected_surface = str(chosen["surface"])
+    guest_bridge_fn = getattr(computers, "guest_bridge", None)
+    guest_bridge = guest_bridge_fn(str(device_id)) if callable(guest_bridge_fn) else None
+    if guest_bridge is not None:
+        bridge_sid = getattr(guest_bridge, "session_id", None)
+        if bridge_sid is not None and bridge_sid != session_id:
+            guest_bridge = None
+
+    # Fail closed (not_checked) on host-local, private-network, or offline external URLs on sandbox_vm.
+    if selected_surface == "sandbox_vm" and not norm_entry and relative_url_entry is None:
+        effective_net_policy = getattr(guest_bridge, "network_policy", None) or chosen.get("networkPolicy")
+        unreachable_reason = _sandbox_vm_unreachable_url_reason(raw_url, network_policy=effective_net_policy)
+        if unreachable_reason is not None:
+            return make_verification_result(
+                state="not_checked",
+                reason=unreachable_reason,
+                surface=selected_surface,
+                duration_ms=_elapsed_ms(started),
+            )
+
+    resolved_workspace: Path | None = None
+    if norm_stage:
+        resolved_workspace = _resolve_workspace_root(app, session_id, workspace_root)
+    resolved_export_dir: Path | None = None
+    if norm_exports:
+        resolved_export_dir = _resolve_export_root(app, session_id, export_root, resolved_workspace)
+
     steps = tuple(interactions) if interactions else ()
-    target_url = url.strip()
+    target_url = raw_url
     opened_target: dict[str, Any] | None = None
     session: _FastVerifySession | None = None
+    staged_receipt: dict[str, Any] | None = None
+    export_receipt: dict[str, Any] | None = None
     device_still_permitted = True
+    deadline = started + float(timeout_s)
+
+    def _check_remaining_timeout() -> None:
+        if time.monotonic() >= deadline:
+            raise TimeoutError()
 
     epochs_map = getattr(computers, "epochs", None)
     running_map = getattr(computers, "running", None)
@@ -901,8 +1218,7 @@ async def verify_web_deliverable_fast(
                 code="verification_interrupted",
             )
         current_inventory = resolve_local_surfaces(app, session_id=session_id)
-        current_chosen = recommend_surface("verify_web", current_inventory)
-        if not isinstance(current_chosen, dict) or str(current_chosen.get("deviceId") or "") != str(device_id):
+        if not _surface_still_admitted(current_inventory, selected_surface, str(device_id)):
             device_still_permitted = False
             raise AppError(
                 "Local browser access is no longer permitted or ready for verification.",
@@ -928,8 +1244,10 @@ async def verify_web_deliverable_fast(
             checks=session.checks if session else (),
             console_errors=_dedupe_strings(session.console_errors) if session else (),
             page_errors=_dedupe_strings(session.page_errors) if session else (),
-            surface=surface,
+            surface=selected_surface,
             duration_ms=_elapsed_ms(started),
+            staged_files=_snapshot_transfer_receipt(staged_receipt),
+            exported_artifacts=_snapshot_transfer_receipt(export_receipt),
         )
 
     if register_running and current_task is not None and sid_key is not None and isinstance(running_map, dict):
@@ -952,6 +1270,52 @@ async def verify_web_deliverable_fast(
 
     try:
         async with asyncio.timeout(timeout_s):
+            if norm_stage:
+                _check_step_admission()
+                _check_remaining_timeout()
+                if guest_bridge is None:
+                    return _unknown("Sandbox VM guest bridge is unavailable for workspace staging.")
+                assert resolved_workspace is not None
+                plan = await asyncio.to_thread(
+                    plan_workspace_staging,
+                    resolved_workspace,
+                    norm_stage,
+                )
+                uploader = guest_bridge.upload_transfer_fn()
+                staged_files_list: list[dict[str, Any]] = []
+                staged_total = 0
+                staged_receipt = {
+                    "stageId": plan.stage_id,
+                    "guestRoot": plan.guest_root,
+                    "files": staged_files_list,
+                    "totalBytes": 0,
+                    "partial": True,
+                }
+                for item in plan.files:
+                    _check_step_admission()
+                    _check_remaining_timeout()
+                    try:
+                        entry_receipt = await asyncio.to_thread(
+                            stage_single_workspace_file,
+                            item,
+                            workspace_root=plan.workspace_root,
+                            transfer_fn=uploader,
+                            instance_id=getattr(guest_bridge, "instance_id", None),
+                            owner=getattr(guest_bridge, "owner", None),
+                            state_root=getattr(guest_bridge, "state_root", None),
+                            generation=getattr(guest_bridge, "generation", None),
+                        )
+                    except ValueError as exc:
+                        return _unknown(f"Workspace staging did not complete: {exc}")
+                    staged_files_list.append(entry_receipt)
+                    staged_total += int(entry_receipt["bytes"])
+                    staged_receipt["totalBytes"] = staged_total
+                staged_receipt.pop("partial", None)
+                entry_target = norm_entry or relative_url_entry
+                if entry_target is not None:
+                    quoted_entry = quote(entry_target, safe="/")
+                    target_url = f"file://{staged_receipt['guestRoot']}/{quoted_entry}"
+
             open_data = await _call_reach("browser.open", {"url": target_url, "headless": True})
             opened_target = _extract_target(open_data)
             if opened_target is not None and running_record is not None:
@@ -991,8 +1355,58 @@ async def verify_web_deliverable_fast(
             if console_unknown is not None:
                 return _unknown(console_unknown)
 
+            if norm_exports:
+                _check_step_admission()
+                _check_remaining_timeout()
+                if guest_bridge is None:
+                    return _unknown("Sandbox VM guest bridge is unavailable for artifact export.")
+                assert resolved_export_dir is not None
+                try:
+                    export_root_path, validated_exports = await asyncio.to_thread(
+                        plan_guest_artifact_exports,
+                        norm_exports,
+                        resolved_export_dir,
+                    )
+                    exporter = guest_bridge.export_transfer_fn()
+                    exported_files_list: list[dict[str, Any]] = []
+                    exported_total = 0
+                    export_receipt = {
+                        "exportRoot": str(export_root_path),
+                        "files": exported_files_list,
+                        "totalBytes": 0,
+                        "partial": True,
+                    }
+                    for guest_path, _rel in validated_exports:
+                        _check_step_admission()
+                        _check_remaining_timeout()
+                        item_receipt = await asyncio.to_thread(
+                            export_single_guest_artifact,
+                            guest_path,
+                            export_root_path,
+                            remaining_total_bytes=MAX_EXPORT_TOTAL_BYTES - exported_total,
+                            transfer_fn=exporter,
+                            instance_id=getattr(guest_bridge, "instance_id", None),
+                            owner=getattr(guest_bridge, "owner", None),
+                            state_root=getattr(guest_bridge, "state_root", None),
+                            generation=getattr(guest_bridge, "generation", None),
+                        )
+                        exported_files_list.append(item_receipt)
+                        exported_total += int(item_receipt["bytes"])
+                        export_receipt["totalBytes"] = exported_total
+                    export_receipt.pop("partial", None)
+                except (AppError, PermissionError, TimeoutError, asyncio.CancelledError):
+                    raise
+                except Exception as exc:
+                    return _unknown(f"Guest artifact export did not complete: {exc}")
+
             outcome = "finished"
-            return _finalize_fast_outcome(session, surface=surface, started=started)
+            return _finalize_fast_outcome(
+                session,
+                surface=selected_surface,
+                started=started,
+                staged_files=_snapshot_transfer_receipt(staged_receipt),
+                exported_artifacts=_snapshot_transfer_receipt(export_receipt),
+            )
 
     except TimeoutError:
         return _unknown(f"Verification timed out after {timeout_s:g}s.")
@@ -1016,8 +1430,10 @@ async def verify_web_deliverable_fast(
                 checks=checks,
                 console_errors=_dedupe_strings(session.console_errors) if session else (),
                 page_errors=_dedupe_strings(session.page_errors) if session else (),
-                surface=surface,
+                surface=selected_surface,
                 duration_ms=_elapsed_ms(started),
+                staged_files=_snapshot_transfer_receipt(staged_receipt),
+                exported_artifacts=_snapshot_transfer_receipt(export_receipt),
             )
         return _unknown(str(err) or f"Browser verification interrupted ({err.code or 'unknown'}).")
     except (ConnectionError, OSError, EOFError, RuntimeError) as err:
@@ -1685,24 +2101,44 @@ def definitions(schema: Callable[..., dict[str, Any]], string: Callable[..., dic
             schema({"sessionId": string(200)}, []),
         ),
         "verification.fast": (
-            "Run bounded deterministic browser verification of a web URL on an already-ready local browser surface. Never stalls, requests setup, or expands authority; returns canonical EE5 state.",
-            schema(
-                {
-                    "url": {**string(4000), "minLength": 1},
-                    "sessionId": string(200),
-                    "interactions": {
-                        "type": "array",
-                        "maxItems": MAX_FAST_INTERACTIONS,
-                        "items": interaction_schema,
+            "Run bounded deterministic browser verification of a web URL or staged workspace files on an already-ready local browser or Sandbox VM surface. Never stalls, requests setup, or expands authority; returns canonical EE5 state.",
+            {
+                **schema(
+                    {
+                        "url": {**string(4000), "minLength": 1},
+                        "sessionId": string(200),
+                        "surface": {"enum": list(_ALLOWED_FAST_SURFACES)},
+                        "stageFiles": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": MAX_STAGED_FILES,
+                            "items": {**string(512), "minLength": 1},
+                        },
+                        "entryFile": {**string(512), "minLength": 1},
+                        "exportArtifacts": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": MAX_EXPORT_FILES,
+                            "items": {**string(1024), "minLength": 1},
+                        },
+                        "interactions": {
+                            "type": "array",
+                            "maxItems": MAX_FAST_INTERACTIONS,
+                            "items": interaction_schema,
+                        },
+                        "timeoutSeconds": {
+                            "type": "number",
+                            "minimum": MIN_FAST_TIMEOUT_S,
+                            "maximum": MAX_FAST_TIMEOUT_S,
+                        },
                     },
-                    "timeoutSeconds": {
-                        "type": "number",
-                        "minimum": MIN_FAST_TIMEOUT_S,
-                        "maximum": MAX_FAST_TIMEOUT_S,
-                    },
-                },
-                ["url"],
-            ),
+                    [],
+                ),
+                "anyOf": [
+                    {"required": ["url"]},
+                    {"required": ["stageFiles", "entryFile"]},
+                ],
+            },
         ),
     }
 
@@ -1743,11 +2179,15 @@ async def dispatch(
         try:
             result = await verify_web_deliverable_fast(
                 app,
-                url=str(args["url"]),
+                url=args.get("url"),
                 session_id=sid,
                 interactions=args.get("interactions"),
                 timeout_s=float(timeout_raw),
                 admission_check=admission_check,
+                surface=args.get("surface", "auto"),
+                stage_files=args.get("stageFiles"),
+                entry_file=args.get("entryFile"),
+                export_artifacts=args.get("exportArtifacts"),
             )
         except ValueError as exc:
             raise AppError(str(exc), 400) from None

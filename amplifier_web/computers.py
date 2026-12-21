@@ -272,6 +272,7 @@ class Computers:
         self.connect_tasks = {}
         self.deterministic_only = set()
         self.reobserve_required: dict[tuple[str, str], dict] = {}
+        self._guest_bridges: dict[str, object] = {}
         self._local_bootstrap_lock = asyncio.Lock()
         if getattr(service, 'db', None) is not None:
             # Construct once at service initialization, never on a status poll.
@@ -415,7 +416,58 @@ class Computers:
             raise AppError('The selected computer is no longer connected. Choose it again.', 409)
         return identity
 
+    def register_guest_bridge(self, bridge):
+        """Register an in-memory Sandbox VM Reach bridge without exposing it in Computers pickers."""
+        device_id = getattr(bridge, 'device_id', None)
+        if not isinstance(device_id, str) or not device_id.strip():
+            raise ValueError('Guest Reach bridge requires a non-empty device_id.')
+        validate_socket = getattr(bridge, 'validate_socket', None)
+        if callable(validate_socket):
+            validate_socket()
+        if device_id in {row['id'] for row in self.rows()}:
+            raise ValueError(f'Guest bridge device_id {device_id!r} collides with a configured computer.')
+        if device_id in self._guest_bridges:
+            raise ValueError(f'Guest bridge device_id {device_id!r} is already registered.')
+        self._guest_bridges[device_id] = bridge
+        return device_id
+
+    def unregister_guest_bridge(self, device_id, *, expected=None):
+        """Unregister a Sandbox VM Reach bridge and clear its cached readiness."""
+        if expected is not None:
+            if self._guest_bridges.get(device_id) is not expected:
+                return False
+            self._guest_bridges.pop(device_id, None)
+            self.readiness.pop(device_id, None)
+            self.readiness_checked.pop(device_id, None)
+            return True
+        removed = self._guest_bridges.pop(device_id, None)
+        self.readiness.pop(device_id, None)
+        self.readiness_checked.pop(device_id, None)
+        return removed
+
+    def guest_bridge(self, device_id):
+        return self._guest_bridges.get(device_id)
+
+    def guest_bridges(self):
+        return tuple(self._guest_bridges.values())
+
     async def tool(self, identity, name, arguments, *, independent=False, guard=None):
+        bridge = self._guest_bridges.get(identity)
+        if bridge is not None:
+            if guard is not None:
+                guard()
+            if name == CALL:
+                if not isinstance(arguments, dict) or not isinstance(arguments.get('method'), str):
+                    raise AppError('Computer method must be a string.', 400)
+                return await bridge.call_method(
+                    arguments['method'],
+                    arguments.get('params'),
+                    request_id=arguments.get('request_id'),
+                )
+            if name == INTERRUPT:
+                scope = arguments.get('scope', 'device') if isinstance(arguments, dict) else 'device'
+                return await bridge.interrupt(scope)
+            raise AppError(f'Guest computer bridge does not support tool {name!r}.', 400, code='unsupported_tool')
         if self.manager._server(identity).get('connectionState') != 'ready':
             await self.manager.connect(identity)
         return await self.manager.call_tool(identity, name, arguments, origin='agent',
@@ -784,6 +836,11 @@ class Computers:
         return {'state': 'interrupted', 'results': receipts, 'effects': 'not_rolled_back'}
 
     async def probe_readiness(self, identity, *, passive=False):
+        bridge = self._guest_bridges.get(identity)
+        if bridge is not None:
+            result = await bridge.probe_readiness(timeout=5.0 if passive else 10.0)
+            self.readiness[identity] = result
+            return result
         async def read(require_native):
             arguments = {'method': 'caller.readiness', 'params': {'require_native': require_native}}
             if passive:
