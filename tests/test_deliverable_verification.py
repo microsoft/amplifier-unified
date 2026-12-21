@@ -1526,7 +1526,11 @@ async def test_verification_actions_catalog_and_schema_validation(tmp_path):
 
         fast_schema = by_name["verification.fast"]["inputSchema"]
         assert fast_schema["additionalProperties"] is False
-        assert fast_schema["required"] == ["url"]
+        assert fast_schema["required"] == []
+        assert fast_schema["anyOf"] == [{"required": ["url"]}, {"required": ["stageFiles", "entryFile"]}]
+        assert fast_schema["properties"]["surface"] == {"enum": ["auto", "separate_browser", "sandbox_vm"]}
+        assert fast_schema["properties"]["stageFiles"]["maxItems"] == 64
+        assert fast_schema["properties"]["exportArtifacts"]["maxItems"] == 32
         assert fast_schema["properties"]["timeoutSeconds"] == {"type": "number", "minimum": 5.0, "maximum": 60.0}
         assert fast_schema["properties"]["interactions"]["maxItems"] == 20
         assert fast_schema["properties"]["interactions"]["items"]["additionalProperties"] is False
@@ -1540,8 +1544,13 @@ async def test_verification_actions_catalog_and_schema_validation(tmp_path):
                 await app.dispatch("verification.surfaces", bad_args, include_state=False)
 
         for bad_fast_args in (
-            {},  # missing required url
+            {},  # missing required url or (stageFiles + entryFile)
+            {"stageFiles": ["index.html"]},  # missing entryFile and url
+            {"entryFile": "index.html"},  # missing stageFiles and url
             {"url": ""},  # empty url
+            {"url": "http://127.0.0.1:8000/", "surface": "personal_computer"},  # invalid surface enum
+            {"url": "http://127.0.0.1:8000/", "stageFiles": []},  # minItems 1
+            {"url": "http://127.0.0.1:8000/", "exportArtifacts": []},  # minItems 1
             {"url": "http://127.0.0.1:8000/", "extraField": 1},  # additionalProperties: false
             {"url": "http://127.0.0.1:8000/", "timeoutSeconds": 4},  # below minimum 5
             {"url": "http://127.0.0.1:8000/", "timeoutSeconds": 61},  # above maximum 60

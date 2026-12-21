@@ -9,7 +9,7 @@ from __future__ import annotations
 PLACE_KINDS = ("separate_browser", "host_docker", "sandbox_vm", "personal_computer")
 
 _INTENT_PREFERENCES: dict[str, tuple[str, ...]] = {
-    "verify_web": ("separate_browser", "personal_computer"),
+    "verify_web": ("separate_browser", "sandbox_vm", "personal_computer"),
     "untrusted_file": ("sandbox_vm",),
     "clean_install": ("sandbox_vm",),
     "app_preview": ("host_docker", "sandbox_vm"),
@@ -142,55 +142,94 @@ def _resolve_computers(app, session_id: str | None) -> tuple[dict, dict]:
     return separate_browser, personal_computer
 
 
+def _ready_guest_reach_bridge(app):
+    """Return the first ready local Sandbox VM Reach bridge via passive lstat (zero network I/O)."""
+    computers = getattr(app, "computers", None)
+    bridges_fn = getattr(computers, "guest_bridges", None)
+    if not callable(bridges_fn):
+        return None
+    try:
+        bridges = bridges_fn()
+    except Exception:
+        return None
+    for bridge in bridges or ():
+        ready_fn = getattr(bridge, "socket_ready", None)
+        if not callable(ready_fn):
+            continue
+        try:
+            if ready_fn() is True:
+                return bridge
+        except Exception:
+            continue
+    return None
+
+
 def _resolve_environments(app) -> tuple[dict, dict]:
     from . import task_environments as owner
 
     if getattr(app, "data_dir", None) is None:
         unavailable = {"available": False, "status": "unavailable", "reason": "App data directory is unavailable."}
-        return dict(unavailable), {**unavailable, "guestKind": None}
+        host_docker = dict(unavailable)
+        sandbox_vm = {**unavailable, "guestKind": None}
+    else:
+        try:
+            local_cfg, local_status, local_reason = owner.local_configuration(app)
+        except Exception:
+            local_cfg, local_status, local_reason = None, "unavailable", "Local container environment status is unavailable."
 
-    try:
-        local_cfg, local_status, local_reason = owner.local_configuration(app)
-    except Exception:
-        local_cfg, local_status, local_reason = None, "unavailable", "Local container environment status is unavailable."
+        is_docker = bool(local_cfg and local_cfg.get("backend", "docker") == "docker")
+        docker_ready = is_docker and local_status == "ready"
+        docker_status = (
+            "ready"
+            if docker_ready
+            else ("configured" if (is_docker and local_status == "configured") else "unavailable")
+        )
+        host_docker = {
+            "available": docker_ready,
+            "status": docker_status,
+            "reason": local_reason if is_docker else "Local Docker environment is not enabled.",
+        }
 
-    is_docker = bool(local_cfg and local_cfg.get("backend", "docker") == "docker")
-    docker_ready = is_docker and local_status == "ready"
-    docker_status = (
-        "ready"
-        if docker_ready
-        else ("configured" if (is_docker and local_status == "configured") else "unavailable")
-    )
-    host_docker = {
-        "available": docker_ready,
-        "status": docker_status,
-        "reason": local_reason if is_docker else "Local Docker environment is not enabled.",
-    }
+        try:
+            sb_cfg, sb_status, sb_reason = owner.sandbox_configuration(app)
+        except Exception:
+            sb_cfg, sb_status, sb_reason = None, "unavailable", "Sandbox environment status is unavailable."
 
-    try:
-        sb_cfg, sb_status, sb_reason = owner.sandbox_configuration(app)
-    except Exception:
-        sb_cfg, sb_status, sb_reason = None, "unavailable", "Sandbox environment status is unavailable."
+        is_sandbox = bool(sb_cfg and sb_cfg.get("backend") == "sandbox")
+        sandbox_ready = is_sandbox and sb_status == "ready"
+        sandbox_status = (
+            "ready"
+            if sandbox_ready
+            else ("configured" if (is_sandbox and sb_status == "configured") else "unavailable")
+        )
+        sb_settings = sb_cfg.get("sandbox") if isinstance(sb_cfg, dict) and isinstance(sb_cfg.get("sandbox"), dict) else {}
+        sb_kind = (
+            "windows-desktop"
+            if (is_sandbox and sb_settings.get("kind") == "windows-desktop")
+            else ("linux-vm" if is_sandbox else None)
+        )
+        sandbox_vm = {
+            "available": sandbox_ready,
+            "status": sandbox_status,
+            "guestKind": sb_kind,
+            "reason": sb_reason,
+        }
 
-    is_sandbox = bool(sb_cfg and sb_cfg.get("backend") == "sandbox")
-    sandbox_ready = is_sandbox and sb_status == "ready"
-    sandbox_status = (
-        "ready"
-        if sandbox_ready
-        else ("configured" if (is_sandbox and sb_status == "configured") else "unavailable")
-    )
-    sb_settings = sb_cfg.get("sandbox") if isinstance(sb_cfg, dict) and isinstance(sb_cfg.get("sandbox"), dict) else {}
-    sb_kind = (
-        "windows-desktop"
-        if (is_sandbox and sb_settings.get("kind") == "windows-desktop")
-        else ("linux-vm" if is_sandbox else None)
-    )
-    sandbox_vm = {
-        "available": sandbox_ready,
-        "status": sandbox_status,
-        "guestKind": sb_kind,
-        "reason": sb_reason,
-    }
+    bridge = _ready_guest_reach_bridge(app)
+    if bridge is not None:
+        sandbox_vm = {
+            "available": True,
+            "status": "ready",
+            "guestKind": sandbox_vm.get("guestKind") or "linux-vm",
+            "browserReady": True,
+            "deviceId": bridge.device_id,
+            "instanceId": getattr(bridge, "instance_id", None),
+            "accessMode": getattr(bridge, "access_mode", "browser-only"),
+            "vmIsolated": True,
+            "disposable": bool(getattr(bridge, "disposable", True)),
+            "networkPolicy": getattr(bridge, "network_policy", "internet-only"),
+            "reason": "Ready isolated Sandbox VM browser bridge.",
+        }
     return host_docker, sandbox_vm
 
 
@@ -219,7 +258,7 @@ def recommend_surface(intent: str, inventory: dict) -> dict | None:
         entry = surfaces.get(kind)
         if not isinstance(entry, dict) or not entry.get("available") or entry.get("status") != "ready":
             continue
-        if intent == "verify_web" and kind == "personal_computer" and not entry.get("browserReady"):
+        if intent == "verify_web" and kind in {"sandbox_vm", "personal_computer"} and not entry.get("browserReady"):
             continue
         return {**entry, "surface": kind}
     return None

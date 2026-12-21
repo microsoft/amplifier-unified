@@ -1,0 +1,1060 @@
+"""Host-owned Unix-socket Amplifier Reach bridge and bounded EE3 staging/export for Sandbox VMs.
+
+Keeps disposable Sandbox VMs out of the everyday Computers picker (EE1), enforces
+fail-closed socket ownership/permissions and browser-only method allowlists over
+``httpx.AsyncHTTPTransport(uds=...)``, and bounds workspace file staging and guest
+artifact export under EE3 (no ambient credentials, no symlinks, no overwrites).
+"""
+from __future__ import annotations
+
+from contextlib import suppress
+from dataclasses import dataclass
+import hashlib
+import inspect
+import json
+import math
+import os
+from pathlib import Path, PurePosixPath
+import re
+import stat
+from typing import Any, Callable, Mapping, Sequence
+import uuid
+
+import httpx
+
+from .errors import AppError
+
+DEFAULT_TARGET_PORT = 7331
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB
+MAX_STAGED_FILES = 64
+MAX_EXPORT_FILES = 32
+MAX_FILE_BYTES = 4 * 1024 * 1024  # 4 MiB (matches sandbox_computer.transfer.MAX_BYTES)
+MAX_STAGE_TOTAL_BYTES = 32 * 1024 * 1024  # 32 MiB
+MAX_EXPORT_TOTAL_BYTES = 32 * 1024 * 1024  # 32 MiB
+
+_DEVICE_ID_RE = re.compile(r"^[!-~]{1,200}$")
+_STAGE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
+_METHOD_RE = re.compile(r"^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$")
+_BROWSER_METHOD_RE = re.compile(r"^browser\.[a-z][a-z0-9_]*$")
+
+_ALLOWED_ACCESS_MODES = frozenset({"browser-only", "full-computer"})
+_ALLOWED_NETWORK_POLICIES = frozenset({"none", "internet-only"})
+
+# Methods allowed when access_mode == "browser-only" (fail-closed allowlist).
+# Matches Reach v0.6.10 wire contract: interrupt dispatches control.stop.
+_BROWSER_ONLY_EXACT_METHODS = frozenset({
+    "caller.readiness",
+    "system.info",
+    "system.capabilities",
+    "control.stop",
+    "control.status",
+})
+
+# Strict EE3 credential/secret path denylist for workspace staging.
+_FORBIDDEN_STAGE_SEGMENTS = frozenset({
+    ".git",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".azure",
+    ".gcp",
+})
+
+_FORBIDDEN_STAGE_FILENAMES = frozenset({
+    ".env",
+    "keys.env",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".htpasswd",
+    "credentials.json",
+    "secrets.json",
+    "secrets.yaml",
+    "secrets.yml",
+    "id_rsa",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519",
+    "known_hosts",
+    "authorized_keys",
+    "local-connection.json",
+})
+
+_FORBIDDEN_STAGE_PREFIXES = (
+    ".env.",
+    "id_rsa",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519",
+)
+
+_FORBIDDEN_STAGE_SUFFIXES = (
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".jks",
+    ".keystore",
+    ".kdbx",
+    ".ovpn",
+    ".age",
+)
+
+_FORBIDDEN_STAGE_SUBSTRINGS = (
+    "secret",
+)
+
+
+def _validate_positive_finite(value: float, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{label} must be a positive finite number.")
+    return float(value)
+
+
+def _validate_device_id(value: str) -> str:
+    if not isinstance(value, str) or not _DEVICE_ID_RE.fullmatch(value):
+        raise ValueError("device_id must be 1..200 printable ASCII characters with no whitespace.")
+    return value
+
+
+def _validate_token(value: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > 4096
+        or any(ord(ch) <= 32 or ord(ch) >= 127 for ch in value)
+    ):
+        raise ValueError("token must be a non-empty printable ASCII secret with no whitespace.")
+    return value
+
+
+def _validate_port(port: int) -> int:
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError(f"target_port must be an integer between 1 and 65535; got {port!r}.")
+    return port
+
+
+def _redact_secret(text: str, secret: str) -> str:
+    if not text or not secret:
+        return text
+    return text.replace(secret, "[redacted]")
+
+
+def validate_bridge_socket(socket_path: Path | str) -> Path:
+    """Verify ``socket_path`` is an absolute, non-symlink, private Unix domain socket owned by this user."""
+    raw = str(socket_path)
+    if not raw or "\x00" in raw:
+        raise ValueError("Bridge socket path must be a non-empty path without NUL bytes.")
+    path = Path(raw)
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError("Bridge socket path must be an absolute normalized path.")
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise ValueError(f"Bridge socket is unavailable: {exc}") from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise ValueError("Bridge socket path must not be a symbolic link.")
+    if not stat.S_ISSOCK(info.st_mode):
+        raise ValueError("Bridge socket path must refer to a Unix domain socket.")
+    if hasattr(os, "getuid"):
+        if info.st_uid != os.getuid():
+            raise ValueError("Bridge socket must be owned by the current user.")
+        if info.st_mode & 0o077:
+            raise ValueError(
+                f"Bridge socket must have private permissions (no group/other access); got {stat.S_IMODE(info.st_mode):04o}."
+            )
+    return path
+
+
+def _mcp_content(value: Any) -> list[dict[str, Any]]:
+    """Mirror Amplifier Reach's MCP content extraction without flattening typed images."""
+    images: list[dict[str, Any]] = []
+
+    def walk(item: Any) -> Any:
+        if isinstance(item, dict):
+            if "base64" in item and ("mime_type" in item or "media_type" in item):
+                images.append({
+                    "type": "image",
+                    "data": item["base64"],
+                    "mimeType": item.get("mime_type", item.get("media_type")),
+                })
+                return {k: v for k, v in item.items() if k != "base64"}
+            return {k: walk(v) for k, v in item.items()}
+        if isinstance(item, list):
+            return [walk(v) for v in item]
+        return item
+
+    compact = walk(value)
+    return [{"type": "text", "text": json.dumps(compact, default=str)}, *images]
+
+
+def _wrap_mcp_result(value: Any, *, is_error: bool = False) -> dict[str, Any]:
+    return {
+        "isError": is_error,
+        "content": _mcp_content(value),
+        "structuredContent": value,
+    }
+
+
+def _check_method_allowed(method: str, *, access_mode: str) -> str:
+    if not isinstance(method, str) or not _METHOD_RE.fullmatch(method):
+        raise AppError("Computer method must be a valid dotted identifier.", 400, code="invalid_method")
+    if method == "caller.handoff":
+        raise AppError(
+            "Guest browser bridge does not expose setup handoff credentials.",
+            403,
+            code="access_denied",
+        )
+    if access_mode == "browser-only":
+        if method in _BROWSER_ONLY_EXACT_METHODS or _BROWSER_METHOD_RE.fullmatch(method):
+            return method
+        raise AppError(
+            f"Method {method!r} is not permitted on a browser-only Sandbox VM bridge.",
+            403,
+            code="access_denied",
+        )
+    return method
+
+
+class GuestReachBridge:
+    """Host-owned HTTP-over-UDS client for an Amplifier Reach helper inside a Sandbox VM."""
+
+    def __init__(
+        self,
+        *,
+        device_id: str,
+        socket_path: Path | str,
+        token: str,
+        target_port: int = DEFAULT_TARGET_PORT,
+        instance_id: str | None = None,
+        owner: str | None = None,
+        state_root: Path | str | None = None,
+        generation: int | None = None,
+        access_mode: str = "browser-only",
+        disposable: bool = True,
+        network_policy: str = "internet-only",
+        name: str = "Amplifier's own computer",
+        transfer_fn: Callable[..., Any] | None = None,
+        upload_fn: Callable[[Path, str], Any] | None = None,
+        export_fn: Callable[[str], Any] | None = None,
+        close_fn: Callable[[], Any] | None = None,
+    ) -> None:
+        self.device_id = _validate_device_id(device_id)
+        self.socket_path = validate_bridge_socket(socket_path)
+        self._token = _validate_token(token)
+        self.target_port = _validate_port(target_port)
+        if access_mode not in _ALLOWED_ACCESS_MODES:
+            raise ValueError(f"Unsupported access_mode: {access_mode!r}")
+        if network_policy not in _ALLOWED_NETWORK_POLICIES:
+            raise ValueError(f"Unsupported network_policy: {network_policy!r}")
+        if type(disposable) is not bool:
+            raise ValueError("disposable must be a boolean.")
+        self.instance_id = str(instance_id) if instance_id is not None else None
+        self.owner = str(owner) if owner is not None else None
+        self.state_root = Path(state_root) if state_root is not None else None
+        self.generation = generation
+        self.access_mode = access_mode
+        self.disposable = disposable
+        self.network_policy = network_policy
+        self.name = str(name or "Amplifier's own computer")
+        self.transfer_fn = transfer_fn
+        self._upload_fn = upload_fn
+        self._export_fn = export_fn
+        self._close_fn = close_fn
+
+    def __repr__(self) -> str:
+        # Never expose self._token in logs, tracebacks, or repr().
+        return (
+            f"GuestReachBridge(device_id={self.device_id!r}, socket_path={str(self.socket_path)!r}, "
+            f"target_port={self.target_port!r}, instance_id={self.instance_id!r}, "
+            f"access_mode={self.access_mode!r}, disposable={self.disposable!r}, "
+            f"network_policy={self.network_policy!r})"
+        )
+
+    def summary(self) -> dict[str, Any]:
+        """Return non-sensitive metadata for read-only surface projection."""
+        return {
+            "deviceId": self.device_id,
+            "instanceId": self.instance_id,
+            "name": self.name,
+            "accessMode": self.access_mode,
+            "vmIsolated": True,
+            "disposable": self.disposable,
+            "networkPolicy": self.network_policy,
+        }
+
+    def validate_socket(self) -> Path:
+        return validate_bridge_socket(self.socket_path)
+
+    def socket_ready(self) -> bool:
+        """Pure passive lstat check (zero network I/O)."""
+        try:
+            validate_bridge_socket(self.socket_path)
+            return True
+        except ValueError:
+            return False
+
+    def close(self) -> None:
+        if callable(self._close_fn):
+            self._close_fn()
+
+    def upload_transfer_fn(self) -> Callable[[Path, str], Any] | None:
+        """Return a ``(host_file, guest_path) -> result`` uploader when configured."""
+        if callable(self._upload_fn):
+            return self._upload_fn
+        if callable(self.transfer_fn):
+            fn = self.transfer_fn
+            if _looks_like_sandbox_lib_transfer(fn):
+                if not self.instance_id or not self.owner:
+                    raise ValueError("instance_id and owner are required for sandbox_computer.lib.transfer.")
+                instance_id, owner = self.instance_id, self.owner
+                state_root, generation = self.state_root, self.generation
+                return lambda host_file, guest_path: fn(
+                    instance_id,
+                    "upload",
+                    guest_path,
+                    owner,
+                    source=host_file,
+                    state_root=state_root,
+                    generation=generation,
+                )
+            return lambda host_file, guest_path: fn("upload", guest_path, host_file)
+        return None
+
+    def export_transfer_fn(self) -> Callable[[str], Any] | None:
+        """Return a ``(guest_path) -> bytes | dict`` exporter when configured."""
+        if callable(self._export_fn):
+            return self._export_fn
+        if callable(self.transfer_fn):
+            fn = self.transfer_fn
+            if _looks_like_sandbox_lib_transfer(fn):
+                if not self.instance_id or not self.owner:
+                    raise ValueError("instance_id and owner are required for sandbox_computer.lib.transfer.")
+                instance_id, owner = self.instance_id, self.owner
+                state_root, generation = self.state_root, self.generation
+                return lambda guest_path: fn(
+                    instance_id,
+                    "export",
+                    guest_path,
+                    owner,
+                    state_root=state_root,
+                    generation=generation,
+                )
+            return lambda guest_path: fn("export", guest_path, None)
+        return None
+
+    async def _post_call(
+        self,
+        method: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        request_id: str | None = None,
+        timeout: float = 30.0,
+    ) -> tuple[int, Any]:
+        validated_timeout = _validate_positive_finite(timeout, "timeout")
+        try:
+            sock = self.validate_socket()
+        except ValueError as exc:
+            raise AppError(
+                _redact_secret(str(exc), self._token),
+                409,
+                code="guest_bridge_unavailable",
+            ) from None
+
+        body = {
+            "method": method,
+            "params": dict(params) if isinstance(params, Mapping) else {},
+            "request_id": request_id or uuid.uuid4().hex,
+        }
+        host_header = f"127.0.0.1:{self.target_port}"
+        headers = {
+            "Host": host_header,
+            "Authorization": f"Bearer {self._token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        transport = httpx.AsyncHTTPTransport(uds=str(sock))
+        try:
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url=f"http://{host_header}",
+                timeout=httpx.Timeout(validated_timeout),
+                follow_redirects=False,
+                trust_env=False,
+            ) as client:
+                async with client.stream("POST", "/call", json=body, headers=headers) as response:
+                    content_length = response.headers.get("content-length")
+                    if content_length is not None:
+                        try:
+                            declared = int(content_length.strip())
+                        except ValueError:
+                            declared = -1
+                        if declared > MAX_RESPONSE_BYTES:
+                            raise AppError(
+                                "Guest Reach response exceeded maximum allowed size.",
+                                502,
+                                code="response_too_large",
+                            )
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in response.aiter_bytes():
+                        total += len(chunk)
+                        if total > MAX_RESPONSE_BYTES:
+                            raise AppError(
+                                "Guest Reach response exceeded maximum allowed size.",
+                                502,
+                                code="response_too_large",
+                            )
+                        chunks.append(chunk)
+                    raw_bytes = b"".join(chunks)
+                    status_code = response.status_code
+        except AppError:
+            raise
+        except httpx.TimeoutException:
+            raise AppError(
+                f"Guest Reach request {method!r} timed out after {validated_timeout:g}s.",
+                504,
+                code="guest_bridge_timeout",
+            ) from None
+        except httpx.HTTPError as exc:
+            safe_detail = _redact_secret(str(exc) or type(exc).__name__, self._token)
+            raise AppError(
+                f"Guest Reach transport error: {safe_detail}",
+                502,
+                code="guest_bridge_transport_error",
+            ) from None
+        except OSError as exc:
+            safe_detail = _redact_secret(str(exc) or type(exc).__name__, self._token)
+            raise AppError(
+                f"Guest Reach socket error: {safe_detail}",
+                502,
+                code="guest_bridge_transport_error",
+            ) from None
+
+        try:
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            raise AppError(
+                f"Guest Reach returned invalid JSON (HTTP {status_code}).",
+                502,
+                code="invalid_guest_response",
+            ) from None
+        return status_code, parsed
+
+    def _error_envelope(self, status_code: int, parsed: Any) -> dict[str, Any]:
+        err = parsed.get("error") if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict) else {}
+        code = str(err.get("code") or f"http_{status_code}")
+        message = _redact_secret(
+            str(err.get("message") or f"Guest Reach rejected request (HTTP {status_code})."),
+            self._token,
+        )
+        detail = {"code": code, "message": message}
+        return _wrap_mcp_result(detail, is_error=True)
+
+    async def call_method(
+        self,
+        method: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        request_id: str | None = None,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        """Dispatch one validated Reach method over UDS and return an MCP-compatible envelope."""
+        checked = _check_method_allowed(method, access_mode=self.access_mode)
+        if checked == "caller.readiness":
+            readiness = await self.probe_readiness(timeout=timeout)
+            return _wrap_mcp_result(readiness, is_error=False)
+        status_code, parsed = await self._post_call(
+            checked,
+            params,
+            request_id=request_id,
+            timeout=timeout,
+        )
+        if status_code != 200:
+            return self._error_envelope(status_code, parsed)
+        return _wrap_mcp_result(parsed, is_error=False)
+
+    async def interrupt(self, scope: str = "device", *, timeout: float = 10.0) -> dict[str, Any]:
+        """Cancel active work on the guest Reach helper via Reach v0.6.10 ``control.stop``."""
+        if not isinstance(scope, str) or not scope.strip() or len(scope) > 256:
+            raise AppError("Interrupt scope must be a non-empty string.", 400, code="invalid_scope")
+        status_code, parsed = await self._post_call(
+            "control.stop",
+            {"scope": scope},
+            timeout=timeout,
+        )
+        if status_code != 200:
+            return self._error_envelope(status_code, parsed)
+        return _wrap_mcp_result(parsed, is_error=False)
+
+    async def probe_readiness(self, *, timeout: float = 10.0) -> dict[str, Any]:
+        """Query guest ``system.info`` and ``system.capabilities`` over UDS."""
+        info_status, info = await self._post_call("system.info", {}, timeout=timeout)
+        if info_status != 200 or not isinstance(info, dict):
+            raise AppError(
+                "Guest Reach helper did not return a valid system.info response.",
+                409,
+                code="guest_bridge_unavailable",
+            )
+        protocol = info.get("protocol")
+        if isinstance(protocol, dict) and protocol:
+            if protocol.get("name") != "amplifier-reach" or protocol.get("version") != 1:
+                raise AppError(
+                    "Guest Reach helper reported an incompatible protocol version.",
+                    409,
+                    code="incompatible_helper",
+                )
+        caps_status, caps = await self._post_call("system.capabilities", {}, timeout=timeout)
+        if caps_status != 200 or not isinstance(caps, dict):
+            raise AppError(
+                "Guest Reach helper did not return a valid system.capabilities response.",
+                409,
+                code="guest_bridge_unavailable",
+            )
+        profiles: list[Any] = []
+        with suppress(AppError):
+            prof_status, prof_raw = await self._post_call("browser.profiles", {}, timeout=timeout)
+            if prof_status == 200 and isinstance(prof_raw, list):
+                profiles = prof_raw
+        effective_info = dict(info)
+        effective_caps = dict(caps)
+        if self.access_mode == "browser-only":
+            effective_info["access_mode"] = "browser-only"
+            effective_caps["access_mode"] = "browser-only"
+        browser_caps = effective_caps.get("browser") if isinstance(effective_caps.get("browser"), dict) else {}
+        browser_available = browser_caps.get("available")
+        issues: list[dict[str, Any]] = []
+        if browser_available is False:
+            issues.append({
+                "code": "browser_unavailable",
+                "message": "Browser automation is unavailable inside the Sandbox VM.",
+            })
+        return {
+            "status": "needs_setup" if issues else "connected",
+            "ready": not issues,
+            "device": effective_info,
+            "capabilities": effective_caps,
+            "profiles": profiles,
+            "issues": issues,
+            "target_verified": False,
+        }
+
+
+def _looks_like_sandbox_lib_transfer(fn: Callable[..., Any]) -> bool:
+    try:
+        params = list(inspect.signature(fn).parameters)
+    except (TypeError, ValueError):
+        return False
+    return len(params) >= 4 and params[1] == "direction" and params[2] == "guest_path"
+
+
+@dataclass
+class GuestReachAttachment:
+    """Lifecycle handle owning a Sandbox ``ReachBridge`` registered on ``Computers``."""
+
+    computers: Any
+    bridge: GuestReachBridge
+    reach_bridge: Any
+    health: dict[str, Any]
+    _detached: bool = False
+
+    @property
+    def device_id(self) -> str:
+        return self.bridge.device_id
+
+    def detach(self) -> None:
+        if self._detached:
+            return
+        self._detached = True
+        try:
+            unregister = getattr(self.computers, "unregister_guest_bridge", None)
+            if callable(unregister):
+                unregister(self.bridge.device_id)
+        finally:
+            close = getattr(self.reach_bridge, "close", None)
+            if callable(close):
+                close()
+
+    def __enter__(self) -> GuestReachAttachment:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.detach()
+
+
+def attach_sandbox_guest_reach(
+    computers: Any,
+    *,
+    engine: Any,
+    instance_id: str,
+    owner: str,
+    state_root: Path | str | None = None,
+    generation: int | None = None,
+    device_id: str | None = None,
+    target_port: int = DEFAULT_TARGET_PORT,
+    access_mode: str = "browser-only",
+    disposable: bool = True,
+    network_policy: str = "internet-only",
+    name: str = "Amplifier's own computer",
+    connect_timeout: float = 5.0,
+    health_timeout: float = 30.0,
+    connection_timeout: float = 15.0,
+    state_dir: str | None = None,
+    transfer_fn: Callable[..., Any] | None = None,
+) -> GuestReachAttachment:
+    """Open a Sandbox ``ReachBridge``, verify guest ``/health`` and token, and register on ``Computers``."""
+    from sandbox_computer.engines.reach_bridge import (
+        open_reach_bridge,
+        read_guest_reach_connection,
+        wait_for_reach_health,
+    )
+
+    reach_bridge = open_reach_bridge(engine, instance_id, connect_timeout=connect_timeout)
+    try:
+        health = wait_for_reach_health(
+            reach_bridge.local_socket,
+            target_port=target_port,
+            timeout=health_timeout,
+        )
+        read_kwargs: dict[str, Any] = {"timeout": connection_timeout}
+        if state_dir is not None:
+            read_kwargs["state_dir"] = state_dir
+        connection = read_guest_reach_connection(engine, instance_id, **read_kwargs)
+        guest_bridge = GuestReachBridge(
+            device_id=device_id or f"sandbox-vm-{instance_id}",
+            socket_path=reach_bridge.local_socket,
+            token=connection["token"],
+            target_port=target_port,
+            instance_id=instance_id,
+            owner=owner,
+            state_root=state_root,
+            generation=generation,
+            access_mode=access_mode,
+            disposable=disposable,
+            network_policy=network_policy,
+            name=name,
+            transfer_fn=transfer_fn,
+            close_fn=reach_bridge.close,
+        )
+        computers.register_guest_bridge(guest_bridge)
+    except BaseException:
+        with suppress(Exception):
+            reach_bridge.close()
+        raise
+    return GuestReachAttachment(
+        computers=computers,
+        bridge=guest_bridge,
+        reach_bridge=reach_bridge,
+        health=health,
+    )
+
+
+# ---------------------------------------------------------------------------
+# EE3 Bounded Workspace Staging & Guest Artifact Export
+# ---------------------------------------------------------------------------
+
+
+def _assert_not_secret_stage_path(parts: Sequence[str], original: str) -> None:
+    lowered = [part.lower() for part in parts]
+    for seg in lowered:
+        if seg in _FORBIDDEN_STAGE_SEGMENTS:
+            raise ValueError(f"Staging path {original!r} is forbidden (sensitive directory {seg!r}).")
+        if any(sub in seg for sub in _FORBIDDEN_STAGE_SUBSTRINGS):
+            raise ValueError(f"Staging path {original!r} is forbidden (secret-named segment {seg!r}).")
+    for idx in range(len(lowered) - 1):
+        if lowered[idx] == ".docker" and lowered[idx + 1] == "config.json":
+            raise ValueError(f"Staging path {original!r} is forbidden (Docker credentials).")
+    name = lowered[-1]
+    if (
+        name in _FORBIDDEN_STAGE_FILENAMES
+        or any(name.startswith(prefix) for prefix in _FORBIDDEN_STAGE_PREFIXES)
+        or any(name.endswith(suffix) for suffix in _FORBIDDEN_STAGE_SUFFIXES)
+    ):
+        raise ValueError(f"Staging path {original!r} is forbidden (credential or secret file).")
+
+
+def validate_relative_stage_path(relative_path: str) -> str:
+    """Validate and normalize one workspace-relative staging path under EE3."""
+    if not isinstance(relative_path, str) or not relative_path:
+        raise ValueError("Staged file path must be a non-empty relative path string.")
+    if (
+        "\x00" in relative_path
+        or "\\" in relative_path
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in relative_path)
+    ):
+        raise ValueError(f"Staged file path {relative_path!r} contains forbidden characters.")
+    if relative_path.startswith("/") or relative_path.endswith("/") or "//" in relative_path:
+        raise ValueError(f"Staged file path {relative_path!r} must be a normalized relative file path.")
+    if len(os.fsencode(relative_path)) > 512:
+        raise ValueError(f"Staged file path {relative_path!r} exceeds maximum path length.")
+    parts = relative_path.split("/")
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"Staged file path {relative_path!r} must not contain empty or dot segments.")
+    if ":" in parts[0]:
+        raise ValueError(f"Staged file path {relative_path!r} must not contain a drive prefix.")
+    _assert_not_secret_stage_path(parts, relative_path)
+    return "/".join(parts)
+
+
+def validate_guest_export_path(guest_path: str) -> tuple[str, str]:
+    """Validate a guest path strictly beneath ``/workspace/`` and return ``(guest_path, relative_path)``."""
+    if not isinstance(guest_path, str) or not guest_path:
+        raise ValueError("Guest export path must be a non-empty string.")
+    if (
+        "\x00" in guest_path
+        or "\\" in guest_path
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in guest_path)
+    ):
+        raise ValueError(f"Guest export path {guest_path!r} contains forbidden characters.")
+    if len(os.fsencode(guest_path)) > 1024:
+        raise ValueError(f"Guest export path {guest_path!r} exceeds maximum path length.")
+    if not guest_path.startswith("/workspace/") or guest_path.endswith("/") or "//" in guest_path:
+        raise ValueError(f"Guest export path {guest_path!r} must be a normalized file under /workspace/.")
+    rel = guest_path[len("/workspace/"):]
+    parts = rel.split("/")
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"Guest export path {guest_path!r} must not contain empty or dot segments.")
+    if ":" in parts[0]:
+        raise ValueError(f"Guest export path {guest_path!r} must not contain a drive prefix.")
+    normalized_rel = "/".join(parts)
+    return f"/workspace/{normalized_rel}", normalized_rel
+
+
+def _open_regular_nofollow_under(root: Path, rel_parts: Sequence[str]) -> tuple[Path, bytes, tuple[int, int]]:
+    """Open ``root / rel_parts`` without following any symlink at any path component."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    dir_fd = os.open(root, os.O_RDONLY | o_directory)
+    try:
+        for segment in rel_parts[:-1]:
+            next_fd = os.open(segment, os.O_RDONLY | o_directory | nofollow, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+        file_fd = os.open(rel_parts[-1], os.O_RDONLY | nofollow | o_nonblock, dir_fd=dir_fd)
+        try:
+            info = os.fstat(file_fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"Staged path {'/'.join(rel_parts)!r} must be a regular file.")
+            if info.st_size > MAX_FILE_BYTES:
+                raise ValueError(
+                    f"Staged file {'/'.join(rel_parts)!r} exceeds maximum size of {MAX_FILE_BYTES} bytes."
+                )
+            with os.fdopen(file_fd, "rb", closefd=False) as handle:
+                data = handle.read(MAX_FILE_BYTES + 1)
+            if len(data) > MAX_FILE_BYTES or len(data) != info.st_size:
+                raise ValueError(
+                    f"Staged file {'/'.join(rel_parts)!r} changed size or exceeded {MAX_FILE_BYTES} bytes."
+                )
+            host_path = root.joinpath(*rel_parts)
+            return host_path, data, (info.st_dev, info.st_ino)
+        finally:
+            os.close(file_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def stage_workspace_files(
+    workspace_root: Path | str,
+    relative_paths: Sequence[str],
+    *,
+    stage_id: str | None = None,
+    transfer_fn: Callable[[Path, str], Any] | None = None,
+    instance_id: str | None = None,
+    owner: str | None = None,
+    state_root: Path | str | None = None,
+    generation: int | None = None,
+) -> dict[str, Any]:
+    """Validate and upload bounded regular workspace files into ``/workspace/<stage_id>/``."""
+    resolved_stage_id = stage_id if stage_id is not None else f"stage-{uuid.uuid4().hex[:16]}"
+    if not isinstance(resolved_stage_id, str) or not _STAGE_ID_RE.fullmatch(resolved_stage_id):
+        raise ValueError(f"Invalid stage_id: {resolved_stage_id!r}")
+    if isinstance(relative_paths, (str, bytes)) or not isinstance(relative_paths, Sequence):
+        raise ValueError("relative_paths must be a sequence of relative file path strings.")
+    if not (1 <= len(relative_paths) <= MAX_STAGED_FILES):
+        raise ValueError(f"stageFiles must contain between 1 and {MAX_STAGED_FILES} relative paths.")
+
+    normalized_paths: list[str] = []
+    seen: set[str] = set()
+    for raw in relative_paths:
+        norm = validate_relative_stage_path(raw)
+        if norm in seen:
+            raise ValueError(f"Duplicate staged file path: {norm!r}")
+        seen.add(norm)
+        normalized_paths.append(norm)
+
+    try:
+        root = Path(workspace_root).resolve(strict=True)
+    except OSError as exc:
+        raise ValueError(f"Workspace root is unavailable: {exc}") from exc
+    if not root.is_dir():
+        raise ValueError("Workspace root must be a directory.")
+
+    # Verify every file, symlink boundary, and aggregate byte cap BEFORE uploading anything.
+    verified: list[tuple[str, Path, bytes, str, tuple[int, int]]] = []
+    total_bytes = 0
+    for rel in normalized_paths:
+        parts = rel.split("/")
+        try:
+            host_file, data, dev_ino = _open_regular_nofollow_under(root, parts)
+        except OSError as exc:
+            raise ValueError(f"Cannot stage {rel!r} safely from workspace: {exc}") from exc
+        total_bytes += len(data)
+        if total_bytes > MAX_STAGE_TOTAL_BYTES:
+            raise ValueError(
+                f"Total staged file size ({total_bytes} bytes) exceeds maximum of {MAX_STAGE_TOTAL_BYTES} bytes."
+            )
+        digest = hashlib.sha256(data).hexdigest()
+        verified.append((rel, host_file, data, digest, dev_ino))
+
+    uploader = transfer_fn
+    if uploader is None:
+        if not instance_id or not owner:
+            raise ValueError("Staging requires either transfer_fn or Sandbox instance_id and owner.")
+        from sandbox_computer import lib as sandbox_lib
+
+        resolved_state_root = Path(state_root) if state_root is not None else None
+        uploader = lambda host_file, guest_path: sandbox_lib.transfer(  # noqa: E731
+            instance_id,
+            "upload",
+            guest_path,
+            owner,
+            source=host_file,
+            state_root=resolved_state_root,
+            generation=generation,
+        )
+
+    staged_files: list[dict[str, Any]] = []
+    guest_root = f"/workspace/{resolved_stage_id}"
+    for rel, host_file, data, digest, expected_dev_ino in verified:
+        # Re-verify path identity immediately before upload so a swap cannot slip past verification.
+        try:
+            current_stat = host_file.lstat()
+        except OSError as exc:
+            raise ValueError(f"Staged file {rel!r} disappeared before upload: {exc}") from exc
+        if (
+            stat.S_ISLNK(current_stat.st_mode)
+            or not stat.S_ISREG(current_stat.st_mode)
+            or (current_stat.st_dev, current_stat.st_ino) != expected_dev_ino
+        ):
+            raise ValueError(f"Staged file {rel!r} changed before upload.")
+        guest_path = f"{guest_root}/{rel}"
+        uploader(host_file, guest_path)
+        staged_files.append({
+            "relativePath": rel,
+            "guestPath": guest_path,
+            "bytes": len(data),
+            "sha256": digest,
+        })
+
+    return {
+        "stageId": resolved_stage_id,
+        "guestRoot": guest_root,
+        "files": staged_files,
+        "totalBytes": total_bytes,
+    }
+
+
+def _read_exported_bytes(raw_result: Any, guest_path: str) -> tuple[bytes, str | None]:
+    """Decode raw bytes (and optional expected SHA-256) from a transfer_fn or sandbox_computer.lib.transfer result."""
+    if isinstance(raw_result, (bytes, bytearray)):
+        return bytes(raw_result), None
+    if isinstance(raw_result, Mapping):
+        expected_sha = raw_result.get("sha256")
+        if expected_sha is not None and not isinstance(expected_sha, str):
+            raise ValueError(f"Export result for {guest_path!r} had an invalid sha256 field.")
+        if isinstance(raw_result.get("data"), (bytes, bytearray)):
+            return bytes(raw_result["data"]), expected_sha
+        artifact = raw_result.get("artifact")
+        if isinstance(artifact, (str, Path)) and str(artifact):
+            artifact_path = Path(artifact)
+            nofollow = getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(artifact_path, os.O_RDONLY | nofollow)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE_BYTES:
+                    raise ValueError(f"Exported artifact for {guest_path!r} is not a bounded regular file.")
+                with os.fdopen(fd, "rb", closefd=False) as handle:
+                    data = handle.read(MAX_FILE_BYTES + 1)
+                if len(data) > MAX_FILE_BYTES or len(data) != info.st_size:
+                    raise ValueError(f"Exported artifact for {guest_path!r} exceeded {MAX_FILE_BYTES} bytes.")
+                return data, expected_sha
+            finally:
+                os.close(fd)
+    raise ValueError(f"Unsupported export transfer result for {guest_path!r}.")
+
+
+def _ensure_private_export_root(export_root: Path) -> Path:
+    if export_root.is_symlink():
+        raise ValueError("export_root must not be a symbolic link.")
+    if export_root.exists():
+        info = export_root.lstat()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise ValueError("export_root must be a non-symlink directory.")
+        return export_root
+    export_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with suppress(OSError):
+        export_root.chmod(0o700)
+    info = export_root.lstat()
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise ValueError("export_root must be a non-symlink directory.")
+    return export_root
+
+
+def _write_exclusive_nofollow(export_root: Path, rel_parts: Sequence[str], data: bytes) -> Path:
+    """Create subdirectories safely (no symlinks) and write ``data`` atomically with O_EXCL|O_NOFOLLOW mode 0600."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    dir_fd = os.open(export_root, os.O_RDONLY | o_directory | nofollow)
+    try:
+        for segment in rel_parts[:-1]:
+            try:
+                os.mkdir(segment, 0o700, dir_fd=dir_fd)
+            except FileExistsError:
+                pass
+            next_fd = os.open(segment, os.O_RDONLY | o_directory | nofollow, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+        filename = rel_parts[-1]
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow
+        file_fd = os.open(filename, flags, 0o600, dir_fd=dir_fd)
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(file_fd, 0o600)
+            with os.fdopen(file_fd, "wb", closefd=False) as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(filename, dir_fd=dir_fd)
+            raise
+        finally:
+            os.close(file_fd)
+    finally:
+        os.close(dir_fd)
+    return export_root.joinpath(*rel_parts)
+
+
+def export_guest_artifacts(
+    guest_paths: Sequence[str],
+    export_root: Path | str,
+    *,
+    transfer_fn: Callable[[str], Any] | None = None,
+    instance_id: str | None = None,
+    owner: str | None = None,
+    state_root: Path | str | None = None,
+    generation: int | None = None,
+) -> dict[str, Any]:
+    """Export bounded guest files from ``/workspace/`` into a private non-overwriting host directory."""
+    if isinstance(guest_paths, (str, bytes)) or not isinstance(guest_paths, Sequence):
+        raise ValueError("guest_paths must be a sequence of /workspace/... guest path strings.")
+    if not (1 <= len(guest_paths) <= MAX_EXPORT_FILES):
+        raise ValueError(f"exportArtifacts must contain between 1 and {MAX_EXPORT_FILES} guest paths.")
+
+    validated_paths: list[tuple[str, str]] = []
+    seen_rel: set[str] = set()
+    for raw in guest_paths:
+        guest_path, rel = validate_guest_export_path(raw)
+        if rel in seen_rel:
+            raise ValueError(f"Duplicate guest export path: {guest_path!r}")
+        seen_rel.add(rel)
+        validated_paths.append((guest_path, rel))
+
+    root = _ensure_private_export_root(Path(export_root))
+
+    exporter = transfer_fn
+    if exporter is None:
+        if not instance_id or not owner:
+            raise ValueError("Export requires either transfer_fn or Sandbox instance_id and owner.")
+        from sandbox_computer import lib as sandbox_lib
+
+        resolved_state_root = Path(state_root) if state_root is not None else None
+        exporter = lambda guest_path: sandbox_lib.transfer(  # noqa: E731
+            instance_id,
+            "export",
+            guest_path,
+            owner,
+            state_root=resolved_state_root,
+            generation=generation,
+        )
+
+    exported_files: list[dict[str, Any]] = []
+    total_bytes = 0
+    for guest_path, rel in validated_paths:
+        raw_result = exporter(guest_path)
+        data, expected_sha = _read_exported_bytes(raw_result, guest_path)
+        if len(data) > MAX_FILE_BYTES:
+            raise ValueError(
+                f"Exported artifact {guest_path!r} ({len(data)} bytes) exceeds maximum of {MAX_FILE_BYTES} bytes."
+            )
+        if total_bytes + len(data) > MAX_EXPORT_TOTAL_BYTES:
+            raise ValueError(
+                f"Total exported artifact size exceeds maximum of {MAX_EXPORT_TOTAL_BYTES} bytes."
+            )
+        actual_sha = hashlib.sha256(data).hexdigest()
+        if expected_sha is not None and actual_sha != expected_sha:
+            raise ValueError(f"Exported artifact {guest_path!r} failed SHA-256 verification.")
+        rel_parts = rel.split("/")
+        try:
+            host_path = _write_exclusive_nofollow(root, rel_parts, data)
+        except FileExistsError as exc:
+            raise ValueError(
+                f"Refusing to overwrite existing host export target {rel!r}."
+            ) from exc
+        except OSError as exc:
+            raise ValueError(f"Cannot safely write exported artifact {rel!r}: {exc}") from exc
+        total_bytes += len(data)
+        exported_files.append({
+            "guestPath": guest_path,
+            "relativePath": rel,
+            "hostPath": str(host_path),
+            "bytes": len(data),
+            "sha256": actual_sha,
+        })
+
+    return {
+        "exportRoot": str(root),
+        "files": exported_files,
+        "totalBytes": total_bytes,
+    }
+
+
+def is_guest_workspace_file_url(url: str) -> bool:
+    """Return True if ``url`` is a normalized ``file:///workspace/...`` URL with no traversal."""
+    from urllib.parse import unquote
+
+    parsed = urlsplit_safe(url)
+    if parsed is None or parsed.scheme.lower() != "file":
+        return False
+    if parsed.netloc not in ("", "localhost"):
+        return False
+    raw_path = parsed.path
+    decoded_path = unquote(raw_path)
+    for candidate in (raw_path, decoded_path):
+        if (
+            not candidate.startswith("/workspace/")
+            or "//" in candidate
+            or "\x00" in candidate
+            or "\\" in candidate
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in candidate)
+        ):
+            return False
+        parts = PurePosixPath(candidate).parts
+        if len(parts) < 3 or parts[0] != "/" or parts[1] != "workspace":
+            return False
+        if any(seg in ("", ".", "..") for seg in candidate[len("/workspace/"):].split("/")):
+            return False
+    return True
+
+
+def urlsplit_safe(url: str):
+    from urllib.parse import urlsplit
+
+    if not isinstance(url, str) or not url.strip():
+        return None
+    try:
+        return urlsplit(url.strip())
+    except ValueError:
+        return None

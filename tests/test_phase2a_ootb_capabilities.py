@@ -886,6 +886,71 @@ def test_execution_placement_read_only_resolver_and_recommendations(tmp_path, mo
     assert mixed_inv["surfaces"]["separate_browser"]["deviceId"] == "reach-local-2"
     assert placement.recommend_surface("verify_web", mixed_inv)["deviceId"] == "reach-local-2"
 
+    # A ready Sandbox VM guest-Reach bridge projects browserReady=True and is preferred
+    # over personal_computer for verify_web (while separate_browser stays first when both ready).
+    fake_bridge = SimpleNamespace(
+        device_id="sandbox-vm-inst-1",
+        instance_id="inst-1",
+        access_mode="browser-only",
+        disposable=True,
+        network_policy="internet-only",
+        socket_ready=lambda: True,
+    )
+    sandbox_vs_personal_app = SimpleNamespace(
+        data_dir=tmp_path,
+        computers=SimpleNamespace(
+            guest_bridges=lambda: (fake_bridge,),
+            rows=lambda: [{"id": "personal-1", "reachLocal": True, "connectionState": "ready"}],
+            project=lambda _sid=None: {
+                "devices": [
+                    {
+                        "id": "personal-1",
+                        "state": "ready",
+                        "accessMode": "full-computer",
+                        "browserReady": True,
+                        "desktopReady": True,
+                    }
+                ]
+            },
+        ),
+    )
+    sb_inv = placement.resolve_local_surfaces(sandbox_vs_personal_app)
+    assert sb_inv["surfaces"]["sandbox_vm"]["available"] is True
+    assert sb_inv["surfaces"]["sandbox_vm"]["status"] == "ready"
+    assert sb_inv["surfaces"]["sandbox_vm"]["browserReady"] is True
+    assert sb_inv["surfaces"]["sandbox_vm"]["vmIsolated"] is True
+    assert sb_inv["surfaces"]["sandbox_vm"]["deviceId"] == "sandbox-vm-inst-1"
+    # Note: personal_computer also qualifies as separate_browser in _resolve_computers when browserReady=True,
+    # so test with a non-browser personal computer to confirm verify_web selects sandbox_vm cleanly,
+    # AND test with separate_browser absent.
+    sandbox_only_app = SimpleNamespace(
+        data_dir=tmp_path,
+        computers=SimpleNamespace(
+            guest_bridges=lambda: (fake_bridge,),
+            rows=lambda: [],
+            project=lambda _sid=None: {"devices": []},
+        ),
+    )
+    sb_only_inv = placement.resolve_local_surfaces(sandbox_only_app)
+    assert placement.recommend_surface("verify_web", sb_only_inv)["surface"] == "sandbox_vm"
+    assert placement.recommend_surface("verify_web", sb_only_inv)["deviceId"] == "sandbox-vm-inst-1"
+    assert placement.recommend_surface("untrusted_file", sb_only_inv)["surface"] == "sandbox_vm"
+
+    # Without browserReady=True, a CLI-only Sandbox VM MUST NOT be selected for verify_web.
+    monkeypatch.setattr(
+        owner,
+        "sandbox_configuration",
+        lambda _app: ({"enabled": True, "backend": "sandbox", "sandbox": {"name": "Ubuntu"}}, "ready", "Sandbox ready"),
+    )
+    cli_only_sb_app = SimpleNamespace(
+        data_dir=tmp_path,
+        computers=SimpleNamespace(guest_bridges=lambda: (), rows=lambda: [], project=lambda _sid=None: {"devices": []}),
+    )
+    cli_only_inv = placement.resolve_local_surfaces(cli_only_sb_app)
+    assert cli_only_inv["surfaces"]["sandbox_vm"]["status"] == "ready"
+    assert placement.recommend_surface("untrusted_file", cli_only_inv)["surface"] == "sandbox_vm"
+    assert placement.recommend_surface("verify_web", cli_only_inv) is None
+
 
 def test_common_guidance_includes_conditional_ootb_verification_and_isolation_within_budget():
     assert len(app_guidance.CANVAS_GUIDANCE.encode("utf-8")) < 6400
