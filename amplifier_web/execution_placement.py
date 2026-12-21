@@ -270,20 +270,13 @@ def resolve_local_surfaces(app, *, session_id: str | None = None) -> dict:
 def _sandbox_vm_matches_intent(intent: str, entry: dict) -> bool:
     if intent == "verify_web":
         return entry.get("socketReady") is not False and entry.get("browserReady") is True
-    has_instance_attrs = bool(
-        entry.get("deviceId") or any(key in entry for key in ("vmIsolated", "disposable", "networkPolicy"))
-    )
     if intent == "untrusted_file":
-        if not has_instance_attrs:
-            return True
         return (
             entry.get("vmIsolated") is True
             and entry.get("disposable") is True
             and entry.get("networkPolicy") == "none"
         )
     if intent == "clean_install":
-        if not has_instance_attrs:
-            return True
         return (
             entry.get("vmIsolated") is True
             and entry.get("disposable") is True

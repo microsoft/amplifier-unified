@@ -783,7 +783,8 @@ def test_execution_placement_read_only_resolver_and_recommendations(tmp_path, mo
     assert placement.recommend_surface("clean_install", inventory) is None
     assert placement.recommend_surface("desktop_control", inventory) is None
 
-    # Ready Sandbox IS available and recommended for untrusted files / clean installs.
+    # Ready Sandbox without explicit vmIsolated/disposable/networkPolicy MUST fail closed
+    # for untrusted_file and clean_install (only explicitly verified attributes qualify).
     monkeypatch.setattr(
         owner,
         "sandbox_configuration",
@@ -792,8 +793,50 @@ def test_execution_placement_read_only_resolver_and_recommendations(tmp_path, mo
     ready_inventory = placement.resolve_local_surfaces(fake_app)
     assert ready_inventory["available"] == ["separate_browser", "host_docker", "sandbox_vm"]
     assert ready_inventory["surfaces"]["sandbox_vm"]["status"] == "ready"
-    assert placement.recommend_surface("untrusted_file", ready_inventory)["surface"] == "sandbox_vm"
-    assert placement.recommend_surface("clean_install", ready_inventory)["surface"] == "sandbox_vm"
+    assert placement.recommend_surface("untrusted_file", ready_inventory) is None
+    assert placement.recommend_surface("clean_install", ready_inventory) is None
+
+    # Synthetic sandbox_vm entry with unspecified vmIsolated/disposable/networkPolicy fails closed
+    # for untrusted_file and clean_install, while still qualifying for app_preview/container_build.
+    unspecified_sb_inv = {
+        "surfaces": {
+            "sandbox_vm": {"available": True, "status": "ready"},
+        }
+    }
+    assert placement.recommend_surface("untrusted_file", unspecified_sb_inv) is None
+    assert placement.recommend_surface("clean_install", unspecified_sb_inv) is None
+    assert placement.recommend_surface("verify_web", unspecified_sb_inv) is None
+    assert placement.recommend_surface("app_preview", unspecified_sb_inv)["surface"] == "sandbox_vm"
+    assert placement.recommend_surface("container_build", unspecified_sb_inv)["surface"] == "sandbox_vm"
+
+    # Synthetic sandbox_vm entries with explicit EE1/EE2 attributes match their exact intents.
+    explicit_untrusted_inv = {
+        "surfaces": {
+            "sandbox_vm": {
+                "available": True,
+                "status": "ready",
+                "vmIsolated": True,
+                "disposable": True,
+                "networkPolicy": "none",
+            },
+        }
+    }
+    assert placement.recommend_surface("untrusted_file", explicit_untrusted_inv)["surface"] == "sandbox_vm"
+    assert placement.recommend_surface("clean_install", explicit_untrusted_inv) is None
+
+    explicit_clean_install_inv = {
+        "surfaces": {
+            "sandbox_vm": {
+                "available": True,
+                "status": "ready",
+                "vmIsolated": True,
+                "disposable": True,
+                "networkPolicy": "internet-only",
+            },
+        }
+    }
+    assert placement.recommend_surface("clean_install", explicit_clean_install_inv)["surface"] == "sandbox_vm"
+    assert placement.recommend_surface("untrusted_file", explicit_clean_install_inv) is None
 
     # A browser-only device with browserReady=False MUST NOT be reported as available/ready.
     unready_browser_app = SimpleNamespace(
@@ -1010,7 +1053,8 @@ def test_execution_placement_read_only_resolver_and_recommendations(tmp_path, mo
     assert placement.recommend_surface("verify_web", tcg_inv) is None
     assert placement.recommend_surface("untrusted_file", tcg_inv) is None
 
-    # Without browserReady=True, a CLI-only Sandbox VM MUST NOT be selected for verify_web.
+    # Without observed browserReady=True or explicit vmIsolated/disposable/networkPolicy,
+    # a CLI-only Sandbox VM MUST NOT be selected for verify_web, untrusted_file, or clean_install.
     monkeypatch.setattr(
         owner,
         "sandbox_configuration",
@@ -1022,7 +1066,8 @@ def test_execution_placement_read_only_resolver_and_recommendations(tmp_path, mo
     )
     cli_only_inv = placement.resolve_local_surfaces(cli_only_sb_app)
     assert cli_only_inv["surfaces"]["sandbox_vm"]["status"] == "ready"
-    assert placement.recommend_surface("untrusted_file", cli_only_inv)["surface"] == "sandbox_vm"
+    assert placement.recommend_surface("untrusted_file", cli_only_inv) is None
+    assert placement.recommend_surface("clean_install", cli_only_inv) is None
     assert placement.recommend_surface("verify_web", cli_only_inv) is None
 
 
