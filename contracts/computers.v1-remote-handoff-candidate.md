@@ -2,7 +2,7 @@
 
 - **Status:** `DRAFT — CANDIDATE FOR REVIEW` (proposed for `microsoft/amplifier-unified#3179`; **not yet ratified**, `contracts/computers.v1.md` is unmodified in this PR)
 - **Target locked contract:** [Computers — v1](computers.v1.md) (baseline pinned at commit `c52cb4a`, `c52cb4a044af4c76434701f6db0a204ca3afc7a4`)
-- **Parent:** [Unified family vision](../docs/architecture/VISION.md), [Client experience (CX3, CX8)](client-experience.v1.md), and [Component boundaries (CB1–CB6)](component-boundaries.v1.md)
+- **Parent:** [Amplifier family vision](../docs/architecture/VISION.md), [Client experience (CX3, CX8)](client-experience.v1.md), and [Component boundaries (CB1–CB6)](component-boundaries.v1.md)
 - **Related landed prerequisite:** `microsoft/amplifier-unified#3247` (`c52cb4a`) — ephemeral, in-memory `locality` (`"local"` | `"remote"`) and `platform` hints on `/inputOrigin` (`U-1` Phase 1)
 - **No `amplifier-core` change required.**
 
@@ -10,7 +10,7 @@
 
 ### Reported live observations and source-inspected behavior
 
-- **Reported live in `microsoft/amplifier-unified#3179`:** During personal assistant onboarding from a remote macOS browser connected to a headless Linux Unified host, computer operations targeted the headless host (which lacked signed-in browser sessions for external accounts), forcing manual SSH tunneling to reach the laptop's computer-control helper (`v0.6.9` on the laptop at the time of the report).
+- **Reported live in `microsoft/amplifier-unified#3179`:** During personal assistant onboarding from a remote macOS browser connected to a headless Linux Amplifier host, computer operations targeted the headless host (which lacked signed-in browser sessions for external accounts), forcing manual SSH tunneling to reach the laptop's computer-control helper (`v0.6.9` on the laptop at the time of the report).
 - **Source-inspected silent host-default & default-persistence (`U-2`):**
   1. `amplifier_web/computers.py:404-416` (`Computers.selected`) resolves an omitted `deviceId` (with no saved conversation selection) to the sole ready row marked `reachLocal is True` — which includes both a host-local personal browser and the host-owned managed separate browser (`computers.py:1272-1280`) — regardless of the originating client's observed locality (`c52cb4a`).
   2. `amplifier_web/computers.py:1549, 1652, 1717` persist the default-resolved `deviceId` into `computerSelections[sid]` on target selection/calls, so a conversation started locally on the host and later continued from a remote laptop remains pinned to the host even when the user never explicitly selected a computer.
@@ -45,20 +45,20 @@ in one conversation does not retarget another. Selection is a preference, not pr
 that a device is ready or an input effect occurred. Changing it never silently
 redirects already accepted work. Unavailable targets remain identified and recoverable.
 
-When an operation omits a computer identifier, Unified resolves the computer
+When an operation omits a computer identifier, Amplifier resolves the computer
 against the originating authenticated client of the accepted work (never whichever
 client most recently viewed the conversation) using one uniform definition of
-**a computer on the Unified host** (the person's computer there, the separate
+**a computer on the Amplifier host** (the person's computer there, the separate
 browser, or **Amplifier's own computer**):
 
 - An explicit computer identifier takes precedence over an explicit saved
   conversation selection. Neither overrides the selected component's current
   identity, grant, readiness or access-mode checks. A selected but unavailable
-  computer remains identified and recoverable; Unified never silently substitutes
+  computer remains identified and recoverable; Amplifier never silently substitutes
   another computer. A computer chosen only by default resolution is not saved as
   an explicit conversation selection.
-- With neither explicit identifier nor saved conversation selection, Unified may
-  use an explicit owner-established association in Unified between the originating
+- With neither explicit identifier nor saved conversation selection, Amplifier may
+  use an explicit owner-established association in Amplifier between the originating
   authenticated client and an already-linked computer identified by the selected
   component's verified identity. That association is scoped to that owner and
   client, is distinct from an ordinary conversation-scoped composer pick, is never
@@ -66,16 +66,16 @@ browser, or **Amplifier's own computer**):
   once the selected component reports that connection unlinked, revoked or replaced
   (re-linking does not restore it).
 - Without such an association, only an originating client observed as local may
-  default to the sole ready computer on the Unified host. A remote, unknown,
+  default to the sole ready computer on the Amplifier host. A remote, unknown,
   stale, disconnected, peer-originated or conflicting origin requires explicit
-  selection: Unified refuses without silently targeting a computer on the Unified
+  selection: Amplifier refuses without silently targeting a computer on the Amplifier
   host and lists only ready computers the caller is authorized to discover with
   plain labels (or guides **Link computer** when none are linked). Host-owned
-  targets on the Unified host remain explicitly selectable by identifier whenever
+  targets on the Amplifier host remain explicitly selectable by identifier whenever
   a task intends host-side execution.
 - Observed client locality is a routing hint, never proof of physical presence or
   authorization. Neither locality hints, client-to-computer associations, generic
-  device enrollment, native chat-client pairing nor linked Unified instances ever
+  device enrollment, native chat-client pairing nor linked Amplifier instances ever
   create a computer-control grant, copy credentials or elevate `browser-only`
   access to full-computer control.
 ```
@@ -106,7 +106,7 @@ computer access follow the access mode selected in that component through every
 fallback.
 
 When a task on a ready interactive computer reaches a sign-in, consent or OAuth
-step requiring the person's direct browser action, Unified may invoke a public
+step requiring the person's direct browser action, Amplifier may invoke a public
 interactive browser handoff on the selected computer-control component (distinct
 from the private setup handoff in **Setup and settings**):
 
@@ -114,7 +114,7 @@ from the private setup handoff in **Setup and settings**):
   is available only when advertised by the selected component through its public
   interface. The selected component owns opening or focusing a top-level browser
   tab on the target device, enforcing destination policy, site restrictions and
-  access mode, and observing an expected, request-bound return destination. Unified
+  access mode, and observing an expected, request-bound return destination. Amplifier
   owns only the conversation-scoped request (at most one active handoff per
   conversation), one compact trusted chat card (**Continue in browser**, **Done**,
   **Cancel**), durable receipt and safe resumption. A headless target (such as a
@@ -142,13 +142,13 @@ from the private setup handoff in **Setup and settings**):
 - **Credential & observation confidentiality:** Authentication secrets,
   authorization codes, OAuth state, PKCE verifiers, callback parameters, session
   identifiers, bearer tokens and setup credentials remain within the legitimate
-  browser and authentication owner; Unified and the agent never place them in
+  browser and authentication owner; Amplifier and the agent never place them in
   model-visible arguments, handoff payloads, cards, transcripts, previews, logs or
   durable receipts. Where an authentication protocol requires sensitive navigation
   parameters, its legitimate owner constructs and consumes them outside the
   model-visible handoff interface. From handoff start until a terminal state, the
   selected component blocks screenshots, previews and page reads of the handoff
-  tab from reaching the model or transcript, and neither Unified nor the agent
+  tab from reaching the model or transcript, and neither Amplifier nor the agent
   auto-clicks sign-in or consent controls. Handoff results and durable receipts
   carry only the request identity, non-sensitive outcome and destination origin —
   never path, query, fragment or raw callback URLs; the trusted chat card displays
@@ -195,18 +195,18 @@ from the private setup handoff in **Setup and settings**):
   disconnected, peer-originated or conflicting locality (including after restart,
   across two clients sharing one conversation, or after a local-then-remote switch
   where the prior computer was chosen only by default), omitting a computer
-  identifier never silently targets a computer on the Unified host; Unified
+  identifier never silently targets a computer on the Amplifier host; Amplifier
   resolves only an explicit owner-bound association or returns a structured
   selection refusal listing only caller-authorized ready computers, while explicit
   identifier selection of host-owned targets (separate browser or **Amplifier's
   own computer**) continues to work and an explicitly selected unavailable
   computer is never silently replaced.
 - Matching hostnames, OS platforms, IP addresses, generic device enrollments,
-  native chat pairings or linked Unified instances never implicitly associate a
+  native chat pairings or linked Amplifier instances never implicitly associate a
   client with a computer or grant control; once the selected component reports a
   linked computer unlinked, revoked or replaced, any prior client association ends
   and resolution fails truthfully without falling back to a computer on the
-  Unified host.
+  Amplifier host.
 - An interactive browser handoff on a ready remote computer displays the
   host-derived punycode origin, target computer name and assistant-labeled purpose
   in trusted UI, opens a top-level tab only after the authorized person selects
@@ -238,7 +238,7 @@ from the private setup handoff in **Setup and settings**):
 ## What remains unchanged in `contracts/computers.v1.md`
 
 - **One execution owner (`CB3`):** The selected computer-control component remains the sole owner of device enrollment, linking grants, browser drivers/extensions, denylists, and tab execution.
-- **Non-translation boundaries:** Generic device enrollment, native chat-client pairing, and linked Unified instances never translate into computer-control grants, copy credentials, or grant reverse control.
+- **Non-translation boundaries:** Generic device enrollment, native chat-client pairing, and linked Amplifier instances never translate into computer-control grants, copy credentials, or grant reverse control.
 - **Access-mode enforcement:** `browser-only` access can never escalate to desktop, file, or program control through device resolution or interactive handoff.
 - **View-only fallback & legacy retirement:** **Share screen** remains view-only and retired built-in controllers stay absent.
 
@@ -247,8 +247,8 @@ from the private setup handoff in **Setup and settings**):
 ## Design trade-offs & open questions for review (before implementation)
 
 1. **Where should the optional owner-bound `originating client -> linked computer` association live?**
-   - **Option A (Recommended — minimal Unified UI preference):** Store only the already-linked computer's opaque verified identifier on the client record in Unified, created strictly by an explicit owner action (e.g., *"Use this computer as default for this browser"* in **Settings → Computers**), distinct from an ordinary conversation-scoped composer pick. Zero new pairing protocol; invalidated automatically when the component reports that computer revoked/replaced.
-   - **Option B:** Expose a verified client-side peer fingerprint through the computer-control component's **Link computer** flow. Reduces one setup click on first remote use, at the cost of coupling Unified to a new pairing field.
+   - **Option A (Recommended — minimal Amplifier UI preference):** Store only the already-linked computer's opaque verified identifier on the client record in Amplifier, created strictly by an explicit owner action (e.g., *"Use this computer as default for this browser"* in **Settings → Computers**), distinct from an ordinary conversation-scoped composer pick. Zero new pairing protocol; invalidated automatically when the component reports that computer revoked/replaced.
+   - **Option B:** Expose a verified client-side peer fingerprint through the computer-control component's **Link computer** flow. Reduces one setup click on first remote use, at the cost of coupling Amplifier to a new pairing field.
 2. **Default behavior for host-initiated / scheduled work with no browser client (`clientId: null`):**
    - **As drafted, Change 1 encodes Option B:** work with no originating client (for example a scheduled run) is refused without an explicit computer. Adopting Option A adds this sentence to the third bullet of Change 1: *"Work with no originating client (such as a scheduled run) may use the same default only when it was created from a client observed as local."*
    - **Option A (Recommended):** Keep today's sole-ready-host-local default **only** for host-initiated/scheduled runs created from a client observed as local, while treating unknown/post-restart browser origins and peer-originated work as requiring explicit selection.
@@ -257,7 +257,7 @@ from the private setup handoff in **Setup and settings**):
    - **Option A (Recommended — human Done + optional component-bound return destination):** Support explicit human **Done** on the handoff card plus an optional request-bound expected return destination validated inside the selected component (returning only `{requestId, state: "completed", origin}` — never path, query, or fragment).
    - **Option B (Human Done only):** Minimal public component method (open/focus top-level tab + isolate observations + track tab close), at the cost of 1 extra click ("Done") even when sign-in finishes cleanly.
 4. **Lightweight baseline when a remote browser has no linked computer at all:**
-   - When a remote user has **not** linked their laptop to the computer-control component, a plain trusted chat card opening an `https://` link in the user's current browser tab + **Done** needs no component at all (useful for standalone web consent flows where the agent doesn't need to keep driving that browser afterward). Should Unified ship that component-free link-card baseline alongside `U-3`, or keep interactive browser handoffs exclusively on the `computers` surface?
+   - When a remote user has **not** linked their laptop to the computer-control component, a plain trusted chat card opening an `https://` link in the user's current browser tab + **Done** needs no component at all (useful for standalone web consent flows where the agent doesn't need to keep driving that browser afterward). Should Amplifier ship that component-free link-card baseline alongside `U-3`, or keep interactive browser handoffs exclusively on the `computers` surface?
 5. **U-3 scope vs. host-CLI OAuth flows & host-local loopback setup UIs (`127.0.0.1`):**
    - As drafted, `U-3` covers **web sign-in and consent authenticating the browser session on the target computer** (e.g., signing in to Slack/GitHub/Google in the browser so subsequent authorized browser work can proceed). It intentionally excludes two host-CLI flows: (a) host-CLI authorize URLs that embed OAuth `state`/PKCE parameters in model-visible arguments (confirm whether `U-3` should strictly reject URLs carrying those parameters), and (b) host-local `127.0.0.1:<port>` setup UIs and loopback OAuth callback redirects on remote devices, which belong separately to **`U-4`** (`#3180`, host-proxied Canvas frame).
 
