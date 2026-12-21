@@ -349,37 +349,44 @@ def validate_selection(selected, catalog):
     # invented catalog row or an entitlement claim; invocation still validates
     # credentials, endpoint, mounted connection and the provider's response.
     metadata = entry.get('metadata') or {}
-    if selected.get('effort') and isinstance(metadata.get('configSchema', {}).get('fields'), list):
-        import re
-        schema = entry.get('metadata', {}).get('configSchema', {})
-        config = {'model': selected['model'], 'default_model': selected['model']}
-        def shown(field):
-            for key, expected in (field.get('show_when') or {}).items():
-                actual, value = str(config.get(key, '')).lower(), str(expected).lower()
-                if value.startswith('matches:'):
-                    try:
-                        if re.search(str(expected)[8:], actual, re.I) is None:
+    if selected.get('effort'):
+        from .provider_catalog import model_request_efforts
+        exact_efforts = model_request_efforts(entry, selected.get('model'), provider)
+        if exact_efforts is not None:
+            allowed = [row.get('value') if isinstance(row, dict) else row for row in exact_efforts]
+            if selected['effort'] not in allowed:
+                raise ValueError('The saved reasoning effort is unavailable for this model.')
+        elif isinstance(metadata.get('configSchema', {}).get('fields'), list):
+            import re
+            schema = entry.get('metadata', {}).get('configSchema', {})
+            config = {'model': selected['model'], 'default_model': selected['model']}
+            def shown(field):
+                for key, expected in (field.get('show_when') or {}).items():
+                    actual, value = str(config.get(key, '')).lower(), str(expected).lower()
+                    if value.startswith('matches:'):
+                        try:
+                            if re.search(str(expected)[8:], actual, re.I) is None:
+                                return False
+                        except re.error:
                             return False
-                    except re.error:
+                        continue
+                    matched = False
+                    for prefix, predicate in (
+                            ('not_contains:', lambda v: v not in actual), ('contains:', lambda v: v in actual),
+                            ('not_startswith:', lambda v: not actual.startswith(v)), ('startswith:', lambda v: actual.startswith(v))):
+                        if value.startswith(prefix):
+                            if not predicate(value[len(prefix):]):
+                                return False
+                            matched = True
+                            break
+                    if not matched and actual != value:
                         return False
-                    continue
-                matched = False
-                for prefix, predicate in (
-                        ('not_contains:', lambda v: v not in actual), ('contains:', lambda v: v in actual),
-                        ('not_startswith:', lambda v: not actual.startswith(v)), ('startswith:', lambda v: actual.startswith(v))):
-                    if value.startswith(prefix):
-                        if not predicate(value[len(prefix):]):
-                            return False
-                        matched = True
-                        break
-                if not matched and actual != value:
-                    return False
-            return True
-        field = next((field for field in schema.get('fields', [])
-            if field.get('id') == 'reasoning_effort' and shown(field)), None)
-        choices = field.get('choices', []) if field else []
-        if choices and selected['effort'] not in [row.get('value') if isinstance(row, dict) else row for row in choices]:
-            raise ValueError('The saved reasoning effort is unavailable for this model.')
+                return True
+            field = next((field for field in schema.get('fields', [])
+                if field.get('id') == 'reasoning_effort' and shown(field)), None)
+            choices = field.get('choices', []) if field else []
+            if choices and selected['effort'] not in [row.get('value') if isinstance(row, dict) else row for row in choices]:
+                raise ValueError('The saved reasoning effort is unavailable for this model.')
 
 
 def applied(session, payload):

@@ -919,3 +919,43 @@ async def test_worker_stop_after_host_allow_keeps_rollback_journal(tmp_path, sto
     else:
         await worker.commit_replacement(transaction, deferred=True, stop_revision=0)
         assert not transaction.path.exists()
+
+
+def test_validate_selection_prefers_request_reasoning_efforts_and_model_defaults():
+    from amplifier_web.next_message_configuration import validate_selection
+    catalog = {
+        'providers': [{'id': 'anth', 'sharedCatalogKey': 'anth-key'}],
+        'catalogs': {'anth-key': {
+            'phase': 'ready',
+            'supported': True,
+            'models': [
+                {'id': 'claude-opus-5-6'},
+                {'id': 'claude-haiku-3-5'},
+                {'id': 'claude-opus-6-0', 'defaults': {'supported_reasoning_efforts': ['low', 'medium', 'high', 'max']}},
+            ],
+            'metadata': {
+                'modelListInfo': {
+                    'request_reasoning_efforts': {
+                        'claude-opus-5-6': ['low', 'medium', 'high', 'xhigh', 'max'],
+                        'claude-haiku-3-5': [],
+                    },
+                },
+                'configSchema': {
+                    'fields': [{'id': 'reasoning_effort', 'choices': ['low', 'high']}],
+                },
+            },
+        }},
+    }
+    # 1) Exact request_reasoning_efforts takes precedence over narrower configSchema choices.
+    validate_selection({'instance': 'anth', 'model': 'claude-opus-5-6', 'effort': 'xhigh'}, catalog)
+    with pytest.raises(ValueError, match='reasoning effort'):
+        validate_selection({'instance': 'anth', 'model': 'claude-opus-5-6', 'effort': 'none'}, catalog)
+
+    # 2) Explicit empty list in request_reasoning_efforts rejects any effort instead of falling back.
+    with pytest.raises(ValueError, match='reasoning effort'):
+        validate_selection({'instance': 'anth', 'model': 'claude-haiku-3-5', 'effort': 'low'}, catalog)
+
+    # 3) Future model not in request_reasoning_efforts falls back to defaults.supported_reasoning_efforts.
+    validate_selection({'instance': 'anth', 'model': 'claude-opus-6-0', 'effort': 'max'}, catalog)
+    with pytest.raises(ValueError, match='reasoning effort'):
+        validate_selection({'instance': 'anth', 'model': 'claude-opus-6-0', 'effort': 'xhigh'}, catalog)

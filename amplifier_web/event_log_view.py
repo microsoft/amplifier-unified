@@ -501,7 +501,7 @@ class EventIndex:
             raw = data.get('raw', data.get('raw_request'))
             options = raw if isinstance(raw, dict) else {}
             keys = ('message_count', 'has_instructions', 'has_system', 'reasoning_enabled', 'thinking_enabled',
-                    'thinking_budget', 'background_mode', 'stream', 'max_tokens', 'max_output_tokens',
+                    'thinking_budget', 'thinking_display', 'background_mode', 'stream', 'max_tokens', 'max_output_tokens',
                     'temperature', 'top_p', 'parallel_tool_calls', 'tool_choice', 'purpose')
             node['requestInfo'] = {key: value for key in keys
                 if isinstance(value := data.get(key, options.get(key)), (str, int, float, bool))
@@ -511,6 +511,8 @@ class EventIndex:
             if isinstance(options.get('tools'), list):node['requestInfo']['tool_count'] = len(options['tools'])
             if isinstance(options.get('reasoning'), dict) and isinstance(options['reasoning'].get('effort'), str):
                 node['requestInfo']['reasoning_effort'] = options['reasoning']['effort'][:100]
+            if isinstance(options.get('thinking'), dict) and isinstance(options['thinking'].get('display'), str):
+                node['requestInfo'].setdefault('thinking_display', options['thinking']['display'][:100])
             if raw is not None:
                 self.field(node, 'request', data, ('raw', 'raw_request'), reference, preview=False)
                 capture = data.get('request_capture', {})

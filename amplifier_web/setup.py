@@ -1408,7 +1408,7 @@ class SetupManager:
                     entry=self.catalog.peek(model_key(self.catalog_key({'id':identity},workspace))) or {}
                     validate_selection({'instance':identity,'model':model,'effort':effort},{
                         'providers':[{'id':identity,'sharedCatalogKey':'selected'}],
-                        'catalogs':{'selected':{'metadata':entry.get('providerMetadata')}}})
+                        'catalogs':{'selected':{'metadata':entry.get('providerMetadata'),'models':entry.get('models',[])}}})
             # A guided edit changes only defaults. Preserve opaque provider fields,
             # credential references and custom routing, including a custom balanced file.
             routing=self.routing(workspace)

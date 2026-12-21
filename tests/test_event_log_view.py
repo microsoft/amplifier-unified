@@ -1466,3 +1466,20 @@ def test_current_worker_observation_survives_canonical_refresh_without_reviving_
             assert visible[0]['phase'] == 'completed'
             assert visible[0]['parentId'].endswith(':current')
     assert path.read_bytes() == original
+
+
+def test_event_log_view_extracts_thinking_display_from_top_level_and_raw_thinking(source):
+    _, path = source
+    append(path, 'llm:request', {
+        'request_id': 'top', 'model': 'claude-opus-5-6', 'provider': 'anthropic',
+        'thinking_enabled': True, 'thinking_display': 'titles',
+    }, 10)
+    append(path, 'llm:request', {
+        'request_id': 'wire', 'model': 'claude-sonnet-5-6', 'provider': 'anthropic',
+        'thinking_enabled': True, 'raw': {'thinking': {'type': 'adaptive', 'display': 'summarized'}},
+    }, 11)
+    index = EventIndex(path, 'native')
+    index.refresh()
+    by_model = {row['model']: row['requestInfo'] for row in index.rows()}
+    assert by_model['claude-opus-5-6']['thinking_display'] == 'titles'
+    assert by_model['claude-sonnet-5-6']['thinking_display'] == 'summarized'
