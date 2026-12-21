@@ -955,18 +955,21 @@ async def test_cancellation_during_cleanup_settles_thread_before_releasing_lease
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX ancestor device-id check")
-def test_macos_uniform_ancestor_device_shift_is_tolerated_when_canonical_inodes_match(tmp_path, monkeypatch):
+@pytest.mark.parametrize("origin", ["in-app", "cli"])
+def test_macos_uniform_ancestor_device_shift_is_tolerated_when_canonical_inodes_match(tmp_path, monkeypatch, origin):
     home = tmp_path / "data"
+    tool = tmp_path / "tools"
+    tool.mkdir()
     victim = tmp_path / "victim"
     victim.mkdir()
     (victim / "keep").write_text("safe")
     with policy.lease(home) as owner:
-        old = completed(owner)
-        latest = completed(owner)
+        old = completed(owner, origin=origin, tool=tool if origin == "cli" else None)
+        latest = completed(owner, origin=origin, tool=tool if origin == "cli" else None)
         # Simulate a macOS APFS volume reboot/snapshot mount where st_dev shifts
         # consistently across ALL recorded ancestors (including self.root /
-        # path.parent), members, and payload entries while canonical paths,
-        # non-symlink S_IFDIR/S_IFREG modes, and inode numbers stay identical.
+        # path.parent / tool-roots.json), members, and payload entries while
+        # canonical paths, non-symlink S_IFDIR/S_IFREG modes, and inodes match.
         delta = 99991
         for stamp in owner.state["ancestors"].values():
             stamp["device"] += delta
@@ -978,6 +981,12 @@ def test_macos_uniform_ancestor_device_shift_is_tolerated_when_canonical_inodes_
                 for stamp in member["payload"].values():
                     stamp["device"] += delta
         owner.save()
+        if origin == "cli":
+            approvals_path = owner.root / "tool-roots.json"
+            approvals = json.loads(approvals_path.read_text())
+            for entry in approvals.values():
+                entry["device"] += delta
+            approvals_path.write_text(json.dumps(approvals, indent=2) + "\n")
 
         # On non-darwin POSIX, any device shift must still fail closed.
         monkeypatch.setattr(policy.sys, "platform", "linux")
@@ -985,15 +994,137 @@ def test_macos_uniform_ancestor_device_shift_is_tolerated_when_canonical_inodes_
             owner.load()
 
         # On macOS (darwin), a consistent device-only shift across all canonical
-        # non-symlink ancestors/members/payloads with identical inodes and modes
-        # succeeds and cleans up obsolete recovery sets safely.
+        # non-symlink ancestors/members/payloads/tool-roots with identical inodes
+        # and modes succeeds and cleans up obsolete recovery sets safely.
         monkeypatch.setattr(policy.sys, "platform", "darwin")
         owner.load()
         result = owner.cleanup()
-        assert result["cleanupComplete"]
+        assert result["cleanupComplete"], result
         assert not any(path.exists() for path in members(owner, old))
         assert all(path.exists() for path in members(owner, latest))
         assert (victim / "keep").read_text() == "safe"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX relative device-id security controls")
+@pytest.mark.parametrize("tamper", [
+    "member_only_ledger_shift",
+    "member_only_mount_shift",
+    "payload_only_ledger_shift",
+    "payload_only_mount_shift",
+    "tool_root_only_ledger_shift",
+    "tool_root_only_mount_shift",
+    "remove_member_parent_fd_shift",
+    "remove_member_owned_fd_shift",
+])
+def test_macos_rejects_member_payload_tool_root_and_parent_cross_volume_device_shifts(
+        tmp_path, monkeypatch, tamper):
+    """On macOS, st_dev must remain relatively consistent with verified ancestors."""
+    monkeypatch.setattr(policy.sys, "platform", "darwin")
+    home = tmp_path / "data"
+    tool = tmp_path / "tools"
+    tool.mkdir()
+    is_cli = tamper.startswith("tool_root_")
+    with policy.lease(home) as owner:
+        old = completed(owner, origin="cli" if is_cli else "in-app", tool=tool if is_cli else None)
+        latest = completed(owner, origin="cli" if is_cli else "in-app", tool=tool if is_cli else None)
+        old_row = owner.state["operations"][old]
+        latest_row = owner.state["operations"][latest]
+        member = old_row["members"][0]
+        member_path = Path(member["path"])
+        delta = 77773
+
+        if tamper == "member_only_ledger_shift":
+            member["device"] += delta
+            owner.save()
+            with pytest.raises(ValueError, match="Reset member was substituted"):
+                owner.validate(old, old_row)
+            result = owner.cleanup()
+            assert not result["cleanupComplete"]
+            assert member_path.exists()
+        elif tamper == "member_only_mount_shift":
+            real_stamp = policy._stamp
+            def shifted_member_stamp(path):
+                value = real_stamp(path)
+                if Path(path) == member_path:
+                    value = {**value, "device": value["device"] + delta}
+                return value
+            monkeypatch.setattr(policy, "_stamp", shifted_member_stamp)
+            with pytest.raises(ValueError, match="Reset member was substituted"):
+                owner.validate(old, old_row)
+            assert member_path.exists()
+        elif tamper == "payload_only_ledger_shift":
+            latest_member = latest_row["members"][0]
+            payload_name = next(iter(latest_member["payload"]))
+            latest_member["payload"][payload_name]["device"] += delta
+            owner.save()
+            with pytest.raises(ValueError, match="Retained reset payload is missing or substituted"):
+                owner.intact(latest, latest_row)
+            with pytest.raises(ValueError, match="Retained reset payload is missing or substituted"):
+                owner.cleanup()
+            assert all(path.exists() for path in members(owner, old))
+        elif tamper == "payload_only_mount_shift":
+            latest_member = latest_row["members"][0]
+            payload_name = next(iter(latest_member["payload"]))
+            payload_path = Path(latest_member["path"]) / payload_name
+            real_stamp = policy._stamp
+            def shifted_payload_stamp(path):
+                value = real_stamp(path)
+                if Path(path) == payload_path:
+                    value = {**value, "device": value["device"] + delta}
+                return value
+            monkeypatch.setattr(policy, "_stamp", shifted_payload_stamp)
+            with pytest.raises(ValueError, match="Retained reset payload is missing or substituted"):
+                owner.intact(latest, latest_row)
+            assert all(path.exists() for path in members(owner, old))
+        elif tamper == "tool_root_only_ledger_shift":
+            approvals_path = owner.root / "tool-roots.json"
+            approvals = json.loads(approvals_path.read_text())
+            approvals[str(tool.resolve())]["device"] += delta
+            approvals_path.write_text(json.dumps(approvals, indent=2) + "\n")
+            with pytest.raises(ValueError, match="Tool recovery root was not enrolled"):
+                owner.validate(old, old_row)
+            with pytest.raises(ValueError, match="Tool recovery root was not enrolled"):
+                owner.cleanup()
+            assert all(path.exists() for path in members(owner, old))
+        elif tamper == "tool_root_only_mount_shift":
+            recovery_root = Path(old_row["members"][1]["path"]).parent
+            real_stamp = policy._stamp
+            def shifted_recovery_root_stamp(path):
+                value = real_stamp(path)
+                if Path(path) == recovery_root:
+                    value = {**value, "device": value["device"] + delta}
+                return value
+            monkeypatch.setattr(policy, "_stamp", shifted_recovery_root_stamp)
+            with pytest.raises(ValueError, match="Recovery structural root was substituted"):
+                owner.validate(old, old_row)
+            assert all(path.exists() for path in members(owner, old))
+        elif tamper == "remove_member_parent_fd_shift":
+            parent_ino = member_path.parent.stat().st_ino
+            real_fstat = os.fstat
+            def shifted_parent_fstat(fd):
+                st = real_fstat(fd)
+                if st.st_ino == parent_ino:
+                    return os.stat_result((st.st_mode, st.st_ino, st.st_dev + delta, st.st_nlink,
+                                           st.st_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+                return st
+            monkeypatch.setattr(policy.os, "fstat", shifted_parent_fstat)
+            with pytest.raises(ValueError, match="Recovery parent changed before deletion"):
+                policy.remove_member(member_path, member)
+            assert member_path.exists()
+        elif tamper == "remove_member_owned_fd_shift":
+            member_ino = member_path.stat().st_ino
+            real_fstat = os.fstat
+            def shifted_owned_fstat(fd):
+                st = real_fstat(fd)
+                if st.st_ino == member_ino:
+                    return os.stat_result((st.st_mode, st.st_ino, st.st_dev + delta, st.st_nlink,
+                                           st.st_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+                return st
+            monkeypatch.setattr(policy.os, "fstat", shifted_owned_fstat)
+            with pytest.raises(ValueError, match="Recovery member changed before deletion"):
+                policy.remove_member(member_path, member)
+            assert member_path.exists()
+        assert all(path.exists() for path in members(owner, latest))
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX ancestor device-id security controls")

@@ -281,7 +281,7 @@ async def qualify_runtime(runtime, *, run=None):
 
 
 async def stage_candidate(home, archive, *, delivery, revision, version, target,
-                          generation=None, run=None):
+                          generation=None, run=None, publish_receipt=True):
     """Expand and qualify offline; leave activation to the existing update owner.
 
     A bounded selection receipt owns the new files before qualification. Failed
@@ -320,7 +320,8 @@ async def stage_candidate(home, archive, *, delivery, revision, version, target,
     validated.update(qualification)
     graph = qualification["componentGraph"]
     write_private(folder / "components.txt", components.requirements(graph), **options)
-    write_private(folder / "validated.json", json.dumps(validated), **options)
+    if publish_receipt:
+        write_private(folder / "validated.json", json.dumps(validated), **options)
     return {**validated, "folder": folder, "prefix": folder / "payload/python"}
 
 

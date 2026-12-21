@@ -790,14 +790,9 @@ async def _stage_consumer(manager, release, extras):
         download_folder, selection, version=version, target=selection['target'], home=manager.home)
     candidate = await manager.diagnostics.run('candidate-probe', consumer_updates.stage_candidate,
         manager.home, archive, delivery=selection, revision=release['revision'], version=version,
-        target=selection['target'], generation=generation)
+        target=selection['target'], generation=generation, publish_receipt=False)
     def verify_capabilities():
         if candidate['extras'] != extras:
-            # Remove the pre-written consumer validation receipt so a rejected
-            # candidate never remains marked validated under updates/applications.
-            validated_receipt = folder / 'validated.json'
-            if validated_receipt.is_file() and not validated_receipt.is_symlink():
-                validated_receipt.unlink()
             raise ValueError('This complete payload does not preserve the installed optional capabilities; the current app is kept.')
     manager.diagnostics.sync('candidate-capabilities', verify_capabilities)
     record = {key: value for key, value in candidate.items() if key not in {'folder', 'prefix'}}
