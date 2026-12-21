@@ -540,7 +540,7 @@ class ReferenceBudget:
         return value
 
 
-def references(value, *, budget=None):
+def references(value, *, budget=None, container_count=None):
     """Walk containers, not every scalar, without hydrating cold payloads.
 
     Shared projections can expose the same mutable graph several times. Retain
@@ -559,7 +559,8 @@ def references(value, *, budget=None):
         if identity in seen:
             continue
         if isinstance(current, dict):
-            if type(current) is dict or isinstance(current, ColdRecord):
+            if (type(current) is dict or isinstance(current, ColdRecord)
+                    or getattr(type(current), '_raw_dict_walk', False)):
                 reference, children = dict.get(current, '$resource'), dict.values(current)
                 owner = getattr(current, '_working_execution', None)
                 if owner is not None:
@@ -589,6 +590,8 @@ def references(value, *, budget=None):
                     kind not in scalars
                     and isinstance(child, (Mapping, list))):
                 pending.append(child)
+    if container_count is not None:
+        container_count[0] = len(seen)
 
 
 def retained_references(db, state, *, budget=None, phase=None):
@@ -692,8 +695,10 @@ class ReferenceEdges:
 
     def __init__(self, *, max_entries=65_536, max_edges=262_144, cache_path=None):
         self.entries = OrderedDict()
+        self.inline_entries = OrderedDict()
         self.max_entries, self.max_edges = max_entries, max_edges
         self.edge_count = 0
+        self.inline_edge_count = 0
         self.hits = self.misses = self.bytes_read = 0
         self._cache_path = Path(cache_path) if cache_path is not None else None
         self._cache_db = None
@@ -862,6 +867,19 @@ class ReferenceEdges:
             self.entries[source] = (signature, edges)
             self.edge_count += len(edges)
 
+    def _drop_inline(self, key):
+        prior = self.inline_entries.pop(key, None)
+        if prior is not None:
+            self.inline_edge_count -= len(prior)
+
+    def _remember_inline(self, key, edges):
+        if self.max_entries > 0 and len(edges) <= self.max_edges:
+            while self.inline_entries and (len(self.inline_entries) >= self.max_entries
+                                           or self.inline_edge_count + len(edges) > self.max_edges):
+                self._drop_inline(next(iter(self.inline_entries)))
+            self.inline_entries[key] = edges
+            self.inline_edge_count += len(edges)
+
     def read(self, source):
         blob = _blob_index(source)
         try:
@@ -869,17 +887,30 @@ class ReferenceEdges:
         except (OSError, ValueError):
             self._drop(source)
             raise
-        prior = self.entries.get(source) if blob else None
-        if prior is not None and prior[0] == signature:
-            self.entries.move_to_end(source)
-            self.hits += 1
-            return prior[1]
+        inline_key = None
+        encoded = None
         if blob:
+            prior = self.entries.get(source)
+            if prior is not None and prior[0] == signature:
+                self.entries.move_to_end(source)
+                self.hits += 1
+                return prior[1]
             cached = self._read_disk(source, signature)
             if cached is not None:
                 self.hits += 1
                 self._remember(source, signature, cached)
                 return cached
+        else:
+            # Inline rows are keyed by (identity, byte_length, sha256_digest)
+            # in a separate bounded LRU so payload text is never retained in RAM
+            # and any modified/corrupted inline value always misses and re-validates.
+            encoded = source.indexed.encode('utf-8')
+            inline_key = (source.identity, len(encoded), hashlib.sha256(encoded).digest())
+            prior_inline = self.inline_entries.get(inline_key)
+            if prior_inline is not None:
+                self.inline_entries.move_to_end(inline_key)
+                self.hits += 1
+                return prior_inline
         self._drop(source)
         self.misses += 1
         edges = tuple(set(detached_references(source)))
@@ -889,10 +920,12 @@ class ReferenceEdges:
         # reject here too so an arbitrary string cannot expand metadata storage.
         if any(not re.fullmatch('[a-f0-9]{64}', edge) for edge in edges):
             raise ValueError('Invalid retained resource reference.')
-        self.bytes_read += signature[2] if blob else len(source.indexed.encode())
+        self.bytes_read += signature[2] if blob else len(encoded)
         if blob:
             self._remember(source, signature, edges)
             self._stage_disk(source, signature, edges)
+        else:
+            self._remember_inline(inline_key, edges)
         return edges
 
 

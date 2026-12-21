@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import os
 import sqlite3
 import time
 
@@ -20,11 +21,40 @@ RESULT_CANDIDATE = """json_extract(value,'$.status') IN ('completed','failed')
 BACKGROUND_PRUNE_LIMIT = 4096
 BACKGROUND_UNLINK_LIMIT = 128
 BACKGROUND_EDGE_BATCH = 64
+BACKGROUND_SWEEP_INTERVAL = 60
+BACKGROUND_IDLE_MAX_INTERVAL = 600
 # These bound actual additional work, not the number of snapshots seen. Normal
 # chat progress can replace several small roots during one large initial mark.
 BACKGROUND_CATCHUP_RESOURCES = 4096
 BACKGROUND_CATCHUP_SECONDS = 5
 BACKGROUND_DRAIN_SECONDS = 5
+
+
+def _db_witness(db):
+    # Combine external-commit data_version, main.schema_version (catches
+    # same-connection DDL such as DROP/RENAME of durable root tables), and
+    # same-connection DML total_changes.
+    return (
+        db.execute('PRAGMA data_version').fetchone()[0],
+        db.execute('PRAGMA main.schema_version').fetchone()[0],
+        db.total_changes,
+    )
+
+
+def _resources_sig(db):
+    row = db.execute('SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM state_resources').fetchone()
+    return (row[0], row[1]) if row is not None else (0, 0)
+
+
+def _artifacts_dir_stamp(db):
+    directory = root(db)
+    try:
+        st = os.stat(directory)
+    except FileNotFoundError:
+        return ('missing', str(directory))
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns)
 
 
 def index_operations(db):
@@ -155,6 +185,55 @@ def upgrade(service):
         db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
 
 
+def _reset_idle_gc_state(service):
+    service._gc_clean_streak = 0
+    service._gc_clean_witness = None
+    service._gc_clean_resources = None
+    service._gc_clean_scan_stamp = None
+
+
+def _should_skip_idle_sweep(service, now):
+    last = getattr(service, '_last_storage_sweep', None)
+    if last is None:
+        return False
+    # Explicit test/caller resets (e.g. _last_storage_sweep = 0 or -1e30)
+    # always bypass idle backoff and run immediately.
+    if last <= 0:
+        _reset_idle_gc_state(service)
+        return now - last < BACKGROUND_SWEEP_INTERVAL
+    if now - last < BACKGROUND_SWEEP_INTERVAL:
+        return True
+    try:
+        db = service.db
+        if db.in_transaction:
+            return False
+        dir_stamp = _artifacts_dir_stamp(db)
+        if dir_stamp is None:
+            return False
+        res_sig = _resources_sig(db)
+        witness = _db_witness(db)
+    except (AttributeError, OSError, sqlite3.Error):
+        return False
+    clean_resources = getattr(service, '_gc_clean_resources', None)
+    if clean_resources is not None and (res_sig, dir_stamp) != clean_resources:
+        _reset_idle_gc_state(service)
+        return False
+    # If neither SQLite nor artifacts/ changed since the last clean completed
+    # sweep, no new unreferenced resource or orphan file can exist.
+    clean_witness = getattr(service, '_gc_clean_witness', None)
+    if clean_witness is not None and (witness, dir_stamp) == clean_witness:
+        from .performance_diagnostics import count
+        count(service, 'storage.gc.sweepsSkipped')
+        return True
+    streak = getattr(service, '_gc_clean_streak', 0)
+    interval = min(BACKGROUND_IDLE_MAX_INTERVAL, BACKGROUND_SWEEP_INTERVAL * (1 << streak))
+    if now - last < interval:
+        from .performance_diagnostics import count
+        count(service, 'storage.gc.sweepsSkipped')
+        return True
+    return False
+
+
 def maintenance(service):
     """Admit at most one owned sweep after committing the state snapshot.
 
@@ -167,7 +246,7 @@ def maintenance(service):
     task = getattr(service, '_storage_maintenance_task', None)
     if task is not None and not task.done():
         return
-    if now - getattr(service, '_last_storage_sweep', now - 61) < 60:
+    if _should_skip_idle_sweep(service, now):
         return
     service._last_storage_sweep = now
     try:
@@ -284,21 +363,49 @@ async def _maintenance_async(service):
     complete = False
     scan_complete = False
     removed = {}
+    clean_post_witness = None
+    clean_post_resources = None
+    scan_skipped_stamp = None
     started = time.monotonic()
     outcome = 'interrupted'
     stage = 'root-capture-unavailable'
 
     def live_roots():
-        state = _roots(service)
-        rows = state if isinstance(state, list) else [state]
-        if any(isinstance(row, dict) and row.get('_viewRecoveryPending') for row in rows):
+        from .client_views import ClientRecord
+        state = service._state
+        if isinstance(state, dict) and state.get('_viewRecoveryPending'):
+            return None
+        clients = getattr(service, 'clients', None)
+        records = list(clients.records.values()) if clients is not None else []
+        if any(isinstance(row, dict) and dict.get(row, '_viewRecoveryPending') for row in records):
             return None
         # Mutable objects stay on the event-loop owner. This walks references
-        # without decoding JSON or hydrating ColdRecords. A short time/field
-        # admission limit here made otherwise valid large installations defer
-        # forever; the canonical cycle/traversal guard still fails closed.
+        # without decoding JSON or hydrating ColdRecords. Untouched ClientRecords
+        # loaded from SQLite are disjoint trees whose references are cached once
+        # and invalidated immediately on any write or mutable-container escape.
         with measure(service, 'storage.gc.roots.live', synchronous=True):
-            return set(references(state))
+            live_list = [state]
+            cached_records = []
+            for record in records:
+                if isinstance(record, ClientRecord) and not record._mutated:
+                    cached_records.append(record)
+                else:
+                    live_list.append(record)
+            counts = [0]
+            walk_target = live_list if clients is not None else state
+            found = set(references(walk_target, container_count=counts))
+            total_containers = counts[0]
+            for record in cached_records:
+                entry = record._cached_refs
+                if entry is None:
+                    rec_counts = [0]
+                    entry = (frozenset(references(record, container_count=rec_counts)), rec_counts[0])
+                    record._cached_refs = entry
+                total_containers += entry[1]
+                if total_containers > 1_000_000:
+                    raise ValueError('Resource reference graph exceeds the traversal limit.')
+                found.update(entry[0])
+            return found
 
     def durable_roots(snapshot):
         with measure(service, 'storage.gc.roots.durable', synchronous=True):
@@ -312,14 +419,26 @@ async def _maintenance_async(service):
         return service.closed or getattr(service, 'backup_in_progress', False)
 
     def db_witness():
-        # Combine external-commit data_version, main.schema_version (catches
-        # same-connection DDL such as DROP/RENAME of durable root tables), and
-        # same-connection DML total_changes.
-        return (
-            service.db.execute('PRAGMA data_version').fetchone()[0],
-            service.db.execute('PRAGMA main.schema_version').fetchone()[0],
-            service.db.total_changes,
-        )
+        return _db_witness(service.db)
+
+    def capture_clean_post():
+        nonlocal clean_post_witness, clean_post_resources
+        if (outcome == 'completed' and complete and scan_complete
+                and not any(removed.values()) and not getattr(service, '_resource_prune_after', '')
+                and not service.db.in_transaction):
+            try:
+                dir_stamp = _artifacts_dir_stamp(service.db)
+                if dir_stamp is not None:
+                    res_sig = _resources_sig(service.db)
+                    # If this pass reused the prior unindexed scan stamp, only
+                    # preserve cleanliness when artifacts/ and state_resources
+                    # still match that exact stamp at completion.
+                    if scan_skipped_stamp is not None and (dir_stamp, res_sig) != scan_skipped_stamp:
+                        return
+                    clean_post_witness = (_db_witness(service.db), dir_stamp)
+                    clean_post_resources = (res_sig, dir_stamp)
+            except (AttributeError, OSError, sqlite3.Error):
+                pass
 
     async def finish(current, pre_witness=None, walk_witness=None):
         # Caller retains app.lock from the current live-root capture, with no
@@ -384,6 +503,15 @@ async def _maintenance_async(service):
         async with service.lock:
             if unavailable():
                 return
+            clean_scan = getattr(service, '_gc_clean_scan_stamp', None)
+            if (clean_scan is not None and getattr(service, '_resource_scan', None) is None
+                    and not service.db.in_transaction):
+                try:
+                    if (_artifacts_dir_stamp(service.db), _resources_sig(service.db)) == clean_scan:
+                        scan_complete = True
+                        scan_skipped_stamp = clean_scan
+                except (AttributeError, OSError, sqlite3.Error):
+                    pass
             with measure(service, 'storage.gc.roots', synchronous=True):
                 initial = live_roots()
                 snapshot_witness = db_witness() if not service.db.in_transaction else None
@@ -435,25 +563,49 @@ async def _maintenance_async(service):
                     return
                 if drain_deadline is not None and time.monotonic() >= drain_deadline:
                     return
-                current = live_roots()
-                cur_db_witness = db_witness() if not service.db.in_transaction else None
-                if snapshot_witness is not None and cur_db_witness == snapshot_witness:
-                    final_snapshot = snapshot
-                else:
-                    final_snapshot = resource_roots.capture(service.db)
-                if (current is not None and final_snapshot == snapshot
-                        and (current | saved) <= sources.keys()):
-                    # Nothing can mutate live roots before finish takes its
-                    # writer boundary. Rewalking the same graph adds no proof.
-                    await finish(current, pre_witness=cur_db_witness, walk_witness=walk_start_witness)
-                    if not valid or (complete and scan_complete) or time.monotonic() >= drain_deadline:
-                        return
-                    # finish's file worker settled before releasing app/writer
-                    # exclusion. A new page must capture roots again after yield.
-                    walk_start_witness = None
-                    continue_drain = True
-                else:
-                    continue_drain = False
+                # After page 1 validates and completes the unindexed scan, a
+                # subsequent keyset page whose candidates are all already in
+                # `sources` cannot prune any row. Advance the cursor directly
+                # without re-walking live_roots() or opening a writer transaction.
+                continue_drain = None
+                if (outcome == 'completed' and scan_complete and not complete
+                        and not service.db.in_transaction):
+                    next_candidates = [
+                        row[0] for row in service.db.execute(
+                            'SELECT id FROM state_resources WHERE id>? ORDER BY id LIMIT ?',
+                            (after, BACKGROUND_PRUNE_LIMIT),
+                        )
+                    ]
+                    if all(cid in sources for cid in next_candidates):
+                        after = next_candidates[-1] if next_candidates else ''
+                        complete = len(next_candidates) < BACKGROUND_PRUNE_LIMIT
+                        service._resource_prune_after = '' if complete else after
+                        if complete:
+                            capture_clean_post()
+                            return
+                        walk_start_witness = None
+                        continue_drain = True
+                if continue_drain is None:
+                    current = live_roots()
+                    cur_db_witness = db_witness() if not service.db.in_transaction else None
+                    if snapshot_witness is not None and cur_db_witness == snapshot_witness:
+                        final_snapshot = snapshot
+                    else:
+                        final_snapshot = resource_roots.capture(service.db)
+                    if (current is not None and final_snapshot == snapshot
+                            and (current | saved) <= sources.keys()):
+                        # Nothing can mutate live roots before finish takes its
+                        # writer boundary. Rewalking the same graph adds no proof.
+                        await finish(current, pre_witness=cur_db_witness, walk_witness=walk_start_witness)
+                        if not valid or (complete and scan_complete) or time.monotonic() >= drain_deadline:
+                            capture_clean_post()
+                            return
+                        # finish's file worker settled before releasing app/writer
+                        # exclusion. A new page must capture roots again after yield.
+                        walk_start_witness = None
+                        continue_drain = True
+                    else:
+                        continue_drain = False
             if continue_drain:
                 await asyncio.sleep(0)
                 continue
@@ -502,6 +654,15 @@ async def _maintenance_async(service):
             count(service, 'storage.gc.passesCompleted')
             for key in ('indexedPruned', 'indexedFilesRemoved', 'indexedBytesRemoved', 'unindexedFilesRemoved'):
                 count(service, 'storage.gc.' + key, removed.get(key, 0))
+            if clean_post_witness is not None and clean_post_resources is not None:
+                service._gc_clean_witness = clean_post_witness
+                service._gc_clean_resources = clean_post_resources
+                service._gc_clean_scan_stamp = (clean_post_resources[1], clean_post_resources[0])
+                service._gc_clean_streak = min(getattr(service, '_gc_clean_streak', 0) + 1, 4)
+            else:
+                _reset_idle_gc_state(service)
+        else:
+            _reset_idle_gc_state(service)
         count(service, 'storage.gc.rootCatchups', catchups)
         diagnostics = getattr(service, 'performance_diagnostics', None)
         if diagnostics is not None:
