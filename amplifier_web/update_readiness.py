@@ -857,57 +857,77 @@ async def wait_for_readiness(manager, token, *, timeout=60, interval=.25):
                     for url in urls:
                         if asyncio.get_running_loop().time() >= deadline:
                             raise TimeoutError
+                        status_code = None
+                        value = None
                         try:
                             async with client.get(url, ssl=pin, allow_redirects=False, headers={
                                     'Authorization': 'Bearer ' + token, 'Host': f'localhost:{manager.service.port}'}) as response:
-                                value = await response.json() if response.status == 200 else None
-                                if asyncio.get_running_loop().time() >= deadline:
-                                    raise TimeoutError
-                                if response.status == 200:
-                                    if sys.platform == 'win32':
-                                        from .windows_app_recovery import confirm
-                                        if await confirm(manager, value):
-                                            return
-                                    elif await confirm_rollback(manager, value, expected=target, command_id=command_id):
-                                        return
-                                    rejection = {}
+                                status_code = response.status
+                                if status_code == 200:
                                     try:
-                                        confirmed = await confirm_readiness(
-                                            manager, value, expected=target, command_id=command_id,
-                                            successor=successor, rejection=rejection)
-                                    except TypeError:
-                                        confirmed = await confirm_readiness(
-                                            manager, value, expected=target, command_id=command_id,
-                                            successor=successor)
-                                    if confirmed:
-                                        return
-                                    last_probe = {
-                                        'ok': False,
-                                        'stage': 'restart-readiness',
-                                        'httpStatus': 200,
-                                        'reason': rejection.get('reason') or 'readiness-rejected',
-                                    }
-                                else:
-                                    last_probe = {
-                                        'ok': False,
-                                        'stage': 'restart-readiness',
-                                        'httpStatus': response.status,
-                                        'reason': 'probe-http-status',
-                                    }
-                        except ValueError as error:
-                            last_probe = {
-                                'ok': False,
-                                'stage': 'restart-readiness',
-                                'reason': 'probe-invalid-payload',
-                                'errorType': type(error).__name__,
-                            }
+                                        value = await response.json()
+                                    except (aiohttp.ContentTypeError, ValueError) as error:
+                                        from .update_diagnostics import exception_facts
+                                        last_probe = {
+                                            'ok': False,
+                                            'stage': 'restart-readiness',
+                                            'httpStatus': status_code,
+                                            'reason': 'probe-invalid-payload',
+                                            'errorType': exception_facts(error)['errorType'],
+                                        }
+                                        continue
                         except (aiohttp.ClientError, OSError, TimeoutError) as error:
+                            if isinstance(error, TimeoutError) and asyncio.get_running_loop().time() >= deadline and last_probe is not None:
+                                raise TimeoutError from None
                             from .update_diagnostics import exception_facts
                             facts = exception_facts(error)
                             last_probe = {
                                 'ok': False,
                                 'stage': 'restart-readiness',
                                 'reason': 'probe-connection-failed',
+                                'errorType': facts['errorType'],
+                            }
+                            if 'osError' in facts:
+                                last_probe['osError'] = facts['osError']
+                            continue
+                        if status_code != 200:
+                            last_probe = {
+                                'ok': False,
+                                'stage': 'restart-readiness',
+                                'httpStatus': status_code,
+                                'reason': 'probe-http-status',
+                            }
+                            if asyncio.get_running_loop().time() >= deadline:
+                                raise TimeoutError
+                            continue
+                        if asyncio.get_running_loop().time() >= deadline:
+                            raise TimeoutError
+                        try:
+                            if sys.platform == 'win32':
+                                from .windows_app_recovery import confirm
+                                if await confirm(manager, value):
+                                    return
+                            elif await confirm_rollback(manager, value, expected=target, command_id=command_id):
+                                return
+                            rejection = {}
+                            if await confirm_readiness(
+                                    manager, value, expected=target, command_id=command_id,
+                                    successor=successor, rejection=rejection):
+                                return
+                            last_probe = {
+                                'ok': False,
+                                'stage': 'restart-readiness',
+                                'httpStatus': 200,
+                                'reason': rejection.get('reason') or 'readiness-rejected',
+                            }
+                        except (OSError, ValueError) as error:
+                            from .update_diagnostics import exception_facts
+                            facts = exception_facts(error)
+                            last_probe = {
+                                'ok': False,
+                                'stage': 'restart-readiness',
+                                'httpStatus': 200,
+                                'reason': 'readiness-rejected',
                                 'errorType': facts['errorType'],
                             }
                             if 'osError' in facts:

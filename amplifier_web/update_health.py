@@ -692,13 +692,19 @@ def current(state, evidence=None, *, explicit_retry=False, connection=None, retr
         return result('unverified', 'Installation needs verification',
                       'The application replacement outcome is not confirmed. Work remains protected; inspect the update diagnostics before another installation.', action='diagnostics')
     if state.get('pendingRestart'):
+        pending_restart = state['pendingRestart']
+        attempt_id = pending_restart.get('attemptId') if isinstance(pending_restart, dict) else None
+        events = diagnostics.get('events') if isinstance(diagnostics, dict) else None
         latest_readiness = next(
-            (row for row in reversed(state.get('diagnostics', {}).get('events', []))
-             if row.get('phase') == 'restart-readiness'),
+            (row for row in reversed(events if isinstance(events, list) else [])
+             if isinstance(row, dict)
+             and row.get('phase') == 'restart-readiness'
+             and attempt_id
+             and row.get('attemptId') == attempt_id),
             None,
         )
         failed = (phase in {'error', 'interrupted'}
-                  or state['pendingRestart'].get('requestStatus') == 'rejected'
+                  or (isinstance(pending_restart, dict) and pending_restart.get('requestStatus') == 'rejected')
                   or bool(state.get('error'))
                   or (isinstance(latest_readiness, dict)
                       and latest_readiness.get('status') in {'failed', 'interrupted'}))

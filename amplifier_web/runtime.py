@@ -682,11 +682,16 @@ class RuntimeManager:
         """Choose executable bytes, independently of custom content readiness.
 
         A composed release never silently downgrades a provider because a custom
-        behavior is enabled. Content is qualified separately before spawn; an
-        uncaptured executable choice refuses this start. Existing/suspended
-        workers keep their original binding.
-        Payload verification is once per selected immutable
-        bundle per manager, rather than a full installation scan for each chat.
+        behavior is enabled. For non-composed packaged runtimes, valid custom
+        bundle registrations and profile references are admitted through
+        ``configuration_references(..., allow_custom_bundles=True)`` so non-executable
+        bundle content can fall through to Foundation resolution while all
+        configured executable module sources must still be captured in the
+        packaged release; any uncaptured executable package referenced at load
+        time is denied inside the worker with ``SourceResolutionDenied``.
+        Existing/suspended workers keep their original binding. Payload
+        verification is once per selected immutable bundle per manager, rather
+        than a full installation scan for each chat.
         """
         if self.command:
             return None
