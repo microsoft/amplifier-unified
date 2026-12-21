@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
 from contextvars import ContextVar
 import hashlib
 import json
@@ -7577,6 +7577,19 @@ class AppService:
         await self.shell.resources.close()
         self.collaboration.close()
         await self.test_queue.close()
+        if getattr(self, 'computers', None) is not None:
+            close_guest = getattr(self.computers, 'close_guest_bridges', None)
+            if callable(close_guest):
+                with suppress(Exception):
+                    close_guest()
+        from .sandbox_guest_reach import prune_verification_exports
+        for export_base in (
+            (Path(self.outputs_dir) / 'verification-exports') if getattr(self, 'outputs_dir', None) else None,
+            (Path(self.data_dir) / 'artifacts' / 'verification-exports') if getattr(self, 'data_dir', None) else None,
+        ):
+            if export_base is not None:
+                with suppress(Exception):
+                    prune_verification_exports(export_base)
         from .test_environment_setup import close as close_test_setup
         await close_test_setup(self)
         await self.performance_diagnostics.close()

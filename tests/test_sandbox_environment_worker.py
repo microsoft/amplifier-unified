@@ -455,3 +455,52 @@ def test_windows_setup_only_checks_native_capability(tmp_path, monkeypatch, acti
     monkeypatch.setattr(sandbox_native_desktop, 'execute', lambda payload, library: calls.append(payload) or {'ok': True})
     assert worker.execute_call({**request, 'action': action}, lib) == {'ok': True}
     assert calls[0]['action'] == 'setup-check' and not lib.calls
+
+
+def test_start_read_reconcile_project_reach_channel_and_accelerator_and_preserve_across_lifecycle():
+    lib = Library()
+    lib.baselines = lambda **kwargs: [
+        {'id': 'other', 'revision': 1, 'spec': {'reach_channel': False, 'accelerator': 'tcg'}},
+        {'id': 'ubuntu', 'revision': 2, 'spec': {'reach_channel': True, 'accelerator': 'hvf'}},
+    ]
+
+    started = worker.execute_call(payload('start'), lib)
+    assert started['sandbox']['reachChannel'] is True
+    assert started['sandbox']['accelerator'] == 'hvf'
+
+    # Subsequent execute/stop/remove preserve reachChannel and accelerator from prior binding.
+    exec_req = {**payload('execute'), 'sandboxBinding': started['sandbox'], 'argv': ['/bin/echo', 'ok']}
+    executed = worker.execute_call(exec_req, lib)
+    assert executed['sandbox']['reachChannel'] is True
+    assert executed['sandbox']['accelerator'] == 'hvf'
+
+    # Read and reconcile re-project directly from baseline metadata (including recovery without prior binding).
+    reconciled_no_prior = worker.execute_call(payload('reconcile'), lib)
+    assert reconciled_no_prior['sandbox']['reachChannel'] is True
+    assert reconciled_no_prior['sandbox']['accelerator'] == 'hvf'
+
+    read_res = worker.execute_call({**payload('read'), 'sandboxBinding': started['sandbox']}, lib)
+    assert read_res['sandbox']['reachChannel'] is True
+    assert read_res['sandbox']['accelerator'] == 'hvf'
+
+    stopped = worker.execute_call({**payload('stop'), 'sandboxBinding': started['sandbox']}, lib)
+    assert stopped['sandbox']['reachChannel'] is True
+    assert stopped['sandbox']['accelerator'] == 'hvf'
+
+
+def test_missing_or_failing_baselines_defaults_reach_channel_false_and_accelerator_none():
+    lib = Library()
+    default_start = worker.execute_call(payload('start'), lib)
+    assert default_start['sandbox']['reachChannel'] is False
+    assert default_start['sandbox']['accelerator'] is None
+
+    lib.baselines = lambda **kwargs: (_ for _ in ()).throw(RuntimeError('baselines unavailable'))
+    failing_start = worker.execute_call(payload('start'), lib)
+    assert failing_start['ok'] is True
+    assert failing_start['sandbox']['reachChannel'] is False
+    assert failing_start['sandbox']['accelerator'] is None
+
+    lib.baselines = lambda **kwargs: [{'id': 'ubuntu', 'revision': 2, 'spec': {}}]
+    empty_spec = worker.execute_call(payload('start'), lib)
+    assert empty_spec['sandbox']['reachChannel'] is False
+    assert empty_spec['sandbox']['accelerator'] is None

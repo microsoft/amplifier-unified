@@ -660,3 +660,400 @@ def test_setup_worker_keeps_original_engine_selection_and_bounded_source_identit
         'action': 'setup-recover', 'stateRoot': '/original/state',
         'sourceOperationId': 'amplifier-setup-' + 'a' * 32, 'stateIdentity': identity,
         'sandboxPackage': worker.included_contract()}}
+
+
+async def test_reach_enabled_sandbox_auto_attaches_on_start_reconciles_idempotently_and_detaches_before_stop(
+    app, backend, monkeypatch, tmp_path
+):
+    from amplifier_web import execution_placement as placement
+    from amplifier_web import sandbox_guest_reach as sgr
+    from test_sandbox_guest_reach import _UnixReachServer
+
+    backend.config['sandbox']['retention'] = 'destroy'
+    backend.config['sandbox']['network'] = 'none'
+    backend.lib.value['retention'] = 'destroy'
+    backend.lib.value['network'] = 'none'
+    backend.lib.baselines = lambda **kwargs: [
+        {'id': 'ubuntu', 'revision': 2, 'spec': {'reach_channel': True, 'accelerator': 'hvf'}},
+    ]
+
+    server = _UnixReachServer()
+    try:
+        attach_calls = []
+        detach_events = []
+
+        def fake_attach(app_arg, row_arg, config_arg, binding_arg, *, env_id, device_id):
+            attach_calls.append((env_id, device_id, binding_arg['id'], binding_arg['generation']))
+            bridge = sgr.GuestReachBridge(
+                device_id=device_id,
+                socket_path=server.socket_path,
+                token=server.token,
+                target_port=server.target_port,
+                instance_id=str(binding_arg['id']),
+                owner=str(binding_arg.get('owner') or ''),
+                state_root=config_arg['sandbox']['stateRoot'],
+                generation=binding_arg.get('generation'),
+                disposable=(binding_arg.get('retention') == 'destroy'),
+                network_policy=str(binding_arg.get('network') or 'none'),
+                vm_isolated=sgr.derive_vm_isolated(accelerator=binding_arg.get('accelerator')),
+                session_id=row_arg.get('sessionId'),
+                name=str(row_arg.get('sandboxName') or "Amplifier's own computer"),
+            )
+            readiness = bridge.probe_readiness_sync()
+            app_arg.computers.register_guest_bridge(bridge)
+            fake_reach = SimpleNamespace(
+                local_socket=server.socket_path,
+                close=lambda: detach_events.append(('bridge_close', env_id)),
+            )
+            return sgr.GuestReachAttachment(
+                computers=app_arg.computers,
+                bridge=bridge,
+                reach_bridge=fake_reach,
+                health={'status': 'ok'},
+                readiness=readiness,
+            )
+
+        monkeypatch.setattr(sandbox, '_attach_guest_reach', fake_attach)
+
+        original_invoke = owner.invoke
+        order_log = []
+
+        def tracked_invoke(config_arg, home_arg, row_arg, action_arg, args_arg, **kwargs):
+            if action_arg in ('stop', 'remove'):
+                # Detach MUST have happened before stop/remove invoke runs.
+                order_log.append((
+                    'invoke:' + action_arg,
+                    app.computers.environment_guest_attachment(row_arg['id']) is None,
+                    len(detach_events),
+                ))
+            return original_invoke(config_arg, home_arg, row_arg, action_arg, args_arg, **kwargs)
+
+        monkeypatch.setattr(owner, 'invoke', tracked_invoke)
+
+        started = await start(app, request='reach-auto-start')
+        row = started['resource']
+        env_id = row['id']
+        sid = scope(app)['sessionId']
+
+        assert len(attach_calls) == 1
+        assert attach_calls[0][:2] == (env_id, f'sandbox-vm-{env_id}')
+        attachment = app.computers.environment_guest_attachment(env_id)
+        assert attachment is not None
+        assert attachment.bridge.vm_isolated is True
+        assert attachment.bridge.disposable is True
+        assert attachment.bridge.network_policy == 'none'
+        assert attachment.bridge.session_id == sid
+        assert app.computers.project(sid)['devices'] == []
+
+        surfaces = placement.resolve_local_surfaces(app, session_id=sid)
+        sb_surface = surfaces['surfaces']['sandbox_vm']
+        assert sb_surface['status'] == 'ready'
+        assert sb_surface['browserReady'] is True
+        assert sb_surface['vmIsolated'] is True
+        assert sb_surface['disposable'] is True
+        assert sb_surface['networkPolicy'] == 'none'
+        assert sb_surface['deviceId'] == f'sandbox-vm-{env_id}'
+        assert placement.resolve_local_surfaces(app, session_id='other-session')['surfaces']['sandbox_vm']['status'] != 'ready'
+
+        # Reconcile on an already-attached live VM is idempotent (no churn).
+        reconciled = await act(app, row, 'reconcile', 'reach-auto-reconcile')
+        assert len(attach_calls) == 1
+        assert app.computers.environment_guest_attachment(env_id) is attachment
+
+        # Stop detaches BEFORE owner.invoke('stop') and clears the surface.
+        stopped = await act(app, reconciled['resource'], 'stop', 'reach-auto-stop')
+        assert order_log == [('invoke:stop', True, 1)]
+        assert app.computers.environment_guest_attachment(env_id) is None
+        assert app.computers.guest_bridge(f'sandbox-vm-{env_id}') is None
+        assert placement.resolve_local_surfaces(app, session_id=sid)['surfaces']['sandbox_vm']['status'] != 'ready'
+
+        removed = await act(app, stopped['resource'], 'remove', 'reach-auto-remove')
+        assert removed['resource']['status'] == 'removed'
+        assert app.computers.environment_guest_attachment(env_id) is None
+    finally:
+        server.close()
+
+
+async def test_non_reach_sandbox_never_attempts_guest_reach_attach(app, backend, monkeypatch):
+    backend.lib.baselines = lambda **kwargs: [
+        {'id': 'ubuntu', 'revision': 2, 'spec': {'reach_channel': False, 'accelerator': 'hvf'}},
+    ]
+    called = []
+    monkeypatch.setattr(sandbox, '_attach_guest_reach', lambda *args, **kwargs: called.append(args))
+
+    started = await start(app, request='non-reach-start')
+    env_id = started['resource']['id']
+    assert started['request']['state'] == 'completed'
+    assert called == []
+    assert app.computers.environment_guest_attachment(env_id) is None
+
+
+async def test_observe_detaches_non_running_and_stop_error_still_detaches(app, backend, monkeypatch):
+    from amplifier_web import sandbox_guest_reach as sgr
+    from test_sandbox_guest_reach import _UnixReachServer
+
+    backend.lib.baselines = lambda **kwargs: [
+        {'id': 'ubuntu', 'revision': 2, 'spec': {'reach_channel': True, 'accelerator': 'hvf'}},
+    ]
+    server = _UnixReachServer()
+    try:
+        closed_count = []
+
+        def fake_attach(app_arg, row_arg, config_arg, binding_arg, *, env_id, device_id):
+            bridge = sgr.GuestReachBridge(
+                device_id=device_id,
+                socket_path=server.socket_path,
+                token=server.token,
+                target_port=server.target_port,
+                instance_id=str(binding_arg['id']),
+                owner=str(binding_arg.get('owner') or ''),
+                state_root=config_arg['sandbox']['stateRoot'],
+                generation=binding_arg.get('generation'),
+                vm_isolated=True,
+                session_id=row_arg.get('sessionId'),
+            )
+            bridge.probe_readiness_sync()
+            app_arg.computers.register_guest_bridge(bridge)
+            return sgr.GuestReachAttachment(
+                computers=app_arg.computers,
+                bridge=bridge,
+                reach_bridge=SimpleNamespace(close=lambda: closed_count.append(env_id)),
+                health={'status': 'ok'},
+            )
+
+        monkeypatch.setattr(sandbox, '_attach_guest_reach', fake_attach)
+
+        started = await start(app, request='obs-detach-start')
+        row = started['resource']
+        env_id = row['id']
+        assert app.computers.environment_guest_attachment(env_id) is not None
+
+        # Wrong-revision stop is refused before admission and must NOT detach the running VM.
+        with pytest.raises(AppError, match='changed'):
+            await app.dispatch('workspace.environments.stop', {
+                **scope(app), 'id': env_id, 'expectedRevision': row['revision'] + 99, 'requestId': 'bad-rev-stop',
+            })
+        assert app.computers.environment_guest_attachment(env_id) is not None
+
+        # Passive observe seeing a stopped guest auto-detaches stale bridge without re-attaching.
+        backend.lib.value['state'] = 'stopped'
+        raw_row = owner.get(app.data_dir, scope(app)['sessionId'], env_id)
+        observed = sandbox.observe(app, raw_row, backend.config)
+        assert observed['observation']['environmentState'] == 'stopped'
+        assert app.computers.environment_guest_attachment(env_id) is None
+        assert len(closed_count) == 1
+
+        # Reconcile when running again re-attaches cleanly.
+        backend.lib.value['state'] = 'running'
+        reconciled = await act(app, row, 'reconcile', 'obs-reattach')
+        assert app.computers.environment_guest_attachment(env_id) is not None
+
+        # Stop error (outcome_unknown) STILL detaches cleanly.
+        original_invoke = owner.invoke
+
+        def failing_stop(config_arg, home_arg, row_arg, action_arg, args_arg, **kwargs):
+            if action_arg == 'stop':
+                raise RuntimeError('lost stop transport')
+            return original_invoke(config_arg, home_arg, row_arg, action_arg, args_arg, **kwargs)
+
+        monkeypatch.setattr(owner, 'invoke', failing_stop)
+        failed_stop = await act(app, reconciled['resource'], 'stop', 'obs-failing-stop')
+        assert failed_stop['request']['state'] == 'outcome_unknown'
+        assert app.computers.environment_guest_attachment(env_id) is None
+        assert len(closed_count) == 2
+    finally:
+        server.close()
+
+
+async def test_auto_attach_failure_is_non_fatal_and_cleans_partial_attachment(app, backend, monkeypatch):
+    backend.lib.baselines = lambda **kwargs: [
+        {'id': 'ubuntu', 'revision': 2, 'spec': {'reach_channel': True, 'accelerator': 'hvf'}},
+    ]
+    monkeypatch.setattr(
+        sandbox,
+        '_attach_guest_reach',
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError('guest reach helper timed out')),
+    )
+
+    started = await start(app, request='nonfatal-attach-start')
+    env_id = started['resource']['id']
+    assert started['request']['state'] == 'completed'
+    assert started['resource']['status'] == 'running'
+    assert app.computers.environment_guest_attachment(env_id) is None
+    assert app.computers.guest_bridges() == ()
+
+
+async def test_refused_remove_preserves_attachment_and_stale_reconcile_detaches(app, backend, monkeypatch):
+    from amplifier_web import sandbox_guest_reach as sgr
+    from test_sandbox_guest_reach import _UnixReachServer
+
+    reach_enabled = {'flag': True}
+    backend.lib.baselines = lambda **kwargs: [
+        {'id': 'ubuntu', 'revision': 2, 'spec': {'reach_channel': reach_enabled['flag'], 'accelerator': 'hvf'}},
+    ]
+    server = _UnixReachServer()
+    try:
+        closed_events = []
+
+        def fake_attach(app_arg, row_arg, config_arg, binding_arg, *, env_id, device_id):
+            bridge = sgr.GuestReachBridge(
+                device_id=device_id,
+                socket_path=server.socket_path,
+                token=server.token,
+                target_port=server.target_port,
+                instance_id=str(binding_arg['id']),
+                owner=str(binding_arg.get('owner') or ''),
+                state_root=config_arg['sandbox']['stateRoot'],
+                generation=binding_arg.get('generation'),
+                vm_isolated=True,
+                session_id=row_arg.get('sessionId'),
+            )
+            bridge.probe_readiness_sync()
+            app_arg.computers.register_guest_bridge(bridge)
+            return sgr.GuestReachAttachment(
+                computers=app_arg.computers,
+                bridge=bridge,
+                reach_bridge=SimpleNamespace(close=lambda: closed_events.append(env_id)),
+                health={'status': 'ok'},
+            )
+
+        monkeypatch.setattr(sandbox, '_attach_guest_reach', fake_attach)
+
+        started = await start(app, request='refused-remove-start')
+        row = started['resource']
+        env_id = row['id']
+        attachment = app.computers.environment_guest_attachment(env_id)
+        assert attachment is not None
+
+        # Refused remove (sandbox_not_stopped) leaves the guest running and MUST preserve the live attachment.
+        refused = await act(app, row, 'remove', 'refused-remove-while-running')
+        assert refused['request']['state'] == 'failed'
+        assert refused['request']['result']['code'] == 'sandbox_not_stopped'
+        assert refused['resource']['status'] == 'running'
+        assert app.computers.environment_guest_attachment(env_id) is attachment
+        assert app.computers.guest_bridge(f'sandbox-vm-{env_id}') is attachment.bridge
+        assert closed_events == []
+
+        # Reconcile where reachChannel becomes False detaches the stale attachment.
+        reach_enabled['flag'] = False
+        reconciled_no_reach = await act(app, refused['resource'], 'reconcile', 'reconcile-reach-disabled')
+        assert reconciled_no_reach['resource']['status'] == 'running'
+        assert reconciled_no_reach['resource']['sandbox']['reachChannel'] is False
+        assert app.computers.environment_guest_attachment(env_id) is None
+        assert app.computers.guest_bridge(f'sandbox-vm-{env_id}') is None
+        assert len(closed_events) == 1
+
+        # Reconcile when reachChannel returns re-attaches cleanly.
+        reach_enabled['flag'] = True
+        reconciled_back = await act(app, reconciled_no_reach['resource'], 'reconcile', 'reconcile-reach-restored')
+        assert app.computers.environment_guest_attachment(env_id) is not None
+
+        # Reconcile where sandboxBinding loses its instance id also detaches the stale attachment.
+        original_invoke = owner.invoke
+
+        def invoke_missing_id(config_arg, home_arg, row_arg, action_arg, args_arg, **kwargs):
+            res = original_invoke(config_arg, home_arg, row_arg, action_arg, args_arg, **kwargs)
+            if action_arg == 'reconcile' and isinstance(res.get('sandbox'), dict):
+                res = {**res, 'sandbox': {**res['sandbox'], 'id': ''}}
+            return res
+
+        monkeypatch.setattr(owner, 'invoke', invoke_missing_id)
+        reconciled_no_id = await act(app, reconciled_back['resource'], 'reconcile', 'reconcile-missing-id')
+        assert reconciled_no_id['resource']['status'] == 'running'
+        assert app.computers.environment_guest_attachment(env_id) is None
+        assert app.computers.guest_bridge(f'sandbox-vm-{env_id}') is None
+        assert len(closed_events) == 2
+    finally:
+        server.close()
+
+
+async def test_try_attach_guest_reach_handles_closing_computers_cleanly(app, backend, monkeypatch):
+    from amplifier_web import sandbox_guest_reach as sgr
+    from test_sandbox_guest_reach import _UnixReachServer
+
+    backend.lib.baselines = lambda **kwargs: [
+        {'id': 'ubuntu', 'revision': 2, 'spec': {'reach_channel': True, 'accelerator': 'hvf'}},
+    ]
+    server = _UnixReachServer()
+    try:
+        closed_events = []
+
+        def fake_attach(app_arg, row_arg, config_arg, binding_arg, *, env_id, device_id):
+            bridge = sgr.GuestReachBridge(
+                device_id=device_id,
+                socket_path=server.socket_path,
+                token=server.token,
+                target_port=server.target_port,
+                instance_id=str(binding_arg['id']),
+                owner=str(binding_arg.get('owner') or ''),
+                state_root=config_arg['sandbox']['stateRoot'],
+                generation=binding_arg.get('generation'),
+                vm_isolated=True,
+                session_id=row_arg.get('sessionId'),
+            )
+            reach_bridge = SimpleNamespace(close=lambda: closed_events.append('reach-closed'))
+            # Simulate close_guest_bridges firing right before attach_environment_guest_reach.
+            app_arg.computers.close_guest_bridges()
+            return sgr.GuestReachAttachment(
+                computers=app_arg.computers,
+                bridge=bridge,
+                reach_bridge=reach_bridge,
+                health={'status': 'ok'},
+            )
+
+        monkeypatch.setattr(sandbox, '_attach_guest_reach', fake_attach)
+        started = await start(app, request='closing-fence-start')
+        env_id = started['resource']['id']
+        assert started['request']['state'] == 'completed'
+        assert closed_events == ['reach-closed']
+        assert app.computers.environment_guest_attachment(env_id) is None
+        assert app.computers.guest_bridges() == ()
+    finally:
+        server.close()
+
+
+def test_build_guest_reach_engine_worker_tmp_fallback(tmp_path, monkeypatch):
+    import tempfile
+    from sandbox_computer.engines import qemu as qemu_mod
+
+    state_root = tmp_path / 'sandbox-state'
+    state_root.mkdir(mode=0o700)
+    host_tmp = tmp_path / 'host-tmp'
+    host_tmp.mkdir(mode=0o700)
+    worker_tmp = tmp_path / 'worker-tmp'
+    worker_tmp.mkdir(mode=0o700)
+
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(host_tmp))
+    monkeypatch.setattr(sandbox, '_WORKER_FALLBACK_TMP', worker_tmp)
+    if hasattr(qemu_mod, '_MACOS_SOCKET_ROOT_LIMIT'):
+        monkeypatch.setattr(qemu_mod, '_MACOS_SOCKET_ROOT_LIMIT', 4096)
+
+    baseline_engine = qemu_mod.QemuEngine(state_root)
+    assert baseline_engine.sockets.parent == host_tmp
+    sock_dir_name = baseline_engine.sockets.name
+    reach_sock_name = baseline_engine.socket('vm-1', 'reach-vm').name
+
+    # 1. Valid private 0700 worker fallback dir containing reach-vm socket is adopted.
+    fallback_dir = worker_tmp / sock_dir_name
+    fallback_dir.mkdir(mode=0o700)
+    (fallback_dir / reach_sock_name).write_bytes(b'')
+    resolved = sandbox._build_guest_reach_engine(state_root, 'vm-1')
+    assert resolved.sockets == fallback_dir
+
+    # 2. Non-private (0755) fallback dir is rejected fail-closed.
+    fallback_dir.chmod(0o755)
+    try:
+        rejected_mode = sandbox._build_guest_reach_engine(state_root, 'vm-1')
+        assert rejected_mode.sockets.parent == host_tmp
+    finally:
+        fallback_dir.chmod(0o700)
+
+    # 3. Symlinked fallback dir is rejected fail-closed.
+    real_target = tmp_path / 'symlink-target'
+    real_target.mkdir(mode=0o700)
+    (real_target / reach_sock_name).write_bytes(b'')
+    (fallback_dir / reach_sock_name).unlink()
+    fallback_dir.rmdir()
+    fallback_dir.symlink_to(real_target, target_is_directory=True)
+    rejected_link = sandbox._build_guest_reach_engine(state_root, 'vm-1')
+    assert rejected_link.sockets.parent == host_tmp

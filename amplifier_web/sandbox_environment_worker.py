@@ -164,7 +164,33 @@ def setup_source(payload, lib):
         'baselineId': value['baseline_id'], 'baselineRevision': value['revision']}}
 
 
-def bind(value, payload, *, advancing=False):
+def _baseline_capabilities(lib, state, baseline_id, baseline_revision):
+    """Best-effort projection of reachChannel and accelerator from the matched baseline spec."""
+    baselines_fn = getattr(lib, 'baselines', None)
+    if not callable(baselines_fn):
+        return None
+    try:
+        items = baselines_fn(state_root=state)
+    except Exception:
+        return None
+    for item in items or ():
+        raw = plain(item)
+        if not isinstance(raw, dict):
+            continue
+        if raw.get('id') == baseline_id and raw.get('revision') == baseline_revision:
+            spec = raw.get('spec') if isinstance(raw.get('spec'), dict) else {}
+            reach_channel = bool(spec.get('reach_channel'))
+            raw_accel = spec.get('accelerator')
+            accelerator = (
+                raw_accel.strip()
+                if isinstance(raw_accel, str) and raw_accel.strip()
+                else None
+            )
+            return reach_channel, accelerator
+    return None
+
+
+def bind(value, payload, *, advancing=False, baseline_capabilities=None):
     selected = payload['sandbox']
     expected = {
         'operation_id': payload['operationId'], 'owner': payload['sandboxOwner'],
@@ -182,6 +208,23 @@ def bind(value, payload, *, advancing=False):
     binding = {key: value.get(key) for key in (
         'id', 'operation_id', 'owner', 'generation', 'baseline_id', 'baseline_revision',
         'retention', 'network', 'profile', 'state', 'pending_action')}
+    if baseline_capabilities is not None:
+        reach_channel, accelerator = baseline_capabilities
+        binding['reachChannel'] = bool(reach_channel)
+        binding['accelerator'] = (
+            accelerator.strip()
+            if isinstance(accelerator, str) and accelerator.strip()
+            else None
+        )
+    else:
+        prior_reach = prior.get('reachChannel') if isinstance(prior, dict) else None
+        prior_accel = prior.get('accelerator') if isinstance(prior, dict) else None
+        binding['reachChannel'] = prior_reach if type(prior_reach) is bool else False
+        binding['accelerator'] = (
+            prior_accel.strip()
+            if isinstance(prior_accel, str) and prior_accel.strip()
+            else None
+        )
     prefix = value.get('connection', {}).get('engine_prefix')
     if prefix is not None:
         if (not isinstance(prefix, str) or not Path(prefix).is_absolute()
@@ -191,8 +234,8 @@ def bind(value, payload, *, advancing=False):
     return binding
 
 
-def result(value, payload, *, advancing=False, inspected=False):
-    binding = bind(value, payload, advancing=advancing)
+def result(value, payload, *, advancing=False, inspected=False, baseline_capabilities=None):
+    binding = bind(value, payload, advancing=advancing, baseline_capabilities=baseline_capabilities)
     if inspected:
         # Only public inspection projects the actual dependency. Raw lifecycle
         # results may omit it even when a stopped guest still needs its tools.
@@ -233,7 +276,8 @@ def execute_call(payload, lib):
             network=selected['network'], profile=selected['profile'], state_root=state))
         binding = bind(value, payload)
         observed = plain(lib.inspect(binding['id'], state_root=state))
-        return result(observed, {**payload, 'sandboxBinding': binding}, inspected=True)
+        caps = _baseline_capabilities(lib, state, binding['baseline_id'], binding['baseline_revision'])
+        return result(observed, {**payload, 'sandboxBinding': binding}, inspected=True, baseline_capabilities=caps)
     if not prior:
         if action != 'reconcile':
             return refusal('sandbox_identity_unconfirmed', 'Inspect the original Sandbox creation before another operation.')
@@ -246,14 +290,16 @@ def execute_call(payload, lib):
         if len(matched) != 1:
             return {'ok': False, 'status': 'unknown', 'code': 'sandbox_identity_unconfirmed',
                     'message': 'The original creation has no unique observed identity. Nothing was recreated or released.'}
-        return result(matched[0], payload, inspected=True)
+        caps = _baseline_capabilities(lib, state, matched[0].get('baseline_id'), matched[0].get('baseline_revision'))
+        return result(matched[0], payload, inspected=True, baseline_capabilities=caps)
     value = plain(lib.inspect(prior['id'], state_root=state))
     try:
         bound = bind(value, payload, advancing=action == 'reconcile')
     except ValueError as exc:
         return refusal('sandbox_identity_changed', str(exc))
     if action in {'read', 'reconcile'}:
-        return result(value, payload, advancing=action == 'reconcile', inspected=True)
+        caps = _baseline_capabilities(lib, state, bound['baseline_id'], bound['baseline_revision'])
+        return result(value, payload, advancing=action == 'reconcile', inspected=True, baseline_capabilities=caps)
     if value.get('pending_action') or value.get('state') in {'creating', 'starting', 'failed', 'unknown'}:
         return refusal('sandbox_operation_unsettled', 'Sandbox has an unresolved operation. Inspect it through its existing recovery controls; no operation was repeated.')
     if action == 'execute':

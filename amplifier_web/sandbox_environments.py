@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import json
+import logging
 from importlib import metadata
 from pathlib import Path
 import re
@@ -17,6 +18,8 @@ import sqlite3
 from contextlib import closing
 
 from filelock import FileLock, Timeout as LockTimeout
+
+logger = logging.getLogger(__name__)
 
 REPOSITORY = 'https://github.com/bkrabach/amplifier-smart-tool-sandbox'
 FIELDS = {'stateRoot', 'baselineId', 'baselineRevision', 'name', 'location', 'retention', 'network', 'profile'}
@@ -341,6 +344,153 @@ def project(home, row, request):
     return owner.save(home, row, **changes)
 
 
+def _guest_reach_device_id(env_id: str) -> str:
+    return f'sandbox-vm-{env_id}'
+
+
+def _guest_reach_summary(attachment) -> dict[str, object]:
+    bridge = attachment.bridge
+    return {
+        'attached': True,
+        'deviceId': bridge.device_id,
+        'browserReady': bridge.browser_ready is True,
+        'vmIsolated': bridge.vm_isolated is True,
+    }
+
+
+def _detach_environment_guest_reach(app, env_id) -> bool:
+    if app is None or not env_id:
+        return False
+    computers = getattr(app, 'computers', None)
+    detach_fn = getattr(computers, 'detach_environment_guest_reach', None)
+    if not callable(detach_fn):
+        return False
+    try:
+        return bool(detach_fn(str(env_id)))
+    except Exception as exc:
+        logger.warning('Failed to detach Sandbox guest Reach for %s: %s', env_id, exc)
+        return False
+
+
+_WORKER_FALLBACK_TMP = Path('/tmp')
+
+
+def _build_guest_reach_engine(state_root: Path, instance_id: str):
+    from sandbox_computer.engines.qemu import QemuEngine
+
+    engine = QemuEngine(state_root)
+    if (
+        os.name == 'posix'
+        and not engine.socket(instance_id, 'reach-vm').exists()
+        and engine.sockets.parent != _WORKER_FALLBACK_TMP
+    ):
+        fallback = _WORKER_FALLBACK_TMP / engine.sockets.name
+        try:
+            info = fallback.lstat()
+            if (
+                not stat.S_ISLNK(info.st_mode)
+                and stat.S_ISDIR(info.st_mode)
+                and info.st_uid == os.getuid()
+                and not (info.st_mode & 0o077)
+                and (fallback / engine.socket(instance_id, 'reach-vm').name).exists()
+            ):
+                engine.sockets = fallback
+        except OSError:
+            pass
+    return engine
+
+
+def _attach_guest_reach(app, row, config, binding, *, env_id: str, device_id: str):
+    from .sandbox_guest_reach import attach_sandbox_guest_reach
+
+    state_root = Path(config['sandbox']['stateRoot'])
+    instance_id = str(binding['id'])
+    engine = _build_guest_reach_engine(state_root, instance_id)
+    return attach_sandbox_guest_reach(
+        app.computers,
+        engine=engine,
+        instance_id=instance_id,
+        owner=str(binding.get('owner') or row.get('sandboxOwner') or ''),
+        state_root=state_root,
+        generation=binding.get('generation'),
+        disposable=(binding.get('retention') == 'destroy'),
+        network_policy=str(binding.get('network') or 'none'),
+        accelerator=binding.get('accelerator'),
+        session_id=row.get('sessionId'),
+        name=str(row.get('sandboxName') or "Amplifier's own computer"),
+        device_id=device_id,
+    )
+
+
+def _existing_guest_reach_matches(existing, instance_id: str, generation) -> bool:
+    bridge = getattr(existing, 'bridge', None)
+    socket_ready_fn = getattr(bridge, 'socket_ready', None)
+    return (
+        bridge is not None
+        and getattr(bridge, 'instance_id', None) == instance_id
+        and getattr(bridge, 'generation', None) == generation
+        and callable(socket_ready_fn)
+        and socket_ready_fn() is True
+    )
+
+
+def _try_attach_guest_reach(app, row, config, binding, *, env_id: str, instance_id: str) -> dict[str, object] | None:
+    attachment = None
+    try:
+        attachment = _attach_guest_reach(
+            app,
+            row,
+            config,
+            binding,
+            env_id=env_id,
+            device_id=_guest_reach_device_id(env_id),
+        )
+        attach_fn = getattr(app.computers, 'attach_environment_guest_reach', None)
+        if callable(attach_fn):
+            attach_fn(env_id, attachment)
+        return _guest_reach_summary(attachment)
+    except Exception as exc:
+        logger.warning(
+            'Sandbox guest Reach auto-attach failed for environment %s (instance %s): %s',
+            env_id,
+            instance_id,
+            exc,
+        )
+        if attachment is not None:
+            try:
+                attachment.detach()
+            except Exception:
+                pass
+        _detach_environment_guest_reach(app, env_id)
+        return None
+
+
+def _sync_guest_reach(app, row, config, *, action: str) -> dict[str, object] | None:
+    computers = getattr(app, 'computers', None) if app is not None else None
+    env_id = str(row.get('id') or '')
+    if computers is None or not env_id:
+        return None
+    state = str(row.get('environmentState') or '')
+    if row.get('sandboxKind') == 'windows-desktop' or action == 'stop' or state != 'running':
+        _detach_environment_guest_reach(app, env_id)
+        return None
+    binding = row.get('sandboxBinding') if isinstance(row.get('sandboxBinding'), dict) else {}
+    instance_id = str(binding.get('id') or '')
+    if binding.get('reachChannel') is not True or not instance_id:
+        if action == 'reconcile':
+            _detach_environment_guest_reach(app, env_id)
+        return None
+    if action not in ('start', 'reconcile'):
+        return None
+    existing_fn = getattr(computers, 'environment_guest_attachment', None)
+    existing = existing_fn(env_id) if callable(existing_fn) else None
+    if existing is not None:
+        if _existing_guest_reach_matches(existing, instance_id, binding.get('generation')):
+            return _guest_reach_summary(existing)
+        _detach_environment_guest_reach(app, env_id)
+    return _try_attach_guest_reach(app, row, config, binding, env_id=env_id, instance_id=instance_id)
+
+
 def effect(app, row, action, args, config, request, admit):
     from . import task_environments as owner
     from . import task_resources as storage
@@ -380,6 +530,8 @@ def effect(app, row, action, args, config, request, admit):
         if row['status'] == 'retired' and action != 'reconcile':
             raise ValueError('This Sandbox has already been released.')
         admit()
+        if action == 'stop':
+            _sync_guest_reach(app, row, config, action=action)
         if (action == 'remove' and not row.get('backendAdmitted')
                 and row.get('lastOperation', {}).get('state') == 'failed'
                 and row['lastOperation'].get('result', {}).get('effectAdmitted') is False):
@@ -397,6 +549,7 @@ def effect(app, row, action, args, config, request, admit):
         request = app.operations.requests.finish(request, state, resourceId=row['id'], result=result,
             message=result.get('message', 'The result is retained; this request will not replay.'))
         row = project(home, row, request)
+        _sync_guest_reach(app, row, config, action=action)
     except BaseException as exc:
         recorded = app.operations.requests.read(sid, request['requestId'])
         if owner.confirmed_result(row, recorded):
@@ -412,6 +565,8 @@ def effect(app, row, action, args, config, request, admit):
                 resourceId=row['id'], result=result, message=result['message'])
             if locked:
                 row = project(home, row, request)
+        if locked and ((dispatched and action == 'stop') or row.get('environmentState') != 'running'):
+            _sync_guest_reach(app, row, config, action=action)
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
             raise
     finally:
@@ -424,16 +579,21 @@ def observe(app, row, config):
     """Ordinary list observes only a known identity, never scans or acquires."""
     from . import task_environments as owner
     if not row.get('sandboxBinding') or row.get('pendingRequest') or row['status'] == 'retired':
+        if row['status'] == 'retired':
+            _detach_environment_guest_reach(app, row.get('id'))
         return public(app.data_dir, row)
     try:
         with FileLock(str(app.data_dir / 'workspace-resources' / ('environment-' + row['id'] + '.lock')), timeout=0):
             row = owner.get(app.data_dir, row['sessionId'], row['id'])
             selected = owner.resolve_configuration(app, row, config)
             observed = owner.invoke(selected, app.data_dir, row, 'read', {})
+            observed_status = observed.get('status', 'unknown')
+            if not observed.get('ok') or observed_status != 'running':
+                _detach_environment_guest_reach(app, row.get('id'))
             # Passive reads do not accept a different generation or repair receipts.
             return public(app.data_dir, {**row,
                 'observation': {'status': 'observed' if observed.get('ok') else 'unverified',
-                                'environmentState': observed.get('status', 'unknown')},
+                                'environmentState': observed_status},
                 **({'sandboxReadiness': observed['readiness']} if observed.get('ok') else {})})
     except (OSError, ValueError, TimeoutError, LockTimeout):
         return public(app.data_dir, {**row, 'observation': {'status': 'unverified'}})
