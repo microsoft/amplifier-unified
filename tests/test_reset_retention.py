@@ -1005,6 +1005,37 @@ def test_macos_uniform_ancestor_device_shift_is_tolerated_when_canonical_inodes_
         assert (victim / "keep").read_text() == "safe"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mixed-epoch macOS CLI reset device shift")
+def test_macos_mixed_epoch_cli_reset_cleans_up_pre_reboot_operation_after_tool_roots_refresh(
+        tmp_path, monkeypatch):
+    """Reboot shifts st_dev B1->B2; a second CLI reset refreshes tool-roots.json and latest to B2."""
+    home = tmp_path / "data"
+    tool = tmp_path / "tools"
+    tool.mkdir()
+    with policy.lease(home) as owner:
+        old = completed(owner, origin="cli", tool=tool)
+        latest = completed(owner, origin="cli", tool=tool)
+        # Simulate pre-reboot epoch B1 recorded in state['ancestors'] and `old`,
+        # while post-reboot epoch B2 is recorded in `latest` and `tool-roots.json`.
+        delta = 99991
+        for stamp in owner.state["ancestors"].values():
+            stamp["device"] += delta
+        for member in owner.state["operations"][old]["members"]:
+            member["device"] += delta
+            for stamp in member["ancestors"].values():
+                stamp["device"] += delta
+            for stamp in member["payload"].values():
+                stamp["device"] += delta
+        owner.save()
+
+        monkeypatch.setattr(policy.sys, "platform", "darwin")
+        owner.load()
+        result = owner.cleanup()
+        assert result["cleanupComplete"], result
+        assert not any(path.exists() for path in members(owner, old))
+        assert all(path.exists() for path in members(owner, latest))
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX relative device-id security controls")
 @pytest.mark.parametrize("tamper", [
     "member_only_ledger_shift",

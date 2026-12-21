@@ -612,15 +612,16 @@ class Retention:
                 or approved.get("recoveryRoot") != str(recovery.parent)
                 or approved.get("dataIdentity") != identity(self.home)):
             raise ValueError("Tool recovery root was not enrolled by this data directory's CLI")
-        tool_dev_map = None
-        if sys.platform == "darwin" and isinstance(row.get("members"), list):
-            tool_member = next((member for member in row["members"]
-                                if isinstance(member, dict) and member.get("role") == "tool-recovery"), None)
-            if tool_member is not None and isinstance(tool_member.get("ancestors"), dict):
-                tool_dev_map = _check_ancestors(tool_member["ancestors"], recovery.parent)
-        if not _dev_ino_matches(info.st_dev, info.st_ino, approved.get("device"), approved.get("inode"),
-                                device_map=tool_dev_map):
-            raise ValueError("Tool recovery root was not enrolled by this data directory's CLI")
+        if not _dev_ino_matches(info.st_dev, info.st_ino, approved.get("device"), approved.get("inode")):
+            tool_dev_map = None
+            if sys.platform == "darwin" and isinstance(row.get("members"), list):
+                tool_member = next((member for member in row["members"]
+                                    if isinstance(member, dict) and member.get("role") == "tool-recovery"), None)
+                if tool_member is not None and isinstance(tool_member.get("ancestors"), dict):
+                    tool_dev_map = _check_ancestors(tool_member["ancestors"], recovery.parent)
+            if not _dev_ino_matches(info.st_dev, info.st_ino, approved.get("device"), approved.get("inode"),
+                                    device_map=tool_dev_map):
+                raise ValueError("Tool recovery root was not enrolled by this data directory's CLI")
         if row.get("toolMembers") != {"previous-installation": str(recovery / "previous"),
                                       "failed-replacement": str(recovery / "failed")}:
             raise ValueError("Invalid paired installation identity")
