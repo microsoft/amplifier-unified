@@ -149,6 +149,63 @@ def _ancestors(path):
     return {str(parent): _stamp(parent) for parent in (path, *path.parents)}
 
 
+def _exact_int(value):
+    return type(value) is int
+
+
+def _record_device_shift(device_map, reverse_device_map, expected_dev, actual_dev):
+    mapped = device_map.get(expected_dev)
+    if mapped is not None and mapped != actual_dev:
+        return False
+    reverse_mapped = reverse_device_map.get(actual_dev)
+    if reverse_mapped is not None and reverse_mapped != expected_dev:
+        return False
+    device_map[expected_dev] = actual_dev
+    reverse_device_map[actual_dev] = expected_dev
+    return True
+
+
+def _device_matches(actual_dev, expected_dev, *, device_map=None):
+    if not (_exact_int(actual_dev) and _exact_int(expected_dev)):
+        return False
+    if device_map is None:
+        return actual_dev == expected_dev
+    if expected_dev in device_map:
+        return actual_dev == device_map[expected_dev]
+    # An entry whose recorded device was not seen on any verified ancestor must
+    # keep its exact st_dev and cannot collapse onto a mapped ancestor volume.
+    return actual_dev == expected_dev and actual_dev not in device_map.values()
+
+
+def _stamp_matches(actual, expected, *, allow_darwin_dev_shift=False, device_map=None):
+    if not isinstance(expected, dict) or not isinstance(actual, dict):
+        return False
+    if (not _exact_int(expected.get("device")) or not _exact_int(expected.get("inode"))
+            or not _exact_int(expected.get("mode"))):
+        return False
+    if "bytes" in expected and not _exact_int(expected["bytes"]):
+        return False
+    if set(actual) != set(expected):
+        return False
+    if actual["mode"] != expected["mode"] or actual["inode"] != expected["inode"]:
+        return False
+    if "bytes" in expected and actual["bytes"] != expected["bytes"]:
+        return False
+    if device_map is not None:
+        return _device_matches(actual["device"], expected["device"], device_map=device_map)
+    if actual["device"] == expected["device"]:
+        return True
+    return allow_darwin_dev_shift and sys.platform == "darwin"
+
+
+def _dev_ino_matches(actual_dev, actual_ino, expected_dev, expected_ino, *, device_map=None):
+    if not (_exact_int(expected_dev) and _exact_int(expected_ino)):
+        return False
+    if actual_ino != expected_ino:
+        return False
+    return _device_matches(actual_dev, expected_dev, device_map=device_map)
+
+
 def _check_ancestors(expected, path=None):
     if not isinstance(expected, dict) or not expected:
         raise ValueError("Missing recovery structural identities")
@@ -156,10 +213,39 @@ def _check_ancestors(expected, path=None):
         if (set(expected) != {"windowsParents"} or path is None
                 or _ancestors(path) != expected):
             raise ValueError("Recovery structural root was substituted")
-        return
-    for name, stamp in expected.items():
-        if _stamp(Path(name)) != stamp:
+        return None
+    allow_dev_shift = False
+    if path is not None:
+        target = Path(path)
+        _no_links(target)
+        if canonical(target) != target:
             raise ValueError("Recovery structural root was substituted")
+        required = {str(parent) for parent in (target, *target.parents)}
+        if set(expected) != required:
+            raise ValueError("Recovery structural root was substituted")
+        allow_dev_shift = sys.platform == "darwin"
+    # On macOS (APFS / firmlinked system volumes), POSIX st_dev can shift
+    # across reboots or volume snapshot mounts while every ancestor remains
+    # the exact same canonical non-symlink directory (same S_IFDIR mode and
+    # inode). Only tolerate a device shift on darwin when path is verified
+    # canonical with no symlinks and every ancestor's inode/mode/schema matches,
+    # and require every ancestor's device mapping to be consistent across the
+    # chain (one old st_dev maps to one new st_dev) so partial or cross-volume
+    # substitution cannot slip past the check. Return the verified device map so
+    # descendants enforce relative device consistency against their ancestors.
+    device_map = {}
+    reverse_device_map = {}
+    for name, stamp in expected.items():
+        if not isinstance(stamp, dict):
+            raise ValueError("Recovery structural root was substituted")
+        actual = _stamp(Path(name))
+        if (not _stamp_matches(actual, stamp, allow_darwin_dev_shift=allow_dev_shift)
+                or actual.get("mode") != stat.S_IFDIR):
+            raise ValueError("Recovery structural root was substituted")
+        if allow_dev_shift and not _record_device_shift(
+                device_map, reverse_device_map, stamp["device"], actual["device"]):
+            raise ValueError("Recovery structural root was substituted")
+    return device_map if allow_dev_shift else None
 
 
 def _assert_unused(paths):
@@ -499,8 +585,10 @@ class Retention:
             raise ValueError("The retained recovery set is incomplete; older copies preserved")
         for member in row["members"]:
             path = Path(member["path"])
+            dev_map = _check_ancestors(member["ancestors"], path.parent)
             for name, stamp in member["payload"].items():
-                if Path(name).name != name or name in {".", ".."} or _stamp(path / name) != stamp:
+                if (Path(name).name != name or name in {".", ".."}
+                        or not _stamp_matches(_stamp(path / name), stamp, device_map=dev_map)):
                     raise ValueError("Retained reset payload is missing or substituted; older copies preserved")
 
     def _expected(self, operation, row):
@@ -519,9 +607,21 @@ class Retention:
         approved = approvals.get(str(tool), {})
         _no_links(recovery.parent)
         info = recovery.parent.stat()
-        if approved != {"recoveryRoot": str(recovery.parent), "device": info.st_dev,
-                        "inode": info.st_ino, "dataIdentity": identity(self.home)}:
+        if (not isinstance(approved, dict)
+                or set(approved) != {"recoveryRoot", "device", "inode", "dataIdentity"}
+                or approved.get("recoveryRoot") != str(recovery.parent)
+                or approved.get("dataIdentity") != identity(self.home)):
             raise ValueError("Tool recovery root was not enrolled by this data directory's CLI")
+        if not _dev_ino_matches(info.st_dev, info.st_ino, approved.get("device"), approved.get("inode")):
+            tool_dev_map = None
+            if sys.platform == "darwin" and isinstance(row.get("members"), list):
+                tool_member = next((member for member in row["members"]
+                                    if isinstance(member, dict) and member.get("role") == "tool-recovery"), None)
+                if tool_member is not None and isinstance(tool_member.get("ancestors"), dict):
+                    tool_dev_map = _check_ancestors(tool_member["ancestors"], recovery.parent)
+            if not _dev_ino_matches(info.st_dev, info.st_ino, approved.get("device"), approved.get("inode"),
+                                    device_map=tool_dev_map):
+                raise ValueError("Tool recovery root was not enrolled by this data directory's CLI")
         if row.get("toolMembers") != {"previous-installation": str(recovery / "previous"),
                                       "failed-replacement": str(recovery / "failed")}:
             raise ValueError("Invalid paired installation identity")
@@ -540,7 +640,7 @@ class Retention:
             if member.get("path") != str(path):
                 raise ValueError("Reset member is outside its exact owned namespace")
             _no_links(path.parent)
-            _check_ancestors(member["ancestors"], path.parent)
+            dev_map = _check_ancestors(member["ancestors"], path.parent)
             if not path.exists() and not path.is_symlink():
                 continue  # Crash after removal, before progress save.
             if os.name == "nt":
@@ -552,7 +652,8 @@ class Retention:
             if path.is_symlink():
                 # A substituted final link may be unlinked, never traversed.
                 continue
-            if (info['device'], info['inode']) != (member.get("device"), member.get("inode")):
+            if not _dev_ino_matches(info['device'], info['inode'], member.get("device"), member.get("inode"),
+                                    device_map=dev_map):
                 raise ValueError("Reset member was substituted")
             marker = path / MARKER
             if member.get("deleting") and not marker.exists() and not marker.is_symlink():
@@ -694,15 +795,40 @@ def remove_member(path, member):
     if not shutil.rmtree.avoids_symlink_attacks or not hasattr(os, "O_NOFOLLOW"):
         raise ValueError("Safe reset cleanup is unavailable on this host")
     with ExitStack() as stack:
+        ancestors = member.get("ancestors")
+        if not isinstance(ancestors, dict) or not ancestors:
+            raise ValueError("Recovery parent changed before deletion")
+        allow_dev_shift = sys.platform == "darwin"
+        dev_map = {} if allow_dev_shift else None
+        reverse_dev_map = {} if allow_dev_shift else None
+        seen = set()
+
+        def verify_opened_ancestor(directory, opened_fd):
+            key = str(directory)
+            seen.add(key)
+            expected_ancestor = ancestors.get(key)
+            if not isinstance(expected_ancestor, dict):
+                raise ValueError("Recovery parent changed before deletion")
+            opened = os.fstat(opened_fd)
+            actual = {"device": opened.st_dev, "inode": opened.st_ino, "mode": stat.S_IFMT(opened.st_mode)}
+            if (not _stamp_matches(actual, expected_ancestor, allow_darwin_dev_shift=allow_dev_shift)
+                    or actual["mode"] != stat.S_IFDIR):
+                raise ValueError("Recovery parent changed before deletion")
+            if allow_dev_shift and not _record_device_shift(
+                    dev_map, reverse_dev_map, expected_ancestor["device"], actual["device"]):
+                raise ValueError("Recovery parent changed before deletion")
+
         fd = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY)
         stack.callback(os.close, fd)
+        current_dir = Path(path.anchor)
+        verify_opened_ancestor(current_dir, fd)
         for part in path.parent.parts[1:]:
             fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             stack.callback(os.close, fd)
+            current_dir = current_dir / part
             # Compare the actual opened directory, not a prior pathname stat.
-        parent = os.fstat(fd)
-        expected = member["ancestors"][str(path.parent)]
-        if (parent.st_dev, parent.st_ino) != (expected["device"], expected["inode"]):
+            verify_opened_ancestor(current_dir, fd)
+        if set(ancestors) != seen:
             raise ValueError("Recovery parent changed before deletion")
         try:
             info = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
@@ -714,7 +840,8 @@ def remove_member(path, member):
             owned = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             stack.callback(os.close, owned)
             actual = os.fstat(owned)
-            if (actual.st_dev, actual.st_ino) != (member["device"], member["inode"]):
+            if not _dev_ino_matches(actual.st_dev, actual.st_ino, member["device"], member["inode"],
+                                    device_map=dev_map):
                 raise ValueError("Recovery member changed before deletion")
             # Traverse from the checked inode, not a pathname checked earlier.
             # A concurrent rename cannot redirect this walk into a new root.
