@@ -22,12 +22,14 @@ from datetime import UTC, datetime
 import hashlib
 import importlib
 import inspect
+import ipaddress
 import math
 from pathlib import Path
+import socket
 import sys
 import time
 from typing import Any, AsyncIterator, Awaitable, Callable, Literal, Mapping, Sequence
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 import uuid
 
 from .computers import payload as unwrap_computer_payload
@@ -35,10 +37,13 @@ from .errors import AppError
 from .execution_placement import recommend_surface, resolve_local_surfaces
 from .sandbox_guest_reach import (
     MAX_EXPORT_FILES,
+    MAX_EXPORT_TOTAL_BYTES,
     MAX_STAGED_FILES,
-    export_guest_artifacts,
+    export_single_guest_artifact,
     is_guest_workspace_file_url,
-    stage_workspace_files,
+    plan_guest_artifact_exports,
+    plan_workspace_staging,
+    stage_single_workspace_file,
     validate_guest_export_path,
     validate_relative_stage_path,
 )
@@ -878,6 +883,107 @@ def _validate_fast_surface_and_transfers(
     return tuple(norm_stage), norm_entry, tuple(norm_exports)
 
 
+_SANDBOX_REFUSED_IPV4_NETS = (
+    ipaddress.IPv4Network("0.0.0.0/8"),
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("100.64.0.0/10"),  # RFC 6598 shared CGNAT
+    ipaddress.IPv4Network("127.0.0.0/8"),
+    ipaddress.IPv4Network("169.254.0.0/16"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("224.0.0.0/4"),
+    ipaddress.IPv4Network("240.0.0.0/4"),
+)
+_SANDBOX_REFUSED_IPV6_NETS = (
+    ipaddress.IPv6Network("::/128"),
+    ipaddress.IPv6Network("::1/128"),
+    ipaddress.IPv6Network("fc00::/7"),
+    ipaddress.IPv6Network("fe80::/10"),
+    ipaddress.IPv6Network("ff00::/8"),
+)
+_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
+
+
+def _is_refused_sandbox_ipv4(addr: ipaddress.IPv4Address) -> bool:
+    if (
+        addr.is_loopback
+        or addr.is_private
+        or addr.is_link_local
+        or addr.is_unspecified
+        or addr.is_multicast
+        or addr.is_reserved
+    ):
+        return True
+    return any(addr in net for net in _SANDBOX_REFUSED_IPV4_NETS)
+
+
+def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    ip_text = host.split("%", 1)[0]
+    try:
+        return ipaddress.ip_address(ip_text)
+    except ValueError:
+        pass
+    try:
+        packed = socket.inet_aton(ip_text)
+    except OSError:
+        return None
+    return ipaddress.IPv4Address(packed)
+
+
+def _is_host_local_or_private_host(hostname: str | None) -> bool:
+    if not hostname:
+        return False
+    norm = hostname.strip().lower().rstrip(".")
+    if norm == "localhost" or norm.endswith(".localhost"):
+        return True
+    addr = _parse_ip_literal(norm)
+    if addr is None:
+        return False
+    if isinstance(addr, ipaddress.IPv4Address):
+        return _is_refused_sandbox_ipv4(addr)
+    if (
+        addr.is_loopback
+        or addr.is_private
+        or addr.is_link_local
+        or addr.is_unspecified
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_site_local
+        or any(addr in net for net in _SANDBOX_REFUSED_IPV6_NETS)
+    ):
+        return True
+    if addr.ipv4_mapped is not None and _is_refused_sandbox_ipv4(addr.ipv4_mapped):
+        return True
+    if addr.sixtofour is not None and _is_refused_sandbox_ipv4(addr.sixtofour):
+        return True
+    if addr.teredo is not None and any(_is_refused_sandbox_ipv4(part) for part in addr.teredo):
+        return True
+    if addr in _NAT64_WELL_KNOWN or addr in _NAT64_LOCAL:
+        embedded = ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
+        if _is_refused_sandbox_ipv4(embedded):
+            return True
+    return False
+
+
+def _sandbox_vm_unreachable_url_reason(url: str, *, network_policy: str | None) -> str | None:
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme == "file":
+        if not is_guest_workspace_file_url(url):
+            return (
+                "Host file:// URLs cannot be opened directly inside an isolated Sandbox VM; "
+                "supply stageFiles and entryFile to stage workspace files into /workspace/ first."
+            )
+        return None
+    if scheme in {"http", "https"}:
+        if _is_host_local_or_private_host(parsed.hostname):
+            return "Host-local or private-network URLs are unreachable from an isolated Sandbox VM."
+        if network_policy == "none":
+            return "Offline isolated environment cannot reach external http(s) URLs."
+    return None
+
+
 def _select_fast_surface(
     inventory: Mapping[str, Any],
     *,
@@ -893,6 +999,7 @@ def _select_fast_surface(
             isinstance(entry, Mapping)
             and entry.get("available") is True
             and entry.get("status") == "ready"
+            and entry.get("socketReady") is not False
             and entry.get("browserReady") is True
             and entry.get("deviceId")
         ):
@@ -963,9 +1070,20 @@ def _surface_still_admitted(inventory: Mapping[str, Any], surface_kind: str, dev
         return False
     if entry.get("available") is not True or entry.get("status") != "ready":
         return False
+    if surface_kind == "sandbox_vm" and (entry.get("socketReady") is False or entry.get("browserReady") is not True):
+        return False
     if surface_kind != "separate_browser" and entry.get("browserReady") is not True:
         return False
     return str(entry.get("deviceId") or "") == str(device_id)
+
+
+def _snapshot_transfer_receipt(receipt: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if receipt is None:
+        return None
+    snap = dict(receipt)
+    if isinstance(receipt.get("files"), list):
+        snap["files"] = [dict(item) for item in receipt["files"]]
+    return snap
 
 
 async def verify_web_deliverable_fast(
@@ -1034,26 +1152,25 @@ async def verify_web_deliverable_fast(
         )
 
     selected_surface = str(chosen["surface"])
-    # Fail closed on host-only file:// URLs targeting an isolated Sandbox VM.
-    if (
-        selected_surface == "sandbox_vm"
-        and not norm_entry
-        and relative_url_entry is None
-        and urlsplit(raw_url).scheme.lower() == "file"
-        and not is_guest_workspace_file_url(raw_url)
-    ):
-        return make_verification_result(
-            state="not_checked",
-            reason=(
-                "Host file:// URLs cannot be opened directly inside an isolated Sandbox VM; "
-                "supply stageFiles and entryFile to stage workspace files into /workspace/ first."
-            ),
-            surface=selected_surface,
-            duration_ms=_elapsed_ms(started),
-        )
-
     guest_bridge_fn = getattr(computers, "guest_bridge", None)
     guest_bridge = guest_bridge_fn(str(device_id)) if callable(guest_bridge_fn) else None
+    if guest_bridge is not None:
+        bridge_sid = getattr(guest_bridge, "session_id", None)
+        if bridge_sid is not None and bridge_sid != session_id:
+            guest_bridge = None
+
+    # Fail closed (not_checked) on host-local, private-network, or offline external URLs on sandbox_vm.
+    if selected_surface == "sandbox_vm" and not norm_entry and relative_url_entry is None:
+        effective_net_policy = getattr(guest_bridge, "network_policy", None) or chosen.get("networkPolicy")
+        unreachable_reason = _sandbox_vm_unreachable_url_reason(raw_url, network_policy=effective_net_policy)
+        if unreachable_reason is not None:
+            return make_verification_result(
+                state="not_checked",
+                reason=unreachable_reason,
+                surface=selected_surface,
+                duration_ms=_elapsed_ms(started),
+            )
+
     resolved_workspace: Path | None = None
     if norm_stage:
         resolved_workspace = _resolve_workspace_root(app, session_id, workspace_root)
@@ -1068,6 +1185,11 @@ async def verify_web_deliverable_fast(
     staged_receipt: dict[str, Any] | None = None
     export_receipt: dict[str, Any] | None = None
     device_still_permitted = True
+    deadline = started + float(timeout_s)
+
+    def _check_remaining_timeout() -> None:
+        if time.monotonic() >= deadline:
+            raise TimeoutError()
 
     epochs_map = getattr(computers, "epochs", None)
     running_map = getattr(computers, "running", None)
@@ -1124,8 +1246,8 @@ async def verify_web_deliverable_fast(
             page_errors=_dedupe_strings(session.page_errors) if session else (),
             surface=selected_surface,
             duration_ms=_elapsed_ms(started),
-            staged_files=staged_receipt,
-            exported_artifacts=export_receipt,
+            staged_files=_snapshot_transfer_receipt(staged_receipt),
+            exported_artifacts=_snapshot_transfer_receipt(export_receipt),
         )
 
     if register_running and current_task is not None and sid_key is not None and isinstance(running_map, dict):
@@ -1150,22 +1272,49 @@ async def verify_web_deliverable_fast(
         async with asyncio.timeout(timeout_s):
             if norm_stage:
                 _check_step_admission()
+                _check_remaining_timeout()
                 if guest_bridge is None:
                     return _unknown("Sandbox VM guest bridge is unavailable for workspace staging.")
                 assert resolved_workspace is not None
-                staged_receipt = await asyncio.to_thread(
-                    stage_workspace_files,
+                plan = await asyncio.to_thread(
+                    plan_workspace_staging,
                     resolved_workspace,
                     norm_stage,
-                    transfer_fn=guest_bridge.upload_transfer_fn(),
-                    instance_id=getattr(guest_bridge, "instance_id", None),
-                    owner=getattr(guest_bridge, "owner", None),
-                    state_root=getattr(guest_bridge, "state_root", None),
-                    generation=getattr(guest_bridge, "generation", None),
                 )
+                uploader = guest_bridge.upload_transfer_fn()
+                staged_files_list: list[dict[str, Any]] = []
+                staged_total = 0
+                staged_receipt = {
+                    "stageId": plan.stage_id,
+                    "guestRoot": plan.guest_root,
+                    "files": staged_files_list,
+                    "totalBytes": 0,
+                    "partial": True,
+                }
+                for item in plan.files:
+                    _check_step_admission()
+                    _check_remaining_timeout()
+                    try:
+                        entry_receipt = await asyncio.to_thread(
+                            stage_single_workspace_file,
+                            item,
+                            workspace_root=plan.workspace_root,
+                            transfer_fn=uploader,
+                            instance_id=getattr(guest_bridge, "instance_id", None),
+                            owner=getattr(guest_bridge, "owner", None),
+                            state_root=getattr(guest_bridge, "state_root", None),
+                            generation=getattr(guest_bridge, "generation", None),
+                        )
+                    except ValueError as exc:
+                        return _unknown(f"Workspace staging did not complete: {exc}")
+                    staged_files_list.append(entry_receipt)
+                    staged_total += int(entry_receipt["bytes"])
+                    staged_receipt["totalBytes"] = staged_total
+                staged_receipt.pop("partial", None)
                 entry_target = norm_entry or relative_url_entry
                 if entry_target is not None:
-                    target_url = f"file://{staged_receipt['guestRoot']}/{entry_target}"
+                    quoted_entry = quote(entry_target, safe="/")
+                    target_url = f"file://{staged_receipt['guestRoot']}/{quoted_entry}"
 
             open_data = await _call_reach("browser.open", {"url": target_url, "headless": True})
             opened_target = _extract_target(open_data)
@@ -1208,20 +1357,45 @@ async def verify_web_deliverable_fast(
 
             if norm_exports:
                 _check_step_admission()
+                _check_remaining_timeout()
                 if guest_bridge is None:
                     return _unknown("Sandbox VM guest bridge is unavailable for artifact export.")
                 assert resolved_export_dir is not None
                 try:
-                    export_receipt = await asyncio.to_thread(
-                        export_guest_artifacts,
+                    export_root_path, validated_exports = await asyncio.to_thread(
+                        plan_guest_artifact_exports,
                         norm_exports,
                         resolved_export_dir,
-                        transfer_fn=guest_bridge.export_transfer_fn(),
-                        instance_id=getattr(guest_bridge, "instance_id", None),
-                        owner=getattr(guest_bridge, "owner", None),
-                        state_root=getattr(guest_bridge, "state_root", None),
-                        generation=getattr(guest_bridge, "generation", None),
                     )
+                    exporter = guest_bridge.export_transfer_fn()
+                    exported_files_list: list[dict[str, Any]] = []
+                    exported_total = 0
+                    export_receipt = {
+                        "exportRoot": str(export_root_path),
+                        "files": exported_files_list,
+                        "totalBytes": 0,
+                        "partial": True,
+                    }
+                    for guest_path, _rel in validated_exports:
+                        _check_step_admission()
+                        _check_remaining_timeout()
+                        item_receipt = await asyncio.to_thread(
+                            export_single_guest_artifact,
+                            guest_path,
+                            export_root_path,
+                            remaining_total_bytes=MAX_EXPORT_TOTAL_BYTES - exported_total,
+                            transfer_fn=exporter,
+                            instance_id=getattr(guest_bridge, "instance_id", None),
+                            owner=getattr(guest_bridge, "owner", None),
+                            state_root=getattr(guest_bridge, "state_root", None),
+                            generation=getattr(guest_bridge, "generation", None),
+                        )
+                        exported_files_list.append(item_receipt)
+                        exported_total += int(item_receipt["bytes"])
+                        export_receipt["totalBytes"] = exported_total
+                    export_receipt.pop("partial", None)
+                except (AppError, PermissionError, TimeoutError, asyncio.CancelledError):
+                    raise
                 except Exception as exc:
                     return _unknown(f"Guest artifact export did not complete: {exc}")
 
@@ -1230,8 +1404,8 @@ async def verify_web_deliverable_fast(
                 session,
                 surface=selected_surface,
                 started=started,
-                staged_files=staged_receipt,
-                exported_artifacts=export_receipt,
+                staged_files=_snapshot_transfer_receipt(staged_receipt),
+                exported_artifacts=_snapshot_transfer_receipt(export_receipt),
             )
 
     except TimeoutError:
@@ -1258,8 +1432,8 @@ async def verify_web_deliverable_fast(
                 page_errors=_dedupe_strings(session.page_errors) if session else (),
                 surface=selected_surface,
                 duration_ms=_elapsed_ms(started),
-                staged_files=staged_receipt,
-                exported_artifacts=export_receipt,
+                staged_files=_snapshot_transfer_receipt(staged_receipt),
+                exported_artifacts=_snapshot_transfer_receipt(export_receipt),
             )
         return _unknown(str(err) or f"Browser verification interrupted ({err.code or 'unknown'}).")
     except (ConnectionError, OSError, EOFError, RuntimeError) as err:

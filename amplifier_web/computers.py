@@ -426,11 +426,20 @@ class Computers:
             validate_socket()
         if device_id in {row['id'] for row in self.rows()}:
             raise ValueError(f'Guest bridge device_id {device_id!r} collides with a configured computer.')
+        if device_id in self._guest_bridges:
+            raise ValueError(f'Guest bridge device_id {device_id!r} is already registered.')
         self._guest_bridges[device_id] = bridge
         return device_id
 
-    def unregister_guest_bridge(self, device_id):
+    def unregister_guest_bridge(self, device_id, *, expected=None):
         """Unregister a Sandbox VM Reach bridge and clear its cached readiness."""
+        if expected is not None:
+            if self._guest_bridges.get(device_id) is not expected:
+                return False
+            self._guest_bridges.pop(device_id, None)
+            self.readiness.pop(device_id, None)
+            self.readiness_checked.pop(device_id, None)
+            return True
         removed = self._guest_bridges.pop(device_id, None)
         self.readiness.pop(device_id, None)
         self.readiness_checked.pop(device_id, None)

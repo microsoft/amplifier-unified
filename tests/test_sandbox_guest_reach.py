@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import socketserver
 import stat
+import sys
 import tempfile
 import threading
 from types import SimpleNamespace
@@ -16,11 +17,14 @@ from typing import Any
 
 import pytest
 
+from amplifier_web import deliverable_verification as dv
 from amplifier_web import execution_placement as placement
 from amplifier_web import sandbox_guest_reach as sgr
 from amplifier_web.errors import AppError
 from amplifier_web.service import AppService
 from amplifier_web.smart_tools import SmartToolsManager
+
+_POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="POSIX AF_UNIX / O_NOFOLLOW test")
 
 
 class _UnixReachServer:
@@ -274,6 +278,7 @@ class _UnixReachServer:
 # ---------------------------------------------------------------------------
 
 
+@_POSIX_ONLY
 @pytest.mark.asyncio
 async def test_guest_reach_bridge_real_uds_transport_allowlist_and_token_hygiene(tmp_path):
     secret = "super-secret-guest-bearer-token-xyz987"
@@ -287,6 +292,9 @@ async def test_guest_reach_bridge_real_uds_transport_allowlist_and_token_hygiene
             instance_id="inst-alpha",
             owner="unified-test",
         )
+        # Observed readiness and VM isolation default to False until probed / explicitly derived.
+        assert bridge.browser_ready is False
+        assert bridge.vm_isolated is False
 
         # Token MUST NEVER appear in repr() or summary().
         assert secret not in repr(bridge)
@@ -306,9 +314,10 @@ async def test_guest_reach_bridge_real_uds_transport_allowlist_and_token_hygiene
         assert observed["isError"] is False
         assert any(block.get("type") == "image" and block.get("mimeType") == "image/png" for block in observed["content"])
 
-        # probe_readiness clamps access_mode to browser-only even if guest reports full-computer.
+        # probe_readiness clamps access_mode to browser-only and updates observed browser_ready.
         readiness = await bridge.probe_readiness()
         assert readiness["ready"] is True
+        assert bridge.browser_ready is True
         assert readiness["device"]["access_mode"] == "browser-only"
         assert readiness["capabilities"]["access_mode"] == "browser-only"
 
@@ -364,6 +373,7 @@ async def test_guest_reach_bridge_real_uds_transport_allowlist_and_token_hygiene
         srv.close()
 
 
+@_POSIX_ONLY
 def test_guest_reach_bridge_socket_validation_rejects_bad_permissions_and_symlinks(tmp_path):
     # 1. Group/world-readable 0644 socket is rejected.
     srv_bad_perm = _UnixReachServer(sock_mode=0o644)
@@ -398,6 +408,7 @@ def test_guest_reach_bridge_socket_validation_rejects_bad_permissions_and_symlin
         sgr.GuestReachBridge(device_id="sb-rel", socket_path="relative.sock", token="tok-1")
 
 
+@_POSIX_ONLY
 def test_attach_sandbox_guest_reach_registers_and_detaches_cleanly(monkeypatch):
     srv = _UnixReachServer(token="attached-secret-token-123")
     closed = {"count": 0}
@@ -421,9 +432,18 @@ def test_attach_sandbox_guest_reach_registers_and_detaches_cleanly(monkeypatch):
     )
 
     registered: dict[str, Any] = {}
+    unreg_expected: list[Any] = []
+
+    def _unregister(did: str, *, expected: Any = None) -> bool:
+        unreg_expected.append(expected)
+        if expected is not None and registered.get(did) is not expected:
+            return False
+        registered.pop(did, None)
+        return True
+
     fake_computers = SimpleNamespace(
         register_guest_bridge=lambda b: registered.__setitem__(b.device_id, b) or b.device_id,
-        unregister_guest_bridge=lambda did: registered.pop(did, None),
+        unregister_guest_bridge=_unregister,
     )
 
     try:
@@ -432,12 +452,19 @@ def test_attach_sandbox_guest_reach_registers_and_detaches_cleanly(monkeypatch):
             engine=fake_engine,
             instance_id="vm-42",
             owner="owner-1",
+            accelerator="hvf",
+            session_id="sess-42",
             target_port=7331,
             health_timeout=5.0,
         ) as attachment:
             assert attachment.device_id == "sandbox-vm-vm-42"
             assert attachment.health["version"] == "0.6.10"
+            assert attachment.readiness is not None and attachment.readiness["ready"] is True
+            assert attachment.bridge.browser_ready is True
+            assert attachment.bridge.vm_isolated is True
+            assert attachment.bridge.session_id == "sess-42"
             assert "sandbox-vm-vm-42" in registered
+        assert unreg_expected == [attachment.bridge]
         assert "sandbox-vm-vm-42" not in registered
         assert closed["count"] == 1
     finally:
@@ -449,6 +476,7 @@ def test_attach_sandbox_guest_reach_registers_and_detaches_cleanly(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+@_POSIX_ONLY
 @pytest.mark.asyncio
 async def test_computers_guest_bridge_hidden_from_picker_but_callable_and_interruptible(tmp_path):
     srv = _UnixReachServer(token="computers-bridge-token")
@@ -536,6 +564,7 @@ async def test_computers_guest_bridge_hidden_from_picker_but_callable_and_interr
 # ---------------------------------------------------------------------------
 
 
+@_POSIX_ONLY
 def test_execution_placement_verify_web_prefers_separate_then_sandbox_then_personal(tmp_path):
     srv = _UnixReachServer(token="placement-tok")
     try:
@@ -544,11 +573,14 @@ def test_execution_placement_verify_web_prefers_separate_then_sandbox_then_perso
             socket_path=srv.socket_path,
             token="placement-tok",
             instance_id="inst-place-1",
+            browser_ready=True,
+            vm_isolated=True,
             disposable=True,
             network_policy="internet-only",
         )
 
-        # Both separate_browser AND sandbox_vm ready -> verify_web picks separate_browser; untrusted_file picks sandbox_vm.
+        # Both separate_browser AND sandbox_vm ready -> verify_web picks separate_browser;
+        # clean_install picks sandbox_vm; untrusted_file refuses internet-only!
         both_app = SimpleNamespace(
             data_dir=tmp_path,
             computers=SimpleNamespace(
@@ -568,11 +600,13 @@ def test_execution_placement_verify_web_prefers_separate_then_sandbox_then_perso
         inv_both = placement.resolve_local_surfaces(both_app)
         assert inv_both["surfaces"]["sandbox_vm"]["available"] is True
         assert inv_both["surfaces"]["sandbox_vm"]["status"] == "ready"
+        assert inv_both["surfaces"]["sandbox_vm"]["socketReady"] is True
         assert inv_both["surfaces"]["sandbox_vm"]["browserReady"] is True
         assert inv_both["surfaces"]["sandbox_vm"]["vmIsolated"] is True
         assert inv_both["surfaces"]["sandbox_vm"]["deviceId"] == "sandbox-vm-place-1"
         assert placement.recommend_surface("verify_web", inv_both)["surface"] == "separate_browser"
-        assert placement.recommend_surface("untrusted_file", inv_both)["surface"] == "sandbox_vm"
+        assert placement.recommend_surface("clean_install", inv_both)["surface"] == "sandbox_vm"
+        assert placement.recommend_surface("untrusted_file", inv_both) is None
         assert srv.requests == []  # Passive read: ZERO network I/O!
 
         # Without separate_browser, verify_web prefers sandbox_vm over personal_computer.
@@ -583,9 +617,12 @@ def test_execution_placement_verify_web_prefers_separate_then_sandbox_then_perso
                 "sandbox_vm": {
                     "available": True,
                     "status": "ready",
+                    "socketReady": True,
                     "browserReady": True,
                     "deviceId": "sandbox-vm-place-1",
                     "vmIsolated": True,
+                    "disposable": True,
+                    "networkPolicy": "none",
                 },
                 "personal_computer": {
                     "available": True,
@@ -612,6 +649,7 @@ def test_execution_placement_verify_web_prefers_separate_then_sandbox_then_perso
 # ---------------------------------------------------------------------------
 
 
+@_POSIX_ONLY
 def test_stage_workspace_files_validates_paths_secrets_symlinks_and_bounds(tmp_path):
     ws = tmp_path / "workspace"
     ws.mkdir()
@@ -728,6 +766,7 @@ def test_stage_workspace_files_validates_paths_secrets_symlinks_and_bounds(tmp_p
 # ---------------------------------------------------------------------------
 
 
+@_POSIX_ONLY
 def test_export_guest_artifacts_enforces_scope_atomic_0600_no_overwrite_and_bounds(tmp_path):
     export_root = tmp_path / "exports"
     payload = b'{"status":"ok","items":[1,2,3]}'
@@ -824,6 +863,7 @@ def test_export_guest_artifacts_enforces_scope_atomic_0600_no_overwrite_and_boun
 # ---------------------------------------------------------------------------
 
 
+@_POSIX_ONLY
 @pytest.mark.asyncio
 async def test_app_service_sandbox_vm_staging_verify_export_pinning_and_revocation(tmp_path):
     ws = tmp_path / "workspace"
@@ -840,7 +880,11 @@ async def test_app_service_sandbox_vm_staging_verify_export_pinning_and_revocati
         if direction == "upload":
             assert source is not None
             guest_fs[guest_path] = source.read_bytes()
-            return {"guest_path": guest_path, "bytes": len(guest_fs[guest_path])}
+            return {
+                "guest_path": guest_path,
+                "bytes": len(guest_fs[guest_path]),
+                "sha256": hashlib.sha256(guest_fs[guest_path]).hexdigest(),
+            }
         if direction == "export":
             return guest_fs[guest_path]
         raise AssertionError(f"Unexpected direction: {direction}")
@@ -859,17 +903,28 @@ async def test_app_service_sandbox_vm_staging_verify_export_pinning_and_revocati
             token="e2e-guest-token-777",
             instance_id="inst-e2e-1",
             owner="unified-e2e",
+            browser_ready=False,
+            vm_isolated=True,
             disposable=True,
             network_policy="internet-only",
             transfer_fn=fake_transfer,
         )
         app.computers.register_guest_bridge(bridge)
 
+        # Before probe_readiness, socketReady=True but observed browserReady=False.
+        pre_probe = await app.app_bridge("dispatch", {"action": "verification.surfaces", "args": {}}, sid)
+        assert pre_probe["result"]["surfaces"]["sandbox_vm"]["socketReady"] is True
+        assert pre_probe["result"]["surfaces"]["sandbox_vm"]["browserReady"] is False
+
+        # Probe guest readiness -> browserReady becomes True.
+        await app.computers.probe_readiness("sandbox-vm-e2e-1")
+
         # 1. verification.surfaces sees sandbox_vm ready while computers.list hides the disposable VM.
         surfaces_res = await app.app_bridge("dispatch", {"action": "verification.surfaces", "args": {}}, sid)
         sb_surface = surfaces_res["result"]["surfaces"]["sandbox_vm"]
         assert sb_surface["available"] is True
         assert sb_surface["status"] == "ready"
+        assert sb_surface["socketReady"] is True
         assert sb_surface["browserReady"] is True
         assert sb_surface["vmIsolated"] is True
         assert sb_surface["deviceId"] == "sandbox-vm-e2e-1"
@@ -1073,6 +1128,7 @@ async def test_app_service_sandbox_vm_staging_verify_export_pinning_and_revocati
         srv.close()
 
 
+@_POSIX_ONLY
 def test_attach_sandbox_guest_reach_starts_bridge_and_wires_default_qga_transfer(monkeypatch, tmp_path):
     srv = _UnixReachServer(token="attached-start-token-999")
     events: list[str] = []
@@ -1091,7 +1147,7 @@ def test_attach_sandbox_guest_reach_starts_bridge_and_wires_default_qga_transfer
 
     def _fake_execute(instance_id, argv, timeout, input_data=None):
         assert instance_id == "vm-qga-1"
-        assert argv[:3] == ["/usr/bin/python3", "-I", "-c"]
+        assert argv[:4] == ["/usr/bin/python3", "-B", "-I", "-c"]
         assert isinstance(input_data, (bytes, bytearray))
         header_line, body = input_data.split(b"\n", 1)
         header = json.loads(header_line.decode("utf-8"))
@@ -1144,7 +1200,7 @@ def test_attach_sandbox_guest_reach_starts_bridge_and_wires_default_qga_transfer
     registered: dict[str, Any] = {}
     fake_computers = SimpleNamespace(
         register_guest_bridge=lambda b: registered.__setitem__(b.device_id, b) or b.device_id,
-        unregister_guest_bridge=lambda did: registered.pop(did, None),
+        unregister_guest_bridge=lambda did, expected=None: registered.pop(did, None),
     )
 
     src = tmp_path / "demo.txt"
@@ -1155,9 +1211,13 @@ def test_attach_sandbox_guest_reach_starts_bridge_and_wires_default_qga_transfer
             engine=fake_engine,
             instance_id="vm-qga-1",
             owner="owner-qga",
+            spec=SimpleNamespace(accelerator="tcg"),
             health_timeout=5.0,
         ) as attachment:
             assert events[:2] == ["bridge.start", "wait_for_reach_health"]
+            # Software emulation (tcg) MUST NEVER be marked vm_isolated=True!
+            assert attachment.bridge.vm_isolated is False
+            assert attachment.bridge.browser_ready is True
             upload_fn = attachment.bridge.upload_transfer_fn()
             export_fn = attachment.bridge.export_transfer_fn()
             assert upload_fn is not None and export_fn is not None
@@ -1174,6 +1234,7 @@ def test_attach_sandbox_guest_reach_starts_bridge_and_wires_default_qga_transfer
         srv.close()
 
 
+@_POSIX_ONLY
 def test_make_engine_qga_transfer_fn_rejects_bad_inputs_and_corrupted_responses(tmp_path):
     good = tmp_path / "good.txt"
     good.write_bytes(b"payload")
@@ -1208,3 +1269,315 @@ def test_make_engine_qga_transfer_fn_rejects_bad_inputs_and_corrupted_responses(
     fn_corrupt = sgr.make_engine_qga_transfer_fn(corrupt_sha_engine, "vm-1")
     with pytest.raises(ValueError, match="SHA-256 verification"):
         fn_corrupt("export", "/workspace/a.txt", None)
+
+
+# ---------------------------------------------------------------------------
+# 7. Portable cross-platform tests (run on Linux, macOS, AND Windows)
+# ---------------------------------------------------------------------------
+
+
+def test_portable_secret_denylist_path_validation_and_vm_isolation_derivation():
+    for forbidden in (
+        ".env",
+        ".envrc",
+        ".git-credentials",
+        "keys.env",
+        "prod.env",
+        "config/app.local.env",
+        ".env.production",
+        ".ssh/id_ed25519",
+        ".git/config",
+        ".docker/config.json",
+        "certs/private.key",
+        "certs/server.pem",
+        "nested/MySecretData/file.txt",
+    ):
+        with pytest.raises(ValueError, match="forbidden"):
+            sgr.validate_relative_stage_path(forbidden)
+
+    assert sgr.validate_relative_stage_path("dist/a#b.html") == "dist/a#b.html"
+    assert sgr.validate_guest_export_path("/workspace/reports/out.json") == (
+        "/workspace/reports/out.json",
+        "reports/out.json",
+    )
+    assert sgr.is_guest_workspace_file_url("file:///workspace/stage-1/dir/a%23b.html") is True
+    assert sgr.is_guest_workspace_file_url("file:///workspace/%2e%2e/etc/passwd") is False
+    assert sgr.is_guest_workspace_file_url("file:///etc/hosts") is False
+
+    # derive_vm_isolated: hardware accelerators -> True, tcg/unknown -> False, conflict -> ValueError.
+    assert sgr.derive_vm_isolated(accelerator="hvf") is True
+    assert sgr.derive_vm_isolated(accelerator="kvm") is True
+    assert sgr.derive_vm_isolated(accelerator="whpx") is True
+    assert sgr.derive_vm_isolated(spec=SimpleNamespace(accelerator="hvf")) is True
+    assert sgr.derive_vm_isolated(spec={"accelerator": "kvm"}) is True
+    assert sgr.derive_vm_isolated(accelerator="tcg") is False
+    assert sgr.derive_vm_isolated(spec=SimpleNamespace(accelerator="tcg")) is False
+    assert sgr.derive_vm_isolated() is False
+    with pytest.raises(ValueError, match="hardware-virtualized"):
+        sgr.derive_vm_isolated(accelerator="tcg", vm_isolated=True)
+
+
+def test_portable_computers_duplicate_registration_refused_and_identity_scoped_unregister(tmp_path):
+    app = AppService(tmp_path / "app", workspace=tmp_path)
+    try:
+        bridge_a = SimpleNamespace(device_id="sb-dup-1", validate_socket=lambda: Path("/fake.sock"))
+        bridge_b = SimpleNamespace(device_id="sb-dup-1", validate_socket=lambda: Path("/fake2.sock"))
+
+        assert app.computers.register_guest_bridge(bridge_a) == "sb-dup-1"
+        with pytest.raises(ValueError, match="already registered"):
+            app.computers.register_guest_bridge(bridge_b)
+
+        # Identity-scoped unregister with wrong expected object MUST NOT remove bridge_a.
+        assert app.computers.unregister_guest_bridge("sb-dup-1", expected=bridge_b) is False
+        assert app.computers.guest_bridge("sb-dup-1") is bridge_a
+
+        # Identity-scoped unregister with matching expected object removes bridge_a.
+        assert app.computers.unregister_guest_bridge("sb-dup-1", expected=bridge_a) is True
+        assert app.computers.guest_bridge("sb-dup-1") is None
+        assert app.computers.unregister_guest_bridge("sb-dup-1", expected=bridge_a) is False
+    finally:
+        asyncio.run(app.close())
+
+
+def test_portable_staging_toctou_hash_mismatch_and_export_bounds(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "index.html").write_bytes(b"<html>v1</html>")
+    plan = sgr.plan_workspace_staging(ws, ["index.html"], stage_id="stage-toctou")
+    item = plan.files[0]
+
+    # 1. Uploader returning mismatched SHA-256 fails closed.
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        sgr.stage_single_workspace_file(
+            item,
+            workspace_root=plan.workspace_root,
+            transfer_fn=lambda src, dst: {"bytes": item.size_bytes, "sha256": "0" * 64},
+        )
+
+    # 2. Concurrent in-place edit during uploader returning None fails closed on post-read check.
+    def _mutating_uploader(src: Path, _dst: str) -> None:
+        src.write_bytes(b"<html>v2</html>")
+
+    with pytest.raises(ValueError, match="changed during upload"):
+        sgr.stage_single_workspace_file(
+            item,
+            workspace_root=plan.workspace_root,
+            transfer_fn=_mutating_uploader,
+        )
+
+    # 3. Portable export bounds & overwrite refusal (no POSIX-only permissions assertions).
+    export_root = tmp_path / "exports"
+    data = b"portable-artifact-bytes"
+    res = sgr.export_guest_artifacts(
+        ["/workspace/out/report.txt"],
+        export_root,
+        transfer_fn=lambda _gp: {"data": data, "sha256": hashlib.sha256(data).hexdigest()},
+    )
+    assert Path(res["files"][0]["hostPath"]).read_bytes() == data
+    with pytest.raises(ValueError, match="Refusing to overwrite"):
+        sgr.export_guest_artifacts(["/workspace/out/report.txt"], export_root, transfer_fn=lambda _gp: b"x")
+
+
+@pytest.mark.asyncio
+async def test_portable_sandbox_vm_ee5_host_local_and_offline_urls_return_not_checked(tmp_path):
+    browser_calls: list[tuple[str, dict[str, Any]]] = []
+
+    def _make_fake_app(network_policy: str):
+        bridge = SimpleNamespace(
+            device_id="sb-url-1",
+            instance_id="inst-url-1",
+            access_mode="browser-only",
+            browser_ready=True,
+            vm_isolated=True,
+            session_id=None,
+            disposable=True,
+            network_policy=network_policy,
+            socket_ready=lambda: True,
+        )
+
+        async def _fake_call(device_id, method, params=None, **_kw):
+            browser_calls.append((method, dict(params or {})))
+            if method == "browser.open":
+                return {"structuredContent": {"request_id": "r1", "result": {"status": "completed", "target": {"id": "p1", "url": params["url"]}}}}
+            if method == "browser.observe":
+                return {"structuredContent": {"request_id": "r2", "result": {"status": "completed", "target": {"id": "p1"}, "title": "OK", "text": "OK"}}}
+            if method == "browser.action" and (params or {}).get("action") == "console":
+                return {"structuredContent": {"request_id": "r3", "result": {"status": "completed", "pageerror_captured": True, "errors_dropped": 0, "entries": []}}}
+            if method == "browser.action":
+                return {"structuredContent": {"request_id": "r4", "result": {"status": "completed", "target": {"id": "p1"}, "result": []}}}
+            return {"structuredContent": {"request_id": "r5", "result": {"status": "completed"}}}
+
+        return SimpleNamespace(
+            data_dir=tmp_path,
+            computers=SimpleNamespace(
+                guest_bridges=lambda: (bridge,),
+                guest_bridge=lambda did: bridge if did == "sb-url-1" else None,
+                rows=lambda: [],
+                project=lambda _sid=None: {"devices": []},
+                call=_fake_call,
+            ),
+        )
+
+    # 1. internet-only VM refuses localhost, *.localhost, RFC1918, link-local, RFC6598, 0.0.0.0/8, IPv6 private/loopback/mapped/NAT64.
+    inet_app = _make_fake_app("internet-only")
+    for blocked_url in (
+        "http://localhost:8000/",
+        "https://app.localhost:3000/",
+        "http://127.0.0.1:8080/",
+        "http://10.1.2.3/",
+        "http://172.16.5.4/",
+        "http://192.168.1.50/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://100.64.0.1/",
+        "http://0.0.0.0:8000/",
+        "http://[::1]:8000/",
+        "http://[::]:8000/",
+        "http://[fc00::1]/",
+        "http://[fe80::1]/",
+        "http://[::ffff:127.0.0.1]/",
+        "http://[::ffff:100.64.0.1]/",
+        "http://[64:ff9b::127.0.0.1]/",
+    ):
+        res = await dv.verify_web_deliverable_fast(inet_app, url=blocked_url, surface="sandbox_vm")
+        assert res["state"] == "not_checked", f"{blocked_url} should be not_checked, got {res}"
+        assert res["surface"] == "sandbox_vm"
+        assert "unreachable" in res["reason"].lower()
+    assert browser_calls == []
+
+    # 2. Offline (network_policy="none") VM refuses public http(s) URLs with not_checked (zero browser calls).
+    offline_app = _make_fake_app("none")
+    offline_res = await dv.verify_web_deliverable_fast(offline_app, url="https://example.com/", surface="sandbox_vm")
+    assert offline_res["state"] == "not_checked"
+    assert offline_res["surface"] == "sandbox_vm"
+    assert "offline" in offline_res["reason"].lower()
+    assert browser_calls == []
+
+    # 3. Public HTTPS on internet-only VM IS allowed to invoke guest Chromium.
+    pub_res = await dv.verify_web_deliverable_fast(inet_app, url="https://example.com/", surface="sandbox_vm")
+    assert pub_res["state"] == "not_checked"  # no interactions supplied, but browser DID open!
+    assert any(method == "browser.open" and params.get("url") == "https://example.com/" for method, params in browser_calls)
+
+
+@pytest.mark.asyncio
+async def test_portable_entry_file_percent_encoding_and_per_file_cancellation_partial_receipts(tmp_path):
+    ws = tmp_path / "ws"
+    (ws / "dir").mkdir(parents=True)
+    (ws / "dir" / "a#b.html").write_text("<html><body>Count: 1</body></html>", encoding="utf-8")
+    (ws / "dir" / "second.js").write_text("console.log(2);", encoding="utf-8")
+    (ws / "dir" / "third.js").write_text("console.log(3);", encoding="utf-8")
+
+    opened_urls: list[str] = []
+    uploaded_paths: list[str] = []
+    exported_paths: list[str] = []
+    active_bridges: list[Any] = []
+
+    def _upload_fn(src: Path, guest_path: str) -> dict[str, Any]:
+        data = src.read_bytes()
+        uploaded_paths.append(guest_path)
+        return {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+    def _export_fn(guest_path: str) -> dict[str, Any]:
+        exported_paths.append(guest_path)
+        data = f"content:{guest_path}".encode("utf-8")
+        return {"data": data, "sha256": hashlib.sha256(data).hexdigest()}
+
+    bridge = SimpleNamespace(
+        device_id="sb-encode-1",
+        instance_id="inst-encode-1",
+        access_mode="browser-only",
+        browser_ready=True,
+        vm_isolated=True,
+        session_id="sess-1",
+        disposable=True,
+        network_policy="none",
+        socket_ready=lambda: True,
+        upload_transfer_fn=lambda: _upload_fn,
+        export_transfer_fn=lambda: _export_fn,
+    )
+    active_bridges.append(bridge)
+
+    async def _fake_call(_device_id, method, params=None, **_kw):
+        params = params or {}
+        if method == "browser.open":
+            opened_urls.append(params["url"])
+            return {"structuredContent": {"request_id": "r1", "result": {"status": "completed", "target": {"id": "p1", "url": params["url"]}}}}
+        if method == "browser.observe":
+            return {"structuredContent": {"request_id": "r2", "result": {"status": "completed", "target": {"id": "p1"}, "title": "OK", "text": "Count: 1"}}}
+        if method == "browser.action" and params.get("action") == "console":
+            return {"structuredContent": {"request_id": "r3", "result": {"status": "completed", "pageerror_captured": True, "errors_dropped": 0, "entries": []}}}
+        if method == "browser.action":
+            return {"structuredContent": {"request_id": "r4", "result": {"status": "completed", "target": {"id": "p1"}, "result": []}}}
+        return {"structuredContent": {"request_id": "r5", "result": {"status": "completed"}}}
+
+    fake_app = SimpleNamespace(
+        data_dir=tmp_path,
+        default_workspace=ws,
+        computers=SimpleNamespace(
+            guest_bridges=lambda: tuple(active_bridges),
+            guest_bridge=lambda did: active_bridges[0] if active_bridges and active_bridges[0].device_id == did else None,
+            rows=lambda: [],
+            project=lambda _sid=None: {"devices": []},
+            call=_fake_call,
+        ),
+    )
+
+    # 1. Staged entryFile containing '#' is percent-encoded in the file:///workspace/... URL.
+    ok_res = await dv.verify_web_deliverable_fast(
+        fake_app,
+        session_id="sess-1",
+        surface="sandbox_vm",
+        stage_files=["dir/a#b.html"],
+        entry_file="dir/a#b.html",
+        interactions=[{"action": "click", "selector": "#inc", "expectText": "Count: 1"}],
+        workspace_root=ws,
+    )
+    assert ok_res["state"] == "verified_fast"
+    assert opened_urls[-1].endswith("/dir/a%23b.html")
+
+    # 2. Revocation between staged file 1 and file 2 stops before file 2 and returns truthful partial receipt.
+    uploaded_paths.clear()
+
+    def _revoke_after_first_upload(src: Path, guest_path: str) -> dict[str, Any]:
+        receipt = _upload_fn(src, guest_path)
+        active_bridges.clear()
+        return receipt
+
+    bridge.upload_transfer_fn = lambda: _revoke_after_first_upload
+    partial_stage_res = await dv.verify_web_deliverable_fast(
+        fake_app,
+        session_id="sess-1",
+        surface="sandbox_vm",
+        stage_files=["dir/a#b.html", "dir/second.js", "dir/third.js"],
+        entry_file="dir/a#b.html",
+        interactions=[{"action": "click", "selector": "#inc", "expectText": "Count: 1"}],
+        workspace_root=ws,
+    )
+    assert partial_stage_res["state"] == "unknown"
+    assert len(uploaded_paths) == 1
+    assert partial_stage_res["stagedFiles"]["partial"] is True
+    assert [f["relativePath"] for f in partial_stage_res["stagedFiles"]["files"]] == ["dir/a#b.html"]
+
+    # 3. Revocation between exported artifact 1 and artifact 2 stops before artifact 2 and returns partial receipt.
+    active_bridges.append(bridge)
+    bridge.upload_transfer_fn = lambda: _upload_fn
+    exported_paths.clear()
+
+    def _revoke_after_first_export(guest_path: str) -> dict[str, Any]:
+        res = _export_fn(guest_path)
+        active_bridges.clear()
+        return res
+
+    bridge.export_transfer_fn = lambda: _revoke_after_first_export
+    partial_export_res = await dv.verify_web_deliverable_fast(
+        fake_app,
+        session_id="sess-1",
+        surface="sandbox_vm",
+        url="file:///workspace/stage-x/index.html",
+        export_artifacts=["/workspace/out/one.txt", "/workspace/out/two.txt"],
+        interactions=[{"action": "click", "selector": "#inc", "expectText": "Count: 1"}],
+        export_root=tmp_path / "partial-exports",
+    )
+    assert partial_export_res["state"] == "unknown"
+    assert exported_paths == ["/workspace/out/one.txt"]
+    assert partial_export_res["exportedArtifacts"]["partial"] is True
+    assert [f["guestPath"] for f in partial_export_res["exportedArtifacts"]["files"]] == ["/workspace/out/one.txt"]
