@@ -48,6 +48,8 @@ def _resources_sig(db):
 
 def _artifacts_dir_stamp(db):
     directory = root(db)
+    if directory is None:
+        return ('pathless',)
     try:
         st = os.stat(directory)
     except FileNotFoundError:
@@ -203,6 +205,11 @@ def _should_skip_idle_sweep(service, now):
         return now - last < BACKGROUND_SWEEP_INTERVAL
     if now - last < BACKGROUND_SWEEP_INTERVAL:
         return True
+    # Enforce a bounded periodic full reconciliation regardless of stamps so
+    # in-memory-only root drops or external filesystem anomalies always recover.
+    if now - last >= BACKGROUND_IDLE_MAX_INTERVAL:
+        _reset_idle_gc_state(service)
+        return False
     try:
         db = service.db
         if db.in_transaction:
@@ -210,21 +217,27 @@ def _should_skip_idle_sweep(service, now):
         dir_stamp = _artifacts_dir_stamp(db)
         if dir_stamp is None:
             return False
-        res_sig = _resources_sig(db)
         witness = _db_witness(db)
+    except (AttributeError, OSError, sqlite3.Error):
+        return False
+    # O(1) check first (2 PRAGMAs + 1 stat, zero table scan): if neither
+    # SQLite nor artifacts/ changed since the last proven clean full pass,
+    # skip until BACKGROUND_IDLE_MAX_INTERVAL forces a fresh reconciliation.
+    clean_witness = getattr(service, '_gc_clean_witness', None)
+    if clean_witness is not None and (witness, dir_stamp) == clean_witness:
+        from .performance_diagnostics import count
+        count(service, 'storage.gc.sweepsSkipped')
+        return True
+    # SQLite changed; inspect state_resources signature only on the slow path
+    # to distinguish unrelated metadata/command writes from resource churn.
+    try:
+        res_sig = _resources_sig(db)
     except (AttributeError, OSError, sqlite3.Error):
         return False
     clean_resources = getattr(service, '_gc_clean_resources', None)
     if clean_resources is not None and (res_sig, dir_stamp) != clean_resources:
         _reset_idle_gc_state(service)
         return False
-    # If neither SQLite nor artifacts/ changed since the last clean completed
-    # sweep, no new unreferenced resource or orphan file can exist.
-    clean_witness = getattr(service, '_gc_clean_witness', None)
-    if clean_witness is not None and (witness, dir_stamp) == clean_witness:
-        from .performance_diagnostics import count
-        count(service, 'storage.gc.sweepsSkipped')
-        return True
     streak = getattr(service, '_gc_clean_streak', 0)
     interval = min(BACKGROUND_IDLE_MAX_INTERVAL, BACKGROUND_SWEEP_INTERVAL * (1 << streak))
     if now - last < interval:
@@ -360,52 +373,28 @@ async def _maintenance_async(service):
     catchup_deadline = None
     drain_deadline = None
     after = getattr(service, '_resource_prune_after', '')
+    started_after = after
     complete = False
     scan_complete = False
     removed = {}
     clean_post_witness = None
     clean_post_resources = None
-    scan_skipped_stamp = None
+    scan_start_dir_stamp = None
     started = time.monotonic()
     outcome = 'interrupted'
     stage = 'root-capture-unavailable'
 
     def live_roots():
-        from .client_views import ClientRecord
-        state = service._state
-        if isinstance(state, dict) and state.get('_viewRecoveryPending'):
-            return None
-        clients = getattr(service, 'clients', None)
-        records = list(clients.records.values()) if clients is not None else []
-        if any(isinstance(row, dict) and dict.get(row, '_viewRecoveryPending') for row in records):
+        state = _roots(service)
+        rows = state if isinstance(state, list) else [state]
+        if any(isinstance(row, dict) and row.get('_viewRecoveryPending') for row in rows):
             return None
         # Mutable objects stay on the event-loop owner. This walks references
-        # without decoding JSON or hydrating ColdRecords. Untouched ClientRecords
-        # loaded from SQLite are disjoint trees whose references are cached once
-        # and invalidated immediately on any write or mutable-container escape.
+        # without decoding JSON or hydrating ColdRecords. A short time/field
+        # admission limit here made otherwise valid large installations defer
+        # forever; the canonical cycle/traversal guard still fails closed.
         with measure(service, 'storage.gc.roots.live', synchronous=True):
-            live_list = [state]
-            cached_records = []
-            for record in records:
-                if isinstance(record, ClientRecord) and not record._mutated:
-                    cached_records.append(record)
-                else:
-                    live_list.append(record)
-            counts = [0]
-            walk_target = live_list if clients is not None else state
-            found = set(references(walk_target, container_count=counts))
-            total_containers = counts[0]
-            for record in cached_records:
-                entry = record._cached_refs
-                if entry is None:
-                    rec_counts = [0]
-                    entry = (frozenset(references(record, container_count=rec_counts)), rec_counts[0])
-                    record._cached_refs = entry
-                total_containers += entry[1]
-                if total_containers > 1_000_000:
-                    raise ValueError('Resource reference graph exceeds the traversal limit.')
-                found.update(entry[0])
-            return found
+            return set(references(state))
 
     def durable_roots(snapshot):
         with measure(service, 'storage.gc.roots.durable', synchronous=True):
@@ -423,20 +412,21 @@ async def _maintenance_async(service):
 
     def capture_clean_post():
         nonlocal clean_post_witness, clean_post_resources
+        # Only certify cleanliness when the full keyspace from '' to EOF and
+        # the full unindexed scan completed with zero removals, zero catchups,
+        # and an unchanged DB witness and artifacts directory stamp across the
+        # entire proven pass.
         if (outcome == 'completed' and complete and scan_complete
+                and started_after == '' and catchups == 0
                 and not any(removed.values()) and not getattr(service, '_resource_prune_after', '')
+                and snapshot_witness is not None and scan_start_dir_stamp is not None
                 and not service.db.in_transaction):
             try:
+                cur_witness = _db_witness(service.db)
                 dir_stamp = _artifacts_dir_stamp(service.db)
-                if dir_stamp is not None:
-                    res_sig = _resources_sig(service.db)
-                    # If this pass reused the prior unindexed scan stamp, only
-                    # preserve cleanliness when artifacts/ and state_resources
-                    # still match that exact stamp at completion.
-                    if scan_skipped_stamp is not None and (dir_stamp, res_sig) != scan_skipped_stamp:
-                        return
-                    clean_post_witness = (_db_witness(service.db), dir_stamp)
-                    clean_post_resources = (res_sig, dir_stamp)
+                if cur_witness == snapshot_witness and dir_stamp == scan_start_dir_stamp:
+                    clean_post_witness = (cur_witness, dir_stamp)
+                    clean_post_resources = (_resources_sig(service.db), dir_stamp)
             except (AttributeError, OSError, sqlite3.Error):
                 pass
 
@@ -503,20 +493,20 @@ async def _maintenance_async(service):
         async with service.lock:
             if unavailable():
                 return
-            clean_scan = getattr(service, '_gc_clean_scan_stamp', None)
-            if (clean_scan is not None and getattr(service, '_resource_scan', None) is None
-                    and not service.db.in_transaction):
-                try:
-                    if (_artifacts_dir_stamp(service.db), _resources_sig(service.db)) == clean_scan:
-                        scan_complete = True
-                        scan_skipped_stamp = clean_scan
-                except (AttributeError, OSError, sqlite3.Error):
-                    pass
             with measure(service, 'storage.gc.roots', synchronous=True):
                 initial = live_roots()
                 snapshot_witness = db_witness() if not service.db.in_transaction else None
                 walk_start_witness = snapshot_witness
                 snapshot = resource_roots.capture(service.db)
+            try:
+                scan_start_dir_stamp = _artifacts_dir_stamp(service.db)
+            except (AttributeError, OSError, sqlite3.Error):
+                scan_start_dir_stamp = None
+            clean_scan = getattr(service, '_gc_clean_scan_stamp', None)
+            if (clean_scan is not None and getattr(service, '_resource_scan', None) is None
+                    and snapshot_witness is not None and scan_start_dir_stamp is not None
+                    and (snapshot_witness, scan_start_dir_stamp) == clean_scan):
+                scan_complete = True
         stage = 'durable-roots-unavailable'
         saved = await settle_worker(durable_roots, snapshot) if initial is not None else set()
         if initial is not None:
@@ -657,7 +647,7 @@ async def _maintenance_async(service):
             if clean_post_witness is not None and clean_post_resources is not None:
                 service._gc_clean_witness = clean_post_witness
                 service._gc_clean_resources = clean_post_resources
-                service._gc_clean_scan_stamp = (clean_post_resources[1], clean_post_resources[0])
+                service._gc_clean_scan_stamp = clean_post_witness
                 service._gc_clean_streak = min(getattr(service, '_gc_clean_streak', 0) + 1, 4)
             else:
                 _reset_idle_gc_state(service)

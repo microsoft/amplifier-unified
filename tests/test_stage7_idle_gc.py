@@ -1,7 +1,6 @@
 """Regression tests for Stage 7 idle GC optimizations."""
 
 import asyncio
-import copy
 import json
 import sqlite3
 from types import SimpleNamespace
@@ -9,7 +8,6 @@ from types import SimpleNamespace
 import pytest
 
 from amplifier_web import resource_files as files, storage_migration
-from amplifier_web.client_views import ClientRecord, ClientViews
 from amplifier_web.performance_diagnostics import PerformanceDiagnostics
 
 
@@ -20,7 +18,7 @@ def database(path):
     return db
 
 
-def test_inline_reference_edges_cache_hits_and_detects_corruption_without_retaining_payload(
+def test_inline_reference_edges_cache_hits_corruption_drop_ids_and_padded_blob(
     tmp_path, monkeypatch
 ):
     db = database(tmp_path / "inline-edges.sqlite3")
@@ -29,6 +27,8 @@ def test_inline_reference_edges_cache_hits_and_detects_corruption_without_retain
         parent_val = {"nested": child, "note": "inline-body"}
         prepared = files.prepare(parent_val)
         inline = files.Detached(None, prepared.identity, prepared.text)
+        zero_prepared = files.prepare({"plain": "no-refs"})
+        zero_inline = files.Detached(None, zero_prepared.identity, zero_prepared.text)
         cache = files.ReferenceEdges(max_entries=2, max_edges=2)
         reads = []
         original = files.detached_references
@@ -38,16 +38,25 @@ def test_inline_reference_edges_cache_hits_and_detects_corruption_without_retain
             lambda row: (reads.append(row.identity), original(row))[1],
         )
 
+        # Inline with edge + zero-edge inline both cache-hit on repeat reads.
         assert cache.read(inline) == (child["$resource"],)
         assert cache.read(inline) == (child["$resource"],)
-        assert reads == [prepared.identity]
-        assert cache.misses == 1 and cache.hits == 1
-        assert cache.bytes_read == len(prepared.text.encode("utf-8"))
+        assert cache.read(zero_inline) == ()
+        assert cache.read(zero_inline) == ()
+        assert reads == [prepared.identity, zero_prepared.identity]
+        assert cache.misses == 2 and cache.hits == 2
+        assert cache.bytes_read == len(prepared.text.encode("utf-8")) + len(
+            zero_prepared.text.encode("utf-8")
+        )
         # Separate inline cache must never populate blob `entries` or retain payload text.
         assert not cache.entries
+        assert len(cache.inline_entries) == 2
+        for key in cache.inline_entries:
+            assert all(not isinstance(part, str) or len(part) <= 64 for part in key)
+
+        # drop_ids() evicts matching inline entries cleanly.
+        cache.drop_ids([zero_prepared.identity])
         assert len(cache.inline_entries) == 1
-        key = next(iter(cache.inline_entries))
-        assert all(not isinstance(part, str) or len(part) <= 64 for part in key)
 
         # Corrupted inline content under the same identity must miss cache and fail closed.
         corrupted_text = prepared.text.replace("inline-body", "tampered-xx")
@@ -55,6 +64,18 @@ def test_inline_reference_edges_cache_hits_and_detects_corruption_without_retain
         with pytest.raises(ValueError, match="conflicts with its identity"):
             cache.read(corrupted)
         assert len(cache.inline_entries) == 1
+
+        # A whitespace-padded $blob pointer > 128 chars must NOT use inline_entries:
+        # deleting the backing file must fail closed on the next read.
+        blob_ref = files.put(db, {"blob": "file-backed"})
+        db.commit()
+        padded_index = json.dumps({"$blob": blob_ref["$resource"]}) + (" " * 140)
+        padded = files.Detached(files.root(db), blob_ref["$resource"], padded_index)
+        assert cache.read(padded) == ()
+        assert all(k[0] != blob_ref["$resource"] for k in cache.inline_entries)
+        (files.root(db) / (blob_ref["$resource"] + ".json")).unlink()
+        with pytest.raises((OSError, ValueError)):
+            cache.read(padded)
 
         # Bounds enforcement: max_entries=2 and max_edges=2 must evict LRU and skip oversized lists.
         c1 = files.put(db, {"n": 1})
@@ -76,120 +97,6 @@ def test_inline_reference_edges_cache_hits_and_detects_corruption_without_retain
         db.close()
 
 
-async def test_client_record_caches_untouched_live_roots_and_invalidates_on_mutation(
-    tmp_path, monkeypatch
-):
-    db = database(tmp_path / "client-roots.sqlite3")
-    try:
-        keep_a = files.put(db, {"client": "a"})
-        keep_b = files.put(db, {"client": "b"})
-        db.execute("CREATE TABLE IF NOT EXISTS client_views (id TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        db.execute(
-            "INSERT INTO client_views VALUES (?, ?)",
-            ("c-clean", json.dumps({"kind": "web", "selectedSessionId": "s1", "attachments": {"d": [keep_a]}})),
-        )
-        db.execute(
-            "INSERT INTO client_views VALUES (?, ?)",
-            ("c-mutated", json.dumps({"kind": "web", "selectedSessionId": "s2", "attachments": {"d": [keep_b]}})),
-        )
-        db.commit()
-
-        service = SimpleNamespace(
-            db=db,
-            _state={"revision": 1},
-            closed=False,
-            lock=asyncio.Lock(),
-            performance_diagnostics=PerformanceDiagnostics(),
-        )
-        service.clients = ClientViews(service)
-        clean_rec = service.clients.records["c-clean"]
-        mut_rec = service.clients.records["c-mutated"]
-        assert isinstance(clean_rec, ClientRecord) and not clean_rec._mutated
-        assert isinstance(mut_rec, ClientRecord) and not mut_rec._mutated
-
-        # Scalar reads and deepcopy must keep ClientRecord clean.
-        assert clean_rec.get("selectedSessionId") == "s1"
-        assert clean_rec["kind"] == "web"
-        copied = copy.deepcopy(clean_rec)
-        assert type(copied) is dict
-        assert not clean_rec._mutated
-        # json.dumps() on a dict subclass invokes .items() in CPython, so test separately
-        # that a fresh ClientRecord fails closed if serialized via json.dumps().
-        probe = ClientRecord({"kind": "web", "view": {}})
-        _ = json.dumps(probe)
-        assert probe._mutated
-
-        walked_ids = []
-        orig_references = files.references
-
-        def counting_references(value, *, budget=None, container_count=None):
-            if isinstance(value, ClientRecord):
-                walked_ids.append(dict.get(value, "selectedSessionId"))
-            yield from orig_references(value, budget=budget, container_count=container_count)
-
-        monkeypatch.setattr(files, "references", counting_references)
-
-        # Pass 1 populates cached refs once for each untouched ClientRecord.
-        await storage_migration._maintenance_async(service)
-        assert walked_ids == ["s1", "s2"]
-        assert clean_rec._cached_refs is not None and keep_a["$resource"] in clean_rec._cached_refs[0]
-        assert not clean_rec._mutated
-
-        # Pass 2 reuses cached refs without re-walking untouched ClientRecords.
-        walked_ids.clear()
-        await storage_migration._maintenance_async(service)
-        assert walked_ids == []
-
-        # Direct dict mutation (without going through ClientViews.dirty) must invalidate cache
-        # and retain the newly referenced resource against collection.
-        late_ref = files.put(db, {"late": "direct-mutation"})
-        db.commit()
-        service.clients.records["c-mutated"]["attachments"] = {"draft": [late_ref]}
-        assert mut_rec._mutated and mut_rec._cached_refs is None
-        assert not clean_rec._mutated
-
-        await storage_migration._maintenance_async(service)
-        # c-clean stayed cached (not walked); late_ref in c-mutated was protected from pruning!
-        assert walked_ids == []
-        assert db.execute(
-            "SELECT 1 FROM state_resources WHERE id=?", (late_ref["$resource"],)
-        ).fetchone()
-    finally:
-        await storage_migration.close_maintenance(service)
-        if getattr(service, "_resource_scan", None):
-            service._resource_scan.close()
-        db.close()
-
-
-def test_client_record_container_escape_marks_mutated():
-    rec = ClientRecord({"kind": "web", "view": {"draft": "hi"}, "count": 3, "flag": True, "none": None})
-    assert rec["kind"] == "web"
-    assert rec.get("count") == 3
-    assert rec.get("flag") is True
-    assert rec.get("none") is None
-    assert rec.get("missing", []) == []
-    assert not rec._mutated
-
-    # Accessing a mutable nested container must flip _mutated.
-    _ = rec.get("view")
-    assert rec._mutated
-
-    for op in (
-        lambda r: r["view"],
-        lambda r: r.values(),
-        lambda r: r.items(),
-        lambda r: r.copy(),
-        lambda r: r | {},
-        lambda r: r.setdefault("x", 1),
-        lambda r: r.update({"x": 1}),
-        lambda r: r.pop("kind"),
-        lambda r: r.clear(),
-    ):
-        fresh = ClientRecord({"kind": "web", "view": {}})
-        op(fresh)
-        assert fresh._mutated
-
-
 async def test_clean_drain_pages_skip_live_roots_and_still_prune_stale_on_later_page(
     tmp_path, monkeypatch
 ):
@@ -207,7 +114,7 @@ async def test_clean_drain_pages_skip_live_roots_and_still_prune_stale_on_later_
         monkeypatch.setattr(storage_migration, "BACKGROUND_PRUNE_LIMIT", 2)
 
         # Pass 1 finishes the multi-page unindexed scan of all 6 artifacts and records
-        # the clean scan stamp.
+        # the clean scan stamp bound to (db_witness, dir_stamp).
         await storage_migration._maintenance_async(service)
         assert service._resource_prune_after == ""
         assert service._gc_clean_scan_stamp is not None
@@ -227,7 +134,6 @@ async def test_clean_drain_pages_skip_live_roots_and_still_prune_stale_on_later_
         before_live = service.performance_diagnostics.snapshot()["operations"]["storage.gc.roots.live"]["count"]
         await storage_migration._maintenance_async(service)
         after_live = service.performance_diagnostics.snapshot()["operations"]["storage.gc.roots.live"]["count"]
-        # Garbage must be pruned even when it lands on a subsequent drain page.
         assert db.execute(
             "SELECT 1 FROM state_resources WHERE id=?", (garbage["$resource"],)
         ).fetchone() is None
@@ -239,7 +145,106 @@ async def test_clean_drain_pages_skip_live_roots_and_still_prune_stale_on_later_
         db.close()
 
 
-async def test_idle_maintenance_skips_unchanged_db_backs_off_and_resets_on_change(
+async def test_external_commit_during_drain_shortcut_never_certifies_clean(tmp_path, monkeypatch):
+    db_path = tmp_path / "two-conn.sqlite3"
+    db = database(db_path)
+    other = sqlite3.connect(db_path, timeout=5)
+    try:
+        db.execute("CREATE TABLE IF NOT EXISTS client_views (id TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        refs = [files.put(db, {"idx": i}) for i in range(3)]
+        db.execute("INSERT INTO client_views VALUES (?, ?)", ("c1", json.dumps({"refs": refs})))
+        db.commit()
+
+        service = SimpleNamespace(
+            db=db,
+            _state={},
+            closed=False,
+            lock=asyncio.Lock(),
+            performance_diagnostics=PerformanceDiagnostics(),
+        )
+        monkeypatch.setattr(storage_migration, "BACKGROUND_PRUNE_LIMIT", 2)
+
+        # Warm clean scan stamp first so pass 2 takes the drain-page shortcut on page 2.
+        await storage_migration._maintenance_async(service)
+        assert service._gc_clean_scan_stamp is not None
+
+        real_sleep = asyncio.sleep
+        deleted = []
+
+        async def delete_on_yield(delay):
+            if not deleted:
+                other.execute("DELETE FROM client_views WHERE id='c1'")
+                other.commit()
+                deleted.append(True)
+            await real_sleep(delay)
+
+        monkeypatch.setattr(storage_migration.asyncio, "sleep", delete_on_yield)
+        await storage_migration._maintenance_async(service)
+        assert deleted == [True]
+        # External commit occurred mid-pass: cleanliness MUST NOT be certified!
+        assert service._gc_clean_witness is None
+        assert service._gc_clean_streak == 0
+
+        # Subsequent sweep runs cleanly and collects all 3 unreferenced resources.
+        monkeypatch.setattr(storage_migration.asyncio, "sleep", real_sleep)
+        await storage_migration._maintenance_async(service)
+        assert db.execute("SELECT COUNT(*) FROM state_resources").fetchone()[0] == 0
+    finally:
+        await storage_migration.close_maintenance(service)
+        if getattr(service, "_resource_scan", None):
+            service._resource_scan.close()
+        other.close()
+        db.close()
+
+
+async def test_same_count_same_max_rowid_replacement_still_scans_unindexed_orphan(tmp_path):
+    db_path = tmp_path / "replace-rowid.sqlite3"
+    db = database(db_path)
+    other = sqlite3.connect(db_path, timeout=5)
+    try:
+        file_ref = files.put(db, {"kind": "file-backed", "n": 1})
+        db.commit()
+        orphan_path = files.root(db) / (file_ref["$resource"] + ".json")
+        assert orphan_path.exists()
+
+        service = SimpleNamespace(
+            db=db,
+            _state={"keep": file_ref},
+            closed=False,
+            lock=asyncio.Lock(),
+            performance_diagnostics=PerformanceDiagnostics(),
+        )
+        await storage_migration._maintenance_async(service)
+        assert service._gc_clean_scan_stamp is not None
+        orig_rowid = db.execute(
+            "SELECT rowid FROM state_resources WHERE id=?", (file_ref["$resource"],)
+        ).fetchone()[0]
+
+        # External writer deletes file_ref's row (leaving its artifact file on disk) and
+        # inserts an inline resource at the exact same rowid, preserving COUNT(*) and MAX(rowid)
+        # without touching artifacts/ directory entries.
+        inline_prep = files.prepare({"kind": "inline-replacement"})
+        other.execute("DELETE FROM state_resources WHERE id=?", (file_ref["$resource"],))
+        other.execute(
+            "INSERT INTO state_resources(rowid, id, value) VALUES (?, ?, ?)",
+            (orig_rowid, inline_prep.identity, inline_prep.text),
+        )
+        other.commit()
+        service._state = {"keep": {"$resource": inline_prep.identity}}
+
+        # Because _gc_clean_scan_stamp is bound to db_witness, the next pass MUST run
+        # sweep_unindexed_locked() and unlink the orphan file.
+        await storage_migration._maintenance_async(service)
+        assert not orphan_path.exists()
+    finally:
+        await storage_migration.close_maintenance(service)
+        if getattr(service, "_resource_scan", None):
+            service._resource_scan.close()
+        other.close()
+        db.close()
+
+
+async def test_idle_maintenance_skips_o1_bounds_at_max_interval_backs_off_and_resets(
     tmp_path, monkeypatch
 ):
     db = database(tmp_path / "idle-skip.sqlite3")
@@ -264,38 +269,72 @@ async def test_idle_maintenance_skips_unchanged_db_backs_off_and_resets_on_chang
         assert service._gc_clean_streak == 1
         assert service._gc_clean_witness is not None
 
-        # 65s later with zero DB or artifacts/ changes: exact O(1) skip!
+        # 65s later with zero DB or artifacts/ changes: O(1) skip without calling _resources_sig().
+        sig_calls = []
+        real_sig = storage_migration._resources_sig
+        monkeypatch.setattr(
+            storage_migration, "_resources_sig", lambda d: (sig_calls.append(1), real_sig(d))[1]
+        )
         clock[0] += 65.0
         prev_task = service._storage_maintenance_task
         storage_migration.maintenance(service)
         assert service._storage_maintenance_task is prev_task
+        assert sig_calls == []
         assert service.performance_diagnostics.snapshot()["counters"]["storage.gc.sweepsSkipped"] == 1
+        monkeypatch.setattr(storage_migration, "_resources_sig", real_sig)
 
-        # Unrelated DB write (not changing state_resources or artifacts/) uses exponential backoff:
-        # streak=1 -> 120s interval, so 65s still skips; at 125s it runs and bumps streak=2.
+        # In-memory-only root drop without SQLite write MUST still recover once
+        # BACKGROUND_IDLE_MAX_INTERVAL (600s) elapses.
+        service._state.clear()
+        clock[0] += storage_migration.BACKGROUND_IDLE_MAX_INTERVAL
+        storage_migration.maintenance(service)
+        assert service._storage_maintenance_task is not prev_task
+        await service._storage_maintenance_task
+        assert db.execute(
+            "SELECT 1 FROM state_resources WHERE id=?", (keep["$resource"],)
+        ).fetchone() is None
+        # Removal resets clean streak to 0.
+        assert service._gc_clean_streak == 0
+
+        # Establish a new retained resource and clean baseline (streak=1).
+        keep2 = files.put(db, {"keep": 2})
+        db.commit()
+        service._state["keep"] = keep2
+        clock[0] += 65.0
+        storage_migration.maintenance(service)
+        await service._storage_maintenance_task
+        assert service._gc_clean_streak == 1
+
+        # Unrelated DB write uses exponential backoff (streak=1 -> 120s).
         db.execute("CREATE TABLE IF NOT EXISTS dummy_rev (id INTEGER PRIMARY KEY, rev INTEGER)")
         db.execute("INSERT OR REPLACE INTO dummy_rev VALUES (1, 1)")
         db.commit()
+        clock[0] += 65.0
+        prev_task = service._storage_maintenance_task
         storage_migration.maintenance(service)
         assert service._storage_maintenance_task is prev_task
-        assert service.performance_diagnostics.snapshot()["counters"]["storage.gc.sweepsSkipped"] == 2
 
-        clock[0] += 60.0  # 125s since last sweep -> >= 120s backoff
+        clock[0] += 60.0  # 125s >= 120s backoff
         storage_migration.maintenance(service)
         assert service._storage_maintenance_task is not prev_task
         await service._storage_maintenance_task
         assert service._gc_clean_streak == 2
 
-        # Adding a new resource row resets backoff immediately back to 60s.
-        extra = files.put(db, {"extra": True})
-        db.commit()
-        service._state["extra"] = extra
-        clock[0] += 65.0  # < 240s backoff, but >= 60s because state_resources changed
+        # Dropping an unindexed orphan file into artifacts/ resets backoff immediately back to 60s.
+        orphan = files.root(db) / ("a" * 64 + ".json")
+        orphan.write_text("{}", encoding="utf-8")
+        clock[0] += 65.0  # < 240s backoff, but >= 60s because artifacts/ dir stamp changed
         prev_task = service._storage_maintenance_task
         storage_migration.maintenance(service)
         assert service._storage_maintenance_task is not prev_task
         await service._storage_maintenance_task
-        assert service._gc_clean_streak == 1
+        assert not orphan.exists()
+
+        # Resumed cursor pass (_resource_prune_after != '') must NEVER certify cleanliness.
+        service._resource_prune_after = "0"
+        await storage_migration._maintenance_async(service)
+        assert service._gc_clean_witness is None
+        assert service._gc_clean_streak == 0
 
         # Explicit test override (_last_storage_sweep = 0) always runs immediately.
         service._last_storage_sweep = 0
@@ -303,6 +342,42 @@ async def test_idle_maintenance_skips_unchanged_db_backs_off_and_resets_on_chang
         storage_migration.maintenance(service)
         assert service._storage_maintenance_task is not prev_task
         await service._storage_maintenance_task
+    finally:
+        await storage_migration.close_maintenance(service)
+        if getattr(service, "_resource_scan", None):
+            service._resource_scan.close()
+        db.close()
+
+
+async def test_in_memory_database_maintenance_and_idle_skip_succeed(monkeypatch):
+    db = sqlite3.connect(":memory:", timeout=0)
+    db.execute("CREATE TABLE state_resources (id TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    prep = files.prepare({"in_mem": True})
+    db.execute("INSERT INTO state_resources VALUES (?, ?)", (prep.identity, prep.text))
+    db.commit()
+    service = SimpleNamespace(
+        db=db,
+        _state={"keep": {"$resource": prep.identity}},
+        closed=False,
+        lock=asyncio.Lock(),
+        performance_diagnostics=PerformanceDiagnostics(),
+    )
+    try:
+        clock = [1000.0]
+        monkeypatch.setattr(storage_migration.time, "monotonic", lambda: clock[0])
+
+        storage_migration.maintenance(service)
+        await service._storage_maintenance_task
+        assert service._storage_maintenance_error is None
+        assert service._gc_clean_witness is not None
+        assert service._gc_clean_streak == 1
+
+        # Idle call 65s later on pathless :memory: DB must skip cleanly without TypeError.
+        clock[0] += 65.0
+        prev_task = service._storage_maintenance_task
+        storage_migration.maintenance(service)
+        assert service._storage_maintenance_task is prev_task
+        assert service.performance_diagnostics.snapshot()["counters"]["storage.gc.sweepsSkipped"] == 1
     finally:
         await storage_migration.close_maintenance(service)
         if getattr(service, "_resource_scan", None):

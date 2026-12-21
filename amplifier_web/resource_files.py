@@ -540,7 +540,7 @@ class ReferenceBudget:
         return value
 
 
-def references(value, *, budget=None, container_count=None):
+def references(value, *, budget=None):
     """Walk containers, not every scalar, without hydrating cold payloads.
 
     Shared projections can expose the same mutable graph several times. Retain
@@ -559,8 +559,7 @@ def references(value, *, budget=None, container_count=None):
         if identity in seen:
             continue
         if isinstance(current, dict):
-            if (type(current) is dict or isinstance(current, ColdRecord)
-                    or getattr(type(current), '_raw_dict_walk', False)):
+            if type(current) is dict or isinstance(current, ColdRecord):
                 reference, children = dict.get(current, '$resource'), dict.values(current)
                 owner = getattr(current, '_working_execution', None)
                 if owner is not None:
@@ -590,8 +589,6 @@ def references(value, *, budget=None, container_count=None):
                     kind not in scalars
                     and isinstance(child, (Mapping, list))):
                 pending.append(child)
-    if container_count is not None:
-        container_count[0] = len(seen)
 
 
 def retained_references(db, state, *, budget=None, phase=None):
@@ -680,16 +677,23 @@ def detached_references(source):
 
 
 class ReferenceEdges:
-    """Bounded derived edges for validated immutable files, never body values.
+    """Bounded derived edges for validated immutable resources, never body values.
 
-    An entry is usable only for the same exact Detached index and unchanged
-    device/inode/size/mtime/ctime. Changed, missing, or non-regular files must be
-    revalidated or refuse collection; a cached graph is never deletion authority.
-    Inline resources are deliberately not cached: their index is their payload.
+    File-backed entries in ``entries`` are usable only for the exact Detached
+    index and unchanged device/inode/size/mtime/ctime. Changed, missing, or
+    non-regular files must be revalidated or refuse collection; a cached graph
+    is never deletion authority.
 
-    When ``cache_path`` is provided, validated edges are persisted in a separate
-    rebuildable SQLite file so cold server restarts avoid re-reading gigabytes
-    of immutable artifacts just to rebuild the reference graph.
+    Validated inline rows are cached separately in ``inline_entries`` keyed by
+    ``(identity, byte_length, sha256_digest)`` (only when the SHA-256 of the
+    inline payload matches ``identity``), so inline payload text is never
+    retained in RAM or written to disk. Both ``entries`` and ``inline_entries``
+    are independently bounded by ``max_entries`` and ``max_edges``.
+
+    When ``cache_path`` is provided, validated file-backed edges are persisted
+    in a separate rebuildable SQLite file so cold server restarts avoid
+    re-reading gigabytes of immutable artifacts just to rebuild the reference
+    graph.
     """
     _CACHE_SCHEMA_VERSION = 1
 
@@ -823,7 +827,12 @@ class ReferenceEdges:
 
     def drop_ids(self, identities):
         ids = [identity for identity in identities if isinstance(identity, str)]
-        if not ids or self._cache_path is None:
+        if not ids:
+            return
+        id_set = set(ids)
+        for key in [k for k in self.inline_entries if k[0] in id_set]:
+            self._drop_inline(key)
+        if self._cache_path is None:
             return
         with self._cache_lock:
             if self._cache_db is None and not self._cache_path.exists():
@@ -902,15 +911,18 @@ class ReferenceEdges:
                 return cached
         else:
             # Inline rows are keyed by (identity, byte_length, sha256_digest)
-            # in a separate bounded LRU so payload text is never retained in RAM
-            # and any modified/corrupted inline value always misses and re-validates.
+            # in a separate bounded LRU so payload text is never retained in RAM.
+            # Gate on digest.hex() == source.identity so corrupted rows and
+            # oversized whitespace-padded $blob pointers never use inline cache.
             encoded = source.indexed.encode('utf-8')
-            inline_key = (source.identity, len(encoded), hashlib.sha256(encoded).digest())
-            prior_inline = self.inline_entries.get(inline_key)
-            if prior_inline is not None:
-                self.inline_entries.move_to_end(inline_key)
-                self.hits += 1
-                return prior_inline
+            digest = hashlib.sha256(encoded).digest()
+            if digest.hex() == source.identity:
+                inline_key = (source.identity, len(encoded), digest)
+                prior_inline = self.inline_entries.get(inline_key)
+                if prior_inline is not None:
+                    self.inline_entries.move_to_end(inline_key)
+                    self.hits += 1
+                    return prior_inline
         self._drop(source)
         self.misses += 1
         edges = tuple(set(detached_references(source)))
@@ -924,7 +936,7 @@ class ReferenceEdges:
         if blob:
             self._remember(source, signature, edges)
             self._stage_disk(source, signature, edges)
-        else:
+        elif inline_key is not None:
             self._remember_inline(inline_key, edges)
         return edges
 

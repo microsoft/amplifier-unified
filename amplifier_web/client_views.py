@@ -76,107 +76,6 @@ class ClientState(MutableMapping):
         return copy.deepcopy(dict(self), memo)
 
 
-_SCALAR_TYPES = (str, int, float, bool, type(None))
-
-
-class ClientRecord(dict):
-    """Client view dict tracking whether any write or mutable-child escape occurred.
-
-    Scalar reads (such as ``selectedSessionId`` or ``kind``) keep ``_mutated``
-    False so storage GC ``live_roots()`` can reuse cached ``$resource``
-    references instead of re-walking hundreds of untouched historical client
-    records on every sweep. Any write or mutable-container access marks the
-    record mutated and clears its cache, failing closed to a full live walk.
-    """
-    __slots__ = ('_cached_refs', '_mutated')
-    _raw_dict_walk = True
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._mutated = False
-        self._cached_refs = None
-
-    def _mark_mutated(self):
-        self._mutated = True
-        self._cached_refs = None
-
-    def __getitem__(self, key):
-        value = dict.__getitem__(self, key)
-        if type(value) not in _SCALAR_TYPES:
-            self._mark_mutated()
-        return value
-
-    def get(self, key, default=None):
-        if dict.__contains__(self, key):
-            value = dict.__getitem__(self, key)
-            if type(value) not in _SCALAR_TYPES:
-                self._mark_mutated()
-            return value
-        return default
-
-    def __setitem__(self, key, value):
-        self._mark_mutated()
-        dict.__setitem__(self, key, value)
-
-    def __delitem__(self, key):
-        self._mark_mutated()
-        dict.__delitem__(self, key)
-
-    def pop(self, *args):
-        self._mark_mutated()
-        return dict.pop(self, *args)
-
-    def popitem(self):
-        self._mark_mutated()
-        return dict.popitem(self)
-
-    def clear(self):
-        self._mark_mutated()
-        dict.clear(self)
-
-    def update(self, *args, **kwargs):
-        self._mark_mutated()
-        dict.update(self, *args, **kwargs)
-
-    def setdefault(self, key, default=None):
-        self._mark_mutated()
-        return dict.setdefault(self, key, default)
-
-    def __ior__(self, other):
-        self._mark_mutated()
-        return dict.__ior__(self, other)
-
-    def __or__(self, other):
-        self._mark_mutated()
-        return dict.__or__(self, other)
-
-    def __ror__(self, other):
-        self._mark_mutated()
-        return dict.__ror__(self, other)
-
-    def values(self):
-        self._mark_mutated()
-        return dict.values(self)
-
-    def items(self):
-        self._mark_mutated()
-        return dict.items(self)
-
-    def copy(self):
-        self._mark_mutated()
-        return dict.copy(self)
-
-    def __copy__(self):
-        return self.copy()
-
-    def __deepcopy__(self, memo):
-        copied = {}
-        memo[id(self)] = copied
-        for key, value in dict.items(self):
-            copied[copy.deepcopy(key, memo)] = copy.deepcopy(value, memo)
-        return copied
-
-
 class ClientViews:
     def __init__(self, service):
         self.service = service
@@ -190,15 +89,14 @@ class ClientViews:
         self.transport_meta = {}
         service.db.execute("CREATE TABLE IF NOT EXISTS client_views (id TEXT PRIMARY KEY, value TEXT NOT NULL)")
         for identity, value in service.db.execute("SELECT id,value FROM client_views"):
-            loaded = json.loads(value)
-            loaded["canvasTabs"] = loaded.get("canvasTabs") or {}
-            _sanitize_nav_status_collapsed(loaded.get("view"))
-            self.records[identity] = ClientRecord(loaded)
+            self.records[identity] = json.loads(value)
+            self.records[identity]["canvasTabs"] = self.records[identity].get("canvasTabs") or {}
+            _sanitize_nav_status_collapsed(self.records[identity].get("view"))
             self.saved[identity] = value
-            self.saved_raw[identity] = json.dumps(loaded)
+            self.saved_raw[identity] = json.dumps(self.records[identity])
             self.startup_selections[identity] = (
-                loaded.get('selectedSessionId'),
-                loaded.get('selectedWorkspaceId'))
+                self.records[identity].get('selectedSessionId'),
+                self.records[identity].get('selectedWorkspaceId'))
 
     @staticmethod
     def _has_ip_peer(remote) -> bool:
@@ -549,11 +447,7 @@ class ClientViews:
         identity = self.current.get()
         if identity is not None:
             self.dirty.add(identity)
-            rec = self.records.get(identity)
-            if isinstance(rec, ClientRecord):
-                rec._mark_mutated()
-            return rec
-        return None
+        return self.records.get(identity) if identity is not None else None
 
     def prepare_draft(self, session_id, text, document=...):
         """Validate retained quoted commentary before a mixed view edit commits."""
