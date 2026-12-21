@@ -5,6 +5,7 @@ the artifact group) in AMPLIFIER_SECURITY_WHEELS. It never accesses the network
 or a serving runtime. The projection deliberately qualifies these dependencies,
 not the unrelated Git provider/bundle graph or live adoption.
 """
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -97,7 +98,75 @@ print(json.dumps({name:version(name) for name in ("Pillow", "filelock", "python-
 '''
 
 
-async def test_real_worker_resolution_fresh_and_supported_upgrade(tmp_path, monkeypatch):
+def test_packaged_generation_upgrade_and_rollback_preserve_baseline_receipts(tmp_path):
+    """Live packaged generation promotion and rollback preserve baseline receipts and reject tampering."""
+    from amplifier_web import application_generations as generations
+
+    home = tmp_path / "home"
+    bootstrap = tmp_path / "bootstrap"
+    dist_info = bootstrap / "lib/python3.13/site-packages/amplifier_unified-0.1.0.dist-info"
+    dist_info.mkdir(parents=True)
+    (dist_info / "METADATA").write_text("Name: amplifier-unified\nVersion: 0.1.0\n", encoding="utf-8")
+
+    def seed_generation(revision, generation, version, digest):
+        folder = generations.directory(home, revision, generation)
+        (folder / "payload/runtime").mkdir(parents=True)
+        (folder / "payload/runtime/manifest.json").write_text(
+            json.dumps({"version": version, "revision": revision, "digest": digest}), encoding="utf-8",
+        )
+        validated = {
+            "revision": revision,
+            "generation": generation,
+            "version": version,
+            "componentDigest": digest,
+            "consumerBundle": {
+                "version": version,
+                "revision": revision,
+                "target": "linux-x86_64",
+                "manifestSha256": digest,
+            },
+        }
+        (folder / "validated.json").write_text(json.dumps(validated), encoding="utf-8")
+        return folder, validated
+
+    def snapshot_tree(root):
+        return {
+            str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(root.rglob("*")) if p.is_file()
+        }
+
+    old_folder, old_validated = seed_generation("a" * 40, "1" * 32, "0.1.0", "c" * 64)
+    new_folder, new_validated = seed_generation("b" * 40, "2" * 32, "0.2.0", "d" * 64)
+    baseline_before = snapshot_tree(old_folder)
+
+    previous = generations.promote(home, old_validated, bootstrap)
+    assert generations.active(home) == previous
+    assert previous["folder"] == old_folder and previous["prefix"] == old_folder / "payload/python"
+
+    promoted = generations.promote(home, new_validated, bootstrap, retain_previous=True)
+    assert generations.active(home) == promoted
+    assert promoted["folder"] == new_folder and promoted["version"] == "0.2.0"
+    assert promoted["previous"]["generation"] == old_validated["generation"]
+    assert snapshot_tree(old_folder) == baseline_before
+    upgraded_before = snapshot_tree(new_folder)
+
+    expected_bootstrap = generations.bootstrap_identity(bootstrap)
+    with pytest.raises(ValueError, match="previous application generation"):
+        generations.restore(home, promoted, {**previous, "version": "9.9.9"},
+                            bootstrap, expected_bootstrap=expected_bootstrap)
+    with pytest.raises(ValueError, match="changed during recovery"):
+        generations.restore(home, promoted, previous, bootstrap,
+                            expected_bootstrap={**expected_bootstrap, "digest": "0" * 64})
+    assert generations.active(home) == promoted
+
+    generations.restore(home, promoted, previous, bootstrap, expected_bootstrap=expected_bootstrap)
+    assert generations.active(home) == previous
+    assert snapshot_tree(old_folder) == baseline_before
+    assert snapshot_tree(new_folder) == upgraded_before
+
+
+async def test_real_worker_fresh_resolution_excludes_vulnerable_versions(tmp_path, monkeypatch):
+    """Opt-in offline wheel resolution proves fresh worker graphs resolve above security floors."""
     wheelhouse = os.environ.get("AMPLIFIER_SECURITY_WHEELS")
     uv = shutil.which("uv")
     if not wheelhouse:
@@ -152,7 +221,7 @@ async def test_real_worker_resolution_fresh_and_supported_upgrade(tmp_path, monk
                    check=True, timeout=30)
     if output := os.environ.get("AMPLIFIER_TEST_ARTIFACTS"):
         Path(output, "security-runtime.json").write_text(json.dumps({
-            "scope": "Offline dependency-focused worker projection, not full Git graph or live adoption",
+            "scope": "Offline fresh-resolution worker wheel projection, not upgrade/rollback or live adoption",
             "old": old_versions, "fresh": fresh_versions,
             "artifactSmoke": ["PNG", "JPEG", "GIF", "TIFF", "docx", "pptx", "xlsx", "pdf"],
             "filelockSmoke": "fresh interpreter; sync contention/nesting and async timeout/cancellation/exception",

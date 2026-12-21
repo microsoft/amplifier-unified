@@ -556,6 +556,16 @@ def test_pins_require_exact_sources(tmp_path):
         adapter.pins(path)
 
 
+@pytest.mark.parametrize('owner', ['evil', 'octocat', 'Microsoft', '', None])
+def test_pins_reject_unknown_repository_owner(tmp_path, owner):
+    data = json.loads((ROOT / 'scripts/default-installed-pins.json').read_text())
+    data['repositories'][0]['owner'] = owner
+    path = tmp_path / 'pins-bad-owner.json'
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match='Unexpected repository owner'):
+        adapter.pins(path)
+
+
 
 
 def test_environment_contains_no_caller_credentials(monkeypatch):

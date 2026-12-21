@@ -42,11 +42,72 @@ def test_generation_completion_keeps_delivered_and_accepted_distinct():
     assert 'provider_payload' not in payload
 
 
-AUTHORED_HOST_PINS = frozenset({
-    'amplifier-module-tool-mcp',
-    'amplifier-module-tool-skills',
-    'sandbox-computer',
-})
+# Release-policy SHA-pinned host-bridged packages, bound to exact (owner, repo, subdirectory).
+# Root pyproject.toml pins these three in [project].dependencies (verified by
+# test_qualify_host_dependencies_preserves_authored_commit_pins). The worker manifest
+# only carries the matching amplifier-module-tool-skills [tool.uv.sources] pin.
+AUTHORED_ROOT_PINS = {
+    'amplifier-module-tool-mcp': ('microsoft', 'amplifier-module-tool-mcp', None),
+    'amplifier-module-tool-skills': ('microsoft', 'amplifier-bundle-skills', 'modules/tool-skills'),
+    'sandbox-computer': ('bkrabach', 'amplifier-smart-tool-sandbox', None),
+}
+AUTHORED_WORKER_SOURCE_PINS = {
+    'amplifier-module-tool-skills': ('microsoft', 'amplifier-bundle-skills', 'modules/tool-skills'),
+}
+
+
+def _match_authored_dep_pin(dep, allowed):
+    import re
+    exact = re.fullmatch(
+        r'\s*([A-Za-z0-9_.-]+)\s*@\s*git\+https://github\.com/'
+        r'([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?@([a-f0-9]{40})'
+        r'(?:#subdirectory=([^\s"\'#;]+))?\s*',
+        dep,
+    )
+    if not exact:
+        return False
+    name, owner, repo, _sha, subdir = exact.groups()
+    return allowed.get(name.lower()) == (owner, repo, subdir)
+
+
+def _match_authored_source_pin(name, source, allowed):
+    import re
+    expected = allowed.get(name.lower())
+    if expected is None:
+        return False
+    owner, repo, subdir = expected
+    rev = source.get('rev')
+    return (
+        source.get('git') == f'https://github.com/{owner}/{repo}'
+        and source.get('subdirectory') == subdir
+        and 'branch' not in source
+        and 'tag' not in source
+        and isinstance(rev, str)
+        and bool(re.fullmatch(r'[a-f0-9]{40}', rev))
+    )
+
+
+def _check_manifest_deps(path, metadata, allowed):
+    import re
+    deps = metadata.get('project', {}).get('dependencies')
+    if not isinstance(deps, list):
+        return
+    remaining = []
+    for dep in deps:
+        if isinstance(dep, str) and re.search(r'@\s*git\+', dep):
+            if _match_authored_dep_pin(dep, allowed):
+                continue
+            assert re.search(r'@main(?:#|$|\s|;)', dep), f'Disallowed pinned dependency in {path}: {dep}'
+        remaining.append(dep)
+    metadata['project']['dependencies'] = remaining
+
+
+def _check_manifest_sources(metadata, allowed):
+    for name, sources in metadata.get('tool', {}).get('uv', {}).get('sources', {}).items():
+        for source in sources if isinstance(sources, list) else [sources]:
+            if 'git' in source:
+                is_main = (source.get('branch') or source.get('rev')) == 'main' and 'tag' not in source
+                assert is_main or _match_authored_source_pin(name, source, allowed), name
 
 
 def assert_unfrozen_sources(path, text):
@@ -58,26 +119,16 @@ def assert_unfrozen_sources(path, text):
             # defaults. Keep every other metadata section in the scan.
             for group in ('dev', 'work-media'):
                 metadata.get('dependency-groups', {}).pop(group, None)
-            # Host-bridged packages explicitly SHA-pinned by release policy
-            # (verified by test_qualify_host_dependencies_preserves_authored_commit_pins).
-            deps = metadata.get('project', {}).get('dependencies')
-            if isinstance(deps, list):
-                pinned_sha = re.compile(r'^([A-Za-z0-9_.-]+)\s*@\s*git\+https://github\.com/(?:microsoft|bkrabach)/[^\s"\'#@]+@[a-f0-9]{40}(?:#|$)')
-                metadata['project']['dependencies'] = [
-                    dep for dep in deps
-                    if not ((match := pinned_sha.match(dep)) and match.group(1).lower() in AUTHORED_HOST_PINS)
-                ]
+            _check_manifest_deps(path, metadata, AUTHORED_ROOT_PINS)
+            _check_manifest_sources(metadata, AUTHORED_ROOT_PINS)
         elif path == WORK_MANIFEST:
             # This separate, non-packaged acceptance project selects tested
             # dependencies; it does not define the ordinary Work runtime.
             metadata.get('project', {}).pop('dependencies', None)
-        for name, sources in metadata.get('tool', {}).get('uv', {}).get('sources', {}).items():
-            for source in sources if isinstance(sources, list) else [sources]:
-                if 'git' in source:
-                    rev = source.get('branch') or source.get('rev')
-                    allowed_pin = (name.lower() in AUTHORED_HOST_PINS
-                                   and isinstance(rev, str) and bool(re.fullmatch(r'[a-f0-9]{40}', rev)))
-                    assert (rev == 'main' or allowed_pin) and 'tag' not in source, name
+            _check_manifest_sources(metadata, {})
+        else:
+            _check_manifest_deps(path, metadata, {})
+            _check_manifest_sources(metadata, AUTHORED_WORKER_SOURCE_PINS)
         text = json.dumps(metadata)
     fixed = re.compile(r'git\+https://github.com/(?:microsoft|bkrabach)/amplifier[^\s"\'#@]*@(?:[a-f0-9]{7,40}|v?\d+\.[^\s"\']+)')
     assert not fixed.search(text), str(path)
@@ -167,6 +218,62 @@ def test_branch_tracking_sources_remain_allowed(multiple):
     text = '[tool.uv.sources]\nfixture = ' + (f'[{source}]' if multiple else source) + '\n'
     for path in (ROOT / 'pyproject.toml', WORK_MANIFEST, WORKER_MANIFEST):
         assert_unfrozen_sources(path, text)
+
+
+@pytest.mark.parametrize('requirement', [
+    'amplifier-module-tool-mcp @ git+https://github.com/evil/amplifier-module-tool-mcp@' + 'a' * 40,
+    'sandbox-computer @ git+https://github.com/microsoft/amplifier-smart-tool-sandbox@' + 'a' * 40,
+    'amplifier-module-tool-mcp @ git+https://github.com/microsoft/other-repo@' + 'a' * 40,
+    'amplifier-module-tool-skills @ git+https://github.com/microsoft/amplifier-bundle-skills@' + 'a' * 40,
+    'amplifier-module-tool-skills @ git+https://github.com/microsoft/amplifier-bundle-skills@' + 'a' * 40 + '#subdirectory=modules/other',
+    'amplifier-module-tool-mcp @ git+https://github.com/microsoft/amplifier-module-tool-mcp@' + 'a' * 40 + '#subdirectory=extra',
+    'amplifier-module-tool-mcp @ git+https://github.com/microsoft/amplifier-module-tool-mcp@abcdef0',
+    'amplifier-module-tool-mcp @ git+https://github.com/microsoft/amplifier-module-tool-mcp@' + 'A' * 40,
+    'amplifier-module-tool-mcp @ git+https://github.com/microsoft/amplifier-module-tool-mcp@v0.3.1',
+])
+def test_authored_host_pin_exemption_rejects_wrong_owner_repo_subdir_or_ref(requirement):
+    text = f'[project]\ndependencies = [{json.dumps(requirement)}]\n'
+    with pytest.raises(AssertionError):
+        assert_unfrozen_sources(ROOT / 'pyproject.toml', text)
+
+
+@pytest.mark.parametrize('name,source', [
+    ('amplifier-module-tool-mcp', '{ git = "https://github.com/evil/amplifier-module-tool-mcp", rev = "' + 'a' * 40 + '" }'),
+    ('amplifier-module-tool-mcp', '{ git = "https://github.com/microsoft/other-repo", rev = "' + 'a' * 40 + '" }'),
+    ('amplifier-module-tool-skills', '{ git = "https://github.com/microsoft/amplifier-bundle-skills", rev = "' + 'a' * 40 + '" }'),
+    ('amplifier-module-tool-skills', '{ git = "https://github.com/microsoft/amplifier-bundle-skills", rev = "' + 'a' * 40 + '", subdirectory = "modules/other" }'),
+    ('amplifier-module-tool-mcp', '{ git = "https://github.com/microsoft/amplifier-module-tool-mcp", rev = "abcdef0" }'),
+    ('amplifier-module-tool-mcp', '{ git = "https://github.com/microsoft/amplifier-module-tool-mcp", tag = "v0.3.1" }'),
+    ('amplifier-module-tool-mcp', '{ git = "https://github.com/microsoft/amplifier-module-tool-mcp", branch = "' + 'a' * 40 + '" }'),
+])
+def test_authored_host_source_pin_rejects_invalid_uv_source_variants(name, source):
+    text = f'[tool.uv.sources]\n{name} = {source}\n'
+    for path in (ROOT / 'pyproject.toml', WORKER_MANIFEST, WORK_MANIFEST):
+        with pytest.raises(AssertionError):
+            assert_unfrozen_sources(path, text)
+
+
+def test_authored_host_pins_are_rejected_in_non_root_manifests():
+    mcp_dep = 'amplifier-module-tool-mcp @ git+https://github.com/microsoft/amplifier-module-tool-mcp@' + 'a' * 40
+    skills_dep = 'amplifier-module-tool-skills @ git+https://github.com/microsoft/amplifier-bundle-skills@' + 'a' * 40 + '#subdirectory=modules/tool-skills'
+    sandbox_dep = 'sandbox-computer @ git+https://github.com/bkrabach/amplifier-smart-tool-sandbox@' + 'a' * 40
+    assert_unfrozen_sources(
+        ROOT / 'pyproject.toml',
+        f'[project]\ndependencies = [{json.dumps(mcp_dep)}, {json.dumps(skills_dep)}, {json.dumps(sandbox_dep)}]\n',
+    )
+    for req in (mcp_dep, skills_dep, sandbox_dep):
+        dep_text = f'[project]\ndependencies = [{json.dumps(req)}]\n'
+        for path in (WORKER_MANIFEST, ROOT / 'behaviors/work.yaml', ROOT / 'amplifier_web/other.py'):
+            with pytest.raises(AssertionError):
+                assert_unfrozen_sources(path, dep_text)
+    # Non-skills host pins are also rejected in worker/work [tool.uv.sources].
+    for src in (
+        '[tool.uv.sources]\namplifier-module-tool-mcp = { git = "https://github.com/microsoft/amplifier-module-tool-mcp", rev = "' + 'a' * 40 + '" }\n',
+        '[tool.uv.sources]\nsandbox-computer = { git = "https://github.com/bkrabach/amplifier-smart-tool-sandbox", rev = "' + 'a' * 40 + '" }\n',
+    ):
+        for path in (WORKER_MANIFEST, WORK_MANIFEST):
+            with pytest.raises(AssertionError):
+                assert_unfrozen_sources(path, src)
 
 
 def assert_no_work_runtime_requirement(metadata):
