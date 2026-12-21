@@ -7,7 +7,7 @@ artifact export under EE3 (no ambient credentials, no symlinks, no overwrites).
 """
 from __future__ import annotations
 
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import base64
 import hashlib
@@ -17,9 +17,11 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import stat
+import threading
 import time
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 import uuid
 
 import httpx
@@ -1684,6 +1686,35 @@ def export_guest_artifacts(
     }
 
 
+_ACTIVE_EXPORT_LOCK = threading.Lock()
+_ACTIVE_EXPORT_RUNS: dict[Path, set[str]] = {}
+
+
+def _active_export_base_key(export_base: Path | str) -> Path:
+    return Path(export_base).resolve()
+
+
+@contextmanager
+def active_verification_export_run(export_base: Path | str, run_name: str) -> Iterator[None]:
+    """Register ``run_name`` under ``export_base`` while active so concurrent pruning never evicts it."""
+    key = _active_export_base_key(export_base)
+    name = str(run_name)
+    with _ACTIVE_EXPORT_LOCK:
+        names = _ACTIVE_EXPORT_RUNS.setdefault(key, set())
+        added = name not in names
+        names.add(name)
+    try:
+        yield
+    finally:
+        if added:
+            with _ACTIVE_EXPORT_LOCK:
+                names = _ACTIVE_EXPORT_RUNS.get(key)
+                if names is not None:
+                    names.discard(name)
+                    if not names:
+                        _ACTIVE_EXPORT_RUNS.pop(key, None)
+
+
 def _dir_regular_bytes_nofollow(directory: Path) -> int:
     """Sum regular-file byte sizes under ``directory`` without following any symbolic links."""
     total = 0
@@ -1699,29 +1730,22 @@ def _dir_regular_bytes_nofollow(directory: Path) -> int:
     return total
 
 
-def _rmtree_nofollow(directory: Path) -> bool:
-    """Delete ``directory`` without following any symbolic links; returns True on confirmed removal."""
+def _remove_export_run_dir(export_base: Path, entry: Path) -> bool:
+    """Remove a verified non-symlink run directory using race-safe ``shutil.rmtree``."""
     try:
-        info = directory.lstat()
+        if export_base.is_symlink() or entry.is_symlink():
+            return False
+        info = entry.lstat()
     except FileNotFoundError:
         return True
     except OSError:
         return False
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or not entry.is_dir():
         return False
     try:
-        for root, dirs, files in os.walk(directory, topdown=False, followlinks=False):
-            root_path = Path(root)
-            for filename in files:
-                os.unlink(root_path / filename)
-            for dirname in dirs:
-                child = root_path / dirname
-                child_info = child.lstat()
-                if stat.S_ISLNK(child_info.st_mode):
-                    os.unlink(child)
-                else:
-                    os.rmdir(child)
-        os.rmdir(directory)
+        shutil.rmtree(entry)
+        return True
+    except FileNotFoundError:
         return True
     except OSError:
         return False
@@ -1809,7 +1833,10 @@ def prune_verification_exports(
     if stat.S_ISLNK(base_info.st_mode) or not stat.S_ISDIR(base_info.st_mode):
         return {"removed": 0, "removedBytes": 0, "kept": 0, "keptBytes": 0}
 
+    resolved_base = _active_export_base_key(base)
     keep = set(keep_names) if keep_names else set()
+    with _ACTIVE_EXPORT_LOCK:
+        keep.update(_ACTIVE_EXPORT_RUNS.get(resolved_base, set()))
     runs = _scan_export_runs(base, keep)
     to_evict, remaining = _select_evicted_runs(
         runs,
@@ -1822,7 +1849,11 @@ def prune_verification_exports(
     removed = 0
     removed_bytes = 0
     for run in to_evict:
-        if _rmtree_nofollow(run[2]):
+        with _ACTIVE_EXPORT_LOCK:
+            if run[1] in _ACTIVE_EXPORT_RUNS.get(resolved_base, set()):
+                remaining.append(run)
+                continue
+        if _remove_export_run_dir(base, run[2]):
             removed += 1
             removed_bytes += run[3]
         else:

@@ -12,6 +12,7 @@ import stat
 import sys
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -1860,3 +1861,179 @@ async def test_portable_deliverable_verification_prunes_old_managed_exports_keep
     exported_path = Path(res["exportedArtifacts"]["files"][0]["hostPath"])
     assert exported_path.is_file()
     assert exported_path.read_bytes() == b"fresh-artifact"
+
+
+def test_portable_computers_close_guest_bridges_closing_fence_rejects_and_closes_late_registrations():
+    """Portable check: close_guest_bridges fences shutdown so late register/attach fail closed and clean up."""
+    from amplifier_web.computers import Computers
+
+    computers = Computers(SimpleNamespace(state={}, smart_tools=None, db=None))
+    assert computers.close_guest_bridges() == 0
+
+    events: list[str] = []
+    late_bridge = SimpleNamespace(
+        device_id="sandbox-vm-late-bridge",
+        close=lambda: events.append("late-bridge-closed"),
+    )
+    with pytest.raises(RuntimeError, match="closing"):
+        computers.register_guest_bridge(late_bridge)
+    assert events == ["late-bridge-closed"]
+    assert computers.guest_bridges() == ()
+
+    late_attachment_bridge = SimpleNamespace(device_id="sandbox-vm-late-att")
+    late_attachment = sgr.GuestReachAttachment(
+        computers=computers,
+        bridge=late_attachment_bridge,
+        reach_bridge=SimpleNamespace(close=lambda: events.append("late-attachment-reach-closed")),
+        health={"status": "ok"},
+    )
+    with pytest.raises(RuntimeError, match="closing"):
+        computers.attach_environment_guest_reach("env-late", late_attachment)
+    assert "late-attachment-reach-closed" in events
+    assert computers.environment_guest_attachment("env-late") is None
+    assert computers.guest_bridges() == ()
+
+
+def test_portable_active_verification_export_run_protects_concurrent_run_from_pruning(tmp_path):
+    """Portable check: concurrent active_verification_export_run protects in-flight runs from eviction."""
+    base = tmp_path / "verification-exports"
+    base.mkdir()
+    now = 1_700_000_000.0
+
+    def _mk(name: str, age_s: float, size: int) -> Path:
+        run_dir = base / name
+        run_dir.mkdir(parents=True)
+        (run_dir / "data.bin").write_bytes(b"a" * size)
+        ts = now - age_s
+        os.utime(run_dir, (ts, ts))
+        return run_dir
+
+    settled_old = _mk("sess-a-run-000000000001", age_s=10_000, size=50)
+    inflight_other = _mk("sess-b-run-000000000002", age_s=9_000, size=60)
+    caller_run = _mk("sess-c-run-000000000003", age_s=10, size=40)
+
+    with sgr.active_verification_export_run(base, inflight_other.name):
+        summary = sgr.prune_verification_exports(
+            base,
+            max_runs=1,
+            max_age_seconds=0,
+            max_total_bytes=1,
+            keep_names={caller_run.name},
+            now=now,
+        )
+        assert summary == {"removed": 1, "removedBytes": 50, "kept": 2, "keptBytes": 100}
+        assert not settled_old.exists()
+        assert inflight_other.exists()
+        assert caller_run.exists()
+
+    # Once the in-flight run exits its context, it is unregistered and becomes eligible for pruning.
+    assert base.resolve() not in sgr._ACTIVE_EXPORT_RUNS
+    summary_after = sgr.prune_verification_exports(
+        base,
+        max_runs=1,
+        max_age_seconds=3600,
+        max_total_bytes=1000,
+        keep_names={caller_run.name},
+        now=now,
+    )
+    assert summary_after == {"removed": 1, "removedBytes": 60, "kept": 1, "keptBytes": 40}
+    assert not inflight_other.exists()
+    assert caller_run.exists()
+
+
+@pytest.mark.asyncio
+async def test_portable_deliverable_verification_post_settlement_pruning_and_unicode_session_slug(
+    tmp_path,
+    monkeypatch,
+):
+    """Portable check: post-settlement pruning enforces max_runs/max_total_bytes and Unicode session IDs produce ASCII slugs."""
+    data_dir = tmp_path / "data"
+    exports_base = data_dir / "artifacts" / "verification-exports"
+    exports_base.mkdir(parents=True)
+
+    # Pre-seed two fresh runs of 100 bytes each; after the new 100-byte run settles (3 runs / 300B),
+    # post-settlement pruning with max_runs=2 & max_total_bytes=150 must evict both older runs immediately.
+    older_1 = exports_base / "prev-run-111111111111"
+    older_1.mkdir()
+    (older_1 / "f.bin").write_bytes(b"1" * 100)
+    os.utime(older_1, (time.time() - 300, time.time() - 300))
+
+    older_2 = exports_base / "prev-run-222222222222"
+    older_2.mkdir()
+    (older_2 / "f.bin").write_bytes(b"2" * 100)
+    os.utime(older_2, (time.time() - 200, time.time() - 200))
+
+    prune_observations: list[tuple[bool, dict[str, int]]] = []
+
+    def _bounded_prune(base_arg, **kwargs):
+        # Verify the newly exported run directory already exists on disk when post-settlement prune runs.
+        keep = set(kwargs.get("keep_names") or ())
+        new_run_present = any((Path(base_arg) / name).is_dir() for name in keep)
+        res = sgr.prune_verification_exports(
+            base_arg,
+            max_runs=2,
+            max_total_bytes=150,
+            keep_names=keep,
+        )
+        prune_observations.append((new_run_present, res))
+        return res
+
+    monkeypatch.setattr(dv, "prune_verification_exports", _bounded_prune)
+
+    async def _fake_call(_device_id, method, params=None, **_kwargs):
+        params = params or {}
+        if method == "browser.open":
+            return {"structuredContent": {"request_id": "r1", "result": {"status": "completed", "target": {"id": "tab-1", "url": params["url"]}}}}
+        if method == "browser.observe":
+            return {"structuredContent": {"request_id": "r2", "result": {"status": "completed", "target": {"id": "tab-1"}, "title": "OK", "text": "Count: 1"}}}
+        if method == "browser.action" and params.get("action") == "console":
+            return {"structuredContent": {"request_id": "r3", "result": {"status": "completed", "pageerror_captured": True, "errors_dropped": 0, "entries": []}}}
+        if method == "browser.action":
+            return {"structuredContent": {"request_id": "r4", "result": {"status": "completed", "target": {"id": "tab-1"}, "result": []}}}
+        return {"structuredContent": {"request_id": "r5", "result": {"status": "completed"}}}
+
+    unicode_sid = "sess-café-🎉"
+    bridge = SimpleNamespace(
+        device_id="sandbox-vm-unicode-prune",
+        session_id=unicode_sid,
+        browser_ready=True,
+        vm_isolated=True,
+        disposable=True,
+        network_policy="none",
+        socket_ready=lambda: True,
+        upload_transfer_fn=lambda: None,
+        export_transfer_fn=lambda: (lambda _guest_path: {"data": b"z" * 100}),
+    )
+    computers = SimpleNamespace(
+        rows=list,
+        call=_fake_call,
+        guest_bridge=lambda did: bridge if did == bridge.device_id else None,
+        guest_bridges=lambda: (bridge,),
+        project=lambda _sid=None: {"devices": []},
+    )
+    fake_app = SimpleNamespace(computers=computers, data_dir=data_dir)
+
+    res = await dv.verify_web_deliverable_fast(
+        fake_app,
+        session_id=unicode_sid,
+        surface="sandbox_vm",
+        url="file:///workspace/stage-1/index.html",
+        interactions=[{"action": "click", "selector": "#inc", "expectText": "Count: 1"}],
+        export_artifacts=["/workspace/out/new.bin"],
+    )
+    assert res["state"] == "verified_fast"
+    assert len(prune_observations) == 1
+    assert prune_observations[0][0] is True  # ran AFTER export wrote the new run directory
+    assert prune_observations[0][1] == {"removed": 2, "removedBytes": 200, "kept": 1, "keptBytes": 100}
+    assert not older_1.exists()
+    assert not older_2.exists()
+
+    export_root = Path(res["exportedArtifacts"]["exportRoot"])
+    assert export_root.is_dir()
+    assert export_root.name.isascii()
+    assert sgr._EXPORT_RUN_DIR_RE.fullmatch(export_root.name) is not None
+
+    # Confirm the ASCII slug created from the Unicode session ID is itself prunable later.
+    cleanup = sgr.prune_verification_exports(exports_base, max_runs=0, max_age_seconds=0)
+    assert cleanup == {"removed": 1, "removedBytes": 100, "kept": 0, "keptBytes": 0}
+    assert not export_root.exists()

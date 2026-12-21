@@ -277,6 +277,7 @@ class Computers:
         self.deterministic_only = set()
         self.reobserve_required: dict[tuple[str, str], dict] = {}
         self._guest_lock = threading.RLock()
+        self._guest_closing = False
         self._guest_bridges: dict[str, object] = {}
         self._guest_attachments: dict[str, object] = {}
         self._local_bootstrap_lock = asyncio.Lock()
@@ -422,20 +423,38 @@ class Computers:
             raise AppError('The selected computer is no longer connected. Choose it again.', 409)
         return identity
 
+    def _close_guest_bridge(self, bridge, device_id=None):
+        close = getattr(bridge, 'close', None)
+        if callable(close):
+            try:
+                close()
+            except Exception as exc:
+                logger.warning('Failed to close Sandbox guest Reach bridge %s: %s', device_id, exc)
+
     def register_guest_bridge(self, bridge):
         """Register an in-memory Sandbox VM Reach bridge without exposing it in Computers pickers."""
         device_id = getattr(bridge, 'device_id', None)
+        if self._guest_closing:
+            self._close_guest_bridge(bridge, device_id)
+            raise RuntimeError('Computers is closing; cannot register guest bridge.')
         if not isinstance(device_id, str) or not device_id.strip():
             raise ValueError('Guest Reach bridge requires a non-empty device_id.')
         validate_socket = getattr(bridge, 'validate_socket', None)
         if callable(validate_socket):
             validate_socket()
+        closing = False
         with self._guest_lock:
-            if device_id in {row['id'] for row in self.rows()}:
-                raise ValueError(f'Guest bridge device_id {device_id!r} collides with a configured computer.')
-            if device_id in self._guest_bridges:
-                raise ValueError(f'Guest bridge device_id {device_id!r} is already registered.')
-            self._guest_bridges[device_id] = bridge
+            if self._guest_closing:
+                closing = True
+            else:
+                if device_id in {row['id'] for row in self.rows()}:
+                    raise ValueError(f'Guest bridge device_id {device_id!r} collides with a configured computer.')
+                if device_id in self._guest_bridges:
+                    raise ValueError(f'Guest bridge device_id {device_id!r} is already registered.')
+                self._guest_bridges[device_id] = bridge
+        if closing:
+            self._close_guest_bridge(bridge, device_id)
+            raise RuntimeError('Computers is closing; cannot register guest bridge.')
         return device_id
 
     def unregister_guest_bridge(self, device_id, *, expected=None):
@@ -474,22 +493,25 @@ class Computers:
             device_id = getattr(bridge, 'device_id', None)
             if device_id:
                 self.unregister_guest_bridge(device_id, expected=bridge)
-            close = getattr(bridge, 'close', None)
-            if callable(close):
-                try:
-                    close()
-                except Exception as exc:
-                    logger.warning('Failed to close Sandbox guest Reach bridge %s: %s', device_id, exc)
+            self._close_guest_bridge(bridge, device_id)
 
     def attach_environment_guest_reach(self, environment_id: str, attachment):
         """Track a Sandbox environment's active guest-Reach attachment and detach any superseded one."""
         if not isinstance(environment_id, str) or not environment_id.strip():
             raise ValueError('environment_id must be a non-empty string.')
+        closing = False
+        previous = None
         with self._guest_lock:
-            previous = self._guest_attachments.get(environment_id)
-            if previous is attachment:
-                return attachment
-            self._guest_attachments[environment_id] = attachment
+            if self._guest_closing:
+                closing = True
+            else:
+                previous = self._guest_attachments.get(environment_id)
+                if previous is attachment:
+                    return attachment
+                self._guest_attachments[environment_id] = attachment
+        if closing:
+            self._safe_detach_attachment(attachment)
+            raise RuntimeError('Computers is closing; cannot register guest bridge.')
         if previous is not None:
             self._safe_detach_attachment(previous)
         return attachment
@@ -508,27 +530,29 @@ class Computers:
         return True
 
     def close_guest_bridges(self) -> int:
-        """Idempotently detach all tracked environment attachments and close any standalone guest bridges."""
+        """Idempotently fence shutdown, detach tracked environment attachments, and close standalone guest bridges."""
         with self._guest_lock:
+            self._guest_closing = True
             attachments = list(self._guest_attachments.values())
             self._guest_attachments.clear()
+            bridges = list(self._guest_bridges.items())
+            self._guest_bridges.clear()
+            for device_id, _ in bridges:
+                self.readiness.pop(device_id, None)
+                self.readiness_checked.pop(device_id, None)
+        tracked_bridge_ids = {
+            id(getattr(attachment, 'bridge', None))
+            for attachment in attachments
+            if getattr(attachment, 'bridge', None) is not None
+        }
         closed = 0
         for attachment in attachments:
             self._safe_detach_attachment(attachment)
             closed += 1
-        with self._guest_lock:
-            remaining = list(self._guest_bridges.items())
-            self._guest_bridges.clear()
-            for device_id, _ in remaining:
-                self.readiness.pop(device_id, None)
-                self.readiness_checked.pop(device_id, None)
-        for device_id, bridge in remaining:
-            close = getattr(bridge, 'close', None)
-            if callable(close):
-                try:
-                    close()
-                except Exception as exc:
-                    logger.warning('Failed to close standalone guest Reach bridge %s: %s', device_id, exc)
+        for device_id, bridge in bridges:
+            if id(bridge) in tracked_bridge_ids:
+                continue
+            self._close_guest_bridge(bridge, device_id)
             closed += 1
         return closed
 

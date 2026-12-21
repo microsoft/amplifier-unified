@@ -372,6 +372,9 @@ def _detach_environment_guest_reach(app, env_id) -> bool:
         return False
 
 
+_WORKER_FALLBACK_TMP = Path('/tmp')
+
+
 def _build_guest_reach_engine(state_root: Path, instance_id: str):
     from sandbox_computer.engines.qemu import QemuEngine
 
@@ -379,9 +382,9 @@ def _build_guest_reach_engine(state_root: Path, instance_id: str):
     if (
         os.name == 'posix'
         and not engine.socket(instance_id, 'reach-vm').exists()
-        and engine.sockets.parent != Path('/tmp')
+        and engine.sockets.parent != _WORKER_FALLBACK_TMP
     ):
-        fallback = Path('/tmp') / engine.sockets.name
+        fallback = _WORKER_FALLBACK_TMP / engine.sockets.name
         try:
             info = fallback.lstat()
             if (
@@ -468,12 +471,16 @@ def _sync_guest_reach(app, row, config, *, action: str) -> dict[str, object] | N
     if computers is None or not env_id:
         return None
     state = str(row.get('environmentState') or '')
-    if row.get('sandboxKind') == 'windows-desktop' or action in ('stop', 'remove') or state != 'running':
+    if row.get('sandboxKind') == 'windows-desktop' or action == 'stop' or state != 'running':
         _detach_environment_guest_reach(app, env_id)
         return None
     binding = row.get('sandboxBinding') if isinstance(row.get('sandboxBinding'), dict) else {}
     instance_id = str(binding.get('id') or '')
-    if binding.get('reachChannel') is not True or action not in ('start', 'reconcile') or not instance_id:
+    if binding.get('reachChannel') is not True or not instance_id:
+        if action == 'reconcile':
+            _detach_environment_guest_reach(app, env_id)
+        return None
+    if action not in ('start', 'reconcile'):
         return None
     existing_fn = getattr(computers, 'environment_guest_attachment', None)
     existing = existing_fn(env_id) if callable(existing_fn) else None
@@ -523,7 +530,7 @@ def effect(app, row, action, args, config, request, admit):
         if row['status'] == 'retired' and action != 'reconcile':
             raise ValueError('This Sandbox has already been released.')
         admit()
-        if action in ('stop', 'remove'):
+        if action == 'stop':
             _sync_guest_reach(app, row, config, action=action)
         if (action == 'remove' and not row.get('backendAdmitted')
                 and row.get('lastOperation', {}).get('state') == 'failed'
@@ -558,7 +565,7 @@ def effect(app, row, action, args, config, request, admit):
                 resourceId=row['id'], result=result, message=result['message'])
             if locked:
                 row = project(home, row, request)
-        if locked and (action in ('stop', 'remove') or row.get('environmentState') != 'running'):
+        if locked and ((dispatched and action == 'stop') or row.get('environmentState') != 'running'):
             _sync_guest_reach(app, row, config, action=action)
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
             raise

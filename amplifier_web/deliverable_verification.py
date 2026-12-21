@@ -39,6 +39,7 @@ from .sandbox_guest_reach import (
     MAX_EXPORT_FILES,
     MAX_EXPORT_TOTAL_BYTES,
     MAX_STAGED_FILES,
+    active_verification_export_run,
     export_single_guest_artifact,
     is_guest_workspace_file_url,
     plan_guest_artifact_exports,
@@ -1050,7 +1051,10 @@ def _resolve_export_root(
         return Path(explicit)
     run_slug = f"run-{uuid.uuid4().hex[:12]}"
     if session_id:
-        safe_sid = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in str(session_id))[:32]
+        safe_sid = "".join(
+            ch if (ch.isascii() and (ch.isalnum() or ch in "._-")) else "_"
+            for ch in str(session_id)
+        )[:32]
         if safe_sid:
             run_slug = f"{safe_sid}-{run_slug}"
     outputs_dir = getattr(app, "outputs_dir", None)
@@ -1362,46 +1366,53 @@ async def verify_web_deliverable_fast(
                 if guest_bridge is None:
                     return _unknown("Sandbox VM guest bridge is unavailable for artifact export.")
                 assert resolved_export_dir is not None
-                if export_root is None:
-                    with contextlib.suppress(Exception):
-                        await asyncio.to_thread(
-                            prune_verification_exports,
-                            resolved_export_dir.parent,
-                            keep_names={resolved_export_dir.name},
-                        )
+                managed_export = export_root is None
+                export_guard = (
+                    active_verification_export_run(resolved_export_dir.parent, resolved_export_dir.name)
+                    if managed_export
+                    else contextlib.nullcontext()
+                )
                 try:
-                    export_root_path, validated_exports = await asyncio.to_thread(
-                        plan_guest_artifact_exports,
-                        norm_exports,
-                        resolved_export_dir,
-                    )
-                    exporter = guest_bridge.export_transfer_fn()
-                    exported_files_list: list[dict[str, Any]] = []
-                    exported_total = 0
-                    export_receipt = {
-                        "exportRoot": str(export_root_path),
-                        "files": exported_files_list,
-                        "totalBytes": 0,
-                        "partial": True,
-                    }
-                    for guest_path, _rel in validated_exports:
-                        _check_step_admission()
-                        _check_remaining_timeout()
-                        item_receipt = await asyncio.to_thread(
-                            export_single_guest_artifact,
-                            guest_path,
-                            export_root_path,
-                            remaining_total_bytes=MAX_EXPORT_TOTAL_BYTES - exported_total,
-                            transfer_fn=exporter,
-                            instance_id=getattr(guest_bridge, "instance_id", None),
-                            owner=getattr(guest_bridge, "owner", None),
-                            state_root=getattr(guest_bridge, "state_root", None),
-                            generation=getattr(guest_bridge, "generation", None),
+                    with export_guard:
+                        export_root_path, validated_exports = await asyncio.to_thread(
+                            plan_guest_artifact_exports,
+                            norm_exports,
+                            resolved_export_dir,
                         )
-                        exported_files_list.append(item_receipt)
-                        exported_total += int(item_receipt["bytes"])
-                        export_receipt["totalBytes"] = exported_total
-                    export_receipt.pop("partial", None)
+                        exporter = guest_bridge.export_transfer_fn()
+                        exported_files_list: list[dict[str, Any]] = []
+                        exported_total = 0
+                        export_receipt = {
+                            "exportRoot": str(export_root_path),
+                            "files": exported_files_list,
+                            "totalBytes": 0,
+                            "partial": True,
+                        }
+                        for guest_path, _rel in validated_exports:
+                            _check_step_admission()
+                            _check_remaining_timeout()
+                            item_receipt = await asyncio.to_thread(
+                                export_single_guest_artifact,
+                                guest_path,
+                                export_root_path,
+                                remaining_total_bytes=MAX_EXPORT_TOTAL_BYTES - exported_total,
+                                transfer_fn=exporter,
+                                instance_id=getattr(guest_bridge, "instance_id", None),
+                                owner=getattr(guest_bridge, "owner", None),
+                                state_root=getattr(guest_bridge, "state_root", None),
+                                generation=getattr(guest_bridge, "generation", None),
+                            )
+                            exported_files_list.append(item_receipt)
+                            exported_total += int(item_receipt["bytes"])
+                            export_receipt["totalBytes"] = exported_total
+                        export_receipt.pop("partial", None)
+                        if managed_export:
+                            with contextlib.suppress(Exception):
+                                await asyncio.to_thread(
+                                    prune_verification_exports,
+                                    resolved_export_dir.parent,
+                                    keep_names={resolved_export_dir.name},
+                                )
                 except (AppError, PermissionError, TimeoutError, asyncio.CancelledError):
                     raise
                 except Exception as exc:
