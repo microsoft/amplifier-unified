@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import copy
 import json
+import math
 import os
 import stat
 from pathlib import Path
@@ -181,6 +182,17 @@ def validate_surface(surface):
     for identity in rows:
         walk(identity)
     return copy.deepcopy(surface)
+
+
+def validate_canvas_view_patch(patch):
+    """Fail closed on non-finite numeric view controls and out-of-range zoom."""
+    for key in ('reload', 'zoom', 'panX', 'panY'):
+        if key in patch:
+            value = patch[key]
+            if type(value) not in {int, float} or not math.isfinite(value):
+                _error(f'Canvas {key} must be a finite number.')
+    if 'zoom' in patch and not 0.2 <= patch['zoom'] <= 64:
+        _error('Canvas zoom must be between 0.2 and 64.')
 
 
 def canvas_command(state, action, args, origin, *, file_root=None):

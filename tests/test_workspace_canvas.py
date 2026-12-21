@@ -229,7 +229,32 @@ async def test_rich_canvas_detection_controls_and_stale_reports(service, tmp_pat
     assert service.state['canvas']['renderReports'] == {}  # Late reports cannot affect the replacement.
     assert service.state['canvas']['view'] == {}
     with pytest.raises(AppError):
-        await service.dispatch('canvas.view', {'id':service.state['canvas']['id'],'patch':{'zoom':10}})
+        await service.dispatch('canvas.view', {'id':service.state['canvas']['id'],'patch':{'zoom':65}})
+
+
+async def test_canvas_view_zoom_ceiling_and_fail_closed_validation(service):
+    await service.dispatch('session.create', {})
+    service.clients.attach('browser')
+    with service.clients.bind('browser'):
+        await service.dispatch('canvas.show', {'kind': 'mermaid', 'content': 'graph LR; A-->B'})
+        identity = service.state['canvas']['id']
+        for accepted in (0.2, 16, 64):
+            await service.dispatch('canvas.view', {'id': identity, 'patch': {'zoom': accepted}})
+            assert service.state['canvas']['view']['zoom'] == accepted
+        for rejected in (0.1, 65, float('nan'), float('inf'), float('-inf'), '16', True, None):
+            with pytest.raises(AppError):
+                await service.dispatch('canvas.view', {'id': identity, 'patch': {'zoom': rejected}})
+        assert service.state['canvas']['view']['zoom'] == 64
+
+        view = (await service.dispatch('canvas.views.inspect', {}))['result']['views'][0]
+        target = {k: view[k] for k in ('viewId', 'resourceId', 'resourceRevision', 'generation')}
+        for accepted in (16, 64):
+            await service.dispatch('canvas.views.command', {**target, 'action': 'canvas.view', 'args': {'patch': {'zoom': accepted}}})
+            assert service.state['canvas']['view']['zoom'] == accepted
+        for rejected in (0.1, 65, float('nan'), float('inf'), float('-inf'), '16', True, None):
+            with pytest.raises(AppError):
+                await service.dispatch('canvas.views.command', {**target, 'action': 'canvas.view', 'args': {'patch': {'zoom': rejected}}})
+        assert service.state['canvas']['view']['zoom'] == 64
 
 
 async def test_canvas_exports_use_shared_device_actions(service):

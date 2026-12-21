@@ -686,6 +686,9 @@ class CanvasViews:
                     fail('Accumulated renderer view state must be an object of at most 16 KB.')
             else:
                 validate(args, ACTION_DEFINITIONS[action][1])
+                if action == 'canvas.view':
+                    from .workspace_canvas import validate_canvas_view_patch
+                    validate_canvas_view_patch(args['patch'])
         except ValidationError as exc:
             fail(exc.message)
         effects = []
