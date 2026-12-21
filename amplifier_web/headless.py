@@ -211,7 +211,8 @@ async def run(args, *, config=None):
                 return {**payload,'commandId':identity}
         async def access_preference(target, mode):
             current = (await dispatch('access.get', {
-                key: value for key, value in target.items() if key != 'scope' or value == 'app'}))['result']
+                key: value for key, value in target.items()
+                if key != 'scope' or value in {'app', 'externalAgent'}}))['result']
             if mode != 'status':
                 current = (await dispatch('access.set', {
                     **target, 'mode': mode, 'expectedRevision': current['revision']}))['result']
@@ -248,6 +249,8 @@ async def run(args, *, config=None):
                 target = {'scope': args.scope}
                 if args.session:
                     target['sessionId'] = args.session
+                if getattr(args, 'external_agent', None):
+                    target['externalAgentId'] = args.external_agent
                 current = await access_preference(target, args.mode)
                 if args.json:
                     print(json.dumps(current, ensure_ascii=False))

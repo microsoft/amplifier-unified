@@ -332,6 +332,29 @@ own mode with `access.get` but cannot enable it. Repository settings cannot opt 
 Records live in the existing host command database with revision-checked,
 idempotent saves. New native workers read exact policy and task-source records.
 
+A separate standalone user-only `externalAgent` scope (`access.get`/`access.set`
+with `scope: "externalAgent"` and `externalAgentId`, without `sessionId`, or
+`amplifier-unified access full|inherit --scope externalAgent --external-agent <id>`)
+lets the user grant standing Full access (`allow_once` auto-selection on ACP
+permission requests) to a specific configured external ACP agent across new direct
+chats. For direct external chats on human-originated turns (`ui`/`user`), precedence
+is `session` > `externalAgent` > `workspace` > `app` > default (`ask`), so an
+explicit chat choice still wins and a trusted personal assistant works across
+workspaces without widening workspace or app defaults. This scope supports only
+`full` and `inherit`, never widens generic host Full authority or native task
+lineage, and does not apply to shared multi-party rooms, peer-originated
+(`coordination.send`) turns, or agent-requested return turns (all of which remain on
+`session` > `workspace` > `app`). Trust is bound to the agent's canonical
+`source_identity` endpoint fingerprint and is permanently revoked before saving when
+the external agent is removed or its execution endpoint changes (command, arguments,
+working directories, `instanceId`, or `externalCanvas`); harmless label edits and
+`includeChatWorkspace` toggles preserve `source_identity` (note that toggling
+`includeChatWorkspace` widens the directories passed to a trusted agent). Note also
+that peer content from an earlier turn remains in the external agent's conversation
+context on later human turns. Requests that do not offer an `allow_once` option
+remain pending for explicit human review; the host never synthesizes `allow_always`
+or changes the remote agent's own mode.
+
 Commissioned, new-task scheduled and Full independent-handoff roots inherit
 through their retained creator, scheduled-origin or exact accepted handoff
 relationship. The scheduler's validated source/run relationship

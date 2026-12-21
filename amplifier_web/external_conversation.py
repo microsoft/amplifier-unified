@@ -243,6 +243,7 @@ class Turn:
     agent_id: str
     task: asyncio.Task | None = None
     dispatched: bool = False
+    human_origin: bool = False
     prior_uncertain: bool = False
     stop: bool = False
     event_seq: int = 0
@@ -850,6 +851,12 @@ class ExternalConversations:
                 addressed(session, turn.agent_id)['status'] = 'working'
                 if source_proof.get('inputOrigin') == 'peer' and getattr(self.service, 'collaboration', None) is not None:
                     self.service.collaboration.observe_external_dispatch(turn.input_id, turn.agent_id)
+                turn.human_origin = (
+                    source_proof.get('role') == 'user'
+                    and source_proof.get('inputOrigin') in {'ui', 'user'}
+                    and not source_proof.get('questionId')
+                    and not source_proof.get('scheduledRunId')
+                )
                 self.service._publish_changes(sessions={sid})
                 turn.dispatched = True
             context = shared_context(session, turn.input_id)

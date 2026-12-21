@@ -79,6 +79,25 @@ def read(service, identity):
     return {'revision': revision(row), 'agent': copy.deepcopy({key: row[key] for key in _AGENT_FIELDS if key in row})}
 
 
+def _endpoint_identity_changed(previous, selected, identity):
+    from .external_conversation import source_identity
+    try:
+        prev_normalized = endpoint({'externalAgents': [previous]}, identity)
+    except ValueError:
+        return True
+    return source_identity(prev_normalized) != source_identity(selected)
+
+
+def _revoke_external_agent_access(service, identity):
+    """Permanently revoke any standing external-agent access before saving config."""
+    db = getattr(service, 'db', None)
+    if db is None:
+        return
+    from .access_mode import external_agent_key
+    db.execute('DELETE FROM commands WHERE id=?', (external_agent_key(identity),))
+    db.commit()
+
+
 def mutate(service, action, args, command_id=None):
     """Called under the host action lock; save before changing the live selection."""
     selected = None
@@ -113,6 +132,7 @@ def mutate(service, action, args, command_id=None):
         if index is None:
             raise AppError('This external agent is not configured on this host.', 404)
         rows.pop(index)
+        _revoke_external_agent_access(service, identity)
     elif recovered:
         pass
     elif index is None:
@@ -133,6 +153,8 @@ def mutate(service, action, args, command_id=None):
         unknown = {key: value for key, value in previous.items()
                    if key not in _AGENT_FIELDS and key not in _LEGACY_IGNORED_FIELDS}
         rows[index] = {**unknown, **selected}
+        if _endpoint_identity_changed(previous, selected, identity):
+            _revoke_external_agent_access(service, identity)
     try:
         saved = config if recovered else save_server_config(service.data_dir, {**config, 'externalAgents': rows})
     except OSError:
