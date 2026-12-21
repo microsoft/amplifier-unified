@@ -1701,3 +1701,274 @@ async def test_posix_rollback_refuses_unverified_or_ineligible_state(tmp_path, m
         assert manager.awaiting_restart()
     finally:
         await service.close()
+
+
+async def test_readiness_timeout_records_last_probe_reason_and_surfaces_action_required(tmp_path, monkeypatch):
+    service, manager = make_manager(tmp_path, monkeypatch, identity={'version': '0.0.1', 'revision': 'f' * 40, 'instanceId': INSTANCE})
+
+    async def handle(request):
+        return web.json_response(health(manager))
+
+    runner, site, sock = await listener(manager, handle)
+    await site.start()
+    try:
+        await update_readiness.wait_for_readiness(manager, 'fixture-token', timeout=.15, interval=.01)
+        events = [row for row in manager.diagnostics.state['events'] if row['phase'] == 'restart-readiness']
+        failed = [row for row in events if row['status'] == 'failed']
+        assert len(failed) == 1
+        assert failed[0]['errorType'] == 'TimeoutError'
+        assert failed[0]['timedOut'] is True
+        assert failed[0]['reason'] == 'running-identity-mismatch'
+        assert failed[0]['probe'] == {
+            'ok': False,
+            'stage': 'restart-readiness',
+            'httpStatus': 200,
+            'reason': 'running-identity-mismatch',
+        }
+        from amplifier_web import update_report, update_health
+        report = await update_report.collect(manager)
+        reported = [row for row in report['events'] if row.get('phase') == 'restart-readiness' and row.get('status') == 'failed']
+        assert len(reported) == 1
+        assert reported[0]['reason'] == 'running-identity-mismatch'
+        assert reported[0]['probe']['httpStatus'] == 200
+        assert reported[0]['probe']['reason'] == 'running-identity-mismatch'
+
+        status = update_health.current(service.state['updates'], {})
+        assert status['status'] == 'action-required'
+        assert status['title'] == 'Restart needs attention'
+        assert status['action'] == 'diagnostics'
+        assert 'not been confirmed' in status['detail']
+    finally:
+        await runner.cleanup()
+        sock.close()
+        await service.close()
+
+
+async def test_readiness_timeout_records_http_status_and_connection_error(tmp_path, monkeypatch):
+    service, manager = make_manager(tmp_path, monkeypatch)
+
+    async def handle(request):
+        return web.Response(status=503, text='starting')
+
+    runner, site, sock = await listener(manager, handle)
+    await site.start()
+    try:
+        await update_readiness.wait_for_readiness(manager, 'fixture-token', timeout=.15, interval=.01)
+        failed = [row for row in manager.diagnostics.state['events']
+                  if row['phase'] == 'restart-readiness' and row['status'] == 'failed']
+        assert len(failed) == 1
+        assert failed[0]['reason'] == 'probe-http-status'
+        assert failed[0]['probe']['httpStatus'] == 503
+        assert failed[0]['probe']['reason'] == 'probe-http-status'
+    finally:
+        await runner.cleanup()
+        sock.close()
+        await service.close()
+
+    # Closed port: records connection failure without leaking URLs/secrets.
+    service2, manager2 = make_manager(tmp_path / 'closed', monkeypatch)
+    closed_sock = socket.socket()
+    closed_sock.bind(('127.0.0.1', 0))
+    service2.port = closed_sock.getsockname()[1]
+    service2.server_config = {'bind': ['127.0.0.1'], 'tls': {'method': 'none'}}
+    closed_sock.close()
+    try:
+        await update_readiness.wait_for_readiness(manager2, 'fixture-token', timeout=.15, interval=.01)
+        failed = [row for row in manager2.diagnostics.state['events']
+                  if row['phase'] == 'restart-readiness' and row['status'] == 'failed']
+        assert len(failed) == 1
+        assert failed[0]['reason'] == 'probe-connection-failed'
+        assert failed[0]['probe']['reason'] == 'probe-connection-failed'
+        assert 'httpStatus' not in failed[0]['probe']
+        assert 'errorType' in failed[0]['probe']
+    finally:
+        await service2.close()
+
+
+@pytest.mark.parametrize('content_type, body', [
+    ('text/plain', 'not json'),
+    ('application/json', '{broken json'),
+])
+async def test_readiness_http_200_decode_error_records_invalid_payload_with_status(
+        tmp_path, monkeypatch, content_type, body):
+    from amplifier_web import update_report
+
+    service, manager = make_manager(tmp_path, monkeypatch)
+
+    async def handle(request):
+        return web.Response(status=200, text=body, content_type=content_type)
+
+    runner, site, sock = await listener(manager, handle)
+    await site.start()
+    try:
+        await update_readiness.wait_for_readiness(manager, 'fixture-token', timeout=.15, interval=.01)
+        failed = [row for row in manager.diagnostics.state['events']
+                  if row['phase'] == 'restart-readiness' and row['status'] == 'failed']
+        assert len(failed) == 1
+        assert failed[0]['reason'] == 'probe-invalid-payload'
+        assert failed[0]['probe']['httpStatus'] == 200
+        assert failed[0]['probe']['reason'] == 'probe-invalid-payload'
+        assert failed[0]['probe']['reason'] != 'probe-connection-failed'
+
+        report = await update_report.collect(manager)
+        reported = [row for row in report['events']
+                    if row.get('phase') == 'restart-readiness' and row.get('status') == 'failed']
+        assert len(reported) == 1
+        assert reported[0]['reason'] == 'probe-invalid-payload'
+        assert reported[0]['probe']['httpStatus'] == 200
+        assert reported[0]['probe']['reason'] == 'probe-invalid-payload'
+    finally:
+        await runner.cleanup()
+        sock.close()
+        await service.close()
+
+
+async def test_readiness_explicit_deadline_preserves_last_probe_reason(tmp_path, monkeypatch):
+    """Explicit deadline TimeoutError after a real probe must not overwrite last_probe with probe-connection-failed."""
+    service, manager = make_manager(tmp_path, monkeypatch, identity={'version': '0.0.1', 'revision': 'f' * 40, 'instanceId': INSTANCE})
+    service.port = 8941
+    now = [100.0]
+
+    class FakeLoop:
+        def time(self):
+            return now[0]
+
+    calls = [0]
+
+    class Response:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def json(self):
+            calls[0] += 1
+            if calls[0] == 2:
+                # Advance past deadline right as response decoding finishes so the
+                # explicit deadline TimeoutError check fires after probe 1 recorded its reason.
+                now[0] = 105.0
+            return health(manager)
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        def get(self, url, **kwargs):
+            return Response()
+
+    real_loop = asyncio.get_running_loop()
+    monkeypatch.setattr(update_readiness, 'probe_targets', lambda _m: (['http://127.0.0.1:8941/api/health'], None))
+    monkeypatch.setattr(update_readiness.aiohttp, 'ClientSession', Client)
+    monkeypatch.setattr(update_readiness.asyncio, 'get_running_loop', lambda: FakeLoop())
+    monkeypatch.setattr(update_readiness.asyncio, 'timeout_at', lambda _deadline: asyncio.timeout(5))
+    try:
+        await update_readiness.wait_for_readiness(manager, 'fixture-token', timeout=1.0, interval=0.0)
+        failed = [row for row in manager.diagnostics.state['events']
+                  if row['phase'] == 'restart-readiness' and row['status'] == 'failed']
+        assert len(failed) == 1
+        assert failed[0]['errorType'] == 'TimeoutError'
+        assert failed[0]['timedOut'] is True
+        assert failed[0]['reason'] == 'running-identity-mismatch'
+        assert failed[0]['probe'] == {
+            'ok': False,
+            'stage': 'restart-readiness',
+            'httpStatus': 200,
+            'reason': 'running-identity-mismatch',
+        }
+    finally:
+        assert real_loop is not None
+        await service.close()
+
+
+async def test_wait_for_readiness_never_replays_confirm_readiness_on_type_error(tmp_path, monkeypatch):
+    service, manager = make_manager(tmp_path, monkeypatch)
+    service.port = 8941
+    calls = []
+
+    class Response:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def json(self):
+            return health(manager)
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        def get(self, url, **kwargs):
+            return Response()
+
+    async def broken_confirm(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise TypeError('internal settlement type bug')
+
+    monkeypatch.setattr(update_readiness, 'probe_targets', lambda _m: (['http://127.0.0.1:8941/api/health'], None))
+    monkeypatch.setattr(update_readiness.aiohttp, 'ClientSession', Client)
+    monkeypatch.setattr(update_readiness, 'confirm_readiness', broken_confirm)
+    try:
+        with pytest.raises(TypeError, match='internal settlement type bug'):
+            await update_readiness.wait_for_readiness(manager, 'fixture-token', timeout=.5, interval=.01)
+        assert len(calls) == 1
+    finally:
+        await service.close()
+
+
+@pytest.mark.parametrize('readiness_status', ['failed', 'interrupted'])
+def test_update_health_scopes_readiness_failure_to_current_pending_restart_attempt(readiness_status):
+    from amplifier_web import update_health
+
+    old_attempt = '1' * 32
+    new_attempt = '2' * 32
+    # Older attempt failed readiness; a new pendingRestart attempt must still show 'waiting'.
+    state = {
+        'phase': 'activating',
+        'pendingRestart': {**TARGET, 'attemptId': new_attempt},
+        'diagnostics': {
+            'events': [
+                {'phase': 'restart-readiness', 'status': readiness_status, 'attemptId': old_attempt},
+            ],
+        },
+    }
+    status = update_health.current(state, {})
+    assert status['status'] == 'waiting'
+    assert status['title'] == 'Waiting for restart confirmation'
+    assert status['action'] is None
+
+    # Normalized diagnostics local handles diagnostics=None without AttributeError.
+    state_none_diag = {
+        'phase': 'activating',
+        'pendingRestart': {**TARGET, 'attemptId': new_attempt},
+        'diagnostics': None,
+    }
+    status_none = update_health.current(state_none_diag, {})
+    assert status_none['status'] == 'waiting'
+
+    # Failure matching the current pendingRestart attemptId surfaces action-required.
+    state['diagnostics']['events'].append(
+        {'phase': 'restart-readiness', 'status': readiness_status, 'attemptId': new_attempt}
+    )
+    status_current = update_health.current(state, {})
+    assert status_current['status'] == 'action-required'
+    assert status_current['title'] == 'Restart needs attention'
+    assert status_current['action'] == 'diagnostics'

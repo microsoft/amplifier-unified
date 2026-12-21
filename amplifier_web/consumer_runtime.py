@@ -97,35 +97,122 @@ def source_identity(uri: str) -> tuple[str, str]:
     return base, suffix
 
 
-def configuration_references(runtime, config, profiles, *, edited=None):
+_CUSTOM_BUNDLE_ALIAS_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+
+
+def _admit_custom_bundle_source(reference: object, included: set[str], captured: list) -> bool:
+    """Validate one custom bundle URI or local path; record captured packaged sources."""
+    if not isinstance(reference, str) or not reference.strip():
+        return False
+    if reference.startswith("git+"):
+        try:
+            identity, _ = source_identity(reference)
+        except ValueError:
+            return False
+        if identity in included:
+            captured.append(reference)
+        return True
+    from amplifier_foundation.paths.resolution import parse_uri
+    try:
+        parsed = parse_uri(reference)
+    except (ValueError, TypeError):
+        return False
+    if not parsed.is_file or not isinstance(parsed.path, str) or not parsed.path.strip():
+        return False
+    if reference.startswith("file://"):
+        try:
+            address = urlsplit(reference)
+        except ValueError:
+            return False
+        if address.netloc not in {"", "localhost"} or not address.path.strip():
+            return False
+    return True
+
+
+def configuration_references(runtime, config, profiles, *, edited=None, allow_custom_bundles=False):
     """Return exact captured declarations, or None for an uncovered configuration.
 
     This is shared by chat admission and component inventory. It only selects
     identities: chat admission still verifies source bytes before loading them.
     Provider values (including model selection) do not declare another graph.
+
+    When allow_custom_bundles is True, valid custom bundle registrations
+    (bundle.added, sources.bundles) and safe custom/local profile references
+    are allowed to fall through to Foundation content resolution while
+    executable module sources (config, edited, overrides, app behaviors, and
+    non-bundle sources) must still be captured in the packaged runtime.
     """
     from .host.bundle_paths import canonical_bundle_reference, local_bundle_path
     from .runtime_profiles import module_source_references
     from .builtin_behaviors import DEFAULT_BEHAVIORS, app_behaviors
 
-    for profile in profiles:
-        reference = canonical_bundle_reference(config, profile)
-        if reference not in runtime.profiles or local_bundle_path(config, reference) is not None:
-            return None
-    added = config.settings.get('bundle', {}).get('added', {})
-    references = list(module_source_references(config.settings.get('config', {})))
+    settings = getattr(config, 'settings', None)
+    if not isinstance(settings, dict):
+        return None
+    bundle_cfg = settings.get('bundle', {})
+    if not isinstance(bundle_cfg, dict):
+        return None
+    added = bundle_cfg.get('added', {})
     if not isinstance(added, dict):
         return None
-    references.extend(added.values())
-    references.extend(module_source_references(edited))
-    references.extend(row['source'] for row in config.settings.get('overrides', {}).values()
-                      if isinstance(row, dict) and 'source' in row)
-    references.extend(uri for uri in app_behaviors(config.settings) if uri not in DEFAULT_BEHAVIORS)
-    for rows in config.settings.get('sources', {}).values():
+    if 'app' in bundle_cfg and not isinstance(bundle_cfg['app'], list):
+        return None
+    config_section = settings.get('config', {})
+    if not isinstance(config_section, dict):
+        return None
+    overrides = settings.get('overrides', {})
+    if not isinstance(overrides, dict):
+        return None
+    sources = settings.get('sources', {})
+    if not isinstance(sources, dict):
+        return None
+    for rows in sources.values():
         if not isinstance(rows, dict):
             return None
-        references.extend(rows.values())
+
     included = {row['uri'] for row in runtime.sources}
+    custom_captured = []
+    registrations = getattr(config, 'registrations', None)
+    if not isinstance(registrations, dict):
+        registrations = {}
+
+    for profile in profiles:
+        if not isinstance(profile, str) or not profile.strip():
+            return None
+        try:
+            reference = canonical_bundle_reference(config, profile)
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(reference, str) or not reference.strip():
+            return None
+        local_hit = None if _URI_SCHEME_RE.match(reference) else local_bundle_path(config, reference)
+        if reference not in runtime.profiles or local_hit is not None:
+            if not allow_custom_bundles:
+                return None
+            if reference in runtime.profiles:
+                continue
+            if reference in registrations:
+                if not _admit_custom_bundle_source(registrations[reference], included, custom_captured):
+                    return None
+            elif local_hit is not None:
+                continue
+            elif _CUSTOM_BUNDLE_ALIAS_RE.fullmatch(reference):
+                continue
+            elif not _admit_custom_bundle_source(reference, included, custom_captured):
+                return None
+
+    references = list(module_source_references(config_section))
+    if not allow_custom_bundles:
+        references.extend(added.values())
+    references.extend(module_source_references(edited))
+    references.extend(row['source'] for row in overrides.values()
+                      if isinstance(row, dict) and 'source' in row)
+    references.extend(uri for uri in app_behaviors(settings) if uri not in DEFAULT_BEHAVIORS)
+    for kind, rows in sources.items():
+        if allow_custom_bundles and kind == 'bundles':
+            continue
+        references.extend(rows.values())
     for reference in references:
         try:
             identity, _ = source_identity(reference)
@@ -133,6 +220,16 @@ def configuration_references(runtime, config, profiles, *, edited=None):
             return None
         if identity not in included:
             return None
+    if allow_custom_bundles:
+        bundle_sources = list(added.values())
+        sources_bundles = sources.get('bundles', {})
+        bundle_sources.extend(sources_bundles.values())
+        for reference in bundle_sources:
+            if not _admit_custom_bundle_source(reference, included, custom_captured):
+                return None
+        for reference in custom_captured:
+            if reference not in references:
+                references.append(reference)
     return references
 
 
