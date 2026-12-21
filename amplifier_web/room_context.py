@@ -41,9 +41,14 @@ class RoomContext:
         if (self.closed or self.service.closed or not is_shared(session)
                 or session.get('historyManaged')):
             raise PermissionError('Room context is unavailable.')
-        _, _, source = self.service.external_conversations.selected(session, participant)
+        _, selected, source = self.service.external_conversations.selected(session, participant)
         origins = self.service.server_config.get('public_origins', [])
-        return {'createdAt': session['createdAt'], 'binding': source, 'origin': origins[0] if origins else None}
+        return {
+            'createdAt': session['createdAt'],
+            'binding': source,
+            'instanceId': selected.get('instanceId'),
+            'origin': origins[0] if origins else None,
+        }
 
     def descriptor(self, room, participant):
         origins = self.service.server_config.get('public_origins', [])
@@ -62,6 +67,12 @@ class RoomContext:
             self.tokens[token] = Access(room, participant, source)
         return {'type': 'http', 'name': 'unified-room-context', 'url': origins[0] + PATH,
                 'headers': [{'name': 'Authorization', 'value': 'Bearer ' + token}]}
+
+    def revoke_participant(self, participant):
+        for key in [key for key in self.bindings if key[1] == participant]:
+            token = self.bindings.pop(key, None)
+            if token is not None:
+                self.tokens.pop(token, None)
 
     def validate(self, access):
         key = (access.room, access.participant)

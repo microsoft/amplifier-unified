@@ -109,6 +109,7 @@ def mutate(service, action, args, command_id=None):
         raise AppError('This external agent changed. Reload its settings before saving or removing it.', 409)
     if index is None and args.get('expectedRevision') is not None:
         raise AppError('This external agent was removed. Reload its settings before saving it.', 409)
+    previous = rows[index] if index is not None else None
     if action == 'externalAgents.remove':
         if index is None:
             raise AppError('This external agent is not configured on this host.', 404)
@@ -118,7 +119,6 @@ def mutate(service, action, args, command_id=None):
     elif index is None:
         rows.append(selected)
     else:
-        previous = rows[index]
         # Clients that do not yet expose an externalCanvas toggle omit the key on edit.
         # Preserve an explicit False unless the caller explicitly passed externalCanvas.
         if 'externalCanvas' not in args['agent'] and previous.get('externalCanvas') is False:
@@ -141,6 +141,18 @@ def mutate(service, action, args, command_id=None):
         service.server_config = saved
     else:
         service.server_config['externalAgents'] = saved['externalAgents']
+    if previous is not None and not recovered:
+        updated = None if action == 'externalAgents.remove' else rows[index]
+        canvas_changed = updated is None or previous.get('externalCanvas') != updated.get('externalCanvas')
+        instance_changed = updated is None or previous.get('instanceId') != updated.get('instanceId')
+        if canvas_changed or instance_changed:
+            canvas = getattr(service, 'external_canvas', None)
+            if canvas is not None:
+                canvas.revoke_participant(identity)
+        if instance_changed:
+            room_context = getattr(service, 'room_context', None)
+            if room_context is not None:
+                room_context.revoke_participant(identity)
     return {**catalog(service), **({'savedId': identity} if selected is not None else {}),
             **({'recovered': True} if recovered else {})}
 

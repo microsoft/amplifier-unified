@@ -462,7 +462,29 @@ async def test_enabling_external_returns_on_existing_chat_survives_binding_and_d
             for m in session['messages']
         )
 
-    # Updating instanceId on a warm connected participant forces reconnect and re-verifies identity.
+    # Adding a matching instanceId reconnects cleanly and succeeds; removing it also works;
+    # changing to a mismatched instanceId fails before prompting.
+    peer_home = Path(row['args'][1])
+    peer_home.mkdir(parents=True, exist_ok=True)
+    (peer_home / 'instance-id').write_text('enrolled-instance-alpha')
+    row['instanceId'] = 'enrolled-instance-alpha'
+    await service.dispatch(
+        'conversation.send',
+        {'sessionId': sid, 'text': 'Matching instanceId reconnect'},
+        command_id='post-instance-id-match',
+    )
+    await until(lambda: sid not in service.external_conversations.turns)
+    assert session['status'] == 'idle'
+
+    row.pop('instanceId', None)
+    await service.dispatch(
+        'conversation.send',
+        {'sessionId': sid, 'text': 'Removed instanceId reconnect'},
+        command_id='post-instance-id-remove',
+    )
+    await until(lambda: sid not in service.external_conversations.turns)
+    assert session['status'] == 'idle'
+
     row['instanceId'] = 'mismatched-enrolled-instance'
     await service.dispatch(
         'conversation.send',
@@ -472,3 +494,49 @@ async def test_enabling_external_returns_on_existing_chat_survives_binding_and_d
     await until(lambda: sid not in service.external_conversations.turns)
     assert session['status'] == 'error'
     assert 'does not match the enrolled Instance' in (session.get('error') or '')
+
+
+async def test_legacy_fingerprint_preserves_pending_requested_return_across_upgrade(loopback_host, tmp_path):
+    import hashlib
+    import json
+    from amplifier_web.acp_participant import endpoint
+
+    _, service, _, _ = loopback_host
+    now = [1_800_000_000.0]
+    service.external_returns.clock = lambda: now[0]
+
+    row = service.server_config['externalAgents'][0]
+    row['externalReturns'] = True
+    row['instanceId'] = 'legacy-enrolled-instance'
+    peer_home = Path(row['args'][1])
+    peer_home.mkdir(parents=True, exist_ok=True)
+    (peer_home / 'instance-id').write_text('legacy-enrolled-instance')
+
+    receipt = await service.dispatch(
+        'session.create',
+        {'workspace': str(tmp_path), 'externalAgentId': 'canvas-peer'},
+        command_id='legacy-returns-chat',
+    )
+    sid = receipt['result']['sessionId']
+    session = service._session(sid)
+
+    # Overwrite saved fingerprint with the legacy hash (which included externalReturns + instanceId).
+    ep = endpoint(service.server_config, 'canvas-peer')
+    legacy_source = {k: v for k, v in ep.items() if k not in {'label', 'includeChatWorkspace'}}
+    session['_externalAgentSource']['fingerprint'] = hashlib.sha256(
+        json.dumps(legacy_source, sort_keys=True, separators=(',', ':')).encode()
+    ).hexdigest()
+
+    async with mcp_client(service, sid, 'canvas-peer') as (client, _, _):
+        scheduled = await call_tool(
+            client, 'requested_return_schedule',
+            requestId='req-legacy-upgrade', purpose='Deliver after upgrade', afterSeconds=15,
+        )
+        assert not scheduled['isError'], scheduled
+        rec = scheduled['structuredContent']['requestedReturn']
+
+        now[0] += 20
+        fired = await service.external_returns.tick()
+        assert fired == [rec['id']]
+        listed = (await call_tool(client, 'requested_return_list'))['structuredContent']
+        assert listed['items'][0]['status'] == 'delivered'

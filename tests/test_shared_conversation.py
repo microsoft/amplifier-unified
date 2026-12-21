@@ -754,3 +754,47 @@ async def test_shared_room_surfaces_sanitized_request_error_on_connect_failure(
         assert 'SHARED_DATA_SECRET' not in binding['error']
     assert 'SHARED_SECRET' not in caplog.text
     assert 'SHARED_DATA_SECRET' not in caplog.text
+
+
+async def test_shared_room_instance_id_revokes_room_context_token_and_isolates_toggles(app_factory, tmp_path):
+    from amplifier_web.room_context import RoomContext
+
+    app = app_factory()
+    session = await room(app, tmp_path)
+    app.server_config['public_origins'] = ['https://shared.example']
+    app.room_context = RoomContext(app)
+    sid = session['id']
+
+    await send(app, sid, 'initial shared turn', 'shared-toggle-1')
+    await idle(app, sid)
+
+    # Mint a room-context token for alpha and confirm it validates.
+    descriptor = app.room_context.descriptor(sid, 'alpha')
+    assert descriptor is not None
+    token = app.room_context.bindings[(sid, 'alpha')]
+    access = app.room_context.tokens[token]
+    app.room_context.validate(access)
+
+    # Changing alpha's instanceId immediately invalidates alpha's room-context token while
+    # leaving beta unaffected and preserving the room binding.
+    alpha_row = next(r for r in app.server_config['externalAgents'] if r['id'] == 'alpha')
+    alpha_home = Path(alpha_row['args'][1])
+    (alpha_home / 'instance-id').write_text('alpha-inst-1')
+    alpha_row['instanceId'] = 'alpha-inst-1'
+    with pytest.raises(PermissionError):
+        app.room_context.validate(access)
+    assert (sid, 'alpha') not in app.room_context.bindings
+
+    # Next shared turn reconnects alpha with matching instanceId and succeeds for both participants.
+    await send(app, sid, 'after alpha instanceId update', 'shared-toggle-2')
+    await idle(app, sid)
+    assert all(b['status'] == 'idle' for b in bindings(session))
+
+    # Mismatched instanceId on alpha fails only alpha while beta still replies cleanly.
+    alpha_row['instanceId'] = 'wrong-alpha-inst'
+    await send(app, sid, 'alpha mismatch only', 'shared-toggle-3')
+    await idle(app, sid)
+    by_id = {b['id']: b for b in bindings(session)}
+    assert by_id['alpha']['status'] == 'error'
+    assert 'does not match the enrolled Instance' in (by_id['alpha'].get('error') or '')
+    assert by_id['beta']['status'] == 'idle'

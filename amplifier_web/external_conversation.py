@@ -209,6 +209,41 @@ def source_identity(selected):
     return hashlib.sha256(json.dumps(source, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
+def matches_source_identity(selected, saved_fingerprint):
+    """Match current execution-only fingerprint or verified legacy persisted shapes."""
+    if source_identity(selected) == saved_fingerprint:
+        return True
+    base = {key: value for key, value in selected.items() if key not in _NON_IDENTITY_ENDPOINT_KEYS}
+    # Earlier releases hashed externalCanvas: False, explicit experience booleans,
+    # and instanceId into the saved binding fingerprint. Accept those exact shapes
+    # for the same execution identity without mutating the stored binding (which
+    # queued follow-ups also compare against).
+    instance_values = (None, selected['instanceId']) if 'instanceId' in selected else (None,)
+    for canvas_val in (None, False):
+        toggle_choices = ((None, False) if canvas_val is False else (None, False, True))
+        for outputs_val in toggle_choices:
+            for questions_val in toggle_choices:
+                for returns_val in toggle_choices:
+                    for instance_val in instance_values:
+                        candidate = dict(base)
+                        if canvas_val is not None:
+                            candidate['externalCanvas'] = canvas_val
+                        if outputs_val is not None:
+                            candidate['externalOutputs'] = outputs_val
+                        if questions_val is not None:
+                            candidate['externalQuestions'] = questions_val
+                        if returns_val is not None:
+                            candidate['externalReturns'] = returns_val
+                        if instance_val is not None:
+                            candidate['instanceId'] = instance_val
+                        digest = hashlib.sha256(
+                            json.dumps(candidate, sort_keys=True, separators=(',', ':')).encode()
+                        ).hexdigest()
+                        if digest == saved_fingerprint:
+                            return True
+    return False
+
+
 class PeerDispatchRefusal(ValueError):
     """Host-authored pre-dispatch refusal reason safe for the requesting peer."""
 
@@ -348,9 +383,21 @@ class ExternalConversations:
             raise AppError(str(exc), 409) from None
         sources = session['_externalAgentSource']
         source = sources['participants'][binding['id']] if 'participants' in sources else sources
-        if source_identity(selected) != source['fingerprint']:
+        if not matches_source_identity(selected, source['fingerprint']):
             raise AppError('The selected external endpoint changed. The saved execution binding was preserved.', 409)
         return binding, selected, source
+
+    def _check_live_refresh(self, sid, binding, selected):
+        participant = self.participants.get((sid, binding['id']))
+        if (participant is not None and participant.connection is not None
+                and participant.process is not None and participant.process.returncode is None
+                and participant.session_id and not participant.capabilities.get('resume')
+                and participant.endpoint_refresh_required(selected)):
+            raise AppError(
+                'This agent cannot resume its saved session to apply connection setting changes. '
+                'Revert the setting or start a new chat.',
+                409,
+            )
 
     def capture_recipient(self, session, message, identity=None):
         if is_shared(session):
@@ -399,7 +446,8 @@ class ExternalConversations:
             identity = message.get('recipientAgentId')
             if (session['id'], addressed(session, identity)['id']) in self.editing:
                 raise AppError('Agent settings are being saved. Send again when ready.', 409)
-            self.selected(session, identity)
+            binding, selected_ep, _ = self.selected(session, identity)
+            self._check_live_refresh(session['id'], binding, selected_ep)
             if (self.closing or session['id'] in self.turns
                     or session.get('status') in {'starting', 'working', 'stopping'}):
                 raise AppError('The external participant is still working. Stop it or wait before sending.', 409)
@@ -408,7 +456,8 @@ class ExternalConversations:
             if not is_shared(session) and (session['id'], addressed(session, args.get('recipientAgentId'))['id']) in self.editing:
                 raise AppError('Agent settings are being saved. Send again when ready.', 409)
             if not is_shared(session):
-                self.selected(session, args.get('recipientAgentId'))
+                binding, selected_ep, _ = self.selected(session, args.get('recipientAgentId'))
+                self._check_live_refresh(session['id'], binding, selected_ep)
             if args.get('document') or args.get('replyId') or args.get('expectedGenerationId'):
                 raise AppError('Quoted documents and native generation controls are unavailable for this agent.', 409)
             if is_shared(session):
@@ -484,6 +533,7 @@ class ExternalConversations:
         """Register one agent-requested return turn on the same conversation. Caller holds service.lock."""
         sid = session['id']
         binding, selected, source = self.selected(session, row['participant_id'])
+        self._check_live_refresh(sid, binding, selected)
         key = (sid, binding['id'])
         participant = self.participants.get(key)
         if participant is None:
@@ -524,13 +574,13 @@ class ExternalConversations:
                 session = self.service._session(sid)
                 if turn.stop or session.get('interruptionRevision', 0) != turn.revision:
                     raise asyncio.CancelledError()
-                _, selected, _ = self.selected(session, turn.agent_id)
+                binding, selected, _ = self.selected(session, turn.agent_id)
                 if selected.get('externalReturns') is not True:
                     raise ProjectWorkspaceError('External requested returns are no longer enabled.')
-                if (selected.get('externalCanvas') != turn.participant.endpoint.get('externalCanvas')
-                        or selected.get('instanceId') != turn.participant.endpoint.get('instanceId')):
-                    turn.participant.sync_endpoint(selected, addressed(session, turn.agent_id))
+                if turn.participant.endpoint_refresh_required(selected):
+                    turn.participant.sync_endpoint(selected, binding)
                     raise ProjectWorkspaceError('External agent connection settings changed before dispatch.')
+                turn.participant.sync_endpoint(selected, binding)
                 ensure_turn(session, turn.input_id, 'Requested return')
                 session['externalAgent']['status'] = 'working'
                 addressed(session, turn.agent_id)['status'] = 'working'
@@ -686,6 +736,7 @@ class ExternalConversations:
         async with self.service.lock:
             session, binding, endpoint, source = current()
             validate(binding)
+            self._check_live_refresh(sid, binding, endpoint)
             if key in self.editing or key in self.shared.turns or sid in self.turns or key in self.retirements:
                 raise AppError('Wait for this agent to finish before changing its settings.', 409)
             participant = self.participants.get(key)
@@ -710,8 +761,12 @@ class ExternalConversations:
         try:
             await asyncio.wait_for(participant.connect(saved, lambda value: self._binding(sid, identity, value), **options), 30)
             async with self.service.lock:
-                _, binding, _, _ = current()
+                _, binding, current_selected, _ = current()
                 validate(binding)
+                if participant.endpoint_refresh_required(current_selected):
+                    participant.sync_endpoint(current_selected, binding)
+                    raise AppError('External agent connection settings changed. Retry to reconnect.', 409)
+                participant.sync_endpoint(current_selected, binding)
                 if binding['sessionId'] != participant.session_id or participant.session_id != saved['sessionId']:
                     raise AppError('The agent session changed. Reopen its settings.', 409)
             try:
@@ -781,11 +836,11 @@ class ExternalConversations:
                 session = self.service._session(sid)
                 if turn.stop or session.get('interruptionRevision', 0) != turn.revision:
                     raise asyncio.CancelledError()
-                _, current_selected, _ = self.selected(session, turn.agent_id)
-                if (current_selected.get('externalCanvas') != turn.participant.endpoint.get('externalCanvas')
-                        or current_selected.get('instanceId') != turn.participant.endpoint.get('instanceId')):
-                    turn.participant.sync_endpoint(current_selected, addressed(session, turn.agent_id))
+                binding, current_selected, _ = self.selected(session, turn.agent_id)
+                if turn.participant.endpoint_refresh_required(current_selected):
+                    turn.participant.sync_endpoint(current_selected, binding)
                     raise ProjectWorkspaceError('External agent connection settings changed before dispatch. Send again to reconnect.')
+                turn.participant.sync_endpoint(current_selected, binding)
                 current_source = next(row for row in reversed(session['messages'])
                                       if row.get('inputId') == turn.input_id and row['role'] == 'user')
                 if current_source != source_proof:

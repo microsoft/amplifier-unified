@@ -146,29 +146,38 @@ class ACPParticipant:
         self.instance_binding = {}
         self._instance_refresh = False
         self._endpoint_refresh = False
+        self._connected_endpoint = None
         self.retirement_available = None
         self._retirement_uncertain = False
 
+    def endpoint_refresh_required(self, selected):
+        """Return True when connection-level settings differ from this participant."""
+        base = (self._connected_endpoint
+                if self.connection is not None and self._connected_endpoint is not None
+                else self.endpoint)
+        return (base.get('externalCanvas') != selected.get('externalCanvas')
+                or base.get('instanceId') != selected.get('instanceId'))
+
     def sync_endpoint(self, selected, binding=None):
         """Adopt updated non-identity endpoint settings on a cached participant."""
-        previous = self.endpoint
+        needs_refresh = self.endpoint_refresh_required(selected)
         self.endpoint = selected
-        if (previous.get('externalCanvas') != selected.get('externalCanvas')
-                or previous.get('instanceId') != selected.get('instanceId')):
+        if needs_refresh:
             if self.connection is not None:
                 self._endpoint_refresh = True
-        elif self.capabilities:
-            updated = False
-            for capability in ('externalOutputs', 'externalQuestions', 'externalReturns'):
-                value = bool(self.capabilities.get('externalCanvas') and selected.get(capability))
-                if self.capabilities.get(capability) != value:
-                    self.capabilities[capability] = value
-                    updated = True
-            if updated and isinstance(binding, dict) and isinstance(binding.get('capabilities'), dict):
-                binding['capabilities'].update({
-                    capability: self.capabilities[capability]
-                    for capability in ('externalOutputs', 'externalQuestions', 'externalReturns')
-                })
+        else:
+            self._endpoint_refresh = False
+            if self.connection is not None and self.capabilities:
+                for capability in ('externalOutputs', 'externalQuestions', 'externalReturns'):
+                    self.capabilities[capability] = bool(
+                        self.capabilities.get('externalCanvas') and selected.get(capability))
+                if isinstance(binding, dict):
+                    caps = binding.get('capabilities')
+                    if not isinstance(caps, dict):
+                        binding['capabilities'] = dict(self.capabilities)
+                    else:
+                        for capability in ('externalOutputs', 'externalQuestions', 'externalReturns'):
+                            caps[capability] = self.capabilities[capability]
 
     @property
     def supports_retirement(self):
@@ -253,9 +262,21 @@ class ACPParticipant:
             if self._retirement_uncertain:
                 disposition = await self.retire()
                 if disposition == 'busy':
+                    if self._endpoint_refresh:
+                        raise ProjectWorkspaceError(
+                            'External agent connection settings changed while the peer was busy. Try again when it is idle.'
+                        )
+                    if self._instance_refresh:
+                        raise ValueError('The external agent is still busy; its Stop boundary could not be refreshed.')
                     return
                 if disposition != 'retired':
                     raise ValueError('Retirement is still unconfirmed. No input was sent; the binding was retained.')
+            if (self._endpoint_refresh and binding.get('sessionId')
+                    and not self.capabilities.get('resume')):
+                raise ProjectWorkspaceError(
+                    'This agent cannot resume its saved session to apply connection setting changes. '
+                    'Revert the setting or start a new chat.'
+                )
         await self.close()
         self.context = spawn_agent_process(
             self, self.endpoint['command'], *self.endpoint.get('args', []),
@@ -340,6 +361,8 @@ class ACPParticipant:
                 self.instance_binding = {key: deepcopy(receipt[key]) for key in
                     ('agentId', 'source', 'expectedInterruptionRevision')}
             # The host commits the execution identity before any prompt can run.
+            self._connected_endpoint = deepcopy(self.endpoint)
+            self._endpoint_refresh = False
             await save_binding(saved)
         except BaseException:
             await self.close()
@@ -466,10 +489,12 @@ class ACPParticipant:
     async def close(self):
         context, self.context = self.context, None
         self.connection = self.process = None
+        self.capabilities = {}
         self.initialization_metadata = {}
         self.instance_binding = {}
         self._instance_refresh = False
         self._endpoint_refresh = False
+        self._connected_endpoint = None
         self._active_prompt_id = None
         self._retirement_uncertain = False
         if context is not None:

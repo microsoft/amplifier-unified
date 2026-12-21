@@ -155,9 +155,12 @@ class SharedConversations:
                 continue
             try:
                 binding, selected, source_binding = self.owner.selected(session, delivery['agentId'])
-            except (AppError, ValueError):
+                self.owner._check_live_refresh(sid, binding, selected)
+            except (AppError, ValueError) as exc:
                 self._record(session, delivery, 'failed')
-                self.participant(session, delivery['agentId']).update(status='error', error='The saved external endpoint is unavailable or changed. Nothing was sent; its binding was preserved.')
+                message = (str(exc) if isinstance(exc, AppError) and 'cannot resume' in str(exc)
+                           else 'The saved external endpoint is unavailable or changed. Nothing was sent; its binding was preserved.')
+                self.participant(session, delivery['agentId']).update(status='error', error=message)
                 continue
             participant = self.owner.participants.get(key)
             if participant is None:
@@ -326,6 +329,12 @@ class SharedConversations:
                     input_gate(self.service, sid, delivery['inputId'])
                 except UpdateDeferred:
                     return  # This source is still known-unsubmitted and pending.
+                _, current_selected, _ = self.owner.selected(session, turn.agent_id)
+                binding = self.participant(session, turn.agent_id)
+                if turn.participant.endpoint_refresh_required(current_selected):
+                    turn.participant.sync_endpoint(current_selected, binding)
+                    raise ProjectWorkspaceError('External agent connection settings changed before dispatch.')
+                turn.participant.sync_endpoint(current_selected, binding)
                 source = self.message(session, delivery['sourceMessageId'])
                 context, coverage = self._context(session, delivery)
                 source_proof = copy.deepcopy(source)
@@ -351,10 +360,10 @@ class SharedConversations:
                     return
                 _, current_selected, _ = self.owner.selected(session, turn.agent_id)  # Recheck the current endpoint after attention awaits.
                 binding = self.participant(session, turn.agent_id)
-                if (current_selected.get('externalCanvas') != turn.participant.endpoint.get('externalCanvas')
-                        or current_selected.get('instanceId') != turn.participant.endpoint.get('instanceId')):
+                if turn.participant.endpoint_refresh_required(current_selected):
                     turn.participant.sync_endpoint(current_selected, binding)
                     raise ProjectWorkspaceError('External agent connection settings changed before dispatch.')
+                turn.participant.sync_endpoint(current_selected, binding)
                 if not speak:
                     self._record(session, delivery, 'listening')
                     binding['status'] = 'idle'

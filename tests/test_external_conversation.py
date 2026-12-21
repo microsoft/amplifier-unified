@@ -1055,3 +1055,59 @@ def test_request_error_info_preserves_env_secret_replacement_and_bounded_runtime
     elapsed = time.monotonic() - started
     assert bounded is not None and len(bounded) <= 300
     assert elapsed < 0.5
+
+
+async def test_retirement_busy_refuses_prompt_when_endpoint_refresh_is_pending(app_factory, tmp_path, monkeypatch):
+    app = app_factory()
+    session = await create(app, tmp_path)
+    sid = session['id']
+    await send(app, session, 'turn 1 before refresh', 'retire-busy-1')
+    assert len([op for op in operations(tmp_path) if op['kind'] == 'prompt']) == 1
+
+    participant = app.external_conversations.participants[(sid, 'fixture')]
+    participant._retirement_uncertain = True
+
+    async def busy_retire():
+        return 'busy'
+
+    monkeypatch.setattr(participant, 'retire', busy_retire)
+
+    # Change instanceId so _endpoint_refresh is required; busy retirement must refuse without prompting.
+    app.server_config['externalAgents'][0]['instanceId'] = 'new-enrolled-instance'
+    await send(app, session, 'must not prompt while busy refresh pending', 'retire-busy-2')
+    assert session['status'] == 'error'
+    assert 'changed while the peer was busy' in (session.get('error') or '')
+    assert len([op for op in operations(tmp_path) if op['kind'] == 'prompt']) == 1
+
+
+async def test_non_resumable_warm_peer_refuses_connection_toggle_without_losing_session(app_factory, tmp_path):
+    app = app_factory()
+    app.server_config = {'externalAgents': [peer(tmp_path, resume=False)]}
+    created = await app.dispatch(
+        'session.create',
+        {'workspace': app.default_workspace, 'externalAgentId': 'fixture'},
+        command_id='create-non-resumable-toggle',
+    )
+    session = app._session(created['result']['sessionId'])
+    sid = session['id']
+
+    await send(app, session, 'first non-resumable turn', 'nr-turn-1')
+    assert session['status'] == 'idle'
+    participant = app.external_conversations.participants[(sid, 'fixture')]
+    original_process = participant.process
+    assert original_process is not None and original_process.returncode is None
+
+    # Toggling externalCanvas or instanceId on a warm non-resumable peer returns HTTP 409
+    # and preserves the live transport untouched.
+    app.server_config['externalAgents'][0]['externalCanvas'] = False
+    with pytest.raises(AppError, match='cannot resume') as exc:
+        await app.dispatch('conversation.send', {'sessionId': sid, 'text': 'should refuse'}, command_id='nr-turn-2')
+    assert exc.value.status == 409
+    assert participant.process is original_process and participant.process.returncode is None
+
+    # Reverting the toggle lets the SAME live non-resumable session continue seamlessly.
+    app.server_config['externalAgents'][0].pop('externalCanvas', None)
+    await send(app, session, 'second non-resumable turn after revert', 'nr-turn-3')
+    assert session['status'] == 'idle'
+    assert participant.process is original_process
+    assert session['messages'][-1]['text'] == 'Reply: second non-resumable turn after revert'

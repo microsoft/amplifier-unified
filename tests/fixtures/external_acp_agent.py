@@ -44,6 +44,10 @@ class Fixture:
             result.field_meta.update(steering={'supported': True})
             result.field_meta['io.github.bkrabach.agent-instance'] = {
                 'inputContinuity': {'awareness': {'version': 1, 'activeOnly': True, 'promptIdRequired': True}}}
+        if (self.home / 'instance-id').exists():
+            result.field_meta.setdefault('io.github.bkrabach.agent-instance', {})['instanceId'] = (
+                self.home / 'instance-id'
+            ).read_text().strip()
         if (self.home / 'advertise-instance').exists():
             namespace = 'com.microsoft.amplifier.agent-instance'
             self.record('instance-offer', offered=kwargs.get(namespace))

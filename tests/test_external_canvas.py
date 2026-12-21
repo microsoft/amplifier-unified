@@ -788,7 +788,7 @@ async def test_external_canvas_false_skips_loopback_listener_and_omits_mcp_serve
     )
     await aiohttp_server(app, host='127.0.0.1', port=unused_tcp_port, ssl=ssl_context(tmp_path, config))
     service = app['service']
-    # Opaque wrapper script (like spader-acp.py) with explicit externalCanvas: False
+    # Opaque wrapper script (for example, an SSH ACP wrapper) with explicit externalCanvas: False
     service.server_config['externalAgents'] = [{
         'id': 'remote-wrapper',
         'label': 'Remote SSH Wrapper',
@@ -893,3 +893,86 @@ async def test_toggling_external_canvas_on_existing_chat_revokes_token_and_refre
     assert session['status'] == 'idle'
     assert session['externalAgent']['capabilities']['externalCanvas'] is True
     assert (sid, 'canvas-peer') in service.external_canvas.bindings
+
+    # Changing instanceId immediately invalidates the active Canvas bearer token.
+    new_token = service.external_canvas.bindings[(sid, 'canvas-peer')]
+    new_access = service.external_canvas.tokens[new_token]
+    service.external_canvas.validate(new_access)
+    service.server_config['externalAgents'][0]['instanceId'] = 'enrolled-instance-2'
+    with pytest.raises(PermissionError):
+        service.external_canvas.validate(new_access)
+    assert (sid, 'canvas-peer') not in service.external_canvas.bindings
+
+
+async def test_external_agents_save_eagerly_revokes_canvas_token_and_local_ca_toggle_works(
+    tmp_path, aiohttp_server, unused_tcp_port,
+):
+    from amplifier_web.deployment import load_server_config, save_server_config
+
+    config = setup_local_ca(tmp_path, validate_server({
+        'port': unused_tcp_port,
+        'mcp_sandbox': False,
+        'public_origins': [f'https://127.0.0.1:{unused_tcp_port}'],
+    }))
+    app = await create_app(
+        tmp_path, workspace=tmp_path, runtime=Runtime(), server_config=config,
+        voice=False, background_work=False, background_updates=False, preload_providers=False,
+    )
+    await aiohttp_server(app, host='127.0.0.1', port=unused_tcp_port, ssl=ssl_context(tmp_path, config))
+    service = app['service']
+    agent_row = {
+        'id': 'tls-peer',
+        'label': 'TLS Peer',
+        'command': sys.executable,
+        'args': [str(Path(__file__).parent / 'fixtures/external_canvas_acp_agent.py'), str(tmp_path / 'tls-peer')],
+    }
+    persisted = load_server_config(service.data_dir)
+    persisted['externalAgents'] = [agent_row]
+    save_server_config(service.data_dir, persisted)
+    service.server_config['externalAgents'] = [dict(agent_row)]
+
+    receipt = await service.dispatch(
+        'session.create',
+        {'workspace': str(tmp_path), 'externalAgentId': 'tls-peer'},
+        command_id='create-tls-toggle',
+    )
+    sid = receipt['result']['sessionId']
+    session = service._session(sid)
+
+    # Turn 1 with local-CA loopback enabled -> Canvas attached and token minted.
+    await service.dispatch('conversation.send', {'sessionId': sid, 'text': 'TLS turn 1'}, command_id='tls-send-1')
+    await until(lambda: sid not in service.external_conversations.turns)
+    assert session['externalAgent']['capabilities']['externalCanvas'] is True
+    old_token = service.external_canvas.bindings[(sid, 'tls-peer')]
+    old_access = service.external_canvas.tokens[old_token]
+
+    # Disable then immediately re-enable via externalAgents.save without any intervening MCP call:
+    # eager revocation ensures the old bearer token is NOT resurrected.
+    inspected = (await service.dispatch('externalAgents.get', {'id': 'tls-peer'}, origin='ui'))['result']
+    await service.dispatch(
+        'externalAgents.save',
+        {'agent': {**inspected['agent'], 'externalCanvas': False}, 'expectedRevision': inspected['revision']},
+        origin='ui',
+    )
+    assert (sid, 'tls-peer') not in service.external_canvas.bindings
+    assert old_token not in service.external_canvas.tokens
+
+    # Turn 2 while disabled -> reconnects cleanly without Canvas MCP.
+    await service.dispatch('conversation.send', {'sessionId': sid, 'text': 'TLS turn 2'}, command_id='tls-send-2')
+    await until(lambda: sid not in service.external_conversations.turns)
+    assert session['externalAgent']['capabilities']['externalCanvas'] is False
+
+    # Re-enable via externalAgents.save -> old token still rejected; turn 3 mints a fresh token.
+    inspected2 = (await service.dispatch('externalAgents.get', {'id': 'tls-peer'}, origin='ui'))['result']
+    await service.dispatch(
+        'externalAgents.save',
+        {'agent': {**inspected2['agent'], 'externalCanvas': True}, 'expectedRevision': inspected2['revision']},
+        origin='ui',
+    )
+    with pytest.raises(PermissionError):
+        service.external_canvas.validate(old_access)
+
+    await service.dispatch('conversation.send', {'sessionId': sid, 'text': 'TLS turn 3'}, command_id='tls-send-3')
+    await until(lambda: sid not in service.external_conversations.turns)
+    assert session['externalAgent']['capabilities']['externalCanvas'] is True
+    assert service.external_canvas.bindings[(sid, 'tls-peer')] != old_token

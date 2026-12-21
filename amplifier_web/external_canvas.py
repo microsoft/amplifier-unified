@@ -226,6 +226,7 @@ class ExternalCanvas:
         return {
             'createdAt': session['createdAt'],
             'binding': source,
+            'instanceId': selected.get('instanceId'),
             'origin': origin,
             'configuredOrigin': configured,
         }
@@ -257,6 +258,12 @@ class ExternalCanvas:
         keys = ([(session_id, participant)] if participant is not None
                 else [key for key in self.bindings if key[0] == session_id])
         for key in keys:
+            token = self.bindings.pop(key, None)
+            if token is not None:
+                self.tokens.pop(token, None)
+
+    def revoke_participant(self, participant: str) -> None:
+        for key in [key for key in self.bindings if key[1] == participant]:
             token = self.bindings.pop(key, None)
             if token is not None:
                 self.tokens.pop(token, None)

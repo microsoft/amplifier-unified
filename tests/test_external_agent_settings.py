@@ -391,3 +391,65 @@ async def test_external_canvas_setting_validation_normalization_and_edit_preserv
     with pytest.raises(AppError, match='endpoint changed') as changed:
         service.external_conversations.selected(session)
     assert changed.value.status == 409
+
+
+async def test_legacy_persisted_fingerprints_survive_upgrade_for_direct_and_shared_chats(app_factory, tmp_path):
+    import hashlib
+    from amplifier_web.acp_participant import endpoint
+    from amplifier_web.message_queue import _check_source, _source
+
+    def legacy_fingerprint(ep):
+        source = {k: v for k, v in ep.items() if k not in {'label', 'includeChatWorkspace'}}
+        return hashlib.sha256(json.dumps(source, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+    service = app_factory()
+    base = peer(tmp_path)
+    variants = [
+        {**base, 'id': 'v-instance', 'instanceId': 'inst-legacy-1'},
+        {**base, 'id': 'v-canvas-off', 'externalCanvas': False},
+        {**base, 'id': 'v-caps-on', 'externalOutputs': True, 'externalQuestions': True, 'externalReturns': True, 'instanceId': 'inst-legacy-2'},
+        {**base, 'id': 'v-caps-false', 'externalOutputs': False, 'externalQuestions': False, 'externalReturns': False},
+    ]
+    for row in variants:
+        await save(service, row)
+
+    # Create chats, then overwrite saved fingerprints with the legacy pre-upgrade hashes
+    # (as persisted by earlier releases before capability flags / instanceId were excluded).
+    for row in variants:
+        ep = endpoint(service.server_config, row['id'])
+        legacy_fp = legacy_fingerprint(ep)
+        created = await service.dispatch(
+            'session.create',
+            {'workspace': service.default_workspace, 'externalAgentId': row['id']},
+        )
+        session = service._session(created['sessionId'])
+        session['_externalAgentSource']['fingerprint'] = legacy_fp
+        captured = {'queueSource': _source(session), 'queueEndpoint': dict(session['_externalAgentSource'])}
+
+        # selected() succeeds without mutating the stored fingerprint so queued inputs remain valid.
+        service.external_conversations.selected(session)
+        assert session['_externalAgentSource']['fingerprint'] == legacy_fp
+        _check_source(session, captured)
+
+        # Execution-identity changes still reject legacy bindings with 409.
+        target_row = next(r for r in service.server_config['externalAgents'] if r['id'] == row['id'])
+        saved_args = list(target_row['args'])
+        target_row['args'] = [*saved_args, '--different-binary-arg']
+        try:
+            with pytest.raises(AppError, match='endpoint changed') as exc:
+                service.external_conversations.selected(session)
+            assert exc.value.status == 409
+        finally:
+            target_row['args'] = saved_args
+
+    # Shared rooms with legacy participant fingerprints also survive upgrade intact.
+    shared_created = await service.dispatch(
+        'session.create',
+        {'workspace': service.default_workspace, 'externalAgentIds': ['v-instance', 'v-caps-on']},
+    )
+    shared_session = service._session(shared_created['sessionId'])
+    for aid in ('v-instance', 'v-caps-on'):
+        ep = endpoint(service.server_config, aid)
+        shared_session['_externalAgentSource']['participants'][aid]['fingerprint'] = legacy_fingerprint(ep)
+    for aid in ('v-instance', 'v-caps-on'):
+        service.external_conversations.selected(shared_session, aid)
