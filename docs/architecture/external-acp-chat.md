@@ -160,14 +160,17 @@ identity (`id`, `command`, `args`, `cwd`, `sessionCwd`) rather than experience
 capability toggles (`externalCanvas`, `externalOutputs`, `externalQuestions`,
 `externalReturns`) or enrollment metadata (`instanceId`), so toggling
 capabilities on an existing external agent preserves existing chat bindings
-(including chats persisted with legacy fingerprints from earlier releases).
-Experience-desk capabilities are revalidated live on each MCP request and
-requested-return execution; changing `externalCanvas` or `instanceId` revokes
-active Canvas tokens (and `instanceId` changes also revoke shared-room context
-tokens) and refreshes a cached resumable transport on the next turn. Non-resumable
-warm sessions refuse `externalCanvas` or `instanceId` changes with HTTP 409
-while preserving their live transport until the setting is reverted or a new
-chat is started. Capability receipts require the
+(including chats persisted with legacy fingerprints from earlier releases;
+legacy chats whose saved SHA-256 fingerprint included a prior `instanceId`
+still fail closed with HTTP 409 if that `instanceId` is later changed or
+removed). Experience-desk capabilities are revalidated live on each MCP request
+and requested-return execution; changing `externalCanvas` or `instanceId`
+revokes active Canvas tokens (and `instanceId` changes also revoke shared-room
+context tokens) and refreshes a cached resumable transport on the next turn
+even if toggled and reverted before the next turn. Non-resumable warm sessions
+refuse `externalCanvas` or `instanceId` changes with HTTP 409 (and defer due
+requested returns) while preserving their live transport until the setting is
+reverted or a new chat is started. Capability receipts require the
 peer's HTTP MCP support and successful descriptor attachment.
 
 - `outputs_write(requestId, title, content, variant, subject?)` saves a typed

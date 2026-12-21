@@ -540,3 +540,52 @@ async def test_legacy_fingerprint_preserves_pending_requested_return_across_upgr
         assert fired == [rec['id']]
         listed = (await call_tool(client, 'requested_return_list'))['structuredContent']
         assert listed['items'][0]['status'] == 'delivered'
+
+
+async def test_non_resumable_due_requested_return_defers_instead_of_wedging_in_delivering(loopback_host, tmp_path):
+    _, service, _, _ = loopback_host
+    now = [1_800_000_000.0]
+    service.external_returns.clock = lambda: now[0]
+
+    row = service.server_config['externalAgents'][0]
+    row['args'] = [str(Path(__file__).parent / 'fixtures/external_acp_agent.py'), str(tmp_path / 'nr-peer'), '--no-resume']
+    row['externalReturns'] = True
+
+    receipt = await service.dispatch(
+        'session.create',
+        {'workspace': str(tmp_path), 'externalAgentId': 'canvas-peer'},
+        command_id='nr-returns-chat',
+    )
+    sid = receipt['result']['sessionId']
+    session = service._session(sid)
+    await service.dispatch('conversation.send', {'sessionId': sid, 'text': 'warm non-resumable'}, command_id='nr-ret-turn-1')
+    await until(lambda: sid not in service.external_conversations.turns)
+    participant = service.external_conversations.participants[(sid, 'canvas-peer')]
+    assert participant.capabilities.get('resume') is False
+
+    async with mcp_client(service, sid, 'canvas-peer') as (client, _, _):
+        scheduled = await call_tool(
+            client, 'requested_return_schedule',
+            requestId='req-nr-defer', purpose='Defer while toggled', afterSeconds=15,
+        )
+        assert not scheduled['isError'], scheduled
+        rec = scheduled['structuredContent']['requestedReturn']
+
+    # Change instanceId on the non-resumable warm peer before due time: tick() must defer cleanly
+    # (row stays 'pending', never wedged in 'delivering').
+    row['instanceId'] = 'changed-nr-instance'
+    now[0] += 20
+    assert await service.external_returns.tick() == []
+    status_after = service.db.execute(
+        'SELECT status FROM external_requested_returns WHERE id=?', (rec['id'],),
+    ).fetchone()[0]
+    assert status_after == 'pending'
+
+    # Reverting instanceId lets the next tick() deliver cleanly on the SAME live session.
+    row.pop('instanceId', None)
+    fired = await service.external_returns.tick()
+    assert fired == [rec['id']]
+    status_final = service.db.execute(
+        'SELECT status FROM external_requested_returns WHERE id=?', (rec['id'],),
+    ).fetchone()[0]
+    assert status_final == 'delivered'

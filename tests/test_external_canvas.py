@@ -975,4 +975,35 @@ async def test_external_agents_save_eagerly_revokes_canvas_token_and_local_ca_to
     await service.dispatch('conversation.send', {'sessionId': sid, 'text': 'TLS turn 3'}, command_id='tls-send-3')
     await until(lambda: sid not in service.external_conversations.turns)
     assert session['externalAgent']['capabilities']['externalCanvas'] is True
-    assert service.external_canvas.bindings[(sid, 'tls-peer')] != old_token
+    turn3_token = service.external_canvas.bindings[(sid, 'tls-peer')]
+    assert turn3_token != old_token
+
+    # Immediate off -> on via externalAgents.save WITH NO INTERVENING TURN:
+    # _tokens_revoked must still force a transport refresh so the peer receives a fresh token
+    # instead of prompting with a dead revoked credential.
+    inspected3 = (await service.dispatch('externalAgents.get', {'id': 'tls-peer'}, origin='ui'))['result']
+    await service.dispatch(
+        'externalAgents.save',
+        {'agent': {**inspected3['agent'], 'externalCanvas': False}, 'expectedRevision': inspected3['revision']},
+        origin='ui',
+    )
+    inspected4 = (await service.dispatch('externalAgents.get', {'id': 'tls-peer'}, origin='ui'))['result']
+    await service.dispatch(
+        'externalAgents.save',
+        {'agent': {**inspected4['agent'], 'externalCanvas': True}, 'expectedRevision': inspected4['revision']},
+        origin='ui',
+    )
+    assert (sid, 'tls-peer') not in service.external_canvas.bindings
+    await service.dispatch('conversation.send', {'sessionId': sid, 'text': 'TLS turn 4 after off-on'}, command_id='tls-send-4')
+    await until(lambda: sid not in service.external_conversations.turns)
+    assert session['status'] == 'idle'
+    assert session['externalAgent']['capabilities']['externalCanvas'] is True
+    assert session['messages'][-1]['text'].startswith('Canvas ready:')
+    assert service.external_canvas.bindings[(sid, 'tls-peer')] != turn3_token
+
+    # Mid-connect instanceId change guard: descriptor() must never mint a credential for a
+    # different enrollment than the one verified during initialize().
+    from amplifier_web.acp_participant import ProjectWorkspaceError
+    service.server_config['externalAgents'][0]['instanceId'] = 'concurrently-changed-instance'
+    with pytest.raises(ProjectWorkspaceError, match='connection settings changed'):
+        service.external_canvas.descriptor(sid, 'tls-peer', expected_instance_id=None)

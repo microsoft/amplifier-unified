@@ -131,6 +131,12 @@ class ProjectWorkspaceError(ValueError):
     """Public setup guidance; the peer's private diagnostic stays out of chat."""
 
 
+class PreserveTransportError(ProjectWorkspaceError):
+    """Pre-dispatch refusal that must keep the live ACP transport intact."""
+
+    preserve_transport = True
+
+
 class ACPParticipant:
     """The experience owns messages; this object owns only its ACP connection."""
 
@@ -146,12 +152,15 @@ class ACPParticipant:
         self.instance_binding = {}
         self._instance_refresh = False
         self._endpoint_refresh = False
+        self._tokens_revoked = False
         self._connected_endpoint = None
         self.retirement_available = None
         self._retirement_uncertain = False
 
     def endpoint_refresh_required(self, selected):
-        """Return True when connection-level settings differ from this participant."""
+        """Return True when connection-level settings or credentials differ from this participant."""
+        if self._tokens_revoked and self.connection is not None:
+            return True
         base = (self._connected_endpoint
                 if self.connection is not None and self._connected_endpoint is not None
                 else self.endpoint)
@@ -263,17 +272,19 @@ class ACPParticipant:
                 disposition = await self.retire()
                 if disposition == 'busy':
                     if self._endpoint_refresh:
-                        raise ProjectWorkspaceError(
+                        raise PreserveTransportError(
                             'External agent connection settings changed while the peer was busy. Try again when it is idle.'
                         )
                     if self._instance_refresh:
-                        raise ValueError('The external agent is still busy; its Stop boundary could not be refreshed.')
+                        raise PreserveTransportError(
+                            'The external agent is still busy; its Stop boundary could not be refreshed.'
+                        )
                     return
                 if disposition != 'retired':
                     raise ValueError('Retirement is still unconfirmed. No input was sent; the binding was retained.')
             if (self._endpoint_refresh and binding.get('sessionId')
                     and not self.capabilities.get('resume')):
-                raise ProjectWorkspaceError(
+                raise PreserveTransportError(
                     'This agent cannot resume its saved session to apply connection setting changes. '
                     'Revert the setting or start a new chat.'
                 )
@@ -363,6 +374,7 @@ class ACPParticipant:
             # The host commits the execution identity before any prompt can run.
             self._connected_endpoint = deepcopy(self.endpoint)
             self._endpoint_refresh = False
+            self._tokens_revoked = False
             await save_binding(saved)
         except BaseException:
             await self.close()
@@ -494,6 +506,7 @@ class ACPParticipant:
         self.instance_binding = {}
         self._instance_refresh = False
         self._endpoint_refresh = False
+        self._tokens_revoked = False
         self._connected_endpoint = None
         self._active_prompt_id = None
         self._retirement_uncertain = False

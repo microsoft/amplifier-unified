@@ -1065,22 +1065,31 @@ async def test_retirement_busy_refuses_prompt_when_endpoint_refresh_is_pending(a
     assert len([op for op in operations(tmp_path) if op['kind'] == 'prompt']) == 1
 
     participant = app.external_conversations.participants[(sid, 'fixture')]
+    original_process = participant.process
     participant._retirement_uncertain = True
 
     async def busy_retire():
+        # Match real ACPParticipant.retire(): disposition == 'busy' clears _retirement_uncertain.
+        participant._retirement_uncertain = False
         return 'busy'
 
     monkeypatch.setattr(participant, 'retire', busy_retire)
 
-    # Change instanceId so _endpoint_refresh is required; busy retirement must refuse without prompting.
+    # Change instanceId so _endpoint_refresh is required; busy retirement must refuse without
+    # prompting AND preserve the live busy transport intact.
     app.server_config['externalAgents'][0]['instanceId'] = 'new-enrolled-instance'
     await send(app, session, 'must not prompt while busy refresh pending', 'retire-busy-2')
     assert session['status'] == 'error'
     assert 'changed while the peer was busy' in (session.get('error') or '')
     assert len([op for op in operations(tmp_path) if op['kind'] == 'prompt']) == 1
+    assert participant.connection is not None
+    assert participant.process is original_process and participant.process.returncode is None
 
 
 async def test_non_resumable_warm_peer_refuses_connection_toggle_without_losing_session(app_factory, tmp_path):
+    from amplifier_web import external_queue
+    from amplifier_web.message_queue import enqueue
+
     app = app_factory()
     app.server_config = {'externalAgents': [peer(tmp_path, resume=False)]}
     created = await app.dispatch(
@@ -1097,17 +1106,30 @@ async def test_non_resumable_warm_peer_refuses_connection_toggle_without_losing_
     original_process = participant.process
     assert original_process is not None and original_process.returncode is None
 
-    # Toggling externalCanvas or instanceId on a warm non-resumable peer returns HTTP 409
-    # and preserves the live transport untouched.
+    # Queue a waiting follow-up BEFORE toggling externalCanvas.
+    enqueue(app, session, {'text': 'queued before toggle', 'deliveryMode': 'after_turn'}, 'nr-queued-1', 'ui')
+    assert len(session['queuedMessages']['items']) == 1
+
+    # Toggling externalCanvas on a warm non-resumable peer returns HTTP 409 on direct send,
+    # refuses new queue/decision capture with 409, and drain() keeps the queued item intact
+    # without wedging the chat in 'working'.
     app.server_config['externalAgents'][0]['externalCanvas'] = False
     with pytest.raises(AppError, match='cannot resume') as exc:
         await app.dispatch('conversation.send', {'sessionId': sid, 'text': 'should refuse'}, command_id='nr-turn-2')
     assert exc.value.status == 409
+    with pytest.raises(AppError, match='cannot resume') as cap_exc:
+        external_queue.capture(app, session, {'text': 'decision answer', 'deliveryMode': 'after_turn'})
+    assert cap_exc.value.status == 409
+    await external_queue.drain(app, sid)
+    assert session['status'] == 'idle'
+    assert len(session['queuedMessages']['items']) == 1
     assert participant.process is original_process and participant.process.returncode is None
 
-    # Reverting the toggle lets the SAME live non-resumable session continue seamlessly.
+    # Reverting the toggle lets the queued follow-up and new turns succeed on the SAME live session.
     app.server_config['externalAgents'][0].pop('externalCanvas', None)
-    await send(app, session, 'second non-resumable turn after revert', 'nr-turn-3')
+    await external_queue.drain(app, sid)
+    await until(lambda: sid not in app.external_conversations.turns)
     assert session['status'] == 'idle'
+    assert not session['queuedMessages']['items']
     assert participant.process is original_process
-    assert session['messages'][-1]['text'] == 'Reply: second non-resumable turn after revert'
+    assert session['messages'][-1]['text'] == 'Reply: queued before toggle'

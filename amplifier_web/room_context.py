@@ -50,13 +50,17 @@ class RoomContext:
             'origin': origins[0] if origins else None,
         }
 
-    def descriptor(self, room, participant):
+    def descriptor(self, room, participant, *, expected_instance_id=...):
+        from .acp_participant import ProjectWorkspaceError
+
         origins = self.service.server_config.get('public_origins', [])
         # The operator's primary public address, never request.Host or a guessed
         # loopback URL. Configuration does not prove remote reachability/trust.
         if not origins or urlsplit(origins[0]).scheme != 'https':
             return None
         source = deepcopy(self._source(room, participant))
+        if expected_instance_id is not ... and source.get('instanceId') != expected_instance_id:
+            raise ProjectWorkspaceError('External agent connection settings changed during connection setup.')
         key = (room, participant)
         token = self.bindings.get(key)
         if token is None or self.tokens[token].source != source:
@@ -68,8 +72,8 @@ class RoomContext:
         return {'type': 'http', 'name': 'unified-room-context', 'url': origins[0] + PATH,
                 'headers': [{'name': 'Authorization', 'value': 'Bearer ' + token}]}
 
-    def revoke_participant(self, participant):
-        for key in [key for key in self.bindings if key[1] == participant]:
+    def revoke_participant(self, participant, *, exclude_sessions=frozenset()):
+        for key in [key for key in self.bindings if key[1] == participant and key[0] not in exclude_sessions]:
             token = self.bindings.pop(key, None)
             if token is not None:
                 self.tokens.pop(token, None)
@@ -84,6 +88,9 @@ class RoomContext:
             if self.tokens.get(token) is access:
                 self.tokens.pop(token, None)
                 self.bindings.pop(key, None)
+                ext = getattr(self.service, 'external_conversations', None)
+                if ext is not None:
+                    ext.note_token_revoked(access.room, access.participant)
             raise PermissionError('Room context authorization changed.') from None
 
     async def authorize(self, request):

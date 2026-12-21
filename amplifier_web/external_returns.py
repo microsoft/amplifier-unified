@@ -512,12 +512,16 @@ class ExternalReturns:
             self._cancel_row_locked(row, 'stop', session_exists=True)
             return None
         try:
-            _, selected, _ = self.service.external_conversations.selected(session, row['participant_id'])
+            binding, selected, _ = self.service.external_conversations.selected(session, row['participant_id'])
         except (AppError, ValueError):
             self._cancel_row_locked(row, 'unavailable', session_exists=True)
             return None
         if selected.get('externalReturns') is not True:
             self._cancel_row_locked(row, 'unavailable', session_exists=True)
+            return None
+        try:
+            self.service.external_conversations._check_live_refresh(sid, binding, selected)
+        except AppError:
             return None
         if (external_busy(self.service, session)
                 or (sid, row['participant_id']) in self.service.external_conversations.editing
@@ -562,7 +566,14 @@ class ExternalReturns:
                 if cursor.rowcount != 1:
                     continue
                 self.service.db.commit()
-                turn = self.service.external_conversations.begin_requested_return(session, row)
+                try:
+                    turn = self.service.external_conversations.begin_requested_return(session, row)
+                except Exception as exc:
+                    self._settle_row_locked(
+                        row['id'], sid, status='failed',
+                        error=str(exc) if isinstance(exc, AppError) else 'Requested return could not start.',
+                    )
+                    continue
                 task = asyncio.create_task(self._deliver_turn(row, turn))
                 turn.task = task
                 self._deliveries.add(task)

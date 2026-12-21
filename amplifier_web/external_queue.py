@@ -30,7 +30,8 @@ def capture(service, session, args):
         raise AppError('Shared rooms already accept public input while agents work.', 409)
     if len(_queue(session)['items']) >= 32:
         raise AppError('Up to 32 follow-up messages can wait in this chat.', 409)
-    binding, _, source = service.external_conversations.selected(session, args.get('recipientAgentId'))
+    binding, selected, source = service.external_conversations.selected(session, args.get('recipientAgentId'))
+    service.external_conversations._check_live_refresh(session['id'], binding, selected)
     return {'queueParticipant': binding['id'], 'queueEndpoint': copy.deepcopy(source),
             'interruptionRevision': session.get('interruptionRevision', 0),
             'queueSteering': args.get('deliveryMode') != 'after_turn'}
@@ -118,7 +119,8 @@ async def drain(service, sid, explicit_resume=False):
                 and captured.get('queueSteering') and not head.get('attachments'))
             if busy(service, session) and not steering:
                 return
-            owner.selected(session, captured['queueParticipant'])
+            binding, selected, _ = owner.selected(session, captured['queueParticipant'])
+            owner._check_live_refresh(sid, binding, selected)
             question = service.questions.for_input(sid, head['id'])
             item, captured = take_for_send(service, session, head['id'], queue['revision'], manual=False)
             revision = session.get('interruptionRevision', 0)

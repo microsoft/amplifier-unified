@@ -158,7 +158,7 @@ class SharedConversations:
                 self.owner._check_live_refresh(sid, binding, selected)
             except (AppError, ValueError) as exc:
                 self._record(session, delivery, 'failed')
-                message = (str(exc) if isinstance(exc, AppError) and 'cannot resume' in str(exc)
+                message = (str(exc) if isinstance(exc, AppError) and getattr(exc, 'code', None) == 'external_refresh_requires_resume'
                            else 'The saved external endpoint is unavailable or changed. Nothing was sent; its binding was preserved.')
                 self.participant(session, delivery['agentId']).update(status='error', error=message)
                 continue
@@ -306,7 +306,9 @@ class SharedConversations:
         try:
             session = self.service._session(sid)
             context_source = getattr(self.service, 'room_context', None)
-            options = ({'room_context': lambda: context_source.descriptor(sid, turn.agent_id)}
+            expected_instance_id = turn.participant.endpoint.get('instanceId')
+            options = ({'room_context': lambda: context_source.descriptor(
+                sid, turn.agent_id, expected_instance_id=expected_instance_id)}
                        if context_source is not None else {})
             providers = self.owner._mcp_providers(sid, turn.agent_id, turn.participant)
             if providers:
@@ -412,7 +414,7 @@ class SharedConversations:
             async with self.service.lock:
                 self._settle(self.service._session(sid), turn, 'unknown' if turn.attempted else 'failed',
                              error=error_message)
-            if not getattr(turn.participant, '_retirement_uncertain', False):
+            if not getattr(turn.participant, '_retirement_uncertain', False) and not getattr(error, 'preserve_transport', False):
                 await turn.participant.close()
         finally:
             async with self.service.lock:

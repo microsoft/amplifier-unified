@@ -217,7 +217,8 @@ def matches_source_identity(selected, saved_fingerprint):
     # Earlier releases hashed externalCanvas: False, explicit experience booleans,
     # and instanceId into the saved binding fingerprint. Accept those exact shapes
     # for the same execution identity without mutating the stored binding (which
-    # queued follow-ups also compare against).
+    # queued follow-ups also compare against). Legacy chats whose saved hash baked
+    # in an older instanceId that was later changed or removed fail closed (409).
     instance_values = (None, selected['instanceId']) if 'instanceId' in selected else (None,)
     for canvas_val in (None, False):
         toggle_choices = ((None, False) if canvas_val is False else (None, False, True))
@@ -397,7 +398,44 @@ class ExternalConversations:
                 'This agent cannot resume its saved session to apply connection setting changes. '
                 'Revert the setting or start a new chat.',
                 409,
+                code='external_refresh_requires_resume',
             )
+
+    def note_token_revoked(self, sid, identity):
+        """Record that an active participant's MCP credential was revoked so connect() refreshes."""
+        participant = self.participants.get((sid, identity))
+        if participant is not None and participant.connection is not None:
+            participant._tokens_revoked = True
+
+    def handle_endpoint_token_revocation(self, identity, *, canvas, room_context, removed=False):
+        """Revoke MCP tokens for an edited/removed agent and mark live resumable peers for refresh."""
+        preserve_sessions = set()
+        for (sid, agent_id), participant in list(self.participants.items()):
+            if agent_id != identity or participant.connection is None:
+                continue
+            live_non_resumable = (
+                not removed
+                and participant.process is not None
+                and participant.process.returncode is None
+                and participant.session_id
+                and not participant.capabilities.get('resume')
+            )
+            if live_non_resumable:
+                # Non-resumable warm peers cannot obtain a fresh bearer token via session/resume.
+                # _source() still rejects every MCP call while settings differ; keeping the
+                # token mapping until an actual rejected call lets a revert recover cleanly.
+                preserve_sessions.add(sid)
+            elif ((canvas and participant.capabilities.get('externalCanvas'))
+                  or (room_context and participant.capabilities.get('roomContext'))):
+                participant._tokens_revoked = True
+        if canvas:
+            ext_canvas = getattr(self.service, 'external_canvas', None)
+            if ext_canvas is not None:
+                ext_canvas.revoke_participant(identity, exclude_sessions=preserve_sessions)
+        if room_context:
+            rc = getattr(self.service, 'room_context', None)
+            if rc is not None:
+                rc.revoke_participant(identity, exclude_sessions=preserve_sessions)
 
     def capture_recipient(self, session, message, identity=None):
         if is_shared(session):
@@ -614,7 +652,7 @@ class ExternalConversations:
                     f'The agent reported: "{detail}". Its binding was preserved.'
                 )
             outcome = await self._settle_requested_return(sid, turn, error=message, uncertain=turn.dispatched)
-            if not getattr(turn.participant, '_retirement_uncertain', False):
+            if not getattr(turn.participant, '_retirement_uncertain', False) and not getattr(error, 'preserve_transport', False):
                 await turn.participant.close()
             return outcome
         finally:
@@ -794,10 +832,11 @@ class ExternalConversations:
             return ()
         if participant.endpoint.get('externalCanvas') is False:
             return (('externalCanvas', lambda: None),)
+        expected_instance_id = participant.endpoint.get('instanceId')
 
         async def descriptor():
             await canvas.ensure_loopback()
-            return canvas.descriptor(sid, identity)
+            return canvas.descriptor(sid, identity, expected_instance_id=expected_instance_id)
 
         return (('externalCanvas', descriptor),)
 
@@ -907,7 +946,7 @@ class ExternalConversations:
                     self.service.collaboration.observe_external_failure(turn.input_id, safe_reason)
             await self._settle(sid, turn, 'unknown' if uncertain else 'failed',
                                'unknown' if uncertain else 'error', error=message)
-            if not getattr(turn.participant, '_retirement_uncertain', False):
+            if not getattr(turn.participant, '_retirement_uncertain', False) and not getattr(error, 'preserve_transport', False):
                 await turn.participant.close()
         finally:
             async with self.service.lock:

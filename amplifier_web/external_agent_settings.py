@@ -142,17 +142,27 @@ def mutate(service, action, args, command_id=None):
     else:
         service.server_config['externalAgents'] = saved['externalAgents']
     if previous is not None and not recovered:
-        updated = None if action == 'externalAgents.remove' else rows[index]
-        canvas_changed = updated is None or previous.get('externalCanvas') != updated.get('externalCanvas')
-        instance_changed = updated is None or previous.get('instanceId') != updated.get('instanceId')
+        removed = action == 'externalAgents.remove'
+        updated = None if removed else rows[index]
+        prev_canvas = previous.get('externalCanvas') is not False
+        next_canvas = updated is not None and updated.get('externalCanvas') is not False
+        canvas_changed = removed or prev_canvas != next_canvas
+        instance_changed = removed or previous.get('instanceId') != updated.get('instanceId')
         if canvas_changed or instance_changed:
-            canvas = getattr(service, 'external_canvas', None)
-            if canvas is not None:
-                canvas.revoke_participant(identity)
-        if instance_changed:
-            room_context = getattr(service, 'room_context', None)
-            if room_context is not None:
-                room_context.revoke_participant(identity)
+            ext = getattr(service, 'external_conversations', None)
+            if ext is not None:
+                ext.handle_endpoint_token_revocation(
+                    identity, canvas=canvas_changed or instance_changed,
+                    room_context=instance_changed, removed=removed,
+                )
+            else:
+                canvas = getattr(service, 'external_canvas', None)
+                if canvas is not None:
+                    canvas.revoke_participant(identity)
+                if instance_changed:
+                    room_context = getattr(service, 'room_context', None)
+                    if room_context is not None:
+                        room_context.revoke_participant(identity)
     return {**catalog(service), **({'savedId': identity} if selected is not None else {}),
             **({'recovered': True} if recovered else {})}
 

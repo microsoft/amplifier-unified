@@ -231,7 +231,9 @@ class ExternalCanvas:
             'configuredOrigin': configured,
         }
 
-    def descriptor(self, session_id: str, participant: str) -> dict | None:
+    def descriptor(self, session_id: str, participant: str, *, expected_instance_id: Any = ...) -> dict | None:
+        from .acp_participant import ProjectWorkspaceError
+
         _, origin = self._origin_pair(getattr(self.service, 'server_config', None))
         if origin is None:
             return None
@@ -239,6 +241,8 @@ class ExternalCanvas:
             source = deepcopy(self._source(session_id, participant))
         except (AppError, KeyError, ValueError, PermissionError, StopIteration):
             return None
+        if expected_instance_id is not ... and source.get('instanceId') != expected_instance_id:
+            raise ProjectWorkspaceError('External agent connection settings changed during connection setup.')
         key = (session_id, participant)
         token = self.bindings.get(key)
         if token is None or self.tokens[token].source != source:
@@ -262,8 +266,8 @@ class ExternalCanvas:
             if token is not None:
                 self.tokens.pop(token, None)
 
-    def revoke_participant(self, participant: str) -> None:
-        for key in [key for key in self.bindings if key[1] == participant]:
+    def revoke_participant(self, participant: str, *, exclude_sessions: set[str] | frozenset[str] = frozenset()) -> None:
+        for key in [key for key in self.bindings if key[1] == participant and key[0] not in exclude_sessions]:
             token = self.bindings.pop(key, None)
             if token is not None:
                 self.tokens.pop(token, None)
@@ -278,6 +282,9 @@ class ExternalCanvas:
             if self.tokens.get(token) is access:
                 self.tokens.pop(token, None)
                 self.bindings.pop(key, None)
+                ext = getattr(self.service, 'external_conversations', None)
+                if ext is not None:
+                    ext.note_token_revoked(access.session_id, access.participant)
             raise PermissionError('External canvas authorization changed.') from None
 
     def _lookup(self, presented: str) -> Access | None:
