@@ -5,6 +5,7 @@ import asyncio
 import copy
 from dataclasses import dataclass, field
 import hashlib
+import itertools
 import json
 import logging
 import math
@@ -191,9 +192,44 @@ def shared_context(session, input_id):
                           'earlierMessagesOmitted': end > len(rows)}, ensure_ascii=False))
 
 
-def source_identity(selected):
-    source = {key: value for key, value in selected.items() if key not in {'label', 'includeChatWorkspace'}}
+_ADDITIVE_CAPABILITY_KEYS = ('externalOutputs', 'externalQuestions', 'externalReturns')
+_NON_IDENTITY_ENDPOINT_KEYS = frozenset({'label', 'includeChatWorkspace', *_ADDITIVE_CAPABILITY_KEYS})
+
+
+def _source_digest(source):
     return hashlib.sha256(json.dumps(source, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def source_identity(selected):
+    source = {key: value for key, value in selected.items() if key not in _NON_IDENTITY_ENDPOINT_KEYS}
+    return _source_digest(source)
+
+
+def _matches_saved_source(selected, saved_fingerprint):
+    if source_identity(selected) == saved_fingerprint:
+        return True
+    # Preserve chats created before additive capability flags were excluded from
+    # source_identity(), or before an optional instanceId pin was added to the
+    # same execution endpoint. Never allow changing execution fields, toggling
+    # externalCanvas: False <-> True, swapping instanceId A -> B, or removing a
+    # previously pinned instanceId.
+    base = {key: value for key, value in selected.items() if key not in _NON_IDENTITY_ENDPOINT_KEYS}
+    bases = [base]
+    if 'instanceId' in base:
+        bases.append({key: value for key, value in base.items() if key != 'instanceId'})
+    for candidate in bases:
+        if _source_digest(candidate) == saved_fingerprint:
+            return True
+        if candidate.get('externalCanvas') is False:
+            continue
+        for states in itertools.product((None, False, True), repeat=len(_ADDITIVE_CAPABILITY_KEYS)):
+            legacy = dict(candidate)
+            for key, value in zip(_ADDITIVE_CAPABILITY_KEYS, states):
+                if value is not None:
+                    legacy[key] = value
+            if _source_digest(legacy) == saved_fingerprint:
+                return True
+    return False
 
 
 class PeerDispatchRefusal(ValueError):
@@ -335,7 +371,7 @@ class ExternalConversations:
             raise AppError(str(exc), 409) from None
         sources = session['_externalAgentSource']
         source = sources['participants'][binding['id']] if 'participants' in sources else sources
-        if source_identity(selected) != source['fingerprint']:
+        if not _matches_saved_source(selected, source['fingerprint']):
             raise AppError('The selected external endpoint changed. The saved execution binding was preserved.', 409)
         return binding, selected, source
 
