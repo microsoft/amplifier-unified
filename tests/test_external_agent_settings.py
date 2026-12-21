@@ -445,3 +445,81 @@ async def test_additive_capability_toggles_and_initial_instance_pin_preserve_exi
     with pytest.raises(AppError, match='endpoint changed') as changed_args:
         service.external_conversations.selected(session)
     assert changed_args.value.status == 409
+
+
+async def test_legacy_canvas_disabled_with_explicit_false_capabilities_remains_valid(app_factory, tmp_path):
+    from amplifier_web.acp_participant import endpoint
+    from amplifier_web.external_conversation import _source_digest
+
+    service = app_factory()
+    base = peer(tmp_path)
+    await save(service, {**base, 'externalCanvas': False, 'externalOutputs': False})
+    created = await service.dispatch(
+        'session.create',
+        {'workspace': service.default_workspace, 'externalAgentId': 'fixture'},
+    )
+    session = service._session(created['sessionId'])
+
+    # Simulate pre-PR saved fingerprint that hashed externalCanvas=False + explicit False additive capabilities.
+    ep = endpoint(service.server_config, 'fixture')
+    legacy_payload = {k: v for k, v in ep.items() if k not in {'label', 'includeChatWorkspace'}}
+    legacy_payload.update(externalOutputs=False, externalQuestions=False)
+    session['_externalAgentSource']['fingerprint'] = _source_digest(legacy_payload)
+    service.external_conversations.selected(session)
+
+    # Toggling externalCanvas: False -> True still fails closed with 409.
+    inspected = await detail(service, 'fixture')
+    await save(service, {**inspected['agent'], 'externalCanvas': True}, expectedRevision=inspected['revision'])
+    with pytest.raises(AppError, match='endpoint changed') as changed:
+        service.external_conversations.selected(session)
+    assert changed.value.status == 409
+
+
+async def test_cached_participant_enforces_newly_added_instance_pin_and_ratchets(app_factory, tmp_path):
+    service = app_factory()
+    base = peer(tmp_path)
+    await save(service, base)
+    created = await service.dispatch(
+        'session.create',
+        {'workspace': service.default_workspace, 'externalAgentId': 'fixture'},
+    )
+    session = service._session(created['sessionId'])
+
+    # Send first turn on unpinned chat so the participant stays live and cached.
+    await send(service, session, 'first unpinned', 'pin-first')
+    assert session['messages'][-1]['text'] == 'Reply: first unpinned'
+    key = (session['id'], 'fixture')
+    cached = service.external_conversations.participants[key]
+    assert cached.connection is not None
+
+    # Pin a WRONG instanceId while participant is cached: next send MUST fail closed before prompting.
+    inspected = await detail(service, 'fixture')
+    await save(service, {**inspected['agent'], 'instanceId': 'wrong-instance-id'}, expectedRevision=inspected['revision'])
+    await send(service, session, 'must refuse wrong pin', 'pin-wrong')
+    assert session['messages'][-1]['delivery']['status'] == 'failed'
+    assert 'enrolled Instance' in (session.get('error') or '')
+    assert [row['text'] for row in operations(tmp_path) if row['kind'] == 'prompt'] == ['first unpinned']
+
+    # Now simulate the peer advertising the matching enrolled instanceId on connect, verify & ratchet.
+    cached.initialization_metadata['io.github.bkrabach.agent-instance'] = {'instanceId': 'matched-instance'}
+    inspected2 = await detail(service, 'fixture')
+    await save(service, {**inspected2['agent'], 'instanceId': 'matched-instance'}, expectedRevision=inspected2['revision'])
+    # Reconnect stub: connect() spawns a fresh peer process (which does not advertise instanceId), so
+    # test live-connection enforcement & ratcheting directly against the live verified participant.
+    cached.sync_endpoint(service.external_conversations.selected(session)[1])
+    cached.verify_enrolled_instance()
+    service.external_conversations._reconcile_connected_participant(session, 'fixture', cached)
+
+    # Once ratcheted, swapping instanceId A -> B or removing instanceId MUST return 409.
+    inspected3 = await detail(service, 'fixture')
+    await save(service, {**inspected3['agent'], 'instanceId': 'different-instance'}, expectedRevision=inspected3['revision'])
+    with pytest.raises(AppError, match='endpoint changed') as swapped:
+        service.external_conversations.selected(session)
+    assert swapped.value.status == 409
+
+    inspected4 = await detail(service, 'fixture')
+    without_pin = {k: v for k, v in inspected4['agent'].items() if k != 'instanceId'}
+    await save(service, without_pin, expectedRevision=inspected4['revision'])
+    with pytest.raises(AppError, match='endpoint changed') as removed:
+        service.external_conversations.selected(session)
+    assert removed.value.status == 409

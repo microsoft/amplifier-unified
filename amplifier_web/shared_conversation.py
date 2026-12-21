@@ -166,6 +166,8 @@ class SharedConversations:
                     permission=lambda tool, options, agent=delivery['agentId']: self._permission(sid, agent, options, tool))
                 self.owner.participants[key] = participant
                 self.owner.watch_retirement(sid, delivery['agentId'], participant)
+            else:
+                participant.sync_endpoint(selected)
             turn = Participation(delivery['id'], delivery['inputId'], delivery['agentId'],
                                  delivery['interruptionRevision'], participant)
             self.turns[key] = turn
@@ -318,6 +320,11 @@ class SharedConversations:
                 session = self.service._session(sid)
                 if not self._valid(session, turn):
                     raise asyncio.CancelledError()
+                try:
+                    self.owner._reconcile_connected_participant(session, turn.agent_id, turn.participant)
+                except ProjectWorkspaceError:
+                    await turn.participant.close()
+                    raise
                 delivery = self._delivery(session, turn)
                 from .update_drain import input_gate, UpdateDeferred
                 try:

@@ -219,12 +219,31 @@ class ACPParticipant:
                 self.capabilities[capability] = descriptor is not None
         return servers
 
+    def sync_endpoint(self, selected):
+        """Refresh additive capability flags and enrolled instanceId on a cached participant."""
+        self.endpoint = deepcopy(selected)
+        if self.capabilities:
+            for capability in ('externalOutputs', 'externalQuestions', 'externalReturns'):
+                self.capabilities[capability] = bool(
+                    self.capabilities.get('externalCanvas') and self.endpoint.get(capability))
+
+    def verify_enrolled_instance(self):
+        if (self.endpoint.get('instanceId') and self.initialization_metadata.get(
+                INSTANCE, {}).get('instanceId') != self.endpoint['instanceId']):
+            raise ProjectWorkspaceError(
+                'The ACP peer identity does not match the enrolled Instance. Nothing was prompted.')
+
     async def connect(self, binding, save_binding, *, room_context=None, mcp_providers=None, source=None):
         from acp import PROTOCOL_VERSION, RequestError, spawn_agent_process
         from acp.schema import ClientCapabilities
 
         if self.connection is not None and self.process.returncode is None:
             if not self._retirement_uncertain and not self._instance_refresh:
+                try:
+                    self.verify_enrolled_instance()
+                except ProjectWorkspaceError:
+                    await self.close()
+                    raise
                 return
             # Reconcile cleanup, never replay an input. A lost successful
             # acknowledgement is repeatable for this exact attachment.
@@ -251,9 +270,7 @@ class ACPParticipant:
             if initialized.protocol_version != PROTOCOL_VERSION:
                 raise ValueError('The external agent selected an unsupported ACP protocol version.')
             self.initialization_metadata = deepcopy(initialized.field_meta or {})
-            if (self.endpoint.get('instanceId') and self.initialization_metadata.get(
-                    INSTANCE, {}).get('instanceId') != self.endpoint['instanceId']):
-                raise ProjectWorkspaceError('The ACP peer identity does not match the enrolled Instance. Nothing was prompted.')
+            self.verify_enrolled_instance()
             profile = self.initialization_metadata.get(AGENT_INSTANCE)
             agent_id = (profile.get('agentId') if isinstance(profile, dict)
                         and type(profile.get('version')) is int and profile['version'] == 1 else None)

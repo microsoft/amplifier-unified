@@ -220,9 +220,8 @@ def _matches_saved_source(selected, saved_fingerprint):
     for candidate in bases:
         if _source_digest(candidate) == saved_fingerprint:
             return True
-        if candidate.get('externalCanvas') is False:
-            continue
-        for states in itertools.product((None, False, True), repeat=len(_ADDITIVE_CAPABILITY_KEYS)):
+        allowed = (None, False) if candidate.get('externalCanvas') is False else (None, False, True)
+        for states in itertools.product(allowed, repeat=len(_ADDITIVE_CAPABILITY_KEYS)):
             legacy = dict(candidate)
             for key, value in zip(_ADDITIVE_CAPABILITY_KEYS, states):
                 if value is not None:
@@ -375,6 +374,19 @@ class ExternalConversations:
             raise AppError('The selected external endpoint changed. The saved execution binding was preserved.', 409)
         return binding, selected, source
 
+    def _reconcile_connected_participant(self, session, identity, participant):
+        """Refresh endpoint on a connected participant, enforce any newly added pin, and ratchet it."""
+        from .acp_participant import INSTANCE
+        binding, selected, source = self.selected(session, identity)
+        participant.sync_endpoint(selected)
+        participant.verify_enrolled_instance()
+        if (selected.get('instanceId')
+                and participant.initialization_metadata.get(INSTANCE, {}).get('instanceId') == selected['instanceId']
+                and source['fingerprint'] != source_identity(selected)):
+            source['fingerprint'] = source_identity(selected)
+            self.service._publish_changes(sessions={session['id']})
+        return binding, selected, source
+
     def capture_recipient(self, session, message, identity=None):
         if is_shared(session):
             return self.shared.capture(session, message, identity)
@@ -486,6 +498,8 @@ class ExternalConversations:
                     permission=lambda tool, options: self._permission(sid, binding['id'], options, tool))
                 self.participants[key] = participant
                 self.watch_retirement(sid, binding['id'], participant)
+            else:
+                participant.sync_endpoint(selected)
             event_seq = (max((row.get('revision', 0) for row in current.get('execution', {}).get('nodes', [])
                               if row.get('turnId') == input_id), default=0) if retry else 0)
             turn = Turn(input_id, current.get('interruptionRevision', 0), participant, binding['id'],
@@ -513,6 +527,8 @@ class ExternalConversations:
                 permission=lambda tool, options: self._permission(sid, binding['id'], options, tool))
             self.participants[key] = participant
             self.watch_retirement(sid, binding['id'], participant)
+        else:
+            participant.sync_endpoint(selected)
         input_id = f"requested-return:{row['id']}"
         turn = Turn(input_id, row['interruption_revision'], participant, binding['id'],
                     requested_return_id=row['id'])
@@ -543,7 +559,11 @@ class ExternalConversations:
                 session = self.service._session(sid)
                 if turn.stop or session.get('interruptionRevision', 0) != turn.revision:
                     raise asyncio.CancelledError()
-                _, selected, _ = self.selected(session, turn.agent_id)
+                try:
+                    _, selected, _ = self._reconcile_connected_participant(session, turn.agent_id, turn.participant)
+                except ProjectWorkspaceError:
+                    await turn.participant.close()
+                    raise
                 if selected.get('externalReturns') is not True:
                     raise ProjectWorkspaceError('External requested returns are no longer enabled.')
                 ensure_turn(session, turn.input_id, 'Requested return')
@@ -711,6 +731,8 @@ class ExternalConversations:
                     permission=lambda tool, options: room._permission(sid, identity, options, tool))
                 self.participants[key] = participant
                 self.watch_retirement(sid, identity, participant)
+            else:
+                participant.sync_endpoint(endpoint)
             origins = getattr(self.service, 'server_config', {}).get('public_origins', [])
             options = {'source': copy.deepcopy(binding.get('instanceSource') or room_source(sid, origins[0] if origins else None))}
             if is_shared(session) and getattr(self.service, 'room_context', None):
@@ -723,7 +745,12 @@ class ExternalConversations:
         try:
             await asyncio.wait_for(participant.connect(saved, lambda value: self._binding(sid, identity, value), **options), 30)
             async with self.service.lock:
-                _, binding, _, _ = current()
+                session, binding, _, _ = current()
+                try:
+                    self._reconcile_connected_participant(session, identity, participant)
+                except ProjectWorkspaceError as error:
+                    await participant.close()
+                    raise AppError(str(error), 409) from None
                 validate(binding)
                 if binding['sessionId'] != participant.session_id or participant.session_id != saved['sessionId']:
                     raise AppError('The agent session changed. Reopen its settings.', 409)
@@ -794,7 +821,11 @@ class ExternalConversations:
                 session = self.service._session(sid)
                 if turn.stop or session.get('interruptionRevision', 0) != turn.revision:
                     raise asyncio.CancelledError()
-                self.selected(session, turn.agent_id)
+                try:
+                    self._reconcile_connected_participant(session, turn.agent_id, turn.participant)
+                except ProjectWorkspaceError:
+                    await turn.participant.close()
+                    raise
                 current_source = next(row for row in reversed(session['messages'])
                                       if row.get('inputId') == turn.input_id and row['role'] == 'user')
                 if current_source != source_proof:
