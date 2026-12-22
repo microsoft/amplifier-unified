@@ -11,6 +11,7 @@ import re
 import sys
 import threading
 from types import SimpleNamespace
+from typing import Any
 from urllib.request import urlopen
 
 import pytest
@@ -1501,12 +1502,14 @@ async def test_verification_actions_catalog_and_schema_validation(tmp_path):
 
     assert "verification.surfaces" in ACTION_DEFINITIONS
     assert "verification.fast" in ACTION_DEFINITIONS
-    assert "verification.deep" not in ACTION_DEFINITIONS
+    assert "verification.deep" in ACTION_DEFINITIONS
     assert ACTION_POLICIES["verification.surfaces"]["access"] == "peer_read"
     assert ACTION_POLICIES["verification.fast"]["access"] == "domain_authoritative"
-    assert "verification.deep" not in ACTION_POLICIES
+    assert ACTION_POLICIES["verification.deep"]["access"] == "domain_authoritative"
     assert "verification.surfaces" in SAFE_ACTIONS
     assert "verification.fast" not in SAFE_ACTIONS
+    assert "verification.deep" not in SAFE_ACTIONS
+    assert "Explicit user request" in ACTION_DEFINITIONS["verification.deep"][0]
 
     app = AppService(tmp_path / "app", workspace=tmp_path)
     try:
@@ -1517,7 +1520,7 @@ async def test_verification_actions_catalog_and_schema_validation(tmp_path):
         catalog = await app.app_bridge("list_actions", {"prefix": "verification."}, sid)
         assert catalog["nextOffset"] is None
         names = [item["name"] for item in catalog["items"]]
-        assert names == ["verification.fast", "verification.surfaces"]
+        assert names == ["verification.deep", "verification.fast", "verification.surfaces"]
         by_name = {item["name"]: item for item in catalog["items"]}
 
         surfaces_schema = by_name["verification.surfaces"]["inputSchema"]
@@ -1535,6 +1538,14 @@ async def test_verification_actions_catalog_and_schema_validation(tmp_path):
         assert fast_schema["properties"]["interactions"]["maxItems"] == 20
         assert fast_schema["properties"]["interactions"]["items"]["additionalProperties"] is False
         assert fast_schema["properties"]["interactions"]["items"]["properties"]["params"]["additionalProperties"] is False
+
+        deep_schema = by_name["verification.deep"]["inputSchema"]
+        assert deep_schema["additionalProperties"] is False
+        assert deep_schema["required"] == ["goal"]
+        assert deep_schema["anyOf"] == [{"required": ["url"]}, {"required": ["stageFiles", "entryFile"]}]
+        assert deep_schema["properties"]["surface"] == {"enum": ["auto", "separate_browser", "sandbox_vm"]}
+        assert deep_schema["properties"]["maxSteps"] == {"type": "integer", "minimum": 1, "maximum": 15}
+        assert deep_schema["properties"]["timeoutSeconds"] == {"type": "number", "minimum": 10.0, "maximum": 180.0}
 
         # Schema rejections via real AppService.dispatch
         for bad_args in (
@@ -1562,6 +1573,23 @@ async def test_verification_actions_catalog_and_schema_validation(tmp_path):
         ):
             with pytest.raises(AppError):
                 await app.dispatch("verification.fast", bad_fast_args, include_state=False)
+
+        for bad_deep_args in (
+            {},  # missing goal and url
+            {"url": "http://127.0.0.1:8000/"},  # missing goal
+            {"goal": "", "url": "http://127.0.0.1:8000/"},  # empty goal
+            {"goal": "Verify counter"},  # missing url or (stageFiles + entryFile)
+            {"goal": "Verify counter", "stageFiles": ["index.html"]},  # missing entryFile
+            {"goal": "Verify counter", "url": "http://127.0.0.1:8000/", "extra": 1},  # additionalProperties: false
+            {"goal": "Verify counter", "url": "http://127.0.0.1:8000/", "maxSteps": 0},  # < 1
+            {"goal": "Verify counter", "url": "http://127.0.0.1:8000/", "maxSteps": 16},  # > 15
+            {"goal": "Verify counter", "url": "http://127.0.0.1:8000/", "maxSteps": True},  # bool
+            {"goal": "Verify counter", "url": "http://127.0.0.1:8000/", "timeoutSeconds": 9},  # < 10
+            {"goal": "Verify counter", "url": "http://127.0.0.1:8000/", "timeoutSeconds": 181},  # > 180
+            {"goal": "Verify counter", "url": "http://127.0.0.1:8000/", "surface": "personal_computer"},
+        ):
+            with pytest.raises(AppError):
+                await app.dispatch("verification.deep", bad_deep_args, include_state=False)
     finally:
         await app.close()
 
@@ -1942,3 +1970,485 @@ async def test_fast_verify_revokes_admission_and_interrupts_between_interactions
         assert computers_interrupt.calls[-1][1] == "browser.close"
     finally:
         server.close()
+
+
+# ---------------------------------------------------------------------------
+# Deep verification: classify_deep_verdict & verification.deep via AppService
+# ---------------------------------------------------------------------------
+
+
+def test_classify_deep_verdict_deterministic_precedence():
+    base_evidence = {
+        "console_errors": [],
+        "page_errors": [],
+        "tool_error_code": None,
+        "tool_error_detail": None,
+        "pageerror_covered": True,
+        "errors_dropped": 0,
+        "errors_dropped_confirmed": True,
+        "telemetry_truncated": False,
+        "verified_interactions": 1,
+        "post_action_observed": True,
+        "incomplete_reason": None,
+    }
+    passing_sub = {
+        "tool": "finish",
+        "verdict": "passed",
+        "summary": "Counter incremented to 1.",
+        "checks": [{"name": "increment", "status": "passed", "detail": "Count: 1"}],
+        "findings": [],
+    }
+
+    # 1. Valid passing submission + complete telemetry + real interaction + post-action observe -> verified_deep
+    state, reason = dv.classify_deep_verdict(passing_sub, base_evidence)
+    assert state == "verified_deep"
+    assert "Counter incremented" in reason
+
+    # 2. Hard browser telemetry ALWAYS overrides model "passed" -> failed
+    for overrides in (
+        {"page_errors": ["ReferenceError: boom is not defined"]},
+        {"console_errors": ["TypeError: cannot read property x"]},
+        {"tool_error_code": "element_not_found", "tool_error_detail": "Selector #missing not found"},
+        {"page_errors": ["Uncaught Error"], "incomplete_reason": "Reached maxSteps"},
+    ):
+        state, _ = dv.classify_deep_verdict(passing_sub, {**base_evidence, **overrides})
+        assert state == "failed", overrides
+
+    # 3. Model failure via verdict, failed check, or failure finding -> failed
+    for bad_sub in (
+        {**passing_sub, "verdict": "failed", "summary": "Submit button broken"},
+        {**passing_sub, "checks": [{"name": "submit", "status": "failed", "detail": "No state change"}]},
+        {**passing_sub, "findings": [{"severity": "failure", "detail": "Form silently dropped input"}]},
+    ):
+        state, _ = dv.classify_deep_verdict(bad_sub, base_evidence)
+        assert state == "failed", bad_sub
+
+    # 4. Zero real browser interactions with model "passed" -> not_checked (prevents rubber-stamping)
+    state, _ = dv.classify_deep_verdict(passing_sub, {**base_evidence, "verified_interactions": 0})
+    assert state == "not_checked"
+
+    # 5. Missing post-action observe or missing passed check -> unknown
+    state, _ = dv.classify_deep_verdict(passing_sub, {**base_evidence, "post_action_observed": False})
+    assert state == "unknown"
+    state, _ = dv.classify_deep_verdict({**passing_sub, "checks": []}, base_evidence)
+    assert state == "unknown"
+
+    # 6. Incomplete telemetry -> unknown
+    for bad_telemetry in (
+        {"pageerror_covered": False},
+        {"telemetry_truncated": True},
+        {"errors_dropped": 2},
+        {"errors_dropped_confirmed": False},
+    ):
+        state, _ = dv.classify_deep_verdict(passing_sub, {**base_evidence, **bad_telemetry})
+        assert state == "unknown", bad_telemetry
+
+    # 7. Incomplete run / missing submission / unknown model verdict -> unknown
+    for sub, ev in (
+        (passing_sub, {**base_evidence, "incomplete_reason": "Reached maxSteps (8)"}),
+        (None, base_evidence),
+        ({**passing_sub, "verdict": "unknown", "summary": "Ambiguous UI"}, base_evidence),
+        ({"verdict": "bogus"}, base_evidence),
+    ):
+        state, _ = dv.classify_deep_verdict(sub, ev)
+        assert state == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_verification_deep_prechecks_scoping_and_tool_loop(tmp_path, monkeypatch):
+    from amplifier_web import chat_helpers
+    from amplifier_web.service import AppService
+
+    server = _LocalHtmlServer({
+        "/": (200, "<html><head><title>Counter App</title></head><body><button id='inc'>+1</button></body></html>"),
+    })
+    app = AppService(tmp_path / "app", workspace=tmp_path)
+    try:
+        await app.dispatch("session.create", {})
+        sid = app.state["selectedSessionId"]
+        await app.dispatch("session.create", {})
+        other_sid = app.state["selectedSessionId"]
+
+        # 1. No browser ready -> not_checked with ZERO model calls and ZERO browser calls
+        model_calls: list[dict] = []
+
+        async def _unexpected_complete(*args, **kwargs):
+            model_calls.append({"args": args, "kwargs": kwargs})
+            raise AssertionError("Model must not be called when no browser is ready.")
+
+        monkeypatch.setattr(chat_helpers, "complete_helper", _unexpected_complete)
+        app.computers = _FakeReachComputers(devices=[])
+        res_no_browser = await app.app_bridge(
+            "dispatch",
+            {"action": "verification.deep", "args": {"goal": "Click +1", "url": server.url("/")}},
+            sid,
+        )
+        assert res_no_browser["accepted"] is True
+        assert res_no_browser["result"]["state"] == "not_checked"
+        assert model_calls == []
+        assert app.computers.calls == []
+
+        # 2. Ready browser, NO configured AI provider -> not_checked BEFORE opening any tab (0 browser calls)
+        app.computers = _FakeReachComputers(devices=[_ready_browser_device("reach-local")])
+        res_no_ai = await app.app_bridge(
+            "dispatch",
+            {"action": "verification.deep", "args": {"goal": "Click +1", "url": server.url("/")}},
+            sid,
+        )
+        assert res_no_ai["accepted"] is True
+        assert res_no_ai["result"]["state"] == "not_checked"
+        assert "ai provider" in res_no_ai["result"]["reason"].lower()
+        assert app.computers.calls == []
+
+        # 3. Cross-session 409 scoping via app_bridge and direct agent dispatch
+        with pytest.raises(AppError) as exc_bridge:
+            await app.app_bridge(
+                "dispatch",
+                {"action": "verification.deep", "args": {"goal": "Click +1", "url": server.url("/"), "sessionId": other_sid}},
+                sid,
+            )
+        assert exc_bridge.value.status == 409
+        with pytest.raises(AppError) as exc_agent:
+            await app.dispatch(
+                "verification.deep",
+                {"goal": "Click +1", "url": server.url("/"), "sessionId": other_sid},
+                origin="agent",
+                caller_session_id=sid,
+                include_state=False,
+            )
+        assert exc_agent.value.status == 409
+
+        # 4. Multi-step tool loop (open -> observe -> click -> post-action observe -> finish) -> verified_deep
+        prompts_seen: list[str] = []
+        scripted_replies = iter([
+            json.dumps({"tool": "observe", "params": {}, "rationale": "Check initial UI"}),
+            "```json\n" + json.dumps({"tool": "click", "params": {"selector": "#inc"}, "rationale": "Increment counter"}) + "\n```",
+            json.dumps({
+                "tool": "finish",
+                "verdict": "passed",
+                "summary": "Clicked #inc and confirmed Count: 1.",
+                "checks": [{"name": "increment", "status": "passed", "detail": "Count: 1"}],
+                "findings": [],
+            }),
+        ])
+        monkeypatch.setattr(
+            chat_helpers,
+            "resolve_helper_model",
+            lambda _setup, _ws=None: {"configured": True, "provider": "mock", "model": "mock-fast"},
+        )
+
+        async def _scripted_complete(_setup, _ws, *, prompt, system_prompt=None, **_kw):
+            assert "UNTRUSTED QUOTED PAGE DATA" in prompt
+            assert "<untrusted_page_observation>" in prompt
+            assert "untrusted quoted data" in (system_prompt or "").lower()
+            prompts_seen.append(prompt)
+            return {"text": next(scripted_replies)}
+
+        monkeypatch.setattr(chat_helpers, "complete_helper", _scripted_complete)
+        app.computers = _FakeReachComputers(
+            devices=[_ready_browser_device("reach-local")],
+            click_updates_text="Count: 1",
+        )
+        res_pass = await app.app_bridge(
+            "dispatch",
+            {"action": "verification.deep", "args": {"goal": "Verify +1 increments count", "url": server.url("/"), "maxSteps": 6}},
+            sid,
+        )
+        assert res_pass["accepted"] is True
+        result = res_pass["result"]
+        assert result["state"] == "verified_deep"
+        assert result["label"] == "verified (deep autonomous)"
+        assert result["surface"] == "separate_browser"
+        assert result["consoleErrors"] == []
+        assert result["pageErrors"] == []
+        assert len(prompts_seen) == 3
+        assert "Count: 1" in prompts_seen[2]
+        assert app.computers.calls[-1][1] == "browser.close"
+    finally:
+        await app.close()
+        server.close()
+
+
+@pytest.mark.asyncio
+async def test_verification_deep_pageerror_override_forbidden_tools_and_interrupt():
+    server = _LocalHtmlServer({
+        "/": (200, "<html><head><title>App</title></head><body><button id='go'>Go</button></body></html>"),
+    })
+    try:
+        # 1. Hidden JS pageerror overrides model "passed" -> failed
+        computers_crash = _FakeReachComputers(
+            devices=[_ready_browser_device("reach-local")],
+            click_updates_text="Done",
+            console_entries=[{"type": "pageerror", "text": "ReferenceError: hiddenCrash is not defined"}],
+        )
+        replies_crash = iter([
+            json.dumps({"tool": "click", "params": {"selector": "#go"}}),
+            json.dumps({
+                "tool": "finish",
+                "verdict": "passed",
+                "summary": "Button looked fine.",
+                "checks": [{"name": "go", "status": "passed"}],
+            }),
+        ])
+        res_crash = await dv.verify_web_deliverable_deep(
+            _app_with_computers(computers_crash),
+            goal="Verify Go button",
+            url=server.url("/"),
+            complete_fn=lambda **_kw: asyncio.sleep(0, result=next(replies_crash)),
+        )
+        assert res_crash["state"] == "failed"
+        assert "ReferenceError: hiddenCrash is not defined" in res_crash["pageErrors"]
+        assert computers_crash.calls[-1][1] == "browser.close"
+
+        # 2. Forbidden tools (desktop.click / eval / shell.exec) are NEVER dispatched to Reach;
+        #    a 2nd invalid response terminates fail-closed as unknown.
+        computers_forbid = _FakeReachComputers(devices=[_ready_browser_device("reach-local")])
+        replies_forbid = iter([
+            json.dumps({"tool": "desktop.click", "params": {"x": 10, "y": 10}}),
+            json.dumps({"tool": "eval", "params": {"expression": "1+1"}}),
+            json.dumps({"tool": "shell.exec", "params": {"cmd": "id"}}),
+        ])
+        res_forbid = await dv.verify_web_deliverable_deep(
+            _app_with_computers(computers_forbid),
+            goal="Verify Go button",
+            url=server.url("/"),
+            complete_fn=lambda **_kw: asyncio.sleep(0, result=next(replies_forbid)),
+        )
+        assert res_forbid["state"] == "unknown"
+        assert "invalid actions" in res_forbid["reason"].lower()
+        assert not any(m.startswith(("desktop.", "shell.")) for _, m, _ in computers_forbid.calls)
+        assert not any(
+            m == "browser.action" and p.get("action") == "eval" and p.get("params", {}).get("expression") == "1+1"
+            for _, m, p in computers_forbid.calls
+        )
+        assert computers_forbid.calls[-1][1] == "browser.close"
+
+        # 3. Single corrective retry on disallowed param recovers cleanly to verified_deep
+        computers_retry = _FakeReachComputers(devices=[_ready_browser_device("reach-local")], click_updates_text="Done")
+        replies_retry = iter([
+            json.dumps({"tool": "click", "params": {"selector": "#go", "expression": "alert(1)"}}),
+            json.dumps({"tool": "click", "params": {"selector": "#go"}}),
+            json.dumps({
+                "tool": "finish",
+                "verdict": "passed",
+                "summary": "Recovered after corrective retry.",
+                "checks": [{"name": "go", "status": "passed"}],
+            }),
+        ])
+        res_retry = await dv.verify_web_deliverable_deep(
+            _app_with_computers(computers_retry),
+            goal="Verify Go button",
+            url=server.url("/"),
+            complete_fn=lambda **_kw: asyncio.sleep(0, result=next(replies_retry)),
+        )
+        assert res_retry["state"] == "verified_deep"
+
+        # 4. Rubber-stamp "passed" with 0 real interactions -> not_checked
+        computers_rubber = _FakeReachComputers(devices=[_ready_browser_device("reach-local")])
+        res_rubber = await dv.verify_web_deliverable_deep(
+            _app_with_computers(computers_rubber),
+            goal="Verify Go button",
+            url=server.url("/"),
+            complete_fn=lambda **_kw: asyncio.sleep(
+                0,
+                result=json.dumps({
+                    "tool": "finish",
+                    "verdict": "passed",
+                    "summary": "Looks good without clicking.",
+                    "checks": [{"name": "visual", "status": "passed"}],
+                }),
+            ),
+        )
+        assert res_rubber["state"] == "not_checked"
+
+        # 5. Step exhaustion (max_steps=2 with only observe) -> unknown
+        computers_exhaust = _FakeReachComputers(devices=[_ready_browser_device("reach-local")])
+        res_exhaust = await dv.verify_web_deliverable_deep(
+            _app_with_computers(computers_exhaust),
+            goal="Verify Go button",
+            url=server.url("/"),
+            max_steps=2,
+            complete_fn=lambda **_kw: asyncio.sleep(0, result=json.dumps({"tool": "observe", "params": {}})),
+        )
+        assert res_exhaust["state"] == "unknown"
+        assert "maxsteps" in res_exhaust["reason"].lower()
+
+        # 6. Mid-run Computers.interrupt (epoch bump) aborts BEFORE step 2 model or browser call -> unknown
+        computers_int = _FakeReachComputers(devices=[_ready_browser_device("reach-local")], click_updates_text="Done")
+        computers_int.epochs = {"chat-deep": 0}  # type: ignore[attr-defined]
+        computers_int.running = {}  # type: ignore[attr-defined]
+        computers_int.activity = {}  # type: ignore[attr-defined]
+        orig_call = computers_int.call
+
+        async def _interrupt_after_click(identity: str, method: str, params: dict | None = None, **options):
+            res = await orig_call(identity, method, params, **options)
+            if method == "browser.action" and (params or {}).get("action") == "click":
+                computers_int.epochs["chat-deep"] += 1
+            return res
+
+        computers_int.call = _interrupt_after_click  # type: ignore[method-assign]
+        step_calls = 0
+
+        async def _count_steps(**_kw):
+            nonlocal step_calls
+            step_calls += 1
+            return json.dumps({"tool": "click", "params": {"selector": "#go"}})
+
+        res_int = await dv.verify_web_deliverable_deep(
+            _app_with_computers(computers_int),
+            goal="Verify Go button",
+            url=server.url("/"),
+            session_id="chat-deep",
+            complete_fn=_count_steps,
+        )
+        assert res_int["state"] == "unknown"
+        assert "interrupted" in res_int["reason"].lower()
+        assert step_calls == 1
+        assert "chat-deep" not in computers_int.running
+        assert computers_int.calls[-1][1] == "browser.close"
+    finally:
+        server.close()
+
+
+@pytest.mark.asyncio
+async def test_verification_deep_sandbox_vm_staging_export_and_unreachable_urls(tmp_path, monkeypatch):
+    import hashlib
+    from amplifier_web import chat_helpers
+    from amplifier_web.service import AppService
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    html_bytes = b"<html><head><title>Staged App</title></head><body><button id='inc'>+1</button></body></html>"
+    (ws / "index.html").write_bytes(html_bytes)
+    exported_bytes = b"deep-verification-artifact-ok\n"
+    guest_store: dict[str, bytes] = {"/workspace/out/result.txt": exported_bytes}
+
+    def _upload_fn(src: Path, guest_path: str) -> dict[str, Any]:
+        data = src.read_bytes()
+        guest_store[guest_path] = data
+        return {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+    def _export_fn(guest_path: str) -> dict[str, Any]:
+        data = guest_store[guest_path]
+        return {"data": data, "sha256": hashlib.sha256(data).hexdigest()}
+
+    app = AppService(tmp_path / "app", workspace=ws)
+    try:
+        await app.dispatch("session.create", {"workspace": str(ws)})
+        sid = app.state["selectedSessionId"]
+
+        fake_bridge = SimpleNamespace(
+            device_id="sb-deep-1",
+            session_id=sid,
+            network_policy="none",
+            browser_ready=True,
+            vm_isolated=True,
+            disposable=True,
+            socket_ready=lambda: True,
+            upload_transfer_fn=lambda: _upload_fn,
+            export_transfer_fn=lambda: _export_fn,
+            summary=lambda: {
+                "deviceId": "sb-deep-1",
+                "instanceId": "inst-deep-1",
+                "name": "Amplifier's own computer",
+                "accessMode": "browser-only",
+                "browserReady": True,
+                "vmIsolated": True,
+                "sessionId": sid,
+                "disposable": True,
+                "networkPolicy": "none",
+            },
+        )
+        computers = _FakeReachComputers(devices=[], click_updates_text="Count: 1")
+        computers.guest_bridges = lambda: (fake_bridge,)  # type: ignore[attr-defined]
+        computers.guest_bridge = lambda did: fake_bridge if did == "sb-deep-1" else None  # type: ignore[attr-defined]
+        orig_call = computers.call
+
+        async def _guest_call(identity: str, method: str, params: dict | None = None, **options):
+            if method == "browser.open" and str((params or {}).get("url") or "").startswith("file:///workspace/"):
+                guest_url = str((params or {})["url"])
+                guest_path = guest_url.removeprefix("file://")
+                assert guest_path in guest_store, f"Expected staged file {guest_path} in guest_store"
+                computers.calls.append((identity, method, dict(params or {})))
+                target = {"id": "guest-page-1", "url": guest_url}
+                computers._pages["guest-page-1"] = {
+                    "target": target,
+                    "url": guest_url,
+                    "title": "Staged App",
+                    "text": guest_store[guest_path].decode("utf-8"),
+                    "console": [],
+                    "closed": False,
+                }
+                return computers._wrap({"request_id": "req-g1", "device_id": identity, "result": {"status": "completed", "target": target}})
+            return await orig_call(identity, method, params, **options)
+
+        computers.call = _guest_call  # type: ignore[method-assign]
+        app.computers = computers
+
+        # 1. Unreachable URLs on offline sandbox_vm -> not_checked with ZERO model calls and ZERO browser calls
+        model_invoked = False
+
+        async def _fail_if_called(*_a, **_kw):
+            nonlocal model_invoked
+            model_invoked = True
+            raise AssertionError("Model must not be called for unreachable sandbox_vm URLs.")
+
+        monkeypatch.setattr(chat_helpers, "complete_helper", _fail_if_called)
+        monkeypatch.setattr(
+            chat_helpers,
+            "resolve_helper_model",
+            lambda _setup, _ws=None: {"configured": True, "provider": "mock", "model": "mock-fast"},
+        )
+        for unreachable_url in ("http://127.0.0.1:8080/", "file:///etc/hosts", "https://example.com/"):
+            res_unreach = await app.app_bridge(
+                "dispatch",
+                {"action": "verification.deep", "args": {"goal": "Check page", "url": unreachable_url, "surface": "sandbox_vm"}},
+                sid,
+            )
+            assert res_unreach["result"]["state"] == "not_checked", unreachable_url
+            assert res_unreach["result"]["surface"] == "sandbox_vm"
+        assert model_invoked is False
+        assert computers.calls == []
+
+        # 2. Full sandbox_vm stageFiles + entryFile + exportArtifacts -> verified_deep with receipts
+        replies = iter([
+            json.dumps({"tool": "click", "params": {"selector": "#inc"}}),
+            json.dumps({
+                "tool": "finish",
+                "verdict": "passed",
+                "summary": "Staged app incremented cleanly inside sandbox VM.",
+                "checks": [{"name": "staged_inc", "status": "passed", "detail": "Count: 1"}],
+            }),
+        ])
+
+        async def _deep_complete(_setup, _ws, **_kw):
+            return {"text": next(replies)}
+
+        monkeypatch.setattr(chat_helpers, "complete_helper", _deep_complete)
+        res_sb = await app.app_bridge(
+            "dispatch",
+            {
+                "action": "verification.deep",
+                "args": {
+                    "goal": "Verify staged counter app",
+                    "surface": "sandbox_vm",
+                    "stageFiles": ["index.html"],
+                    "entryFile": "index.html",
+                    "exportArtifacts": ["/workspace/out/result.txt"],
+                },
+            },
+            sid,
+        )
+        result = res_sb["result"]
+        assert result["state"] == "verified_deep"
+        assert result["surface"] == "sandbox_vm"
+        assert result["stagedFiles"]["files"][0]["relativePath"] == "index.html"
+        assert result["stagedFiles"]["files"][0]["sha256"] == hashlib.sha256(html_bytes).hexdigest()
+        exported = result["exportedArtifacts"]["files"][0]
+        assert exported["sha256"] == hashlib.sha256(exported_bytes).hexdigest()
+        assert Path(exported["hostPath"]).read_bytes() == exported_bytes
+        open_url = next(p["url"] for _, m, p in computers.calls if m == "browser.open")
+        assert open_url.startswith("file:///workspace/stage-") and open_url.endswith("/index.html")
+        assert computers.calls[-1][1] == "browser.close"
+    finally:
+        await app.close()

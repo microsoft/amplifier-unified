@@ -11,7 +11,6 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import base64
 import hashlib
-import inspect
 import json
 import math
 import os
@@ -286,8 +285,6 @@ class GuestReachBridge:
         network_policy: str = "internet-only",
         name: str = "Amplifier's own computer",
         transfer_fn: Callable[..., Any] | None = None,
-        upload_fn: Callable[[Path, str], Any] | None = None,
-        export_fn: Callable[[str], Any] | None = None,
         close_fn: Callable[[], Any] | None = None,
     ) -> None:
         self.device_id = _validate_device_id(device_id)
@@ -316,8 +313,6 @@ class GuestReachBridge:
         self.network_policy = network_policy
         self.name = str(name or "Amplifier's own computer")
         self.transfer_fn = transfer_fn
-        self._upload_fn = upload_fn
-        self._export_fn = export_fn
         self._close_fn = close_fn
 
     def __repr__(self) -> str:
@@ -361,46 +356,15 @@ class GuestReachBridge:
 
     def upload_transfer_fn(self) -> Callable[[Path, str], Any] | None:
         """Return a ``(host_file, guest_path) -> result`` uploader when configured."""
-        if callable(self._upload_fn):
-            return self._upload_fn
         if callable(self.transfer_fn):
             fn = self.transfer_fn
-            if _looks_like_sandbox_lib_transfer(fn):
-                if not self.instance_id or not self.owner:
-                    raise ValueError("instance_id and owner are required for sandbox_computer.lib.transfer.")
-                instance_id, owner = self.instance_id, self.owner
-                state_root, generation = self.state_root, self.generation
-                return lambda host_file, guest_path: fn(
-                    instance_id,
-                    "upload",
-                    guest_path,
-                    owner,
-                    source=host_file,
-                    state_root=state_root,
-                    generation=generation,
-                )
             return lambda host_file, guest_path: fn("upload", guest_path, host_file)
         return None
 
     def export_transfer_fn(self) -> Callable[[str], Any] | None:
         """Return a ``(guest_path) -> bytes | dict`` exporter when configured."""
-        if callable(self._export_fn):
-            return self._export_fn
         if callable(self.transfer_fn):
             fn = self.transfer_fn
-            if _looks_like_sandbox_lib_transfer(fn):
-                if not self.instance_id or not self.owner:
-                    raise ValueError("instance_id and owner are required for sandbox_computer.lib.transfer.")
-                instance_id, owner = self.instance_id, self.owner
-                state_root, generation = self.state_root, self.generation
-                return lambda guest_path: fn(
-                    instance_id,
-                    "export",
-                    guest_path,
-                    owner,
-                    state_root=state_root,
-                    generation=generation,
-                )
             return lambda guest_path: fn("export", guest_path, None)
         return None
 
@@ -695,14 +659,6 @@ class GuestReachBridge:
             if prof_status == 200 and isinstance(prof_raw, list):
                 profiles = prof_raw
         return self._finalize_readiness(info_status, info, caps_status, caps, profiles)
-
-
-def _looks_like_sandbox_lib_transfer(fn: Callable[..., Any]) -> bool:
-    try:
-        params = list(inspect.signature(fn).parameters)
-    except (TypeError, ValueError):
-        return False
-    return len(params) >= 4 and params[1] == "direction" and params[2] == "guest_path"
 
 
 @dataclass
@@ -1234,32 +1190,6 @@ class WorkspaceStagingPlan:
     total_bytes: int
 
 
-def _resolve_upload_callable(
-    *,
-    transfer_fn: Callable[[Path, str], Any] | None,
-    instance_id: str | None,
-    owner: str | None,
-    state_root: Path | str | None,
-    generation: int | None,
-) -> Callable[[Path, str], Any]:
-    if transfer_fn is not None:
-        return transfer_fn
-    if not instance_id or not owner:
-        raise ValueError("Staging requires either transfer_fn or Sandbox instance_id and owner.")
-    from sandbox_computer import lib as sandbox_lib
-
-    resolved_state_root = Path(state_root) if state_root is not None else None
-    return lambda host_file, guest_path: sandbox_lib.transfer(
-        instance_id,
-        "upload",
-        guest_path,
-        owner,
-        source=host_file,
-        state_root=resolved_state_root,
-        generation=generation,
-    )
-
-
 def plan_workspace_staging(
     workspace_root: Path | str,
     relative_paths: Sequence[str],
@@ -1365,19 +1295,10 @@ def stage_single_workspace_file(
     *,
     workspace_root: Path | None = None,
     transfer_fn: Callable[[Path, str], Any] | None = None,
-    instance_id: str | None = None,
-    owner: str | None = None,
-    state_root: Path | str | None = None,
-    generation: int | None = None,
 ) -> dict[str, Any]:
     """Upload one pre-verified workspace file and enforce TOCTOU identity and SHA-256 integrity."""
-    uploader = _resolve_upload_callable(
-        transfer_fn=transfer_fn,
-        instance_id=instance_id,
-        owner=owner,
-        state_root=state_root,
-        generation=generation,
-    )
+    if not callable(transfer_fn):
+        raise ValueError("No transfer_fn configured for guest staging/export.")
     try:
         current_stat = plan_item.host_path.lstat()
     except OSError as exc:
@@ -1389,7 +1310,7 @@ def stage_single_workspace_file(
     ):
         raise ValueError(f"Staged file {plan_item.relative_path!r} changed before upload.")
 
-    upload_result = uploader(plan_item.host_path, plan_item.guest_path)
+    upload_result = transfer_fn(plan_item.host_path, plan_item.guest_path)
     _verify_upload_integrity(plan_item, upload_result, workspace_root=workspace_root)
     return {
         "relativePath": plan_item.relative_path,
@@ -1405,22 +1326,13 @@ def stage_workspace_files(
     *,
     stage_id: str | None = None,
     transfer_fn: Callable[[Path, str], Any] | None = None,
-    instance_id: str | None = None,
-    owner: str | None = None,
-    state_root: Path | str | None = None,
-    generation: int | None = None,
 ) -> dict[str, Any]:
     """Validate and upload bounded regular workspace files into ``/workspace/<stage_id>/``."""
     plan = plan_workspace_staging(workspace_root, relative_paths, stage_id=stage_id)
-    uploader = _resolve_upload_callable(
-        transfer_fn=transfer_fn,
-        instance_id=instance_id,
-        owner=owner,
-        state_root=state_root,
-        generation=generation,
-    )
+    if not callable(transfer_fn):
+        raise ValueError("No transfer_fn configured for guest staging/export.")
     staged_files = [
-        stage_single_workspace_file(item, workspace_root=plan.workspace_root, transfer_fn=uploader)
+        stage_single_workspace_file(item, workspace_root=plan.workspace_root, transfer_fn=transfer_fn)
         for item in plan.files
     ]
     return {
@@ -1432,7 +1344,7 @@ def stage_workspace_files(
 
 
 def _read_exported_bytes(raw_result: Any, guest_path: str) -> tuple[bytes, str | None]:
-    """Decode raw bytes (and optional expected SHA-256) from a transfer_fn or sandbox_computer.lib.transfer result."""
+    """Decode raw bytes (and optional expected SHA-256) from a transfer_fn result."""
     if isinstance(raw_result, (bytes, bytearray)):
         return bytes(raw_result), None
     if isinstance(raw_result, Mapping):
@@ -1441,27 +1353,6 @@ def _read_exported_bytes(raw_result: Any, guest_path: str) -> tuple[bytes, str |
             raise ValueError(f"Export result for {guest_path!r} had an invalid sha256 field.")
         if isinstance(raw_result.get("data"), (bytes, bytearray)):
             return bytes(raw_result["data"]), expected_sha
-        artifact = raw_result.get("artifact")
-        if isinstance(artifact, (str, Path)) and str(artifact):
-            artifact_path = Path(artifact)
-            if os.name == "nt":
-                pre_info = artifact_path.lstat()
-                if stat.S_ISLNK(pre_info.st_mode):
-                    raise ValueError(f"Exported artifact for {guest_path!r} must not be a symbolic link.")
-            nofollow = getattr(os, "O_NOFOLLOW", 0)
-            o_binary = getattr(os, "O_BINARY", 0)
-            fd = os.open(artifact_path, os.O_RDONLY | nofollow | o_binary)
-            try:
-                info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE_BYTES:
-                    raise ValueError(f"Exported artifact for {guest_path!r} is not a bounded regular file.")
-                with os.fdopen(fd, "rb", closefd=False) as handle:
-                    data = handle.read(MAX_FILE_BYTES + 1)
-                if len(data) > MAX_FILE_BYTES or len(data) != info.st_size:
-                    raise ValueError(f"Exported artifact for {guest_path!r} exceeded {MAX_FILE_BYTES} bytes.")
-                return data, expected_sha
-            finally:
-                os.close(fd)
     raise ValueError(f"Unsupported export transfer result for {guest_path!r}.")
 
 
@@ -1547,31 +1438,6 @@ def _write_exclusive_nofollow(export_root: Path, rel_parts: Sequence[str], data:
     return target
 
 
-def _resolve_export_callable(
-    *,
-    transfer_fn: Callable[[str], Any] | None,
-    instance_id: str | None,
-    owner: str | None,
-    state_root: Path | str | None,
-    generation: int | None,
-) -> Callable[[str], Any]:
-    if transfer_fn is not None:
-        return transfer_fn
-    if not instance_id or not owner:
-        raise ValueError("Export requires either transfer_fn or Sandbox instance_id and owner.")
-    from sandbox_computer import lib as sandbox_lib
-
-    resolved_state_root = Path(state_root) if state_root is not None else None
-    return lambda guest_path: sandbox_lib.transfer(
-        instance_id,
-        "export",
-        guest_path,
-        owner,
-        state_root=resolved_state_root,
-        generation=generation,
-    )
-
-
 def plan_guest_artifact_exports(
     guest_paths: Sequence[str],
     export_root: Path | str,
@@ -1601,24 +1467,15 @@ def export_single_guest_artifact(
     *,
     remaining_total_bytes: int = MAX_EXPORT_TOTAL_BYTES,
     transfer_fn: Callable[[str], Any] | None = None,
-    instance_id: str | None = None,
-    owner: str | None = None,
-    state_root: Path | str | None = None,
-    generation: int | None = None,
 ) -> dict[str, Any]:
     """Export one bounded guest file from ``/workspace/`` atomically into a private host directory."""
     normalized_guest, rel = validate_guest_export_path(guest_path)
     if type(remaining_total_bytes) is not int or remaining_total_bytes < 0:
         raise ValueError("remaining_total_bytes must be a non-negative integer.")
+    if not callable(transfer_fn):
+        raise ValueError("No transfer_fn configured for guest staging/export.")
     root = _ensure_private_export_root(Path(export_root))
-    exporter = _resolve_export_callable(
-        transfer_fn=transfer_fn,
-        instance_id=instance_id,
-        owner=owner,
-        state_root=state_root,
-        generation=generation,
-    )
-    raw_result = exporter(normalized_guest)
+    raw_result = transfer_fn(normalized_guest)
     data, expected_sha = _read_exported_bytes(raw_result, normalized_guest)
     if len(data) > MAX_FILE_BYTES:
         raise ValueError(
@@ -1654,20 +1511,11 @@ def export_guest_artifacts(
     export_root: Path | str,
     *,
     transfer_fn: Callable[[str], Any] | None = None,
-    instance_id: str | None = None,
-    owner: str | None = None,
-    state_root: Path | str | None = None,
-    generation: int | None = None,
 ) -> dict[str, Any]:
     """Export bounded guest files from ``/workspace/`` into a private non-overwriting host directory."""
     root, validated_paths = plan_guest_artifact_exports(guest_paths, export_root)
-    exporter = _resolve_export_callable(
-        transfer_fn=transfer_fn,
-        instance_id=instance_id,
-        owner=owner,
-        state_root=state_root,
-        generation=generation,
-    )
+    if not callable(transfer_fn):
+        raise ValueError("No transfer_fn configured for guest staging/export.")
     exported_files: list[dict[str, Any]] = []
     total_bytes = 0
     for guest_path, _rel in validated_paths:
@@ -1675,7 +1523,7 @@ def export_guest_artifacts(
             guest_path,
             root,
             remaining_total_bytes=MAX_EXPORT_TOTAL_BYTES - total_bytes,
-            transfer_fn=exporter,
+            transfer_fn=transfer_fn,
         )
         total_bytes += int(item["bytes"])
         exported_files.append(item)
