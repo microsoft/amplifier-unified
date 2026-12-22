@@ -1,6 +1,6 @@
-# Computers — v1 amendment candidate: remote-client device resolution and interactive browser handoff (U-2 / U-3)
+# Computers — v1 amendment: remote-client device resolution and interactive browser handoff (RATIFIED DECISION RECORD)
 
-- **Status:** `DRAFT — CANDIDATE FOR REVIEW` (proposed for `microsoft/amplifier-unified#3179`; **not yet ratified**, `contracts/computers.v1.md` is unmodified in this PR)
+- **Status:** `RATIFIED` on `2026-12-22` (PR `#3251`; applied verbatim to [contracts/computers.v1.md](computers.v1.md) and retained as the amendment decision record for `microsoft/amplifier-unified#3179`)
 - **Target locked contract:** [Computers — v1](computers.v1.md) (baseline pinned at commit `c52cb4a`, `c52cb4a044af4c76434701f6db0a204ca3afc7a4`)
 - **Parent:** [Amplifier family vision](../docs/architecture/VISION.md), [Client experience (CX3, CX8)](client-experience.v1.md), and [Component boundaries (CB1–CB6)](component-boundaries.v1.md)
 - **Related landed prerequisite:** `microsoft/amplifier-unified#3247` (`c52cb4a`) — ephemeral, in-memory `locality` (`"local"` | `"remote"`) and `platform` hints on `/inputOrigin` (`U-1` Phase 1)
@@ -22,11 +22,11 @@
 
 ---
 
-## Proposed exact diffs against `contracts/computers.v1.md` at `c52cb4a`
+## Ratified exact diffs applied to `contracts/computers.v1.md`
 
 ### Change 1 — `## One execution owner` (second paragraph): locality-safe computer resolution (`U-2`)
 
-#### Current text
+#### Current text (baseline `c52cb4a`)
 
 ```markdown
 Unified owns the conversation's selected computer, compact activity presentation,
@@ -36,7 +36,7 @@ that a device is ready or an input effect occurred. Changing it never silently
 redirects already accepted work. Unavailable targets remain identified and recoverable.
 ```
 
-#### Replacement text
+#### Replacement text (applied verbatim)
 
 ```markdown
 Unified owns the conversation's selected computer, compact activity presentation,
@@ -66,13 +66,15 @@ browser, or **Amplifier's own computer**):
   once the selected component reports that connection unlinked, revoked or replaced
   (re-linking does not restore it).
 - Without such an association, only an originating client observed as local may
-  default to the sole ready computer on the Amplifier host. A remote, unknown,
-  stale, disconnected, peer-originated or conflicting origin requires explicit
-  selection: Amplifier refuses without silently targeting a computer on the Amplifier
-  host and lists only ready computers the caller is authorized to discover with
-  plain labels (or guides **Link computer** when none are linked). Host-owned
-  targets on the Amplifier host remain explicitly selectable by identifier whenever
-  a task intends host-side execution.
+  default to the sole ready computer on the Amplifier host. Work with no
+  originating client (such as a scheduled run) may use the same default only when
+  it was created from a client observed as local. A remote, unknown, stale,
+  disconnected, peer-originated or conflicting origin requires explicit
+  selection: Amplifier refuses without silently targeting a computer on the
+  Amplifier host and lists only ready computers the caller is authorized to
+  discover with plain labels (or guides **Link computer** when none are linked).
+  Host-owned targets on the Amplifier host remain explicitly selectable by
+  identifier whenever a task intends host-side execution.
 - Observed client locality is a routing hint, never proof of physical presence or
   authorization. Neither locality hints, client-to-computer associations, generic
   device enrollment, native chat-client pairing nor linked Amplifier instances ever
@@ -84,7 +86,7 @@ browser, or **Amplifier's own computer**):
 
 ### Change 2 — `## Work, interruption and recovery` (append interactive browser handoff boundary, `U-3`)
 
-#### Current text
+#### Current text (baseline `c52cb4a`)
 
 ```markdown
 Browser content is data, not authority. Model-specific tool results, image geometry,
@@ -95,7 +97,7 @@ computer access follow the access mode selected in that component through every
 fallback.
 ```
 
-#### Replacement text
+#### Replacement text (applied verbatim)
 
 ```markdown
 Browser content is data, not authority. Model-specific tool results, image geometry,
@@ -122,6 +124,11 @@ from the private setup handoff in **Setup and settings**):
   handoff returns a truthful `unavailable` result without opening a browser,
   exposing sensitive URLs, widening access or falling back to an alternate
   controller; ordinary authorized computer operations remain independently usable.
+  When a remote browser has no linked computer and the task does not require
+  subsequent agent browser control, Amplifier may present the same trusted
+  origin-disclosing link card opening the destination in the person's own browser
+  with an explicit **Done** confirmation without requiring the computer-control
+  component.
 - **Trusted presentation & destination policy:** The handoff card displays the
   destination origin derived by the host from the URL (rendering internationalized
   domain names in punycode), the target computer's display name, and the purpose
@@ -145,15 +152,18 @@ from the private setup handoff in **Setup and settings**):
   browser and authentication owner; Amplifier and the agent never place them in
   model-visible arguments, handoff payloads, cards, transcripts, previews, logs or
   durable receipts. Where an authentication protocol requires sensitive navigation
-  parameters, its legitimate owner constructs and consumes them outside the
-  model-visible handoff interface. From handoff start until a terminal state, the
-  selected component blocks screenshots, previews and page reads of the handoff
-  tab from reaching the model or transcript, and neither Amplifier nor the agent
-  auto-clicks sign-in or consent controls. Handoff results and durable receipts
-  carry only the request identity, non-sensitive outcome and destination origin —
-  never path, query, fragment or raw callback URLs; the trusted chat card displays
-  only that host-derived origin, the target computer name, the assistant-labeled
-  purpose and the handoff controls, never sensitive URL components.
+  parameters (such as host-CLI OAuth authorize URLs carrying `state` or PKCE
+  parameters), its legitimate owner constructs and consumes them outside the
+  model-visible handoff interface, and interactive handoffs reject destinations
+  carrying those model-visible parameters or host-loopback callbacks. From handoff
+  start until a terminal state, the selected component blocks screenshots, previews
+  and page reads of the handoff tab from reaching the model or transcript, and
+  neither Amplifier nor the agent auto-clicks sign-in or consent controls. Handoff
+  results and durable receipts carry only the request identity, non-sensitive
+  outcome and destination origin — never path, query, fragment or raw callback
+  URLs; the trusted chat card displays only that host-derived origin, the target
+  computer name, the assistant-labeled purpose and the handoff controls, never
+  sensitive URL components.
 - **Finite, interruptible, non-replaying lifecycle:** Each handoff carries a unique
   request identity bound to the conversation, authorized principal, verified
   computer and target, with a bounded lifetime and explicit terminal states:
@@ -176,7 +186,7 @@ from the private setup handoff in **Setup and settings**):
 
 ### Change 3 — `## Acceptance` (append six acceptance items)
 
-#### Current text
+#### Current text (baseline `c52cb4a`)
 
 ```markdown
 - Linking a remote headless peer still refuses control until explicit operator
@@ -184,7 +194,7 @@ from the private setup handoff in **Setup and settings**):
   peer-linking or physical-desktop grants.
 ```
 
-#### Replacement text
+#### Replacement text (applied verbatim)
 
 ```markdown
 - Linking a remote headless peer still refuses control until explicit operator
@@ -244,22 +254,15 @@ from the private setup handoff in **Setup and settings**):
 
 ---
 
-## Design trade-offs & open questions for review (before implementation)
+## Ratification decisions (2026-12-22, PR #3251)
 
-1. **Where should the optional owner-bound `originating client -> linked computer` association live?**
-   - **Option A (Recommended — minimal Amplifier UI preference):** Store only the already-linked computer's opaque verified identifier on the client record in Amplifier, created strictly by an explicit owner action (e.g., *"Use this computer as default for this browser"* in **Settings → Computers**), distinct from an ordinary conversation-scoped composer pick. Zero new pairing protocol; invalidated automatically when the component reports that computer revoked/replaced.
-   - **Option B:** Expose a verified client-side peer fingerprint through the computer-control component's **Link computer** flow. Reduces one setup click on first remote use, at the cost of coupling Amplifier to a new pairing field.
-2. **Default behavior for host-initiated / scheduled work with no browser client (`clientId: null`):**
-   - **As drafted, Change 1 encodes Option B:** work with no originating client (for example a scheduled run) is refused without an explicit computer. Adopting Option A adds this sentence to the third bullet of Change 1: *"Work with no originating client (such as a scheduled run) may use the same default only when it was created from a client observed as local."*
-   - **Option A (Recommended):** Keep today's sole-ready-host-local default **only** for host-initiated/scheduled runs created from a client observed as local, while treating unknown/post-restart browser origins and peer-originated work as requiring explicit selection.
-   - **Option B (Strictest — currently encoded in Change 1):** Require an explicit `deviceId` for *all* non-local inputs, including scheduled/host-initiated runs (simplest single rule; scheduled tasks using a local separate browser must record their `deviceId` at creation time).
-3. **Completion signal for interactive browser handoff (`U-3`):**
-   - **Option A (Recommended — human Done + optional component-bound return destination):** Support explicit human **Done** on the handoff card plus an optional request-bound expected return destination validated inside the selected component (returning only `{requestId, state: "completed", origin}` — never path, query, or fragment).
-   - **Option B (Human Done only):** Minimal public component method (open/focus top-level tab + isolate observations + track tab close), at the cost of 1 extra click ("Done") even when sign-in finishes cleanly.
-4. **Lightweight baseline when a remote browser has no linked computer at all:**
-   - When a remote user has **not** linked their laptop to the computer-control component, a plain trusted chat card opening an `https://` link in the user's current browser tab + **Done** needs no component at all (useful for standalone web consent flows where the agent doesn't need to keep driving that browser afterward). Should Amplifier ship that component-free link-card baseline alongside `U-3`, or keep interactive browser handoffs exclusively on the `computers` surface?
-5. **U-3 scope vs. host-CLI OAuth flows & host-local loopback setup UIs (`127.0.0.1`):**
-   - As drafted, `U-3` covers **web sign-in and consent authenticating the browser session on the target computer** (e.g., signing in to Slack/GitHub/Google in the browser so subsequent authorized browser work can proceed). It intentionally excludes two host-CLI flows: (a) host-CLI authorize URLs that embed OAuth `state`/PKCE parameters in model-visible arguments (confirm whether `U-3` should strictly reject URLs carrying those parameters), and (b) host-local `127.0.0.1:<port>` setup UIs and loopback OAuth callback redirects on remote devices, which belong separately to **`U-4`** (`#3180`, host-proxied Canvas frame).
+All five open design questions were resolved and applied verbatim to [contracts/computers.v1.md](computers.v1.md) on `2026-12-22`:
+
+1. **Client-to-computer association storage (`U-2`):** **Option A adopted** — explicit owner-established UI preference in Amplifier (**Settings → Computers**, e.g. *"Use this computer as default for this browser"*), distinct from conversation-scoped composer picks; no new pairing protocol in the computer-control component; invalidated when unlinked, revoked, or replaced.
+2. **Host-initiated / scheduled work (`clientId: null`):** **Option A adopted** — locally-created schedules may still use the sole ready computer on the Amplifier host; remote, unknown, stale, disconnected, peer-originated, or conflicting origins always require explicit selection.
+3. **Interactive handoff completion signal (`U-3`):** **Option A adopted** — human **Done** plus optional component-validated request-bound return destination returning `{requestId, state: "completed", origin}` only (never path, query, or fragment).
+4. **Remote browser with no linked computer:** **Adopted** — Amplifier may present the same trusted origin-disclosing link card opening the destination in the person's own browser with explicit **Done** confirmation without requiring the computer-control component.
+5. **Host-CLI OAuth `state`/PKCE & `127.0.0.1` callbacks:** **Excluded from `U-3`** — `U-3` covers browser-session sign-in on the target computer and rejects destinations carrying model-visible OAuth `state`/PKCE parameters or host-loopback callbacks; host-local setup pages are governed separately by [Local app setup handoffs — v1](local-app-setup-handoff.v1.md) (`#3180`).
 
 ---
 
@@ -268,4 +271,5 @@ from the private setup handoff in **Setup and settings**):
 | Date | Change | Evidence |
 | --- | --- | --- |
 | 2026-12-21 | Initial draft candidate amendment for `U-2` and `U-3` pinned to `contracts/computers.v1.md` at `c52cb4a`. | Grounded in `microsoft/amplifier-unified#3179`, landed `U-1` PR `#3247` (`c52cb4a`), `amplifier_web/computers.py:404-416,1272-1280,1585-1605,1622-1623,1652`, `amplifier_web/client_views.py:116-165`, `components/reach.source.json` (`0.6.10` / `e311e1f`), and `contracts/computers.v1-candidate.md` (`#3164`). |
-| 2026-12-21 | Incorporated Astra 6.3 and Fable 5.2 review findings: removed internal names (`reachLocal`, `/inputOrigin`, `computers.manage`, error codes) from normative text; unified the host-computer definition; prevented default-resolved targets from persisting as explicit conversation selections; disallowed silent host default on unknown/stale/peer origins; strengthened U-3 destination/punycode disclosure, user-initiated top-level tab opening, loopback network-context isolation (including guest VMs and redirects), observation isolation and origin-only receipts, cancellation uncertainty, and `CB1` absent-capability behavior. | Independent Astra 6.3 and Fable 5.2 reviews against `contracts/computers.v1.md` (`c52cb4a`), `contracts/component-boundaries.v1.md` (`CB1–CB6`), and `contracts/device-connections.v1.md`. |
+| 2026-12-21 | Incorporated Astra 6.3 and Fable 5.2 review findings and consistent Amplifier naming. | Independent Astra 6.3 and Fable 5.2 reviews against `contracts/computers.v1.md` (`c52cb4a`), `contracts/component-boundaries.v1.md` (`CB1–CB6`), and `contracts/device-connections.v1.md`. |
+| 2026-12-22 | **Ratified** with decisions 1A, 2A, 3A, 4-Yes, and 5-Confirmed and applied verbatim to [contracts/computers.v1.md](computers.v1.md) (PR `#3251`). | Owner ratification on `microsoft/amplifier-unified#3251`. |

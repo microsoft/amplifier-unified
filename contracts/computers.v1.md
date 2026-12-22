@@ -23,6 +23,42 @@ in one conversation does not retarget another. Selection is a preference, not pr
 that a device is ready or an input effect occurred. Changing it never silently
 redirects already accepted work. Unavailable targets remain identified and recoverable.
 
+When an operation omits a computer identifier, Amplifier resolves the computer
+against the originating authenticated client of the accepted work (never whichever
+client most recently viewed the conversation) using one uniform definition of
+**a computer on the Amplifier host** (the person's computer there, the separate
+browser, or **Amplifier's own computer**):
+
+- An explicit computer identifier takes precedence over an explicit saved
+  conversation selection. Neither overrides the selected component's current
+  identity, grant, readiness or access-mode checks. A selected but unavailable
+  computer remains identified and recoverable; Amplifier never silently substitutes
+  another computer. A computer chosen only by default resolution is not saved as
+  an explicit conversation selection.
+- With neither explicit identifier nor saved conversation selection, Amplifier may
+  use an explicit owner-established association in Amplifier between the originating
+  authenticated client and an already-linked computer identified by the selected
+  component's verified identity. That association is scoped to that owner and
+  client, is distinct from an ordinary conversation-scoped composer pick, is never
+  inferred from hostnames, platforms, IP addresses or transport metadata, and ends
+  once the selected component reports that connection unlinked, revoked or replaced
+  (re-linking does not restore it).
+- Without such an association, only an originating client observed as local may
+  default to the sole ready computer on the Amplifier host. Work with no
+  originating client (such as a scheduled run) may use the same default only when
+  it was created from a client observed as local. A remote, unknown, stale,
+  disconnected, peer-originated or conflicting origin requires explicit
+  selection: Amplifier refuses without silently targeting a computer on the
+  Amplifier host and lists only ready computers the caller is authorized to
+  discover with plain labels (or guides **Link computer** when none are linked).
+  Host-owned targets on the Amplifier host remain explicitly selectable by
+  identifier whenever a task intends host-side execution.
+- Observed client locality is a routing hint, never proof of physical presence or
+  authorization. Neither locality hints, client-to-computer associations, generic
+  device enrollment, native chat-client pairing nor linked Amplifier instances ever
+  create a computer-control grant, copy credentials or elevate `browser-only`
+  access to full-computer control.
+
 ## Setup and settings
 
 A ready installation is reused without another dashboard or permission ceremony.
@@ -107,6 +143,80 @@ Unified approval ritual for ordinary authorized computer work. Browser-only and 
 computer access follow the access mode selected in that component through every
 fallback.
 
+When a task on a ready interactive computer reaches a sign-in, consent or OAuth
+step requiring the person's direct browser action, Amplifier may invoke a public
+interactive browser handoff on the selected computer-control component (distinct
+from the private setup handoff in **Setup and settings**):
+
+- **Single execution owner & capability discovery:** Interactive browser handoff
+  is available only when advertised by the selected component through its public
+  interface. The selected component owns opening or focusing a top-level browser
+  tab on the target device, enforcing destination policy, site restrictions and
+  access mode, and observing an expected, request-bound return destination. Amplifier
+  owns only the conversation-scoped request (at most one active handoff per
+  conversation), one compact trusted chat card (**Continue in browser**, **Done**,
+  **Cancel**), durable receipt and safe resumption. A headless target (such as a
+  separate headless browser) or a component that does not advertise interactive
+  handoff returns a truthful `unavailable` result without opening a browser,
+  exposing sensitive URLs, widening access or falling back to an alternate
+  controller; ordinary authorized computer operations remain independently usable.
+  When a remote browser has no linked computer and the task does not require
+  subsequent agent browser control, Amplifier may present the same trusted
+  origin-disclosing link card opening the destination in the person's own browser
+  with an explicit **Done** confirmation without requiring the computer-control
+  component.
+- **Trusted presentation & destination policy:** The handoff card displays the
+  destination origin derived by the host from the URL (rendering internationalized
+  domain names in punycode), the target computer's display name, and the purpose
+  explicitly labeled as assistant-supplied text. The destination opens in a
+  top-level browser context only when the authorized person activates **Continue in
+  browser** (never unprompted and never inside an embedded third-party frame).
+  The selected component validates the initial destination and any automatic
+  return destination against its policy and site restrictions (allowing normal
+  person-driven federated sign-in redirects subject to standing site restrictions);
+  a disallowed or unexpected automatic-continuation destination stops automatic
+  continuation and requires a new informed decision. Browser content cannot
+  authorize a destination, retarget the handoff or mark it complete. Loopback
+  destinations (including `http://`, `https://`, equivalent loopback addresses and
+  redirects) are permitted only when the selected component establishes that the
+  destination service and target browser share the intended local network context;
+  remote computers and isolated guest private computers reject host-loopback
+  destinations. URLs with embedded userinfo (`user:pass@`) are always rejected.
+- **Credential & observation confidentiality:** Authentication secrets,
+  authorization codes, OAuth state, PKCE verifiers, callback parameters, session
+  identifiers, bearer tokens and setup credentials remain within the legitimate
+  browser and authentication owner; Amplifier and the agent never place them in
+  model-visible arguments, handoff payloads, cards, transcripts, previews, logs or
+  durable receipts. Where an authentication protocol requires sensitive navigation
+  parameters (such as host-CLI OAuth authorize URLs carrying `state` or PKCE
+  parameters), its legitimate owner constructs and consumes them outside the
+  model-visible handoff interface, and interactive handoffs reject destinations
+  carrying those model-visible parameters or host-loopback callbacks. From handoff
+  start until a terminal state, the selected component blocks screenshots, previews
+  and page reads of the handoff tab from reaching the model or transcript, and
+  neither Amplifier nor the agent auto-clicks sign-in or consent controls. Handoff
+  results and durable receipts carry only the request identity, non-sensitive
+  outcome and destination origin — never path, query, fragment or raw callback
+  URLs; the trusted chat card displays only that host-derived origin, the target
+  computer name, the assistant-labeled purpose and the handoff controls, never
+  sensitive URL components.
+- **Finite, interruptible, non-replaying lifecycle:** Each handoff carries a unique
+  request identity bound to the conversation, authorized principal, verified
+  computer and target, with a bounded lifetime and explicit terminal states:
+  `completed` (authorized human **Done** or component-validated request-bound
+  return destination), `cancelled` (card **Cancel**, **Interrupt**, or the person
+  closing a handoff-opened tab), `expired`, `unavailable` and `unknown`.
+  `completed` means the handoff finished, not proof that sign-in succeeded; the
+  ensuing task must verify its application result separately. Card **Cancel**
+  declines only that handoff; **Interrupt** cancels the active work through an
+  independent cancellation path without requiring Resume, and neither closes a
+  person's pre-existing tab. Cancellation does not undo completed effects or prove
+  an in-flight effect did not occur; an uncertain dispatched navigation, transport
+  loss or host restart is recorded as `unknown` and is never automatically reopened
+  or replayed on reconnect, restart, expiry or duplicate/late notification. A fresh
+  attempt requires renewed target validation, state observation and a new request
+  identity.
+
 ## View-only fallback
 
 **Share screen** remains available in a browser without a helper. It shares pictures
@@ -179,8 +289,50 @@ their original evidence while the new host recognizes only current features.
 - Linking a remote headless peer still refuses control until explicit operator
   approval is recorded; local private-computer provisioning never relaxes
   peer-linking or physical-desktop grants.
+- When neither an explicit identifier nor an explicit saved conversation selection
+  exists and the originating authenticated client has remote, unknown, stale,
+  disconnected, peer-originated or conflicting locality (including after restart,
+  across two clients sharing one conversation, or after a local-then-remote switch
+  where the prior computer was chosen only by default), omitting a computer
+  identifier never silently targets a computer on the Amplifier host; Amplifier
+  resolves only an explicit owner-bound association or returns a structured
+  selection refusal listing only caller-authorized ready computers, while explicit
+  identifier selection of host-owned targets (separate browser or **Amplifier's
+  own computer**) continues to work and an explicitly selected unavailable
+  computer is never silently replaced.
+- Matching hostnames, OS platforms, IP addresses, generic device enrollments,
+  native chat pairings or linked Amplifier instances never implicitly associate a
+  client with a computer or grant control; once the selected component reports a
+  linked computer unlinked, revoked or replaced, any prior client association ends
+  and resolution fails truthfully without falling back to a computer on the
+  Amplifier host.
+- An interactive browser handoff on a ready remote computer displays the
+  host-derived punycode origin, target computer name and assistant-labeled purpose
+  in trusted UI, opens a top-level tab only after the authorized person selects
+  **Continue in browser**, rejects host-loopback destinations and redirects (both
+  remote and isolated-guest browsers) and userinfo URLs, halts automatic
+  continuation on unexpected destinations, respects `browser-only` access and site
+  denylists, and blocks screenshots, previews and page reads of the handoff tab
+  until a terminal state.
+- Sensitive authentication material (authorization codes, state, PKCE verifiers,
+  callback parameters, cookies, bearer tokens, setup credentials, paths, queries
+  and fragments) never appears in model-visible handoff arguments, observations,
+  results, cards, transcripts or durable receipts; human **Done** without completed
+  sign-in does not forge authenticated state, and duplicate or stale completion
+  events never start new work.
+- Card **Cancel** declines only the handoff while **Interrupt** stops active work
+  without requiring Resume and without closing pre-existing tabs; cancellation
+  during dispatched navigation, transport loss or host restart records an `unknown`
+  receipt and never automatically reopens the URL or replays the handoff on
+  reconnect.
+- Checked against both an unsupported fixture peer and a compatible released
+  component: a headless target or a component lacking advertised interactive
+  handoff returns a truthful `unavailable` refusal without opening a browser,
+  exposing sensitive URLs, widening access or falling back to an alternate
+  controller, while ordinary authorized computer operations remain usable.
 
 ## Changelog
 
+- **2026-12-22:** Ratified [computers.v1-remote-handoff-candidate.md](computers.v1-remote-handoff-candidate.md) amendment (PR #3251) adding locality-safe computer resolution (with explicit per-browser default association and locally-created schedule default) and interactive browser handoffs (plus a lightweight link-card baseline for remote browsers without a linked computer).
 - **2026-12-19:** Abstracted specific computer-control implementation references into one selected computer-control component while preserving single execution ownership, retired legacy-stack removal, host-enforced private-computer isolation, caller-side inference, explicit confirmation, and peer-link invariants; current default delivery remains recorded in [Component projects](../components/README.md), and [computers.v1-candidate.md](computers.v1-candidate.md) stays intact as the historical 2026-12-18 decision record.
 - **2026-12-18:** Ratified [computers.v1-candidate.md](computers.v1-candidate.md) amendment (PR #3164) adding Amplifier-provisioned separate browsers and private computers to the Computers model with host-enforced isolation, caller-side inference, explicit confirmation for **Forget this computer**, and one-action Amplifier escalation guiding OS consent steps.
