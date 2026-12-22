@@ -442,7 +442,7 @@ from .session_identity import ID_ACTIONS as SESSION_ID_ACTIONS
 ACTION_POLICIES = {}
 for _access, _actions in {
     "caller_controlled": {
-        *ink_definitions(schema, string), 'computers.mode',
+        *ink_definitions(schema, string), 'computers.mode', 'computers.setClientDefault',
         "conversation.send", "conversation.stop", "conversation.retry", "conversation.configure", "worker.spawn",
         "conversation.pause", "conversation.resume",
         "worker.message", "worker.steer", "worker.stop", "runtime.control", "message.edit",

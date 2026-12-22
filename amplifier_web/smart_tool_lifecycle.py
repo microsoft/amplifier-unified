@@ -115,6 +115,8 @@ class Lifecycle:
                 row['account'] = {'status': 'unconfirmed', 'expected': copy.deepcopy(row['accountBinding']), 'revision': row.get('accountRevision', 0)}
             if configuration_key(previous) != configuration_key(row):
                 await self.oauth.forget(identity)
+                from .computer_resolution import invalidate_client_defaults
+                invalidate_client_defaults(self.service, identity)
             else:
                 await self.oauth.cancel(identity)
                 row["authorization"] = copy.deepcopy(previous.get("authorization", row["authorization"]))

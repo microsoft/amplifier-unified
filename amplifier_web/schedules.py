@@ -148,6 +148,15 @@ class Schedules:
                 raise ValueError(reason)
         return authority
 
+    def _origin_locality(self, sid, origin):
+        from .computer_resolution import origin_context
+        ctx = origin_context(self.app, sid, origin)
+        if ctx.get('allowHostDefault'):
+            return 'local'
+        if ctx.get('locality') == 'remote':
+            return 'remote'
+        return 'unknown'
+
     def authority_reason(self, session, authority):
         # Accepted recurring work outlives its original root/child generation.
         # A fresh mutation authenticates the actor; due effects check this saved
@@ -244,6 +253,8 @@ class Schedules:
                     next_due = next_after(effective['spec'], now)
                     if next_due is None: raise ValueError('Choose a future occurrence; past one-shot work is not replayed')
                     for key in ('newTaskConfiguration', 'newTaskTitle', 'newTaskMaxTurns'): record.pop(key, None)
+                    if action in {'schedule.create', 'schedule.update'}:
+                        record['originLocality'] = self._origin_locality(sid, origin)
                     record.update(reviewed['binding'], status='active', nextDue=next_due, authorization=authorization, reviewReason=None)
                 elif action == 'schedule.pause': record['status'] = 'paused'
                 elif action == 'schedule.cancel': record['status'] = 'cancelled'
@@ -430,7 +441,7 @@ class Schedules:
                 text = current['prompt']
                 if current['kind'] == 'monitor':
                     text += '\n\nScheduled monitor run ' + run['id'] + '. Inspect schedule.read with id ' + current['id'] + ' for prior compared values, then record this run with schedule.report and actual values when available. Label evidence accurately; an unchanged claim is not proof. Do not complete the overall task merely because this run ends.'
-                self.app._message(session, 'user', text, 'schedule', inputId=run['inputId'], inputOrigin='scheduler', scheduledRunId=run['id'], delivery={'status': 'sending'})
+                self.app._message(session, 'user', text, 'schedule', inputId=run['inputId'], inputOrigin='scheduler', scheduledRunId=run['id'], scheduleOriginLocality=current.get('originLocality', 'unknown'), delivery={'status': 'sending'})
                 from .execution import ensure_turn
                 ensure_turn(session, run['inputId'], text)
                 session['status'] = 'working'

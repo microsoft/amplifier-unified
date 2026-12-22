@@ -611,7 +611,10 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
             await self.oauth.forget(args["id"])
             async with self.connection_locks.setdefault(args["id"], asyncio.Lock()):
                 await self._disconnect(args["id"])
-                return await self._change(lambda state: state.update(servers=[row for row in state["servers"] if row["id"] != args["id"]]))
+                result = await self._change(lambda state: state.update(servers=[row for row in state["servers"] if row["id"] != args["id"]]))
+                from .computer_resolution import invalidate_client_defaults
+                invalidate_client_defaults(self.service, args["id"])
+                return result
         if name in {"connect", "reconnect"}:
             return await self.connect(args["id"], reconnect=name == "reconnect")
         if name == "discover":
