@@ -115,7 +115,8 @@ class Lifecycle:
                 row['account'] = {'status': 'unconfirmed', 'expected': copy.deepcopy(row['accountBinding']), 'revision': row.get('accountRevision', 0)}
             if configuration_key(previous) != configuration_key(row):
                 await self.oauth.forget(identity)
-                from .computer_resolution import invalidate_client_defaults
+            from .computer_resolution import device_binding_key, invalidate_client_defaults
+            if device_binding_key(previous) != device_binding_key(row):
                 invalidate_client_defaults(self.service, identity)
             else:
                 await self.oauth.cancel(identity)

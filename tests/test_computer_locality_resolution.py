@@ -270,14 +270,20 @@ async def test_explicit_device_and_conversation_selection_work_for_host_targets_
     assert sid not in app.computers.selections
 
     await app.dispatch('computers.select', {'sessionId': sid, 'deviceId': 'macbook-computer'}, origin='ui')
-    assert app.computers.selections[sid] == {'deviceId': 'macbook-computer'}
+    assert app.computers.selections[sid] == {'deviceId': 'macbook-computer', 'explicit': True}
     assert (await remote_bridge('dispatch', {'action': 'computers.targets', 'args': {'sessionId': sid}}))['result']['deviceId'] == 'macbook-computer'
     assert (await remote_bridge('dispatch', {'action': 'computers.targets', 'args': {'sessionId': sid, 'deviceId': 'host-computer'}}))['result']['deviceId'] == 'host-computer'
-    assert app.computers.selections[sid] == {'deviceId': 'macbook-computer'}
+    assert app.computers.selections[sid] == {'deviceId': 'macbook-computer', 'explicit': True}
 
     app.smart_tools.state['servers'] = [row for row in app.smart_tools.state['servers'] if row['id'] != 'macbook-computer']
     with pytest.raises(AppError, match='no longer connected'):
         await make_bridge(['local-client'])('dispatch', {'action': 'computers.targets', 'args': {'sessionId': sid}})
+
+    # Legacy pre-U-2 saved {'deviceId': host, 'target': ...} without explicit=True must NOT pin the host for remote clients.
+    app.computers.selections[sid] = {'deviceId': 'host-computer', 'target': {'id': 'old-tab', 'kind': 'browser'}}
+    with pytest.raises(AppError) as err:
+        await remote_bridge('dispatch', {'action': 'computers.targets', 'args': {'sessionId': sid}})
+    assert err.value.code == 'computer_not_selected'
 
 
 async def test_per_client_default_is_owner_only_scoped_to_client_and_distinct_from_composer(env, monkeypatch):
@@ -328,60 +334,156 @@ async def test_per_client_default_permanently_invalidated_on_unlink_revoke_or_re
     app, sid, make_bridge = env
     monkeypatch.setattr(app.computers, 'call', AsyncMock(return_value={'structuredContent': {'targets': []}}))
     remote_bridge = make_bridge(['remote-client'])
+    local_bridge = make_bridge(['local-client'])
 
-    # 1) Unlink via smartTools.remove permanently invalidates; re-linking same ID never restores it.
-    with app.clients.bind('remote-client'):
-        await app.dispatch('computers.setClientDefault', {'sessionId': sid, 'deviceId': 'macbook-computer'}, origin='ui')
-    await app.smart_tools.execute('smartTools.remove', {'id': 'macbook-computer'})
-    assert 'defaultComputer' not in app.clients.records['remote-client']
-    _add_reach_row(app, 'macbook-computer', name='MacBook Pro', reach_local=False, verified_id='verified-mac-1')
-    with pytest.raises(AppError) as err:
-        await remote_bridge('dispatch', {'action': 'computers.targets', 'args': {'sessionId': sid}})
-    assert err.value.code == 'computer_not_selected'
-
-    # 2) Revocation clears association permanently and never falls back to host even for local-client.
+    # 1) Unlink via smartTools.remove writes durable tombstone; re-linking NEVER restores it, and local-client NEVER falls back to host (even across repeated calls!).
     with app.clients.bind('local-client'):
         await app.dispatch('computers.setClientDefault', {'sessionId': sid, 'deviceId': 'macbook-computer'}, origin='ui')
-    app.computers.readiness['macbook-computer'] = {
-        'ready': False,
-        'status': 'revoked',
-        'device': {'device_id': 'verified-mac-1', 'access_mode': 'full-computer'},
-        'issues': [{'code': 'revoked', 'message': 'Link revoked'}],
-    }
+    await app.smart_tools.execute('smartTools.remove', {'id': 'macbook-computer'})
+    assert app.clients.records['local-client']['defaultComputer']['status'] == 'invalidated'
+    _add_reach_row(app, 'macbook-computer', name='MacBook Pro', reach_local=False, verified_id='verified-mac-1')
+    for _ in range(2):
+        with pytest.raises(AppError) as err:
+            await local_bridge('dispatch', {'action': 'computers.targets', 'args': {'sessionId': sid}})
+        assert err.value.code == 'computer_not_selected'
+        assert err.value.receipt['reason'] == 'client_default_invalidated'
+    # Explicit owner clear restores ordinary behavior.
+    with app.clients.bind('local-client'):
+        await app.dispatch('computers.setClientDefault', {'sessionId': sid, 'deviceId': None}, origin='ui')
+    assert (await local_bridge('dispatch', {'action': 'computers.targets', 'args': {'sessionId': sid}}))['result']['deviceId'] == 'host-computer'
+
+    # 2) Real Reach MCP revocation error shape (isError with text-only content) during probe_readiness tombstones association permanently.
+    with app.clients.bind('local-client'):
+        await app.dispatch('computers.setClientDefault', {'sessionId': sid, 'deviceId': 'macbook-computer'}, origin='ui')
+    revoked_mcp = {'isError': True, 'content': [{'type': 'text', 'text': 'unauthorized: connection revoked by peer'}]}
+    monkeypatch.setattr(app.smart_tools, 'call_tool', AsyncMock(return_value=revoked_mcp))
+    with pytest.raises(AppError):
+        await app.computers.probe_readiness('macbook-computer', passive=True)
+    assert app.clients.records['local-client']['defaultComputer']['status'] == 'invalidated'
     with pytest.raises(AppError) as err:
-        await make_bridge(['local-client'])('dispatch', {'action': 'computers.targets', 'args': {'sessionId': sid}})
-    assert err.value.code == 'computer_not_selected'
+        await local_bridge('dispatch', {'action': 'computers.targets', 'args': {'sessionId': sid}})
     assert err.value.receipt['reason'] == 'client_default_invalidated'
-    assert 'defaultComputer' not in app.clients.records['local-client']
 
     # 3) Verified device_id replacement invalidates permanently.
-    app.computers.readiness['macbook-computer'] = {
-        'ready': True,
-        'status': 'ready',
-        'device': {'device_id': 'verified-mac-1', 'access_mode': 'full-computer'},
-        'issues': [],
-    }
     with app.clients.bind('remote-client'):
         await app.dispatch('computers.setClientDefault', {'sessionId': sid, 'deviceId': 'macbook-computer'}, origin='ui')
     app.computers.readiness['macbook-computer']['device']['device_id'] = 'verified-mac-REPLACED'
-    with pytest.raises(AppError) as err:
-        await remote_bridge('dispatch', {'action': 'computers.targets', 'args': {'sessionId': sid}})
-    assert err.value.code == 'computer_not_selected'
-    assert err.value.receipt['reason'] == 'client_default_invalidated'
+    for _ in range(2):
+        with pytest.raises(AppError) as err:
+            await remote_bridge('dispatch', {'action': 'computers.targets', 'args': {'sessionId': sid}})
+        assert err.value.receipt['reason'] == 'client_default_invalidated'
 
-    # 4) Configuration replacement via smart_tools.configure invalidates permanently.
+    # 4) Caller binary path upgrade preserves valid default, whereas changing target args tombstones it.
     with app.clients.bind('remote-client'):
         await app.dispatch('computers.setClientDefault', {'sessionId': sid, 'deviceId': 'macbook-computer'}, origin='ui')
     await app.smart_tools.configure({
         'id': 'macbook-computer',
         'name': 'MacBook Pro',
-        'command': '/usr/bin/true',
+        'command': '/opt/reach-0.6.11/amplifier-reach',
+        'args': ['--device', 'macbook-computer', 'mcp'],
+        'integration': 'amplifier-reach',
+        'reachDevice': 'macbook-computer',
+        'reachLocal': False,
+    })
+    app.smart_tools._server('macbook-computer')['connectionState'] = 'ready'
+    assert app.clients.records['remote-client']['defaultComputer']['status'] == 'active'
+    assert (await remote_bridge('dispatch', {'action': 'computers.targets', 'args': {'sessionId': sid}}))['result']['deviceId'] == 'macbook-computer'
+
+    await app.smart_tools.configure({
+        'id': 'macbook-computer',
+        'name': 'MacBook Pro',
+        'command': '/opt/reach-0.6.11/amplifier-reach',
         'args': ['--device', 'macbook-replaced', 'mcp'],
         'integration': 'amplifier-reach',
         'reachDevice': 'macbook-replaced',
         'reachLocal': False,
     })
-    assert 'defaultComputer' not in app.clients.records['remote-client']
+    assert app.clients.records['remote-client']['defaultComputer']['status'] == 'invalidated'
+
+
+async def test_effective_readiness_excludes_needs_setup_and_project_read_never_mutates(env, monkeypatch):
+    app, sid, make_bridge = env
+    monkeypatch.setattr(app.computers, 'call', AsyncMock(return_value={'structuredContent': {'targets': []}}))
+
+    # Connected host-separate-browser with ready=False (needs_setup) must NOT cause ambiguity or appear in readyComputers.
+    _add_reach_row(
+        app,
+        'host-needs-setup',
+        name='Needs Setup Browser',
+        reach_local=True,
+        managed_browser_only=True,
+        verified_id='verified-ns-1',
+    )
+    app.computers.readiness['host-needs-setup']['ready'] = False
+    app.computers.readiness['host-needs-setup']['status'] = 'needs_setup'
+
+    assert (await make_bridge(['local-client'])('dispatch', {'action': 'computers.targets', 'args': {'sessionId': sid}}))['result']['deviceId'] == 'host-computer'
+    with pytest.raises(AppError) as err:
+        await make_bridge(['remote-client'])('dispatch', {'action': 'computers.targets', 'args': {'sessionId': sid}})
+    assert 'host-needs-setup' not in {row['id'] for row in err.value.receipt['readyComputers']}
+
+    # Read-only project() when smart_tools is temporarily None must NEVER delete or tombstone defaultComputer.
+    with app.clients.bind('remote-client'):
+        await app.dispatch('computers.setClientDefault', {'sessionId': sid, 'deviceId': 'macbook-computer'}, origin='ui')
+        saved_smart_tools = app.smart_tools
+        app.smart_tools = None
+        try:
+            assert app.computers.project(sid)['clientDefaultDeviceId'] is None
+        finally:
+            app.smart_tools = saved_smart_tools
+        assert app.clients.records['remote-client']['defaultComputer']['status'] == 'active'
+
+
+async def test_client_default_commit_failure_rolls_back_and_tombstone_survives_restart(tmp_path, monkeypatch):
+    app = AppService(tmp_path / 'app', workspace=tmp_path)
+    app.smart_tools = SmartToolsManager(app)
+    await app.dispatch('session.create', {})
+    sid = app.state['selectedSessionId']
+    app.clients.attach('local-client')
+    app.clients.observe_transport('local-client', remote='127.0.0.1', host='127.0.0.1:8765')
+    _add_reach_row(app, 'host-computer', name='ThinkStation', reach_local=True, verified_id='v-host')
+    _add_reach_row(app, 'macbook-computer', name='MacBook Pro', reach_local=False, verified_id='v-mac')
+
+    # Simulate SQLite commit failure: setClientDefault must fail cleanly and roll back in-memory state.
+    real_db = app.db
+
+    class FailingCommitDB:
+        def __getattr__(self, name):
+            return getattr(real_db, name)
+
+        def commit(self):
+            raise RuntimeError('disk full')
+
+    app.db = FailingCommitDB()
+    with app.clients.bind('local-client'), pytest.raises(AppError) as err:
+        await app.dispatch('computers.setClientDefault', {'sessionId': sid, 'deviceId': 'macbook-computer'}, origin='ui')
+    assert err.value.status == 500
+    assert 'defaultComputer' not in app.clients.records['local-client']
+    assert 'local-client' in app.clients.dirty
+    app.db = real_db
+
+    # Save default, invalidate via unlink, then restart AppService from SQLite -> tombstone persists and blocks host fallback!
+    with app.clients.bind('local-client'):
+        await app.dispatch('computers.setClientDefault', {'sessionId': sid, 'deviceId': 'macbook-computer'}, origin='ui')
+    await app.smart_tools.execute('smartTools.remove', {'id': 'macbook-computer'})
+    await app.close()
+
+    restarted = AppService(tmp_path / 'app', workspace=tmp_path)
+    try:
+        restarted.smart_tools = SmartToolsManager(restarted)
+        _add_reach_row(restarted, 'host-computer', name='ThinkStation', reach_local=True, verified_id='v-host')
+        restarted.clients.observe_transport('local-client', remote='127.0.0.1', host='127.0.0.1:8765')
+        with restarted.clients.bind('local-client'):
+            restarted.subscribe()
+            assert restarted.clients.records['local-client']['defaultComputer']['status'] == 'invalidated'
+            with pytest.raises(AppError) as err:
+                restarted.computers.selected(sid, {})
+            assert err.value.code == 'computer_not_selected'
+            assert err.value.receipt['reason'] == 'client_default_invalidated'
+    finally:
+        for q in list(restarted.queues):
+            restarted.unsubscribe(q)
+        await restarted.close()
 
 
 async def test_schedule_creation_locality_allows_local_schedule_default_and_refuses_remote_or_legacy_schedules(env, monkeypatch):
@@ -420,7 +522,8 @@ async def test_schedule_creation_locality_allows_local_schedule_default_and_refu
     remote_sched = await create_schedule('remote-client', 'Remote check', 'sched-cmd-2')
     assert remote_sched['originLocality'] == 'remote'
 
-    # Updating a locally-created schedule from a remote browser drops its local originLocality.
+    # Updating a locally-created schedule from a remote browser drops its local originLocality,
+    # while updating a remotely-created schedule from a local browser NEVER upgrades it to local!
     update_base = {
         'sessionId': sid,
         'prompt': 'Edited remotely',
@@ -438,6 +541,16 @@ async def test_schedule_creation_locality_allows_local_schedule_default_and_refu
             command_id='sched-cmd-3',
         )
     assert updated['result']['schedule']['originLocality'] == 'remote'
+
+    with app.clients.bind('local-client'):
+        prev2 = await app.dispatch('schedule.preview', {**update_base, 'prompt': 'Edited locally'}, origin='ui')
+        updated_remote = await app.dispatch(
+            'schedule.update',
+            {**update_base, 'prompt': 'Edited locally', 'id': remote_sched['id'], 'expectedRevision': remote_sched['revision'], 'previewHash': prev2['result']['previewHash']},
+            origin='ui',
+            command_id='sched-cmd-4',
+        )
+    assert updated_remote['result']['schedule']['originLocality'] == 'remote'
 
     session = app._session(sid)
     app._message(session, 'user', 'Local check', 'schedule', inputId='sched-local', inputOrigin='scheduler', scheduledRunId='run-local', scheduleOriginLocality='local')

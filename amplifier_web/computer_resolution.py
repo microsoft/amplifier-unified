@@ -5,22 +5,41 @@ Implements the ratified Computers v1 resolution rules (contracts/computers.v1.md
   owner-established per-client default association > sole ready host computer
   (only for a connected local originating client or locally-created schedule).
 - Computers chosen only by default resolution are never saved as explicit
-  conversation selections.
+  conversation selections; legacy pre-U-2 host+target selections without an
+  explicit marker are not treated as explicit picks.
 - Remote, unknown, stale, disconnected, peer-originated, or conflicting origins
   never silently target a computer on the Amplifier host; they fail closed with
   caller-authorized ready computer candidates or Link computer guidance.
-- Per-client default associations are pinned to owner, client, configuration
-  key, and Reach's verified device_id, and permanently cleared when unlinked,
-  revoked, or replaced (re-linking never restores them).
+- Per-client default associations are pinned to owner, client, target binding
+  key (stable across Reach caller binary upgrades, invalidated on target/alias
+  replacement), and Reach's verified device_id. Unlink, revocation, or
+  replacement records a durable invalidated tombstone so subsequent calls and
+  restarts fail truthfully without host fallback and re-linking never restores
+  the association until the owner explicitly sets or clears it.
 """
 from __future__ import annotations
 
+import copy
+import hashlib
+import json
 import time
 
 from .errors import AppError
 
 REVOKED_STATUSES = frozenset({'revoked', 'unlinked', 'unauthorized', 'not_linked'})
 REVOKED_ISSUE_CODES = frozenset({'revoked', 'unlinked', 'unauthorized', 'device_revoked', 'not_linked'})
+REVOKED_TEXT_MARKERS = (
+    'revoked',
+    'unlinked',
+    'not_linked',
+    'not linked',
+    'unauthorized',
+    'device_revoked',
+    'unknown device',
+    'invalid token',
+    'token expired',
+)
+HUMAN_INPUT_ORIGINS = frozenset({'ui', 'user', 'voice'})
 
 
 def is_host_computer(computers, row) -> bool:
@@ -32,6 +51,26 @@ def is_host_computer(computers, row) -> bool:
         or row.get('managedBrowserOnly') is True
         or row.get('id') in getattr(computers, '_guest_bridges', ())
     )
+
+
+def device_binding_key(row) -> str | None:
+    """Stable target identity key across Reach caller binary upgrades.
+
+    Changes whenever the linked target alias, host/remote flag, arguments,
+    transport, or URL changes, while allowing Reach caller binary path upgrades.
+    """
+    if not isinstance(row, dict):
+        return None
+    payload = {
+        'integration': row.get('integration'),
+        'reachDevice': row.get('reachDevice'),
+        'reachLocal': row.get('reachLocal') is True,
+        'managedBrowserOnly': row.get('managedBrowserOnly') is True,
+        'transport': row.get('transport'),
+        'args': row.get('args'),
+        'url': row.get('url'),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 
 
 def verified_device_id(readiness) -> str | None:
@@ -65,38 +104,100 @@ def is_revoked_or_unlinked(readiness) -> bool:
     )
 
 
-def _persist_client_views(service, client_ids) -> None:
+def _text_mentions_revocation(text) -> bool:
+    if not isinstance(text, str) or not text:
+        return False
+    lowered = text.lower()
+    return any(marker in lowered for marker in REVOKED_TEXT_MARKERS)
+
+
+def is_revocation_error(exc: BaseException) -> bool:
+    """Detect real Reach MCP revocation/unlinked/unauthorized error responses."""
+    code = getattr(exc, 'code', None)
+    if isinstance(code, str) and code.strip().lower() in REVOKED_ISSUE_CODES:
+        return True
+    if _text_mentions_revocation(str(exc)):
+        return True
+    receipt = getattr(exc, 'receipt', None)
+    if not isinstance(receipt, dict):
+        return False
+    structured = receipt.get('structuredContent')
+    if isinstance(structured, dict):
+        s_code = structured.get('code')
+        if isinstance(s_code, str) and s_code.strip().lower() in REVOKED_ISSUE_CODES:
+            return True
+        if _text_mentions_revocation(structured.get('message')):
+            return True
+    content = receipt.get('content')
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, dict) and _text_mentions_revocation(item.get('text')):
+                return True
+    return False
+
+
+def is_computer_ready(computers, row) -> bool:
+    """Effective computer readiness (transport connected AND component not needs_setup/revoked)."""
+    if not isinstance(row, dict) or row.get('connectionState') != 'ready':
+        return False
+    readiness = computers.readiness.get(row.get('id'))
+    if not isinstance(readiness, dict):
+        return True
+    if is_revoked_or_unlinked(readiness):
+        return False
+    return readiness.get('ready') is True
+
+
+def _persist_client_views(service, client_ids, *, strict: bool = False) -> None:
+    """Persist client_views using deferred acknowledgement only after SQLite commit."""
     clients = getattr(service, 'clients', None)
     if clients is None or not client_ids:
         return
     valid_ids = [cid for cid in client_ids if cid in clients.records]
+    if not valid_ids:
+        return
     for cid in valid_ids:
         clients.dirty.add(cid)
     db = getattr(service, 'db', None)
-    if not valid_ids or db is None or getattr(db, 'in_transaction', False):
+    if db is None:
         return
+    if getattr(db, 'in_transaction', False):
+        # Stage inside the enclosing transaction without acknowledging early;
+        # the owning transaction's commit persists and preserves dirty on rollback.
+        for cid in valid_ids:
+            clients.save(cid, defer_ack=True)
+        return
+    written = {}
     try:
         for cid in valid_ids:
-            clients.save(cid)
+            written.update(clients.save(cid, defer_ack=True))
         db.commit()
-    except Exception:
-        pass
+    except BaseException:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        if strict:
+            raise
+        return
+    clients.acknowledge(written)
 
 
-def _server_configuration_key(row) -> str | None:
-    try:
-        from .smart_tools import configuration_key
-        return configuration_key(row)
-    except Exception:
-        return None
+def _invalidated_tombstone(device_id: str, owner) -> dict:
+    return {
+        'status': 'invalidated',
+        'previousDeviceId': device_id,
+        'owner': owner,
+        'invalidatedAt': time.time(),
+    }
 
 
-def _matches_invalidation(assoc: dict, *, expected_verified_id: str | None, expected_config_key: str | None) -> bool:
-    if expected_verified_id is None and expected_config_key is None:
+def _matches_invalidation(assoc: dict, *, expected_verified_id: str | None, expected_binding_key: str | None) -> bool:
+    if expected_verified_id is None and expected_binding_key is None:
         return True
     if expected_verified_id is not None and assoc.get('verifiedDeviceId') != expected_verified_id:
         return True
-    return expected_config_key is not None and assoc.get('configurationKey') != expected_config_key
+    return expected_binding_key is not None and assoc.get('bindingKey') != expected_binding_key
 
 
 def invalidate_client_defaults(
@@ -104,23 +205,25 @@ def invalidate_client_defaults(
     device_id: str,
     *,
     expected_verified_id: str | None = None,
-    expected_config_key: str | None = None,
+    expected_binding_key: str | None = None,
 ) -> list[str]:
-    """Permanently clear per-client default associations when unlinked, revoked, or replaced."""
+    """Permanently tombstone per-client defaults when unlinked, revoked, or replaced."""
     clients = getattr(service, 'clients', None)
     if clients is None or not isinstance(device_id, str) or not device_id:
         return []
     changed = []
     for cid, record in list(clients.records.items()):
         assoc = record.get('defaultComputer') if isinstance(record, dict) else None
-        if not isinstance(assoc, dict) or assoc.get('deviceId') != device_id:
+        if not isinstance(assoc, dict) or assoc.get('status') == 'invalidated':
+            continue
+        if assoc.get('deviceId') != device_id:
             continue
         if _matches_invalidation(
             assoc,
             expected_verified_id=expected_verified_id,
-            expected_config_key=expected_config_key,
+            expected_binding_key=expected_binding_key,
         ):
-            record.pop('defaultComputer', None)
+            record['defaultComputer'] = _invalidated_tombstone(device_id, record.get('deviceOwner'))
             changed.append(cid)
     if changed:
         _persist_client_views(service, changed)
@@ -128,17 +231,17 @@ def invalidate_client_defaults(
 
 
 def _association_valid(computers, record: dict, assoc, rows: list[dict]) -> str | None:
-    if not isinstance(assoc, dict):
+    if not isinstance(assoc, dict) or assoc.get('status') == 'invalidated':
         return None
     device_id = assoc.get('deviceId')
     saved_vid = assoc.get('verifiedDeviceId')
-    saved_config = assoc.get('configurationKey')
-    if not all(isinstance(v, str) and v for v in (device_id, saved_vid, saved_config)):
+    saved_binding = assoc.get('bindingKey')
+    if not all(isinstance(v, str) and v for v in (device_id, saved_vid, saved_binding)):
         return None
     if assoc.get('owner') != record.get('deviceOwner'):
         return None
     row = next((item for item in rows if item.get('id') == device_id), None)
-    if row is None or _server_configuration_key(row) != saved_config:
+    if row is None or device_binding_key(row) != saved_binding:
         return None
     readiness = computers.readiness.get(device_id)
     if is_revoked_or_unlinked(readiness):
@@ -152,21 +255,27 @@ def _association_valid(computers, record: dict, assoc, rows: list[dict]) -> str 
 def resolve_client_default(computers, client_id: str, rows: list[dict]) -> tuple[str | None, bool]:
     """Validate and resolve a client's explicit owner-established default computer.
 
-    Returns ``(device_id, invalidated)``. When an existing association fails
-    validation (unlinked, revoked, replaced, or owner mismatch), it is
-    permanently deleted so re-linking never restores it, and ``invalidated`` is
-    returned as True so resolution fails truthfully without host fallback.
+    Returns ``(device_id, invalidated)``. An existing tombstone or newly invalid
+    association writes a durable tombstone so subsequent resolutions and restarts
+    keep refusing truthfully without host fallback until the owner explicitly
+    sets or clears the browser default.
     """
     clients = getattr(computers.service, 'clients', None)
     if clients is None or not isinstance(client_id, str):
         return None, False
     record = clients.records.get(client_id)
-    if not isinstance(record, dict) or record.get('defaultComputer') is None:
+    if not isinstance(record, dict):
         return None, False
-    valid_id = _association_valid(computers, record, record.get('defaultComputer'), rows)
+    assoc = record.get('defaultComputer')
+    if assoc is None:
+        return None, False
+    if isinstance(assoc, dict) and assoc.get('status') == 'invalidated':
+        return None, True
+    valid_id = _association_valid(computers, record, assoc, rows)
     if valid_id is not None:
         return valid_id, False
-    record.pop('defaultComputer', None)
+    prev_id = assoc.get('deviceId') if isinstance(assoc, dict) and isinstance(assoc.get('deviceId'), str) else ''
+    record['defaultComputer'] = _invalidated_tombstone(prev_id, record.get('deviceOwner'))
     _persist_client_views(computers.service, [client_id])
     return None, True
 
@@ -183,43 +292,58 @@ def set_client_default(computers, device_id: str | None, origin: str | None) -> 
     if clients is None or not isinstance(client_id, str) or client_id not in clients.records:
         raise AppError('Open Settings → Computers in a connected browser to set a browser default computer.', 409)
     record = clients.records[client_id]
+    had_previous = 'defaultComputer' in record
+    previous = copy.deepcopy(record.get('defaultComputer'))
+
     if device_id is None:
         record.pop('defaultComputer', None)
-        _persist_client_views(computers.service, [client_id])
-        return {'clientId': client_id, 'clientDefaultDeviceId': None}
-    row = next((item for item in computers.rows() if item.get('id') == device_id), None)
-    if row is None:
-        raise AppError('The selected computer is no longer connected. Choose it again.', 409)
-    readiness = computers.readiness.get(device_id)
-    vid = verified_device_id(readiness)
-    if not vid or is_revoked_or_unlinked(readiness):
-        raise AppError(
-            'Connect and verify this computer before setting it as this browser’s default.',
-            409,
-            code='computer_unverified',
-        )
-    config_key = _server_configuration_key(row)
-    if not config_key:
-        raise AppError('Could not verify this computer connection configuration.', 409)
-    record['defaultComputer'] = {
-        'deviceId': device_id,
-        'verifiedDeviceId': vid,
-        'configurationKey': config_key,
-        'owner': record.get('deviceOwner'),
-        'setAt': time.time(),
-    }
-    _persist_client_views(computers.service, [client_id])
-    return {'clientId': client_id, 'clientDefaultDeviceId': device_id}
+        next_id = None
+    else:
+        row = next((item for item in computers.rows() if item.get('id') == device_id), None)
+        if row is None:
+            raise AppError('The selected computer is no longer connected. Choose it again.', 409)
+        readiness = computers.readiness.get(device_id)
+        vid = verified_device_id(readiness)
+        if not vid or is_revoked_or_unlinked(readiness):
+            raise AppError(
+                'Connect and verify this computer before setting it as this browser’s default.',
+                409,
+                code='computer_unverified',
+            )
+        binding_key = device_binding_key(row)
+        if not binding_key:
+            raise AppError('Could not verify this computer connection configuration.', 409)
+        record['defaultComputer'] = {
+            'status': 'active',
+            'deviceId': device_id,
+            'verifiedDeviceId': vid,
+            'bindingKey': binding_key,
+            'owner': record.get('deviceOwner'),
+            'setAt': time.time(),
+        }
+        next_id = device_id
+
+    try:
+        _persist_client_views(computers.service, [client_id], strict=True)
+    except Exception as exc:
+        if had_previous:
+            record['defaultComputer'] = previous
+        else:
+            record.pop('defaultComputer', None)
+        raise AppError('Could not save the browser default computer.', 500) from exc
+    return {'clientId': client_id, 'clientDefaultDeviceId': next_id}
 
 
 def current_client_default(computers) -> str | None:
-    """Return the validated default computer for the currently bound client (if any)."""
+    """Pure read-only projection of the currently bound client's valid default computer."""
     clients = getattr(computers.service, 'clients', None)
     client_id = clients.current.get() if clients is not None else None
-    if clients is None or not isinstance(client_id, str):
+    if clients is None or not isinstance(client_id, str) or getattr(computers.service, 'smart_tools', None) is None:
         return None
-    device_id, _ = resolve_client_default(computers, client_id, computers.rows())
-    return device_id
+    record = clients.records.get(client_id)
+    if not isinstance(record, dict):
+        return None
+    return _association_valid(computers, record, record.get('defaultComputer'), computers.rows())
 
 
 def _session_messages(service, sid: str | None) -> list[dict]:
@@ -263,7 +387,7 @@ def _is_client_connected(service, sid: str | None, client_id: str) -> bool:
     return client_id in connected_clients(service, sid)
 
 
-def _message_origin_override(service, sid: str | None, raw_bindings) -> dict | None:
+def _message_origin_override(service, sid: str | None, raw_bindings, raw_clients) -> dict | None:
     input_ids = [
         row.get('inputId')
         for row in (raw_bindings or [])
@@ -279,10 +403,18 @@ def _message_origin_override(service, sid: str | None, raw_bindings) -> dict | N
     matched = [by_input_id[iid] for iid in input_ids if iid in by_input_id]
     if any(msg.get('inputOrigin') == 'peer' or msg.get('via') == 'peer' for msg in matched):
         return {'kind': 'peer', 'clientId': None, 'locality': None, 'allowHostDefault': False}
+    if any(
+        msg.get('inputOrigin') is not None
+        and msg.get('inputOrigin') not in (HUMAN_INPUT_ORIGINS | {'scheduler'})
+        for msg in matched
+    ):
+        return {'kind': 'unknown', 'clientId': None, 'locality': None, 'allowHostDefault': False}
     if matched and len(matched) == len(input_ids) and all(msg.get('inputOrigin') == 'scheduler' for msg in matched):
-        all_local = all(_schedule_origin_locality(service, msg) == 'local' for msg in matched)
+        # Scheduled runs must have no browser client; a non-null client is conflicting.
+        has_client = isinstance(raw_clients, list) and any(isinstance(c, str) and c for c in raw_clients)
+        all_local = (not has_client) and all(_schedule_origin_locality(service, msg) == 'local' for msg in matched)
         return {
-            'kind': 'schedule',
+            'kind': 'conflicting' if has_client else 'schedule',
             'clientId': None,
             'locality': 'local' if all_local else 'unknown',
             'allowHostDefault': all_local,
@@ -291,10 +423,10 @@ def _message_origin_override(service, sid: str | None, raw_bindings) -> dict | N
 
 
 def _binding_origin_context(service, sid: str | None, binding: dict, clients) -> dict:
-    override = _message_origin_override(service, sid, binding.get('_inputBindings'))
+    raw_clients = binding.get('_inputClients')
+    override = _message_origin_override(service, sid, binding.get('_inputBindings'), raw_clients)
     if override is not None:
         return override
-    raw_clients = binding.get('_inputClients')
     if not isinstance(raw_clients, list) or not raw_clients:
         return {'kind': 'unknown', 'clientId': None, 'locality': None, 'allowHostDefault': False}
     distinct = {c for c in raw_clients if isinstance(c, str) and c}
@@ -345,11 +477,11 @@ def origin_context(service, sid: str | None, origin: str | None = None) -> dict:
     }
 
 
-def _selection_refusal(rows: list[dict], *, reason: str, invalidated_default: bool) -> AppError:
+def _selection_refusal(computers, rows: list[dict], *, reason: str, invalidated_default: bool) -> AppError:
     ready = [
         {'id': row['id'], 'name': row.get('name') or row['id']}
         for row in rows
-        if row.get('connectionState') == 'ready'
+        if is_computer_ready(computers, row)
     ]
     labels = ', '.join(f"{item['name']} ({item['id']})" for item in ready)
     if invalidated_default:
@@ -377,11 +509,22 @@ def _selection_refusal(rows: list[dict], *, reason: str, invalidated_default: bo
     )
 
 
-def _explicit_saved_selection(computers, sid: str | None) -> str | None:
+def _explicit_saved_selection(computers, sid: str | None, rows: list[dict]) -> str | None:
     selection = computers.selections.get(sid, {}) if sid else {}
-    if isinstance(selection, dict) and selection.get('defaultResolved') is not True:
-        return selection.get('deviceId') or None
-    return None
+    if not isinstance(selection, dict) or selection.get('defaultResolved') is True:
+        return None
+    device_id = selection.get('deviceId') or None
+    if not device_id:
+        return None
+    if selection.get('explicit') is True:
+        return device_id
+    # Legacy pre-U-2 builds silently persisted {'deviceId', 'target'} on default-resolved
+    # calls to host computers. Treat unmarked host+target entries as non-explicit so
+    # existing conversations do not keep pinning the host for remote clients.
+    row = next((item for item in rows if item.get('id') == device_id), None)
+    if row is not None and is_host_computer(computers, row) and selection.get('target'):
+        return None
+    return device_id
 
 
 def resolve_computer(computers, sid: str | None, args: dict, *, origin: str | None = None) -> tuple[str, str]:
@@ -395,7 +538,7 @@ def resolve_computer(computers, sid: str | None, args: dict, *, origin: str | No
             raise AppError('The selected computer is no longer connected. Choose it again.', 409)
         return explicit, 'explicit'
 
-    saved = _explicit_saved_selection(computers, sid)
+    saved = _explicit_saved_selection(computers, sid, rows)
     if saved:
         if saved not in row_ids:
             raise AppError('The selected computer is no longer connected. Choose it again.', 409)
@@ -411,9 +554,9 @@ def resolve_computer(computers, sid: str | None, args: dict, *, origin: str | No
     if ctx['allowHostDefault'] and not invalidated_default:
         host_ready = [
             row for row in rows
-            if row.get('connectionState') == 'ready' and is_host_computer(computers, row)
+            if is_computer_ready(computers, row) and is_host_computer(computers, row)
         ]
         if len(host_ready) == 1:
             return host_ready[0]['id'], 'host_default'
 
-    raise _selection_refusal(rows, reason=ctx['kind'], invalidated_default=invalidated_default)
+    raise _selection_refusal(computers, rows, reason=ctx['kind'], invalidated_default=invalidated_default)

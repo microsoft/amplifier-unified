@@ -951,11 +951,16 @@ class Computers:
                 return payload(await self.manager.call_tool(identity, CALL, arguments, origin='agent', timeout_seconds=5))
             return payload(await self.call(identity, 'caller.readiness', arguments['params']))
         native = self.readiness.get(identity, {}).get('device', {}).get('access_mode') == 'full-computer'
-        result = await read(native)
-        if not native and result.get('device', {}).get('access_mode') == 'full-computer':
-            result = await read(True)
+        from .computer_resolution import invalidate_client_defaults, is_revocation_error, is_revoked_or_unlinked, verified_device_id
+        try:
+            result = await read(native)
+            if not native and result.get('device', {}).get('access_mode') == 'full-computer':
+                result = await read(True)
+        except AppError as exc:
+            if is_revocation_error(exc):
+                invalidate_client_defaults(self.service, identity)
+            raise
         self.readiness[identity] = result
-        from .computer_resolution import invalidate_client_defaults, is_revoked_or_unlinked, verified_device_id
         if is_revoked_or_unlinked(result):
             invalidate_client_defaults(self.service, identity)
         elif vid := verified_device_id(result):
@@ -1741,7 +1746,9 @@ class Computers:
                     self.selection_epochs[sid] = self.selection_epochs.get(sid, 0) + 1
                     self.work_handles.pop(sid, None)
                     entry = {'deviceId': identity, **({'target': copy.deepcopy(args['target'])} if args.get('target') else {})}
-                    if resolution_source not in {'explicit', 'conversation'}:
+                    if resolution_source in {'explicit', 'conversation'}:
+                        entry['explicit'] = True
+                    else:
                         entry['defaultResolved'] = True
                     self.service.state.setdefault('computerSelections', {})[sid] = entry
                     self.service._publish_changes(globals={'computerSelections'})
@@ -1848,7 +1855,7 @@ class Computers:
                 record = {'taskId': task_id, 'deviceId': identity, 'epoch': epoch,
                           'target': arguments.get('target') or arguments.get('params', {}).get('target') or (target if operation == 'preview' else {})}
                 if record['target'] and explicit_selection:
-                    self.service.state.setdefault('computerSelections', {})[sid] = {'deviceId': identity, 'target': copy.deepcopy(record['target'])}
+                    self.service.state.setdefault('computerSelections', {})[sid] = {'deviceId': identity, 'explicit': True, 'target': copy.deepcopy(record['target'])}
                 perform_lock = self.perform_locks.setdefault(sid, asyncio.Lock()) if name == 'amplifier_reach_perform' else None
                 acquired = False
                 ink = getattr(self.service, 'ink_overlay', None)
@@ -1910,11 +1917,16 @@ class Computers:
                     if isinstance(observed_result, dict) and 'request_id' in observed_result and isinstance(observed_result.get('result'), dict):
                         observed_result = observed_result['result']
                     returned_target = observed_result.get('target') if isinstance(observed_result, dict) else None
+                    if result.get('isError'):
+                        from .computer_resolution import invalidate_client_defaults, is_revocation_error
+                        err_probe = AppError('', 409, receipt=result)
+                        if is_revocation_error(err_probe):
+                            invalidate_client_defaults(self.service, identity)
                     if (explicit_selection
                             and self.epochs.get(sid, 0) == epoch
                             and self.selection_epochs.get(sid, 0) == selection_epoch
                             and isinstance(returned_target, dict) and returned_target.get('id')):
-                        self.service.state.setdefault('computerSelections', {})[sid] = {'deviceId': identity, 'target': returned_target}
+                        self.service.state.setdefault('computerSelections', {})[sid] = {'deviceId': identity, 'explicit': True, 'target': returned_target}
                     # Preserve completed or partial receipts even when Interrupt
                     # raced with the response; dispatch guards fence queued work.
                     if operation == 'preview' and not signal:

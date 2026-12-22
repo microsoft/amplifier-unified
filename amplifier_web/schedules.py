@@ -253,8 +253,15 @@ class Schedules:
                     next_due = next_after(effective['spec'], now)
                     if next_due is None: raise ValueError('Choose a future occurrence; past one-shot work is not replayed')
                     for key in ('newTaskConfiguration', 'newTaskTitle', 'newTaskMaxTurns'): record.pop(key, None)
-                    if action in {'schedule.create', 'schedule.update'}:
+                    if action == 'schedule.create':
                         record['originLocality'] = self._origin_locality(sid, origin)
+                    elif action == 'schedule.update':
+                        previous_locality = (previous or {}).get('originLocality', 'unknown')
+                        record['originLocality'] = (
+                            self._origin_locality(sid, origin)
+                            if previous_locality == 'local'
+                            else previous_locality
+                        )
                     record.update(reviewed['binding'], status='active', nextDue=next_due, authorization=authorization, reviewReason=None)
                 elif action == 'schedule.pause': record['status'] = 'paused'
                 elif action == 'schedule.cancel': record['status'] = 'cancelled'
