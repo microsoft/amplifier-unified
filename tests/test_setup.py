@@ -637,6 +637,50 @@ async def test_guided_setup_validates_dynamically_discovered_model_efforts(manag
         await manager.perform('providers.finishSetup',{'workspace':workspace,'id':'first',
             'model':'claude-future-6-0','effort':'high','scope':'local'})
 
+
+@pytest.mark.asyncio
+async def test_guided_setup_validates_family_track_pattern_model_and_efforts(manager,tmp_path):
+    workspace=str(tmp_path)
+    await manager.perform('providers.save',{'workspace':workspace,'id':'first','module':'provider-anthropic',
+        'config':{'default_model':'claude-sonnet-5-6'}})
+    from amplifier_web.provider_catalog import model_key
+    key=model_key(manager.catalog_key({'id':'first'},workspace))
+    async def load():
+        return {
+            'providerMetadata':{
+                'modelListInfo':{
+                    'version':1,
+                    'source':'provider-api',
+                    'family_tracks':[
+                        {'id':'claude-sonnet-*','resolved_model':'claude-sonnet-5-7','source':'live'},
+                    ],
+                    'request_reasoning_efforts':{
+                        'claude-sonnet-5-7':['low','medium','high','xhigh','max'],
+                    },
+                },
+                'configSchema':{'fields':[{'id':'reasoning_effort','choices':['none','low','high']}]},
+            },
+            'models':[{'id':'claude-sonnet-5-7'}],
+        }
+    await manager.catalog.get(key,load)
+    with pytest.raises(ValueError,match='unavailable for this model'):
+        await manager.perform('providers.finishSetup',{'workspace':workspace,'id':'first',
+            'model':'claude-sonnet-*','effort':'none','scope':'local'})
+    await manager.perform('providers.finishSetup',{'workspace':workspace,'id':'first',
+        'model':'claude-sonnet-*','effort':'high','scope':'local'})
+    saved=manager.config(workspace).providers[0]['config']
+    assert saved['default_model']=='claude-sonnet-*'
+    assert saved['reasoning_effort']=='high'
+    # Refresh catalog under the updated default_model key and verify effort outside configSchema passes.
+    updated_key=model_key(manager.catalog_key({'id':'first'},workspace))
+    await manager.catalog.get(updated_key,load)
+    await manager.perform('providers.finishSetup',{'workspace':workspace,'id':'first',
+        'model':'claude-sonnet-*','effort':'xhigh','scope':'local'})
+    assert manager.config(workspace).providers[0]['config']['reasoning_effort']=='xhigh'
+    with pytest.raises(ValueError,match='unavailable for this model'):
+        await manager.perform('providers.finishSetup',{'workspace':workspace,'id':'first',
+            'model':'claude-sonnet-*','effort':'none','scope':'local'})
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('protection',['custom-balanced','explicit-profile','multiple-providers'])
 async def test_guided_setup_never_replaces_existing_routing(manager,tmp_path,protection):

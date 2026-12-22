@@ -214,18 +214,38 @@ def model_request_efforts(entry, model, provider=None):
     if not isinstance(model, str) or not model:
         return None
     entry = entry if isinstance(entry, dict) else {}
-    for source in (entry.get('metadata'), provider):
-        info = source.get('modelListInfo') if isinstance(source, dict) else None
-        efforts_map = info.get('request_reasoning_efforts') if isinstance(info, dict) else None
-        if isinstance(efforts_map, dict) and isinstance(efforts_map.get(model), list):
-            return efforts_map[model]
+    sources = (entry.get('metadata'), provider)
     models = entry.get('models') if isinstance(entry.get('models'), list) else ()
-    match = next((item for item in models
-                  if isinstance(item, dict) and (item.get('id') or item.get('name') or item.get('model')) == model), None)
-    defaults = match.get('defaults') if match else None
-    supported = defaults.get('supported_reasoning_efforts') if isinstance(defaults, dict) else None
-    valid = [value for value in supported if isinstance(value, str) and value] if isinstance(supported, list) else []
-    return valid or None
+
+    def direct(target):
+        for source in sources:
+            info = source.get('modelListInfo') if isinstance(source, dict) else None
+            efforts_map = info.get('request_reasoning_efforts') if isinstance(info, dict) else None
+            if isinstance(efforts_map, dict) and isinstance(efforts_map.get(target), list):
+                return efforts_map[target]
+        match = next((item for item in models
+                      if isinstance(item, dict) and (item.get('id') or item.get('name') or item.get('model')) == target), None)
+        defaults = match.get('defaults') if match else None
+        supported = defaults.get('supported_reasoning_efforts') if isinstance(defaults, dict) else None
+        valid = [value for value in supported if isinstance(value, str) and value] if isinstance(supported, list) else []
+        return valid or None
+
+    found = direct(model)
+    if found is not None:
+        return found
+    for source in sources:
+        info = source.get('modelListInfo') if isinstance(source, dict) else None
+        tracks = info.get('family_tracks') if isinstance(info, dict) else None
+        if not isinstance(tracks, list):
+            continue
+        for track in tracks:
+            if not isinstance(track, dict) or track.get('id') != model:
+                continue
+            resolved = track.get('resolved_model')
+            if isinstance(resolved, str) and resolved and resolved != model:
+                return direct(resolved)
+            return None
+    return None
 
 
 def connection_key(workspace, module, config, source=None, *, home=None, _credential_generation=False,
