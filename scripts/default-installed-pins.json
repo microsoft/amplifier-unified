@@ -172,7 +172,7 @@
     {
       "owner": "bkrabach",
       "name": "amplifier-smart-tool-sandbox",
-      "commit": "a3c264d1840546f3357757f0f61ec70fa93c0e9c",
+      "commit": "51b6738f0d3b3a1931bd6343fdda7df3cc29605d",
       "packages": [
         "."
       ]
