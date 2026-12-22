@@ -184,7 +184,7 @@ work-media = [
     "amplifier-module-hooks-ts-check @ git+https://github.com/microsoft/amplifier-bundle-ts-dev@f0cf408bdc492eaa3676e4f910fe19fc2e663772#subdirectory=modules/hooks-ts-check",
     "amplifier-module-hooks-rust-check @ git+https://github.com/microsoft/amplifier-bundle-rust-dev@2d1891fb5667811b4f44538856cf37e3bdf1c7f7#subdirectory=modules/hooks-rust-check",
 ]
-artifacts = ["python-docx>=1.1,<2", "python-pptx>=1,<2", "openpyxl>=3.1,<4", "reportlab>=4,<5", "pypdf>=6,<7", "Pillow>=13,<14"]
+artifacts = ["python-docx>=1.1,<2", "python-pptx>=1,<2", "openpyxl>=3.1,<4", "reportlab>=4,<5", "pypdf>=6,<8", "Pillow>=13,<14"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
