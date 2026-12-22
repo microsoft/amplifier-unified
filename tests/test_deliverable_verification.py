@@ -2998,6 +2998,8 @@ async def test_verification_deep_stops_fail_closed_on_cross_origin_redirect():
     assert dv._same_verification_origin("http://127.0.0.1:8080/a", "http://127.0.0.1:8080/b?x=1") is True
     assert dv._same_verification_origin("http://127.0.0.1:8080/a", "http://127.0.0.1:9090/a") is False
     assert dv._same_verification_origin("http://127.0.0.1:8080/a", "https://evil.example/phish") is False
+    assert dv._same_verification_origin("https://example.com/a", "") is False
+    assert dv._same_verification_origin("https://example.com/a", None) is False
     assert dv._same_verification_origin("file:///workspace/stage-1/index.html", "file:///workspace/stage-1/sub.html") is True
     assert dv._same_verification_origin("file:///workspace/stage-1/index.html", "file:///etc/passwd") is False
 
@@ -3070,6 +3072,72 @@ async def test_verification_deep_stops_fail_closed_on_cross_origin_redirect():
             complete_fn=lambda **_kw: asyncio.sleep(0, result=next(same_replies)),
         )
         assert res_same["state"] == "verified_deep"
+    finally:
+        server.close()
+
+
+@pytest.mark.asyncio
+async def test_verification_deep_stops_fail_closed_on_missing_or_empty_observe_url():
+    assert dv._same_verification_origin("https://example.com/a", "") is False
+    assert dv._same_verification_origin("https://example.com/a", None) is False
+
+    server = _LocalHtmlServer({
+        "/": (200, "<html><head><title>Local App</title></head><body><button id='go'>Go</button></body></html>"),
+    })
+    try:
+        for mode in ("empty_target_url", "omitted_target_and_url"):
+            computers = _FakeReachComputers(devices=[_ready_browser_device("reach-local")])
+            orig_call = computers.call
+            clicked = False
+
+            async def _drop_post_observe_url(
+                identity: str,
+                method: str,
+                params: dict | None = None,
+                *,
+                _mode: str = mode,
+                _orig=orig_call,
+                **options,
+            ):
+                nonlocal clicked
+                res = await _orig(identity, method, params, **options)
+                if method == "browser.action" and (params or {}).get("action") == "click":
+                    clicked = True
+                elif method == "browser.observe" and clicked:
+                    payload = res["structuredContent"] if "structuredContent" in res else res
+                    payload = dict(payload)
+                    payload["text"] = "UNVERIFIED_POST_URL_PAYLOAD"
+                    if _mode == "empty_target_url":
+                        target = dict(payload.get("target") or {})
+                        target["url"] = ""
+                        payload["target"] = target
+                        payload["url"] = ""
+                    else:
+                        payload.pop("target", None)
+                        payload.pop("url", None)
+                    return {"content": [{"type": "text", "text": json.dumps(payload)}], "structuredContent": payload}
+                return res
+
+            computers.call = _drop_post_observe_url  # type: ignore[method-assign]
+            prompts_seen: list[str] = []
+
+            async def _click_once(*, prompt: str, **_kw) -> str:
+                prompts_seen.append(prompt)
+                return json.dumps({"tool": "click", "params": {"selector": "#go"}})
+
+            res = await dv.verify_web_deliverable_deep(
+                _app_with_computers(computers),
+                goal="Verify Go button",
+                url=server.url("/"),
+                max_steps=5,
+                explicit_user_request=True,
+                complete_fn=_click_once,
+            )
+            assert res["state"] == "unknown", f"mode={mode} should fail closed as unknown: {res}"
+            assert "origin" in res["reason"].lower()
+            assert len(prompts_seen) == 1
+            assert all("UNVERIFIED_POST_URL_PAYLOAD" not in p for p in prompts_seen)
+            assert computers.calls[-1][1] == "browser.close"
     finally:
         server.close()
 

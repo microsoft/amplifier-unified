@@ -1689,11 +1689,11 @@ def _observation_url(obs: Mapping[str, Any] | None) -> str:
     return ""
 
 
-def _same_verification_origin(initial_url: str, observed_url: str) -> bool:
+def _same_verification_origin(initial_url: str, observed_url: str | None) -> bool:
     """Return True if ``observed_url`` remains within the pinned origin/workspace of ``initial_url``."""
     obs_clean = observed_url.strip() if isinstance(observed_url, str) else ""
     if not obs_clean:
-        return True
+        return False
     try:
         init_parsed = urlsplit(initial_url.strip())
         obs_parsed = urlsplit(obs_clean)
@@ -2207,7 +2207,7 @@ async def verify_web_deliverable_deep(
                 if open_err is not None:
                     return browser.unknown(open_err)
                 pinned_origin_url = browser.target_url
-                initial_obs_url = _observation_url(last_observation) or str((browser.opened_target or {}).get("url") or "")
+                initial_obs_url = _observation_url(last_observation)
                 if not _same_verification_origin(pinned_origin_url, initial_obs_url):
                     return browser.unknown("Deep verification navigated away from the target origin and stopped fail-closed.")
                 if (install_err := await browser.install_error_collector()) is not None:
@@ -2284,7 +2284,7 @@ async def verify_web_deliverable_deep(
                             break
                         _harvest_embedded_errors(obs_data, browser.console_errors, browser.page_errors)
                         obs_dict = obs_data if isinstance(obs_data, dict) else {}
-                        obs_url = _observation_url(obs_dict) or str((browser.opened_target or {}).get("url") or "")
+                        obs_url = _observation_url(obs_dict)
                         if not _same_verification_origin(pinned_origin_url, obs_url):
                             incomplete_reason = "Deep verification navigated away from the target origin and stopped fail-closed."
                             break
@@ -2336,7 +2336,7 @@ async def verify_web_deliverable_deep(
                             break
                         _harvest_embedded_errors(post_obs, browser.console_errors, browser.page_errors)
                         post_obs_dict = post_obs if isinstance(post_obs, dict) else {}
-                        post_obs_url = _observation_url(post_obs_dict) or str((browser.opened_target or {}).get("url") or "")
+                        post_obs_url = _observation_url(post_obs_dict)
                         if not _same_verification_origin(pinned_origin_url, post_obs_url):
                             incomplete_reason = "Deep verification navigated away from the target origin and stopped fail-closed."
                             break
@@ -2414,7 +2414,7 @@ async def verify_web_deliverable_deep(
                             browser.refresh_handles(exp_obs)
                             _harvest_embedded_errors(exp_obs, browser.console_errors, browser.page_errors)
                             exp_obs_dict = exp_obs if isinstance(exp_obs, dict) else {}
-                            exp_obs_url = _observation_url(exp_obs_dict) or str((browser.opened_target or {}).get("url") or "")
+                            exp_obs_url = _observation_url(exp_obs_dict)
                             if not _same_verification_origin(pinned_origin_url, exp_obs_url):
                                 incomplete_reason = "Deep verification navigated away from the target origin and stopped fail-closed."
                             else:
