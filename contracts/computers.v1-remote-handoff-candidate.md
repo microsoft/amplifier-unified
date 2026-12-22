@@ -262,7 +262,7 @@ All five open design questions were resolved and applied verbatim to [contracts/
 2. **Host-initiated / scheduled work (`clientId: null`):** **Option A adopted** — locally-created schedules may still use the sole ready computer on the Amplifier host; remote, unknown, stale, disconnected, peer-originated, or conflicting origins always require explicit selection.
 3. **Interactive handoff completion signal (`U-3`):** **Option A adopted** — human **Done** plus optional component-validated request-bound return destination returning `{requestId, state: "completed", origin}` only (never path, query, or fragment).
 4. **Remote browser with no linked computer:** **Adopted** — Amplifier may present the same trusted origin-disclosing link card opening the destination in the person's own browser with explicit **Done** confirmation without requiring the computer-control component.
-5. **Host-CLI OAuth `state`/PKCE & `127.0.0.1` callbacks:** **Excluded from `U-3`** — `U-3` covers browser-session sign-in on the target computer and rejects destinations carrying model-visible OAuth `state`/PKCE parameters or host-loopback callbacks; host-local setup pages are governed separately by [Local app setup handoffs — v1](local-app-setup-handoff.v1.md) (`#3180`).
+5. **Host-CLI OAuth `state`/PKCE & `127.0.0.1` callbacks:** **Excluded from `U-3`** — `U-3` covers browser-session sign-in on the target computer and rejects destinations carrying model-visible OAuth `state`/PKCE parameters or host-loopback callbacks; host-local setup pages are governed separately by `Local app setup handoffs — v1` ([microsoft/amplifier-unified#3180](https://github.com/microsoft/amplifier-unified/issues/3180), PR `#3254`).
 
 ---
 
