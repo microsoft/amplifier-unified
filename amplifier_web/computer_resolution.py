@@ -111,28 +111,33 @@ def _text_mentions_revocation(text) -> bool:
     return any(marker in lowered for marker in REVOKED_TEXT_MARKERS)
 
 
-def is_revocation_error(exc: BaseException) -> bool:
-    """Detect real Reach MCP revocation/unlinked/unauthorized error responses."""
+def is_revocation_error(exc: BaseException, *, structured_only: bool = False) -> bool:
+    """Detect real Reach MCP revocation/unlinked/unauthorized error responses.
+
+    When ``structured_only=True``, only structured component error codes match
+    (preventing arbitrary page/tool error prose such as '401 Unauthorized' from
+    false-positive tombstoning).
+    """
     code = getattr(exc, 'code', None)
     if isinstance(code, str) and code.strip().lower() in REVOKED_ISSUE_CODES:
         return True
-    if _text_mentions_revocation(str(exc)):
-        return True
     receipt = getattr(exc, 'receipt', None)
-    if not isinstance(receipt, dict):
-        return False
-    structured = receipt.get('structuredContent')
-    if isinstance(structured, dict):
-        s_code = structured.get('code')
-        if isinstance(s_code, str) and s_code.strip().lower() in REVOKED_ISSUE_CODES:
-            return True
-        if _text_mentions_revocation(structured.get('message')):
-            return True
-    content = receipt.get('content')
-    if isinstance(content, list):
-        for item in content:
-            if isinstance(item, dict) and _text_mentions_revocation(item.get('text')):
+    if isinstance(receipt, dict):
+        structured = receipt.get('structuredContent')
+        if isinstance(structured, dict):
+            s_code = structured.get('code')
+            if isinstance(s_code, str) and s_code.strip().lower() in REVOKED_ISSUE_CODES:
                 return True
+            if not structured_only and _text_mentions_revocation(structured.get('message')):
+                return True
+        if not structured_only:
+            content = receipt.get('content')
+            if isinstance(content, list):
+                for item in content:
+                    if isinstance(item, dict) and _text_mentions_revocation(item.get('text')):
+                        return True
+    if not structured_only and _text_mentions_revocation(str(exc)):
+        return True
     return False
 
 
@@ -509,7 +514,8 @@ def _selection_refusal(computers, rows: list[dict], *, reason: str, invalidated_
     )
 
 
-def _explicit_saved_selection(computers, sid: str | None, rows: list[dict]) -> str | None:
+def explicit_saved_selection(computers, sid: str | None, rows: list[dict]) -> str | None:
+    """Return the explicitly selected saved conversation deviceId, or None."""
     selection = computers.selections.get(sid, {}) if sid else {}
     if not isinstance(selection, dict) or selection.get('defaultResolved') is True:
         return None
@@ -538,7 +544,7 @@ def resolve_computer(computers, sid: str | None, args: dict, *, origin: str | No
             raise AppError('The selected computer is no longer connected. Choose it again.', 409)
         return explicit, 'explicit'
 
-    saved = _explicit_saved_selection(computers, sid, rows)
+    saved = explicit_saved_selection(computers, sid, rows)
     if saved:
         if saved not in row_ids:
             raise AppError('The selected computer is no longer connected. Choose it again.', 409)

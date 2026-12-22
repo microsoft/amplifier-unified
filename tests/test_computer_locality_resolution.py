@@ -279,8 +279,27 @@ async def test_explicit_device_and_conversation_selection_work_for_host_targets_
     with pytest.raises(AppError, match='no longer connected'):
         await make_bridge(['local-client'])('dispatch', {'action': 'computers.targets', 'args': {'sessionId': sid}})
 
-    # Legacy pre-U-2 saved {'deviceId': host, 'target': ...} without explicit=True must NOT pin the host for remote clients.
+    # Legacy pre-U-2 saved {'deviceId': host, 'target': ...} without explicit=True must NOT pin the host for remote clients,
+    # even after a local computers.call or computers.preview runs on that same conversation!
     app.computers.selections[sid] = {'deviceId': 'host-computer', 'target': {'id': 'old-tab', 'kind': 'browser'}}
+    monkeypatch.setattr(
+        app.computers,
+        'tool',
+        AsyncMock(return_value={'structuredContent': {'ok': True, 'target': {'id': 'old-tab', 'kind': 'browser'}}}),
+    )
+    local_bridge = make_bridge(['local-client'])
+    await local_bridge(
+        'dispatch',
+        {
+            'action': 'computers.call',
+            'args': {
+                'sessionId': sid,
+                'name': 'amplifier_reach_call',
+                'arguments': {'method': 'browser.observe', 'params': {'target': {'id': 'old-tab', 'kind': 'browser'}}},
+            },
+        },
+    )
+    assert app.computers.selections[sid].get('explicit') is not True
     with pytest.raises(AppError) as err:
         await remote_bridge('dispatch', {'action': 'computers.targets', 'args': {'sessionId': sid}})
     assert err.value.code == 'computer_not_selected'
@@ -352,7 +371,8 @@ async def test_per_client_default_permanently_invalidated_on_unlink_revoke_or_re
         await app.dispatch('computers.setClientDefault', {'sessionId': sid, 'deviceId': None}, origin='ui')
     assert (await local_bridge('dispatch', {'action': 'computers.targets', 'args': {'sessionId': sid}}))['result']['deviceId'] == 'host-computer'
 
-    # 2) Real Reach MCP revocation error shape (isError with text-only content) during probe_readiness tombstones association permanently.
+    # 2) Real Reach MCP revocation error shape (isError with text-only content) during probe_readiness
+    # tombstones association AND marks readiness revoked so the computer is excluded from readyComputers.
     with app.clients.bind('local-client'):
         await app.dispatch('computers.setClientDefault', {'sessionId': sid, 'deviceId': 'macbook-computer'}, origin='ui')
     revoked_mcp = {'isError': True, 'content': [{'type': 'text', 'text': 'unauthorized: connection revoked by peer'}]}
@@ -360,9 +380,45 @@ async def test_per_client_default_permanently_invalidated_on_unlink_revoke_or_re
     with pytest.raises(AppError):
         await app.computers.probe_readiness('macbook-computer', passive=True)
     assert app.clients.records['local-client']['defaultComputer']['status'] == 'invalidated'
+    assert app.computers.readiness['macbook-computer']['ready'] is False
+    assert app.computers.readiness['macbook-computer']['status'] == 'revoked'
     with pytest.raises(AppError) as err:
         await local_bridge('dispatch', {'action': 'computers.targets', 'args': {'sessionId': sid}})
     assert err.value.receipt['reason'] == 'client_default_invalidated'
+    assert 'macbook-computer' not in {row['id'] for row in err.value.receipt['readyComputers']}
+
+    # 2b) Ordinary computers.call error containing web page prose ('401 Unauthorized') confirms readiness
+    # passively and must NOT falsely tombstone an active healthy computer's default.
+    app.computers.readiness['macbook-computer'] = {
+        'ready': True,
+        'status': 'ready',
+        'device': {'device_id': 'verified-mac-1', 'access_mode': 'full-computer'},
+        'issues': [],
+    }
+    with app.clients.bind('remote-client'):
+        await app.dispatch('computers.setClientDefault', {'sessionId': sid, 'deviceId': 'macbook-computer'}, origin='ui')
+    monkeypatch.setattr(
+        app.computers,
+        'tool',
+        AsyncMock(return_value={'isError': True, 'content': [{'type': 'text', 'text': 'fetch /api/me returned 401 Unauthorized'}]}),
+    )
+    monkeypatch.setattr(
+        app.computers,
+        'probe_readiness',
+        AsyncMock(return_value={'ready': True, 'status': 'ready', 'device': {'device_id': 'verified-mac-1'}, 'issues': []}),
+    )
+    await remote_bridge(
+        'dispatch',
+        {
+            'action': 'computers.call',
+            'args': {
+                'sessionId': sid,
+                'name': 'amplifier_reach_call',
+                'arguments': {'method': 'browser.observe', 'params': {}},
+            },
+        },
+    )
+    assert app.clients.records['remote-client']['defaultComputer']['status'] == 'active'
 
     # 3) Verified device_id replacement invalidates permanently.
     with app.clients.bind('remote-client'):
@@ -373,7 +429,11 @@ async def test_per_client_default_permanently_invalidated_on_unlink_revoke_or_re
             await remote_bridge('dispatch', {'action': 'computers.targets', 'args': {'sessionId': sid}})
         assert err.value.receipt['reason'] == 'client_default_invalidated'
 
-    # 4) Caller binary path upgrade preserves valid default, whereas changing target args tombstones it.
+    # 4) Caller binary path upgrade preserves valid default AND triggers oauth.forget (never oauth.cancel).
+    forget_mock = AsyncMock()
+    cancel_mock = AsyncMock()
+    monkeypatch.setattr(app.smart_tools.oauth, 'forget', forget_mock)
+    monkeypatch.setattr(app.smart_tools.oauth, 'cancel', cancel_mock)
     with app.clients.bind('remote-client'):
         await app.dispatch('computers.setClientDefault', {'sessionId': sid, 'deviceId': 'macbook-computer'}, origin='ui')
     await app.smart_tools.configure({
@@ -385,6 +445,8 @@ async def test_per_client_default_permanently_invalidated_on_unlink_revoke_or_re
         'reachDevice': 'macbook-computer',
         'reachLocal': False,
     })
+    assert forget_mock.await_count == 1
+    assert cancel_mock.await_count == 0
     app.smart_tools._server('macbook-computer')['connectionState'] = 'ready'
     assert app.clients.records['remote-client']['defaultComputer']['status'] == 'active'
     assert (await remote_bridge('dispatch', {'action': 'computers.targets', 'args': {'sessionId': sid}}))['result']['deviceId'] == 'macbook-computer'

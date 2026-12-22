@@ -956,8 +956,13 @@ class Computers:
             result = await read(native)
             if not native and result.get('device', {}).get('access_mode') == 'full-computer':
                 result = await read(True)
-        except AppError as exc:
+        except (AppError, ValueError) as exc:
             if is_revocation_error(exc):
+                self.readiness[identity] = {
+                    'ready': False,
+                    'status': 'revoked',
+                    'issues': [{'code': 'revoked', 'message': str(exc) or 'Computer connection was revoked.'}],
+                }
                 invalidate_client_defaults(self.service, identity)
             raise
         self.readiness[identity] = result
@@ -1737,7 +1742,7 @@ class Computers:
             resolution_source = (
                 resolved[2]
                 if isinstance(resolved, tuple) and resolved[0] == sid and resolved[1] == identity
-                else 'explicit'
+                else 'host_default'
             )
             if operation == 'select':
                 if not sid:
@@ -1808,9 +1813,10 @@ class Computers:
                     raise AppError('Amplifier Reach returned an invalid setup address.', 409)
                 result = {'kind': 'reach-manage', **result}
             else:
+                from .computer_resolution import explicit_saved_selection
                 selection = self.selections.get(sid, {})
                 same_selection = isinstance(selection, dict) and selection.get('deviceId') == identity
-                explicit_selection = same_selection and selection.get('defaultResolved') is not True
+                explicit_selection = explicit_saved_selection(self, sid, self.rows()) == identity
                 target = args.get('target') or (selection.get('target') if same_selection else None)
                 name, arguments = args.get('name', CALL), copy.deepcopy(args.get('arguments', {}))
                 if operation == 'preview':
@@ -1920,8 +1926,20 @@ class Computers:
                     if result.get('isError'):
                         from .computer_resolution import invalidate_client_defaults, is_revocation_error
                         err_probe = AppError('', 409, receipt=result)
-                        if is_revocation_error(err_probe):
+                        if is_revocation_error(err_probe, structured_only=True):
+                            self.readiness[identity] = {
+                                'ready': False,
+                                'status': 'revoked',
+                                'issues': [{'code': 'revoked', 'message': 'Computer connection was revoked.'}],
+                            }
                             invalidate_client_defaults(self.service, identity)
+                        elif is_revocation_error(err_probe, structured_only=False):
+                            # Confirm text-only revocation hints via passive component readiness
+                            # so ordinary web page errors (e.g. '401 Unauthorized') never tombstone defaults.
+                            try:
+                                await self.probe_readiness(identity, passive=True)
+                            except Exception:
+                                pass
                     if (explicit_selection
                             and self.epochs.get(sid, 0) == epoch
                             and self.selection_epochs.get(sid, 0) == selection_epoch
