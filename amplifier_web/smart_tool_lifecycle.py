@@ -118,6 +118,9 @@ class Lifecycle:
             else:
                 await self.oauth.cancel(identity)
                 row["authorization"] = copy.deepcopy(previous.get("authorization", row["authorization"]))
+            from .computer_resolution import device_binding_key, invalidate_client_defaults
+            if device_binding_key(previous) != device_binding_key(row):
+                invalidate_client_defaults(self.service, identity)
         async with self.install_lock:
             if row["installationId"] and not any(p["id"] == row["installationId"] for p in self.state["installations"]):
                 raise ValueError("The selected installation no longer exists.")

@@ -116,6 +116,7 @@ def definitions(schema, string):
         'computers.list': ('List connected computers and setup availability without capturing content.', schema({'sessionId': string(200)}, [])),
         'computers.status': ('Read current computer readiness and an optional retained Connect request; never starts setup or requests access.', schema({'sessionId': string(200), 'requestId': string(200)}, [])),
         'computers.select': ('Choose a computer and optional complete public target identity for this chat.', schema({**selection, 'target': target}, ['sessionId'])),
+        'computers.setClientDefault': ('Set or clear the explicit default computer for the current browser client. UI/owner only; distinct from a conversation selection.', schema({'sessionId': string(200), 'deviceId': {'type': ['string', 'null'], 'maxLength': 200}}, ['deviceId'])),
         'computers.targets': ('Discover public browser and desktop target identities on the selected computer. Bounded and filterable by kind, query, includeHidden, offset and limit.', schema({
             **selection,
             'kind': {'enum': ['all', 'browser', 'desktop']},
@@ -281,6 +282,9 @@ class Computers:
         self._guest_bridges: dict[str, object] = {}
         self._guest_attachments: dict[str, object] = {}
         self._local_bootstrap_lock = asyncio.Lock()
+        from contextvars import ContextVar
+        self._dispatch_origin: ContextVar[str | None] = ContextVar('computers_dispatch_origin', default=None)
+        self._dispatch_resolution: ContextVar[tuple[str | None, str, str] | None] = ContextVar('computers_dispatch_resolution', default=None)
         if getattr(service, 'db', None) is not None:
             # Construct once at service initialization, never on a status poll.
             service.db.execute(f'CREATE INDEX IF NOT EXISTS computer_connect_pending ON commands({CONNECT_TARGET}) WHERE {CONNECT_PENDING}')
@@ -359,7 +363,9 @@ class Computers:
                 'setupHint': setup_hint,
                 'canManage': connected,
                 'device': ready.get('device'), 'issues': issues})
+        from .computer_resolution import current_client_default
         return {'sessionId': sid, 'devices': devices, 'selected': copy.deepcopy(self.selections.get(sid)),
+                'clientDefaultDeviceId': current_client_default(self),
                 'deterministicOnly': bool(sid in self.deterministic_only),
                 'activity': copy.deepcopy(self.activity.get(sid, {'state': 'idle', 'canInterrupt': False})),
                 'setup': {'available': True, 'kind': 'reach-setup'}}
@@ -410,17 +416,9 @@ class Computers:
             await process.wait()
 
     def selected(self, sid, args):
-        selection = self.selections.get(sid, {})
-        rows = self.rows()
-        identity = args.get('deviceId') or selection.get('deviceId')
-        if not identity:
-            local_ready = [row for row in rows if row.get('connectionState') == 'ready' and row.get('reachLocal') is True]
-            if len(local_ready) == 1:
-                identity = local_ready[0]['id']
-        if not identity:
-            raise AppError('Choose or connect a computer first.', 409, code='computer_not_selected')
-        if identity not in {row['id'] for row in rows}:
-            raise AppError('The selected computer is no longer connected. Choose it again.', 409)
+        from .computer_resolution import resolve_computer
+        identity, source = resolve_computer(self, sid, args, origin=self._dispatch_origin.get())
+        self._dispatch_resolution.set((sid, identity, source))
         return identity
 
     def _close_guest_bridge(self, bridge, device_id=None):
@@ -953,10 +951,25 @@ class Computers:
                 return payload(await self.manager.call_tool(identity, CALL, arguments, origin='agent', timeout_seconds=5))
             return payload(await self.call(identity, 'caller.readiness', arguments['params']))
         native = self.readiness.get(identity, {}).get('device', {}).get('access_mode') == 'full-computer'
-        result = await read(native)
-        if not native and result.get('device', {}).get('access_mode') == 'full-computer':
-            result = await read(True)
+        from .computer_resolution import invalidate_client_defaults, is_revocation_error, is_revoked_or_unlinked, verified_device_id
+        try:
+            result = await read(native)
+            if not native and result.get('device', {}).get('access_mode') == 'full-computer':
+                result = await read(True)
+        except (AppError, ValueError) as exc:
+            if is_revocation_error(exc):
+                self.readiness[identity] = {
+                    'ready': False,
+                    'status': 'revoked',
+                    'issues': [{'code': 'revoked', 'message': str(exc) or 'Computer connection was revoked.'}],
+                }
+                invalidate_client_defaults(self.service, identity)
+            raise
         self.readiness[identity] = result
+        if is_revoked_or_unlinked(result):
+            invalidate_client_defaults(self.service, identity)
+        elif vid := verified_device_id(result):
+            invalidate_client_defaults(self.service, identity, expected_verified_id=vid)
         return result
 
     def _local_adoption_marker(self):
@@ -1666,7 +1679,11 @@ class Computers:
         sid = args.get('sessionId') or caller
         if origin == 'agent' and (not caller or sid != caller):
             raise AppError('Computer operations belong to the calling conversation.', 403)
-        identity = self.selected(sid, args)
+        origin_token = self._dispatch_origin.set(origin)
+        try:
+            identity = self.selected(sid, args)
+        finally:
+            self._dispatch_origin.reset(origin_token)
         call_args = {'id': identity, 'sessionId': sid, 'name': args['name'], 'arguments': args['arguments']}
         previous = self.manager.operation(command_id) if command_id else None
         if previous is not None:
@@ -1700,15 +1717,45 @@ class Computers:
             result = {'sessionId': sid, 'deterministicOnly': sid in self.deterministic_only}
         elif operation == 'interrupt':
             result = await self.interrupt(sid)
+        elif operation == 'setClientDefault':
+            from .computer_resolution import set_client_default, verified_device_id
+            target_id = args.get('deviceId')
+            if (origin in {'ui', 'user'} and isinstance(target_id, str)
+                    and not verified_device_id(self.readiness.get(target_id))
+                    and any(row.get('id') == target_id and row.get('connectionState') == 'ready' for row in self.rows())):
+                try:
+                    await self.probe_readiness(target_id, passive=True)
+                except Exception:
+                    pass
+            async with self.service.lock:
+                set_client_default(self, target_id, origin)
+                result = self.project(sid)
         else:
-            identity = self.selected(sid, args)
+            origin_token = self._dispatch_origin.set(origin)
+            res_token = self._dispatch_resolution.set(None)
+            try:
+                identity = self.selected(sid, args)
+                resolved = self._dispatch_resolution.get()
+            finally:
+                self._dispatch_resolution.reset(res_token)
+                self._dispatch_origin.reset(origin_token)
+            resolution_source = (
+                resolved[2]
+                if isinstance(resolved, tuple) and resolved[0] == sid and resolved[1] == identity
+                else 'host_default'
+            )
             if operation == 'select':
                 if not sid:
                     raise AppError('Choose a conversation first.', 409)
                 async with self.service.lock:
                     self.selection_epochs[sid] = self.selection_epochs.get(sid, 0) + 1
                     self.work_handles.pop(sid, None)
-                    self.service.state.setdefault('computerSelections', {})[sid] = {'deviceId': identity, **({'target': copy.deepcopy(args['target'])} if args.get('target') else {})}
+                    entry = {'deviceId': identity, **({'target': copy.deepcopy(args['target'])} if args.get('target') else {})}
+                    if resolution_source in {'explicit', 'conversation'}:
+                        entry['explicit'] = True
+                    else:
+                        entry['defaultResolved'] = True
+                    self.service.state.setdefault('computerSelections', {})[sid] = entry
                     self.service._publish_changes(globals={'computerSelections'})
                 result = self.project(sid)
             elif operation == 'targets':
@@ -1766,8 +1813,11 @@ class Computers:
                     raise AppError('Amplifier Reach returned an invalid setup address.', 409)
                 result = {'kind': 'reach-manage', **result}
             else:
+                from .computer_resolution import explicit_saved_selection
                 selection = self.selections.get(sid, {})
-                target = args.get('target') or selection.get('target')
+                same_selection = isinstance(selection, dict) and selection.get('deviceId') == identity
+                explicit_selection = explicit_saved_selection(self, sid, self.rows()) == identity
+                target = args.get('target') or (selection.get('target') if same_selection else None)
                 name, arguments = args.get('name', CALL), copy.deepcopy(args.get('arguments', {}))
                 if operation == 'preview':
                     if not target:
@@ -1810,8 +1860,8 @@ class Computers:
                 task = asyncio.current_task()
                 record = {'taskId': task_id, 'deviceId': identity, 'epoch': epoch,
                           'target': arguments.get('target') or arguments.get('params', {}).get('target') or (target if operation == 'preview' else {})}
-                if record['target']:
-                    self.service.state.setdefault('computerSelections', {})[sid] = {'deviceId': identity, 'target': copy.deepcopy(record['target'])}
+                if record['target'] and explicit_selection:
+                    self.service.state.setdefault('computerSelections', {})[sid] = {'deviceId': identity, 'explicit': True, 'target': copy.deepcopy(record['target'])}
                 perform_lock = self.perform_locks.setdefault(sid, asyncio.Lock()) if name == 'amplifier_reach_perform' else None
                 acquired = False
                 ink = getattr(self.service, 'ink_overlay', None)
@@ -1873,10 +1923,28 @@ class Computers:
                     if isinstance(observed_result, dict) and 'request_id' in observed_result and isinstance(observed_result.get('result'), dict):
                         observed_result = observed_result['result']
                     returned_target = observed_result.get('target') if isinstance(observed_result, dict) else None
-                    if (self.epochs.get(sid, 0) == epoch
+                    if result.get('isError'):
+                        from .computer_resolution import invalidate_client_defaults, is_revocation_error
+                        err_probe = AppError('', 409, receipt=result)
+                        if is_revocation_error(err_probe, structured_only=True):
+                            self.readiness[identity] = {
+                                'ready': False,
+                                'status': 'revoked',
+                                'issues': [{'code': 'revoked', 'message': 'Computer connection was revoked.'}],
+                            }
+                            invalidate_client_defaults(self.service, identity)
+                        elif is_revocation_error(err_probe, structured_only=False):
+                            # Confirm text-only revocation hints via passive component readiness
+                            # so ordinary web page errors (e.g. '401 Unauthorized') never tombstone defaults.
+                            try:
+                                await self.probe_readiness(identity, passive=True)
+                            except Exception:
+                                pass
+                    if (explicit_selection
+                            and self.epochs.get(sid, 0) == epoch
                             and self.selection_epochs.get(sid, 0) == selection_epoch
                             and isinstance(returned_target, dict) and returned_target.get('id')):
-                        self.service.state.setdefault('computerSelections', {})[sid] = {'deviceId': identity, 'target': returned_target}
+                        self.service.state.setdefault('computerSelections', {})[sid] = {'deviceId': identity, 'explicit': True, 'target': returned_target}
                     # Preserve completed or partial receipts even when Interrupt
                     # raced with the response; dispatch guards fence queued work.
                     if operation == 'preview' and not signal:
