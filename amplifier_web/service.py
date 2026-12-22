@@ -616,6 +616,7 @@ class AppService:
         self.management = None
         self.smart_tools = None
         self.computers = Computers(self)
+        self._deep_verification_grants: set[str] = set()
         self.smart_canvas = None
         self.queues = set()
         self.queue_tokens = {}
@@ -7565,10 +7566,25 @@ class AppService:
         if begin:
             begin()
 
+    def authorize_deep_verification(self, session_id: str, *, authorized: bool = True) -> bool:
+        """Grant or revoke host-backed deep verification spend authorization for one session."""
+        if not isinstance(session_id, str) or not session_id:
+            raise ValueError("session_id must be a non-empty string.")
+        if authorized:
+            self._deep_verification_grants.add(session_id)
+        else:
+            self._deep_verification_grants.discard(session_id)
+        return authorized
+
+    def is_deep_verification_authorized(self, session_id: str | None) -> bool:
+        """Return True if ``session_id`` holds an active host-backed deep verification spend grant."""
+        return isinstance(session_id, str) and bool(session_id) and session_id in self._deep_verification_grants
+
     async def close(self):
         if self._close_started:
             return
         self._close_started = True
+        self._deep_verification_grants.clear()
         self.begin_shutdown()
         await self.prompt_suggestions.close()
         await self.external_returns.close()

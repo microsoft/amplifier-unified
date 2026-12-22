@@ -30,14 +30,14 @@ import ipaddress
 import json
 import logging
 import math
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import secrets
 import socket
 import sys
 import time
 from typing import Any, AsyncIterator, Awaitable, Callable, Literal, Mapping, Sequence
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 import uuid
 
 from .computers import payload as unwrap_computer_payload
@@ -89,6 +89,7 @@ MAX_DEEP_TIMEOUT_S = 180.0
 DEFAULT_DEEP_TIMEOUT_S = 60.0
 MAX_DEEP_GOAL_CHARS = 2000
 _MAX_DEEP_RECOVERABLE_STEP_ERRORS = 3
+_MIN_DEEP_OBSERVED_EVIDENCE_CHARS = 3
 _CLEANUP_TIMEOUT_CAP_S = 3.0
 
 _ALLOWED_FAST_ACTIONS = frozenset({
@@ -121,6 +122,7 @@ _FAIL_ERROR_CODES = frozenset({
 _DEEP_RECOVERABLE_STEP_ERROR_CODES = frozenset({
     "element_not_found", "selector_not_found", "target_not_found",
     "invalid_selector", "invalid_arguments", "invalid_coordinates",
+    "browser_action_failed", "ambiguous_element", "stale_reference",
 })
 
 _DEEP_HARD_TOOL_ERROR_CODES = frozenset(_FAIL_ERROR_CODES - _DEEP_RECOVERABLE_STEP_ERROR_CODES)
@@ -1662,11 +1664,12 @@ def _build_deep_system_prompt(fence_nonce: str) -> str:
         "   State-changing actions automatically capture a fresh observation afterward.\n"
         '2) Finish verdict: {"tool": "finish", "verdict": "passed"|"failed"|"unknown", '
         '"summary": "<concise evidence-backed summary>", '
-        '"observedEvidence": "<exact literal substring from the latest post-interaction observation>", '
+        '"observedEvidence": "<required for verdict=passed: exact literal substring (>= 3 non-whitespace chars) observed on the page after interacting>", '
         '"checks": [{"name": "<check>", "status": "passed"|"failed"|"unknown", "detail": "<evidence>"}], '
         '"findings": [{"severity": "failure"|"warning"|"info", "detail": "<finding>"}]}\n'
-        "Execute at least one real interactive action (click, type, keys, select, check, or hover) "
-        "and inspect the observed result before submitting verdict='passed'."
+        "Execute at least one real interactive action (click, type, keys, select, check, or hover), "
+        "inspect the observed result, and include a verbatim post-interaction observedEvidence snippet "
+        "before submitting verdict='passed'."
     )
 
 
@@ -1684,6 +1687,46 @@ def _observation_url(obs: Mapping[str, Any] | None) -> str:
     if isinstance(target, Mapping) and isinstance(target.get("url"), str):
         return target["url"]
     return ""
+
+
+def _same_verification_origin(initial_url: str, observed_url: str) -> bool:
+    """Return True if ``observed_url`` remains within the pinned origin/workspace of ``initial_url``."""
+    obs_clean = observed_url.strip() if isinstance(observed_url, str) else ""
+    if not obs_clean:
+        return True
+    try:
+        init_parsed = urlsplit(initial_url.strip())
+        obs_parsed = urlsplit(obs_clean)
+    except ValueError:
+        return False
+    init_scheme = init_parsed.scheme.lower()
+    obs_scheme = obs_parsed.scheme.lower()
+    if init_scheme != obs_scheme:
+        return False
+    if init_scheme in {"http", "https"}:
+        try:
+            init_port = init_parsed.port or (443 if init_scheme == "https" else 80)
+            obs_port = obs_parsed.port or (443 if obs_scheme == "https" else 80)
+        except ValueError:
+            return False
+        init_host = (init_parsed.hostname or "").lower()
+        obs_host = (obs_parsed.hostname or "").lower()
+        return bool(init_host) and init_host == obs_host and init_port == obs_port
+    if init_scheme == "file":
+        if is_guest_workspace_file_url(initial_url):
+            return is_guest_workspace_file_url(obs_clean)
+        if obs_parsed.netloc not in {"", "localhost"} or init_parsed.netloc != obs_parsed.netloc:
+            return False
+        init_path = unquote(init_parsed.path)
+        obs_path = unquote(obs_parsed.path)
+        if "\x00" in obs_path or "\\" in obs_path or ".." in PurePosixPath(obs_path).parts:
+            return False
+        init_dir = str(PurePosixPath(init_path).parent)
+        obs_parent = str(PurePosixPath(obs_path).parent)
+        if init_dir == "/":
+            return obs_path == init_path
+        return obs_parent == init_dir or obs_parent.startswith(init_dir.rstrip("/") + "/")
+    return False
 
 
 def _observation_fingerprint(obs: Mapping[str, Any] | None) -> tuple[str, str, str, str]:
@@ -1822,17 +1865,20 @@ def classify_deep_verdict(
     if evidence.get("observed_evidence_provided") is True and evidence.get("observed_evidence_verified") is not True:
         return (
             "unknown",
-            "Deep verification submitted observedEvidence that was not present in the post-interaction browser observation.",
+            "Deep verification submitted observedEvidence that was missing, too short, or not present in the post-interaction browser observation.",
         )
-    has_host_postcondition = (
-        evidence.get("caller_expectation_verified") is True
-        or evidence.get("dom_or_url_changed") is True
-    )
-    if not has_host_postcondition:
-        return (
-            "unknown",
-            "Deep verification lacked a host-verified postcondition (DOM/URL change or caller expectSelector/expectText match) after interaction.",
-        )
+    caller_expectation_verified = evidence.get("caller_expectation_verified") is True
+    if not caller_expectation_verified:
+        if evidence.get("observed_evidence_verified") is not True:
+            return (
+                "unknown",
+                "Deep verification requires a host-verified observedEvidence substring (>= 3 non-whitespace characters) from the post-interaction browser observation when no expectSelector/expectText is supplied.",
+            )
+        if evidence.get("dom_or_url_changed") is not True:
+            return (
+                "unknown",
+                "Deep verification lacked a host-verified postcondition (DOM/URL change or caller expectSelector/expectText match) after interaction.",
+            )
     return "verified_deep", summary or "Deep autonomous verification completed and passed."
 
 
@@ -2160,6 +2206,10 @@ async def verify_web_deliverable_deep(
                 last_observation, open_err = await browser.open_and_observe()
                 if open_err is not None:
                     return browser.unknown(open_err)
+                pinned_origin_url = browser.target_url
+                initial_obs_url = _observation_url(last_observation) or str((browser.opened_target or {}).get("url") or "")
+                if not _same_verification_origin(pinned_origin_url, initial_obs_url):
+                    return browser.unknown("Deep verification navigated away from the target origin and stopped fail-closed.")
                 if (install_err := await browser.install_error_collector()) is not None:
                     return browser.unknown(install_err)
 
@@ -2233,7 +2283,12 @@ async def verify_web_deliverable_deep(
                             incomplete_reason = inc
                             break
                         _harvest_embedded_errors(obs_data, browser.console_errors, browser.page_errors)
-                        last_observation = obs_data if isinstance(obs_data, dict) else {}
+                        obs_dict = obs_data if isinstance(obs_data, dict) else {}
+                        obs_url = _observation_url(obs_dict) or str((browser.opened_target or {}).get("url") or "")
+                        if not _same_verification_origin(pinned_origin_url, obs_url):
+                            incomplete_reason = "Deep verification navigated away from the target origin and stopped fail-closed."
+                            break
+                        last_observation = obs_dict
                         last_query_result = None
                         if browser.verified_interactions > 0:
                             post_action_observed = True
@@ -2280,7 +2335,12 @@ async def verify_web_deliverable_deep(
                             incomplete_reason = inc
                             break
                         _harvest_embedded_errors(post_obs, browser.console_errors, browser.page_errors)
-                        last_observation = post_obs if isinstance(post_obs, dict) else {}
+                        post_obs_dict = post_obs if isinstance(post_obs, dict) else {}
+                        post_obs_url = _observation_url(post_obs_dict) or str((browser.opened_target or {}).get("url") or "")
+                        if not _same_verification_origin(pinned_origin_url, post_obs_url):
+                            incomplete_reason = "Deep verification navigated away from the target origin and stopped fail-closed."
+                            break
+                        last_observation = post_obs_dict
                         last_query_result = None
                         post_action_observed = True
                         if _observation_fingerprint(last_observation) != initial_fingerprint:
@@ -2353,26 +2413,31 @@ async def verify_web_deliverable_deep(
                         else:
                             browser.refresh_handles(exp_obs)
                             _harvest_embedded_errors(exp_obs, browser.console_errors, browser.page_errors)
-                            last_observation = exp_obs if isinstance(exp_obs, dict) else {}
-                            if browser.verified_interactions > 0:
-                                post_action_observed = True
-                                if _observation_fingerprint(last_observation) != initial_fingerprint:
-                                    dom_or_url_changed = True
-                            observed_text = str(last_observation.get("text") or "")
-                            if clean_expect_text not in observed_text:
-                                caller_expectation_failed = True
-                                caller_expectation_detail = f"Expected text {clean_expect_text!r} was not present on the page."
-                                browser.checks.append({
-                                    "name": "expectText",
-                                    "status": "failed",
-                                    "detail": caller_expectation_detail,
-                                })
+                            exp_obs_dict = exp_obs if isinstance(exp_obs, dict) else {}
+                            exp_obs_url = _observation_url(exp_obs_dict) or str((browser.opened_target or {}).get("url") or "")
+                            if not _same_verification_origin(pinned_origin_url, exp_obs_url):
+                                incomplete_reason = "Deep verification navigated away from the target origin and stopped fail-closed."
                             else:
-                                browser.checks.append({
-                                    "name": "expectText",
-                                    "status": "passed",
-                                    "detail": f"Expected text {clean_expect_text!r} matched.",
-                                })
+                                last_observation = exp_obs_dict
+                                if browser.verified_interactions > 0:
+                                    post_action_observed = True
+                                    if _observation_fingerprint(last_observation) != initial_fingerprint:
+                                        dom_or_url_changed = True
+                                observed_text = str(last_observation.get("text") or "")
+                                if clean_expect_text not in observed_text:
+                                    caller_expectation_failed = True
+                                    caller_expectation_detail = f"Expected text {clean_expect_text!r} was not present on the page."
+                                    browser.checks.append({
+                                        "name": "expectText",
+                                        "status": "failed",
+                                        "detail": caller_expectation_detail,
+                                    })
+                                else:
+                                    browser.checks.append({
+                                        "name": "expectText",
+                                        "status": "passed",
+                                        "detail": f"Expected text {clean_expect_text!r} matched.",
+                                    })
 
                     if not caller_expectation_failed and incomplete_reason is None:
                         caller_expectation_verified = True
@@ -2401,8 +2466,11 @@ async def verify_web_deliverable_deep(
                             })
 
                 observed_evidence_provided = bool(observed_evidence_str)
+                observed_evidence_valid_length = (
+                    len("".join(observed_evidence_str.split())) >= _MIN_DEEP_OBSERVED_EVIDENCE_CHARS
+                )
                 observed_evidence_verified = bool(
-                    observed_evidence_provided
+                    observed_evidence_valid_length
                     and post_action_observed
                     and observed_evidence_str in _observation_evidence_haystack(last_observation)
                 )
@@ -3070,12 +3138,11 @@ def definitions(schema: Callable[..., dict[str, Any]], string: Callable[..., dic
             },
         ),
         "verification.deep": (
-            "Explicit user request or spend-authorized deep check only (requires explicitUserRequest: true). Run bounded multi-step host-brokered browser verification of a web URL or staged workspace files on an already-ready local browser or Sandbox VM surface with deterministic console/page-error telemetry and host-verified postconditions. Never stalls, requests setup, or expands authority; returns canonical EE5 state.",
+            "Explicit user request or host spend grant only (UI origin or session spend grant). Run bounded multi-step host-brokered browser verification of a web URL or staged workspace files on an already-ready local browser or Sandbox VM surface with deterministic console/page-error telemetry and host-verified postconditions. Never stalls, requests setup, or expands authority; returns canonical EE5 state.",
             {
                 **schema(
                     {
                         "goal": {**string(MAX_DEEP_GOAL_CHARS), "minLength": 1},
-                        "explicitUserRequest": {"type": "boolean", "const": True},
                         **shared_target_props,
                         "expectSelector": {**string(1000), "minLength": 1},
                         "expectText": {**string(2000), "minLength": 1},
@@ -3090,12 +3157,29 @@ def definitions(schema: Callable[..., dict[str, Any]], string: Callable[..., dic
                             "maximum": MAX_DEEP_TIMEOUT_S,
                         },
                     },
-                    ["goal", "explicitUserRequest"],
+                    ["goal"],
                 ),
                 "anyOf": target_any_of,
             },
         ),
     }
+
+
+def _is_deep_verification_authorized(app: Any, *, origin: str, session_id: str | None) -> bool:
+    """Return True only when deep verification is authorized by UI/user origin or a host-backed grant."""
+    if origin in {"ui", "user"}:
+        return True
+    if not isinstance(session_id, str) or not session_id:
+        return False
+    checker = getattr(app, "is_deep_verification_authorized", None)
+    if callable(checker):
+        return bool(checker(session_id))
+    grants = getattr(app, "_deep_verification_grants", None)
+    if isinstance(grants, (set, frozenset)):
+        return session_id in grants
+    if isinstance(grants, Mapping):
+        return bool(grants.get(session_id))
+    return False
 
 
 async def dispatch(
@@ -3152,9 +3236,9 @@ async def dispatch(
             "result": result,
         }
     if action == "verification.deep":
-        if args.get("explicitUserRequest") is not True:
+        if not _is_deep_verification_authorized(app, origin=origin, session_id=sid):
             raise AppError(
-                "verification.deep requires explicitUserRequest=true (explicit user request or spend authorization).",
+                "Deep verification requires host-backed user authorization (explicit user action or session spend grant).",
                 403,
                 code="explicit_authorization_required",
             )
@@ -3179,6 +3263,19 @@ async def dispatch(
                 f"maxSteps must be an integer between {MIN_DEEP_STEPS} and {MAX_DEEP_STEPS}.",
                 400,
             )
+        effective_admission_check = admission_check
+        if origin not in {"ui", "user"}:
+            def _check_with_spend_grant() -> None:
+                if admission_check is not None:
+                    admission_check()
+                if not _is_deep_verification_authorized(app, origin=origin, session_id=sid):
+                    raise AppError(
+                        "Deep verification authorization was revoked.",
+                        403,
+                        code="explicit_authorization_required",
+                    )
+
+            effective_admission_check = _check_with_spend_grant
         try:
             result = await verify_web_deliverable_deep(
                 app,
@@ -3194,7 +3291,7 @@ async def dispatch(
                 max_steps=max_steps_raw,
                 timeout_seconds=float(timeout_raw),
                 explicit_user_request=True,
-                admission_check=admission_check,
+                admission_check=effective_admission_check,
             )
         except ValueError as exc:
             raise AppError(str(exc), 400) from None
