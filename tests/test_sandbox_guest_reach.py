@@ -796,24 +796,37 @@ def test_export_guest_artifacts_enforces_scope_atomic_0600_no_overwrite_and_boun
         )
     assert out_file.read_bytes() == payload
 
-    # 3. Supports sandbox_computer.lib.transfer-style provenance dict with SHA-256 verification.
-    staged_artifact = tmp_path / "sb-staging-artifact"
-    staged_artifact.write_bytes(payload)
+    # 3. Supports QGA transfer dict with data + SHA-256 verification (and rejects dead artifact-path dicts).
     res_prov = sgr.export_guest_artifacts(
         ["/workspace/reports/from-prov.json"],
         export_root,
-        transfer_fn=lambda gp: {"artifact": str(staged_artifact), "sha256": expected_sha, "bytes": len(payload)},
+        transfer_fn=lambda gp: {"data": payload, "sha256": expected_sha},
     )
     assert Path(res_prov["files"][0]["hostPath"]).read_bytes() == payload
 
-    # Detects SHA-256 mismatch in provenance dict and writes nothing.
+    # Detects SHA-256 mismatch in transfer dict and writes nothing.
     with pytest.raises(ValueError, match="SHA-256 verification"):
         sgr.export_guest_artifacts(
             ["/workspace/reports/corrupt.json"],
             export_root,
-            transfer_fn=lambda gp: {"artifact": str(staged_artifact), "sha256": "0" * 64, "bytes": len(payload)},
+            transfer_fn=lambda gp: {"data": payload, "sha256": "0" * 64},
         )
     assert not (export_root / "reports" / "corrupt.json").exists()
+
+    # Rejects unsupported dict results without inline data bytes, and fails cleanly when transfer_fn is missing.
+    with pytest.raises(ValueError, match="Unsupported export transfer result"):
+        sgr.export_guest_artifacts(
+            ["/workspace/reports/unsupported.json"],
+            export_root,
+            transfer_fn=lambda gp: {"artifact": str(tmp_path / "unused"), "sha256": expected_sha},
+        )
+    with pytest.raises(ValueError, match="No transfer_fn configured"):
+        sgr.export_guest_artifacts(["/workspace/reports/no-fn.json"], export_root, transfer_fn=None)
+    stage_ws = tmp_path / "stage-no-fn"
+    stage_ws.mkdir()
+    (stage_ws / "index.html").write_text("ok", encoding="utf-8")
+    with pytest.raises(ValueError, match="No transfer_fn configured"):
+        sgr.stage_workspace_files(stage_ws, ["index.html"], transfer_fn=None)
 
     # 4. Rejects paths outside /workspace/ and traversal.
     for bad in ("/etc/passwd", "/workspace/../etc/passwd", "/workspace/", "workspace/a.txt", "/workspace/a\\b"):
