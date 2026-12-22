@@ -348,3 +348,97 @@ def test_selection_defaults_change_catalog_not_account_identity(tmp_path, monkey
     assert configuration_key(tmp_path,'provider-fixture',indirect)!=configuration_key(
         tmp_path,'provider-fixture',updated)
     assert before!=configuration_key(tmp_path,'provider-fixture',{**config,'api_key':'rotated'})
+
+
+async def test_runtime_models_prefers_fresh_model_list_info_over_stale_row_metadata(tmp_path):
+    from amplifier_web.service import AppService
+    from amplifier_web.management import Management
+
+    stale_info = {
+        'version': 1,
+        'source': 'provider-api',
+        'family_tracks': [{'id': 'claude-sonnet-*', 'resolved_model': 'claude-sonnet-5-6', 'source': 'static'}],
+    }
+    live_info = {
+        'version': 1,
+        'source': 'provider-api',
+        'family_tracks': [{'id': 'claude-sonnet-*', 'resolved_model': 'claude-sonnet-5-7', 'source': 'live'}],
+    }
+    responses = [
+        {'models': [{'id': 'claude-sonnet-5-7'}], 'modelListInfo': live_info},
+        {'models': [{'id': 'claude-sonnet-5-6'}]},
+    ]
+
+    class Runtime:
+        async def close(self):
+            pass
+
+        async def control(self, sid, operation, args):
+            return responses.pop(0)
+
+    service = AppService(tmp_path, Runtime(), workspace=tmp_path)
+    service.management = Management(service)
+    await service.dispatch('session.create', {})
+    sid = service.state['selectedSessionId']
+    row = {
+        'id': 'anth',
+        'module': 'provider-anthropic',
+        'catalogKey': 'anth-config',
+        'info': {'name': 'Anthropic', 'defaults': {'model': 'claude-sonnet-5-6'}},
+        'configSchema': {'fields': []},
+        'modelListInfo': stale_info,
+    }
+    try:
+        fresh = await service.management.runtime_models(sid, row, 'first')
+        assert fresh['providerMetadata']['modelListInfo'] == live_info
+        fallback = await service.management.runtime_models(sid, row, 'first')
+        assert fallback['providerMetadata']['modelListInfo'] == stale_info
+    finally:
+        await service.close()
+
+
+def test_model_request_efforts_resolves_family_track_via_resolved_model():
+    from amplifier_web.provider_catalog import model_request_efforts
+
+    entry = {
+        'metadata': {
+            'modelListInfo': {
+                'family_tracks': [
+                    {'id': 'claude-sonnet-*', 'resolved_model': 'claude-sonnet-5-7', 'source': 'live'},
+                    {'id': 'claude-opus-*', 'resolved_model': 'claude-opus-6-0', 'source': 'live'},
+                    {'id': 'claude-haiku-legacy-*', 'resolved_model': 'claude-haiku-3-5', 'source': 'live'},
+                    {'id': 'claude-missing-*', 'resolved_model': None, 'source': 'live'},
+                    {'id': 'self-loop-*', 'resolved_model': 'self-loop-*', 'source': 'live'},
+                    {'id': 'hop-one-*', 'resolved_model': 'claude-sonnet-*', 'source': 'live'},
+                ],
+                'request_reasoning_efforts': {
+                    'claude-sonnet-5-7': ['low', 'medium', 'high', 'xhigh', 'max'],
+                    'claude-haiku-3-5': [],
+                },
+            },
+        },
+        'models': [
+            {'id': 'claude-sonnet-5-7'},
+            {'id': 'claude-opus-6-0', 'defaults': {'supported_reasoning_efforts': ['low', 'medium', 'high']}},
+            {'id': 'claude-haiku-3-5'},
+        ],
+    }
+    stale_provider = {
+        'modelListInfo': {
+            'family_tracks': [
+                {'id': 'claude-missing-*', 'resolved_model': 'claude-sonnet-5-7', 'source': 'static'},
+            ],
+        },
+    }
+
+    # Resolves via request_reasoning_efforts for resolved_model without duplicating the pattern key.
+    assert model_request_efforts(entry, 'claude-sonnet-*') == ['low', 'medium', 'high', 'xhigh', 'max']
+    # Resolves via model row defaults.supported_reasoning_efforts when absent from request_reasoning_efforts.
+    assert model_request_efforts(entry, 'claude-opus-*') == ['low', 'medium', 'high']
+    # Preserves explicit empty list [] on the resolved model as authoritative.
+    assert model_request_efforts(entry, 'claude-haiku-legacy-*') == []
+    # Explicit resolved_model=None returns None instead of falling back to stale provider tracks.
+    assert model_request_efforts(entry, 'claude-missing-*', stale_provider) is None
+    # Guards against self-reference and multi-hop track chains.
+    assert model_request_efforts(entry, 'self-loop-*') is None
+    assert model_request_efforts(entry, 'hop-one-*') is None

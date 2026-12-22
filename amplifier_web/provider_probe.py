@@ -81,8 +81,16 @@ async def listed_models(provider, *, filters=None, require_api=False):
     models = public(result)
     if any(not isinstance(row, dict) or not isinstance(row.get('id'), str) or not row['id'] for row in models):
         raise ValueError('Invalid provider model IDs')
+    provenance = info['source']
+    if provenance == 'provider-api':
+        try:
+            refreshed = await model_list_info(provider)
+        except Exception:
+            refreshed = None
+        if isinstance(refreshed, dict) and refreshed.get('source') == provenance:
+            info = refreshed
     return {'models': models, 'modelsSupported': True,
-            'modelsProvenance': info['source'], 'modelListInfo': info}
+            'modelsProvenance': provenance, 'modelListInfo': info}
 
 
 class ProbeFailure(ValueError):

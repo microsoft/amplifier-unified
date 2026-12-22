@@ -474,7 +474,8 @@ class Management:
                 for name in ('model','default_model','reasoning_effort','priority'):
                     info.get('defaults',{}).pop(name,None)
                 result={**result,'providerMetadata':{'module':row['module'],'info':info,
-                    'configSchema':row['configSchema'],'modelListInfo':row.get('modelListInfo')}}
+                    'configSchema':row['configSchema'],
+                    'modelListInfo':result.get('modelListInfo') or row.get('modelListInfo')}}
             return result
         # An explicitly inspected live worker may still use older code. Its
         # result belongs to that command, never the configured service catalog.

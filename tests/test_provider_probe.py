@@ -521,3 +521,84 @@ async def test_explicit_origin_is_visible_but_never_connection_verification(sour
     assert stale['loadedAt']==before['loadedAt'] and stale['stale'] and stale['phase']=='ready'
     assert stale['refreshError']
     await cache.close()
+
+
+async def test_listed_models_refreshes_model_list_info_after_provider_api_listing():
+    class DynamicProvider:
+        def __init__(self):
+            self.discovered = False
+            self.info_calls = 0
+
+        def get_model_list_info(self):
+            self.info_calls += 1
+            if not self.discovered:
+                return {
+                    'version': 1,
+                    'source': 'provider-api',
+                    'family_tracks': [
+                        {'id': 'claude-sonnet-*', 'resolved_model': 'claude-sonnet-5-6', 'source': 'static'},
+                    ],
+                    'request_reasoning_efforts': {'claude-sonnet-5-6': ['low', 'medium', 'high']},
+                }
+            return {
+                'version': 1,
+                'source': 'provider-api',
+                'family_tracks': [
+                    {'id': 'claude-sonnet-*', 'resolved_model': 'claude-sonnet-5-7', 'source': 'live'},
+                ],
+                'request_reasoning_efforts': {'claude-sonnet-5-7': ['low', 'medium', 'high', 'xhigh']},
+            }
+
+        async def list_models(self):
+            self.discovered = True
+            return [{'id': 'claude-sonnet-5-7'}]
+
+    provider = DynamicProvider()
+    result = await provider_probe.listed_models(provider)
+    assert provider.info_calls == 2
+    assert result['modelsProvenance'] == 'provider-api'
+    assert result['modelListInfo']['family_tracks'] == [
+        {'id': 'claude-sonnet-*', 'resolved_model': 'claude-sonnet-5-7', 'source': 'live'},
+    ]
+    assert result['modelListInfo']['request_reasoning_efforts'] == {
+        'claude-sonnet-5-7': ['low', 'medium', 'high', 'xhigh'],
+    }
+
+
+async def test_listed_models_refresh_falls_back_on_error_and_skips_non_api():
+    # A failing second metadata call never fails the probe and keeps initial metadata.
+    class FlakyRefreshProvider:
+        def __init__(self):
+            self.info_calls = 0
+
+        def get_model_list_info(self):
+            self.info_calls += 1
+            if self.info_calls == 1:
+                return {'version': 1, 'source': 'provider-api', 'family_tracks': [{'id': 'a-*', 'resolved_model': 'a-1', 'source': 'static'}]}
+            raise RuntimeError('second call unsupported')
+
+        async def list_models(self):
+            return [{'id': 'a-1'}]
+
+    flaky = FlakyRefreshProvider()
+    flaky_result = await provider_probe.listed_models(flaky)
+    assert flaky.info_calls == 2
+    assert flaky_result['modelsProvenance'] == 'provider-api'
+    assert flaky_result['modelListInfo']['family_tracks'] == [{'id': 'a-*', 'resolved_model': 'a-1', 'source': 'static'}]
+
+    # Non-API listings do not re-query metadata after listing.
+    class StaticProvider:
+        def __init__(self):
+            self.info_calls = 0
+
+        def get_model_list_info(self):
+            self.info_calls += 1
+            return {'version': 1, 'source': 'static'}
+
+        async def list_models(self):
+            return [{'id': 'static-model'}]
+
+    static = StaticProvider()
+    static_result = await provider_probe.listed_models(static)
+    assert static.info_calls == 1
+    assert static_result['modelsProvenance'] == 'static'
