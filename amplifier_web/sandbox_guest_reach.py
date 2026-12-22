@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-import base64
 import hashlib
 import json
 import math
@@ -699,122 +698,6 @@ class GuestReachAttachment:
         self.detach()
 
 
-_GUEST_QGA_TRANSFER_SCRIPT = f"""
-import base64, ctypes, errno, hashlib, json, os, platform, stat, sys
-from pathlib import PurePosixPath
-
-MAX_BYTES = {MAX_FILE_BYTES}
-RESOLVE = 0x01 | 0x02 | 0x04 | 0x08  # NO_XDEV | NO_MAGICLINKS | NO_SYMLINKS | BENEATH
-
-class OpenHow(ctypes.Structure):
-    _fields_ = [("flags", ctypes.c_uint64), ("mode", ctypes.c_uint64), ("resolve", ctypes.c_uint64)]
-
-def _openat2(parent_fd, rel, flags):
-    if platform.system() != "Linux" or platform.machine() not in ("aarch64", "arm64", "x86_64"):
-        raise RuntimeError("openat2 requires Linux arm64/x86_64")
-    libc = ctypes.CDLL(None, use_errno=True)
-    libc.syscall.restype = ctypes.c_long
-    how = OpenHow(flags=flags, mode=0, resolve=RESOLVE)
-    fd = libc.syscall(ctypes.c_long(437), ctypes.c_int(parent_fd), ctypes.c_char_p(os.fsencode(rel)), ctypes.byref(how), ctypes.sizeof(how))
-    if fd < 0:
-        err = ctypes.get_errno()
-        raise OSError(err, os.strerror(err))
-    return fd
-
-def _linkat_empty(fd, parent_fd, name):
-    libc = ctypes.CDLL(None, use_errno=True)
-    libc.linkat.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
-    libc.linkat.restype = ctypes.c_int
-    if libc.linkat(fd, b"", parent_fd, os.fsencode(name), 0x1000):
-        err = ctypes.get_errno()
-        raise OSError(err, os.strerror(err))
-
-def _split_workspace(path):
-    value = PurePosixPath(path)
-    if not value.is_absolute() or len(value.parts) < 3 or value.parts[1] != "workspace" or ".." in value.parts or "\\x00" in path or len(os.fsencode(path)) > 1024:
-        raise ValueError("path must be a normalized file beneath /workspace/")
-    return list(value.parts[2:-1]), value.parts[-1]
-
-def main():
-    line = sys.stdin.buffer.readline(8193)
-    if len(line) > 8192 or not line.endswith(b"\\n"):
-        raise ValueError("missing bounded header")
-    header = json.loads(line)
-    direction = header["direction"]
-    dir_parts, name = _split_workspace(header["path"])
-    content = sys.stdin.buffer.read(MAX_BYTES + 1)
-    if len(content) > MAX_BYTES:
-        raise ValueError("payload exceeds 4MiB")
-    root = os.open("/workspace", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    cur = root
-    fd = None
-    try:
-        if direction == "upload":
-            if header.get("bytes") != len(content) or header.get("sha256") != hashlib.sha256(content).hexdigest():
-                raise ValueError("upload size/sha256 mismatch")
-            for seg in dir_parts:
-                try:
-                    os.mkdir(seg, 0o755, dir_fd=cur)
-                except FileExistsError:
-                    pass
-                nxt = _openat2(cur, seg, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-                if cur != root:
-                    os.close(cur)
-                cur = nxt
-            anonymous = getattr(os, "O_TMPFILE", None)
-            if anonymous is None:
-                raise RuntimeError("O_TMPFILE unavailable")
-            fd = os.open(".", anonymous | os.O_RDWR | os.O_CLOEXEC, 0o644, dir_fd=cur)
-            view = memoryview(content)
-            while view:
-                written = os.write(fd, view)
-                if not written:
-                    raise OSError(errno.EIO, "short write")
-                view = view[written:]
-            os.fchmod(fd, 0o644)
-            os.fsync(fd)
-            _linkat_empty(fd, cur, name)
-            os.fsync(cur)
-            print(json.dumps({{"direction": "upload", "bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()}}))
-        elif direction == "export":
-            if content:
-                raise ValueError("export does not accept payload")
-            rel = "/".join(dir_parts + [name])
-            fd = _openat2(root, rel, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode):
-                raise ValueError("export target must be a regular file")
-            if info.st_size > MAX_BYTES:
-                raise ValueError("export target exceeds 4MiB")
-            chunks = []
-            total = 0
-            while True:
-                block = os.read(fd, min(32768, MAX_BYTES + 1 - total))
-                if not block:
-                    break
-                chunks.append(block)
-                total += len(block)
-                if total > MAX_BYTES:
-                    raise ValueError("export target grew beyond 4MiB")
-            data = b"".join(chunks)
-            print(json.dumps({{"direction": "export", "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(), "data": base64.b64encode(data).decode("ascii")}}))
-        else:
-            raise ValueError("unsupported direction")
-    finally:
-        if fd is not None:
-            os.close(fd)
-        if cur != root:
-            os.close(cur)
-        os.close(root)
-
-try:
-    main()
-except Exception as exc:
-    print(json.dumps({{"error": type(exc).__name__, "message": str(exc)}}), file=sys.stderr)
-    sys.exit(1)
-""".strip()
-
-
 def _read_bounded_host_source(source: Path | str | bytes | bytearray | None) -> bytes:
     if isinstance(source, (bytes, bytearray)):
         if len(source) > MAX_FILE_BYTES:
@@ -850,50 +733,13 @@ def _read_bounded_host_source(source: Path | str | bytes | bytearray | None) -> 
         os.close(fd)
 
 
-def _decode_qga_transfer_response(
-    result: Any,
-    *,
-    direction: str,
-    normalized_guest: str,
-    expected_bytes: int,
-    expected_sha: str,
-) -> dict[str, Any]:
-    exit_code = getattr(result, "exit_code", None)
-    stdout = getattr(result, "stdout", "")
-    stderr = getattr(result, "stderr", "")
-    if exit_code != 0:
-        detail = str(stderr or stdout).strip()[-512:]
-        raise ValueError(f"Guest QGA {direction} failed for {normalized_guest!r} (exit={exit_code}): {detail}")
-    try:
-        parsed = json.loads(stdout)
-    except (TypeError, ValueError, RecursionError) as exc:
-        raise ValueError(f"Guest QGA {direction} returned invalid JSON for {normalized_guest!r}.") from exc
-    if not isinstance(parsed, dict) or parsed.get("direction") != direction:
-        raise ValueError(f"Guest QGA {direction} returned an unexpected envelope for {normalized_guest!r}.")
-    reported_bytes = parsed.get("bytes")
-    reported_sha = parsed.get("sha256")
-    if type(reported_bytes) is not int or not (0 <= reported_bytes <= MAX_FILE_BYTES) or not isinstance(reported_sha, str):
-        raise ValueError(f"Guest QGA {direction} returned invalid size/checksum metadata for {normalized_guest!r}.")
-    if direction == "upload":
-        if reported_bytes != expected_bytes or reported_sha != expected_sha:
-            raise ValueError(f"Guest QGA upload checksum/size mismatch for {normalized_guest!r}.")
-        return {
-            "direction": "upload",
-            "guestPath": normalized_guest,
-            "bytes": expected_bytes,
-            "sha256": expected_sha,
-        }
-    encoded = parsed.get("data")
-    max_b64_len = ((MAX_FILE_BYTES + 2) // 3) * 4
-    if not isinstance(encoded, str) or len(encoded) > max_b64_len:
-        raise ValueError(f"Guest QGA export payload exceeded size bound for {normalized_guest!r}.")
-    try:
-        data = base64.b64decode(encoded, validate=True)
-    except (ValueError, TypeError) as exc:
-        raise ValueError(f"Guest QGA export returned invalid base64 for {normalized_guest!r}.") from exc
-    if len(data) > MAX_FILE_BYTES or len(data) != reported_bytes or hashlib.sha256(data).hexdigest() != reported_sha:
-        raise ValueError(f"Guest QGA export failed size/SHA-256 verification for {normalized_guest!r}.")
-    return {"data": data, "sha256": reported_sha}
+def _format_sandbox_transfer_error(exc: Exception, direction: str, normalized_guest: str) -> str:
+    details = getattr(exc, "details", None)
+    raw_stderr = details.get("stderr") if isinstance(details, Mapping) else None
+    detail = f": {raw_stderr.strip()[-512:]}" if isinstance(raw_stderr, str) and raw_stderr.strip() else ""
+    code = getattr(exc, "code", "guest-transfer-failed")
+    message = getattr(exc, "message", str(exc))
+    return f"Guest QGA {direction} failed for {normalized_guest!r} ({code}): {message}{detail}"
 
 
 def make_engine_qga_transfer_fn(
@@ -902,7 +748,7 @@ def make_engine_qga_transfer_fn(
     *,
     timeout: float = 60.0,
 ) -> Callable[[str, str, Path | str | bytes | bytearray | None], dict[str, Any]]:
-    """Build a bounded, openat2-anchored QGA upload/export transfer function over ``engine.execute``."""
+    """Build a bounded, openat2-anchored QGA upload/export transfer function over ``sandbox_computer.lib.guest_transfer_bytes``."""
     if not callable(getattr(engine, "execute", None)):
         raise ValueError("engine must expose a callable execute(instance_id, argv, timeout, input_data=...) method.")
     if not isinstance(instance_id, str) or not instance_id.strip():
@@ -913,28 +759,39 @@ def make_engine_qga_transfer_fn(
         if direction not in ("upload", "export"):
             raise ValueError(f"Unsupported transfer direction: {direction!r}")
         normalized_guest, _rel = validate_guest_export_path(guest_path)
-        content = _read_bounded_host_source(source) if direction == "upload" else b""
-        expected_sha = hashlib.sha256(content).hexdigest()
-        header = {
-            "direction": direction,
-            "path": normalized_guest,
-            "bytes": len(content),
-            "sha256": expected_sha,
-        }
-        payload = json.dumps(header, separators=(",", ":")).encode("utf-8") + b"\n" + content
-        result = engine.execute(
-            instance_id,
-            ["/usr/bin/python3", "-B", "-I", "-c", _GUEST_QGA_TRANSFER_SCRIPT],
-            validated_timeout,
-            input_data=payload,
-        )
-        return _decode_qga_transfer_response(
-            result,
-            direction=direction,
-            normalized_guest=normalized_guest,
-            expected_bytes=len(content),
-            expected_sha=expected_sha,
-        )
+        content = _read_bounded_host_source(source) if direction == "upload" else None
+        from sandbox_computer import lib as sandbox_lib
+        from sandbox_computer.schemas import SandboxComputerError
+
+        try:
+            transferred = sandbox_lib.guest_transfer_bytes(
+                engine,
+                instance_id,
+                direction,
+                normalized_guest,
+                content=content,
+                create_parents=(direction == "upload"),
+                mode=(0o644 if direction == "upload" else 0o600),
+                timeout=validated_timeout,
+            )
+        except SandboxComputerError as exc:
+            raise ValueError(_format_sandbox_transfer_error(exc, direction, normalized_guest)) from exc
+
+        if direction == "upload":
+            assert content is not None
+            expected_bytes, expected_sha = len(content), hashlib.sha256(content).hexdigest()
+            if type(transferred.get("bytes")) is not int or transferred.get("bytes") != expected_bytes or transferred.get("sha256") != expected_sha:
+                raise ValueError(f"Guest QGA upload failed size/SHA-256 verification for {normalized_guest!r}.")
+            return {"direction": "upload", "guestPath": normalized_guest, "bytes": expected_bytes, "sha256": expected_sha}
+        data, reported_sha = transferred.get("data"), transferred.get("sha256")
+        if (
+            not isinstance(data, (bytes, bytearray))
+            or len(data) > MAX_FILE_BYTES
+            or not isinstance(reported_sha, str)
+            or hashlib.sha256(data).hexdigest() != reported_sha
+        ):
+            raise ValueError(f"Guest QGA export failed size/SHA-256 verification for {normalized_guest!r}.")
+        return {"data": bytes(data), "sha256": reported_sha}
 
     return _transfer
 

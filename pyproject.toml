@@ -33,7 +33,7 @@ dependencies = [
     "certifi>=2025.1.31",
     # Included host capability: installers ship this library and its closure.
     # Sandbox instances keep their resource identity across app/tool updates.
-    "sandbox-computer @ git+https://github.com/bkrabach/amplifier-smart-tool-sandbox@f82f41368c44a795fadcf933f2763072cdfac358",
+    "sandbox-computer @ git+https://github.com/bkrabach/amplifier-smart-tool-sandbox@51b6738f0d3b3a1931bd6343fdda7df3cc29605d",
     "amplifier-bundle-context-intelligence[client] @ git+https://github.com/microsoft/amplifier-bundle-context-intelligence@main",
 ]
 

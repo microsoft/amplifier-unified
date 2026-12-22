@@ -1166,6 +1166,8 @@ def test_attach_sandbox_guest_reach_starts_bridge_and_wires_default_qga_transfer
         header_line, body = input_data.split(b"\n", 1)
         header = json.loads(header_line.decode("utf-8"))
         if header["direction"] == "upload":
+            assert header.get("create_parents") is True
+            assert header.get("mode") == 0o644
             guest_files[header["path"]] = body
             return SimpleNamespace(
                 exit_code=0,
@@ -1173,6 +1175,13 @@ def test_attach_sandbox_guest_reach_starts_bridge_and_wires_default_qga_transfer
                     "direction": "upload",
                     "bytes": len(body),
                     "sha256": hashlib.sha256(body).hexdigest(),
+                    "scope": {
+                        "root_device": 1,
+                        "root_inode": 2,
+                        "parent_device": 1,
+                        "parent_inode": 3,
+                        "resolution": "openat2",
+                    },
                 }),
                 stderr="",
             )
@@ -1186,6 +1195,15 @@ def test_attach_sandbox_guest_reach_starts_bridge_and_wires_default_qga_transfer
                 "bytes": len(exported),
                 "sha256": hashlib.sha256(exported).hexdigest(),
                 "data": _b64.b64encode(exported).decode("ascii"),
+                "scope": {
+                    "root_device": 1,
+                    "root_inode": 2,
+                    "parent_device": 1,
+                    "parent_inode": 3,
+                    "file_device": 1,
+                    "file_inode": 4,
+                    "resolution": "openat2",
+                },
             }),
             stderr="",
         )
@@ -1252,6 +1270,7 @@ def test_attach_sandbox_guest_reach_starts_bridge_and_wires_default_qga_transfer
 def test_make_engine_qga_transfer_fn_rejects_bad_inputs_and_corrupted_responses(tmp_path):
     good = tmp_path / "good.txt"
     good.write_bytes(b"payload")
+    good_sha = hashlib.sha256(b"payload").hexdigest()
     link = tmp_path / "link.txt"
     link.symlink_to(good)
 
@@ -1276,13 +1295,84 @@ def test_make_engine_qga_transfer_fn_rejects_bad_inputs_and_corrupted_responses(
                 "bytes": 7,
                 "sha256": "0" * 64,
                 "data": "cGF5bG9hZA==",
+                "scope": {
+                    "root_device": 1,
+                    "root_inode": 2,
+                    "parent_device": 1,
+                    "parent_inode": 3,
+                    "file_device": 1,
+                    "file_inode": 4,
+                    "resolution": "openat2",
+                },
             }),
             stderr="",
         )
     )
     fn_corrupt = sgr.make_engine_qga_transfer_fn(corrupt_sha_engine, "vm-1")
-    with pytest.raises(ValueError, match="SHA-256 verification"):
+    with pytest.raises(ValueError, match="malformed-transfer-response|checksum"):
         fn_corrupt("export", "/workspace/a.txt", None)
+
+    # Delegates to sandbox_computer.lib.guest_transfer_bytes with create_parents=True/mode=0o644 on upload
+    # and create_parents=False/mode=0o600 on export, preserving exact return shapes.
+    seen_headers: list[dict[str, object]] = []
+
+    def _ok_execute(_identity, argv, _timeout, *, input_data=b""):
+        assert argv[:4] == ["/usr/bin/python3", "-B", "-I", "-c"]
+        raw_header, body = input_data.split(b"\n", 1)
+        header = json.loads(raw_header)
+        seen_headers.append(header)
+        if header["direction"] == "upload":
+            assert body == b"payload"
+            return SimpleNamespace(
+                exit_code=0,
+                stdout=json.dumps({
+                    "direction": "upload",
+                    "bytes": len(body),
+                    "sha256": good_sha,
+                    "scope": {
+                        "root_device": 1,
+                        "root_inode": 2,
+                        "parent_device": 1,
+                        "parent_inode": 3,
+                        "resolution": "openat2",
+                    },
+                }),
+                stderr="",
+            )
+        return SimpleNamespace(
+            exit_code=0,
+            stdout=json.dumps({
+                "direction": "export",
+                "bytes": 7,
+                "sha256": good_sha,
+                "data": "cGF5bG9hZA==",
+                "scope": {
+                    "root_device": 1,
+                    "root_inode": 2,
+                    "parent_device": 1,
+                    "parent_inode": 3,
+                    "file_device": 1,
+                    "file_inode": 4,
+                    "resolution": "openat2",
+                },
+            }),
+            stderr="",
+        )
+
+    fn_ok = sgr.make_engine_qga_transfer_fn(SimpleNamespace(execute=_ok_execute), "vm-1", timeout=12.5)
+    up = fn_ok("upload", "/workspace/stage-1/good.txt", good)
+    assert up == {
+        "direction": "upload",
+        "guestPath": "/workspace/stage-1/good.txt",
+        "bytes": 7,
+        "sha256": good_sha,
+    }
+    ex = fn_ok("export", "/workspace/stage-1/good.txt", None)
+    assert ex == {"data": b"payload", "sha256": good_sha}
+    assert seen_headers[0]["create_parents"] is True
+    assert seen_headers[0]["mode"] == 0o644
+    assert "create_parents" not in seen_headers[1]
+    assert "mode" not in seen_headers[1]
 
 
 # ---------------------------------------------------------------------------
