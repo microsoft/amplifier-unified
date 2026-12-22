@@ -677,23 +677,32 @@ def detached_references(source):
 
 
 class ReferenceEdges:
-    """Bounded derived edges for validated immutable files, never body values.
+    """Bounded derived edges for validated immutable resources, never body values.
 
-    An entry is usable only for the same exact Detached index and unchanged
-    device/inode/size/mtime/ctime. Changed, missing, or non-regular files must be
-    revalidated or refuse collection; a cached graph is never deletion authority.
-    Inline resources are deliberately not cached: their index is their payload.
+    File-backed entries in ``entries`` are usable only for the exact Detached
+    index and unchanged device/inode/size/mtime/ctime. Changed, missing, or
+    non-regular files must be revalidated or refuse collection; a cached graph
+    is never deletion authority.
 
-    When ``cache_path`` is provided, validated edges are persisted in a separate
-    rebuildable SQLite file so cold server restarts avoid re-reading gigabytes
-    of immutable artifacts just to rebuild the reference graph.
+    Validated inline rows are cached separately in ``inline_entries`` keyed by
+    ``(identity, byte_length, sha256_digest)`` (only when the SHA-256 of the
+    inline payload matches ``identity``), so inline payload text is never
+    retained in RAM or written to disk. Both ``entries`` and ``inline_entries``
+    are independently bounded by ``max_entries`` and ``max_edges``.
+
+    When ``cache_path`` is provided, validated file-backed edges are persisted
+    in a separate rebuildable SQLite file so cold server restarts avoid
+    re-reading gigabytes of immutable artifacts just to rebuild the reference
+    graph.
     """
     _CACHE_SCHEMA_VERSION = 1
 
     def __init__(self, *, max_entries=65_536, max_edges=262_144, cache_path=None):
         self.entries = OrderedDict()
+        self.inline_entries = OrderedDict()
         self.max_entries, self.max_edges = max_entries, max_edges
         self.edge_count = 0
+        self.inline_edge_count = 0
         self.hits = self.misses = self.bytes_read = 0
         self._cache_path = Path(cache_path) if cache_path is not None else None
         self._cache_db = None
@@ -818,7 +827,12 @@ class ReferenceEdges:
 
     def drop_ids(self, identities):
         ids = [identity for identity in identities if isinstance(identity, str)]
-        if not ids or self._cache_path is None:
+        if not ids:
+            return
+        id_set = set(ids)
+        for key in [k for k in self.inline_entries if k[0] in id_set]:
+            self._drop_inline(key)
+        if self._cache_path is None:
             return
         with self._cache_lock:
             if self._cache_db is None and not self._cache_path.exists():
@@ -862,6 +876,19 @@ class ReferenceEdges:
             self.entries[source] = (signature, edges)
             self.edge_count += len(edges)
 
+    def _drop_inline(self, key):
+        prior = self.inline_entries.pop(key, None)
+        if prior is not None:
+            self.inline_edge_count -= len(prior)
+
+    def _remember_inline(self, key, edges):
+        if self.max_entries > 0 and len(edges) <= self.max_edges:
+            while self.inline_entries and (len(self.inline_entries) >= self.max_entries
+                                           or self.inline_edge_count + len(edges) > self.max_edges):
+                self._drop_inline(next(iter(self.inline_entries)))
+            self.inline_entries[key] = edges
+            self.inline_edge_count += len(edges)
+
     def read(self, source):
         blob = _blob_index(source)
         try:
@@ -869,17 +896,33 @@ class ReferenceEdges:
         except (OSError, ValueError):
             self._drop(source)
             raise
-        prior = self.entries.get(source) if blob else None
-        if prior is not None and prior[0] == signature:
-            self.entries.move_to_end(source)
-            self.hits += 1
-            return prior[1]
+        inline_key = None
+        encoded = None
         if blob:
+            prior = self.entries.get(source)
+            if prior is not None and prior[0] == signature:
+                self.entries.move_to_end(source)
+                self.hits += 1
+                return prior[1]
             cached = self._read_disk(source, signature)
             if cached is not None:
                 self.hits += 1
                 self._remember(source, signature, cached)
                 return cached
+        else:
+            # Inline rows are keyed by (identity, byte_length, sha256_digest)
+            # in a separate bounded LRU so payload text is never retained in RAM.
+            # Gate on digest.hex() == source.identity so corrupted rows and
+            # oversized whitespace-padded $blob pointers never use inline cache.
+            encoded = source.indexed.encode('utf-8')
+            digest = hashlib.sha256(encoded).digest()
+            if digest.hex() == source.identity:
+                inline_key = (source.identity, len(encoded), digest)
+                prior_inline = self.inline_entries.get(inline_key)
+                if prior_inline is not None:
+                    self.inline_entries.move_to_end(inline_key)
+                    self.hits += 1
+                    return prior_inline
         self._drop(source)
         self.misses += 1
         edges = tuple(set(detached_references(source)))
@@ -889,10 +932,12 @@ class ReferenceEdges:
         # reject here too so an arbitrary string cannot expand metadata storage.
         if any(not re.fullmatch('[a-f0-9]{64}', edge) for edge in edges):
             raise ValueError('Invalid retained resource reference.')
-        self.bytes_read += signature[2] if blob else len(source.indexed.encode())
+        self.bytes_read += signature[2] if blob else len(encoded)
         if blob:
             self._remember(source, signature, edges)
             self._stage_disk(source, signature, edges)
+        elif inline_key is not None:
+            self._remember_inline(inline_key, edges)
         return edges
 
 
