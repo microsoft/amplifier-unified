@@ -237,8 +237,9 @@ def test_empty_session_cache_detects_same_slug_symlink_ambiguity(tmp_path, monke
         index.close()
 
 
+@pytest.mark.parametrize("corrupt_file", ["context-intelligence/metadata.json", "naming.json"])
 def test_corrupt_ci_stubs_above_issue_compaction_limit_never_enter_negative_cache(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, corrupt_file
 ):
     home = tmp_path / "home"
     ws = tmp_path / "workspace"
@@ -251,7 +252,12 @@ def test_corrupt_ci_stubs_above_issue_compaction_limit_never_enter_negative_cach
     for i in range(70):
         d = sessions_dir / f"corrupt-{i:03d}"
         (d / "context-intelligence").mkdir(parents=True)
-        (d / "context-intelligence" / "metadata.json").write_text("{broken", encoding="utf-8")
+        write_json(
+            d / "context-intelligence" / "metadata.json",
+            {"format": "context-intelligence", "working_dir": str(ws), "session_id": d.name},
+        )
+        target = d.joinpath(*corrupt_file.split("/"))
+        target.write_text("{broken", encoding="utf-8")
         corrupt_dirs.append(d)
 
     index = NativeHistory(
@@ -274,15 +280,201 @@ def test_corrupt_ci_stubs_above_issue_compaction_limit_never_enter_negative_cach
 
         # Repair the first 64 corrupt stubs; the remaining 6 must still be detected and reported.
         for d in corrupt_dirs[:64]:
-            write_json(
-                d / "context-intelligence" / "metadata.json",
-                {"format": "context-intelligence", "working_dir": str(ws), "session_id": d.name},
-            )
+            target = d.joinpath(*corrupt_file.split("/"))
+            if corrupt_file == "naming.json":
+                write_json(target, {"name": "clean"})
+            else:
+                write_json(
+                    target,
+                    {"format": "context-intelligence", "working_dir": str(ws), "session_id": d.name},
+                )
         index._reconcile_at = 0
         token, delta = _drain_recovery(index, known_workspaces=[str(ws)], token=token)
         remaining = [i for i in delta["issues"] if i.get("kind") == "unreadable"]
         assert len(remaining) == 6
         assert len(index._empty_session_stamps) == 64
+    finally:
+        index.close()
+
+
+def test_excluded_project_cross_slice_symlink_retarget_never_caches_stale_exclusion(
+    tmp_path, monkeypatch
+):
+    home = tmp_path / "home"
+    app_data = tmp_path / "app-data"
+    chat_uuid = "1123b712-cc41-4a93-9fab-d0cac038d4ef"
+    scratch_foo = app_data / "sessions" / chat_uuid / "scratch" / "foo"
+    scratch_foo.mkdir(parents=True)
+    sibling_foo = app_data / "sessions" / chat_uuid / "scratch-foo"
+    sibling_foo.mkdir(parents=True)
+    shared_slug = project_slug(scratch_foo)
+
+    alias = tmp_path / "ws-alias"
+    alias.symlink_to(scratch_foo)
+    for i in range(6):
+        sdir = home / "projects" / shared_slug / "sessions" / f"s-{i:02d}"
+        sdir.mkdir(parents=True)
+        write_json(sdir / "metadata.json", {"working_dir": str(alias), "bundle": "work", "turn_count": 1})
+        (sdir / "transcript.jsonl").write_text(json.dumps({"role": "user", "content": "hi"}) + "\n", encoding="utf-8")
+
+    index = NativeHistory(
+        home,
+        watch=True,
+        cache_path=tmp_path / "catalog.sqlite3",
+        directory=True,
+        app_data_dir=app_data,
+    )
+    monkeypatch.setattr(index, "_invalidations", lambda: (True, set()))
+    try:
+        # Force the cold scan to suspend across slices so _working_dirs resets mid-scan.
+        index._recovery_budget = 3
+        token = None
+        retargeted = False
+        for _ in range(100):
+            token, delta = index.scan_changes(since=token)
+            if not retargeted and shared_slug in index._project_paths:
+                alias.unlink()
+                alias.symlink_to(sibling_foo)
+                retargeted = True
+            if delta["reconciliation"]["phase"] == "complete":
+                break
+        assert retargeted
+        # Cross-slice exclusion MUST NOT be cached against the newly retargeted alias.
+        assert shared_slug not in index._excluded_project_stamps
+
+        # Next pass discovers all 6 sessions under the legitimate `scratch-foo` workspace.
+        index._recovery_budget = 1024
+        index._reconcile_at = 0
+        token, delta = _drain_recovery(index, token=token)
+        assert shared_slug in index._projects
+        assert index._projects[shared_slug]["workspace"]["path"] == str(sibling_foo.resolve())
+        assert delta["sessionCount"] == 6
+    finally:
+        index.close()
+
+
+def test_excluded_project_cache_hit_clears_stale_unreadable_issue(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    app_data = tmp_path / "app-data"
+    chat_uuid = "1123b712-cc41-4a93-9fab-d0cac038d4ef"
+    scratch_ws = app_data / "sessions" / chat_uuid / "scratch" / "sticky"
+    scratch_ws.mkdir(parents=True)
+    session(home, scratch_ws, "s1", {"working_dir": str(scratch_ws), "bundle": "work"})
+    scratch_slug = project_slug(scratch_ws)
+
+    index = NativeHistory(
+        home,
+        watch=True,
+        cache_path=tmp_path / "catalog.sqlite3",
+        directory=True,
+        app_data_dir=app_data,
+    )
+    monkeypatch.setattr(index, "_invalidations", lambda: (True, set()))
+    try:
+        # Pass 1 populates _excluded_project_stamps cleanly.
+        token, delta = _drain_recovery(index)
+        assert scratch_slug in index._excluded_project_stamps
+        assert not delta["issues"]
+
+        # Pass 2 simulates a transient unreadable project (_safe_project returns False).
+        orig_safe = index._safe_project
+        monkeypatch.setattr(
+            index, "_safe_project", lambda p: False if p.name == scratch_slug else orig_safe(p)
+        )
+        index._reconcile_at = 0
+        token, delta = _drain_recovery(index, token=token)
+        assert any(i.get("kind") == "unreadable" and i.get("nativeProject") == scratch_slug for i in delta["issues"])
+
+        # Pass 3 restores accessibility: excluded cache hit MUST clear the stale unreadable issue.
+        monkeypatch.setattr(index, "_safe_project", orig_safe)
+        index._reconcile_at = 0
+        token, delta = _drain_recovery(index, token=token)
+        assert not any(i.get("nativeProject") == scratch_slug for i in delta["issues"])
+    finally:
+        index.close()
+
+
+def test_empty_session_invalid_tilde_user_does_not_abort_reconciliation(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    slug = project_slug(ws)
+    session(home, ws, "real-1", {"working_dir": str(ws), "bundle": "work"})
+
+    stub_dir = home / "projects" / slug / "sessions" / "ci-bad-tilde"
+    (stub_dir / "context-intelligence").mkdir(parents=True)
+    write_json(
+        stub_dir / "context-intelligence" / "metadata.json",
+        {
+            "format": "context-intelligence",
+            "working_dir": str(ws),
+            "cwd": "~no_such_user_stage8_regression/dir",
+            "session_id": "ci-bad-tilde",
+        },
+    )
+
+    index = NativeHistory(
+        home,
+        watch=True,
+        cache_path=tmp_path / "catalog.sqlite3",
+        directory=True,
+    )
+    monkeypatch.setattr(index, "_invalidations", lambda: (True, set()))
+    try:
+        token, delta = _drain_recovery(index, known_workspaces=[str(ws)])
+        assert delta["reconciliation"]["phase"] == "complete"
+        index._reconcile_at = 0
+        token, delta = _drain_recovery(index, known_workspaces=[str(ws)], token=token)
+        assert delta["reconciliation"]["phase"] == "complete"
+        assert delta["sessionCount"] == 1
+        assert (slug, "ci-bad-tilde") not in index._empty_session_stamps
+    finally:
+        index.close()
+
+
+def test_deleted_stub_metadata_with_cached_alias_retarget_detects_ambiguity(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    ws1 = tmp_path / "a-b" / "c"
+    ws2 = tmp_path / "a" / "b-c"
+    ws1.mkdir(parents=True)
+    ws2.mkdir(parents=True)
+    slug = project_slug(ws1)
+
+    alias = tmp_path / "deleted-stub-alias"
+    alias.symlink_to(ws1)
+
+    session(home, ws1, "real-1", {"working_dir": str(ws1), "bundle": "work"})
+    stub_dir = home / "projects" / slug / "sessions" / "ci-deleted-stub"
+    (stub_dir / "context-intelligence").mkdir(parents=True)
+    meta_file = stub_dir / "context-intelligence" / "metadata.json"
+    write_json(
+        meta_file,
+        {"format": "context-intelligence", "working_dir": str(alias), "session_id": "ci-deleted-stub"},
+    )
+
+    index = NativeHistory(
+        home,
+        watch=True,
+        cache_path=tmp_path / "catalog.sqlite3",
+        directory=True,
+    )
+    monkeypatch.setattr(index, "_invalidations", lambda: (True, set()))
+    try:
+        token, _ = _drain_recovery(index)
+        index._reconcile_at = 0
+        token, _ = _drain_recovery(index, token=token)
+        assert index._projects[slug]["workspace"]["path"] == str(ws1.resolve())
+
+        # Delete the stub's metadata file (leaving an empty dir whose metadata is still
+        # retained in _files/native_files), then retarget the alias to same-slug ws2.
+        meta_file.unlink()
+        alias.unlink()
+        alias.symlink_to(ws2)
+
+        index._reconcile_at = 0
+        token, delta = _drain_recovery(index, token=token)
+        assert index._projects[slug]["workspace"]["path"] is None
+        assert {"kind": "unresolved-workspace", "nativeProject": slug} in delta["issues"]
     finally:
         index.close()
 

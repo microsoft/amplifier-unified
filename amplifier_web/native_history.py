@@ -551,23 +551,40 @@ class NativeHistory:
                 return False
         return True
 
+    def _has_cached_session_signal(self, directory):
+        for rel in ('metadata.json', 'context-intelligence/metadata.json'):
+            entry = self._cached_file(directory.joinpath(*rel.split('/')))
+            if entry is None:
+                continue
+            if entry[2]:
+                return True
+            meta = entry[1]
+            if any(key in meta for key in ('working_dir', 'cwd', 'project_dir', 'workspace', 'turn_count')):
+                return True
+        return False
+
     def _session_resolved_candidates(self, directory, signatures):
         raw_paths = set()
         for rel, present in (
             ('metadata.json', bool(signatures.get('metadata.json') or signatures.get('metadata.json.backup'))),
             ('context-intelligence/metadata.json', bool(signatures.get('context-intelligence/metadata.json'))),
         ):
-            if not present:
-                continue
             cached_entry = self._cached_file(directory.joinpath(*rel.split('/')))
-            if cached_entry is None or cached_entry[2]:
+            if cached_entry is None:
+                if present:
+                    return None
+                continue
+            if cached_entry[2]:
                 return None
             meta = cached_entry[1]
             for key in ('working_dir', 'cwd', 'project_dir', 'workspace'):
                 value = _text(meta.get(key))
                 if not value:
                     continue
-                candidate = Path(value).expanduser()
+                try:
+                    candidate = Path(value).expanduser()
+                except (OSError, ValueError, RuntimeError):
+                    return None
                 if candidate.is_absolute():
                     raw_paths.add(str(candidate))
         resolved = []
@@ -1019,6 +1036,9 @@ class NativeHistory:
             if (excluded_entry is not None and excluded_entry[0] == stamp
                     and self._resolved_paths_match(excluded_entry[1])):
                 self._excluded_project_stamps.move_to_end(project.name)
+                prior_inputs = self._project_inputs.pop(project.name, None)
+                if prior_inputs is not None and prior_inputs[1]:
+                    self._recovery_issues_changed = True
                 return
         unchanged = bool(stamp is not None and cached and cached[0] == stamp)
         if (not self.directory and not unchanged and before is not None and stamp is not None and cached
@@ -1045,22 +1065,24 @@ class NativeHistory:
             self._project_inputs[project.name] = (stamp, cached[1])
             return
         issues = []
+        scan_working_dirs = self._working_dirs
         result = yield from self._scan_project_steps(project, known, issues, bounded=True)
         if result is not None and self._is_excluded_project(project.name, result['workspace'].get('path')):
             candidate_paths = sorted(self._project_paths.get(project.name, ()))
             self._set_recovered_project(project.name, None)
             self._project_inputs.pop(project.name, None)
             self._project_paths.pop(project.name, None)
+            # Only cache exclusion when the scan finished within the same slice
+            # (same _working_dirs memo) so every recorded raw->resolved pair is
+            # the exact resolution the scan itself used.
             if (before is None and stamp is not None
+                    and self._working_dirs is scan_working_dirs
+                    and all(p in scan_working_dirs for p in candidate_paths)
                     and all(issue.get('kind') == 'unresolved-workspace' for issue in issues)):
-                try:
-                    resolved_paths = tuple(
-                        (p, self._resolve_candidate_path(p)) for p in candidate_paths
-                    )
-                except (OSError, ValueError, RuntimeError):
-                    self._excluded_project_stamps.pop(project.name, None)
-                else:
-                    self._remember_excluded_project(project.name, (stamp, resolved_paths))
+                resolved_paths = tuple((p, scan_working_dirs[p]) for p in candidate_paths)
+                self._remember_excluded_project(project.name, (stamp, resolved_paths))
+            else:
+                self._excluded_project_stamps.pop(project.name, None)
             return
         self._excluded_project_stamps.pop(project.name, None)
         # Another invalidation owns newer published rows when its work completed
@@ -1354,11 +1376,12 @@ class NativeHistory:
                 self._empty_session_stamps.pop(empty_key, None)
             if signatures is None or self._cached_source_matches(facts, signatures):
                 continue
-            # A session directory with no cached row and none of the canonical
-            # metadata, naming, or transcript files (e.g. CI lock/probe dirs)
-            # cannot produce a row or issue; skip without invoking _scan_project.
+            # A session directory with no cached row, no canonical files on disk,
+            # and no retained cached metadata from a deleted file cannot produce
+            # a row, issue, or workspace candidate; skip without _scan_project.
             if facts is None and not any(signatures.values()):
-                continue
+                if not self._has_cached_session_signal(project / 'sessions' / identity):
+                    continue
             current_project = self._projects.get(project.name)
             workspace_path = (current_project['workspace'].get('path')
                               if current_project is not None else None)
@@ -1388,27 +1411,28 @@ class NativeHistory:
             if result is None:
                 self._empty_session_stamps.pop(empty_key, None)
                 return False  # Workspace ambiguity requires cold resolution.
-            sessions = result['sessions']
-            produced = (
-                (identity in sessions.changed or identity in sessions.removed)
-                if isinstance(sessions, CatalogPatchRows)
-                else any(row['nativeIdentity'] == identity for row in sessions)
-            )
-            if (sig_stamp is not None and not produced and not found_issues
+            if (sig_stamp is not None and not found_issues
                     and prior_workspace is not None
                     and prior_workspace.get('path') == workspace_path
                     and result['workspace'] == prior_workspace):
-                try:
-                    session_dir = project / 'sessions' / identity
-                    resolved_candidates = self._session_resolved_candidates(session_dir, signatures)
-                    if (resolved_candidates is not None
-                            and self._session_signatures(session_dir) == signatures):
-                        self._remember_empty_session(empty_key, (sig_stamp, resolved_candidates))
-                    else:
+                sessions = result['sessions']
+                produced = (
+                    (identity in sessions.changed or identity in sessions.removed)
+                    if isinstance(sessions, CatalogPatchRows)
+                    else any(row['nativeIdentity'] == identity for row in sessions)
+                )
+                if not produced:
+                    try:
+                        session_dir = project / 'sessions' / identity
+                        resolved_candidates = self._session_resolved_candidates(session_dir, signatures)
+                        if (resolved_candidates is not None
+                                and self._session_signatures(session_dir) == signatures):
+                            self._remember_empty_session(empty_key, (sig_stamp, resolved_candidates))
+                        else:
+                            self._empty_session_stamps.pop(empty_key, None)
+                    except (OSError, ValueError):
                         self._empty_session_stamps.pop(empty_key, None)
-                except (OSError, ValueError):
-                    self._empty_session_stamps.pop(empty_key, None)
-                continue
+                    continue
             self._empty_session_stamps.pop(empty_key, None)
             self._set_recovered_project(project.name, result)
         return True
