@@ -919,12 +919,8 @@ async def test_review_regressions_canvas_close_restart_streaming_traversal_error
             origin='ui',
         )
         assert restarted.setup_proxy.get_live_by_id('req-reg-3') is not None
-        # Stub managed_deletion.dispatch (pre-existing Windows os.DirEntry.st_dev==0 issue on main)
-        # while exercising the real service.py session.delete -> setup_proxy.end_for_session wiring.
-        async def _stub_delete(*_a, **_kw):
-            return {'accepted': True, 'result': {'deleted': True}}
-        monkeypatch.setattr('amplifier_web.managed_deletion.dispatch', _stub_delete)
-        await restarted.dispatch('session.delete', {'id': sid}, origin='ui')
+        deleted = await restarted.dispatch('session.delete', {'id': sid}, origin='ui')
+        assert deleted['result']['deleted'] is True
         assert restarted.setup_proxy.get_live_by_id('req-reg-3') is None
     finally:
         await restarted.close()

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import copy
-import sys
 from pathlib import Path
 
 import pytest
@@ -214,11 +213,8 @@ def test_cold_workers_malformed_entries_safe_in_browser_projection(tmp_path: Pat
 
 
 async def test_shared_attachment_in_dormant_sqlite_worker_survives_other_chat_deletion(
-    tmp_path: Path, sqlite_workers_enabled, monkeypatch,
+    tmp_path: Path, sqlite_workers_enabled,
 ):
-    if sys.platform == "win32":
-        # Pre-existing _check_no_mounts compares DirEntry.stat().st_dev (0 on Windows).
-        monkeypatch.setattr(managed_deletion, "_check_no_mounts", lambda *a, **kw: None)
     state_dir = tmp_path / "state"
     att_id = "a" * 32
     app = AppService(state_dir, workspace=tmp_path, runtime=Runtime())

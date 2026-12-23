@@ -1026,6 +1026,95 @@ def test_check_no_mounts_refuses_cross_device_and_bind_mounts_while_allowing_sym
         managed_deletion._check_no_mounts(root, root_dev=root.stat().st_dev + 1)
 
 
+def test_check_no_mounts_handles_windows_zero_direntry_st_dev_and_mountpoints(tmp_path, monkeypatch):
+    """Windows DirEntry.stat(follow_symlinks=False) returns st_dev == 0 from WIN32_FIND_DATA."""
+    import contextlib
+    import os
+    import types
+
+    root = tmp_path / 'managed'
+    nested = root / 'sub' / 'deep'
+    nested.mkdir(parents=True)
+    (nested / 'file.txt').write_text('ok', encoding='utf-8')
+    junction_dir = root / 'junc'
+    (junction_dir / 'inside-junction').mkdir(parents=True)
+
+    real_scandir, real_lstat, real_ismount = os.scandir, os.lstat, os.path.ismount
+    junction_paths: set[str] = set()
+    mount_paths: set[str] = set()
+    cross_dev_paths: set[str] = set()
+
+    class _WindowsDirEntry:
+        def __init__(self, wrapped):
+            self._wrapped, self.path, self.name = wrapped, wrapped.path, wrapped.name
+
+        def is_symlink(self):
+            return self._wrapped.is_symlink()
+
+        def is_dir(self, *, follow_symlinks=True):
+            return self._wrapped.is_dir(follow_symlinks=follow_symlinks)
+
+        def is_junction(self):
+            return self.path in junction_paths
+
+        def stat(self, *, follow_symlinks=True):
+            st = self._wrapped.stat(follow_symlinks=follow_symlinks)
+            return types.SimpleNamespace(st_mode=st.st_mode, st_dev=0, st_ino=0, st_size=st.st_size, st_mtime_ns=st.st_mtime_ns)
+
+    @contextlib.contextmanager
+    def _windows_scandir(path):
+        with real_scandir(path) as it:
+            yield [_WindowsDirEntry(entry) for entry in it]
+
+    def _fake_lstat(path):
+        st = real_lstat(path)
+        if str(path) in cross_dev_paths:
+            return types.SimpleNamespace(st_mode=st.st_mode, st_dev=st.st_dev + 99, st_ino=st.st_ino, st_size=st.st_size, st_mtime_ns=st.st_mtime_ns)
+        return st
+
+    monkeypatch.setattr(managed_deletion, '_mountpoints', lambda: ())
+    monkeypatch.setattr(managed_deletion.os, 'scandir', _windows_scandir)
+    monkeypatch.setattr(managed_deletion.os, 'lstat', _fake_lstat)
+    monkeypatch.setattr(managed_deletion.os.path, 'ismount', lambda p: str(p) in mount_paths or real_ismount(p))
+
+    # Ordinary nested subdirectories pass even though DirEntry.stat().st_dev == 0.
+    managed_deletion._check_no_mounts(root)
+
+    # Junction is not descended into (so a cross-device entry inside it is never traversed).
+    junction_paths.add(str(junction_dir))
+    cross_dev_paths.add(str(junction_dir / 'inside-junction'))
+    managed_deletion._check_no_mounts(root)
+    cross_dev_paths.clear()
+    junction_paths.clear()
+
+    # Volume mountpoint (same lstat st_dev, os.path.ismount == True) and cross-device lstat are refused.
+    mount_paths.add(str(root / 'sub'))
+    with pytest.raises(ValueError, match='mounted filesystem'):
+        managed_deletion._check_no_mounts(root)
+    mount_paths.clear()
+
+    cross_dev_paths.add(str(nested))
+    with pytest.raises(ValueError, match='mounted filesystem'):
+        managed_deletion._check_no_mounts(root)
+    cross_dev_paths.clear()
+
+    # _file_stamp also uses os.lstat() so st_ino changes are detected even when DirEntry st_ino == 0.
+    stamp_before = managed_deletion._file_stamp(root, root.lstat())
+    target_file = nested / 'file.txt'
+    monkeypatch.setattr(
+        managed_deletion.os,
+        'lstat',
+        lambda p: types.SimpleNamespace(
+            st_mode=real_lstat(p).st_mode,
+            st_dev=real_lstat(p).st_dev,
+            st_ino=real_lstat(p).st_ino + (777 if str(p) == str(target_file) else 0),
+            st_size=real_lstat(p).st_size,
+            st_mtime_ns=real_lstat(p).st_mtime_ns,
+        ),
+    )
+    assert managed_deletion._file_stamp(root, root.lstat()) != stamp_before
+
+
 async def test_mid_deletion_selected_chat_does_not_break_unrelated_worker_events(tmp_path, monkeypatch, caplog):
     import logging
     import sys

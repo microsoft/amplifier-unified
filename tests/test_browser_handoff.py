@@ -261,20 +261,23 @@ async def test_auto_resolution_link_eligibility_fences_receipts_and_restart_unkn
         )
         assert st_after['result']['state'] == 'unknown'
 
-        # session.delete terminates pending handoff
-        await restarted.dispatch(
+        # session.delete terminates an active handoff (after owner clicks Continue)
+        req_del = await restarted.dispatch(
             'computers.handoff.request',
             {'sessionId': sid, 'url': 'https://slack.com/signin', 'purpose': 'Delete test', 'mode': 'link', 'requestId': 'bh-del-1'},
             origin='agent',
             caller_session_id=sid,
         )
+        card_del = _card_for(restarted, sid, req_del['approvalId'])
+        await restarted.dispatch(
+            'computers.handoff.continue',
+            {'sessionId': sid, 'requestId': 'bh-del-1', 'expectedRequestHash': card_del['requestHash']},
+            origin='ui',
+        )
         assert restarted.browser_handoff.active_for_session(sid) is not None
 
-        async def _stub_del(*_a, **_kw):
-            return {'accepted': True, 'result': {'deleted': True}}
-
-        monkeypatch.setattr('amplifier_web.managed_deletion.dispatch', _stub_del)
-        await restarted.dispatch('session.delete', {'id': sid}, origin='ui')
+        deleted = await restarted.dispatch('session.delete', {'id': sid}, origin='ui')
+        assert deleted['result']['deleted'] is True
         assert restarted.browser_handoff.active_for_session(sid) is None
     finally:
         await restarted.close()
