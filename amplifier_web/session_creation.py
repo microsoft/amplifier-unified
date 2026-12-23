@@ -580,7 +580,13 @@ def apply(service, target, config):
         # replace module-level overrides at mount time. Union inherited global/workspace
         # deny lists (and applicable module-level denials for named instances) so copying
         # per-chat denials can never shadow broader deny rules.
-        inherited_denied = _denied_overrides(read_settings(target['workspace'], global_only=is_managed(target)))
+        inherited_denied, inherited_modules = _denied_overrides(
+            read_settings(target['workspace'], global_only=is_managed(target)),
+            with_modules=True,
+        )
+        for name, mods in inherited_modules.items():
+            if name not in denied and any(_module_denials(denied.get(mod, {}).get('config'), mod) for mod in mods):
+                denied[name] = {'config': {}}
         for name, entry in denied.items():
             base = inherited_denied.get(name, {}).get('config')
             if base:
@@ -589,10 +595,11 @@ def apply(service, target, config):
         for name, entry in denied.items():
             if name in _POLICY_MODULES:
                 continue
-            mods = list(denied_modules.get(name, ()))
-            for mod in _inferred_modules(entry['config']):
-                if mod not in mods:
-                    mods.append(mod)
+            mods = list(dict.fromkeys([
+                *denied_modules.get(name, ()),
+                *inherited_modules.get(name, ()),
+                *_inferred_modules(entry['config']),
+            ]))
             for mod in mods:
                 for source_map in (inherited_denied, denied):
                     mod_base = _module_denials(source_map.get(mod, {}).get('config'), mod)

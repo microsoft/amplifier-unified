@@ -725,3 +725,56 @@ async def test_inherited_session_denials_never_shadow_global_or_workspace_denial
                 assert str(folder) in search_cfg['glob']['denied_paths']
     finally:
         await app.close()
+
+
+@pytest.mark.parametrize('managed', [False, True])
+async def test_session_module_denial_never_shadows_broader_named_search_row(tmp_path, monkeypatch, managed):
+    from pathlib import Path
+    from amplifier_web.host.config import read_config
+    from amplifier_web.host.session import _apply_host_policy, _apply_settings
+
+    app, runtime, now, sid = await fixture(tmp_path, monkeypatch, managed=managed)
+    try:
+        ws = Path(app._session(sid)['workspace']).resolve()
+        broader_search_secret = (tmp_path / 'broader-search-secret').resolve()
+        chat_search_secret = (ws / 'chat-search-secret').resolve()
+        for folder in (broader_search_secret, chat_search_secret):
+            folder.mkdir(parents=True, exist_ok=True)
+
+        paths = settings_paths(ws, session_id=sid, global_only=managed)
+        update_settings(paths['global'], lambda s: s.update(
+            config={'tools': [{
+                'module': 'tool-search',
+                'id': 'custom-search',
+                'config': {'denied_paths': [str(broader_search_secret)]},
+            }]},
+        ))
+        update_settings(paths['session'], lambda s: s.update(
+            modules={'tools': [{
+                'module': 'tool-search',
+                'config': {'denied_paths': [str(chat_search_secret)]},
+            }]},
+        ))
+
+        record, _ = await create(app, sid, now[0])
+        now[0] += 61
+        await app.schedules.tick()
+        run, = app.schedules.store.runs(sid)
+        assert run['phase'] == 'accepted' and run['creationConfirmed']
+        target_id = run['destinationSessionId']
+        target_ws = Path(app._session(target_id)['workspace']).resolve()
+
+        cfg = read_config(target_ws, home=app.data_dir, session_id=target_id, global_only=managed)
+        bundle = SimpleNamespace(
+            session={}, providers=[], hooks=[], agents={}, context={}, _pending_context={},
+            tools=[{'module': 'tool-search', 'id': 'custom-search', 'config': {}}],
+        )
+        _apply_settings(bundle, cfg)
+        _apply_host_policy(bundle, cfg)
+        search_cfg = next(t['config'] for t in bundle.tools if t.get('id') == 'custom-search')
+        assert str(broader_search_secret) in search_cfg['grep']['denied_paths']
+        assert str(broader_search_secret) in search_cfg['glob']['denied_paths']
+        assert str(chat_search_secret) in search_cfg['grep']['denied_paths']
+        assert str(chat_search_secret) in search_cfg['glob']['denied_paths']
+    finally:
+        await app.close()
