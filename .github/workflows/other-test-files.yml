@@ -79,6 +79,7 @@ on:
       - tests/test_host_windows_media.py
       - tests/test_installation_health.py
       - tests/test_perf_overhaul.py
+      - tests/test_provider_handoff.py
       - tests/test_provider_selection_lifecycle.py
       - tests/test_release_channels.py
       - tests/test_reset.py
@@ -189,6 +190,7 @@ jobs:
           tests/test_host_windows_media.py
           tests/test_installation_health.py
           tests/test_perf_overhaul.py
+          tests/test_provider_handoff.py
           tests/test_provider_selection_lifecycle.py
           tests/test_release_channels.py
           tests/test_reset.py
@@ -322,6 +324,7 @@ jobs:
               "the values of a Linux installation": windows,
               "POSIX pointer metadata": windows,
               "POSIX dir_fd workspace placement": windows,
+              "POSIX 0600 handoff checks run on POSIX": windows,
               "POSIX AF_UNIX / O_NOFOLLOW test": windows,
           }
           # An expected failure that this step expects, and whether this runner

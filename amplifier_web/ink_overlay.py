@@ -375,7 +375,7 @@ class InkOverlayManager:
 
         approval = next((row for row in session.get('approvals', [])
                          if row.get('status') == 'pending' and isinstance(row.get('id'), str)
-                         and not row['id'].startswith(('external:', 'capability:'))
+                         and not row['id'].startswith(('external:', 'capability:', 'provider-handoff:'))
                          and (row.get('approvedBy') != 'full-access'
                               or row.get('deliveryError') or row.get('requiresHuman'))
                          and not auto_eligible(row)
@@ -527,6 +527,8 @@ def setup_routes(app, streams):
             raise AppError('Answer external agent choices in chat.', 409)
         if data['id'].startswith('capability:'):
             raise AppError('Review configuration permission requests in Amplifier.', 409)
+        if data['id'].startswith('provider-handoff:'):
+            raise AppError('Review provider API key handoffs in Amplifier.', 409)
         from .approval_policy import descriptor
         from .device_pairing import command_admission, companion_receipt
         session = service._session(data['sessionId'])
