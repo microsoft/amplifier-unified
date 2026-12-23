@@ -273,12 +273,50 @@ class Authorization:
         await asyncio.gather(*(self.cancel(identity) for identity in list(self.sessions)), return_exceptions=True)
 
 
-from aiohttp.web_log import AccessLogger
+from aiohttp.web_log import AccessLogger, KeyMethod
+import functools as _functools
+import re as _re
+
+_SETUP_PROXY_LOG_TOKEN_RE = _re.compile(r'(/api/setup-proxy-session/)[^/\s?]+')
 
 
 class SafeAccessLogger(AccessLogger):
+    _FORMAT_CACHE: dict[str, tuple[str, list[KeyMethod]]] = {}
+
+    def __init__(self, logger, log_format: str = AccessLogger.LOG_FORMAT) -> None:
+        # Bypass AccessLogger._FORMAT_CACHE so subclass formatters (e.g. _format_r)
+        # are bound instead of the base class's unredacted AccessLogger._format_r.
+        super(AccessLogger, self).__init__(logger, log_format=log_format)
+        cache = type(self)._FORMAT_CACHE
+        compiled = cache.get(log_format)
+        if not compiled:
+            compiled = self.compile_format(log_format)
+            cache[log_format] = compiled
+        self._log_format, self._methods = compiled
+
+    def compile_format(self, log_format: str) -> tuple[str, list[KeyMethod]]:
+        cls = type(self)
+        methods: list[KeyMethod] = []
+        for atom in self.FORMAT_RE.findall(log_format):
+            if atom[1] == "":
+                format_key1 = self.LOG_FORMAT_MAP[atom[0]]
+                m = getattr(cls, "_format_%s" % atom[0])
+                methods.append(KeyMethod(format_key1, m))
+            else:
+                format_key2 = (self.LOG_FORMAT_MAP[atom[2]], atom[1])
+                m = getattr(cls, "_format_%s" % atom[2])
+                methods.append(KeyMethod(format_key2, _functools.partial(m, atom[1])))
+        log_format = self.FORMAT_RE.sub(r"%s", log_format)
+        log_format = self.CLEANUP_RE.sub(r"%\1", log_format)
+        return log_format, methods
+
+    @staticmethod
+    def _redact_path(path: str) -> str:
+        return _SETUP_PROXY_LOG_TOKEN_RE.sub(r'\1[redacted]', path)
+
     @staticmethod
     def _format_r(request, response, elapsed):
-        # OAuth callbacks carry one-time codes in the query. Never put them (or
-        # a Referer containing them) in the CLI server's access log.
-        return f"{request.method} {request.path} HTTP/{request.version.major}.{request.version.minor}"
+        # OAuth callbacks carry one-time codes in the query, and setup-proxy routes carry
+        # ephemeral bearer path tokens. Never write either to access logs.
+        safe_path = SafeAccessLogger._redact_path(request.path)
+        return f"{request.method} {safe_path} HTTP/{request.version.major}.{request.version.minor}"

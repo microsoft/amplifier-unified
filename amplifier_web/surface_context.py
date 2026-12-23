@@ -89,7 +89,12 @@ class SurfaceContext:
 
     def observe(self, args):
         service = self.service
+        surface_id = args.get('surfaceId') or args.get('id') or ''
+        if isinstance(surface_id, str) and surface_id.startswith(('setup-proxy:', 'setup-proxy-')):
+            fail('Proxied local setup pages cannot be captured or observed.', 403)
         row, pref = service.canvas_views.target(args)
+        if row.get('kind') == 'setup-proxy':
+            fail('Proxied local setup pages cannot be captured or observed.', 403)
         if not row.get('app'):
             fail('This view is not an interactive surface.')
         if args['revision'] != revision(row):
@@ -171,7 +176,13 @@ class SurfaceContext:
         return {'surfaces': result, 'scope': 'originating-input', 'ambiguousViews': len({(b.get('clientId'), compact(b.get('targets', []))) for b in bindings}) > 1}
 
     def read(self, sid, args, bindings):
-        row = self._rows(sid).get(args.get('surfaceId'))
+        surface_id = args.get('surfaceId')
+        if isinstance(surface_id, str) and surface_id.startswith(('setup-proxy:', 'setup-proxy-')):
+            fail('Proxied local setup pages cannot be captured or observed.', 403)
+        canvas = self.service.state.get('canvas')
+        if isinstance(canvas, dict) and canvas.get('kind') == 'setup-proxy' and surface_id == canvas.get('id'):
+            fail('Proxied local setup pages cannot be captured or observed.', 403)
+        row = self._rows(sid).get(surface_id)
         if not row:
             fail('This surface is unavailable in the calling conversation.', 404)
         current = revision(row)

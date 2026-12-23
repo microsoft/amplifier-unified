@@ -687,6 +687,12 @@ async def auth_required(request: web.Request, handler):
             response.headers["X-Amplifier-History-Scope"] = scope
         return response
 
+    # Ephemeral local setup proxy sessions run inside an opaque sandbox (Origin: null,
+    # Sec-Fetch-Site: cross-site) and authenticate strictly via their >=128-bit session
+    # path token inside setup_proxy_http.py (never via Amplifier cookies or principals).
+    if re.fullmatch(r'/api/setup-proxy-session/[A-Za-z0-9_-]{24,64}(?:/.*)?', request.path):
+        return await handler(request)
+
     cross_site = request.headers.get("Sec-Fetch-Site") == "cross-site"
     if not extension and ((cross_site and not is_entry_navigation(request)) or not allowed_origin(request)):
         return web.json_response({"error": "Cross-origin requests are not permitted."}, status=403)

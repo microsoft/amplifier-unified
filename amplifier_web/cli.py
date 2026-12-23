@@ -867,8 +867,16 @@ def _serve_listeners(args, data_dir, config, secure, sockets, *, task_runner=Non
                     )
                 return app
             app = managed_app()
-        web.run_app(app,
-                    sock=sockets, ssl_context=secure, print=listening, access_log_class=SafeAccessLogger, access_log_format='%a %t "%r" %s %b')
+        from .setup_proxy import register_amplifier_port, unregister_amplifier_port
+        bound_ports = [s.getsockname()[1] for s in sockets]
+        for p in bound_ports:
+            register_amplifier_port(p)
+        try:
+            web.run_app(app,
+                        sock=sockets, ssl_context=secure, print=listening, access_log_class=SafeAccessLogger, access_log_format='%a %t "%r" %s %b')
+        finally:
+            for p in bound_ports:
+                unregister_amplifier_port(p)
     except PublishingError as exc:
         if not _is_publishing_owner_conflict(exc):
             raise

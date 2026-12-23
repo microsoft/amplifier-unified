@@ -410,7 +410,9 @@ class Sandbox:
             yield
             return
         with owned:
+            from .setup_proxy import register_amplifier_port, unregister_amplifier_port
             self.port = bound_port
+            register_amplifier_port(bound_port)
             self.bound_families = frozenset(sock.family for sock in sockets)
             self.dropped_non_loopback_binds = dropped_non_loopback
             allowed, wildcards = _auto_allowed_hosts(self.config, self.cert_hosts, self.cert_ips)
@@ -427,6 +429,7 @@ class Sandbox:
                 yield
             finally:
                 self.ready = False
+                unregister_amplifier_port(bound_port)
                 self.dropped_non_loopback_binds = frozenset()
                 await runner.cleanup()
 
