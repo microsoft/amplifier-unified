@@ -30,6 +30,43 @@ from .consumer_bundles import (
 )
 
 
+_WINDOWS_MAX_PATH = 260
+_WINDOWS_DIR_MAX_PATH = 248
+
+
+def _windows_path_length(value: str) -> int:
+    """Measure a Windows path in UTF-16 code units (Win32 MAX_PATH units)."""
+    return len(value.encode("utf-16-le", errors="surrogatepass")) // 2
+
+
+def _requires_windows_long_path(
+    folder: str, active_rel: str, manifest_files, *, is_dir: bool = True
+) -> bool:
+    """Return True when ordinary Win32 paths at or beneath active reach MAX_PATH.
+
+    Counts the whole verified packaged subtree under ``active_rel`` (including
+    any shipped tests/docs beside module code) against the manifest inventory
+    without extra filesystem I/O.
+    """
+    base_len = _windows_path_length(folder)
+    if active_rel in {"", "."}:
+        active_len = base_len
+        prefix = ""
+    else:
+        active_len = base_len + 1 + _windows_path_length(active_rel)
+        prefix = active_rel + "/"
+    if active_len >= (_WINDOWS_DIR_MAX_PATH if is_dir else _WINDOWS_MAX_PATH):
+        return True
+    if not is_dir:
+        return False
+    for row in manifest_files:
+        member = row["path"]
+        if not prefix or member == active_rel or member.startswith(prefix):
+            if base_len + 1 + _windows_path_length(member) >= _WINDOWS_MAX_PATH:
+                return True
+    return False
+
+
 def _strip_windows_io_prefix(value: str) -> str:
     """Strip Windows extended-length drive or UNC prefixes; leave device/volume namespaces intact."""
     if value.startswith("\\\\?\\UNC\\"):
@@ -321,6 +358,18 @@ class PackagedRuntime:
         if actual != set(wanted):
             raise ValueError("Packaged runtime source is incomplete")
 
+    def _needs_windows_long_path(self, active: Path) -> bool:
+        """Return True when ordinary Win32 paths at or beneath active reach MAX_PATH."""
+        is_dir = _io_path(active).is_dir()
+        try:
+            rel = active.relative_to(self.folder).as_posix()
+        except ValueError:
+            limit = _WINDOWS_DIR_MAX_PATH if is_dir else _WINDOWS_MAX_PATH
+            return _windows_path_length(str(active)) >= limit
+        return _requires_windows_long_path(
+            str(self.folder), rel, self.manifest["files"], is_dir=is_dir
+        )
+
     def admit(self, uri: str, *, base_path: Path, purpose: str = "source"):
         """Verify packaged content/packages; fall through to Foundation for unpackaged content.
 
@@ -331,6 +380,13 @@ class PackagedRuntime:
         - Unpackaged `purpose="source"` with an eligible URI (credential-free
           `git+https://` or local path): returns `None` so Foundation's
           `SimpleSourceResolver` handles it through ordinary handlers.
+        - On Windows (`os.name == "nt"`), `purpose="package"` admissions of
+          packaged Git sources (`git+...` or previously admitted `\\\\?\\...`)
+          return `\\\\?\\`-prefixed paths when any file in the admitted subtree
+          reaches Win32 MAX_PATH (260 UTF-16 units) so Python imports and Core
+          validation succeed with `LongPathsEnabled=0`. Ordinary local paths
+          (such as `activate_bundle_package` root checks) stay ordinary and must
+          not be mixed with `git+` hints for the same deep module.
         """
         from amplifier_foundation.paths.resolution import ResolvedSource, parse_uri, strip_uri_drive_prefix
         from amplifier_foundation.sources.policy import SourceResolutionDenied
@@ -428,6 +484,17 @@ class PackagedRuntime:
                 if _io_path(checked).is_file():
                     checked = checked.parent
                 self._verify_tree(checked)
+            use_io_path = (
+                os.name == "nt"
+                and purpose == "package"
+                and selected is not None
+                and (
+                    uri.startswith("\\\\?\\")
+                    or (uri.startswith("git+") and self._needs_windows_long_path(active))
+                )
+            )
+            if use_io_path:
+                return ResolvedSource(active_path=_io_path(active), source_root=_io_path(source_root))
             return ResolvedSource(active_path=active, source_root=source_root)
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
             raise SourceResolutionDenied(str(error)) from None

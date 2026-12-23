@@ -49,6 +49,7 @@ on:
       - amplifier_web/windows_consumer.py
       - amplifier_web/consumer_bundles.py
       - amplifier_web/consumer_runtime.py
+      - amplifier_web/host/components.py
       # The update stage: where it is.
       - amplifier_web/updates.py
       - amplifier_web/installation_runtime.py
@@ -148,9 +149,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Windows path-length checks failed with long paths off.' }
           .\.venv\Scripts\python.exe -B -m pytest -q -rA -p no:cacheprovider `
             tests/test_consumer_runtime.py::test_windows_long_paths_off_runtime_admission_and_tamper_detection `
+            tests/test_consumer_runtime.py::test_windows_long_paths_off_packaged_module_import_and_core_validation `
             tests/test_consumer_bundles.py::test_long_paths_off_archive_copy_verification_and_failed_stage_cleanup | Tee-Object -Variable lines
           if ($LASTEXITCODE -ne 0) { throw 'Packaged consumer bundle/runtime long-path checks failed with long paths off.' }
-          if (-not ($lines -match '(^|\s)2 passed')) { throw 'Not both packaged long-path cases ran and passed.' }
+          if (-not ($lines -match '(^|\s)3 passed')) { throw 'Not all three packaged long-path cases ran and passed.' }
       - name: Restore the runner's long-path setting
         if: ${{ always() && steps.long_paths.outputs.original != '' }}
         shell: pwsh
