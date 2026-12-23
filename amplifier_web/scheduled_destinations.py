@@ -1,7 +1,6 @@
 """One fresh conversation per occurrence, with no automatic creation/input replay."""
 import asyncio
 
-from .session_creation import template, configuration_changes
 from .managed_chats import is_managed
 
 
@@ -23,8 +22,9 @@ async def create_destination(schedules, current, run):
     app, sid, identity = schedules.app, current['sessionId'], run['destinationSessionId']
     config = current['newTaskConfiguration']
     location = {'location': {'kind': 'managed'}} if is_managed(config) else {'workspace': config['workspace']}
+    raw_selection = config.get('selection')
+    selection = {key: value for key, value in raw_selection.items() if value is not None} if isinstance(raw_selection, dict) else None
     rejected = False
-    configuration_comparison = {}
     def guard():
         nonlocal rejected
         try:
@@ -36,34 +36,22 @@ async def create_destination(schedules, current, run):
                         or destination.get('executionRevision', 0) != run['destinationExecutionRevision']
                         or destination.get('configurationBusy') or destination.get('fileAccessPending')):
                     raise ValueError('The destination changed or stopped before task creation.')
-                observed = template(app, destination)[1]
-                if observed['configurationHash'] != run['destinationConfigurationHash']:
-                    previous = {'configurationHash': run['destinationConfigurationHash'],
-                                'configurationParts': run.get('destinationConfigurationParts', {})}
-                    fields = configuration_changes(previous, observed)
-                    configuration_comparison.update(
-                        before={'stage': 'destination_created', **previous},
-                        after={'stage': 'task_creation_admission', 'configurationHash': observed['configurationHash'],
-                               'configurationParts': observed['configurationParts']},
-                        changedCategories=fields)
-                    raise ValueError('The new task configuration changed before task creation'
-                                     + (': ' + ', '.join(fields) if fields else '')
-                                     + ' (destination creation compared with task-creation admission).')
         except ValueError:
             rejected = True
             raise
     try:
-        await app.dispatch('session.create', {
+        create_args = {
             'id': identity, 'select': False, 'title': current['newTaskTitle'],
             **location, 'bundle': config['bundle'],
-            'inheritConfiguration': {'sessionId': sid, 'configurationHash': config['configurationHash'], 'scheduledRunId': run['id']},
-        }, origin='scheduler', command_id=run['id'] + ':create', include_state=False, admission_check=guard)
+            'scheduledRun': {'sessionId': sid, 'runId': run['id']},
+        }
+        if selection:
+            create_args['selection'] = selection
+        await app.dispatch('session.create', create_args,
+            origin='scheduler', command_id=run['id'] + ':create', include_state=False, admission_check=guard)
         async with app.lock:
             destination = app._session(identity)
-            configuration = template(app, destination)[1]
             run = schedules.store.transition(sid, run['id'], ['creating'], 'creating', schedules.clock(),
-                destinationConfigurationHash=configuration['configurationHash'],
-                destinationConfigurationParts=configuration['configurationParts'],
                 destinationInterruptionRevision=0, destinationExecutionRevision=0, creationConfirmed=True)
             schedules.changed()
         result = await app.dispatch('task.create', {'sessionId': identity, 'expectedRevision': 0,
@@ -78,11 +66,14 @@ async def create_destination(schedules, current, run):
         # Creation or task configuration can have committed before a connection
         # failed. Save the reserved identity, never guess that a retry is safe.
         async with app.lock:
-            phase = 'skipped' if rejected else 'unknown'
-            detail = ('New-task preparation stopped before the next effect: ' if rejected else
+            pre_effect = rejected or getattr(exc, 'code', None) in (
+                'scheduled_workspace_unavailable',
+                'scheduled_precondition_failed',
+            )
+            phase = 'skipped' if pre_effect else 'unknown'
+            detail = ('New-task preparation stopped before the next effect: ' if pre_effect else
                       'New-task preparation outcome requires inspection; no automatic retry: ') + str(exc)[:500]
-            saved = schedules.store.transition(sid, run['id'], ['creating'], phase, schedules.clock(), detail=detail,
-                **({'destinationConfigurationComparison': configuration_comparison} if configuration_comparison else {}))
+            saved = schedules.store.transition(sid, run['id'], ['creating'], phase, schedules.clock(), detail=detail)
             schedules.store.review(sid, current['id'], detail, schedules.clock())
             schedules.decide_notification(app._session(sid), saved)
             schedules.changed()

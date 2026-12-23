@@ -41,7 +41,7 @@ async def test_overview_is_bounded_read_without_owner_loading_or_work(tmp_path, 
     finally: await app.close()
 
 
-async def test_equivalent_checkpoint_controls_do_not_invalidate_but_real_choices_do(tmp_path, monkeypatch):
+async def test_equivalent_checkpoint_controls_normalize_consistently(tmp_path, monkeypatch):
     app, runtime, now, sid = await fixture(tmp_path, monkeypatch)
     try:
         source = app._session(sid)
@@ -58,17 +58,11 @@ async def test_equivalent_checkpoint_controls_do_not_invalidate_but_real_choices
         equivalent['budget']['maxOutputTokens'] = None
         path.write_text(json.dumps(equivalent))
         current = template(app, source)[1]
-        assert canonical['legacyConfigurationHash'] != current['legacyConfigurationHash']
         assert canonical['configurationHash'] == current['configurationHash']
         assert app.schedules.dependency_reason(source, None, record) is None
-        # A real budget change stays binding and diagnostics expose category only.
         equivalent['budget']['maxIterations'] = 3
         path.write_text(json.dumps(equivalent))
-        reason = app.schedules.dependency_reason(source, None, record)
-        assert 'controls.budget' in reason and 'synthetic-private-value' not in reason
-        path.write_text(json.dumps(original))
-        legacy = {'configurationHash': canonical['legacyConfigurationHash']}
-        assert configuration_matches(legacy, template(app, source)[1])
+        assert template(app, source)[1]['configurationHash'] != canonical['configurationHash']
     finally: await app.close()
 
 
@@ -236,19 +230,19 @@ async def test_stop_wins_final_admission_after_human_recovery(tmp_path, monkeypa
     finally: await app.close()
 
 
-async def test_missing_configuration_is_prepared_only_for_explicit_normal_preview(tmp_path, monkeypatch):
+async def test_new_task_preview_and_repair_preview_do_not_require_effective_configuration_or_worker(tmp_path, monkeypatch):
     app, runtime, now, sid = await fixture(tmp_path, monkeypatch)
     try:
         record, _ = await create(app, sid, now[0])
         path = app.data_dir / 'sessions' / sid / 'effective-configuration.json'
-        saved = path.read_text(); path.unlink()
-        app.management.ensure_runtime = AsyncMock(side_effect=lambda owner: path.write_text(saved))
+        path.unlink()
+        app.management.ensure_runtime = AsyncMock(side_effect=AssertionError('Should not warm owner'))
         args = {'sessionId': sid, 'id': record['id'], 'expectedRevision': record['revision']}
-        with pytest.raises(AppError, match='Prepare the source'):
-            await app.dispatch('schedule.repairPreview', args)
+        repair = (await app.dispatch('schedule.repairPreview', args))['result']
+        preview = (await app.dispatch('schedule.preview', {'sessionId': sid, **app.schedules.configuration(record)}))['result']
+        assert repair['binding']['newTaskConfiguration']['bundle'] == app._session(sid)['bundle']
+        assert preview['binding']['newTaskConfiguration']['bundle'] == app._session(sid)['bundle']
         assert not app.management.ensure_runtime.called
-        await app.dispatch('schedule.preview', {'sessionId': sid, **app.schedules.configuration(record)})
-        assert app.management.ensure_runtime.await_count == 1
         assert not runtime.inputs
     finally: await app.close()
 
@@ -256,7 +250,6 @@ async def test_missing_configuration_is_prepared_only_for_explicit_normal_previe
 @pytest.mark.parametrize('expected', [None, '', 123, {}, 'g'*64, 'a'*63])
 def test_missing_or_malformed_configuration_fingerprint_never_matches(expected):
     assert not configuration_matches({'configurationHash': expected}, {'configurationHash': expected})
-    assert not configuration_matches({'configurationHash': expected}, {'legacyConfigurationHash': expected})
     assert not configuration_matches({}, {})
 
 

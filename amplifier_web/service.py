@@ -121,7 +121,7 @@ ACTION_DEFINITIONS = {
     "canvas.close": ("Close the canvas without losing its content", schema()),
     "canvas.event": ("Record an A2UI button interaction in shared agent-visible state", schema({"surfaceId":string(100),"componentId":string(100),"name":string(200),"value":{}},["surfaceId","componentId","name"])),
     "session.draft": ("Open configurable new-chat setup without creating a conversation or starting work. Optional workspaceId binds an explicit workspace path to an available registration. Edit view.newSessionDraft. The user must submit the first message to create this chat; an agent cannot finish this through raw session.create. For an authorized task in the caller's inherited workspace, use coordination.create instead. For an authorized independent chat and opening brief in another existing folder, including unattended Full access, use session.handoff.start without a second confirmation; use session.handoff.propose for suggestions.", schema({"workspace": string(4000), "workspaceId": {**string(100), "minLength": 1}, "location": LOCATION}, [])),
-    "session.create": ("Create a conversation through the human UI or host-managed creation flow. Direct agent calls are refused, including after session.draft; coordination.create commissions a task in the caller's inherited workspace, not an independent chat in another folder. session.handoff.start creates and delivers an independent chat directly under Full access or an explicit user request; session.handoff.propose reserves human review for suggestions; session.handoff.read inspects its durable outcome without replay. location.kind managed allocates a private app-owned folder (not a security sandbox); workspace uses an existing or explicitly supplied new folder. Reviewed inheritance does not copy history, tasks or running work; select:false preserves the view. agentCreated:true marks a new root chat as agent-created for sidebar filtering without changing permissions. purpose creates (or reuses an idle matching) internal session omitted from chat lists, never selected, e.g. terminal-tool. expectedDraftId guards the originating private unnamed draft during fromDraft creation.", schema({"id": string(100), "location": LOCATION, "title": string(200), "purpose": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,79}$"}, "bundle": string(2000), "workspace": string(4000), "select": {"type": "boolean"}, "agentCreated": {"type": "boolean"}, "fromDraft": {"type": "boolean"}, "expectedDraftId": {"type": "string", "pattern": "^[a-f0-9]{32}$"}, "selection": {"type": "object", "properties": {"instance": string(200), "model": string(500), "effort": string(100)}, "additionalProperties": False}, "inheritConfiguration": schema({"sessionId": string(200), "configurationHash": string(100), "scheduledRunId": string(200)}, ["sessionId", "configurationHash"])}, [])),
+    "session.create": ("Create a conversation through the human UI or host-managed creation flow. Direct agent calls are refused, including after session.draft; coordination.create commissions a task in the caller's inherited workspace, not an independent chat in another folder. session.handoff.start creates and delivers an independent chat directly under Full access or an explicit user request; session.handoff.propose reserves human review for suggestions; session.handoff.read inspects its durable outcome without replay. location.kind managed allocates a private app-owned folder (not a security sandbox); workspace uses an existing or explicitly supplied new folder. Reviewed inheritance does not copy history, tasks or running work; select:false preserves the view. agentCreated:true marks a new root chat as agent-created for sidebar filtering without changing permissions. purpose creates (or reuses an idle matching) internal session omitted from chat lists, never selected, e.g. terminal-tool. expectedDraftId guards the originating private unnamed draft during fromDraft creation.", schema({"id": string(100), "location": LOCATION, "title": string(200), "purpose": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,79}$"}, "bundle": string(2000), "workspace": string(4000), "select": {"type": "boolean"}, "agentCreated": {"type": "boolean"}, "fromDraft": {"type": "boolean"}, "expectedDraftId": {"type": "string", "pattern": "^[a-f0-9]{32}$"}, "selection": {"type": "object", "properties": {"instance": string(200), "model": string(500), "effort": string(100)}, "additionalProperties": False}, "inheritConfiguration": schema({"sessionId": string(200), "configurationHash": string(100)}, ["sessionId", "configurationHash"]), "scheduledRun": schema({"sessionId": string(200), "runId": string(200)}, ["sessionId", "runId"])}, [])),
     "session.plans": ("Read current plan progress and recorded trajectory for up to 50 chats without selecting them. Include items for at most one chat to inspect its todo list.", schema({"ids":{"type":"array","minItems":1,"maxItems":50,"uniqueItems":True,"items":string(200)},"includeItems":{"type":"boolean"}},["ids"])),
     "session.select": ("Select an existing conversation without preparing a runtime or sending input. Agents require an originating or explicitly named connected client displaying the calling chat; no detached/global fallback. The selection receipt is not render confirmation; session.selection reads its current client-bound status. Saved chatReference and peerPreview proofs remain UI-only.", schema({"id": string(100), "clientId": string(100), "chatReference": schema({
         "id": string(100), "version": {"type": "integer", "minimum": 1},
@@ -3190,7 +3190,7 @@ class AppService:
         if action == 'session.create' and (managed_creation or args.get('workspace', '').strip()):
             from .new_chat import selection
             from .session_creation import prepare
-            from .workspace_selection import _create_workspace_folder
+            from .workspace_selection import _create_workspace_folder, _existing_workspace_folder
             async with self.lock:
                 if expected_revision is not None and getattr(self, '_progress_dirty', False):
                     self._commit_pending_progress()
@@ -3225,6 +3225,8 @@ class AppService:
                     prepared_workspace = await asyncio.to_thread(allocate, self.data_dir, prepared_identity, command_id or prepared_identity)
                 except (ValueError, OSError) as exc:
                     raise AppError(str(exc), 409) from None
+            elif args.get('scheduledRun'):
+                prepared_workspace = str(await self.worktrees.finish_thread(_existing_workspace_folder, args['workspace']))
             else:
                 prepared_workspace = str(await self.worktrees.finish_thread(_create_workspace_folder, args['workspace']))
         prepared_health = None
@@ -3857,9 +3859,9 @@ class AppService:
                         provenance = self.handoffs.provenance(handoff_creation)
                         if provenance is not None:
                             session['handoffProvenance'] = provenance
-                    if origin == 'scheduler' and args.get('inheritConfiguration', {}).get('scheduledRunId'):
-                        source = self._session(args['inheritConfiguration']['sessionId'])
-                        run = self.schedules.store.run(source['id'], args['inheritConfiguration']['scheduledRunId'])
+                    if origin == 'scheduler' and args.get('scheduledRun'):
+                        source = self._session(args['scheduledRun']['sessionId'])
+                        run = self.schedules.store.run(source['id'], args['scheduledRun']['runId'])
                         # prepare qualified this exact source/run/destination under
                         # the app lock. Persist its lineage before the first mount.
                         session['scheduledOrigin'] = {'sessionId': source['id'], 'scheduleId': run['scheduleId'], 'runId': run['id']}

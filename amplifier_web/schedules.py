@@ -2,6 +2,7 @@
 import asyncio
 import copy
 import json
+from pathlib import Path
 import time
 import uuid
 
@@ -27,7 +28,7 @@ def definitions(schema, string):
         'schedule.repairResume': ('Resume reviewed future new-task occurrences under current Full or human confirmation. Only a fresh trusted system request or human confirmation can cross owner Stop; old stopped native work cannot rearm itself. Never replays uncertain work or resumes the old generation.', schema({**identity, **revision, 'previewHash': string(100), 'acknowledgeStop': {'type': 'boolean'}}, [*identity, *revision, 'previewHash'])),
         'schedule.list': ('List saved schedules in any registered conversation in this user’s library, without starting work. Cross-conversation mutations remain unavailable.', schema(sid)),
         'schedule.read': ('Read a schedule and its bounded durable run history from any registered conversation in this user’s library. Unknown is never replayed.', schema(identity)),
-        'schedule.preview': ('Preview concrete timezone occurrences and exact configuration for authorized scheduled work. destination defaults to same_task; new_task explicitly creates a fresh user-owned task for every run using the reviewed source configuration. Does not save or submit work.', schema({**sid, **fields, **destination}, [*sid, *fields])),
+        'schedule.preview': ('Preview concrete timezone occurrences and reviewed binding (workspace/location, bundle, and model) for authorized scheduled work. destination defaults to same_task; new_task explicitly creates a fresh user-owned task for every run. Does not save or submit work.', schema({**sid, **fields, **destination}, [*sid, *fields])),
         'schedule.create': ('Save and activate exactly the reviewed prompt/timing. Full access needs no human message; Ask agents must cite the actual user sourceMessageId. A pending question never authorizes a schedule. Tool permissions still apply at execution.', schema({**sid, **revision, **fields, **destination, **authorization}, [*sid, *revision, *fields, 'previewHash'])),
         'schedule.update': ('Review and replace the saved prompt/timing against the latest task correction. Requires exact revision and concrete preview; Full retains current caller authority, while Ask requires renewed explicit user provenance.', schema({**identity, **revision, **fields, **destination, **authorization}, [*identity, *revision, *fields, 'previewHash'])),
         'schedule.pause': ('Pause future due runs. Current admitted work can finish; no rollback is claimed.', schema({**identity, **revision})),
@@ -98,16 +99,9 @@ class Schedules:
     def operation_shape(row):
         return {'id': row['id'], 'sessionId': row['sessionId'], 'source': 'schedule', 'kind': 'scheduled-run', 'state': {'creating':'queued','claimed':'queued','submitting':'queued','accepted':'queued','unknown':'outcome_unknown','skipped':'cancelled','abandoned':'cancelled'}.get(row['phase'], row['phase']), 'revision': row['revision'], 'controlAvailable': False, 'evidence': copy.deepcopy(row), 'createdAt': row['createdAt'], 'updatedAt': row['updatedAt']}
 
-    async def task(self, sid, config=None, *, prepare=False):
+    async def task(self, sid, config=None):
         if config and config.get('destination') == 'new_task':
-            from .session_creation import template
-            owner = self.app._session(sid, hydrate=False)
-            directory = self.app.data_dir / 'sessions' / (owner.get('runtimeSessionId') or sid)
-            if prepare and not any((directory / name).exists() for name in ('effective-configuration.json', 'configuration.json')):
-                if owner.get('status') in {'stopped', 'stopping', 'interrupted', 'error'}:
-                    raise ValueError('The owner has no saved configuration. Review it in its chat before scheduling new work.')
-                await self.app.management.ensure_runtime(owner)
-            template(self.app, owner)
+            self.app._session(sid, hydrate=False)
             return None
         if not self.app.management or not self.app.runtime: raise ValueError('The runtime is unavailable')
         await self.app.history.ensure_loaded(sid)
@@ -115,6 +109,44 @@ class Schedules:
         value = await self.app.runtime.control(sid, 'task.get', {})
         if not value.get('task'): raise ValueError('Save an explicit task before scheduling its continuation')
         return value['task']
+
+    def _owner_selection(self, owner):
+        selection = owner.get('selection')
+        if selection:
+            return copy.deepcopy(selection)
+        identity = owner.get('runtimeSessionId') or owner['id']
+        state_path = self.app.data_dir / 'sessions' / identity / 'control-state.json'
+        if state_path.exists():
+            try:
+                state = json.loads(state_path.read_text())
+                if isinstance(state, dict) and state.get('selection'):
+                    return copy.deepcopy(state['selection'])
+            except (OSError, ValueError):
+                pass
+        return None
+
+    def _new_task_configuration(self, owner):
+        from .managed_chats import is_managed
+        from .new_chat import selection as normalize_selection
+        from .runtime_controls import public_config
+        location = {'location': {'kind': 'managed'}} if is_managed(owner) else {}
+        raw_selection = self._owner_selection(owner)
+        selection = None
+        if raw_selection:
+            if not isinstance(raw_selection, dict):
+                raise ValueError('Choose a provider and model, or use the bundle default.')
+            cleaned = {key: value for key, value in raw_selection.items() if value is not None}
+            from jsonschema import ValidationError
+            try:
+                selection = normalize_selection(cleaned) or None
+            except ValidationError as exc:
+                raise ValueError(exc.message) from None
+        return {
+            **location,
+            'workspace': owner.get('workingDirectory') or owner['workspace'],
+            'bundle': owner['bundle'],
+            'selection': public_config(selection),
+        }
 
     def configuration(self, args):
         result = {key: copy.deepcopy(args[key]) for key in ('prompt', 'kind', 'missedRunPolicy', 'notificationPolicy')} | {'spec': normalize(args['spec']), 'destination': args.get('destination', 'same_task')}
@@ -126,8 +158,7 @@ class Schedules:
         owner = self.app._session(sid, hydrate=False)
         binding = {'sessionId': sid, 'taskId': task['id'] if task else None, 'taskRevision': task['revision'] if task else None, 'interruptionRevision': owner.get('interruptionRevision', 0), 'executionRevision': owner.get('executionRevision', 0), **config}
         if config.get('destination') == 'new_task':
-            from .session_creation import template
-            binding['newTaskConfiguration'] = {key: value for key, value in template(self.app, owner)[1].items() if key != 'legacyConfigurationHash'}
+            binding['newTaskConfiguration'] = self._new_task_configuration(owner)
         return {'previewHash': fingerprint(binding), 'binding': binding, 'occurrences': preview(config['spec'], self.clock(), 5), 'daylightSaving': 'Nonexistent local times are skipped; repeated local times run once at the first occurrence.', 'missedRunPolicy': config['missedRunPolicy'], 'notificationPolicy': config['notificationPolicy']}
 
     def full_authority(self, sid, origin, *, fresh_recovery=False):
@@ -225,7 +256,7 @@ class Schedules:
                 if action in {'schedule.create', 'schedule.update', 'schedule.resume'} else None)
         config = self.configuration(args) if action in {'schedule.preview', 'schedule.create', 'schedule.update'} else None
         if action == 'schedule.resume': config = self.configuration(self.store.get(sid, args['id']))
-        task = await self.task(sid, config, prepare=True) if action in {'schedule.preview', 'schedule.create', 'schedule.update', 'schedule.resume'} else None
+        task = await self.task(sid, config) if action in {'schedule.preview', 'schedule.create', 'schedule.update', 'schedule.resume'} else None
         if action == 'schedule.preview': return self.reviewed(sid, config, task)
         if args.get('handoffRequestId'):
             receipt = self.app.collaboration.receipt(args['handoffRequestId'])
@@ -301,9 +332,6 @@ class Schedules:
             return result
 
     def dependency_reason(self, session, task, schedule):
-        return self._task_reason(session, task, schedule) or self._configuration_reason(session, schedule)
-
-    def _task_reason(self, session, task, schedule):
         if reason := self.app.assignments.blocked(session):
             return reason
         if session.get('configurationBusy') or session.get('fileAccessPending'):
@@ -335,6 +363,12 @@ class Schedules:
             if source is not None and fingerprint(source.get('text', '')) != authorization.get('textDigest'):
                 return 'The original schedule request was edited. Review the saved authorization.'
         if schedule.get('destination') == 'new_task':
+            from .managed_chats import is_managed
+            config = schedule.get('newTaskConfiguration') or {}
+            if not is_managed(config):
+                workspace = config.get('workspace') or session.get('workingDirectory') or session.get('workspace')
+                if not workspace or not Path(workspace).is_dir():
+                    return 'The scheduled workspace folder is unavailable. Restore its location before resuming.'
             return None
         if task['id'] != schedule['taskId'] or task['revision'] != schedule['taskRevision']:
             return 'The saved task has a newer objective, correction, or lifecycle revision. Review the schedule against it.'
@@ -343,21 +377,6 @@ class Schedules:
             try: question = self.app.questions.store.get(session['id'], identity)
             except Exception: return 'A linked question is unavailable; inspect it before continuing.'
             if question['required'] and question['status'] != 'answered': return 'A required linked question remains unanswered. It is not schedule authorization.'
-        return None
-
-    def _configuration_reason(self, session, schedule):
-        if schedule.get('destination') != 'new_task':
-            return None
-        from .session_creation import configuration_changes, configuration_matches, template
-        try: current = template(self.app, session)[1]
-        except (ValueError, OSError): return 'The saved configuration is unavailable. Review it before creating another task.'
-        previous = schedule['newTaskConfiguration']
-        if not configuration_matches(previous, current):
-            # Old receipts may lack category hashes. Show only category names
-            # recognized by the current template, never values from either plan.
-            fields = [field for field in configuration_changes(previous, current)
-                      if field in current['configurationParts']]
-            return 'The configuration for new tasks changed' + (': ' + ', '.join(fields) if fields else '') + '. Review the schedule before creating another task.'
         return None
 
     async def tick(self):
@@ -417,17 +436,9 @@ class Schedules:
                 current = self.store.get(sid, schedule['id'])
                 if current['revision'] != schedule['revision'] or current['status'] != 'active': continue
                 owner = self.app._session(sid)
-                reason = self._task_reason(owner, task, current)
+                reason = self.dependency_reason(owner, task, current)
                 if reason:
                     self.store.review(sid, current['id'], reason, self.clock()); self.changed(); continue
-                reason = self._configuration_reason(owner, current)
-                if reason:
-                    run = self.store.block_due(sid, current['id'], self.clock(),
-                        expected_revision=current['revision'], reason='Scheduled work did not start. ' + reason)
-                    if run and run.get('blockedBeforeStart'):
-                        self.decide_notification(owner, run)
-                    self.changed()
-                    continue
                 run = self.store.claim(sid, current['id'], self.clock())
                 if run is None: continue
                 if run['phase'] == 'skipped': self.changed(); continue
@@ -456,7 +467,6 @@ class Schedules:
             try:
                 # Exact task revision and idle admission are rechecked inside the
                 # worker command lock, immediately before its nonblocking queue.
-                configuration_comparison = {}
                 def guard():
                     latest = self.store.get(sid, current['id'])
                     if not self.store.owns(self.clock()): return 'The scheduler lease expired or changed owner before input admission.'
@@ -465,21 +475,6 @@ class Schedules:
                     reason = self.dependency_reason(owner, task, current)
                     if reason: return reason
                     destination = self.app._session(target)
-                    if run.get('destinationConfigurationHash'):
-                        from .session_creation import template, configuration_changes
-                        observed = template(self.app, destination)[1]
-                        if observed['configurationHash'] != run['destinationConfigurationHash']:
-                            previous = {'configurationHash': run['destinationConfigurationHash'],
-                                        'configurationParts': run.get('destinationConfigurationParts', {})}
-                            fields = configuration_changes(previous, observed)
-                            configuration_comparison.update(
-                                before={'stage': 'destination_created', **previous},
-                                after={'stage': 'input_admission', 'configurationHash': observed['configurationHash'],
-                                       'configurationParts': observed['configurationParts']},
-                                changedCategories=fields)
-                            return ('The new task configuration changed before admission'
-                                    + (': ' + ', '.join(fields) if fields else '')
-                                    + ' (destination creation compared with input admission).')
                     if destination.get('configurationBusy') or destination.get('fileAccessPending') or destination.get('executionRevision', 0) != run['destinationExecutionRevision'] or destination.get('interruptionRevision', 0) != run['destinationInterruptionRevision']: return 'The destination task changed or stopped before input admission.'
                     if latest['status'] != 'active' or latest['revision'] != current['revision']: return 'The schedule changed before admission.'
                     if self.app._session(sid).get('interruptionRevision', 0) != current['interruptionRevision']: return 'The user stop won input admission; this occurrence was skipped.'
@@ -493,7 +488,6 @@ class Schedules:
             else: cancelled = False
             async with self.app.lock:
                 saved = self.store.transition(sid, run['id'], ['submitting'], phase, self.clock(), detail=detail,
-                    **({'destinationConfigurationComparison': configuration_comparison} if configuration_comparison else {}),
                     observedInterruptionRevision=self.app._session(sid).get('interruptionRevision', 0))
                 self.app._delivery(self.app._session(target), run['inputId'], 'accepted' if phase == 'accepted' else 'unknown' if phase == 'unknown' else 'rejected')
                 if saved['phase'] in {'unknown', 'skipped'}:
