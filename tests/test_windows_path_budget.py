@@ -647,6 +647,42 @@ def test_measured_application_depths_fit_under_the_longest_root():
         assert re.search(rf'\b{number}\b', design), number
 
 
+# Packaged consumer update layout on Windows:
+# ``<root>\app\updates\a\<32 hex>\payload\runtime\sources\<24 hex>\<file>``.
+# Non-module bundle content (context, behaviors, agents, skills, bundle.*) is
+# read via ordinary paths (purpose="source") and must fit under MAX_ROOT.
+# Packaged Python modules (purpose="package") reach 260 characters even at a
+# 38-character root and 281 at MAX_ROOT, so PackagedRuntime.admit() returns
+# \\?\-prefixed paths for those packages on Windows.
+PACKAGED_UPDATE_SOURCE_PREFIX = f'app\\updates\\a\\{HEX32}\\payload\\runtime\\sources\\{"f" * 24}'
+PACKAGED_NON_MODULE_DEEPEST = 'skills\\engineering-patterns\\references\\container-orchestration-patterns.md'
+PACKAGED_MODULE_DEEPEST = (
+    'modules\\tool-context-intelligence-transcript\\'
+    'amplifier_module_tool_context_intelligence_transcript\\session_transcript_tool.py'
+)
+PACKAGED_MODULE_INIT = (
+    'modules\\tool-context-intelligence-transcript\\'
+    'amplifier_module_tool_context_intelligence_transcript\\__init__.py'
+)
+
+
+def test_packaged_update_layout_path_budget():
+    assert len(PACKAGED_NON_MODULE_DEEPEST) == 74
+    assert len(PACKAGED_MODULE_DEEPEST) == MODULE_DEPTH == 125
+    assert len(PACKAGED_MODULE_INIT) == 110
+    # Non-module content fits under ordinary Win32 paths at MAX_ROOT (59).
+    non_module_rel = f'{PACKAGED_UPDATE_SOURCE_PREFIX}\\{PACKAGED_NON_MODULE_DEEPEST}'
+    assert fits(FILE, non_module_rel)
+    assert length(non_module_rel) == 230
+    # Deepest module source exceeds MAX_PATH at both a 5-char username root (38) and MAX_ROOT (59).
+    module_rel = f'{PACKAGED_UPDATE_SOURCE_PREFIX}\\{PACKAGED_MODULE_DEEPEST}'
+    init_rel = f'{PACKAGED_UPDATE_SOURCE_PREFIX}\\{PACKAGED_MODULE_INIT}'
+    assert length(module_rel, 38) == 260 and not fits(FILE, module_rel, 38)
+    assert length(init_rel, 38) == 245 and fits(FILE, init_rel, 38)
+    assert length(module_rel) == 281 and not fits(FILE, module_rel)
+    assert length(init_rel) == 266 and not fits(FILE, init_rel)
+
+
 def state_file_rows():
     """A provider module's own state files under their temporary names: the shared home, then an update stage's.
 

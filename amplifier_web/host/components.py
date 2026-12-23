@@ -196,7 +196,11 @@ def _normalized_local_path(source, *, reject_traversal=False):
                 return None
             path /= subpath
     else:
-        path = Path(source)
+        raw_source = source
+        if os.name == 'nt':
+            from ..consumer_runtime import _strip_windows_io_prefix
+            raw_source = _strip_windows_io_prefix(raw_source)
+        path = Path(raw_source)
     if not path.is_absolute():
         return None
     if reject_traversal and '..' in path.parts:
@@ -266,7 +270,7 @@ def _load_packaged_payload(payload, owner, expected_sha, generation_identity, ho
 
 
 def _packaged_portable_source(path, descriptor, payloads, verified_paths, home):
-    from ..consumer_bundles import _verify_member
+    from ..consumer_bundles import _io_path, _verify_member
     from ..staged_sources import owned_path
 
     if path in verified_paths:
@@ -280,20 +284,25 @@ def _packaged_portable_source(path, descriptor, payloads, verified_paths, home):
     if loaded is None:
         return None
     runtime, roots_by_rel, files_by_path = loaded
-    owned_path(path, payload)
-    if not path.exists():
+    io_path = _io_path(path)
+    io_payload = _io_path(payload)
+    owned_path(io_path, io_payload)
+    if any(part.is_junction() for part in (io_path, *io_path.parents)
+           if part == io_payload or part.is_relative_to(io_payload)):
+        raise ValueError('A staged source uses a directory junction.')
+    if not io_path.exists():
         return None
     root_rel = f'runtime/sources/{source_id}'
     uri = roots_by_rel.get(root_rel)
     if uri is None:
         return None
     rel_to_payload = path.relative_to(payload).as_posix()
-    if path.is_dir():
+    if io_path.is_dir():
         prefix = rel_to_payload + '/'
         if not any(member.startswith(prefix) for member in files_by_path):
             return None
         runtime._verify_tree(path)
-    elif path.is_file():
+    elif io_path.is_file():
         entry = files_by_path.get(rel_to_payload)
         if entry is None:
             return None

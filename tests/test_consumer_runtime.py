@@ -1654,3 +1654,385 @@ def test_windows_long_paths_off_runtime_admission_and_tamper_detection(tmp_path)
     finally:
         if native(tmp_path.resolve(strict=True) / "deep-root").exists():
             shutil.rmtree(native(tmp_path.resolve(strict=True) / "deep-root"))
+
+
+def test_windows_path_length_and_long_path_decision_boundaries():
+    """Verify UTF-16 MAX_PATH arithmetic and exact subtree boundaries without mutating os.name."""
+    from amplifier_web.consumer_runtime import (
+        _WINDOWS_DIR_MAX_PATH,
+        _WINDOWS_MAX_PATH,
+        _requires_windows_long_path,
+        _strip_windows_io_prefix,
+        _windows_path_length,
+    )
+
+    assert _WINDOWS_MAX_PATH == 260
+    assert _WINDOWS_DIR_MAX_PATH == 248
+    # ASCII: 1 UTF-16 code unit per character; non-BMP (surrogate pair): 2 UTF-16 code units.
+    assert _windows_path_length("C:\\Users\\charl") == 14
+    assert _windows_path_length("C:\\Users\\\U0001f600") == 11  # 9 ASCII + 2 UTF-16 units
+
+    # Exact 259 vs 260 file boundary (ASCII).
+    folder = "C:\\Users\\charl\\AppData\\Local\\Amplifier\\app\\updates\\a\\" + "a" * 32 + "\\payload"
+    source_root = "runtime/sources/" + "b" * 24
+    mod_rel = f"{source_root}/modules/tool-x"
+    sibling_rel = f"{source_root}/modules/tool-x-y"
+    # len(folder) = 93 -> base + "\\" = 94; target member len = 259 - 94 = 165 vs 166.
+    assert _windows_path_length(folder) == 93
+    prefix_len = len(mod_rel) + 1
+    file_259 = f"{mod_rel}/{'a' * (165 - prefix_len)}"
+    file_260 = f"{mod_rel}/{'a' * (166 - prefix_len)}"
+    assert _windows_path_length(folder) + 1 + _windows_path_length(file_259) == 259
+    assert _windows_path_length(folder) + 1 + _windows_path_length(file_260) == 260
+
+    assert not _requires_windows_long_path(folder, mod_rel, [{"path": file_259}])
+    assert _requires_windows_long_path(folder, mod_rel, [{"path": file_260}])
+
+    # Exact 259 vs 260 boundary with a supplementary Unicode character (2 UTF-16 units, 1 code point).
+    unicode_folder = "C:\\Users\\\U0001f600\\" + "x" * 81  # 10 ASCII + 2 UTF-16 + 81 ASCII = 93 UTF-16 units (92 code points)
+    assert len(unicode_folder) == 92 and _windows_path_length(unicode_folder) == 93
+    assert not _requires_windows_long_path(unicode_folder, mod_rel, [{"path": file_259}])
+    assert _requires_windows_long_path(unicode_folder, mod_rel, [{"path": file_260}])
+
+    # Directory boundary: sibling 'tool-x-y' must NOT trigger long-path mode for 'tool-x'.
+    sibling_long = f"{sibling_rel}/{'z' * 200}.py"
+    assert not _requires_windows_long_path(folder, mod_rel, [{"path": file_259}, {"path": sibling_long}])
+    assert _requires_windows_long_path(folder, sibling_rel, [{"path": file_259}, {"path": sibling_long}])
+
+    # Active path itself is a file (member == active_rel) at 260 vs 259.
+    assert not _requires_windows_long_path(folder, file_259, [{"path": file_259}], is_dir=False)
+    assert _requires_windows_long_path(folder, file_260, [{"path": file_260}], is_dir=False)
+
+    # Active directory reaching _WINDOWS_DIR_MAX_PATH (248) vs 247.
+    dir_247 = f"{source_root}/{'d' * (247 - 94 - len(source_root) - 1)}"
+    dir_248 = dir_247 + "d"
+    assert _windows_path_length(folder) + 1 + _windows_path_length(dir_247) == 247
+    assert _windows_path_length(folder) + 1 + _windows_path_length(dir_248) == 248
+    assert not _requires_windows_long_path(folder, dir_247, [])
+    assert _requires_windows_long_path(folder, dir_248, [])
+
+    # Prefix stripping leaves device/volume namespaces intact while unwrapping drive/UNC forms.
+    assert _strip_windows_io_prefix("\\\\?\\C:\\Users\\charl\\file.py") == "C:\\Users\\charl\\file.py"
+    assert _strip_windows_io_prefix("\\\\?\\UNC\\server\\share\\file.py") == "\\\\server\\share\\file.py"
+    assert _strip_windows_io_prefix("\\\\?\\Volume{1234}\\file.py") == "\\\\?\\Volume{1234}\\file.py"
+
+
+def test_packaged_portable_source_rejects_symlink_escape_and_converts_cleanly(tmp_path, monkeypatch):
+    """Portable source conversion rejects symlinks escaping payload and never emits \\\\?\\."""
+    from amplifier_web.host.components import portable_module_sources
+
+    home = tmp_path / "app"
+    rev, gen = "a" * 40, "c" * 32
+    payload = home / "updates" / "applications" / rev / gen / "payload"
+    payload, root, mod_dir, _site_comp, digest, uri = _packaged_sub_module_payload(payload, revision=rev)
+    monkeypatch.setenv("AMPLIFIER_CONSUMER_BUNDLE", str(payload))
+    monkeypatch.setenv("AMPLIFIER_CONSUMER_BUNDLE_SHA256", digest)
+
+    plan = {"tools": [{"module": "tool-demo", "source": str(mod_dir)}]}
+    converted = portable_module_sources(plan, home)
+    assert converted["tools"][0]["source"] == f"{uri}#subdirectory=modules/tool-demo"
+    assert "\\\\?\\" not in json.dumps(converted)
+
+    # A symlink inside the source tree pointing outside the payload must be rejected (not converted).
+    outside = tmp_path / "outside-target"
+    outside.mkdir()
+    link = root / "escaped-link"
+    link.symlink_to(outside, target_is_directory=True)
+    escaped_plan = {"tools": [{"module": "escaped", "source": str(link)}]}
+    escaped_converted = portable_module_sources(escaped_plan, home)
+    assert escaped_converted["tools"][0]["source"] == str(link)
+
+
+def test_windows_long_paths_off_packaged_module_import_and_core_validation(tmp_path, monkeypatch):
+    """Native Windows regression: packaged modules at >= 260 chars import and validate with LongPathsEnabled=0.
+
+    Exercises real Foundation source_resolution_policy + ModuleActivator + BundleModuleResolver
+    + activate_bundle_package and real Core ModuleLoader.load() at both the 38-char root shape
+    (__init__.py < 260, submodule == 260) and the 59-char MAX_ROOT shape (__init__.py >= 260,
+    submodule >= 280), plus portable_module_sources persistence checks.
+    """
+    if os.name != "nt":
+        pytest.skip("Native Windows long-paths-off test")
+    import asyncio
+    import importlib
+    import shutil
+    from amplifier_core.loader import ModuleLoader
+    from amplifier_foundation.bundle._prepared import BundleModuleResolver
+    from amplifier_foundation.modules.activator import ModuleActivator
+    from amplifier_foundation.sources.policy import (
+        check_prepared_source,
+        source_resolution_policy,
+    )
+    from amplifier_web.consumer_bundles import _io_path, manifest_digest
+    from amplifier_web.consumer_runtime import _load_runtime_for_worker, load_runtime
+    from amplifier_web.host.components import portable_module_sources
+
+    def native(path: Path) -> Path:
+        return _io_path(path)
+
+    # Control: verify LongPathsEnabled is actually off AND ordinary Python import fails at 260 chars.
+    control_root = tmp_path.resolve(strict=True) / "lp-mod-ctrl"
+    ctrl_pkg = control_root / ("p" * max(1, 224 - len(str(control_root)))) / "amplifier_module_lp_ctrl_pkg"
+    ctrl_sub = ctrl_pkg / "sub_ctrl_module.py"
+    while len(str(ctrl_sub)) < 260:
+        ctrl_pkg = ctrl_pkg.parent / (ctrl_pkg.parent.name + "x") / "amplifier_module_lp_ctrl_pkg"
+        ctrl_sub = ctrl_pkg / "sub_ctrl_module.py"
+    try:
+        native(ctrl_pkg).mkdir(parents=True, exist_ok=True)
+        native(ctrl_pkg / "__init__.py").write_text("from .sub_ctrl_module import VALUE\n", encoding="utf-8")
+        native(ctrl_sub).write_text("VALUE = 'ctrl'\n", encoding="utf-8")
+        if ctrl_sub.is_file():
+            reason = "Windows LongPathsEnabled is on; run in the native long-paths-off CI job"
+            if os.environ.get("AMPLIFIER_REQUIRE_LONG_PATHS_OFF") == "1":
+                pytest.fail(reason)
+            pytest.skip(reason)
+        ctrl_parent = str(ctrl_pkg.parent)
+        sys.path.insert(0, ctrl_parent)
+        try:
+            with pytest.raises(ModuleNotFoundError):
+                importlib.import_module("amplifier_module_lp_ctrl_pkg")
+        finally:
+            if ctrl_parent in sys.path:
+                sys.path.remove(ctrl_parent)
+            for mod_name in [k for k in sys.modules if k.startswith("amplifier_module_lp_ctrl_pkg")]:
+                sys.modules.pop(mod_name, None)
+    finally:
+        if native(control_root).exists():
+            shutil.rmtree(native(control_root))
+
+    def build_module_payload(payload_dir: Path, *, tag: str, pad_dir: str) -> dict:
+        source_rel = "runtime/sources/" + "e" * 24
+        site_rel = "python/Lib/site-packages"
+        uri = f"git+https://github.com/example/ci-longpath-{tag}@main"
+        deep_mod_id = f"tool-lp-deep-{tag}"
+        deep_pkg = f"amplifier_module_tool_lp_deep_{tag}"
+        deep_mod_rel = f"{source_rel}/modules/{pad_dir}"
+        short_mod_id = f"tool-lp-short-{tag}"
+        short_pkg = f"amplifier_module_tool_lp_short_{tag}"
+        short_mod_rel = f"{source_rel}/m/{short_mod_id}"
+        fixture_mod_id = f"tool-lp-fixture-{tag}"
+        fixture_pkg = f"amplifier_module_tool_lp_fixture_{tag}"
+        fixture_mod_rel = f"{source_rel}/m/{fixture_mod_id}"
+        sub_bundle_rel = f"{source_rel}/sub-bundle"
+
+        def mod_init(pkg_name: str, tool_name: str, *, import_sub: bool) -> bytes:
+            body = (
+                "from .sub_tool import TOOL_VALUE\n" if import_sub else "TOOL_VALUE = 'direct'\n"
+            ) + (
+                "__amplifier_module_type__ = 'tool'\n"
+                "class _Tool:\n"
+                f"    name = '{tool_name}'\n"
+                "    description = 'long-path regression tool'\n"
+                "    input_schema = {'type': 'object', 'properties': {}}\n"
+                "    async def execute(self, input):\n"
+                "        return {'value': TOOL_VALUE}\n"
+                "async def mount(coordinator, config=None):\n"
+                "    tool = _Tool()\n"
+                "    if coordinator is not None:\n"
+                "        await coordinator.mount('tools', tool, name=tool.name)\n"
+                "    return tool\n"
+            )
+            return body.encode("utf-8")
+
+        wheels = [
+            {"name": f"amplifier-bundle-lp-{tag}", "version": "1.0.0", "sha256": "1" * 64},
+            {"name": f"amplifier-sub-bundle-lp-{tag}", "version": "1.0.0", "sha256": "2" * 64},
+            {"name": f"amplifier-module-{deep_mod_id}", "version": "1.0.0", "sha256": "3" * 64},
+            {"name": f"amplifier-module-{short_mod_id}", "version": "1.0.0", "sha256": "4" * 64},
+            {"name": f"amplifier-module-{fixture_mod_id}", "version": "1.0.0", "sha256": "5" * 64},
+        ]
+        packages = [
+            {"path": ".", "name": wheels[0]["name"], "version": "1.0.0", "wheel_sha256": wheels[0]["sha256"]},
+            {"path": "sub-bundle", "name": wheels[1]["name"], "version": "1.0.0", "wheel_sha256": wheels[1]["sha256"]},
+            {"path": f"modules/{pad_dir}", "name": wheels[2]["name"], "version": "1.0.0", "wheel_sha256": wheels[2]["sha256"]},
+            {"path": f"m/{short_mod_id}", "name": wheels[3]["name"], "version": "1.0.0", "wheel_sha256": wheels[3]["sha256"]},
+            {"path": f"m/{fixture_mod_id}", "name": wheels[4]["name"], "version": "1.0.0", "wheel_sha256": wheels[4]["sha256"]},
+        ]
+        sources_doc = json.dumps({
+            "schema_version": 1,
+            "sources": [{"uri": uri, "revision": "e" * 40, "root": source_rel, "packages": packages}],
+        }).encode("utf-8")
+        bodies = {
+            "python/python.exe": b"fixture interpreter\n",
+            "runtime/sources.json": sources_doc,
+            f"{source_rel}/pyproject.toml": f'[project]\nname="{wheels[0]["name"]}"\nversion="1.0.0"\ndependencies=[]\n'.encode(),
+            f"{source_rel}/bundle.md": b"---\nbundle:\n  name: lp-test\n  version: 1.0.0\n---\n",
+            f"{sub_bundle_rel}/pyproject.toml": f'[project]\nname="{wheels[1]["name"]}"\nversion="1.0.0"\ndependencies=[]\n'.encode(),
+            f"{sub_bundle_rel}/bundle.md": b"---\nbundle:\n  name: lp-sub\n  version: 1.0.0\n---\n",
+            f"{deep_mod_rel}/pyproject.toml": f'[project]\nname="{wheels[2]["name"]}"\nversion="1.0.0"\ndependencies=[]\n'.encode(),
+            f"{deep_mod_rel}/{deep_pkg}/__init__.py": mod_init(deep_pkg, deep_mod_id, import_sub=True),
+            f"{deep_mod_rel}/{deep_pkg}/sub_tool.py": f"TOOL_VALUE = 'from-packaged-{tag}'\n".encode(),
+            f"{short_mod_rel}/pyproject.toml": f'[project]\nname="{wheels[3]["name"]}"\nversion="1.0.0"\ndependencies=[]\n'.encode(),
+            f"{short_mod_rel}/{short_pkg}/__init__.py": mod_init(short_pkg, short_mod_id, import_sub=False),
+            f"{fixture_mod_rel}/pyproject.toml": f'[project]\nname="{wheels[4]["name"]}"\nversion="1.0.0"\ndependencies=[]\n'.encode(),
+            f"{fixture_mod_rel}/{fixture_pkg}/__init__.py": mod_init(fixture_pkg, fixture_mod_id, import_sub=False),
+            f"{fixture_mod_rel}/tests/fixtures/{'f' * 120}/unused.json": b"{}\n",
+            f"{site_rel}/placeholder/__init__.py": b"# site-packages\n",
+        }
+        files = []
+        for rel, body in sorted(bodies.items()):
+            target = payload_dir / rel
+            native(target.parent).mkdir(parents=True, exist_ok=True)
+            native(target).write_bytes(body)
+            files.append({
+                "path": rel,
+                "size": len(body),
+                "mode": 0o644,
+                "sha256": hashlib.sha256(body).hexdigest(),
+            })
+        manifest = {
+            "schema_version": 1, "product": "amplifier-unified", "version": "0.145.24",
+            "source": "a" * 40, "target": "windows-x86_64", "python": "python/python.exe",
+            "files": files,
+            "runtime": {"schema_version": 1, "sources": "runtime/sources.json",
+                        "profiles": ["work"], "local_roots": [site_rel]},
+            "build_inputs": {"wheels": wheels},
+        }
+        native(payload_dir / "bundle.json").write_bytes(json.dumps(manifest).encode("utf-8"))
+        return {
+            "uri": uri,
+            "source_root": payload_dir / source_rel,
+            "sub_bundle_root": payload_dir / sub_bundle_rel,
+            "deep_mod_id": deep_mod_id,
+            "deep_pkg": deep_pkg,
+            "deep_uri": f"{uri}#subdirectory=modules/{pad_dir}",
+            "deep_init": payload_dir / deep_mod_rel / deep_pkg / "__init__.py",
+            "deep_sub": payload_dir / deep_mod_rel / deep_pkg / "sub_tool.py",
+            "short_mod_id": short_mod_id,
+            "short_pkg": short_pkg,
+            "short_uri": f"{uri}#subdirectory=m/{short_mod_id}",
+            "fixture_mod_id": fixture_mod_id,
+            "fixture_pkg": fixture_pkg,
+            "fixture_uri": f"{uri}#subdirectory=m/{fixture_mod_id}",
+        }
+
+    class _FakeCoordinator:
+        def __init__(self, resolver):
+            self._resolver = resolver
+            self.mounted = {}
+
+        def get(self, name):
+            if name == "module-source-resolver":
+                return self._resolver
+            raise ValueError(name)
+
+        async def mount(self, mount_point, obj, name=None):
+            self.mounted[(mount_point, name)] = obj
+
+    async def exercise_case(tag: str, *, require_init_over_limit: bool):
+        case_root = tmp_path.resolve(strict=True) / f"lp-case-{tag}"
+        payload_dir = case_root / "app" / "updates" / "a" / ("8" * 32) / "payload"
+        # Size pad_dir so sub_tool.py is exactly 260 (Case 1) or __init__.py >= 266 & sub_tool.py >= 280 (Case 2).
+        probe_base = len(str(payload_dir / "runtime" / "sources" / ("e" * 24) / "modules")) + 1
+        pkg_len = len(f"amplifier_module_tool_lp_deep_{tag}")
+        target_sub_len = 281 if require_init_over_limit else 260
+        pad_len = max(8, target_sub_len - probe_base - 1 - pkg_len - 1 - len("sub_tool.py"))
+        pad_dir = "t" * pad_len
+
+        added_sys_paths = []
+        created_modules = []
+        try:
+            info = build_module_payload(payload_dir, tag=tag, pad_dir=pad_dir)
+            if require_init_over_limit:
+                assert len(str(info["deep_init"])) >= 260
+                assert len(str(info["deep_sub"])) >= 280
+                assert not info["deep_init"].is_file()
+            else:
+                assert len(str(info["deep_init"])) < 260
+                assert len(str(info["deep_sub"])) >= 260
+                assert info["deep_init"].is_file()
+            assert not info["deep_sub"].is_file()
+
+            digest = manifest_digest(payload_dir)
+            runtime = _load_runtime_for_worker(payload_dir, expected_sha256=digest)
+            assert load_runtime(payload_dir, expected_sha256=digest).sha256 == digest
+
+            with source_resolution_policy(runtime.admit, allow_source_fallthrough=True):
+                # 1. purpose="source" stays ordinary (no \\?\) even for the deep URI.
+                source_admitted = runtime.admit(info["deep_uri"], base_path=case_root, purpose="source")
+                assert not str(source_admitted.active_path).startswith("\\\\?\\")
+                assert not str(source_admitted.source_root).startswith("\\\\?\\")
+
+                # 2. activate_bundle_package on both top-level and subdirectory bundle roots succeeds.
+                activator = ModuleActivator(cache_dir=case_root / "cache", install_deps=False, base_path=case_root)
+                await activator.activate_bundle_package(info["source_root"], module_sources=[info["deep_uri"]])
+                await activator.activate_bundle_package(info["sub_bundle_root"], module_sources=[info["deep_uri"]])
+
+                # 3. Activate deep, short, and fixture-only-long modules.
+                deep_path = await activator.activate(info["deep_mod_id"], info["deep_uri"])
+                short_path = await activator.activate(info["short_mod_id"], info["short_uri"])
+                fixture_path = await activator.activate(info["fixture_mod_id"], info["fixture_uri"])
+                added_sys_paths.extend([str(deep_path), str(short_path), str(fixture_path)])
+
+                assert str(deep_path).startswith("\\\\?\\")
+                assert not str(short_path).startswith("\\\\?\\")
+                assert str(fixture_path).startswith("\\\\?\\")
+
+                # 4. Repeated check_prepared_source with and without source_hint succeeds.
+                check_prepared_source(deep_path, source_hint=info["deep_uri"], purpose="package")
+                check_prepared_source(deep_path, source_hint=None, purpose="package")
+
+                # 5. Real Core ModuleLoader.load(..., coordinator=...) validates and mounts all three,
+                #    plus a second load of the same module ID exercises Core's cached-path check.
+                resolver = BundleModuleResolver(
+                    {
+                        info["deep_mod_id"]: deep_path,
+                        info["short_mod_id"]: short_path,
+                        info["fixture_mod_id"]: fixture_path,
+                    },
+                    activator=activator,
+                )
+                coordinator = _FakeCoordinator(resolver)
+                loader = ModuleLoader(coordinator=coordinator)
+                created_modules.extend([info["deep_pkg"], info["short_pkg"], info["fixture_pkg"]])
+
+                mount_fn = await loader.load(
+                    info["deep_mod_id"], source_hint=info["deep_uri"], coordinator=coordinator
+                )
+                tool = await mount_fn(coordinator)
+                assert (await tool.execute({}))["value"] == f"from-packaged-{tag}"
+
+                # Cached second load (with and without hint) must match without refusal.
+                mount_fn_cached = await loader.load(
+                    info["deep_mod_id"], source_hint=info["deep_uri"], coordinator=coordinator
+                )
+                assert (await (await mount_fn_cached(coordinator)).execute({}))["value"] == f"from-packaged-{tag}"
+                mount_fn_no_hint = await loader.load(info["deep_mod_id"], coordinator=coordinator)
+                assert (await (await mount_fn_no_hint(coordinator)).execute({}))["value"] == f"from-packaged-{tag}"
+
+                # Confirm the imported module actually came from the packaged runtime/sources tree.
+                loaded_mod = sys.modules[info["deep_pkg"]]
+                assert loaded_mod.__file__ is not None
+                assert Path(loaded_mod.__file__).resolve() == native(info["deep_init"]).resolve()
+
+                # Short and fixture-only-long modules also load cleanly.
+                short_tool = await (await loader.load(
+                    info["short_mod_id"], source_hint=info["short_uri"], coordinator=coordinator
+                ))(coordinator)
+                assert (await short_tool.execute({}))["value"] == "direct"
+                fixture_tool = await (await loader.load(
+                    info["fixture_mod_id"], source_hint=info["fixture_uri"], coordinator=coordinator
+                ))(coordinator)
+                assert (await fixture_tool.execute({}))["value"] == "direct"
+
+            # 6. Persisted mount plan conversion strips \\?\ and emits portable git+ URI.
+            monkeypatch.setenv("AMPLIFIER_CONSUMER_BUNDLE", str(payload_dir))
+            monkeypatch.setenv("AMPLIFIER_CONSUMER_BUNDLE_SHA256", digest)
+            converted = portable_module_sources(
+                {"tools": [{"module": info["deep_mod_id"], "source": str(deep_path)}]},
+                case_root / "app",
+            )
+            assert converted["tools"][0]["source"] == info["deep_uri"]
+            assert "\\\\?\\" not in json.dumps(converted)
+        finally:
+            for entry in added_sys_paths:
+                while entry in sys.path:
+                    sys.path.remove(entry)
+            for prefix in created_modules:
+                for mod_name in [k for k in sys.modules if k == prefix or k.startswith(prefix + ".")]:
+                    sys.modules.pop(mod_name, None)
+            if native(case_root).exists():
+                shutil.rmtree(native(case_root))
+
+    asyncio.run(exercise_case("c38", require_init_over_limit=False))
+    asyncio.run(exercise_case("c59", require_init_over_limit=True))
