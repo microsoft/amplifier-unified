@@ -936,7 +936,14 @@ class Computers:
                 receipts.append({'isError': True, 'message': str(exc),
                     'effect': 'unknown', 'taskId': record['taskId']})
         self.activity[sid] = {'state': 'interrupted', 'summary': 'Interrupted', 'canInterrupt': False}
-        return {'state': 'interrupted', 'results': receipts, 'effects': 'not_rolled_back'}
+        handoff_mgr = getattr(self.service, 'browser_handoff', None)
+        cancelled_handoffs = await handoff_mgr.cancel_for_interrupt(sid) if handoff_mgr is not None else []
+        return {
+            'state': 'interrupted',
+            'results': receipts,
+            'effects': 'not_rolled_back',
+            **({'cancelledHandoffs': cancelled_handoffs} if cancelled_handoffs else {}),
+        }
 
     async def probe_readiness(self, identity, *, passive=False):
         bridge = self.guest_bridge(identity)
@@ -1833,6 +1840,16 @@ class Computers:
                     raise AppError('Computer method must be a string.')
                 if name == CALL and isinstance(arguments.get('method'), str) and arguments['method'].strip() == 'caller.handoff':
                     raise AppError('Use Computers → Manage for private setup. Handoff credentials do not belong in agent transcripts.', 403)
+                if name == CALL and isinstance(arguments.get('method'), str) and arguments['method'].strip().startswith('browser.handoff'):
+                    raise AppError('Use computers.handoff.request for interactive browser handoffs.', 403)
+                handoff_mgr = getattr(self.service, 'browser_handoff', None)
+                call_target = arguments.get('target') or (arguments.get('params') or {}).get('target') or (target if operation == 'preview' else None)
+                if handoff_mgr is not None and handoff_mgr.is_observation_blocked(sid, identity, call_target):
+                    raise AppError(
+                        'Observation, screenshots, and automated input are blocked while an interactive browser handoff is active.',
+                        403,
+                        code='handoff_observation_blocked',
+                    )
                 arguments = self._hydrate_work_arguments(sid, identity, name, arguments)
                 self._check_deterministic_mode(sid, name)
                 arguments = self._inject_overlay_exclusions(identity, name, arguments)
