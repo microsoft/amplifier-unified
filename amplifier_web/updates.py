@@ -653,6 +653,7 @@ class UpdateManager:
         elif state.get('phase') in {'checking','staging','validating','activating'}:
             if state.get('phase')=='activating':state['pendingApp']=None
             state.update(phase='interrupted', detail='The update was interrupted; installed sources were not replayed.')
+        state['downloadProgress'] = None
         state.setdefault('phase', 'idle')
         # A read-only manual verifier interrupted by host exit is not replayed.
         for result in state.get('manualHandoffResults', {}).values():
@@ -739,8 +740,10 @@ class UpdateManager:
     def _derive_state(self):
         """Refresh the publication fields under service.lock; report any change."""
         state = self.service.state['updates']
-        fields = ('blockers', 'activation', 'detail', 'currentStatus', 'forceRestartTarget', 'safeResumeTarget', 'updateAction')
+        fields = ('blockers', 'activation', 'detail', 'currentStatus', 'forceRestartTarget', 'safeResumeTarget', 'updateAction', 'downloadProgress')
         before = tuple(state.get(key) for key in fields)
+        if state.get('phase') != 'staging':
+            state['downloadProgress'] = None
         from .update_health import activation, publish as publish_health, PREPARED_STARTING, PREPARED_WAITING
         state['blockers'] = self.blockers() if self.requires_idle(state) else []
         state['activation'] = activation(self)

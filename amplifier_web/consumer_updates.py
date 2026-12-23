@@ -508,7 +508,7 @@ async def available_release(read, legacy, target=None):
     return release, revision, delivery
 
 
-async def download(folder, delivery, *, version, target, home=None):
+async def download(folder, delivery, *, version, target, home=None, on_progress=None):
     """Fetch only the selected sealed archive; never resolve packages."""
     import asyncio
     import hashlib
@@ -528,6 +528,8 @@ async def download(folder, delivery, *, version, target, home=None):
                     and previous.get("target") == delivery["target"]):
                 retained = Path(home) / "updates/consumer-downloads" / current["generation"] / "runtime.zip"
         options = {"retained_runtime": retained} if retained is not None else {}
+        if on_progress is not None:
+            options["on_progress"] = on_progress
         return await _settled_thread(release_channels.download, delivery["recipe"], Path(folder),
                                      cancelled=cancelled, on_cancel=cancelled.set, **options)
     folder = Path(folder)
@@ -544,6 +546,14 @@ async def download(folder, delivery, *, version, target, home=None):
         async with asyncio.timeout(900), httpx.AsyncClient(timeout=httpx.Timeout(900, connect=15, read=30)) as client:
             async with artifacts._get(client, delivery["url"]) as response:
                 response.raise_for_status()
+                total_bytes = None
+                headers = getattr(response, "headers", None)
+                if headers is not None and not headers.get("content-encoding"):
+                    raw_length = headers.get("content-length")
+                    if isinstance(raw_length, str) and raw_length.isdigit():
+                        parsed = int(raw_length)
+                        if parsed > 0:
+                            total_bytes = parsed
                 checksum, size = hashlib.sha256(), 0
                 with temporary.open("xb") as output:
                     owned = True
@@ -553,6 +563,13 @@ async def download(folder, delivery, *, version, target, home=None):
                             raise ValueError("Consumer release archive exceeds its bound")
                         checksum.update(chunk)
                         output.write(chunk)
+                        if total_bytes is not None and size > total_bytes:
+                            total_bytes = None
+                        if on_progress is not None:
+                            try:
+                                on_progress(size, total_bytes)
+                            except Exception:
+                                pass
         if checksum.hexdigest() != delivery["sha256"]:
             raise ValueError("Consumer archive differs from the selected release")
         temporary.rename(final)

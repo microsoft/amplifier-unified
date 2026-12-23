@@ -785,9 +785,99 @@ async def _stage_consumer(manager, release, extras):
     # Download belongs to the attempt, outside the not-yet-created generation.
     download_folder = manager.directory / 'consumer-downloads' / generation
     host_graph = manager.diagnostics.sync('host-components', components.installed_graph)
-    await manager.publish(phase='staging', detail='Preparing the complete app update…', error=None)
-    archive = await manager.diagnostics.run('candidate-artifact', consumer_updates.download,
-        download_folder, selection, version=version, target=selection['target'], home=manager.home)
+    total_bytes = None
+    if selection.get('kind') == 'composed':
+        from . import release_channels
+        total_bytes = sum(selection['recipe'][name]['size'] for name in release_channels.FILES)
+    initial_progress = {
+        'stage': 'downloading',
+        'version': version,
+        'bytesDownloaded': 0,
+        'totalBytes': total_bytes,
+        'percent': 0 if total_bytes else None,
+    }
+    await manager.publish(phase='staging', detail=f'Downloading Amplifier v{version}…',
+                          error=None, downloadProgress=initial_progress)
+    loop = asyncio.get_running_loop()
+    progress_closed = False
+    latest_payload = None
+    progress_task = None
+    last_published_at = time.monotonic()
+    last_percent = 0 if total_bytes else None
+    last_bytes = 0
+    min_interval = 1.0
+    indeterminate_step = 16 * 1024 * 1024
+
+    async def _drain_progress():
+        nonlocal latest_payload
+        while latest_payload is not None and not progress_closed:
+            payload = latest_payload
+            latest_payload = None
+            try:
+                async with manager.service.lock:
+                    if progress_closed or manager.service.state['updates'].get('phase') != 'staging':
+                        return
+                    manager.service.state['updates']['downloadProgress'] = payload
+                    manager.service._publish_progress(
+                        session_ids=set(), record_only=True, global_keys={'updates'})
+            except Exception:
+                return
+
+    def _schedule_progress(payload):
+        nonlocal latest_payload, progress_task
+        if progress_closed:
+            return
+        latest_payload = payload
+        if progress_task is None or progress_task.done():
+            progress_task = loop.create_task(_drain_progress())
+
+    def _on_download_progress(downloaded, total):
+        nonlocal last_published_at, last_percent, last_bytes
+        if progress_closed:
+            return
+        now = time.monotonic()
+        if isinstance(total, int) and total > 0:
+            clamped = max(0, min(int(downloaded), total))
+            percent = max(0, min(100, (clamped * 100) // total))
+            done = clamped >= total
+            if not done and (percent == last_percent or now - last_published_at < min_interval):
+                return
+            last_percent = percent
+            last_bytes = clamped
+            last_published_at = now
+            payload = {
+                'stage': 'downloading',
+                'version': version,
+                'bytesDownloaded': clamped,
+                'totalBytes': total,
+                'percent': percent,
+            }
+        else:
+            clamped = max(0, int(downloaded))
+            if clamped - last_bytes < indeterminate_step or now - last_published_at < min_interval:
+                return
+            last_bytes = clamped
+            last_published_at = now
+            payload = {
+                'stage': 'downloading',
+                'version': version,
+                'bytesDownloaded': clamped,
+                'totalBytes': None,
+                'percent': None,
+            }
+        try:
+            loop.call_soon_threadsafe(_schedule_progress, payload)
+        except Exception:
+            pass
+
+    try:
+        archive = await manager.diagnostics.run('candidate-artifact', consumer_updates.download,
+            download_folder, selection, version=version, target=selection['target'],
+            home=manager.home, on_progress=_on_download_progress)
+    finally:
+        progress_closed = True
+    await manager.publish(phase='validating', detail=f'Unpacking and verifying Amplifier v{version}…',
+                          downloadProgress=None)
     candidate = await manager.diagnostics.run('candidate-probe', consumer_updates.stage_candidate,
         manager.home, archive, delivery=selection, revision=release['revision'], version=version,
         target=selection['target'], generation=generation, publish_receipt=False)
