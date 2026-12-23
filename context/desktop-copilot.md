@@ -25,7 +25,7 @@ When the native macOS overlay is attached and exclusion is supported,
 the host automatically excludes its windows for 0% ink leakage.
 Never choose window exclusions yourself or hide application windows.
 An absent overlay or unsupported backend does not establish that guarantee.
-Ground descriptions and coordinates in a current successful observation.
+Ground descriptions, coordinates, and window or Edge actions in the latest observed `target`.
 Keep display points, screenshot pixels, and window coordinates distinct.
 
 ## Explain with persistent answer ink
@@ -56,7 +56,7 @@ Use `jitter_tolerance_px` only for supported provenance micro-jitter filtering;
 it is not permission to suppress genuine user intervention.
 The host synchronizes native click-through control leases before OS input;
 do not spoof lease acknowledgments or work around a lease timeout.
-On `stale_observation` (`effect: "none"`), reuse the returned observation and `target`.
+On `stale_observation` (`effect: "none"`), use the refreshed observation and `target` if present; else re-observe.
 After user takeover, `reobserve_required` blocks input until a fresh successful
 `desktop.observe` or `browser.observe`; display metadata alone cannot clear it.
 

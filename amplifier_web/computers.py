@@ -221,6 +221,40 @@ def _is_visual_observe_call(name, arguments, operation=None):
         and arguments.get('method') in {'desktop.observe', 'browser.observe'})
 
 
+def _extract_reach_timings(envelope):
+    """Extract numeric per-stage timings from a Reach response, including batch steps."""
+    if not isinstance(envelope, dict):
+        return None
+    merged = {}
+
+    def absorb(timings, *, accumulate=False):
+        if not isinstance(timings, dict):
+            return
+        for key, val in timings.items():
+            if type(val) not in {int, float} or not (0 <= val < 2**63):
+                continue
+            if accumulate and key in merged:
+                merged[key] = round(merged[key] + val, 2) if isinstance(val, float) or isinstance(merged[key], float) else merged[key] + val
+            else:
+                merged[key] = val
+
+    steps = envelope.get('steps')
+    if isinstance(steps, list):
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            step_res = step.get('result')
+            if isinstance(step_res, dict):
+                step_timings = step_res.get('timings')
+                if isinstance(step_timings, dict):
+                    absorb({k: v for k, v in step_timings.items() if k != 'total_ms'}, accumulate=True)
+    inner = envelope.get('result')
+    if isinstance(inner, dict):
+        absorb(inner.get('timings'))
+    absorb(envelope.get('timings'))
+    return merged or None
+
+
 def _extract_takeover_signal(result):
     """Read structured control outcomes, never screen text or arbitrary tool data."""
     codes = {'user_takeover', 'human_activity', 'control_interrupted',
@@ -1624,6 +1658,15 @@ class Computers:
             steps = [result]
         if not isinstance(steps, list):
             return result
+        def _merge_exclusions(container, extra_outer=None):
+            excluded = container.get('exclude_window_ids')
+            if excluded is None:
+                excluded = []
+            if not isinstance(excluded, list) or any(type(wid) is not int for wid in excluded):
+                return None
+            outer_list = extra_outer if isinstance(extra_outer, list) and all(type(wid) is int for wid in extra_outer) else []
+            return {**container, 'exclude_window_ids': sorted(set(excluded) | set(outer_list) | set(ids))}
+
         for step in steps:
             if not isinstance(step, dict):
                 continue
@@ -1632,26 +1675,27 @@ class Computers:
                 step_params = step.get('params', {})
                 if not isinstance(step_params, dict):
                     continue
-                excluded = step_params.get('exclude_window_ids', [])
-                if not isinstance(excluded, list) or any(type(wid) is not int for wid in excluded):
-                    continue
-                step['params'] = {**step_params, 'exclude_window_ids': sorted(set(excluded) | set(ids))}
+                merged = _merge_exclusions(step_params)
+                if merged is not None:
+                    step['params'] = merged
             elif step_method == 'desktop.action':
                 step_params = step.get('params', {})
                 if not isinstance(step_params, dict) or step_params.get('action') != 'clipboard_capture':
                     continue
-                action_params = step_params.get('params', {})
+                raw_action_params = step_params.get('params')
+                action_params = {} if raw_action_params is None else raw_action_params
                 if not isinstance(action_params, dict):
                     continue
-                if step_params.get('include_overlays') is True or action_params.get('include_overlays') is True:
+                include_overlays = (
+                    action_params['include_overlays']
+                    if 'include_overlays' in action_params
+                    else step_params.get('include_overlays')
+                )
+                if include_overlays is True:
                     continue
-                excluded = action_params.get('exclude_window_ids', [])
-                if not isinstance(excluded, list) or any(type(wid) is not int for wid in excluded):
-                    continue
-                step['params'] = {
-                    **step_params,
-                    'params': {**action_params, 'exclude_window_ids': sorted(set(excluded) | set(ids))},
-                }
+                merged = _merge_exclusions(action_params, extra_outer=step_params.get('exclude_window_ids'))
+                if merged is not None:
+                    step['params'] = {**step_params, 'params': merged}
         return result
 
     @staticmethod
@@ -1945,14 +1989,14 @@ class Computers:
                             except AppError:
                                 pass
                     result = self._tokenize_work_result(sid, identity, epoch, selection_epoch, result)
-                    observed_envelope = payload(result) if not result.get('isError') else {}
-                    observed_result = observed_envelope
+                    try:
+                        observed_envelope = payload({**result, 'isError': False})
+                    except (ValueError, TypeError, KeyError, AppError):
+                        observed_envelope = {}
+                    observed_result = observed_envelope if not result.get('isError') else {}
                     if isinstance(observed_result, dict) and 'request_id' in observed_result and isinstance(observed_result.get('result'), dict):
                         observed_result = observed_result['result']
-                    if isinstance(observed_envelope, dict) and isinstance(observed_envelope.get('timings'), dict):
-                        op_reach_timings = observed_envelope['timings']
-                    elif isinstance(observed_result, dict) and isinstance(observed_result.get('timings'), dict):
-                        op_reach_timings = observed_result['timings']
+                    op_reach_timings = _extract_reach_timings(observed_envelope)
                     returned_target = observed_result.get('target') if isinstance(observed_result, dict) else None
                     if result.get('isError'):
                         from .computer_resolution import invalidate_client_defaults, is_revocation_error

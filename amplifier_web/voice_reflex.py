@@ -1077,7 +1077,7 @@ async def _execute_plan(
                 # Keep retry addressed to prof_target — never rebind window_update to the observed tab or its work ref.
                 res = await _reach_action_fast(
                     computers, session_id, "browser.action", action_params,
-                    command_id=f"{command_id}:focus_prof:bound",
+                    command_id=f"{command_id}:focus_prof:retry",
                     cancel_check=cancel_check,
                 )
         if timing:
