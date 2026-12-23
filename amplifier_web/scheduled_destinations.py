@@ -20,8 +20,7 @@ def creation_guard(schedules, source, identity, destination, *, stage='conversat
 
 async def create_destination(schedules, current, run):
     app, sid, identity = schedules.app, current['sessionId'], run['destinationSessionId']
-    owner = app._session(sid, hydrate=False)
-    config = current.get('newTaskConfiguration') or schedules._new_task_configuration(owner)
+    config = current['newTaskConfiguration']
     location = {'location': {'kind': 'managed'}} if is_managed(config) else {'workspace': config['workspace']}
     selection = config.get('selection')
     rejected = False
@@ -42,7 +41,7 @@ async def create_destination(schedules, current, run):
     try:
         create_args = {
             'id': identity, 'select': False, 'title': current['newTaskTitle'],
-            **location, 'bundle': config.get('bundle') or owner['bundle'],
+            **location, 'bundle': config['bundle'],
             'scheduledRun': {'sessionId': sid, 'runId': run['id']},
         }
         if selection:

@@ -63,7 +63,11 @@ before activation. Routine app or bundle updates (such as updated built-in
 agents, hooks, or tools) do not trigger `needs_review` or block future runs;
 each occurrence boots cleanly on the current installed bundle while copying
 lightweight user controls (`budget`, `capacity`, `configurator`, `mode`,
-`selection`) from the owner's `control-state.json`. The source objective is
+`selection`) from the owner's `control-state.json` and carrying over per-chat
+session file-access deny lists (`denied_write_paths`, `denied_read_paths`, and
+`tool-search` `denied_paths`, never allowlists or session-scoped module
+sources). For workspace-backed schedules, a missing workspace folder holds the
+schedule for review rather than silently recreating it. The source objective is
 independent: its pause or completion does not pause a separately authorized
 new-task schedule. Pause/cancel the schedule to stop future creation; a source
 conversation Stop or execution-folder change still requires schedule review.
@@ -132,9 +136,10 @@ provider work. Live provider behavior, physical voice and deployment are not
 claimed by that fixture. Source composition and release remain integration work.
 
 New-task validation additionally covers no source objective, independent source
-pause, exact configuration hashes, mode changes, UI/agent provenance, recurring
-distinct destinations, wrong-session report rejection, creation/admission failure
-boundaries, and full host restart with no replay. The new Chromium fixture uses
+pause, reviewed bundle/model binding across owner updates, per-chat deny-list
+preservation, missing workspace refusal, mode changes, UI/agent provenance,
+recurring distinct destinations, wrong-session report rejection,
+creation/admission failure boundaries, and full host restart with no replay. The new Chromium fixture uses
 production host/worker/loop execution with a deterministic local provider and two
 real scheduled generations. It makes no paid calls and does not claim remote
 provider acceptance; same-task configured-provider evidence remains separately

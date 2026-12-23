@@ -3845,7 +3845,7 @@ class AppService:
                             assignment['members'][session['id']]['status'] = 'bound'
                             self.assignments.save(assignment)
                     reused = (self._reusable_internal(session) if args.get('purpose') and not args.get('id')
-                              and not prepared_identity and not args.get('inheritConfiguration') and not args.get('scheduledRun') and not args.get('selection') else None)
+                              and not prepared_identity and not args.get('inheritConfiguration') and not args.get('selection') else None)
                     if reused is None:
                         apply(self, session, inherited)
                         from .collaboration import CREATION
@@ -3875,7 +3875,7 @@ class AppService:
                         session['agentCreated'] = True
                     from .attachments import compact_images_for_new_chat
                     if (session.get('sessionKind') == 'root' and not session.get('externalAgent')
-                            and origin in {'ui', 'user'} and not args.get('inheritConfiguration') and not args.get('scheduledRun')
+                            and origin in {'ui', 'user'} and not args.get('inheritConfiguration')
                             and not caller_session_id and compact_images_for_new_chat(self.data_dir, session['workspace'], session['id'])):
                         session['composerImageReferences'] = True
                     if args.get('fromDraft') and command_id:

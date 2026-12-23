@@ -199,16 +199,61 @@ def _rebind_managed_workspace(plan, source_workspace, target_workspace):
     return rebound
 
 
-def scheduled_controls(service, source, selection=None):
-    """Copy only lightweight user controls for a fresh scheduled task, never compiled mount plans."""
+_UNSET = object()
+
+
+def _denied_overrides(settings):
+    """Extract only explicit file-access deny lists from session-scope settings (never allowlists)."""
+    overrides = settings.get('overrides') if isinstance(settings, dict) else None
+    if not isinstance(overrides, dict):
+        return {}
+    result = {}
+    for module in ('tool-filesystem', 'tool-apply-patch', 'tool-image'):
+        entry = overrides.get(module)
+        cfg = entry.get('config') if isinstance(entry, dict) else None
+        if not isinstance(cfg, dict):
+            continue
+        denied = {key: copy.deepcopy(cfg[key]) for key in ('denied_write_paths', 'denied_read_paths') if cfg.get(key)}
+        if denied:
+            result[module] = {'config': denied}
+    search_entry = overrides.get('tool-search')
+    search_cfg = search_entry.get('config') if isinstance(search_entry, dict) else None
+    if isinstance(search_cfg, dict):
+        search_denied = {}
+        if search_cfg.get('denied_paths'):
+            search_denied['denied_paths'] = copy.deepcopy(search_cfg['denied_paths'])
+        for sub in ('grep', 'glob'):
+            sub_cfg = search_cfg.get(sub)
+            if isinstance(sub_cfg, dict) and sub_cfg.get('denied_paths'):
+                search_denied[sub] = {'denied_paths': copy.deepcopy(sub_cfg['denied_paths'])}
+        if search_denied:
+            result['tool-search'] = {'config': search_denied}
+    return result
+
+
+def _rebind_denied_overrides(denied, source_workspace, target_workspace):
+    """For managed destinations, preserve source denials alongside rebound destination denials."""
+    tools = [{'module': module, 'config': copy.deepcopy(entry['config'])} for module, entry in denied.items()]
+    rebound = _rebind_managed_workspace({'tools': tools}, source_workspace, target_workspace)['tools']
+    return {row['module']: {'config': row['config']} for row in rebound}
+
+
+def scheduled_controls(service, source, *, selection=_UNSET):
+    """Copy only lightweight user controls and per-chat file denials, never compiled mount plans."""
     identity = source.get('runtimeSessionId') or source['id']
     state_path = service.data_dir / 'sessions' / identity / 'control-state.json'
     state = json.loads(state_path.read_text()) if state_path.exists() else {}
     controls = {key: copy.deepcopy(state[key]) for key in ('configurator', 'mode', 'budget') if key in state}
     if 'capacity' in state:
         controls['capacity'] = {**copy.deepcopy(state['capacity']), 'revision': 0}
-    chosen = copy.deepcopy(selection if selection is not None else source.get('selection') or state.get('selection'))
-    return {'selection': chosen, 'controls': normalized_controls(controls, chosen)}
+    chosen = copy.deepcopy(source.get('selection') or state.get('selection')) if selection is _UNSET else copy.deepcopy(selection)
+    result = {'selection': chosen, 'controls': normalized_controls(controls, chosen)}
+    session_file = settings_paths(source['workspace'], session_id=identity, global_only=is_managed(source))['session']
+    denied = _denied_overrides(read_yaml(session_file))
+    if denied:
+        result['deniedOverrides'] = denied
+        result['sourceWorkspace'] = source['workspace']
+    return result
 
 
 def template(service, source):
@@ -272,7 +317,7 @@ def prepare(service, args, origin, caller_session_id, *, prepared_identity=None)
     inheritance = args.get('inheritConfiguration')
     if not inheritance: return None
     source_id = inheritance['sessionId']
-    if origin not in {'ui', 'user', 'scheduler'} and source_id != caller_session_id:
+    if origin not in {'ui', 'user'} and source_id != caller_session_id:
         raise ValueError('Configuration inheritance belongs to the calling conversation')
     source = service._session(source_id)
     if source.get('configurationBusy') or source.get('fileAccessPending'):
@@ -321,6 +366,12 @@ def apply(service, target, config):
         if is_managed(target) and config.get('workspace') and target.get('workspace'):
             plan = _rebind_managed_workspace(plan, config['workspace'], target['workspace'])
         write_private(directory / 'configuration.json', json.dumps(plan))
+    if config.get('deniedOverrides'):
+        denied = copy.deepcopy(config['deniedOverrides'])
+        if is_managed(target) and config.get('sourceWorkspace') and target.get('workspace'):
+            denied = _rebind_denied_overrides(denied, config['sourceWorkspace'], target['workspace'])
+        path = settings_paths(target['workspace'], session_id=identity, global_only=is_managed(target))['session']
+        update_settings(path, lambda current: overlay(current, {'overrides': denied}))
     if 'controls' in config:
         write_private(directory / 'control-state.json', json.dumps(config['controls']))
     if config.get('selection'): target['selection'] = copy.deepcopy(config['selection'])

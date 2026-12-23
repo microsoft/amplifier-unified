@@ -474,7 +474,7 @@ async def test_disabled_agent_survives_preparation(tmp_path, monkeypatch):
     await prepared_occurrences(tmp_path, monkeypatch, None, 'ui', disabled_agent=True)
 
 
-async def prepared_occurrences(tmp_path, monkeypatch, selection, authorization, *, inherited_source=False, disabled_agent=False):
+async def prepared_occurrences(tmp_path, monkeypatch, selection, authorization, *, disabled_agent=False):
     import amplifier_module_context_simple as context
     import amplifier_module_loop_live as loop
     import amplifier_module_hook_context_intelligence as capture
@@ -506,15 +506,6 @@ async def prepared_occurrences(tmp_path, monkeypatch, selection, authorization, 
     (provider / '__init__.py').write_text(PROVIDER)
     calls = tmp_path / 'calls.jsonl'
     source_mounts = tmp_path / 'source-mounts.jsonl'
-    source_paths = {}
-    if inherited_source:
-        for label in ('A', 'B', 'C'):
-            module = tmp_path / 'module-sources' / label / 'amplifier_module_provider_fixture'
-            module.mkdir(parents=True)
-            (module / '__init__.py').write_text(PROVIDER.replace(
-                "SOURCE_LABEL = 'default'", f"SOURCE_LABEL = '{label}'"))
-            source_paths[label] = module.parent
-        provider = source_paths['A'] / 'amplifier_module_provider_fixture'
     # Compose an ordinary root with a local behavior, not an exported snapshot.
     awareness = tmp_path / 'awareness.md'; awareness.write_text('Synthetic schedule awareness.\n')
     behavior = tmp_path / 'behavior.yaml'
@@ -526,7 +517,7 @@ async def prepared_occurrences(tmp_path, monkeypatch, selection, authorization, 
         'session': {'orchestrator': {'module': 'loop-live', 'config': {'use_streaming': False, 'max_iterations': 1}},
                     'context': {'module': 'context-simple', 'source': modules['context-simple']}},
         'providers': [{'module': 'provider-fixture', 'source': str(provider.parent), 'config': {
-            'calls': str(calls), **({'source_observations': str(source_mounts)} if inherited_source or disabled_agent else {})}}]}))
+            'calls': str(calls), **({'source_observations': str(source_mounts)} if disabled_agent else {})}}]}))
     command = [sys.executable, str(launcher)]
     monkeypatch.setattr(RuntimeManager, '_command', lambda self, *a, **kw: list(self.command or command))
     runtime = RuntimeManager(command=command, startup_timeout=45, retention={'prewarm_on_select': False})
@@ -545,7 +536,6 @@ async def prepared_occurrences(tmp_path, monkeypatch, selection, authorization, 
     original_event = app.on_runtime_event
     source_id = None
     completed = False
-    material_change = False
 
     def read_calls():
         errors, decoded = [], {}
@@ -649,9 +639,9 @@ async def prepared_occurrences(tmp_path, monkeypatch, selection, authorization, 
             assert row['coordinatorType'] == MockCoordinator.__module__ + '.' + MockCoordinator.__qualname__
             assert row['validation']['producer'] == 'ProviderValidator._check_protocol_compliance'
             assert row['validation']['sourceSha256'] == validator_hash
-        module = (source_paths['B'] / 'amplifier_module_provider_fixture' if inherited_source else provider) / '__init__.py'
+        module = provider / '__init__.py'
         for row in mounted:
-            assert row['label'] == ('B' if inherited_source else 'default'), row
+            assert row['label'] == 'default', row
             assert Path(row['moduleFile']).resolve() == module.resolve(), row
             assert row['sha256'] == hashlib.sha256(module.read_bytes()).hexdigest(), row
 
@@ -698,25 +688,19 @@ async def prepared_occurrences(tmp_path, monkeypatch, selection, authorization, 
         await app.dispatch('session.create', {'bundle': str(bundle), 'workspace': str(workspace),
                                              **({'selection': selection} if selection else {})})
         source_id = app._session()['id']
-        if inherited_source:
-            update_settings(settings_paths(workspace, session_id=source_id)['session'],
-                lambda settings: settings.update(sources={'modules': {'provider-fixture': str(source_paths['B'])}}))
         if authorization == 'full-system':
             from test_full_feedback import mode
             await mode(app, app._session(source_id))
         await app.management.ensure_runtime(app._session(source_id))
         await runtime.control(source_id, 'task.get', {})
-        if inherited_source or disabled_agent:
+        if disabled_agent:
             worker = runtime.workers[source_id]
             report['preparedOwners'] = {source_id: {
                 'runtimeOwnerId': worker['runtimeOwnerId'],
                 'nativeWorkerPid': worker['native_worker_pid']}}
             report['calls'] = read_calls()
-            # Establish what the original actually mounted before previewing
-            # inheritance. Saved selectors alone are not adoption evidence.
             assert_sources()
             report['sourceMountVerifiedBeforePreview'] = True
-        if disabled_agent:
             catalog = await runtime.control(source_id, 'catalog.inspect', {})
             assert catalog['agents'][AGENT_NAME] == AGENT_DEFINITION
             report['originalAgentDefinitionHash'] = agent_digest(catalog['agents'][AGENT_NAME])
@@ -724,15 +708,7 @@ async def prepared_occurrences(tmp_path, monkeypatch, selection, authorization, 
                 {'section': 'agents', 'name': AGENT_NAME, 'enabled': False})
             await assert_agent(source_id)
             report['sourceAgent'] = saved_agent(source_id)
-            # First capture the full red journey even if persistence has lost
-            # this definition. The preserved-state assertion follows execution.
         source_summary = template(app, app._session(source_id))[1]
-        if inherited_source:
-            source_config = template(app, app._session(source_id))[0]
-            assert json.loads(bundle.read_text())['providers'][0]['source'] == str(source_paths['A'])
-            assert source_config['plan']['providers'][0]['source'] == str(source_paths['B'])
-            assert source_config['sourceSettings'] == {'sources': {'modules': {'provider-fixture': str(source_paths['B'])}}}
-            report['sourceSelection'] = {'authored': 'A', 'reviewed': 'B', 'materialChange': 'C'}
         fields = {'sessionId': source_id, **config(now[0], 'task'), 'destination': 'new_task',
                   'newTaskMaxTurns': 1, 'prompt': 'Report SCHEDULE_ADMISSION_CONTROL, then finish.', 'notificationPolicy': 'always'}
         preview = (await app.dispatch('schedule.preview', fields))['result']
@@ -847,7 +823,7 @@ async def prepared_occurrences(tmp_path, monkeypatch, selection, authorization, 
                         with pytest.raises(AssertionError):
                             assert_agent_states(bad)
                         report['negativeControls'].append(mutation)
-                if inherited_source or disabled_agent:
+                if disabled_agent:
                     assert_sources()
                     for mutation in ('extra_validation_mount', 'missing_validation_binding', 'wrong_source',
                                      'wrong_source_path', 'wrong_source_hash', 'wrong_native_owner'):
@@ -1058,11 +1034,14 @@ async def test_destination_file_access_policy_passes_admission(tmp_path, monkeyp
             if scenario == 'managed_default_policy':
                 assert target_workspace != source_workspace
                 expected_paths = [str(target_workspace)]
+                expected_secret = [str(source_workspace / 'secret'), str(target_workspace / 'secret')]
                 assert root_fs['allowed_write_paths'] == expected_paths
                 assert agent_fs['allowed_write_paths'] == expected_paths
                 assert str(source_workspace) not in root_fs['allowed_write_paths']
                 for search_cfg in (root_search, agent_search):
                     assert search_cfg.get('allowed_paths') in (None, expected_paths)
+                    assert search_cfg['grep']['denied_paths'] == expected_secret
+                    assert search_cfg['glob']['denied_paths'] == expected_secret
                     assert str(source_workspace) not in json.dumps({
                         'allowed_paths': search_cfg.get('allowed_paths'),
                         'grep_allowed': (search_cfg.get('grep') or {}).get('allowed_paths'),
