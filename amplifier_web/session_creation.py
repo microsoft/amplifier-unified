@@ -3,10 +3,9 @@ import copy
 import json
 from pathlib import Path
 import re
-from types import SimpleNamespace
 import uuid
 
-from .host.config import as_dict, merge, write_private
+from .host.config import MissingConfiguredEnvironment, as_dict, expand_environment, merge, write_private
 from .managed_chats import is_managed
 from .runtime_controls import public_config
 from .session_identity import native_id
@@ -216,19 +215,41 @@ def _extract_denials(cfg):
     return denied
 
 
+def _union_deny_lists(existing, incoming):
+    """Merge two deny-only configs, unioning path lists so no denial is dropped."""
+    merged = copy.deepcopy(existing)
+    for key, value in incoming.items():
+        if key in ('denied_write_paths', 'denied_read_paths', 'denied_paths'):
+            prior = merged.get(key)
+            if prior is None:
+                merged[key] = copy.deepcopy(value)
+            else:
+                left = [prior] if isinstance(prior, str) else list(prior)
+                right = [value] if isinstance(value, str) else list(value)
+                merged[key] = list(dict.fromkeys(left + right))
+        elif key in ('grep', 'glob') and isinstance(value, dict):
+            merged[key] = _union_deny_lists(merged.get(key, {}), value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
 def _denied_overrides(settings):
     """Extract only explicit file-access deny lists from session-scope settings (never allowlists)."""
     if not isinstance(settings, dict):
         return {}
     result = {}
+    fs_identities = set()
     configured = merge(as_dict(settings.get('modules')).get('tools') or [],
                        as_dict(settings.get('config')).get('tools') or [])
     for row in configured:
         if not isinstance(row, dict) or row.get('module') not in {'tool-filesystem', 'tool-apply-patch', 'tool-image', 'tool-search'}:
             continue
+        identity = row.get('id') or row.get('instance_id') or row['module']
+        if row.get('module') == 'tool-filesystem' and identity != 'tool-filesystem':
+            fs_identities.add(identity)
         denied = _extract_denials(row.get('config'))
         if denied:
-            identity = row.get('id') or row.get('instance_id') or row['module']
             result[identity] = {'config': merge(result.get(identity, {}).get('config', {}), denied)}
     overrides = as_dict(settings.get('overrides'))
     for identity, entry in overrides.items():
@@ -236,23 +257,41 @@ def _denied_overrides(settings):
         denied = _extract_denials(cfg)
         if denied:
             result[identity] = {'config': merge(result.get(identity, {}).get('config', {}), denied)}
+    # Named tool-filesystem declarations in settings also restrict patch/image/search
+    # tools in the owner even if a fresh bundle omits that named instance. Mirror their
+    # file denials onto tool-filesystem so fresh composition cannot drop them.
+    for identity in fs_identities:
+        entry = result.get(identity)
+        if not isinstance(entry, dict):
+            continue
+        fs_denied = {k: copy.deepcopy(v) for k, v in entry.get('config', {}).items()
+                     if k in ('denied_write_paths', 'denied_read_paths') and v}
+        if fs_denied:
+            base = result.get('tool-filesystem', {}).get('config', {})
+            result['tool-filesystem'] = {'config': _union_deny_lists(base, fs_denied)}
     return result
 
 
 def _rebind_denied_overrides(denied, source_workspace, target_workspace):
-    """For managed destinations, preserve resolved source denials alongside rebound destination denials."""
+    """Preserve resolved source denials alongside rebound destination denials when folders differ."""
     source_root = Path(source_workspace).expanduser().resolve()
     target_root = Path(target_workspace).expanduser().resolve()
     if source_root == target_root:
         return copy.deepcopy(denied)
 
     def rebind_entry(item):
-        if not isinstance(item, str) or not item.strip() or _ENV_REFERENCE.search(item):
+        if not isinstance(item, str) or not item.strip():
             return [item]
-        candidate = Path(item).expanduser()
+        try:
+            expanded = expand_environment(item)
+        except MissingConfiguredEnvironment as exc:
+            raise ValueError(f'Cannot preserve scheduled file-access denial with unset environment variable: {exc}') from None
+        if not isinstance(expanded, str) or not expanded.strip():
+            return [item]
+        candidate = Path(expanded).expanduser()
         if candidate.is_absolute():
             resolved = candidate.resolve()
-            entries = [item]
+            entries = [expanded]
         else:
             resolved = (source_root / candidate).resolve()
             entries = [str(resolved)]
@@ -290,6 +329,30 @@ def _rebind_denied_overrides(denied, source_workspace, target_workspace):
     return {identity: {'config': rebind_cfg(entry['config'])} for identity, entry in denied.items()}
 
 
+def _validate_denied_environment(denied):
+    """Fail closed before creation if a denial path references an unset environment variable."""
+    def check_value(value):
+        if isinstance(value, str) and value.strip():
+            try:
+                expand_environment(value)
+            except MissingConfiguredEnvironment as exc:
+                raise ValueError(f'Cannot preserve scheduled file-access denial with unset environment variable: {exc}') from None
+        elif isinstance(value, list):
+            for item in value:
+                check_value(item)
+
+    def check_cfg(cfg):
+        for key, value in cfg.items():
+            if key in ('denied_write_paths', 'denied_read_paths', 'denied_paths'):
+                check_value(value)
+            elif key in ('grep', 'glob') and isinstance(value, dict):
+                check_cfg(value)
+
+    for entry in denied.values():
+        if isinstance(entry, dict) and isinstance(entry.get('config'), dict):
+            check_cfg(entry['config'])
+
+
 def scheduled_controls(service, source, *, selection):
     """Copy only lightweight user controls and per-chat file denials, never compiled mount plans."""
     identity = source.get('runtimeSessionId') or source['id']
@@ -303,16 +366,26 @@ def scheduled_controls(service, source, *, selection):
     session_file = settings_paths(source['workspace'], session_id=native_id(source), global_only=is_managed(source))['session']
     denied = _denied_overrides(read_yaml(session_file))
     if denied:
+        target_hint = None if is_managed(source) else (source.get('workingDirectory') or source['workspace'])
+        if target_hint is None or Path(source['workspace']).expanduser().resolve() != Path(target_hint).expanduser().resolve():
+            _validate_denied_environment(denied)
         result['deniedOverrides'] = denied
         result['sourceWorkspace'] = source['workspace']
     return result
 
 
 def _project_host_policy(service, session, plan):
-    """Apply the session's current host file-access policy when previewing an unmounted override."""
-    identity = session.get('runtimeSessionId') or session['id']
-    workspace = session['workspace']
+    """Project the destination's canonical host file-access policy onto an unmounted plan."""
+    if not isinstance(plan, dict):
+        return plan
+    workspace = session.get('workspace')
+    if not workspace or not Path(workspace).expanduser().exists():
+        return plan
     execution_workspace = session.get('workingDirectory') or workspace
+    if not Path(execution_workspace).expanduser().exists():
+        execution_workspace = workspace
+    identity = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
+    from types import SimpleNamespace
     from .host.config import read_config
     from .host.session import _apply_host_policy, _expand_module_configuration, _retire_control_plan
     config = read_config(
@@ -457,7 +530,7 @@ def apply(service, target, config):
         write_private(directory / 'configuration.json', json.dumps(plan))
     if config.get('deniedOverrides'):
         denied = copy.deepcopy(config['deniedOverrides'])
-        if is_managed(target) and config.get('sourceWorkspace') and target.get('workspace'):
+        if config.get('sourceWorkspace') and target.get('workspace'):
             denied = _rebind_denied_overrides(denied, config['sourceWorkspace'], target['workspace'])
         path = settings_paths(target['workspace'], session_id=identity, global_only=is_managed(target))['session']
         update_settings(path, lambda current: overlay(current, {'overrides': denied}))

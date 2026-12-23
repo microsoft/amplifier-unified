@@ -66,10 +66,11 @@ model selection while reading lightweight user controls (`budget`, `capacity`,
 `configurator`, `mode`) from the owner's current `control-state.json` and
 carrying over the owner's current per-chat session file-access deny lists
 (`denied_write_paths`, `denied_read_paths`, and `tool-search` `denied_paths`,
-never allowlists or session-scoped module sources). For managed destinations,
-both the resolved source path and the rebound child path stay denied; per-chat
-allowlist narrowing does not carry over because workspace/global allowlists
-govern fresh chats. For workspace-backed schedules, a missing workspace folder
+never allowlists or session-scoped module sources). When the destination folder
+differs from the owner's history workspace (managed destinations or owners
+executing in a worktree), both the resolved source path and the rebound child
+path stay denied; per-chat allowlist narrowing does not carry over because
+workspace/global allowlists govern fresh chats. For workspace-backed schedules, a missing workspace folder
 holds the schedule for review rather than silently recreating it. The source objective is
 independent: its pause or completion does not pause a separately authorized
 new-task schedule. Pause/cancel the schedule to stop future creation; a source

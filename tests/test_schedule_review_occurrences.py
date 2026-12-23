@@ -301,7 +301,10 @@ async def test_new_task_inherits_denials_from_configured_tools_and_named_instanc
         target_id = run['destinationSessionId']
         child_settings = read_yaml(settings_paths(ws, session_id=target_id)['session'])
         overrides = child_settings['overrides']
-        assert overrides['tool-filesystem']['config'] == {'denied_write_paths': [str(mod_denied)]}
+        assert overrides['tool-filesystem']['config'] == {
+            'denied_write_paths': [str(mod_denied), str(cfg_denied)],
+            'denied_read_paths': [str(inst_denied)],
+        }
         assert overrides['custom-fs']['config'] == {
             'denied_write_paths': [str(cfg_denied)],
             'denied_read_paths': [str(inst_denied)],
@@ -410,5 +413,191 @@ async def test_legacy_null_effort_selection_in_saved_record_is_normalized_at_cre
         assert run['phase'] == 'accepted' and run['creationConfirmed']
         target = app._session(run['destinationSessionId'])
         assert target['selection'] == {'instance': 'synthetic', 'model': 'test-model'}
+    finally:
+        await app.close()
+
+
+async def test_worktree_executing_owner_rebinds_per_chat_denials_into_child_worktree(tmp_path, monkeypatch):
+    from pathlib import Path
+    from amplifier_module_tool_filesystem.read import ReadTool
+    from amplifier_module_tool_filesystem.write import WriteTool
+    from amplifier_web.host.session import _apply_host_policy
+
+    repo = (tmp_path / 'repo').resolve()
+    worktree = (tmp_path / 'repo-worktree').resolve()
+    for folder in (repo / 'private', repo / 'secret', worktree / 'private', worktree / 'secret'):
+        folder.mkdir(parents=True, exist_ok=True)
+    (repo / 'secret' / 'a.txt').write_text('repo-secret')
+    (worktree / 'secret' / 'b.txt').write_text('wt-secret')
+
+    app, runtime, now, _ = await fixture(tmp_path, monkeypatch)
+    try:
+        await app.dispatch('session.create', {'title': 'Worktree owner', 'workspace': str(repo)})
+        sid = app._session()['id']
+        owner = app._session(sid)
+        owner['workingDirectory'] = str(worktree)
+        owner_settings_path = settings_paths(repo, session_id=sid)['session']
+        update_settings(owner_settings_path, lambda s: s.update(overrides={
+            'tool-filesystem': {'config': {
+                'denied_write_paths': [str(repo / 'private')],
+                'denied_read_paths': [str(repo / 'secret')],
+            }},
+            'tool-search': {'config': {'denied_paths': [str(repo / 'secret')]}},
+        }))
+
+        record, _ = await create(app, sid, now[0])
+        assert Path(record['newTaskConfiguration']['workspace']).resolve() == worktree
+        now[0] += 61
+        await app.schedules.tick()
+        run, = app.schedules.store.runs(sid)
+        assert run['phase'] == 'accepted' and run['creationConfirmed']
+        target_id = run['destinationSessionId']
+        target_ws = Path(app._session(target_id)['workspace']).resolve()
+        assert target_ws == worktree
+
+        child_settings = read_yaml(settings_paths(target_ws, session_id=target_id)['session'])
+        fs_cfg = child_settings['overrides']['tool-filesystem']['config']
+        search_cfg = child_settings['overrides']['tool-search']['config']
+        assert fs_cfg['denied_write_paths'] == [str(repo / 'private'), str(worktree / 'private')]
+        assert fs_cfg['denied_read_paths'] == [str(repo / 'secret'), str(worktree / 'secret')]
+        assert search_cfg['denied_paths'] == [str(repo / 'secret'), str(worktree / 'secret')]
+
+        bundle = SimpleNamespace(
+            tools=[{'module': 'tool-filesystem', 'config': {}}, {'module': 'tool-search', 'config': {}}],
+            agents={},
+        )
+        _apply_host_policy(bundle, SimpleNamespace(workspace=str(worktree), settings=child_settings, access_mode='ask'))
+        mounted_fs = bundle.tools[0]['config']
+        coordinator = SimpleNamespace(hooks=SimpleNamespace(emit=AsyncMock()))
+        writer = WriteTool({**mounted_fs, 'working_dir': str(worktree)}, coordinator)
+        reader = ReadTool({**mounted_fs, 'working_dir': str(worktree)}, coordinator)
+
+        blocked_write = worktree / 'private' / 'blocked.txt'
+        assert (await writer.execute({'file_path': str(blocked_write), 'content': 'nope'})).success is False
+        assert not blocked_write.exists()
+        assert (await reader.execute({'file_path': str(worktree / 'secret' / 'b.txt')})).success is False
+        assert (await reader.execute({'file_path': str(repo / 'secret' / 'a.txt')})).success is False
+    finally:
+        await app.close()
+
+
+async def test_named_filesystem_declaration_without_matching_bundle_instance_still_enforces_denials(tmp_path, monkeypatch):
+    from pathlib import Path
+    from amplifier_web.host.session import _apply_host_policy
+
+    app, runtime, now, sid = await fixture(tmp_path, monkeypatch)
+    try:
+        ws = Path(app._session(sid)['workspace']).resolve()
+        extra_allowed = (tmp_path / 'extra-allowed').resolve()
+        private = (ws / 'private').resolve()
+        secret = (ws / 'secret').resolve()
+        for folder in (extra_allowed, private, secret):
+            folder.mkdir(parents=True, exist_ok=True)
+
+        owner_settings_path = settings_paths(ws, session_id=sid)['session']
+        update_settings(owner_settings_path, lambda s: s.update(
+            config={'tools': [{
+                'module': 'tool-filesystem',
+                'id': 'custom-fs',
+                'config': {
+                    'allowed_write_paths': [str(extra_allowed)],
+                    'denied_write_paths': [str(private)],
+                    'denied_read_paths': [str(secret)],
+                },
+            }]},
+        ))
+
+        record, _ = await create(app, sid, now[0])
+        now[0] += 61
+        await app.schedules.tick()
+        run, = app.schedules.store.runs(sid)
+        assert run['phase'] == 'accepted' and run['creationConfirmed']
+        target_id = run['destinationSessionId']
+        child_settings = read_yaml(settings_paths(ws, session_id=target_id)['session'])
+
+        # Fresh bundle does NOT declare custom-fs — only standard tools.
+        bundle = SimpleNamespace(
+            tools=[
+                {'module': 'tool-filesystem', 'config': {}},
+                {'module': 'tool-apply-patch', 'config': {}},
+                {'module': 'tool-image', 'config': {}},
+                {'module': 'tool-search', 'config': {}},
+            ],
+            agents={},
+        )
+        _apply_host_policy(bundle, SimpleNamespace(workspace=str(ws), settings=child_settings, access_mode='ask'))
+        fs_cfg, patch_cfg, image_cfg, search_cfg = (tool['config'] for tool in bundle.tools)
+        assert str(private) in fs_cfg['denied_write_paths']
+        assert str(private) in patch_cfg['denied_write_paths']
+        assert str(private) in image_cfg['denied_write_paths']
+        assert str(extra_allowed) not in fs_cfg['allowed_write_paths']
+        assert str(secret) in search_cfg['grep']['denied_paths']
+        assert str(secret) in search_cfg['glob']['denied_paths']
+    finally:
+        await app.close()
+
+
+async def test_env_referenced_relative_denial_rebinds_and_unset_env_fails_closed(tmp_path, monkeypatch):
+    from pathlib import Path
+    from amplifier_module_tool_filesystem.read import ReadTool
+    from amplifier_module_tool_filesystem.write import WriteTool
+    from amplifier_web.host.session import _apply_host_policy
+
+    monkeypatch.delenv('SCHEDULE_TEST_PRIVATE_DIR', raising=False)
+    monkeypatch.delenv('SCHEDULE_TEST_UNSET_REQUIRED_DIR', raising=False)
+    app, runtime, now, sid = await fixture(tmp_path, monkeypatch, managed=True)
+    try:
+        source_ws = Path(app._session(sid)['workspace']).resolve()
+        (source_ws / 'private').mkdir(parents=True, exist_ok=True)
+        (source_ws / 'private' / 'parent.txt').write_text('secret')
+
+        owner_settings_path = settings_paths(source_ws, session_id=sid, global_only=True)['session']
+        update_settings(owner_settings_path, lambda s: s.update(overrides={
+            'tool-filesystem': {'config': {
+                'denied_write_paths': ['${SCHEDULE_TEST_PRIVATE_DIR:-private}'],
+                'denied_read_paths': ['${SCHEDULE_TEST_PRIVATE_DIR:-private}'],
+            }},
+        }))
+
+        record, _ = await create(app, sid, now[0])
+        now[0] += 61
+        await app.schedules.tick()
+        run, = app.schedules.store.runs(sid)
+        assert run['phase'] == 'accepted' and run['creationConfirmed']
+        target_id = run['destinationSessionId']
+        target_ws = Path(app._session(target_id)['workspace']).resolve()
+        (target_ws / 'private').mkdir(parents=True, exist_ok=True)
+        (target_ws / 'private' / 'child.txt').write_text('secret')
+
+        child_settings = read_yaml(settings_paths(target_ws, session_id=target_id, global_only=True)['session'])
+        fs_cfg = child_settings['overrides']['tool-filesystem']['config']
+        assert fs_cfg['denied_write_paths'] == [str(source_ws / 'private'), str(target_ws / 'private')]
+        assert fs_cfg['denied_read_paths'] == [str(source_ws / 'private'), str(target_ws / 'private')]
+
+        bundle = SimpleNamespace(tools=[{'module': 'tool-filesystem', 'config': {}}], agents={})
+        _apply_host_policy(bundle, SimpleNamespace(workspace=str(target_ws), settings=child_settings, access_mode='ask'))
+        mounted_fs = bundle.tools[0]['config']
+        coordinator = SimpleNamespace(hooks=SimpleNamespace(emit=AsyncMock()))
+        writer = WriteTool({**mounted_fs, 'working_dir': str(target_ws)}, coordinator)
+        reader = ReadTool({**mounted_fs, 'working_dir': str(target_ws)}, coordinator)
+        assert (await writer.execute({'file_path': str(source_ws / 'private' / 'x.txt'), 'content': 'no'})).success is False
+        assert (await writer.execute({'file_path': str(target_ws / 'private' / 'x.txt'), 'content': 'no'})).success is False
+        assert (await reader.execute({'file_path': str(source_ws / 'private' / 'parent.txt')})).success is False
+        assert (await reader.execute({'file_path': str(target_ws / 'private' / 'child.txt')})).success is False
+
+        # Now verify an unset required env reference fails closed before creating any destination.
+        app.schedules.store.transition(sid, run['id'], ['accepted'], 'completed', now[0])
+        update_settings(owner_settings_path, lambda s: s.update(overrides={
+            'tool-filesystem': {'config': {
+                'denied_read_paths': ['${SCHEDULE_TEST_UNSET_REQUIRED_DIR}'],
+            }},
+        }))
+        before_sessions = len(app.state['sessions'])
+        now[0] = app.schedules.store.get(sid, record['id'])['nextDue']
+        await app.schedules.tick()
+        saved = app.schedules.store.get(sid, record['id'])
+        assert saved['status'] == 'needs_review'
+        assert 'unset environment variable' in saved['reviewReason']
+        assert len(app.state['sessions']) == before_sessions
     finally:
         await app.close()
