@@ -56,10 +56,12 @@ def failure_chain(error):
 
 def provenance_summary(observed, runtime):
     """Keep bounded mount identity/current-file evidence even on an assertion."""
+    from amplifier_web.consumer_runtime import _io_path, _strip_windows_io_prefix
     def relative(origin):
         if not isinstance(origin, str):
             return None
-        path = Path(origin).resolve()
+        target = _io_path(origin) if os.name == "nt" else Path(origin)
+        path = Path(_strip_windows_io_prefix(str(target.resolve())))
         return path.relative_to(runtime.folder).as_posix() if path.is_relative_to(runtime.folder) else "<outside-payload>"
     mounts = [row for row in observed.get("mounts", []) if row.get("section") == "providers"][:16]
     names = {row["module"] for row in mounts} | {"amplifier_module_provider_openai"}
@@ -95,10 +97,13 @@ def verify_provider_provenance(observed, runtime):
     # An explicit Git declaration loads its admitted source package, not the
     # wheel's site-packages copy. Both are in the immutable payload, but only
     # this exact source record is the fixture's selected provider.
+    from amplifier_web.consumer_runtime import _io_path, _strip_windows_io_prefix
     relative = (Path(source["root"]) / package["path"] / "amplifier_module_provider_openai/__init__.py").as_posix()
     expected = runtime.folder / relative
-    require(isinstance(provider["origin"], str) and Path(provider["origin"]) == expected
-            and expected.resolve() == expected, "Mounted provider origin differs from its selected source")
+    resolved_expected = Path(_strip_windows_io_prefix(str((_io_path(expected) if os.name == "nt" else expected).resolve())))
+    require(isinstance(provider["origin"], str)
+            and Path(_strip_windows_io_prefix(provider["origin"])) == expected
+            and resolved_expected == expected, "Mounted provider origin differs from its selected source")
     files = [row for row in runtime.manifest["files"] if row["path"] == relative]
     require(len(files) == 1 and provider.get("currentFileSha256") == files[0]["sha256"]
             and provider.get("bytes") == files[0]["size"], "Mounted provider bytes differ from payload manifest")

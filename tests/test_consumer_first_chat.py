@@ -355,6 +355,88 @@ async def test_declared_closure_collects_all_profiles_and_imports_without_provid
     assert saved['manifestSha256'] == digest and not selected and validated == [True]
 
 
+async def test_declared_closure_accepts_windows_extended_length_source_paths(probe, tmp_path, monkeypatch):
+    """Deep packaged modules admitted via \\\\?\\\\ paths on Windows must match sealed wheels."""
+    import importlib.metadata
+    from amplifier_foundation.modules import batch as batch_module
+    from amplifier_web import consumer_bundles, consumer_runtime
+    from amplifier_web.host import config as host_config, session
+
+    class _FakeResolved:
+        def __init__(self, text):
+            self._text = text
+
+        def resolve(self):
+            return self
+
+        def __str__(self):
+            return self._text
+
+    normalize = probe['_ordinary_resolved_path']
+    monkeypatch.setattr(probe['qualify_configuration'].__globals__['os'], 'name', 'posix')
+    monkeypatch.setitem(probe['qualify_configuration'].__globals__, 'Path', lambda value: value if isinstance(value, _FakeResolved) else Path(value))
+    assert normalize(_FakeResolved(r'\\?\C:\Users\runneradmin\payload\sources\mod')) == Path(r'C:\Users\runneradmin\payload\sources\mod')
+    assert normalize(_FakeResolved(r'\\?\UNC\server\share\payload\sources\mod')) == Path(r'\\server\share\payload\sources\mod')
+    assert normalize(_FakeResolved(r'\\?\Volume{1234}\payload\sources\mod')) == Path(r'\\?\Volume{1234}\payload\sources\mod')
+    monkeypatch.undo()
+
+    payload, shared, workspace, task = (tmp_path / name for name in ('payload', 'shared', 'workspace', 'task'))
+    for path in (payload, shared, workspace, task):
+        path.mkdir()
+    package = 'amplifier-module-provider-example'
+    uri = 'git+https://github.com/example/provider@main'
+    configuration = {'schema_version': 1, 'profiles': ['work'],
+                     'providers': [{'module': 'provider-example', 'source': uri}],
+                     'behaviors': []}
+    digest = 'a' * 64
+    runtime = SimpleNamespace(folder=payload, sha256=digest, local_roots=(),
+        manifest={'build_inputs': {'wheels': [{'name': package, 'version': '1.0', 'sha256': 'b' * 64}]}},
+        sources=({'root': 'runtime/source', 'packages': [{'path': '.', 'name': package, 'wheel_sha256': 'b' * 64}]},))
+
+    @contextmanager
+    def source_scope():
+        yield runtime
+
+    seen_prefix_inputs = []
+    real_strip = consumer_runtime._strip_windows_io_prefix
+
+    def spy_strip(value):
+        seen_prefix_inputs.append(value)
+        return real_strip(value)
+
+    monkeypatch.setattr(consumer_runtime, '_strip_windows_io_prefix', spy_strip)
+    monkeypatch.setattr(consumer_runtime, 'source_scope', source_scope)
+    monkeypatch.setattr(host_config, 'load_config', lambda *_a, **_kw: SimpleNamespace())
+    monkeypatch.setattr(consumer_runtime, 'configuration_references', lambda *_a, **_kw: [uri])
+    monkeypatch.setattr(batch_module, 'DependencyBatch', lambda: SimpleNamespace(names={}, installed=False, install_count=0))
+    source_path = payload / 'runtime/source'
+    site_path = payload / 'python/site-packages'
+    if sys.platform == 'win32':
+        source_path_arg = '\\\\?\\' + str(source_path)
+        site_path_arg = '\\\\?\\' + str(site_path)
+    else:
+        source_path_arg = source_path
+        site_path_arg = site_path
+
+    async def prepare(where, *, bundle, dependency_batch, profile_catalog, **kwargs):
+        profile_catalog[bundle] = {'complete': True, 'supportedLoop': True}
+        dependency_batch.names[package] = source_path_arg
+
+    monkeypatch.setattr(session, 'prepare_dependencies', prepare)
+    distribution = SimpleNamespace(
+        metadata={'Name': package}, version='1.0',
+        locate_file=lambda _: site_path_arg,
+        entry_points=[SimpleNamespace(group='amplifier.modules', name='provider-example', load=lambda: None)],
+    )
+    monkeypatch.setattr(importlib.metadata, 'distribution', lambda name: distribution)
+    monkeypatch.setattr(consumer_bundles, 'validate_bundle', lambda *_a, **_kw: None)
+
+    report = await probe['qualify_configuration'](configuration, 'c' * 64, shared, workspace, task, payload, digest)
+    assert report['ok'] is True
+    assert report['packages'] == [{'name': package, 'version': '1.0'}]
+    assert len(seen_prefix_inputs) >= 2
+
+
 @pytest.fixture
 async def qualified_generation(tmp_path):
     # Real canonical staging and private receipts; only the tiny package's
