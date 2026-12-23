@@ -22,7 +22,8 @@ async def create_destination(schedules, current, run):
     app, sid, identity = schedules.app, current['sessionId'], run['destinationSessionId']
     config = current['newTaskConfiguration']
     location = {'location': {'kind': 'managed'}} if is_managed(config) else {'workspace': config['workspace']}
-    selection = config.get('selection')
+    raw_selection = config.get('selection')
+    selection = {key: value for key, value in raw_selection.items() if value is not None} if isinstance(raw_selection, dict) else None
     rejected = False
     def guard():
         nonlocal rejected
@@ -65,8 +66,9 @@ async def create_destination(schedules, current, run):
         # Creation or task configuration can have committed before a connection
         # failed. Save the reserved identity, never guess that a retry is safe.
         async with app.lock:
-            phase = 'skipped' if rejected else 'unknown'
-            detail = ('New-task preparation stopped before the next effect: ' if rejected else
+            pre_effect = rejected or getattr(exc, 'code', None) == 'scheduled_workspace_unavailable'
+            phase = 'skipped' if pre_effect else 'unknown'
+            detail = ('New-task preparation stopped before the next effect: ' if pre_effect else
                       'New-task preparation outcome requires inspection; no automatic retry: ') + str(exc)[:500]
             saved = schedules.store.transition(sid, run['id'], ['creating'], phase, schedules.clock(), detail=detail)
             schedules.store.review(sid, current['id'], detail, schedules.clock())

@@ -1039,7 +1039,7 @@ async def test_destination_file_access_policy_passes_admission(tmp_path, monkeyp
                 assert agent_fs['allowed_write_paths'] == expected_paths
                 assert str(source_workspace) not in root_fs['allowed_write_paths']
                 for search_cfg in (root_search, agent_search):
-                    assert search_cfg.get('allowed_paths') in (None, expected_paths)
+                    assert search_cfg.get('allowed_paths') is None
                     assert search_cfg['grep']['denied_paths'] == expected_secret
                     assert search_cfg['glob']['denied_paths'] == expected_secret
                     assert str(source_workspace) not in json.dumps({

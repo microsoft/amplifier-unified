@@ -3,11 +3,13 @@ import copy
 import json
 from pathlib import Path
 import re
+from types import SimpleNamespace
 import uuid
 
-from .host.config import write_private
+from .host.config import as_dict, merge, write_private
 from .managed_chats import is_managed
 from .runtime_controls import public_config
+from .session_identity import native_id
 from .shared_settings import settings_paths, read_yaml, update_settings, overlay
 from amplifier_scheduling.store import fingerprint
 
@@ -199,46 +201,96 @@ def _rebind_managed_workspace(plan, source_workspace, target_workspace):
     return rebound
 
 
-_UNSET = object()
+def _extract_denials(cfg):
+    """Return only explicit file/search deny keys from one tool config dict."""
+    if not isinstance(cfg, dict):
+        return {}
+    denied = {}
+    for key in ('denied_write_paths', 'denied_read_paths', 'denied_paths'):
+        if cfg.get(key):
+            denied[key] = copy.deepcopy(cfg[key])
+    for sub in ('grep', 'glob'):
+        sub_cfg = cfg.get(sub)
+        if isinstance(sub_cfg, dict) and sub_cfg.get('denied_paths'):
+            denied[sub] = {'denied_paths': copy.deepcopy(sub_cfg['denied_paths'])}
+    return denied
 
 
 def _denied_overrides(settings):
     """Extract only explicit file-access deny lists from session-scope settings (never allowlists)."""
-    overrides = settings.get('overrides') if isinstance(settings, dict) else None
-    if not isinstance(overrides, dict):
+    if not isinstance(settings, dict):
         return {}
     result = {}
-    for module in ('tool-filesystem', 'tool-apply-patch', 'tool-image'):
-        entry = overrides.get(module)
-        cfg = entry.get('config') if isinstance(entry, dict) else None
-        if not isinstance(cfg, dict):
+    configured = merge(as_dict(settings.get('modules')).get('tools') or [],
+                       as_dict(settings.get('config')).get('tools') or [])
+    for row in configured:
+        if not isinstance(row, dict) or row.get('module') not in {'tool-filesystem', 'tool-apply-patch', 'tool-image', 'tool-search'}:
             continue
-        denied = {key: copy.deepcopy(cfg[key]) for key in ('denied_write_paths', 'denied_read_paths') if cfg.get(key)}
+        denied = _extract_denials(row.get('config'))
         if denied:
-            result[module] = {'config': denied}
-    search_entry = overrides.get('tool-search')
-    search_cfg = search_entry.get('config') if isinstance(search_entry, dict) else None
-    if isinstance(search_cfg, dict):
-        search_denied = {}
-        if search_cfg.get('denied_paths'):
-            search_denied['denied_paths'] = copy.deepcopy(search_cfg['denied_paths'])
-        for sub in ('grep', 'glob'):
-            sub_cfg = search_cfg.get(sub)
-            if isinstance(sub_cfg, dict) and sub_cfg.get('denied_paths'):
-                search_denied[sub] = {'denied_paths': copy.deepcopy(sub_cfg['denied_paths'])}
-        if search_denied:
-            result['tool-search'] = {'config': search_denied}
+            identity = row.get('id') or row.get('instance_id') or row['module']
+            result[identity] = {'config': merge(result.get(identity, {}).get('config', {}), denied)}
+    overrides = as_dict(settings.get('overrides'))
+    for identity, entry in overrides.items():
+        cfg = entry.get('config') if isinstance(entry, dict) else None
+        denied = _extract_denials(cfg)
+        if denied:
+            result[identity] = {'config': merge(result.get(identity, {}).get('config', {}), denied)}
     return result
 
 
 def _rebind_denied_overrides(denied, source_workspace, target_workspace):
-    """For managed destinations, preserve source denials alongside rebound destination denials."""
-    tools = [{'module': module, 'config': copy.deepcopy(entry['config'])} for module, entry in denied.items()]
-    rebound = _rebind_managed_workspace({'tools': tools}, source_workspace, target_workspace)['tools']
-    return {row['module']: {'config': row['config']} for row in rebound}
+    """For managed destinations, preserve resolved source denials alongside rebound destination denials."""
+    source_root = Path(source_workspace).expanduser().resolve()
+    target_root = Path(target_workspace).expanduser().resolve()
+    if source_root == target_root:
+        return copy.deepcopy(denied)
+
+    def rebind_entry(item):
+        if not isinstance(item, str) or not item.strip() or _ENV_REFERENCE.search(item):
+            return [item]
+        candidate = Path(item).expanduser()
+        if candidate.is_absolute():
+            resolved = candidate.resolve()
+            entries = [item]
+        else:
+            resolved = (source_root / candidate).resolve()
+            entries = [str(resolved)]
+        try:
+            relative = resolved.relative_to(source_root)
+        except ValueError:
+            return entries
+        rebound = str(target_root if relative == Path('.') else target_root / relative)
+        if rebound not in entries:
+            entries.append(rebound)
+        return entries
+
+    def rebind_value(value):
+        if isinstance(value, str):
+            entries = rebind_entry(value)
+            return entries[0] if len(entries) == 1 else entries
+        if isinstance(value, list):
+            result = []
+            for item in value:
+                result.extend(rebind_entry(item))
+            return list(dict.fromkeys(result))
+        return copy.deepcopy(value)
+
+    def rebind_cfg(cfg):
+        out = {}
+        for key, value in cfg.items():
+            if key in ('denied_write_paths', 'denied_read_paths', 'denied_paths'):
+                out[key] = rebind_value(value)
+            elif key in ('grep', 'glob') and isinstance(value, dict):
+                out[key] = rebind_cfg(value)
+            else:
+                out[key] = copy.deepcopy(value)
+        return out
+
+    return {identity: {'config': rebind_cfg(entry['config'])} for identity, entry in denied.items()}
 
 
-def scheduled_controls(service, source, *, selection=_UNSET):
+def scheduled_controls(service, source, *, selection):
     """Copy only lightweight user controls and per-chat file denials, never compiled mount plans."""
     identity = source.get('runtimeSessionId') or source['id']
     state_path = service.data_dir / 'sessions' / identity / 'control-state.json'
@@ -246,14 +298,49 @@ def scheduled_controls(service, source, *, selection=_UNSET):
     controls = {key: copy.deepcopy(state[key]) for key in ('configurator', 'mode', 'budget') if key in state}
     if 'capacity' in state:
         controls['capacity'] = {**copy.deepcopy(state['capacity']), 'revision': 0}
-    chosen = copy.deepcopy(source.get('selection') or state.get('selection')) if selection is _UNSET else copy.deepcopy(selection)
+    chosen = copy.deepcopy(selection)
     result = {'selection': chosen, 'controls': normalized_controls(controls, chosen)}
-    session_file = settings_paths(source['workspace'], session_id=identity, global_only=is_managed(source))['session']
+    session_file = settings_paths(source['workspace'], session_id=native_id(source), global_only=is_managed(source))['session']
     denied = _denied_overrides(read_yaml(session_file))
     if denied:
         result['deniedOverrides'] = denied
         result['sourceWorkspace'] = source['workspace']
     return result
+
+
+def _project_host_policy(service, session, plan):
+    """Apply the session's current host file-access policy when previewing an unmounted override."""
+    identity = session.get('runtimeSessionId') or session['id']
+    workspace = session['workspace']
+    execution_workspace = session.get('workingDirectory') or workspace
+    from .host.config import read_config
+    from .host.session import _apply_host_policy, _expand_module_configuration, _retire_control_plan
+    config = read_config(
+        workspace,
+        home=service.data_dir,
+        session_id=identity,
+        global_only=is_managed(session),
+        owner_session_id=session['id'],
+    )
+    projected = copy.deepcopy(plan)
+    bundle = SimpleNamespace(
+        tools=projected.get('tools') or [],
+        hooks=projected.get('hooks') or [],
+        agents=projected.get('agents') or {},
+        context=projected.get('context') or {},
+        _pending_context={},
+    )
+    bundle = _retire_control_plan(bundle)
+    bundle = _apply_host_policy(bundle, config, execution_workspace=execution_workspace)
+    if 'tools' in projected:
+        projected['tools'] = _expand_module_configuration(bundle.tools)
+    if 'hooks' in projected:
+        projected['hooks'] = bundle.hooks
+    if 'agents' in projected:
+        projected['agents'] = _expand_module_configuration(bundle.agents)
+    if 'context' in projected:
+        projected['context'] = bundle.context
+    return projected
 
 
 def template(service, source):
@@ -265,6 +352,8 @@ def template(service, source):
     if not path.exists():
         raise ValueError('Prepare the source configuration before inheriting it')
     plan = json.loads(path.read_text())
+    if path == override:
+        plan = _project_host_policy(service, source, plan)
     from .host.hook_config import omit_inherited_literals
     diagnostics = omit_inherited_literals(plan)
     state_path = directory / 'control-state.json'

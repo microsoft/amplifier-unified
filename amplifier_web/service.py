@@ -3168,7 +3168,7 @@ class AppService:
         if action == 'session.create' and (managed_creation or args.get('workspace', '').strip()):
             from .new_chat import selection
             from .session_creation import prepare
-            from .workspace_selection import _create_workspace_folder
+            from .workspace_selection import _create_workspace_folder, _existing_workspace_folder
             async with self.lock:
                 if expected_revision is not None and getattr(self, '_progress_dirty', False):
                     self._commit_pending_progress()
@@ -3203,6 +3203,8 @@ class AppService:
                     prepared_workspace = await asyncio.to_thread(allocate, self.data_dir, prepared_identity, command_id or prepared_identity)
                 except (ValueError, OSError) as exc:
                     raise AppError(str(exc), 409) from None
+            elif args.get('scheduledRun'):
+                prepared_workspace = str(await self.worktrees.finish_thread(_existing_workspace_folder, args['workspace']))
             else:
                 prepared_workspace = str(await self.worktrees.finish_thread(_create_workspace_folder, args['workspace']))
         prepared_health = None
