@@ -43,6 +43,19 @@ TIMING_MARKS = frozenset({
     'continuity.start', 'continuity.end', 'host.observed',
     'speech.stopped', 'transcript.ready', 'host.admitted',
     'target.resolved', 'reach.dispatch.start', 'reach.dispatched', 'receipt.recorded', 'delegation.completed',
+    'lease.start', 'lease.ack', 'reach.start', 'reach.end',
+})
+REACH_TIMING_KEYS = frozenset({
+    'capture_ms', 'encode_ms', 'settle_ms', 'wait_ms', 'execute_ms', 'total_ms', 'bytes',
+})
+REACH_OPERATIONS = frozenset({
+    'desktop.observe', 'desktop.action', 'desktop.targets', 'desktop.displays', 'desktop.foreground',
+    'browser.observe', 'browser.action', 'browser.targets', 'browser.profiles', 'browser.open', 'browser.close',
+    'operations.batch', 'operations.get', 'control.status', 'control.stop', 'control.resume',
+    'control.wait_ready', 'control.begin', 'control.activity', 'system.info', 'system.capabilities',
+    'system.connection', 'files.read', 'files.write', 'files.list', 'process.run', 'process.start',
+    'environment.create', 'environment.list', 'environment.close',
+    'amplifier_reach_perform', 'amplifier_reach_decide', 'amplifier_reach_call', 'reach.other',
 })
 PREPARATION_PHASES = frozenset({'provider.hooks', 'context.view', 'context.factory',
                                'surface.prepare', 'provider.budget', 'provider.refit'})
@@ -79,12 +92,22 @@ def timing_metadata(value):
         item = timing_identity(value.get(key))
         if item is not None:
             result[key] = item
-    if type(value.get('kind')) is str and value['kind'] in {'tool', 'bridge', 'host.bridge', 'checkpoint', 'preparation', 'voice.copilot'}:
+    if type(value.get('kind')) is str and value['kind'] in {'tool', 'bridge', 'host.bridge', 'checkpoint', 'preparation', 'voice.copilot', 'reach.op'}:
         result['kind'] = value['kind']
     if result.get('kind') == 'preparation' and result.get('operation') not in PREPARATION_PHASES:
         result.pop('operation', None)
     if result.get('kind') == 'preparation' and type(value.get('iteration')) is int and 0 <= value['iteration'] < 2**31:
         result['iteration'] = value['iteration']
+    if result.get('kind') == 'reach.op':
+        if result.get('operation') not in REACH_OPERATIONS:
+            result['operation'] = 'reach.other'
+        if isinstance(value.get('reachTimings'), dict):
+            reach_timings = {
+                key: item for key, item in value['reachTimings'].items()
+                if key in REACH_TIMING_KEYS and type(item) in {int, float} and 0 <= item < 2**63
+            }
+            if reach_timings:
+                result['reachTimings'] = reach_timings
     if type(value.get('outcome')) is str and value['outcome'] in {'completed', 'failed', 'cancelled', 'denied'}:
         result['outcome'] = value['outcome']
     domain = value.get('clockDomain')
