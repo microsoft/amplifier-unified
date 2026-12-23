@@ -1,6 +1,7 @@
 """Regression tests for Stage 8 catalog recovery optimizations."""
 
 import json
+import shutil
 
 import pytest
 from test_native_history import session, write_json
@@ -465,9 +466,16 @@ def test_deleted_stub_metadata_with_cached_alias_retarget_detects_ambiguity(tmp_
         token, _ = _drain_recovery(index, token=token)
         assert index._projects[slug]["workspace"]["path"] == str(ws1.resolve())
 
-        # Delete the stub's metadata file (leaving an empty dir whose metadata is still
-        # retained in _files/native_files), then retarget the alias to same-slug ws2.
+        # Delete the stub's metadata file and run an intermediate warm pass BEFORE
+        # retargeting the alias: reusing cached metadata for the deleted file must
+        # NOT freeze a stale negative-cache entry, and a subsequent alias retarget
+        # must still detect the workspace ambiguity.
         meta_file.unlink()
+        index._reconcile_at = 0
+        token, _ = _drain_recovery(index, token=token)
+        assert (slug, "ci-deleted-stub") not in index._empty_session_stamps
+        assert index._projects[slug]["workspace"]["path"] == str(ws1.resolve())
+
         alias.unlink()
         alias.symlink_to(ws2)
 
@@ -475,6 +483,129 @@ def test_deleted_stub_metadata_with_cached_alias_retarget_detects_ambiguity(tmp_
         token, delta = _drain_recovery(index, token=token)
         assert index._projects[slug]["workspace"]["path"] is None
         assert {"kind": "unresolved-workspace", "nativeProject": slug} in delta["issues"]
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("recreate_kind", ["empty", "lock-only", "ci-stub"])
+def test_recreated_session_reusing_deleted_metadata_never_freezes_exclusion(
+    tmp_path, monkeypatch, recreate_kind
+):
+    home = tmp_path / "home"
+    app_data = tmp_path / "app-data"
+    chat_uuid = "1123b712-cc41-4a93-9fab-d0cac038d4ef"
+    scratch_foo = app_data / "sessions" / chat_uuid / "scratch" / "foo"
+    scratch_foo.mkdir(parents=True)
+    sibling_foo = app_data / "sessions" / chat_uuid / "scratch-foo"
+    sibling_foo.mkdir(parents=True)
+    shared_slug = project_slug(scratch_foo)
+    other_ws = tmp_path / "other-ws"
+    other_ws.mkdir()
+
+    session(home, sibling_foo, "legit-s1", {"working_dir": str(sibling_foo), "bundle": "work"})
+    session(home, other_ws, "other-s1", {"working_dir": str(other_ws), "bundle": "work"})
+
+    index = NativeHistory(
+        home,
+        watch=True,
+        cache_path=tmp_path / "catalog.sqlite3",
+        directory=True,
+        app_data_dir=app_data,
+    )
+    dirty_events = [set()]
+    monkeypatch.setattr(index, "_invalidations", lambda: (True, dirty_events[0]))
+    try:
+        # 1. Sibling `scratch-foo` is initially listed.
+        token, _ = _drain_recovery(index)
+        assert shared_slug in index._projects
+
+        # 2. A session of the scratch twin appears -> project becomes ambiguous/excluded.
+        twin_dir = home / "projects" / shared_slug / "sessions" / "twin-s1"
+        twin_dir.mkdir(parents=True)
+        write_json(twin_dir / "metadata.json", {"working_dir": str(scratch_foo), "bundle": "work", "turn_count": 1})
+        (twin_dir / "transcript.jsonl").write_text(json.dumps({"role": "user", "content": "hi"}) + "\n", encoding="utf-8")
+        index._reconcile_at = 0
+        token, _ = _drain_recovery(index, token=token)
+        assert shared_slug not in index._projects
+
+        # 3. Delete the twin session -> sibling `scratch-foo` is visible again.
+        shutil.rmtree(twin_dir)
+        index._reconcile_at = 0
+        token, _ = _drain_recovery(index, token=token)
+        assert shared_slug in index._projects
+
+        # 4. Recreate twin-s1 with no native metadata (reusing deleted cached metadata).
+        twin_dir.mkdir(parents=True)
+        if recreate_kind == "lock-only":
+            (twin_dir / "events.jsonl.maintenance.lock").write_text("", encoding="utf-8")
+        elif recreate_kind == "ci-stub":
+            (twin_dir / "context-intelligence").mkdir(parents=True)
+            write_json(
+                twin_dir / "context-intelligence" / "metadata.json",
+                {"format": "context-intelligence", "working_dir": str(sibling_foo), "session_id": "twin-s1"},
+            )
+        index._reconcile_at = 0
+        token, _ = _drain_recovery(index, token=token)
+        # Relying on deleted-file cached metadata MUST NOT freeze an exclusion cache entry.
+        assert shared_slug not in index._excluded_project_stamps
+
+        # 5. Once cached metadata is evicted (e.g. after activity in another project / cache trim),
+        # `scratch-foo` must become visible again on the next reconciliation pass.
+        index._files.clear()
+        with index._catalog.connect() as db:
+            db.execute("DELETE FROM native_files WHERE path LIKE ?", (f"%{twin_dir.name}%",))
+            db.execute("DELETE FROM native_file_sources WHERE path LIKE ?", (f"%{twin_dir.name}%",))
+            db.commit()
+        index._reconcile_at = 0
+        token, _ = _drain_recovery(index, token=token)
+        assert shared_slug in index._projects
+        assert index._projects[shared_slug]["workspace"]["path"] == str(sibling_foo.resolve())
+    finally:
+        index.close()
+
+
+def test_found_issues_short_circuits_before_iterating_sessions(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    slug = project_slug(ws)
+    session(home, ws, "real-1", {"working_dir": str(ws), "bundle": "work"})
+    stub_dir = home / "projects" / slug / "sessions" / "ci-issue"
+    (stub_dir / "context-intelligence").mkdir(parents=True)
+    write_json(
+        stub_dir / "context-intelligence" / "metadata.json",
+        {"format": "context-intelligence", "working_dir": str(ws), "session_id": "ci-issue"},
+    )
+
+    index = NativeHistory(
+        home,
+        watch=True,
+        cache_path=tmp_path / "catalog.sqlite3",
+        directory=True,
+    )
+    monkeypatch.setattr(index, "_invalidations", lambda: (True, set()))
+    try:
+        token, _ = _drain_recovery(index, known_workspaces=[str(ws)])
+
+        class _ExplodingSessions:
+            def __iter__(self):
+                raise AssertionError("sessions must not be iterated when found_issues is non-empty")
+
+        orig_scan = index._scan_project
+
+        def scan_with_issue(project, known, issues, *, transcript_ids=None, target_only=False):
+            if transcript_ids == {"ci-issue"}:
+                issues.append({"kind": "unreadable", "nativeProject": project.name, "nativeIdentity": "ci-issue"})
+                return {"workspace": index._projects[project.name]["workspace"], "sessions": _ExplodingSessions()}
+            return orig_scan(project, known, issues, transcript_ids=transcript_ids, target_only=target_only)
+
+        monkeypatch.setattr(index, "_scan_project", scan_with_issue)
+        # Prevent catalog.save from iterating our sentinel sessions object.
+        monkeypatch.setattr(index, "_set_recovered_project", lambda name, res: None)
+
+        index._reconcile_at = 0
+        token, _ = _drain_recovery(index, known_workspaces=[str(ws)], token=token)
+        assert (slug, "ci-issue") not in index._empty_session_stamps
     finally:
         index.close()
 

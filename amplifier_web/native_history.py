@@ -193,6 +193,7 @@ class NativeHistory:
         self._directory_recovery_staged = False
         self._empty_session_stamps = OrderedDict()
         self._excluded_project_stamps = OrderedDict()
+        self._absent_file_reuses = 0
 
     def _load_catalog(self):
         # Called only from the discovery worker, never in host construction.
@@ -355,6 +356,8 @@ class NativeHistory:
             signature = _signature(path)
         except FileNotFoundError:
             # Atomic replacement or an incremental save can briefly hide a file.
+            if previous and previous[1]:
+                self._absent_file_reuses += 1
             return previous[1] if previous else {}
         except (OSError, ValueError):
             issues.append({'kind': 'unreadable', 'nativeProject': project, 'nativeIdentity': identity})
@@ -400,6 +403,8 @@ class NativeHistory:
                 except FileNotFoundError:
                     stamps.append(None)
             if not any(stamps) and previous:
+                if previous[1]:
+                    self._absent_file_reuses += 1
                 return previous[1]
             signature = tuple(stamps)
             if previous and previous[0] == signature and (previous[2] or previous[1].get('_nativeFieldsVersion') == _METADATA_FIELDS_VERSION):
@@ -1066,6 +1071,7 @@ class NativeHistory:
             return
         issues = []
         scan_working_dirs = self._working_dirs
+        reuses_before = self._absent_file_reuses
         result = yield from self._scan_project_steps(project, known, issues, bounded=True)
         if result is not None and self._is_excluded_project(project.name, result['workspace'].get('path')):
             candidate_paths = sorted(self._project_paths.get(project.name, ()))
@@ -1073,10 +1079,11 @@ class NativeHistory:
             self._project_inputs.pop(project.name, None)
             self._project_paths.pop(project.name, None)
             # Only cache exclusion when the scan finished within the same slice
-            # (same _working_dirs memo) so every recorded raw->resolved pair is
-            # the exact resolution the scan itself used.
+            # (same _working_dirs memo), without relying on cached metadata for
+            # absent files, so every recorded raw->resolved pair is exact.
             if (before is None and stamp is not None
                     and self._working_dirs is scan_working_dirs
+                    and self._absent_file_reuses == reuses_before
                     and all(p in scan_working_dirs for p in candidate_paths)
                     and all(issue.get('kind') == 'unresolved-workspace' for issue in issues)):
                 resolved_paths = tuple((p, scan_working_dirs[p]) for p in candidate_paths)
@@ -1401,6 +1408,7 @@ class NativeHistory:
             prior_after_yield = self._projects.get(project.name)
             prior_workspace = prior_after_yield['workspace'] if prior_after_yield is not None else None
             found_issues = []
+            reuses_before = self._absent_file_reuses
             # Capture the current patch after the suspension boundary. Driving
             # this one-ID reader without another yield cannot replace a watched
             # update that arrived while an earlier prior object was captured.
@@ -1412,6 +1420,7 @@ class NativeHistory:
                 self._empty_session_stamps.pop(empty_key, None)
                 return False  # Workspace ambiguity requires cold resolution.
             if (sig_stamp is not None and not found_issues
+                    and self._absent_file_reuses == reuses_before
                     and prior_workspace is not None
                     and prior_workspace.get('path') == workspace_path
                     and result['workspace'] == prior_workspace):
@@ -1693,6 +1702,12 @@ class NativeHistory:
                         issues.extend(cached[1])
                         continue
                     start = len(issues)
+                    if partial:
+                        for ident in transcript_ids:
+                            self._empty_session_stamps.pop((project.name, ident), None)
+                    else:
+                        self._drop_empty_project(project.name)
+                        self._excluded_project_stamps.pop(project.name, None)
                     result = (self._scan_project(project, known, issues, transcript_ids=transcript_ids,
                                                  target_only=incremental)
                               if partial else self._scan_project(project, known, issues))
