@@ -249,7 +249,7 @@ def _idle(manager, *, retiring=False):
     updates = service.state.get('updates', {})
     if (service.update_manager and ((not retiring and service.update_manager.busy()) or service.update_manager.lock.locked())
             or updates.get('pendingApp') or updates.get('pendingRelease')
-            or updates.get('phase') in {'checking', 'staging', 'activating', 'awaiting_restart'}):
+            or updates.get('phase') in {'checking', 'staging', 'validating', 'activating', 'awaiting_restart'}):
         raise CleanStartUnchanged('Finish the current update before Start fresh.')
     for setup in [manager.setup_manager, manager.global_setup_manager, *manager.workspace_setup_managers.values()]:
         if setup and any(row.get('task') and not row['task'].done() for row in setup.logins.values()):

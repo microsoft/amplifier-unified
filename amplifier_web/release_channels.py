@@ -229,12 +229,24 @@ def fetch_shell(artifact, destination, *, open_url=_open, cancelled=None):
     return _fetch_verified(validate_shell_artifact(artifact), destination, open_url=open_url, cancelled=cancelled)
 
 
-def fetch(artifact, destination, *, open_url=_open, cancelled=None):
+def _report_progress(on_progress, downloaded, total):
+    if on_progress is None:
+        return
+    try:
+        on_progress(downloaded, total)
+    except Exception:
+        pass
+
+
+def fetch(artifact, destination, *, open_url=None, cancelled=None, on_progress=None):
     """Download one exact asset into a new private file; never overwrite input."""
-    return _fetch_verified(validate_artifact(artifact), destination, open_url=open_url, cancelled=cancelled)
+    return _fetch_verified(validate_artifact(artifact), destination,
+                           open_url=_open if open_url is None else open_url,
+                           cancelled=cancelled, on_progress=on_progress)
 
 
-def _fetch_verified(artifact, destination, *, open_url=_open, cancelled=None):
+def _fetch_verified(artifact, destination, *, open_url=None, cancelled=None, on_progress=None):
+    open_url = _open if open_url is None else open_url
     destination = Path(destination)
     temporary = destination.with_name(destination.name + ".part")
     if destination.exists() or destination.is_symlink():
@@ -260,6 +272,7 @@ def _fetch_verified(artifact, destination, *, open_url=_open, cancelled=None):
                     raise ValueError("The download exceeds its selected size.")
                 checksum.update(chunk)
                 output.write(chunk)
+                _report_progress(on_progress, size, artifact["size"])
             output.flush()
             os.fsync(output.fileno())
         if size != artifact["size"] or checksum.hexdigest() != artifact["sha256"]:
@@ -291,7 +304,7 @@ def _reuse_runtime(artifact, source, destination, *, cancelled=None):
         return False
 
 
-def download(recipe, folder, *, fetch_asset=fetch, cancelled=None, retained_runtime=None):
+def download(recipe, folder, *, fetch_asset=fetch, cancelled=None, retained_runtime=None, on_progress=None):
     recipe = validate_recipe(recipe)
     folder = Path(folder).absolute()
     if folder.parent.resolve() != folder.parent:
@@ -301,11 +314,22 @@ def download(recipe, folder, *, fetch_asset=fetch, cancelled=None, retained_runt
     # reclaim exactly these inputs after cancellation or a later replacement.
     with os.fdopen(os.open(folder / "selection.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as output:
         json.dump({"schemaVersion": 1, "kind": "amplifier-release-download", "recipe": recipe}, output)
+    total_bytes = sum(recipe[name]["size"] for name in FILES)
+    completed_bytes = 0
     for name, filename in FILES.items():
         if cancelled is not None and cancelled.is_set():
             raise InterruptedError('The release download was interrupted.')
         if (name == "runtime" and retained_runtime is not None
                 and _reuse_runtime(recipe[name], retained_runtime, folder / filename, cancelled=cancelled)):
+            completed_bytes += recipe[name]["size"]
+            _report_progress(on_progress, completed_bytes, total_bytes)
             continue
-        fetch_asset(recipe[name], folder / filename, **({'cancelled': cancelled} if cancelled is not None else {}))
+        kwargs = {'cancelled': cancelled} if cancelled is not None else {}
+        if on_progress is not None and fetch_asset is fetch:
+            base = completed_bytes
+            kwargs['on_progress'] = lambda size, _total, _base=base: _report_progress(
+                on_progress, _base + size, total_bytes)
+        fetch_asset(recipe[name], folder / filename, **kwargs)
+        completed_bytes += recipe[name]["size"]
+        _report_progress(on_progress, completed_bytes, total_bytes)
     return folder
