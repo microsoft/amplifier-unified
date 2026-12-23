@@ -1332,14 +1332,21 @@ class BrowserHandoffManager:
                     self.service._publish_changes(sessions={record['sessionId']})
                 else:
                     # Verify request-bound component response identity before accepting any state transition:
-                    # require at least one recognized identifier AND agreement from EVERY supplied identifier!
-                    has_rid = 'request_id' in poll_data or 'requestId' in poll_data
-                    has_hid = 'handoff_id' in poll_data or 'handoffId' in poll_data
-                    resp_rid = poll_data.get('request_id') if 'request_id' in poll_data else poll_data.get('requestId')
-                    resp_hid = poll_data.get('handoff_id') if 'handoff_id' in poll_data else poll_data.get('handoffId')
-                    rid_ok = isinstance(resp_rid, str) and resp_rid.strip() == request_id
-                    hid_ok = isinstance(resp_hid, str) and resp_hid.strip() == poll_info[1]
-                    if (not has_rid and not has_hid) or (has_rid and not rid_ok) or (has_hid and not hid_ok):
+                    # require at least one recognized identifier AND independent agreement from EVERY supplied alias!
+                    id_checks = [
+                        (key, expected)
+                        for key, expected in (
+                            ('request_id', request_id),
+                            ('requestId', request_id),
+                            ('handoff_id', poll_info[1]),
+                            ('handoffId', poll_info[1]),
+                        )
+                        if key in poll_data
+                    ]
+                    if not id_checks or any(
+                        not isinstance(poll_data[k], str) or poll_data[k].strip() != exp
+                        for k, exp in id_checks
+                    ):
                         return {'accepted': True, 'result': _receipt(record)}
                     comp_state = str(poll_data.get('state') or poll_data.get('status') or '').strip().lower()
                     if comp_state == 'completed':

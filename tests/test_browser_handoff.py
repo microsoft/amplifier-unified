@@ -491,11 +491,13 @@ async def test_component_mode_auto_resolve_concurrency_targets_block_request_bou
         await app.computers.dispatch('computers.interrupt', {'sessionId': sid}, 'agent', sid)
         assert app.browser_handoff.is_observation_blocked(sid, 'dev-ready') is True
 
-        # Unidentified or CONFLICTING status responses (in both directions!) MUST be ignored (Astra #1)!
+        # Unidentified or CONFLICTING status responses (including conflicting snake/camelCase aliases!) MUST be ignored!
         for bad_payload in (
             {'request_id': 'other-req', 'state': 'completed', 'return_origin': 'https://app.slack.com'},
             {'request_id': 'bh-comp-1', 'handoff_id': 'wrong-hid', 'state': 'completed', 'return_origin': 'https://app.slack.com'},
             {'request_id': 'wrong-req', 'handoff_id': 'reach-h-42', 'state': 'completed', 'return_origin': 'https://app.slack.com'},
+            {'request_id': 'bh-comp-1', 'requestId': 'other-req', 'state': 'completed', 'return_origin': 'https://app.slack.com'},
+            {'handoff_id': 'reach-h-42', 'handoffId': 'other-hid', 'state': 'completed', 'return_origin': 'https://app.slack.com'},
             {'state': 'completed', 'return_origin': 'https://app.slack.com'},
         ):
             comp_status_response.clear()
