@@ -660,6 +660,15 @@ def test_native_provider_witness_normalizes_windows_extended_length_origin(tmp_p
     assert result["providerOrigin"] == relative
     assert origin_str in seen
 
+    # Symlinked provider origin must still be rejected even after prefix normalization.
+    if os.name != "nt":
+        real_copy = tmp_path / "elsewhere_init.py"
+        real_copy.write_bytes(b"# synthetic provider\n")
+        path.unlink()
+        path.symlink_to(real_copy)
+        with pytest.raises(AssertionError, match="Mounted provider origin differs"):
+            verify(observed, runtime)
+
 
 def test_admit_ignores_generated_pycache_but_rejects_orphan_pyc(tmp_path):
     import py_compile

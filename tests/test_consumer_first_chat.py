@@ -373,12 +373,16 @@ async def test_declared_closure_accepts_windows_extended_length_source_paths(pro
             return self._text
 
     normalize = probe['_ordinary_resolved_path']
-    monkeypatch.setattr(probe['qualify_configuration'].__globals__['os'], 'name', 'posix')
-    monkeypatch.setitem(probe['qualify_configuration'].__globals__, 'Path', lambda value: value if isinstance(value, _FakeResolved) else Path(value))
-    assert normalize(_FakeResolved(r'\\?\C:\Users\runneradmin\payload\sources\mod')) == Path(r'C:\Users\runneradmin\payload\sources\mod')
-    assert normalize(_FakeResolved(r'\\?\UNC\server\share\payload\sources\mod')) == Path(r'\\server\share\payload\sources\mod')
-    assert normalize(_FakeResolved(r'\\?\Volume{1234}\payload\sources\mod')) == Path(r'\\?\Volume{1234}\payload\sources\mod')
-    monkeypatch.undo()
+    with monkeypatch.context() as scoped:
+        scoped.setitem(probe['qualify_configuration'].__globals__, 'os', SimpleNamespace(name='posix'))
+        scoped.setitem(
+            probe['qualify_configuration'].__globals__,
+            'Path',
+            lambda value: value if isinstance(value, _FakeResolved) else Path(value),
+        )
+        assert normalize(_FakeResolved(r'\\?\C:\Users\runneradmin\payload\sources\mod')) == Path(r'C:\Users\runneradmin\payload\sources\mod')
+        assert normalize(_FakeResolved(r'\\?\UNC\server\share\payload\sources\mod')) == Path(r'\\server\share\payload\sources\mod')
+        assert normalize(_FakeResolved(r'\\?\Volume{1234}\payload\sources\mod')) == Path(r'\\?\Volume{1234}\payload\sources\mod')
 
     payload, shared, workspace, task = (tmp_path / name for name in ('payload', 'shared', 'workspace', 'task'))
     for path in (payload, shared, workspace, task):

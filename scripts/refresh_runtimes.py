@@ -419,7 +419,7 @@ def _await_dispatched_run(repo: str, workflow: str, *, after_id: int,
             run = api_json(f'repos/{repo}/actions/runs/{int(dispatched_run_id)}')
             break
         except RuntimeError as exc:
-            if attempt == 5 or ('HTTP 404' not in str(exc) and 'Not Found' not in str(exc)):
+            if attempt == 5 or 'HTTP 404' not in str(exc):
                 raise
             sleep(2)
     assert run is not None

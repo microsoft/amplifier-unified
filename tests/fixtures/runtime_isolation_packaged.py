@@ -54,14 +54,19 @@ def failure_chain(error):
     return result
 
 
+def _ordinary_resolved_path(value):
+    """Resolve symlinks (tolerating Windows MAX_PATH) and strip Windows \\\\?\\\\ drive/UNC prefixes."""
+    from amplifier_web.consumer_runtime import _io_path, _strip_windows_io_prefix
+    target = _io_path(value) if os.name == "nt" else Path(value)
+    return Path(_strip_windows_io_prefix(str(target.resolve())))
+
+
 def provenance_summary(observed, runtime):
     """Keep bounded mount identity/current-file evidence even on an assertion."""
-    from amplifier_web.consumer_runtime import _io_path, _strip_windows_io_prefix
     def relative(origin):
         if not isinstance(origin, str):
             return None
-        target = _io_path(origin) if os.name == "nt" else Path(origin)
-        path = Path(_strip_windows_io_prefix(str(target.resolve())))
+        path = _ordinary_resolved_path(origin)
         return path.relative_to(runtime.folder).as_posix() if path.is_relative_to(runtime.folder) else "<outside-payload>"
     mounts = [row for row in observed.get("mounts", []) if row.get("section") == "providers"][:16]
     names = {row["module"] for row in mounts} | {"amplifier_module_provider_openai"}
@@ -97,10 +102,10 @@ def verify_provider_provenance(observed, runtime):
     # An explicit Git declaration loads its admitted source package, not the
     # wheel's site-packages copy. Both are in the immutable payload, but only
     # this exact source record is the fixture's selected provider.
-    from amplifier_web.consumer_runtime import _io_path, _strip_windows_io_prefix
+    from amplifier_web.consumer_runtime import _strip_windows_io_prefix
     relative = (Path(source["root"]) / package["path"] / "amplifier_module_provider_openai/__init__.py").as_posix()
     expected = runtime.folder / relative
-    resolved_expected = Path(_strip_windows_io_prefix(str((_io_path(expected) if os.name == "nt" else expected).resolve())))
+    resolved_expected = _ordinary_resolved_path(expected)
     require(isinstance(provider["origin"], str)
             and Path(_strip_windows_io_prefix(provider["origin"])) == expected
             and resolved_expected == expected, "Mounted provider origin differs from its selected source")
@@ -197,7 +202,7 @@ async def check(home, payload, checksum, report):
     require(runtime.folder == payload and runtime.sha256 == checksum, "Wrong serving payload")
     # Read the actual installed provider, not a fixture module or claimed version.
     provider = importlib.import_module("amplifier_module_provider_openai")
-    provider_path = Path(provider.__file__).resolve()
+    provider_path = _ordinary_resolved_path(provider.__file__)
     require(provider_path.is_relative_to(payload / "python"), "Provider imported outside packaged base")
     distribution = importlib.metadata.distribution("amplifier-module-provider-openai")
     package = next(package for source in runtime.sources for package in source["packages"]
@@ -266,7 +271,7 @@ async def check(home, payload, checksum, report):
             loaded, install_deps=False, strict=True, cache_dir=fixture / "absent-cache",
             source_resolver=lambda module, source: module_source(
                 config, is_snapshot(loaded), module, source, components))
-        module_path = prepared.resolver.resolve("tool-filesystem", filesystem["source"]).resolve()
+        module_path = _ordinary_resolved_path(prepared.resolver.resolve("tool-filesystem", filesystem["source"]))
         require(module_path.is_relative_to(payload), "Module activated outside base")
 
         async def lazy_child():
