@@ -2060,12 +2060,8 @@ class Computers:
                         outcome = 'finished' if not result.get('isError') else 'unavailable'
                     op_timing_outcome = 'failed' if result.get('isError') else 'completed'
                 except asyncio.CancelledError:
-<<<<<<< HEAD
-                    await asyncio.shield(self.interrupt(sid, origin=origin))
-=======
                     op_timing_outcome = 'cancelled'
-                    await asyncio.shield(self.interrupt(sid))
->>>>>>> origin/main
+                    await asyncio.shield(self.interrupt(sid, origin=origin))
                     raise
                 finally:
                     op_marks['end'] = time.monotonic_ns()
