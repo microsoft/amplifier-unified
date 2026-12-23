@@ -504,3 +504,63 @@ def test_missing_or_failing_baselines_defaults_reach_channel_false_and_accelerat
     empty_spec = worker.execute_call(payload('start'), lib)
     assert empty_spec['sandbox']['reachChannel'] is False
     assert empty_spec['sandbox']['accelerator'] is None
+
+
+def test_setup_check_projects_reach_preview_and_network_proxy_capabilities(tmp_path):
+    lib, candidate, baseline = setup_library(tmp_path)
+    reach_dtu_baseline = {
+        'id': 'ubuntu-reach-dtu', 'revision': 1,
+        'spec': {'fidelity': 'prepared', 'reach_channel': True, 'preview_channel': True, 'network_proxy': True},
+        'retired': False, 'purged': False, 'quarantine': None,
+    }
+    reach_dtu_candidate = {
+        **candidate, 'id': 'ubuntu-reach-dtu-r1',
+        'baseline': {'id': 'ubuntu-reach-dtu', 'revision': 1, 'fidelity': 'prepared'},
+    }
+    lib.inventory = lambda **kwargs: {'candidates': [candidate, reach_dtu_candidate]}
+    lib.baselines = lambda **kwargs: [baseline, reach_dtu_baseline]
+
+    result = worker.execute_call({'action': 'setup-check', 'sandboxPackage': worker.included_contract()}, lib)
+    assert result['ok'] is True
+    by_id = {item['id']: item for item in result['choices']}
+    assert by_id['ubuntu-r2']['reachChannel'] is False
+    assert by_id['ubuntu-r2']['previewChannel'] is False
+    assert by_id['ubuntu-r2']['networkProxy'] is False
+    assert by_id['ubuntu-reach-dtu-r1']['reachChannel'] is True
+    assert by_id['ubuntu-reach-dtu-r1']['previewChannel'] is True
+    assert by_id['ubuntu-reach-dtu-r1']['networkProxy'] is True
+
+
+def test_setup_prepare_and_recover_support_ubuntu_reach_dtu_preset_and_reject_unknown(tmp_path):
+    lib, request, plan, imported = source_library(tmp_path)
+    plan['preset']['preset'] = 'ubuntu-reach-dtu'
+    imported['preset'] = 'ubuntu-reach-dtu'
+    reach_request = {**request, 'preset': 'ubuntu-reach-dtu'}
+
+    prepared = worker.execute_call(reach_request, lib)
+    assert [call[2]['action'] for call in lib.calls] == ['plan', 'apply']
+    assert all(call[2]['preset'] == 'ubuntu-reach-dtu' for call in lib.calls)
+    assert prepared == {'ok': True, 'stateRoot': request['stateRoot'], 'source': {
+        'preset': 'ubuntu-reach-dtu', 'stage': 'imported-unobserved',
+        'baselineId': 'protected-ubuntu', 'baselineRevision': 1}}
+
+    lib.calls.clear()
+    recovered = worker.execute_call({**reach_request, 'action': 'setup-recover'}, lib)
+    assert [call[2]['action'] for call in lib.calls] == ['status']
+    assert lib.calls[0][2]['preset'] == 'ubuntu-reach-dtu'
+    assert recovered['source']['preset'] == 'ubuntu-reach-dtu'
+
+    # Plan preset mismatch fails closed without calling apply.
+    lib.calls.clear()
+    plan['preset']['preset'] = 'ubuntu-command'
+    with pytest.raises(ValueError, match='setup plan'):
+        worker.execute_call(reach_request, lib)
+    assert [call[2]['action'] for call in lib.calls] == ['plan']
+
+    # Unknown or invalid presets fail closed across all setup actions before touching lib.
+    for action in ('setup-check', 'setup-prepare', 'setup-recover'):
+        for bad_preset in ('', 'ubuntu-unknown', 123, False):
+            lib.calls.clear()
+            with pytest.raises(ValueError, match='supported Ubuntu setup preset'):
+                worker.execute_call({**request, 'action': action, 'preset': bad_preset}, lib)
+            assert not lib.calls

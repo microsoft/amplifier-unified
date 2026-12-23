@@ -1122,3 +1122,177 @@ async def test_sandbox_disabled_primary_config_preserves_custom_state_root(sandb
     assert after_setup['selected'] is None
     assert setup.read_json(sandbox_app.data_dir / 'test-environments.json') == disabled_primary
     assert not (sandbox_app.data_dir / 'sandbox-environment.json').exists()
+
+
+def test_sandbox_setup_schema_accepts_optional_preset_and_rejects_unknown():
+    import jsonschema
+    definitions = setup.sandbox_definitions(
+        lambda fields=None, required=None: {
+            'type': 'object', 'properties': fields or {},
+            'required': required or [], 'additionalProperties': False,
+        },
+        lambda maximum: {'type': 'string', 'maxLength': maximum})
+    schema = definitions['testing.sandbox.setup'][1]
+    assert schema['properties']['preset'] == {
+        'type': 'string', 'enum': ['ubuntu-command', 'ubuntu-reach-dtu'], 'default': 'ubuntu-command',
+    }
+    base = {'requestId': 'req-1', 'expectedRevision': 'a' * 64}
+    jsonschema.validate(base, schema)
+    jsonschema.validate({**base, 'preset': 'ubuntu-command'}, schema)
+    jsonschema.validate({**base, 'preset': 'ubuntu-reach-dtu'}, schema)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({**base, 'preset': 'ubuntu-evil'}, schema)
+
+
+async def test_sandbox_setup_reach_dtu_preset_prepares_despite_existing_command_baseline_and_selects_it(sandbox_app, monkeypatch):
+    from amplifier_web import sandbox_environments as sandbox
+    from amplifier_web.errors import AppError
+    monkeypatch.setattr(sandbox, 'engine_prefix', lambda home: '/original/runtime/sandbox')
+    base_inspection = sandbox_setup_inspection(sandbox_app)
+    command_choice = {
+        **base_inspection['choices'][0],
+        'reachChannel': False, 'previewChannel': False, 'networkProxy': False,
+    }
+    reach_dtu_choice = {
+        'id': 'ubuntu-reach-dtu-r1', 'baselineId': 'ubuntu-reach-dtu', 'baselineRevision': 1,
+        'token': 'd' * 64, 'label': 'linux 24.04 arm64', 'available': True, 'reasons': [],
+        'reachChannel': True, 'previewChannel': True, 'networkProxy': True,
+    }
+    calls = []
+    def check(folder, **kwargs):
+        action = kwargs.get('action', 'setup-check')
+        calls.append((action, kwargs.get('preset')))
+        if action == 'setup-prepare':
+            return {
+                'ok': True, 'stateRoot': base_inspection['stateRoot'],
+                'source': {
+                    'preset': 'ubuntu-reach-dtu', 'stage': 'imported-unobserved',
+                    'baselineId': 'ubuntu-reach-dtu', 'baselineRevision': 1,
+                },
+            }
+        choices = [command_choice] if len(calls) == 1 else [command_choice, reach_dtu_choice]
+        return {**base_inspection, 'choices': choices}
+    monkeypatch.setattr(sandbox, 'check_setup', check)
+
+    before = setup.sandbox_snapshot(sandbox_app)
+    # Invalid preset or preset on check is rejected fail-closed.
+    with pytest.raises(AppError, match='supported Ubuntu setup preset'):
+        await setup.sandbox_dispatch(sandbox_app, 'testing.sandbox.setup',
+            {'requestId': 'bad-preset', 'expectedRevision': before['revision'], 'preset': 'bogus'}, None)
+    with pytest.raises(AppError, match='only supported for Sandbox setup'):
+        await setup.sandbox_dispatch(sandbox_app, 'testing.sandbox.check',
+            {'requestId': 'check-preset', 'expectedRevision': before['revision'], 'preset': 'ubuntu-reach-dtu'}, None)
+
+    await setup.sandbox_dispatch(sandbox_app, 'testing.sandbox.setup',
+        {'requestId': 'setup-reach-dtu', 'expectedRevision': before['revision'], 'preset': 'ubuntu-reach-dtu'}, None)
+    await asyncio.gather(*list(sandbox_app._test_setup_tasks.values()))
+    current = setup.sandbox_snapshot(sandbox_app)
+    assert current['operation']['state'] == 'completed'
+    assert calls == [
+        ('setup-check', 'ubuntu-reach-dtu'),
+        ('setup-prepare', 'ubuntu-reach-dtu'),
+        ('setup-check', 'ubuntu-reach-dtu'),
+    ]
+    assert current['inspection']['prepared']['preset'] == 'ubuntu-reach-dtu'
+    saved = setup.read_json(sandbox_app.data_dir / 'test-environments.json')
+    assert saved['enabled'] is True and saved['backend'] == 'sandbox'
+    assert saved['sandbox']['baselineId'] == 'ubuntu-reach-dtu'
+    assert saved['sandbox']['baselineRevision'] == 1
+    # Network policy must remain fail-closed ('none') unless explicitly changed.
+    assert saved['sandbox']['network'] == 'none'
+
+    # On Windows (sys.platform == 'win32'), preset='ubuntu-reach-dtu' stays check-only and never auto-selects.
+    (sandbox_app.data_dir / 'test-environments.json').unlink()
+    calls.clear()
+    monkeypatch.setattr(setup.sys, 'platform', 'win32')
+    before_win = setup.sandbox_snapshot(sandbox_app)
+    await setup.sandbox_dispatch(sandbox_app, 'testing.sandbox.setup',
+        {'requestId': 'setup-reach-dtu-win', 'expectedRevision': before_win['revision'], 'preset': 'ubuntu-reach-dtu'}, None)
+    await asyncio.gather(*list(sandbox_app._test_setup_tasks.values()))
+    after_win = setup.sandbox_snapshot(sandbox_app)
+    assert after_win['operation']['state'] == 'completed'
+    assert after_win['selected'] is None
+    assert not (sandbox_app.data_dir / 'test-environments.json').exists()
+
+
+async def test_sandbox_setup_reach_dtu_preset_preserved_in_recovery_request(sandbox_app, monkeypatch):
+    from amplifier_web import sandbox_environments as sandbox
+    from amplifier_web.errors import AppError
+    monkeypatch.setattr(sandbox, 'engine_prefix', lambda home: '/original/runtime/sandbox')
+    base_inspection = sandbox_setup_inspection(sandbox_app)
+    command_choice = {
+        **base_inspection['choices'][0],
+        'reachChannel': False, 'previewChannel': False, 'networkProxy': False,
+    }
+    reach_dtu_choice = {
+        'id': 'ubuntu-reach-dtu-r1', 'baselineId': 'ubuntu-reach-dtu', 'baselineRevision': 1,
+        'token': 'e' * 64, 'label': 'linux 24.04 arm64', 'available': True, 'reasons': [],
+        'reachChannel': True, 'previewChannel': True, 'networkProxy': True,
+    }
+    calls = []
+    def check(folder, **kwargs):
+        action = kwargs.get('action', 'setup-check')
+        calls.append((action, kwargs.get('preset')))
+        if action == 'setup-prepare':
+            raise RuntimeError('Original Reach+DTU import response lost')
+        if action == 'setup-recover':
+            return {
+                'ok': True, 'stateRoot': base_inspection['stateRoot'],
+                'source': {
+                    'preset': 'ubuntu-reach-dtu', 'stage': 'imported-unobserved',
+                    'baselineId': 'ubuntu-reach-dtu', 'baselineRevision': 1,
+                },
+            }
+        choices = [command_choice] if len(calls) == 1 else [command_choice, reach_dtu_choice]
+        return {**base_inspection, 'choices': choices}
+    monkeypatch.setattr(sandbox, 'check_setup', check)
+
+    before = setup.sandbox_snapshot(sandbox_app)
+    await setup.sandbox_dispatch(sandbox_app, 'testing.sandbox.setup',
+        {'requestId': 'recover-reach-dtu', 'expectedRevision': before['revision'], 'preset': 'ubuntu-reach-dtu'}, None)
+    await asyncio.gather(*list(sandbox_app._test_setup_tasks.values()))
+    lost = setup.sandbox_snapshot(sandbox_app)
+    original = lost['operation']
+    assert original['state'] == 'outcome_unknown' and original['canContinue'] is True
+    assert original['request']['preset'] == 'ubuntu-reach-dtu'
+
+    # Changing or omitting preset on recovery is rejected as different choices.
+    with pytest.raises(AppError, match='different choices'):
+        await setup.sandbox_dispatch(sandbox_app, 'testing.sandbox.setup',
+            {key: value for key, value in original['request'].items() if key != 'preset'}, None)
+
+    await setup.sandbox_dispatch(sandbox_app, 'testing.sandbox.setup', original['request'], None)
+    await asyncio.gather(*list(sandbox_app._test_setup_tasks.values()))
+    completed = setup.sandbox_snapshot(sandbox_app)
+    assert completed['operation']['state'] == 'completed'
+    assert calls == [
+        ('setup-check', 'ubuntu-reach-dtu'),
+        ('setup-prepare', 'ubuntu-reach-dtu'),
+        ('setup-recover', 'ubuntu-reach-dtu'),
+        ('setup-check', 'ubuntu-reach-dtu'),
+    ]
+    saved = setup.read_json(sandbox_app.data_dir / 'test-environments.json')
+    assert saved['sandbox']['baselineId'] == 'ubuntu-reach-dtu'
+    assert saved['sandbox']['network'] == 'none'
+
+
+def test_sandbox_check_setup_omits_preset_by_default_and_forwards_or_rejects_preset(monkeypatch, tmp_path):
+    from amplifier_web import sandbox_environments as sandbox
+    monkeypatch.setattr(sandbox, '_included', lambda value: value)
+    monkeypatch.setattr(sandbox, 'engine_environment', lambda **kwargs: {})
+    sent = []
+    class FakeProcess:
+        returncode = 0
+        def communicate(self, data):
+            sent.append(json.loads(data.decode()))
+            return json.dumps({'ok': True, 'stateRoot': str(tmp_path), 'choices': []}).encode(), b''
+    monkeypatch.setattr(sandbox.subprocess, 'Popen', lambda *a, **k: FakeProcess())
+
+    sandbox.check_setup(str(tmp_path))
+    assert 'preset' not in sent[-1]
+
+    sandbox.check_setup(str(tmp_path), action='setup-prepare', preset='ubuntu-reach-dtu')
+    assert sent[-1]['preset'] == 'ubuntu-reach-dtu'
+
+    with pytest.raises(ValueError, match='supported Ubuntu setup preset'):
+        sandbox.check_setup(str(tmp_path), preset='ubuntu-invalid')

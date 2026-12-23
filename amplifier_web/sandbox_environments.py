@@ -138,12 +138,14 @@ def installed_package():
 
 
 def check_setup(state_root=None, *, action='setup-check', source_operation=None, engine_reference=None,
-                state_identity=None, capture_identity=False):
+                state_identity=None, capture_identity=False, preset=None):
     """Only the explicit setup owner calls this included-library worker."""
-    from .sandbox_environment_worker import included_contract
+    from .sandbox_environment_worker import ALLOWED_PRESETS, included_contract
     _included(included_contract())
     if action not in {'setup-check', 'setup-prepare', 'setup-recover'}:
         raise ValueError('Choose the existing Sandbox setup operation.')
+    if preset is not None and (not isinstance(preset, str) or preset not in ALLOWED_PRESETS):
+        raise ValueError('Choose a supported Ubuntu setup preset.')
     payload = {'action': action, 'stateRoot': state_root, 'sandboxPackage': included_contract()}
     if source_operation is not None:
         payload['sourceOperationId'] = source_operation
@@ -151,6 +153,8 @@ def check_setup(state_root=None, *, action='setup-check', source_operation=None,
         payload['stateIdentity'] = state_identity
     if capture_identity:
         payload['captureIdentity'] = True
+    if preset is not None:
+        payload['preset'] = preset
     if os.name == 'nt':
         return native_call({**payload, 'action': 'setup-check'})
     environment = {'PATH': os.environ.get('PATH', os.defpath), 'HOME': str(Path.home()), 'LANG': 'C.UTF-8'}
