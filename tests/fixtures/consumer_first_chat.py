@@ -161,6 +161,15 @@ def configuration_tools():
     return runpy.run_path(str(Path(__file__).resolve().parents[2] / 'scripts/collect_consumer_inputs.py'))
 
 
+def _ordinary_resolved_path(value):
+    """Resolve symlinks (tolerating Windows MAX_PATH) and strip Windows \\\\?\\\\ drive/UNC prefixes."""
+    from amplifier_web.consumer_runtime import _io_path, _strip_windows_io_prefix
+    path = Path(value)
+    if os.name == 'nt':
+        path = _io_path(path)
+    return Path(_strip_windows_io_prefix(str(path.resolve())))
+
+
 async def qualify_configuration(configuration, digest, shared, workspace, task, payload, manifest_sha256):
     """Offline composition/import proof; no provider authentication or model call."""
     import importlib.metadata
@@ -197,7 +206,7 @@ async def qualify_configuration(configuration, digest, shared, workspace, task, 
                 raise RuntimeError('Configuration proof attempted dependency installation')
             selected = {row['name']: row for row in runtime.manifest['build_inputs']['wheels']}
             for name, source in sorted(batch.names.items()):
-                name, source = canonicalize_name(name), Path(source).resolve()
+                name, source = canonicalize_name(name), _ordinary_resolved_path(source)
                 wheel = selected.get(name)
                 captured = any(source == runtime.folder / row['root'] / package['path'] and package['name'] == name
                                and package['wheel_sha256'] == (wheel or {}).get('sha256')
@@ -207,7 +216,7 @@ async def qualify_configuration(configuration, digest, shared, workspace, task, 
                 distribution = importlib.metadata.distribution(name)
                 if (canonicalize_name(distribution.metadata['Name']) != name
                         or distribution.version != wheel['version']
-                        or not Path(distribution.locate_file('')).resolve().is_relative_to(payload / 'python')):
+                        or not _ordinary_resolved_path(distribution.locate_file('')).is_relative_to(payload / 'python')):
                     raise RuntimeError('A required installed package differs from its sealed wheel')
                 report['packages'].append({'name': name, 'version': distribution.version})
                 for entry in distribution.entry_points:

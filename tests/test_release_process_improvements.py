@@ -447,6 +447,50 @@ def test_refresh_runtimes_dispatch_requires_exact_run_id_and_enforces_producer_s
             dispatched_run_id=101, exclude_ids={101}, expected_head_sha=prod_sha,
         )
 
+    # Transient HTTP 404 right after workflow_dispatch retries cleanly and succeeds
+    calls = []
+    sleeps = []
+
+    def flaky_404(path):
+        calls.append(path)
+        if len(calls) < 3:
+            raise RuntimeError(f'gh api {path} failed (exit 1): gh: Not Found (HTTP 404)')
+        return {'id': 207, 'run_attempt': 1, 'head_sha': prod_sha}
+
+    rid, att = refresh_runtimes._await_dispatched_run(
+        refresh_runtimes.UNIFIED_REPO, 'consumer-host-candidates.yml', after_id=100,
+        dispatched_run_id=207, expected_head_sha=prod_sha,
+        api_json=flaky_404, sleep=sleeps.append,
+    )
+    assert (rid, att) == (207, 1) and len(calls) == 3 and sleeps == [2, 2]
+
+    # Non-404 API errors (even with contradictory "Not Found" text) fail immediately without sleeping
+    non_404_sleeps = []
+    with pytest.raises(RuntimeError, match='HTTP 503'):
+        refresh_runtimes._await_dispatched_run(
+            refresh_runtimes.UNIFIED_REPO, 'consumer-host-candidates.yml', after_id=100,
+            dispatched_run_id=208, expected_head_sha=prod_sha,
+            api_json=lambda path: (_ for _ in ()).throw(RuntimeError('gh: Not Found (HTTP 503)')),
+            sleep=non_404_sleeps.append,
+        )
+    assert non_404_sleeps == []
+
+    # Persistent HTTP 404 exhausts bounded retries (6 calls, 5 sleeps) and re-raises
+    exhausted_calls = []
+    exhausted_sleeps = []
+
+    def always_404(path):
+        exhausted_calls.append(path)
+        raise RuntimeError(f'gh api {path} failed (exit 1): gh: Not Found (HTTP 404)')
+
+    with pytest.raises(RuntimeError, match='HTTP 404'):
+        refresh_runtimes._await_dispatched_run(
+            refresh_runtimes.UNIFIED_REPO, 'consumer-host-candidates.yml', after_id=100,
+            dispatched_run_id=209, expected_head_sha=prod_sha,
+            api_json=always_404, sleep=exhausted_sleeps.append,
+        )
+    assert len(exhausted_calls) == 6 and exhausted_sleeps == [2, 2, 2, 2, 2]
+
 
 def test_refresh_runtimes_verify_publication_uses_stamped_wheel_not_workflow_head(tmp_path):
     """When workflow_dispatch publishes an earlier release_revision, source must come from the wheel, not run['head_sha']."""

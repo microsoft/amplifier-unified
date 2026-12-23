@@ -413,7 +413,16 @@ def _await_dispatched_run(repo: str, workflow: str, *, after_id: int,
     excluded = set(exclude_ids or ())
     if int(dispatched_run_id) in excluded:
         raise RuntimeError(f'Dispatched run ID {dispatched_run_id} is already recorded in state.')
-    run = api_json(f'repos/{repo}/actions/runs/{int(dispatched_run_id)}')
+    run = None
+    for attempt in range(6):
+        try:
+            run = api_json(f'repos/{repo}/actions/runs/{int(dispatched_run_id)}')
+            break
+        except RuntimeError as exc:
+            if attempt == 5 or 'HTTP 404' not in str(exc):
+                raise
+            sleep(2)
+    assert run is not None
     if expected_head_sha and run.get('head_sha') != expected_head_sha:
         raise RuntimeError(
             f'Dispatched {repo}/{workflow} run {run["id"]} resolved to head_sha {run.get("head_sha")!r}, '

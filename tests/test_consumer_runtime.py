@@ -613,6 +613,63 @@ def test_native_provider_witness_requires_mounted_selected_implementation(tmp_pa
         assert result["importedBytesVerified"] is False
 
 
+def test_native_provider_witness_normalizes_windows_extended_length_origin(tmp_path, monkeypatch):
+    """Provider provenance checks must accept \\\\?\\\\ drive prefixes from deep Windows admissions."""
+    import runpy
+    from types import SimpleNamespace
+    from amplifier_web import consumer_runtime
+
+    fixture = runpy.run_path(str(Path(__file__).parent / "fixtures/runtime_isolation_packaged.py"))
+    verify = fixture["verify_provider_provenance"]
+    relative = "runtime/sources/provider/amplifier_module_provider_openai/__init__.py"
+    path = tmp_path / relative
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"# synthetic provider\n")
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    package = {"path": ".", "name": "amplifier-module-provider-openai",
+               "version": "1.0.0", "wheel_sha256": "c" * 64}
+    source = {"uri": fixture["PROVIDER_SOURCE"], "revision": "b" * 40,
+              "root": "runtime/sources/provider", "packages": [package]}
+    runtime = SimpleNamespace(folder=tmp_path, sources=[source], manifest={
+        "files": [{"path": relative, "size": path.stat().st_size, "sha256": sha}],
+        "build_inputs": {"wheels": [{"name": package["name"], "version": "1.0.0", "sha256": "c" * 64}]}})
+    seen = []
+    real_strip = consumer_runtime._strip_windows_io_prefix
+
+    def spy_strip(value):
+        seen.append(value)
+        return real_strip(value)
+
+    monkeypatch.setattr(consumer_runtime, "_strip_windows_io_prefix", spy_strip)
+    origin_str = ("\\\\?\\" + str(path)) if os.name == "nt" else str(path)
+    module = {"module": "amplifier_module_provider_openai", "loaded": True, "origin": origin_str,
+              "fileStatus": "observed", "currentFileSha256": sha, "bytes": path.stat().st_size,
+              "importedBytesVerified": False}
+    mounts = [
+        {"section": "providers", "name": "fixture-account", "wrapperDepth": 0,
+         "module": "amplifier_web.provider_environment", "class": "ProviderWrapper"},
+        {"section": "providers", "name": "fixture-account", "wrapperDepth": 1,
+         "module": module["module"], "class": "OpenAIProvider"}]
+    observed = {"status": "observed", "identityStable": True, "mounted": True,
+                "python": str(tmp_path / "python/bin/python"),
+                "mounts": mounts, "modules": [module]}
+
+    summary = fixture["provenance_summary"](observed, runtime)
+    assert summary["modules"][0]["origin"] == relative
+    result = verify(observed, runtime)
+    assert result["providerOrigin"] == relative
+    assert origin_str in seen
+
+    # Symlinked provider origin must still be rejected even after prefix normalization.
+    if os.name != "nt":
+        real_copy = tmp_path / "elsewhere_init.py"
+        real_copy.write_bytes(b"# synthetic provider\n")
+        path.unlink()
+        path.symlink_to(real_copy)
+        with pytest.raises(AssertionError, match="Mounted provider origin differs"):
+            verify(observed, runtime)
+
+
 def test_admit_ignores_generated_pycache_but_rejects_orphan_pyc(tmp_path):
     import py_compile
     from amplifier_foundation.sources.policy import SourceResolutionDenied
