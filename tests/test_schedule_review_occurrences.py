@@ -306,7 +306,7 @@ async def test_new_task_inherits_denials_from_configured_tools_and_named_instanc
             'denied_read_paths': [str(inst_denied)],
         }
         assert overrides['custom-fs']['config'] == {
-            'denied_write_paths': [str(cfg_denied)],
+            'denied_write_paths': [str(mod_denied), str(cfg_denied)],
             'denied_read_paths': [str(inst_denied)],
         }
         assert overrides['custom-search']['config'] == {'denied_paths': [str(search_denied)]}
@@ -659,16 +659,32 @@ async def test_inherited_session_denials_never_shadow_global_or_workspace_denial
                 'denied_write_paths': [str(broader_secret)],
                 'denied_read_paths': [str(broader_secret)],
             }},
+            'tool-search': {'config': {
+                'denied_paths': [str(broader_secret)],
+                'grep': {'denied_paths': [str(broader_secret)]},
+                'glob': {'denied_paths': [str(broader_secret)]},
+            }},
         }))
         update_settings(paths['session'], lambda s: s.update(
-            config={'tools': [{
-                'module': 'tool-filesystem',
-                'id': 'custom-fs',
-                'config': {
-                    'denied_write_paths': [str(chat_secret)],
-                    'denied_read_paths': [str(chat_secret)],
+            config={'tools': [
+                {
+                    'module': 'tool-filesystem',
+                    'id': 'custom-fs',
+                    'config': {
+                        'denied_write_paths': [str(chat_secret)],
+                        'denied_read_paths': [str(chat_secret)],
+                    },
                 },
-            }]},
+                {
+                    'module': 'tool-search',
+                    'id': 'custom-search',
+                    'config': {
+                        'denied_paths': [str(chat_secret)],
+                        'grep': {'denied_paths': [str(chat_secret)]},
+                        'glob': {'denied_paths': [str(chat_secret)]},
+                    },
+                },
+            ]},
         ))
 
         record, _ = await create(app, sid, now[0])
@@ -679,22 +695,33 @@ async def test_inherited_session_denials_never_shadow_global_or_workspace_denial
         target_id = run['destinationSessionId']
         target_ws = Path(app._session(target_id)['workspace']).resolve()
 
-        # Compose with real scoped read_config so global + workspace + session precedence runs verbatim.
+        # Compose with real scoped read_config so global + workspace + session precedence runs verbatim
+        # for both default and named filesystem/search instances.
         cfg = read_config(target_ws, home=app.data_dir, session_id=target_id, global_only=managed)
         bundle = SimpleNamespace(
-            tools=[{'module': 'tool-filesystem', 'config': {}}],
+            tools=[
+                {'module': 'tool-filesystem', 'config': {}},
+                {'module': 'tool-filesystem', 'id': 'custom-fs', 'config': {}},
+                {'module': 'tool-search', 'config': {}},
+                {'module': 'tool-search', 'id': 'custom-search', 'config': {}},
+            ],
             agents={},
         )
         _apply_host_policy(bundle, cfg)
-        mounted_fs = bundle.tools[0]['config']
         coordinator = SimpleNamespace(hooks=SimpleNamespace(emit=AsyncMock()))
-        writer = WriteTool({**mounted_fs, 'working_dir': str(target_ws)}, coordinator)
-        reader = ReadTool({**mounted_fs, 'working_dir': str(target_ws)}, coordinator)
-
-        for folder in (broader_secret, chat_secret):
-            probe = folder / 'write.txt'
-            assert (await writer.execute({'file_path': str(probe), 'content': 'blocked'})).success is False
-            assert not probe.exists()
-            assert (await reader.execute({'file_path': str(folder / 'data.txt')})).success is False
+        for tool_idx in (0, 1):
+            mounted_fs = bundle.tools[tool_idx]['config']
+            writer = WriteTool({**mounted_fs, 'working_dir': str(target_ws)}, coordinator)
+            reader = ReadTool({**mounted_fs, 'working_dir': str(target_ws)}, coordinator)
+            for folder in (broader_secret, chat_secret):
+                probe = folder / f'write-{tool_idx}.txt'
+                assert (await writer.execute({'file_path': str(probe), 'content': 'blocked'})).success is False
+                assert not probe.exists()
+                assert (await reader.execute({'file_path': str(folder / 'data.txt')})).success is False
+        for tool_idx in (2, 3):
+            search_cfg = bundle.tools[tool_idx]['config']
+            for folder in (broader_secret, chat_secret):
+                assert str(folder) in search_cfg['grep']['denied_paths']
+                assert str(folder) in search_cfg['glob']['denied_paths']
     finally:
         await app.close()

@@ -235,18 +235,47 @@ def _union_deny_lists(existing, incoming):
     return merged
 
 
-def _denied_overrides(settings):
+_POLICY_MODULES = ('tool-filesystem', 'tool-apply-patch', 'tool-image', 'tool-search')
+
+
+def _module_denials(cfg, module):
+    """Filter a deny-only config to keys governed by one policy module."""
+    if not isinstance(cfg, dict):
+        return {}
+    if module == 'tool-search':
+        keys = ('denied_paths', 'grep', 'glob')
+    else:
+        keys = ('denied_write_paths', 'denied_read_paths')
+    return {key: copy.deepcopy(cfg[key]) for key in keys if cfg.get(key)}
+
+
+def _inferred_modules(cfg):
+    """Return policy modules implied by the deny keys present in a config dict."""
+    modules = []
+    if any(cfg.get(key) for key in ('denied_write_paths', 'denied_read_paths')):
+        modules.append('tool-filesystem')
+    if any(cfg.get(key) for key in ('denied_paths', 'grep', 'glob')):
+        modules.append('tool-search')
+    return modules
+
+
+def _denied_overrides(settings, *, with_modules=False):
     """Extract only explicit file-access deny lists from session-scope settings (never allowlists)."""
     if not isinstance(settings, dict):
-        return {}
+        return ({}, {}) if with_modules else {}
     result = {}
     fs_identities = []
+    identity_modules = {}
     configured = merge(as_dict(settings.get('modules')).get('tools') or [],
                        as_dict(settings.get('config')).get('tools') or [])
     for row in configured:
-        if not isinstance(row, dict) or row.get('module') not in {'tool-filesystem', 'tool-apply-patch', 'tool-image', 'tool-search'}:
+        if not isinstance(row, dict) or row.get('module') not in _POLICY_MODULES:
             continue
         identity = row.get('id') or row.get('instance_id') or row['module']
+        if identity not in _POLICY_MODULES:
+            mods = identity_modules.setdefault(identity, [])
+            if row['module'] not in mods:
+                mods.append(row['module'])
         if row.get('module') == 'tool-filesystem' and identity != 'tool-filesystem' and identity not in fs_identities:
             fs_identities.append(identity)
         denied = _extract_denials(row.get('config'))
@@ -258,6 +287,11 @@ def _denied_overrides(settings):
         denied = _extract_denials(cfg)
         if denied:
             result[identity] = {'config': merge(result.get(identity, {}).get('config', {}), denied)}
+            if identity not in _POLICY_MODULES:
+                mods = identity_modules.setdefault(identity, [])
+                for mod in _inferred_modules(denied):
+                    if mod not in mods:
+                        mods.append(mod)
     # Named tool-filesystem declarations in settings also restrict patch/image/search
     # tools in the owner even if a fresh bundle omits that named instance. Mirror their
     # file denials onto tool-filesystem so fresh composition cannot drop them.
@@ -265,11 +299,12 @@ def _denied_overrides(settings):
         entry = result.get(identity)
         if not isinstance(entry, dict):
             continue
-        fs_denied = {k: copy.deepcopy(v) for k, v in entry.get('config', {}).items()
-                     if k in ('denied_write_paths', 'denied_read_paths') and v}
+        fs_denied = _module_denials(entry.get('config', {}), 'tool-filesystem')
         if fs_denied:
             base = result.get('tool-filesystem', {}).get('config', {})
             result['tool-filesystem'] = {'config': _union_deny_lists(base, fs_denied)}
+    if with_modules:
+        return result, {name: mods for name, mods in identity_modules.items() if name in result}
     return result
 
 
@@ -373,11 +408,13 @@ def scheduled_controls(service, source, *, selection):
     chosen = copy.deepcopy(selection)
     result = {'selection': chosen, 'controls': normalized_controls(controls, chosen)}
     session_file = settings_paths(source['workspace'], session_id=native_id(source), global_only=is_managed(source))['session']
-    denied = _denied_overrides(read_yaml(session_file))
+    denied, denied_modules = _denied_overrides(read_yaml(session_file), with_modules=True)
     if denied:
         _validate_denied_environment(denied)
         result['deniedOverrides'] = denied
         result['sourceWorkspace'] = source['workspace']
+        if denied_modules:
+            result['deniedModules'] = denied_modules
     return result
 
 
@@ -539,13 +576,28 @@ def apply(service, target, config):
         denied = copy.deepcopy(config['deniedOverrides'])
         if config.get('sourceWorkspace') and target.get('workspace'):
             denied = _rebind_denied_overrides(denied, config['sourceWorkspace'], target['workspace'])
-        # Session-scope overrides replace lower-scope keys; union inherited global/workspace
-        # deny lists so copying per-chat denials can never shadow broader deny rules.
+        # Session-scope overrides replace lower-scope keys, and named instance overrides
+        # replace module-level overrides at mount time. Union inherited global/workspace
+        # deny lists (and applicable module-level denials for named instances) so copying
+        # per-chat denials can never shadow broader deny rules.
         inherited_denied = _denied_overrides(read_settings(target['workspace'], global_only=is_managed(target)))
         for name, entry in denied.items():
             base = inherited_denied.get(name, {}).get('config')
             if base:
                 entry['config'] = _union_deny_lists(base, entry['config'])
+        denied_modules = config.get('deniedModules') or {}
+        for name, entry in denied.items():
+            if name in _POLICY_MODULES:
+                continue
+            mods = list(denied_modules.get(name, ()))
+            for mod in _inferred_modules(entry['config']):
+                if mod not in mods:
+                    mods.append(mod)
+            for mod in mods:
+                for source_map in (inherited_denied, denied):
+                    mod_base = _module_denials(source_map.get(mod, {}).get('config'), mod)
+                    if mod_base:
+                        entry['config'] = _union_deny_lists(mod_base, entry['config'])
         path = settings_paths(target['workspace'], session_id=identity, global_only=is_managed(target))['session']
         update_settings(path, lambda current: overlay(current, {'overrides': denied}))
     if 'controls' in config:
