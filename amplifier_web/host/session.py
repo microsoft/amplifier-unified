@@ -1654,7 +1654,13 @@ async def prepare_manager(workspace, *, runtime=None, bundle=None, background_de
                 await coordinator.get("context").set_messages(messages)
         with startup_timing.phase('manager.children'):
             await install_children(session, prepared, runtime, store, approvals, host_adapter=adapter)
-        configurator = SessionConfigurator(session, prepared)
+        media_state = coordinator.get_capability("web.media.construction")
+        if media_state is not None and "coordinator" in inspect.signature(SessionConfigurator).parameters:
+            configurator = SessionConfigurator(session, prepared, coordinator=media_state.registration)
+            coordinator.register_capability("web.configurator.view_bound", True)
+        else:
+            configurator = SessionConfigurator(session, prepared)
+            coordinator.register_capability("web.configurator.view_bound", False)
         coordinator.register_capability("web.configurator", configurator)
         coordinator.register_capability("web.prepared", prepared)
         coordinator.register_capability("web.registry", registry)
