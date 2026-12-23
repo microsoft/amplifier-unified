@@ -17,6 +17,17 @@ import sys
 LIMIT = 8 * 1024
 PACKAGE_NAME = 'sandbox-computer'
 PACKAGE_API = '0.21'
+DEFAULT_PRESET = 'ubuntu-command'
+ALLOWED_PRESETS = ('ubuntu-command', 'ubuntu-reach-dtu')
+
+
+def _validated_preset(payload):
+    raw = payload.get('preset')
+    if raw is None:
+        return DEFAULT_PRESET
+    if not isinstance(raw, str) or raw not in ALLOWED_PRESETS:
+        raise ValueError('Choose a supported Ubuntu setup preset.')
+    return raw
 
 
 def included_contract():
@@ -68,6 +79,7 @@ def setup_identity(state, expected=None):
 
 def setup_check(payload, lib):
     """Explicit prerequisite observation; Store initialization belongs to this action."""
+    _validated_preset(payload)
     state = setup_state(payload, lib)
     expected = payload.get('stateIdentity')
     if expected is not None:
@@ -90,10 +102,14 @@ def setup_check(payload, lib):
             reasons.append('This starting image needs a prepared guest command connection before it can run work.')
         if candidate.get('license_eligible') is not True or candidate.get('no_charge') is not True:
             reasons.append('Review this image’s existing licensing and cost approval in Sandbox before using it.')
+        spec = baseline.get('spec') if isinstance(baseline.get('spec'), dict) else {}
         choices.append({'id': candidate['id'], 'baselineId': identity['id'], 'baselineRevision': identity['revision'],
             'token': hashlib.sha256(json.dumps(baseline, sort_keys=True).encode()).hexdigest(),
             'label': ' '.join(str(candidate.get(key) or '') for key in ('guest_os', 'guest_release', 'guest_architecture')).strip(),
-            'available': not reasons, 'reasons': reasons[:16]})
+            'available': not reasons, 'reasons': reasons[:16],
+            'reachChannel': bool(spec.get('reach_channel')),
+            'previewChannel': bool(spec.get('preview_channel')),
+            'networkProxy': bool(spec.get('network_proxy'))})
     identity = setup_identity(state, expected) if payload.get('captureIdentity') or expected is not None else None
     return {'ok': True, 'stateRoot': str(state), 'guestReady': False,
             **({'stateIdentity': identity} if payload.get('captureIdentity') else {}),
@@ -106,6 +122,7 @@ def setup_check(payload, lib):
 def setup_source(payload, lib):
     """Continue one public source operation without bypassing its import receipt."""
     from sandbox_computer.schemas import SandboxComputerError
+    preset = _validated_preset(payload)
     state = setup_state(payload, lib)
     expected = payload.get('stateIdentity')
     if expected is None:
@@ -115,7 +132,7 @@ def setup_source(payload, lib):
     if not isinstance(operation, str) or not re.fullmatch(r'amplifier-setup-[0-9a-f]{32}', operation):
         raise ValueError('The original Ubuntu setup identity is missing.')
     name = 'amplifier-ubuntu-' + operation[-32:]
-    args = {'name': name, 'operation_id': operation, 'preset': 'ubuntu-command', 'state_root': state}
+    args = {'name': name, 'operation_id': operation, 'preset': preset, 'state_root': state}
     def onboard(action):
         setup_identity(state, expected)
         try:
@@ -141,9 +158,10 @@ def setup_source(payload, lib):
     if prepare:
         plan = onboard('plan')
         if plan.get('action') == 'plan':
-            preset = plan.get('preset', {})
-            missing = preset.get('missing_prerequisites')
-            if (preset.get('preset') != 'ubuntu-command' or not isinstance(missing, list)
+            planned_preset = plan.get('preset', {})
+            missing = planned_preset.get('missing_prerequisites') if isinstance(planned_preset, dict) else None
+            if (not isinstance(planned_preset, dict) or planned_preset.get('preset') != preset
+                    or not isinstance(missing, list)
                     or len(missing) > 32 or any(not isinstance(item, str) or len(item) > 1000 for item in missing)
                     or plan.get('eligible_declarations') is not True):
                 raise ValueError('The fixed Ubuntu setup plan could not be confirmed.')
@@ -154,13 +172,13 @@ def setup_source(payload, lib):
         else:
             value = plan
     if (value.get('operation_id') != operation or value.get('baseline_name') != name
-            or value.get('preset') != 'ubuntu-command'
+            or value.get('preset') != preset
             or value.get('stage') not in {'imported-unobserved', 'observed-instance'}
             or not isinstance(value.get('baseline_id'), str) or not 1 <= len(value['baseline_id']) <= 200
             or type(value.get('revision')) is not int or value['revision'] < 1):
         raise RuntimeError('The original Ubuntu import is not confirmed. Its records were kept; no import was repeated.')
     return {'ok': True, 'stateRoot': str(state), 'source': {
-        'preset': 'ubuntu-command', 'stage': value['stage'],
+        'preset': preset, 'stage': value['stage'],
         'baselineId': value['baseline_id'], 'baselineRevision': value['revision']}}
 
 
@@ -258,6 +276,8 @@ def execute_call(payload, lib):
     if not (included_version(version) if included is not None else version == '0.21.0'):
         return refusal('sandbox_version_unqualified', 'This adapter requires its selected Sandbox Computer library.')
     action = payload['action']
+    if action in {'setup-check', 'setup-prepare', 'setup-recover'}:
+        _validated_preset(payload)
     if ((action in {'setup-check', 'setup-prepare', 'setup-recover'} and os.name == 'nt')
             or payload.get('sandbox', {}).get('kind') == 'windows-desktop'):
         from amplifier_web.sandbox_native_desktop import execute

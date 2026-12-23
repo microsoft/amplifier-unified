@@ -83,11 +83,12 @@ def definitions(schema, string):
 
 
 def sandbox_definitions(schema, string):
+    from .sandbox_environment_worker import ALLOWED_PRESETS, DEFAULT_PRESET
     request = {'requestId': {**string(200), 'minLength': 1}, 'expectedRevision': string(64)}
     return {
         'testing.sandbox.read': ('Read included Sandbox software, saved selection and the last explicit availability check. Does not import or initialize Sandbox, probe an engine or create a guest.', schema()),
         'testing.sandbox.check': ('Explicitly check included Sandbox engines and existing prepared starting images. May initialize or upgrade Sandbox’s own local records. No package installation, image download, guest creation or model call. An optional existing private folder overrides the library’s default location.', schema({**request, 'stateRoot': string(4096)}, list(request))),
-        'testing.sandbox.setup': ('Set up Sandbox using an available prepared image, or download and verify its fixed Ubuntu starting image on a supported Mac or Linux computer, and select it for future work unless Sandbox is disabled or autoSelect is false. Existing container or Incus defaults remain unchanged; no guest, model or host permission change. Windows only checks its desktop capability. Keep requestId unchanged to inspect an interrupted import without repeating it.', schema({**request, 'stateRoot': string(4096), 'autoSelect': {'type': 'boolean'}}, list(request))),
+        'testing.sandbox.setup': ('Set up Sandbox using an available prepared image, or download and verify its fixed Ubuntu starting image on a supported Mac or Linux computer, and select it for future work unless Sandbox is disabled or autoSelect is false. Existing container or Incus defaults remain unchanged; no guest, model or host permission change. Windows only checks its desktop capability. Keep requestId unchanged to inspect an interrupted import without repeating it.', schema({**request, 'stateRoot': string(4096), 'autoSelect': {'type': 'boolean'}, 'preset': {'type': 'string', 'enum': list(ALLOWED_PRESETS), 'default': DEFAULT_PRESET}}, list(request))),
         'testing.sandbox.select': ('Use an exact prepared Sandbox image for future task environments after checking its current identity and prerequisites. Existing environments retain their original connections; no guest is created.', schema({**request, 'inspectionId': string(64), 'candidateId': string(200)}, [*request, 'inspectionId', 'candidateId'])),
     }
 
@@ -115,7 +116,7 @@ def sandbox_snapshot(app, operation_id=None):
                                     and operation['state'] == 'outcome_unknown'
                                     and record.get('phase') != 'saving')
         if operation['canContinue']:
-            operation['request'] = {key: record['intent'][key] for key in ('requestId', 'expectedRevision', 'stateRoot', 'autoSelect')
+            operation['request'] = {key: record['intent'][key] for key in ('requestId', 'expectedRevision', 'stateRoot', 'autoSelect', 'preset')
                                     if key in record['intent']}
     if config and config.get('backend') == 'sandbox' and config.get('enabled') is True:
         selected = config.get('sandbox')
@@ -146,6 +147,12 @@ async def sandbox_dispatch(app, action, args, authority):
                 raise ValueError(current['reason'])
             if 'autoSelect' in args and not isinstance(args['autoSelect'], bool):
                 raise ValueError('autoSelect must be a boolean.')
+            if 'preset' in args:
+                from .sandbox_environment_worker import ALLOWED_PRESETS
+                if action != 'testing.sandbox.setup':
+                    raise ValueError('preset is only supported for Sandbox setup.')
+                if not isinstance(args['preset'], str) or args['preset'] not in ALLOWED_PRESETS:
+                    raise ValueError('Choose a supported Ubuntu setup preset.')
             folder = root(app)
             identity = hashlib.sha256(('sandbox-settings:' + args['requestId']).encode()).hexdigest()[:32]
             path = folder / (identity + '.json')
@@ -243,11 +250,20 @@ def _sandbox_already_selected(primary, sibling):
             or (isinstance(sibling, dict) and sibling.get('backend') == 'sandbox' and sibling.get('enabled') is True))
 
 
-def _pick_setup_choice(inspection):
+def _choice_matches_preset(item, preset=None):
+    if preset == 'ubuntu-reach-dtu':
+        return (item.get('reachChannel') is True
+                and item.get('previewChannel') is True
+                and item.get('networkProxy') is True)
+    return True
+
+
+def _pick_setup_choice(inspection, *, preset=None):
     choices = [item for item in inspection.get('choices', ())
                if isinstance(item, dict) and item.get('available')
                and item.get('id') != 'windows-desktop'
-               and item.get('settings', {}).get('kind') != 'windows-desktop']
+               and item.get('settings', {}).get('kind') != 'windows-desktop'
+               and _choice_matches_preset(item, preset)]
     if not choices:
         return None
     prepared = inspection.get('prepared')
@@ -271,10 +287,10 @@ def _persist_sandbox_selection(app, path, record, config, current_primary, *, pr
     write_json(Path(app.data_dir) / target_file, config)
 
 
-def _maybe_auto_select_sandbox(app, path, record, inspection, sandbox):
+def _maybe_auto_select_sandbox(app, path, record, inspection, sandbox, *, preset=None):
     if os.name == 'nt' or sys.platform == 'win32':
         return None
-    choice = _pick_setup_choice(inspection)
+    choice = _pick_setup_choice(inspection, preset=preset)
     if choice is None:
         return None
     current_primary = read_json(Path(app.data_dir) / 'test-environments.json')
@@ -305,8 +321,10 @@ async def _run_sandbox_settings(app, record, lock, authority, *, recovering=Fals
         if os.name == 'nt' and state_root is None:
             state_root = str(root(app) / 'windows-sandbox')
         preparing = record['intent']['action'] == 'testing.sandbox.setup'
+        preset = record['intent'].get('preset')
         options = ({'engine_reference': record, 'state_identity': record.get('sourceStateIdentity'),
-                    'capture_identity': os.name != 'nt'} if preparing else {})
+                    'capture_identity': os.name != 'nt',
+                    **({'preset': preset} if preset is not None else {})} if preparing else {})
         if recovering and record.get('phase') != 'checking' and os.name != 'nt':
             if (not state_root or not record.get('sourceOperationId') or 'sandboxEnginePrefix' not in record
                     or not record.get('sourceStateIdentity')):
@@ -315,7 +333,8 @@ async def _run_sandbox_settings(app, record, lock, authority, *, recovering=Fals
         else:
             inspection = await settled_thread(sandbox.check_setup, state_root, **options)
             source_action = ('setup-prepare' if preparing and os.name != 'nt'
-                             and not any(item['available'] for item in inspection['choices']) else None)
+                             and not any(item['available'] and _choice_matches_preset(item, preset)
+                                         for item in inspection['choices']) else None)
             async with app.lock:
                 app.configuration_authority.check(authority)
                 record['stateRoot'] = state_root = inspection['stateRoot']
@@ -366,7 +385,7 @@ async def _run_sandbox_settings(app, record, lock, authority, *, recovering=Fals
                     raise ValueError('Another environment was selected. Its settings were kept.')
                 _persist_sandbox_selection(app, path, record, config, current_primary)
             elif preparing and os.name != 'nt' and sys.platform != 'win32' and record['intent'].get('autoSelect', True) is not False:
-                auto_selected = _maybe_auto_select_sandbox(app, path, record, inspection, sandbox)
+                auto_selected = _maybe_auto_select_sandbox(app, path, record, inspection, sandbox, preset=preset)
             if selected:
                 subject = 'Windows desktop' if selected['id'] == 'windows-desktop' else 'Starting image'
                 detail = f'{subject} selected for future work. Existing environments keep their original connections. No guest was started.'
