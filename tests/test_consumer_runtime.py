@@ -1770,22 +1770,26 @@ def test_windows_long_paths_off_packaged_module_import_and_core_validation(tmp_p
     def native(path: Path) -> Path:
         return _io_path(path)
 
-    # Control: verify LongPathsEnabled is actually off AND ordinary Python import fails at 260 chars.
+    # Control: verify LongPathsEnabled is actually off AND ordinary Python import fails at 260 chars
+    # (matching the real failure: __init__.py fits at 253 chars while its submodule hits 260 chars).
     control_root = tmp_path.resolve(strict=True) / "lp-mod-ctrl"
-    ctrl_pkg = control_root / ("p" * max(1, 224 - len(str(control_root)))) / "amplifier_module_lp_ctrl_pkg"
-    ctrl_sub = ctrl_pkg / "sub_ctrl_module.py"
-    while len(str(ctrl_sub)) < 260:
-        ctrl_pkg = ctrl_pkg.parent / (ctrl_pkg.parent.name + "x") / "amplifier_module_lp_ctrl_pkg"
-        ctrl_sub = ctrl_pkg / "sub_ctrl_module.py"
+    ctrl_pkg_name = "amplifier_module_lp_ctrl_pkg"
+    ctrl_sub_name = "sub_ctrl_module.py"
+    ctrl_pad = max(1, 260 - len(str(control_root)) - 1 - 1 - len(ctrl_pkg_name) - 1 - len(ctrl_sub_name))
+    ctrl_pkg = control_root / ("p" * ctrl_pad) / ctrl_pkg_name
+    ctrl_init = ctrl_pkg / "__init__.py"
+    ctrl_sub = ctrl_pkg / ctrl_sub_name
+    assert len(str(ctrl_init)) < 260 and len(str(ctrl_sub)) == 260
     try:
         native(ctrl_pkg).mkdir(parents=True, exist_ok=True)
-        native(ctrl_pkg / "__init__.py").write_text("from .sub_ctrl_module import VALUE\n", encoding="utf-8")
+        native(ctrl_init).write_text("from .sub_ctrl_module import VALUE\n", encoding="utf-8")
         native(ctrl_sub).write_text("VALUE = 'ctrl'\n", encoding="utf-8")
         if ctrl_sub.is_file():
             reason = "Windows LongPathsEnabled is on; run in the native long-paths-off CI job"
             if os.environ.get("AMPLIFIER_REQUIRE_LONG_PATHS_OFF") == "1":
                 pytest.fail(reason)
             pytest.skip(reason)
+        assert ctrl_init.is_file()
         ctrl_parent = str(ctrl_pkg.parent)
         sys.path.insert(0, ctrl_parent)
         try:
@@ -1817,7 +1821,7 @@ def test_windows_long_paths_off_packaged_module_import_and_core_validation(tmp_p
 
         def mod_init(pkg_name: str, tool_name: str, *, import_sub: bool) -> bytes:
             body = (
-                "from .sub_tool import TOOL_VALUE\n" if import_sub else "TOOL_VALUE = 'direct'\n"
+                "from .sub_tool_long_name import TOOL_VALUE\n" if import_sub else "TOOL_VALUE = 'direct'\n"
             ) + (
                 "__amplifier_module_type__ = 'tool'\n"
                 "class _Tool:\n"
@@ -1861,7 +1865,7 @@ def test_windows_long_paths_off_packaged_module_import_and_core_validation(tmp_p
             f"{sub_bundle_rel}/bundle.md": b"---\nbundle:\n  name: lp-sub\n  version: 1.0.0\n---\n",
             f"{deep_mod_rel}/pyproject.toml": f'[project]\nname="{wheels[2]["name"]}"\nversion="1.0.0"\ndependencies=[]\n'.encode(),
             f"{deep_mod_rel}/{deep_pkg}/__init__.py": mod_init(deep_pkg, deep_mod_id, import_sub=True),
-            f"{deep_mod_rel}/{deep_pkg}/sub_tool.py": f"TOOL_VALUE = 'from-packaged-{tag}'\n".encode(),
+            f"{deep_mod_rel}/{deep_pkg}/sub_tool_long_name.py": f"TOOL_VALUE = 'from-packaged-{tag}'\n".encode(),
             f"{short_mod_rel}/pyproject.toml": f'[project]\nname="{wheels[3]["name"]}"\nversion="1.0.0"\ndependencies=[]\n'.encode(),
             f"{short_mod_rel}/{short_pkg}/__init__.py": mod_init(short_pkg, short_mod_id, import_sub=False),
             f"{fixture_mod_rel}/pyproject.toml": f'[project]\nname="{wheels[4]["name"]}"\nversion="1.0.0"\ndependencies=[]\n'.encode(),
@@ -1897,7 +1901,7 @@ def test_windows_long_paths_off_packaged_module_import_and_core_validation(tmp_p
             "deep_pkg": deep_pkg,
             "deep_uri": f"{uri}#subdirectory=modules/{pad_dir}",
             "deep_init": payload_dir / deep_mod_rel / deep_pkg / "__init__.py",
-            "deep_sub": payload_dir / deep_mod_rel / deep_pkg / "sub_tool.py",
+            "deep_sub": payload_dir / deep_mod_rel / deep_pkg / "sub_tool_long_name.py",
             "short_mod_id": short_mod_id,
             "short_pkg": short_pkg,
             "short_uri": f"{uri}#subdirectory=m/{short_mod_id}",
@@ -1920,13 +1924,14 @@ def test_windows_long_paths_off_packaged_module_import_and_core_validation(tmp_p
             self.mounted[(mount_point, name)] = obj
 
     async def exercise_case(tag: str, *, require_init_over_limit: bool):
-        case_root = tmp_path.resolve(strict=True) / f"lp-case-{tag}"
-        payload_dir = case_root / "app" / "updates" / "a" / ("8" * 32) / "payload"
-        # Size pad_dir so sub_tool.py is exactly 260 (Case 1) or __init__.py >= 266 & sub_tool.py >= 280 (Case 2).
+        case_root = tmp_path.resolve(strict=True) / tag
+        payload_dir = case_root / "p"
+        # Size pad_dir so sub_tool_long_name.py is exactly 260 (Case 1: __init__.py 250 < 260)
+        # or 281 (Case 2: __init__.py 271 >= 260, matching MAX_ROOT=59).
         probe_base = len(str(payload_dir / "runtime" / "sources" / ("e" * 24) / "modules")) + 1
         pkg_len = len(f"amplifier_module_tool_lp_deep_{tag}")
         target_sub_len = 281 if require_init_over_limit else 260
-        pad_len = max(8, target_sub_len - probe_base - 1 - pkg_len - 1 - len("sub_tool.py"))
+        pad_len = max(8, target_sub_len - probe_base - 1 - pkg_len - 1 - len("sub_tool_long_name.py"))
         pad_dir = "t" * pad_len
 
         added_sys_paths = []
