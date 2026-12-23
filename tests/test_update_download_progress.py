@@ -146,7 +146,7 @@ def test_release_channels_download_reused_and_failed_reuse_runtime_is_monotonic(
     assert seen_fallback[-1] == (total, total)
 
     # Custom fetch_asset without an on_progress parameter remains compatible.
-    def custom_fetch(artifact, destination, **_kwargs):
+    def custom_fetch(artifact, destination):
         Path(destination).write_bytes(blobs[artifact["url"]])
 
     seen_custom = []
