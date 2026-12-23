@@ -435,6 +435,8 @@ from .instance_branding import InstanceBranding, definitions as instance_brandin
 INSTANCE_BRANDING_ACTIONS = _register_actions(instance_branding_definitions(schema, string))
 from .deliverable_verification import definitions as verification_definitions
 VERIFICATION_ACTIONS = _register_actions(verification_definitions(schema, string))
+from .provider_handoff import ProviderHandoffs, definitions as provider_handoff_definitions
+PROVIDER_HANDOFF_ACTIONS = _register_actions(provider_handoff_definitions(schema, string))
 
 from .session_identity import ID_ACTIONS as SESSION_ID_ACTIONS
 # Host-owned classifications, not capabilities inferred from an action's suffix.
@@ -466,6 +468,7 @@ for _access, _actions in {
         "maintenance.repairInfo",
         "instanceBranding.get",
         "verification.surfaces",
+        "providerHandoff.status",
         "settings.connection.services",
         "session.inspect", "session.titlePreview", "session.history", "session.deletePreview", "session.export",
         "session.exportDeliver", "session.sharePreview", "session.shareRead", "session.shareList",
@@ -484,6 +487,7 @@ for _access, _actions in {
         "providers.configureChatHelpers",
         "instanceBranding.update", "instanceBranding.reset",
         "verification.fast", "verification.deep",
+        "providerHandoff.request",
         *configuration_recovery_definitions(schema, string),
         *patch_placement_definitions(schema, string),
         "worktree.create", "worktree.attach", "worktree.handoff",
@@ -853,6 +857,7 @@ class AppService:
         self.collaboration = Collaboration(self, native_paused=paused_on_restore)
         from .configuration_authority import ConfigurationAuthority
         self.configuration_authority = ConfigurationAuthority(self)
+        self.provider_handoff = ProviderHandoffs(self)
         from .access_mode import AccessMode
         self.access_mode = AccessMode(self)
         from .assignments import Assignments
@@ -2030,6 +2035,8 @@ class AppService:
         """Bind an asynchronous human choice to the exact displayed request."""
         if approval['id'].startswith('capability:'):
             return self.configuration_authority.request_view(session, approval['id'])['requestHash']
+        if approval['id'].startswith('provider-handoff:'):
+            return self.provider_handoff.request_hash(approval['id'])
         value = {'approval': approval, 'workspace': session['workspace'],
                  'interruptionRevision': session.get('interruptionRevision', 0),
                  'executionRevision': session.get('executionRevision', 0)}
@@ -2593,6 +2600,9 @@ class AppService:
         if action == "approval.respond" and args["id"].startswith("capability:"):
             return await self.configuration_authority.decide(args, origin, command_id,
                                                             admission_check=admission_check)
+        if action == 'approval.respond' and args['id'].startswith('provider-handoff:'):
+            return await self.provider_handoff.decide(args, origin, command_id,
+                                                      admission_check=admission_check)
         guard_history_action(self, action, args, origin, caller_session_id)
         if action.startswith('session.suggestion.'):
             return {'accepted': True, 'result': await self.prompt_suggestions.dispatch(
@@ -2944,6 +2954,8 @@ class AppService:
         if action in VERIFICATION_ACTIONS:
             from .deliverable_verification import dispatch as verification_dispatch
             return await verification_dispatch(self, action, args, origin, caller_session_id, admission_check=admission_check)
+        if action in PROVIDER_HANDOFF_ACTIONS:
+            return await self.provider_handoff.dispatch(action, args, origin, command_id, caller_session_id)
         if action.startswith('ink.'):
             if origin == 'agent' and (not caller_session_id or args.get('sessionId') != caller_session_id):
                 raise AppError('Ink operations belong to the calling conversation.', 403)
@@ -7253,6 +7265,10 @@ class AppService:
             if args['action'].startswith('verification.'):
                 if action_args.get('sessionId', session_id) != session_id:
                     raise AppError('Verification actions must target the calling conversation.', 409)
+                action_args['sessionId'] = session_id
+            if args['action'].startswith('providerHandoff.'):
+                if action_args.get('sessionId', session_id) != session_id:
+                    raise AppError('Provider handoff actions must target the calling conversation.', 409)
                 action_args['sessionId'] = session_id
             if args['action'].startswith(('voice.visual.', 'computer.visual.')):
                 if action_args.get('sessionId', session_id) != session_id:
