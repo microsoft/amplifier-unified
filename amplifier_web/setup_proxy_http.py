@@ -168,6 +168,13 @@ def _extract_raw_upstream_target(request: web.Request, token: str) -> tuple[str 
     return _validate_raw_upstream_path(raw_tail), raw_query
 
 
+def _build_upstream_url(scheme: str, host: str, port: int, raw_upstream_path: str, raw_query: str) -> yarl.URL:
+    """Build an encoded yarl.URL preserving raw percent-encoding for both IPv4 and bracketed IPv6 loopback."""
+    authority = f'[{host}]:{port}' if host == '::1' else f'{host}:{port}'
+    raw_url = f'{scheme}://{authority}{raw_upstream_path}' + (f'?{raw_query}' if raw_query else '')
+    return yarl.URL(raw_url, encoded=True)
+
+
 def _classify_redirect(location: str, live: LiveProxySession, current_upstream_path: str) -> tuple[str, str, str | None]:
     """Classify an upstream Location header as ('same_target', path, None) or ('external', origin, https_url_or_None)."""
     base_authority = f'[{live.host}]:{live.port}' if live.host == '::1' else f'{live.host}:{live.port}'
@@ -377,14 +384,7 @@ def setup_routes(app: web.Application) -> None:
         if jar_cookie:
             upstream_headers['Cookie'] = jar_cookie
 
-        upstream_url = yarl.URL.build(
-            scheme=live.scheme,
-            host=live.host,
-            port=live.port,
-            path=raw_upstream_path,
-            query_string=raw_query,
-            encoded=True,
-        )
+        upstream_url = _build_upstream_url(live.scheme, live.host, live.port, raw_upstream_path, raw_query)
 
         async def _forward() -> tuple[int, dict[str, str], list[str], bytes, str]:
             timeout = aiohttp.ClientTimeout(total=_UPSTREAM_TIMEOUT_SECONDS)

@@ -632,8 +632,50 @@ async def test_review_regressions_canvas_close_restart_streaming_traversal_error
     from amplifier_web.mcp_oauth import SafeAccessLogger
     from amplifier_web.server import create_app
 
-    # 1. Log redaction check
-    assert SafeAccessLogger._redact_path('/api/setup-proxy-session/SECRET_TOKEN_123/setup') == '/api/setup-proxy-session/[redacted]/setup'
+    # 1. Real SafeAccessLogger.log() redaction check (both formatted line & structured first_request_line!)
+    import logging
+    from types import SimpleNamespace
+    from amplifier_web.setup_proxy_http import _build_upstream_url
+
+    captured_records: list[logging.LogRecord] = []
+
+    class _CapHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            captured_records.append(record)
+
+    test_logger = logging.getLogger('test.setup_proxy.safe_access')
+    test_logger.setLevel(logging.INFO)
+    test_logger.propagate = False
+    cap_handler = _CapHandler()
+    test_logger.addHandler(cap_handler)
+    try:
+        access_logger = SafeAccessLogger(test_logger, '%a %t "%r" %s %b')
+        fake_req = SimpleNamespace(
+            remote='127.0.0.1',
+            method='GET',
+            path='/api/setup-proxy-session/SECRET_TOKEN_123/setup',
+            raw_path='/api/setup-proxy-session/SECRET_TOKEN_123/setup?code=SECRET_OAUTH_CODE',
+            version=SimpleNamespace(major=1, minor=1),
+            headers={},
+        )
+        fake_resp = SimpleNamespace(status=200, body_length=42, headers={})
+        access_logger.log(fake_req, fake_resp, 0.01)
+    finally:
+        test_logger.removeHandler(cap_handler)
+    assert len(captured_records) == 1
+    rendered = captured_records[0].getMessage()
+    first_line = getattr(captured_records[0], 'first_request_line', '')
+    assert 'SECRET_TOKEN_123' not in rendered and 'SECRET_OAUTH_CODE' not in rendered
+    assert 'SECRET_TOKEN_123' not in first_line and 'SECRET_OAUTH_CODE' not in first_line
+    assert '/api/setup-proxy-session/[redacted]/setup' in rendered
+    assert '/api/setup-proxy-session/[redacted]/setup' in first_line
+
+    # 2. IPv6 loopback encoded URL construction (preserves bracketed [::1] and raw percent-encoding!)
+    v6_url = _build_upstream_url('http', '::1', 8443, '/setup/item%3Ffoo', 'a=%23frag&b=%2541')
+    assert v6_url.host == '::1'
+    assert v6_url.port == 8443
+    assert v6_url.raw_path == '/setup/item%3Ffoo'
+    assert v6_url.raw_query_string == 'a=%23frag&b=%2541'
 
     # Custom upstream with multi-chunk streaming, raw query echo, cookie Expires deletion, slow route, disconnect, bad redirect port
     up_app = web.Application()
@@ -696,8 +738,10 @@ async def test_review_regressions_canvas_close_restart_streaming_traversal_error
     up_port = up_site._server.sockets[0].getsockname()[1]
 
     data_dir = tmp_path / 'app-data'
+    work_dir = tmp_path / 'work'
+    work_dir.mkdir()
     monkeypatch.setattr('amplifier_web.setup_proxy_http._UPSTREAM_TIMEOUT_SECONDS', 0.15)
-    web_app = await create_app(data_dir, workspace=tmp_path)
+    web_app = await create_app(data_dir, workspace=work_dir)
     service = web_app['service']
     monkeypatch.setattr(service.setup_proxy, '_amplifier_own_ports', lambda: set())
     amp_runner = web.AppRunner(web_app)
@@ -850,7 +894,7 @@ async def test_review_regressions_canvas_close_restart_streaming_traversal_error
         await service.close()
 
     # Restart AppService: attached client record MUST NOT retain active setup-proxy Canvas!
-    restarted = AppService(data_dir, workspace=tmp_path)
+    restarted = AppService(data_dir, workspace=work_dir)
     monkeypatch.setattr(restarted.setup_proxy, '_amplifier_own_ports', lambda: set())
     try:
         rec_canvas = (restarted.clients.records.get('browser-reg-1') or {}).get('canvas') or {}
@@ -879,3 +923,63 @@ async def test_review_regressions_canvas_close_restart_streaming_traversal_error
     finally:
         await restarted.close()
         await up_runner.cleanup()
+
+
+async def test_ipv6_loopback_proxy_request_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Approve and proxy an actual IPv6 [::1] loopback setup service end-to-end when IPv6 is available."""
+    from aiohttp import ClientSession
+    from amplifier_web.server import create_app
+
+    v6_app = web.Application()
+    v6_app.router.add_get('/setup', lambda req: web.Response(text='<h1>IPv6 Setup OK</h1>', content_type='text/html'))
+    v6_runner = web.AppRunner(v6_app)
+    await v6_runner.setup()
+    try:
+        v6_site = web.TCPSite(v6_runner, '::1', 0)
+        await v6_site.start()
+    except OSError:
+        await v6_runner.cleanup()
+        pytest.skip('IPv6 loopback ::1 unavailable in this environment')
+    v6_port = v6_site._server.sockets[0].getsockname()[1]
+
+    data_dir = tmp_path / 'v6-data'
+    work_dir = tmp_path / 'v6-work'
+    work_dir.mkdir()
+    web_app = await create_app(data_dir, workspace=work_dir)
+    service = web_app['service']
+    monkeypatch.setattr(service.setup_proxy, '_amplifier_own_ports', lambda: set())
+    monkeypatch.setattr('amplifier_web.setup_proxy.inspect_listening_process', lambda h, p: (44444, 'v6-app'))
+    monkeypatch.setattr('amplifier_web.setup_proxy_http.inspect_listening_process', lambda h, p: (44444, 'v6-app'))
+    amp_runner = web.AppRunner(web_app)
+    await amp_runner.setup()
+    amp_site = web.TCPSite(amp_runner, '127.0.0.1', 0)
+    await amp_site.start()
+    amp_port = amp_site._server.sockets[0].getsockname()[1]
+    try:
+        created = await service.dispatch('session.create', {'title': 'IPv6 Test'})
+        sid = created['state']['selectedSessionId']
+        req = await service.dispatch(
+            'setupProxy.request',
+            {'sessionId': sid, 'host': '::1', 'port': v6_port, 'path': '/setup', 'label': 'IPv6 App', 'purpose': 'Test IPv6 loopback', 'requestId': 'req-v6-1'},
+            origin='agent',
+            caller_session_id=sid,
+        )
+        card = _card_for(service, sid, req['approvalId'])
+        res = await service.dispatch(
+            'approval.respond',
+            {'sessionId': sid, 'id': req['approvalId'], 'decision': 'allow', 'expectedRequestHash': card['requestHash']},
+            origin='ui',
+        )
+        assert res['result']['state'] == 'active'
+        live = service.setup_proxy.get_live_by_id('req-v6-1')
+        assert live is not None
+        async with ClientSession() as client:
+            async with client.get(f'http://127.0.0.1:{amp_port}/api/setup-proxy-session/{live.token}/setup') as r:
+                assert r.status == 200
+                body = await r.text()
+                assert 'IPv6 Setup OK' in body
+                assert 'sandbox' in r.headers.get('Content-Security-Policy', '')
+    finally:
+        await amp_runner.cleanup()
+        await service.close()
+        await v6_runner.cleanup()
