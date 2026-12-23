@@ -537,6 +537,47 @@ class NativeHistory:
                            if not entry.name.startswith('.') and entry.is_dir(follow_symlinks=False)),
                           key=lambda path: path.name)
 
+    def _resolve_candidate_path(self, raw_path):
+        if raw_path not in self._working_dirs:
+            self._working_dirs[raw_path] = str(Path(raw_path).resolve())
+        return self._working_dirs[raw_path]
+
+    def _resolved_paths_match(self, resolved_pairs):
+        for raw_path, expected in resolved_pairs:
+            try:
+                if self._resolve_candidate_path(raw_path) != expected:
+                    return False
+            except (OSError, ValueError, RuntimeError):
+                return False
+        return True
+
+    def _session_resolved_candidates(self, directory, signatures):
+        raw_paths = set()
+        for rel, present in (
+            ('metadata.json', bool(signatures.get('metadata.json') or signatures.get('metadata.json.backup'))),
+            ('context-intelligence/metadata.json', bool(signatures.get('context-intelligence/metadata.json'))),
+        ):
+            if not present:
+                continue
+            cached_entry = self._cached_file(directory.joinpath(*rel.split('/')))
+            if cached_entry is None or cached_entry[2]:
+                return None
+            meta = cached_entry[1]
+            for key in ('working_dir', 'cwd', 'project_dir', 'workspace'):
+                value = _text(meta.get(key))
+                if not value:
+                    continue
+                candidate = Path(value).expanduser()
+                if candidate.is_absolute():
+                    raw_paths.add(str(candidate))
+        resolved = []
+        for raw_path in sorted(raw_paths):
+            try:
+                resolved.append((raw_path, self._resolve_candidate_path(raw_path)))
+            except (OSError, ValueError, RuntimeError):
+                return None
+        return tuple(resolved)
+
     def _working_dir(self, metadata, slug):
         for key in ('working_dir', 'cwd', 'project_dir', 'workspace'):
             value = _text(metadata.get(key))
@@ -973,10 +1014,12 @@ class NativeHistory:
             stamp = yield from self._project_stamp_steps(project, known)
         except (OSError, RuntimeError):
             stamp = None
-        if (before is None and stamp is not None
-                and self._excluded_project_stamps.get(project.name) == stamp):
-            self._excluded_project_stamps.move_to_end(project.name)
-            return
+        if before is None and stamp is not None:
+            excluded_entry = self._excluded_project_stamps.get(project.name)
+            if (excluded_entry is not None and excluded_entry[0] == stamp
+                    and self._resolved_paths_match(excluded_entry[1])):
+                self._excluded_project_stamps.move_to_end(project.name)
+                return
         unchanged = bool(stamp is not None and cached and cached[0] == stamp)
         if (not self.directory and not unchanged and before is not None and stamp is not None and cached
                 and cached[0] and not cached[1] and before['workspace'].get('path')):
@@ -994,24 +1037,30 @@ class NativeHistory:
                 and tuple(value for value in stamp[2:] if value[0].startswith(prefix)) ==
                     tuple(value for value in cached[0][2:] if value[0].startswith(prefix)))
         if (before is not None and stamp is not None and cached
-                and unchanged
-                and all(issue.get('kind') == 'unresolved-workspace' for issue in cached[1])
+                and unchanged and not cached[1]
                 and before['workspace']['available'] ==
                     bool(before['workspace'].get('path') and Path(before['workspace']['path']).is_dir())):
-            # No row interpretation changed (including stable unresolved-workspace
-            # projects whose inputs are all captured in `stamp`). Preserve any newer
-            # hot update rather than replacing it with this pass's earlier reference.
+            # No row interpretation changed. Preserve any newer hot update
+            # rather than replacing it with this pass's earlier reference.
             self._project_inputs[project.name] = (stamp, cached[1])
             return
         issues = []
         result = yield from self._scan_project_steps(project, known, issues, bounded=True)
         if result is not None and self._is_excluded_project(project.name, result['workspace'].get('path')):
+            candidate_paths = sorted(self._project_paths.get(project.name, ()))
             self._set_recovered_project(project.name, None)
             self._project_inputs.pop(project.name, None)
             self._project_paths.pop(project.name, None)
             if (before is None and stamp is not None
                     and all(issue.get('kind') == 'unresolved-workspace' for issue in issues)):
-                self._remember_excluded_project(project.name, stamp)
+                try:
+                    resolved_paths = tuple(
+                        (p, self._resolve_candidate_path(p)) for p in candidate_paths
+                    )
+                except (OSError, ValueError, RuntimeError):
+                    self._excluded_project_stamps.pop(project.name, None)
+                else:
+                    self._remember_excluded_project(project.name, (stamp, resolved_paths))
             return
         self._excluded_project_stamps.pop(project.name, None)
         # Another invalidation owns newer published rows when its work completed
@@ -1317,20 +1366,24 @@ class NativeHistory:
                 (workspace_path, tuple(signatures[name] for name in _STAMP_FILES))
                 if facts is None and workspace_path is not None else None
             )
-            if sig_stamp is not None and self._empty_session_stamps.get(empty_key) == sig_stamp:
-                self._empty_session_stamps.move_to_end(empty_key)
-                continue
+            if sig_stamp is not None:
+                cached_empty = self._empty_session_stamps.get(empty_key)
+                if (cached_empty is not None and cached_empty[0] == sig_stamp
+                        and self._resolved_paths_match(cached_empty[1])):
+                    self._empty_session_stamps.move_to_end(empty_key)
+                    continue
             # A fresh targeted notification may have already replaced this row.
             # Re-read canonical metadata; never publish the batch's older facts.
             yield
             prior_after_yield = self._projects.get(project.name)
             prior_workspace = prior_after_yield['workspace'] if prior_after_yield is not None else None
-            issues_before = len(issues)
+            found_issues = []
             # Capture the current patch after the suspension boundary. Driving
             # this one-ID reader without another yield cannot replace a watched
             # update that arrived while an earlier prior object was captured.
-            result = self._scan_project(project, known, issues,
+            result = self._scan_project(project, known, found_issues,
                 transcript_ids={identity}, target_only=True)
+            issues.extend(found_issues)
             self._bound_recovery_issues(issues, project.name)
             if result is None:
                 self._empty_session_stamps.pop(empty_key, None)
@@ -1341,13 +1394,18 @@ class NativeHistory:
                 if isinstance(sessions, CatalogPatchRows)
                 else any(row['nativeIdentity'] == identity for row in sessions)
             )
-            if (sig_stamp is not None and not produced and len(issues) == issues_before
+            if (sig_stamp is not None and not produced and not found_issues
                     and prior_workspace is not None
                     and prior_workspace.get('path') == workspace_path
                     and result['workspace'] == prior_workspace):
                 try:
-                    if self._session_signatures(project / 'sessions' / identity) == signatures:
-                        self._remember_empty_session(empty_key, sig_stamp)
+                    session_dir = project / 'sessions' / identity
+                    resolved_candidates = self._session_resolved_candidates(session_dir, signatures)
+                    if (resolved_candidates is not None
+                            and self._session_signatures(session_dir) == signatures):
+                        self._remember_empty_session(empty_key, (sig_stamp, resolved_candidates))
+                    else:
+                        self._empty_session_stamps.pop(empty_key, None)
                 except (OSError, ValueError):
                     self._empty_session_stamps.pop(empty_key, None)
                 continue

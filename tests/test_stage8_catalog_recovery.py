@@ -2,9 +2,11 @@
 
 import json
 
+import pytest
+from test_native_history import session, write_json
+
 from amplifier_web.native_history import NativeHistory
 from amplifier_web.session_files import project_slug
-from test_native_history import session, write_json
 
 
 def _drain_recovery(index, *, known_workspaces=(), token=None, limit=200):
@@ -15,26 +17,31 @@ def _drain_recovery(index, *, known_workspaces=(), token=None, limit=200):
     raise AssertionError("Cooperative recovery did not complete")
 
 
-def test_excluded_scratch_projects_cached_after_authoritative_check_and_preserve_scratch_foo(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize("initial_mode", ["scratch-target", "elsewhere-target"])
+def test_excluded_scratch_project_cache_and_same_slug_symlink_retarget(
+    tmp_path, monkeypatch, initial_mode
 ):
     home = tmp_path / "home"
     app_data = tmp_path / "app-data"
     chat_uuid = "1123b712-cc41-4a93-9fab-d0cac038d4ef"
-    scratch_ws = app_data / "sessions" / chat_uuid / "scratch" / "tmp-run"
-    scratch_ws.mkdir(parents=True)
-    # Lossy slug collision: sibling folder named `scratch-foo` is NOT inside `scratch/`
-    # and MUST NOT be excluded!
-    sibling_ws = app_data / "sessions" / chat_uuid / "scratch-foo"
-    sibling_ws.mkdir(parents=True)
-    real_ws = tmp_path / "real-ws"
-    real_ws.mkdir()
+    scratch_foo = app_data / "sessions" / chat_uuid / "scratch" / "foo"
+    scratch_foo.mkdir(parents=True)
+    # Exact same lossy CLI slug as `scratch/foo`, but NOT inside `scratch/`.
+    sibling_foo = app_data / "sessions" / chat_uuid / "scratch-foo"
+    sibling_foo.mkdir(parents=True)
+    assert project_slug(scratch_foo) == project_slug(sibling_foo)
+    shared_slug = project_slug(scratch_foo)
 
-    session(home, scratch_ws, "scratch-s1", {"working_dir": str(scratch_ws), "bundle": "work"})
-    session(home, sibling_ws, "sibling-s1", {"working_dir": str(sibling_ws), "bundle": "work"})
-    session(home, real_ws, "real-s1", {"working_dir": str(real_ws), "bundle": "work"})
-    scratch_slug = project_slug(scratch_ws)
-    sibling_slug = project_slug(sibling_ws)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    alias = tmp_path / "ws-alias"
+    alias.symlink_to(scratch_foo if initial_mode == "scratch-target" else elsewhere)
+
+    # Create a session under the shared slug whose working_dir points through the symlink alias.
+    sess_dir = home / "projects" / shared_slug / "sessions" / "alias-s1"
+    sess_dir.mkdir(parents=True)
+    write_json(sess_dir / "metadata.json", {"working_dir": str(alias), "bundle": "work", "turn_count": 1})
+    (sess_dir / "transcript.jsonl").write_text(json.dumps({"role": "user", "content": "hi"}) + "\n", encoding="utf-8")
 
     index = NativeHistory(
         home,
@@ -54,21 +61,32 @@ def test_excluded_scratch_projects_cached_after_authoritative_check_and_preserve
 
         monkeypatch.setattr(index, "_scan_project_steps", track_scan)
 
-        # Pass 1 authoritatively verifies scratch_ws is excluded (and caches its stamp),
-        # while preserving sibling `scratch-foo` and `real-ws`.
-        token, delta = _drain_recovery(index, known_workspaces=[str(real_ws)])
-        assert scratch_slug not in index._projects
-        assert sibling_slug in index._projects
-        assert scratch_slug in index._excluded_project_stamps
-        assert delta["sessionCount"] == 2
+        # Pass 1: excluded and cached in _excluded_project_stamps with resolved alias target.
+        token, delta = _drain_recovery(index)
+        assert shared_slug not in index._projects
+        assert shared_slug in index._excluded_project_stamps
+        assert delta["sessionCount"] == 0
 
-        # Pass 2: unchanged excluded scratch project skips _scan_project_steps completely.
+        # Pass 2: unchanged alias skips _scan_project_steps completely.
         scanned.clear()
         index._reconcile_at = 0
-        token, delta = _drain_recovery(index, known_workspaces=[str(real_ws)], token=token)
-        assert scratch_slug not in scanned
-        assert scratch_slug not in index._projects
-        assert delta["sessionCount"] == 2
+        token, delta = _drain_recovery(index, token=token)
+        assert shared_slug not in scanned
+        assert shared_slug not in index._projects
+
+        # Retarget the symlink alias to the legitimate non-scratch sibling `scratch-foo`
+        # without modifying any native metadata files.
+        alias.unlink()
+        alias.symlink_to(sibling_foo)
+
+        scanned.clear()
+        index._reconcile_at = 0
+        token, delta = _drain_recovery(index, token=token)
+        assert shared_slug in scanned
+        assert shared_slug in index._projects
+        assert index._projects[shared_slug]["workspace"]["path"] == str(sibling_foo.resolve())
+        assert shared_slug not in index._excluded_project_stamps
+        assert delta["sessionCount"] == 1
     finally:
         index.close()
 
@@ -161,9 +179,9 @@ def test_empty_and_ci_stub_sessions_skipped_without_rescanning_and_admitted_on_c
 
         # Cache bound and invalidate_project cleanup.
         monkeypatch.setattr(index, "EMPTY_SESSION_CACHE_LIMIT", 2)
-        index._remember_empty_session((slug, "e1"), ("p", ()))
-        index._remember_empty_session((slug, "e2"), ("p", ()))
-        index._remember_empty_session((slug, "e3"), ("p", ()))
+        index._remember_empty_session((slug, "e1"), (("p", ()), ()))
+        index._remember_empty_session((slug, "e2"), (("p", ()), ()))
+        index._remember_empty_session((slug, "e3"), (("p", ()), ()))
         assert list(index._empty_session_stamps) == [(slug, "e2"), (slug, "e3")]
         index.invalidate_project(slug)
         assert not index._empty_session_stamps
@@ -171,15 +189,25 @@ def test_empty_and_ci_stub_sessions_skipped_without_rescanning_and_admitted_on_c
         index.close()
 
 
-def test_unchanged_unresolved_workspace_skips_rescan_and_resolves_when_known_changes(
-    tmp_path, monkeypatch
-):
+def test_empty_session_cache_detects_same_slug_symlink_ambiguity(tmp_path, monkeypatch):
     home = tmp_path / "home"
-    ws = tmp_path / "later-registered"
-    ws.mkdir()
-    slug = project_slug(ws)
-    # Create a project directory with no metadata working_dir so it starts unresolved.
-    (home / "projects" / slug / "sessions").mkdir(parents=True)
+    ws1 = tmp_path / "a-b" / "c"
+    ws2 = tmp_path / "a" / "b-c"
+    ws1.mkdir(parents=True)
+    ws2.mkdir(parents=True)
+    assert project_slug(ws1) == project_slug(ws2)
+    slug = project_slug(ws1)
+
+    alias = tmp_path / "stub-alias"
+    alias.symlink_to(ws1)
+
+    session(home, ws1, "real-1", {"working_dir": str(ws1), "bundle": "work"})
+    stub_dir = home / "projects" / slug / "sessions" / "ci-alias-stub"
+    (stub_dir / "context-intelligence").mkdir(parents=True)
+    write_json(
+        stub_dir / "context-intelligence" / "metadata.json",
+        {"format": "context-intelligence", "working_dir": str(alias), "session_id": "ci-alias-stub"},
+    )
 
     index = NativeHistory(
         home,
@@ -189,37 +217,72 @@ def test_unchanged_unresolved_workspace_skips_rescan_and_resolves_when_known_cha
     )
     monkeypatch.setattr(index, "_invalidations", lambda: (True, set()))
     try:
-        scanned = []
-        orig_scan = index._scan_project_steps
+        # Cold pass + warm pass 1 populates _empty_session_stamps for ci-alias-stub.
+        token, delta = _drain_recovery(index)
+        assert index._projects[slug]["workspace"]["path"] == str(ws1.resolve())
+        index._reconcile_at = 0
+        token, delta = _drain_recovery(index, token=token)
+        assert (slug, "ci-alias-stub") in index._empty_session_stamps
 
-        def track_scan(project, known, issues, **kw):
-            scanned.append(project.name)
-            return (yield from orig_scan(project, known, issues, **kw))
+        # Retarget the stub's symlink alias to ws2 (distinct workspace, identical slug)
+        # without modifying any files inside stub_dir.
+        alias.unlink()
+        alias.symlink_to(ws2)
 
-        monkeypatch.setattr(index, "_scan_project_steps", track_scan)
-
-        # Pass 1: scans and records unresolved-workspace.
-        token, delta = _drain_recovery(index, known_workspaces=[])
-        assert scanned == [slug]
+        index._reconcile_at = 0
+        token, delta = _drain_recovery(index, token=token)
         assert index._projects[slug]["workspace"]["path"] is None
         assert {"kind": "unresolved-workspace", "nativeProject": slug} in delta["issues"]
+    finally:
+        index.close()
 
-        # Pass 2 with unchanged inputs: stamp matches cached[0] and only issue is
-        # unresolved-workspace -> skips _scan_project_steps while preserving the issue.
-        scanned.clear()
-        index._reconcile_at = 0
-        token, delta = _drain_recovery(index, known_workspaces=[], token=token)
-        assert scanned == []
-        assert {"kind": "unresolved-workspace", "nativeProject": slug} in delta["issues"]
 
-        # Pass 3 registering the workspace in known_workspaces changes stamp[0],
-        # triggers re-scan, resolves workspace path, and clears unresolved-workspace.
-        scanned.clear()
+def test_corrupt_ci_stubs_above_issue_compaction_limit_never_enter_negative_cache(
+    tmp_path, monkeypatch
+):
+    home = tmp_path / "home"
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    slug = project_slug(ws)
+    session(home, ws, "real-1", {"working_dir": str(ws), "bundle": "work"})
+
+    sessions_dir = home / "projects" / slug / "sessions"
+    corrupt_dirs = []
+    for i in range(70):
+        d = sessions_dir / f"corrupt-{i:03d}"
+        (d / "context-intelligence").mkdir(parents=True)
+        (d / "context-intelligence" / "metadata.json").write_text("{broken", encoding="utf-8")
+        corrupt_dirs.append(d)
+
+    index = NativeHistory(
+        home,
+        watch=True,
+        cache_path=tmp_path / "catalog.sqlite3",
+        directory=True,
+    )
+    monkeypatch.setattr(index, "_invalidations", lambda: (True, set()))
+    try:
+        token, _ = _drain_recovery(index, known_workspaces=[str(ws)])
         index._reconcile_at = 0
         token, delta = _drain_recovery(index, known_workspaces=[str(ws)], token=token)
-        assert scanned == [slug]
-        assert index._projects[slug]["workspace"]["path"] == str(ws.resolve())
-        assert {"kind": "unresolved-workspace", "nativeProject": slug} not in delta["issues"]
+
+        # None of the 70 corrupt stubs may enter _empty_session_stamps even after
+        # _bound_recovery_issues() compacts the issue list at 64 entries.
+        assert not index._empty_session_stamps
+        total_reported = sum(i.get("additionalCount", 1) for i in delta["issues"] if i.get("kind") == "unreadable")
+        assert total_reported == 70
+
+        # Repair the first 64 corrupt stubs; the remaining 6 must still be detected and reported.
+        for d in corrupt_dirs[:64]:
+            write_json(
+                d / "context-intelligence" / "metadata.json",
+                {"format": "context-intelligence", "working_dir": str(ws), "session_id": d.name},
+            )
+        index._reconcile_at = 0
+        token, delta = _drain_recovery(index, known_workspaces=[str(ws)], token=token)
+        remaining = [i for i in delta["issues"] if i.get("kind") == "unreadable"]
+        assert len(remaining) == 6
+        assert len(index._empty_session_stamps) == 64
     finally:
         index.close()
 
