@@ -1500,12 +1500,15 @@ async def test_verification_actions_catalog_and_schema_validation(tmp_path):
     from amplifier_web.service import ACTION_DEFINITIONS, ACTION_POLICIES, AppService
     from amplifier_web.workspace_work_effects import SAFE_ACTIONS
 
+    assert "verification.authorize" in ACTION_DEFINITIONS
     assert "verification.surfaces" in ACTION_DEFINITIONS
     assert "verification.fast" in ACTION_DEFINITIONS
     assert "verification.deep" in ACTION_DEFINITIONS
+    assert ACTION_POLICIES["verification.authorize"]["access"] == "domain_authoritative"
     assert ACTION_POLICIES["verification.surfaces"]["access"] == "peer_read"
     assert ACTION_POLICIES["verification.fast"]["access"] == "domain_authoritative"
     assert ACTION_POLICIES["verification.deep"]["access"] == "domain_authoritative"
+    assert "verification.authorize" not in SAFE_ACTIONS
     assert "verification.surfaces" in SAFE_ACTIONS
     assert "verification.fast" not in SAFE_ACTIONS
     assert "verification.deep" not in SAFE_ACTIONS
@@ -1520,8 +1523,14 @@ async def test_verification_actions_catalog_and_schema_validation(tmp_path):
         catalog = await app.app_bridge("list_actions", {"prefix": "verification."}, sid)
         assert catalog["nextOffset"] is None
         names = [item["name"] for item in catalog["items"]]
-        assert names == ["verification.deep", "verification.fast", "verification.surfaces"]
+        assert names == ["verification.authorize", "verification.deep", "verification.fast", "verification.surfaces"]
         by_name = {item["name"]: item for item in catalog["items"]}
+
+        authorize_schema = by_name["verification.authorize"]["inputSchema"]
+        assert authorize_schema["additionalProperties"] is False
+        assert authorize_schema["required"] == ["sessionId", "authorized"]
+        assert authorize_schema["properties"]["sessionId"]["minLength"] == 1
+        assert authorize_schema["properties"]["authorized"] == {"type": "boolean"}
 
         surfaces_schema = by_name["verification.surfaces"]["inputSchema"]
         assert surfaces_schema["additionalProperties"] is False
@@ -1551,6 +1560,17 @@ async def test_verification_actions_catalog_and_schema_validation(tmp_path):
         assert deep_schema["properties"]["timeoutSeconds"] == {"type": "number", "minimum": 10.0, "maximum": 180.0}
 
         # Schema rejections via real AppService.dispatch
+        for bad_auth_args in (
+            {},
+            {"sessionId": sid},
+            {"authorized": True},
+            {"sessionId": "", "authorized": True},
+            {"sessionId": sid, "authorized": "yes"},
+            {"sessionId": sid, "authorized": True, "extra": 1},
+        ):
+            with pytest.raises(AppError):
+                await app.dispatch("verification.authorize", bad_auth_args, include_state=False)
+
         for bad_args in (
             {"unexpected": True},
         ):
@@ -3134,6 +3154,8 @@ async def test_verification_deep_stops_fail_closed_on_missing_or_empty_observe_u
                 complete_fn=_click_once,
             )
             assert res["state"] == "unknown", f"mode={mode} should fail closed as unknown: {res}"
+            assert "missing or empty" in res["reason"].lower()
+            assert "navigated away" not in res["reason"].lower()
             assert "origin" in res["reason"].lower()
             assert len(prompts_seen) == 1
             assert all("UNVERIFIED_POST_URL_PAYLOAD" not in p for p in prompts_seen)
@@ -3175,4 +3197,189 @@ async def test_verification_deep_sanitizes_provider_exceptions(caplog):
             assert secret not in caplog.text
             assert computers.calls[-1][1] == "browser.close"
     finally:
+        server.close()
+
+
+@pytest.mark.asyncio
+async def test_verification_authorize_session_grant_lifecycle(tmp_path, monkeypatch):
+    from amplifier_web import chat_helpers
+    from amplifier_web.service import AppService
+
+    server = _LocalHtmlServer({
+        "/": (200, "<html><head><title>App</title></head><body><button id='go'>Go</button><div id='out'>Ready</div></body></html>"),
+    })
+    app = AppService(tmp_path / "app", workspace=tmp_path)
+    try:
+        await app.dispatch("session.create", {})
+        other_sid = app.state["selectedSessionId"]
+        await app.dispatch("session.create", {})
+        sid = app.state["selectedSessionId"]
+
+        app.computers = _FakeReachComputers(
+            devices=[_ready_browser_device("reach-local")],
+            click_updates_text="Done after click",
+        )
+
+        replies = iter([
+            json.dumps({"tool": "click", "params": {"selector": "#go"}}),
+            json.dumps({
+                "tool": "finish",
+                "verdict": "passed",
+                "summary": "Go updated output.",
+                "observedEvidence": "Done after click",
+                "checks": [{"name": "go", "status": "passed"}],
+            }),
+        ])
+
+        async def _fake_complete(_setup, _ws, **_kw):
+            return {"text": next(replies)}
+
+        monkeypatch.setattr(chat_helpers, "complete_helper", _fake_complete)
+        monkeypatch.setattr(
+            chat_helpers,
+            "resolve_helper_model",
+            lambda _setup, _ws=None: {"configured": True, "provider": "mock", "model": "mock-fast"},
+        )
+
+        # 1. Agent and system origins cannot self-authorize (403 user_only_action).
+        with pytest.raises(AppError) as agent_err:
+            await app.app_bridge(
+                "dispatch",
+                {"action": "verification.authorize", "args": {"sessionId": sid, "authorized": True}},
+                sid,
+            )
+        assert agent_err.value.status == 403
+        assert agent_err.value.code == "user_only_action"
+        assert app.is_deep_verification_authorized(sid) is False
+
+        with pytest.raises(AppError) as direct_agent_err:
+            await app.dispatch(
+                "verification.authorize",
+                {"sessionId": sid, "authorized": True},
+                origin="agent",
+                caller_session_id=sid,
+                include_state=False,
+            )
+        assert direct_agent_err.value.status == 403
+        assert direct_agent_err.value.code == "user_only_action"
+
+        with pytest.raises(AppError) as sys_err:
+            await app.dispatch(
+                "verification.authorize",
+                {"sessionId": sid, "authorized": True},
+                origin="system",
+                include_state=False,
+            )
+        assert sys_err.value.status == 403
+        assert sys_err.value.code == "user_only_action"
+        assert app.is_deep_verification_authorized(sid) is False
+
+        # 2. Unknown session returns 404.
+        with pytest.raises(AppError) as missing_err:
+            await app.dispatch(
+                "verification.authorize",
+                {"sessionId": "nonexistent-session-id", "authorized": True},
+                origin="ui",
+                include_state=False,
+            )
+        assert missing_err.value.status == 404
+        assert missing_err.value.code == "unknown_session"
+
+        # 3. Initial projections & surfaces report False; agent verification.deep is blocked.
+        app.clients.attach("web-grant")
+        with app.clients.bind("web-grant"):
+            queue = app.subscribe()
+            initial_state = app.browser_state()
+            row = next(item for item in initial_state["sessions"] if item["id"] == sid)
+            assert row["deepVerificationAuthorized"] is False
+            assert "deepVerificationAuthorized" not in app._session(sid, hydrate=False)
+
+            surf_before = await app.app_bridge("dispatch", {"action": "verification.surfaces", "args": {}}, sid)
+            assert surf_before["result"]["deepVerificationAuthorized"] is False
+
+            rev_before = app.state["revision"]
+            grant_res = await app.dispatch(
+                "verification.authorize",
+                {"sessionId": sid, "authorized": True},
+                origin="ui",
+                include_state=False,
+            )
+            assert grant_res["accepted"] is True
+            assert grant_res["result"] == {"sessionId": sid, "deepVerificationAuthorized": True}
+            assert app.state["revision"] > rev_before
+            # Subscribed client receives the updated session projection immediately.
+            pushed = queue.get_nowait()
+            pushed_row = next(item for item in pushed["sessions"] if item["id"] == sid)
+            assert pushed_row["deepVerificationAuthorized"] is True
+            other_state = app.browser_state(session_id=other_sid)
+            other_row = next(item for item in other_state["sessions"] if item["id"] == other_sid)
+            assert other_row["deepVerificationAuthorized"] is False
+
+            projected = app.browser_state()
+            assert next(item for item in projected["sessions"] if item["id"] == sid)["deepVerificationAuthorized"] is True
+            assert "deepVerificationAuthorized" not in app._session(sid, hydrate=False)
+
+            # verification.surfaces reflects the active grant.
+            surf_after = await app.app_bridge("dispatch", {"action": "verification.surfaces", "args": {}}, sid)
+            assert surf_after["result"]["deepVerificationAuthorized"] is True
+
+            # Agent-origin verification.deep is now permitted for sid (but still blocked for other_sid).
+            deep_ok = await app.app_bridge(
+                "dispatch",
+                {"action": "verification.deep", "args": {"goal": "Click Go", "url": server.url("/")}},
+                sid,
+            )
+            assert deep_ok["accepted"] is True
+            assert deep_ok["result"]["state"] == "verified_deep"
+
+            with pytest.raises(AppError) as other_err:
+                await app.app_bridge(
+                    "dispatch",
+                    {"action": "verification.deep", "args": {"goal": "Click Go", "url": server.url("/")}},
+                    other_sid,
+                )
+            assert other_err.value.status == 403
+            assert other_err.value.code == "explicit_authorization_required"
+
+            # 4. Revoke via UI -> surfaces, client projection, and agent verification.deep update immediately.
+            rev_before_revoke = app.state["revision"]
+            revoke_res = await app.dispatch(
+                "verification.authorize",
+                {"sessionId": sid, "authorized": False},
+                origin="ui",
+                include_state=False,
+            )
+            assert revoke_res["accepted"] is True
+            assert revoke_res["result"] == {"sessionId": sid, "deepVerificationAuthorized": False}
+            assert app.state["revision"] > rev_before_revoke
+
+            projected_after_revoke = app.browser_state()
+            assert next(item for item in projected_after_revoke["sessions"] if item["id"] == sid)["deepVerificationAuthorized"] is False
+            surf_revoked = await app.app_bridge("dispatch", {"action": "verification.surfaces", "args": {}}, sid)
+            assert surf_revoked["result"]["deepVerificationAuthorized"] is False
+
+            with pytest.raises(AppError) as revoked_err:
+                await app.app_bridge(
+                    "dispatch",
+                    {"action": "verification.deep", "args": {"goal": "Click Go", "url": server.url("/")}},
+                    sid,
+                )
+            assert revoked_err.value.status == 403
+            assert revoked_err.value.code == "explicit_authorization_required"
+
+            # 5. Re-grant, then delete the session -> grant is cleared cleanly.
+            await app.dispatch(
+                "verification.authorize",
+                {"sessionId": sid, "authorized": True},
+                origin="ui",
+                include_state=False,
+            )
+            assert app.is_deep_verification_authorized(sid) is True
+            app.unsubscribe(queue)
+
+        await app.dispatch("session.delete", {"id": sid}, origin="ui", include_state=False)
+        assert sid not in app._deep_verification_grants
+        assert app.is_deep_verification_authorized(sid) is False
+    finally:
+        await app.close()
         server.close()

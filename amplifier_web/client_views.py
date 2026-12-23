@@ -571,6 +571,7 @@ class ClientViews:
         for session in snapshot["sessions"]:
             session["draft"] = record.get("drafts", {}).get(session["id"], "")
             session["draftAttachments"] = copy.deepcopy(record.get("attachments", {}).get(session["id"], []))
+            session["deepVerificationAuthorized"] = self.service.is_deep_verification_authorized(session["id"])
             if record['kind'] == 'web' and session['id'] == record.get('selectedSessionId'):
                 session['linkedMediaAvailable'] = self.service.outputs.store.has_linked_media(session['id'])
                 linked = self.service.outputs.store.has_linked_chat_references(session['id'])
