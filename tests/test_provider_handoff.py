@@ -714,6 +714,137 @@ async def test_two_phase_recovery_duplicate_decision_cleanup_retry_and_timeout(h
         await restarted2.close()
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX 0600 handoff checks run on POSIX')
+async def test_live_unlink_failure_retains_cleanup_metadata_for_granted_and_failed(handoff_env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Astra 6.3 regression: failed live temp unlink keeps cleanupTempFile for restart cleanup on BOTH granted and failed."""
+    app, sid, xdg_data, _, _ = handoff_env
+    _, granted_secrets, _ = _make_target(xdg_data, 'agent-instance', 'unlink-granted')
+    _, failed_secrets, _ = _make_target(xdg_data, 'agent-instance', 'unlink-failed')
+
+    orig_unlink = os.unlink
+    orig_link = os.link
+
+    def fail_existing_temp_unlink(path, *a, **k):
+        if isinstance(path, str) and path.startswith('.handoff-'):
+            dir_fd = k.get('dir_fd')
+            try:
+                os.lstat(path, dir_fd=dir_fd)
+            except FileNotFoundError:
+                raise
+            raise OSError('simulated transient unlink error')
+        return orig_unlink(path, *a, **k)
+
+    # 1) Granted non-replace handoff whose post-link temp unlink fails
+    req_g = await app.dispatch(
+        'providerHandoff.request',
+        {'sessionId': sid, 'target': 'agent-instance:unlink-granted', 'requestId': 'req-unlink-g'},
+        origin='agent',
+        caller_session_id=sid,
+    )
+    hash_g = _card_for(app, sid, req_g['approvalId'])['requestHash']
+    tmp_g = make_temp_filename('req-unlink-g')
+    with monkeypatch.context() as mp:
+        mp.setattr('amplifier_web.provider_handoff_targets.os.unlink', fail_existing_temp_unlink)
+        res_g = await app.dispatch(
+            'approval.respond',
+            {'sessionId': sid, 'id': req_g['approvalId'], 'decision': 'allow', 'optionId': 'openai-main', 'expectedRequestHash': hash_g},
+            origin='ui',
+        )
+    assert res_g['result']['state'] == 'granted'
+    assert (granted_secrets / 'native-model-key').read_text(encoding='utf-8').strip() == CANARY_OPENAI
+    assert (granted_secrets / tmp_g).exists()
+    row_g = json.loads(app.db.execute('SELECT value FROM shell_records WHERE kind = ? AND id = ?', (HANDOFF_RECORD_KIND, 'req-unlink-g')).fetchone()[0])
+    assert row_g['cleanupTempFile'] == tmp_g
+    assert 'options' not in row_g
+
+    # 2) Failed pre-commit handoff whose cleanup unlink also fails
+    req_f = await app.dispatch(
+        'providerHandoff.request',
+        {'sessionId': sid, 'target': 'agent-instance:unlink-failed', 'requestId': 'req-unlink-f'},
+        origin='agent',
+        caller_session_id=sid,
+    )
+    hash_f = _card_for(app, sid, req_f['approvalId'])['requestHash']
+    tmp_f = make_temp_filename('req-unlink-f')
+
+    def fail_target_link(*a, **k):
+        if 'src_dir_fd' in k:
+            raise OSError('simulated link failure')
+        return orig_link(*a, **k)
+
+    with monkeypatch.context() as mp:
+        mp.setattr('amplifier_web.provider_handoff_targets.os.link', fail_target_link)
+        mp.setattr('amplifier_web.provider_handoff_targets.os.unlink', fail_existing_temp_unlink)
+        res_f = await app.dispatch(
+            'approval.respond',
+            {'sessionId': sid, 'id': req_f['approvalId'], 'decision': 'allow', 'optionId': 'openai-main', 'expectedRequestHash': hash_f},
+            origin='ui',
+        )
+    assert res_f['result']['state'] == 'failed'
+    assert not (failed_secrets / 'native-model-key').exists()
+    assert (failed_secrets / tmp_f).exists()
+    row_f = json.loads(app.db.execute('SELECT value FROM shell_records WHERE kind = ? AND id = ?', (HANDOFF_RECORD_KIND, 'req-unlink-f')).fetchone()[0])
+    assert row_f['cleanupTempFile'] == tmp_f
+    assert 'options' not in row_f
+
+    # Restart recovers BOTH temp files cleanly and clears cleanupTempFile while preserving outcomes!
+    await app.close()
+    restarted = AppService(tmp_path / 'app-data', workspace=tmp_path / 'workspace')
+    try:
+        assert not (granted_secrets / tmp_g).exists()
+        assert not (failed_secrets / tmp_f).exists()
+        assert (granted_secrets / 'native-model-key').read_text(encoding='utf-8').strip() == CANARY_OPENAI
+        for rid, expected_state in (('req-unlink-g', 'granted'), ('req-unlink-f', 'failed')):
+            row = json.loads(restarted.db.execute('SELECT value FROM shell_records WHERE kind = ? AND id = ?', (HANDOFF_RECORD_KIND, rid)).fetchone()[0])
+            assert row['state'] == expected_state
+            assert row['cleanupTempFile'] is None
+    finally:
+        await restarted.close()
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX 0600 handoff checks run on POSIX')
+async def test_canonical_provider_dropped_disables_all_three_shapes(handoff_env):
+    """Fable 5.2 R5 regression: canonical provider_dropped disables module-only, instance_id, and overrides rows."""
+    from amplifier_web.provider_handoff_targets import discover_connections, resolve_secret_for_option
+
+    _, _, _, amp_home, _ = handoff_env
+    settings_yaml = """config:
+  providers:
+    - module: provider-openai
+      config:
+        api_key: "${OPENAI_API_KEY}"
+    - module: provider-anthropic
+      instance_id: claude-work
+      config:
+        api_key: "${ANTHROPIC_API_KEY}"
+    - id: gem
+      module: provider-gemini
+      config:
+        api_key: "${GEMINI_API_KEY}"
+configurator:
+  disabled:
+    providers:
+      - openai
+      - claude-work
+overrides:
+  gem:
+    enabled: false
+"""
+    _write_user_settings(
+        amp_home,
+        settings_yaml,
+        f'OPENAI_API_KEY="{CANARY_OPENAI}"\nANTHROPIC_API_KEY="{CANARY_AMBIENT}"\nGEMINI_API_KEY="{CANARY_GEMINI_KEYFILE}"\n',
+    )
+
+    eligible, ineligible = discover_connections(target_display_name='Vigil (clu)', include_ambient=True)
+    assert eligible == []
+    assert {row['optionId'] for row in ineligible} == {'openai', 'claude-work', 'gem'}
+    for oid in ('openai', 'claude-work', 'gem'):
+        with pytest.raises(AppError) as err:
+            resolve_secret_for_option(oid, include_ambient=True)
+        assert err.value.code == 'credential_ineligible'
+
+
 async def test_windows_handoff_returns_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Runs on BOTH native Windows and Linux (via platform flag) to verify truthful unavailable."""
     if os.name != 'nt':

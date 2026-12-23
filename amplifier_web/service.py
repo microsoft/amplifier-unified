@@ -6695,8 +6695,11 @@ class AppService:
                 else:
                     self.ink_overlay.notify_approval(session["id"])
             elif kind == "approval.resolved":
+                resolved_id = payload.get("id")
+                if isinstance(resolved_id, str) and resolved_id.startswith("provider-handoff:"):
+                    return
                 for approval in session["approvals"]:
-                    if approval["id"] == payload.get("id"):
+                    if approval["id"] == resolved_id:
                         approval["status"] = payload.get("decision", "expired")
                 self.ink_overlay.notify_approval(session["id"])
             else:

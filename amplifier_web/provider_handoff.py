@@ -47,7 +47,8 @@ TRUST_BOUNDARY_DISCLOSURE = (
     'This one-time handoff writes only the selected static API key and grants the target '
     'no access to Amplifier\'s other keys, chats, or settings via this interface. '
     'Filesystem permissions alone do not isolate mutually untrusted processes sharing '
-    'the same OS user account.'
+    'the same OS user account (or an agent holding host shell access). '
+    'Stronger isolation requires a separate execution or credential boundary.'
 )
 REVOCATION_DISCLOSURE = (
     'The target receives an independent one-time copy with zero runtime coupling to Amplifier. '
@@ -364,6 +365,7 @@ class ProviderHandoffs:
         self._cancel_timer(record['requestId'])
         record['state'] = 'failed'
         record['reason'] = 'expired'
+        record.pop('options', None)
         record['updatedAt'] = self._now()
         self._store_record(record)
         self._update_session_card(record, status='expired', outcome='failed', reason='expired')
@@ -795,6 +797,7 @@ class ProviderHandoffs:
                 record['state'] = 'declined'
                 record['reason'] = 'owner_declined'
                 record['decisionCommandId'] = command_id
+                record.pop('options', None)
                 record['updatedAt'] = self._now()
                 self._store_record(record)
                 self._update_session_card(record, status='deny', outcome='declined', reason='owner_declined')
@@ -836,30 +839,38 @@ class ProviderHandoffs:
         # --- Phase 2: execute target I/O outside service.lock without blocking the event loop ---
         delivery_outcome = 'unknown'
         delivery_reason: str | None = 'delivery_interrupted'
+        temp_cleaned = temp_name is None
         try:
-            await asyncio.to_thread(
-                deliver_secret,
-                live_target,
-                resolved.secret_value,
-                temp_name=temp_name,
-                allow_replace=allow_replace,
+            temp_cleaned = bool(
+                await asyncio.to_thread(
+                    deliver_secret,
+                    live_target,
+                    resolved.secret_value,
+                    temp_name=temp_name,
+                    allow_replace=allow_replace,
+                )
             )
             delivery_outcome = 'granted'
             delivery_reason = None
         except HandoffUncertainError as exc:
             delivery_outcome = 'unknown'
             delivery_reason = exc.reason
+            temp_cleaned = temp_name is None
         except AppError as exc:
             delivery_outcome = 'failed'
             delivery_reason = exc.code or 'delivery_failed'
+            temp_cleaned = bool(getattr(exc, 'temp_cleaned', temp_name is None))
         finally:
             # --- Phase 3: record terminal outcome under service.lock ---
             async with self.service.lock:
                 self._in_flight.discard(request_id)
                 record['state'] = delivery_outcome
                 record['reason'] = delivery_reason
-                if delivery_outcome in {'granted', 'failed'}:
+                # Preserve cleanupTempFile until removal or confirmed absence is verified!
+                if temp_cleaned:
                     record['cleanupTempFile'] = None
+                # Drop server-side credential digests once terminal so hashes do not linger.
+                record.pop('options', None)
                 record['updatedAt'] = self._now()
                 receipt = self._commit_terminal_or_unknown(session, record)
 

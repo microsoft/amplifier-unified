@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import AppError
-from .host.config import _read_keys as _read_keys_file, disabled_providers
+from .host.config import _read_keys as _read_keys_file, provider_dropped
 from .session_files import amplifier_home
 from .setup import _SERVICE_NAMES
 from .shared_settings import read_yaml
@@ -376,25 +376,29 @@ def _credential_digest(
     return hashlib.sha256(material).hexdigest()
 
 
-def _user_home_config() -> tuple[list[dict[str, Any]], set[str], dict[str, str]]:
+def _user_home_config() -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, str]]:
     """Read provider connections & keys.env EXCLUSIVELY from Amplifier's user-home directory.
 
     Workspace `.amplifier/settings.yaml` and `settings.local.yaml` are deliberately excluded
     so an untrusted repository or agent cannot inject provider rows, labels, or env bindings.
     """
     home = amplifier_home()
-    data = read_yaml(home / 'settings.yaml')
-    config = data.get('config') if isinstance(data, dict) else None
+    raw_data = read_yaml(home / 'settings.yaml')
+    settings = raw_data if isinstance(raw_data, dict) else {}
+    config = settings.get('config')
     providers = config.get('providers') if isinstance(config, dict) else None
     rows = [row for row in providers if isinstance(row, dict)] if isinstance(providers, list) else []
-    disabled = set(disabled_providers(data if isinstance(data, dict) else {}))
     keys_env = _read_keys_file(home / 'keys.env')
-    return rows, disabled, keys_env
+    return rows, settings, keys_env
 
 
 def _iter_provider_rows(rows: list[dict[str, Any]]) -> list[tuple[str, str, str, dict[str, Any], dict[str, Any]]]:
-    """Return uniquely-identified (option_id, module, label, config, raw_row) tuples."""
-    raw_ids = [str(row.get('id') or f'{str(row.get("module") or "").strip()}-{idx}').strip() for idx, row in enumerate(rows)]
+    """Return uniquely-identified (option_id, module, label, config, raw_row) tuples using canonical identity."""
+    raw_ids: list[str] = []
+    for idx, row in enumerate(rows):
+        module = str(row.get('module') or '').strip()
+        canonical = str(row.get('id') or row.get('instance_id') or module.removeprefix('provider-') or f'provider-{idx}').strip()
+        raw_ids.append(canonical)
     counts: dict[str, int] = {}
     for rid in raw_ids:
         counts[rid] = counts.get(rid, 0) + 1
@@ -473,7 +477,7 @@ def discover_connections(
     include_ambient: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Discover non-sensitive eligible & ineligible user-home connections for owner consent."""
-    rows, disabled_ids, keys_env = _user_home_config()
+    rows, user_settings, keys_env = _user_home_config()
     family_filter = provider_family.strip().lower() if isinstance(provider_family, str) and provider_family.strip() else None
 
     eligible: list[dict[str, Any]] = []
@@ -482,8 +486,7 @@ def discover_connections(
     for option_id, module, label, config, row in _iter_provider_rows(rows):
         if not module:
             continue
-        raw_id = str(row.get('id') or '').strip()
-        if row.get('enabled') is False or option_id in disabled_ids or raw_id in disabled_ids or module in disabled_ids:
+        if row.get('enabled') is False or provider_dropped(row, user_settings):
             ineligible.append({
                 'optionId': option_id,
                 'providerLabel': label,
@@ -550,12 +553,11 @@ def resolve_secret_for_option(
     include_ambient: bool = False,
 ) -> ResolvedCredential:
     """Re-validate and resolve the exact static API key immediately before delivery."""
-    rows, disabled_ids, keys_env = _user_home_config()
+    rows, user_settings, keys_env = _user_home_config()
     for cur_id, module, label, config, row in _iter_provider_rows(rows):
         if cur_id != option_id:
             continue
-        raw_id = str(row.get('id') or '').strip()
-        if row.get('enabled') is False or cur_id in disabled_ids or raw_id in disabled_ids or module in disabled_ids:
+        if row.get('enabled') is False or provider_dropped(row, user_settings):
             raise AppError('Selected provider connection is disabled.', 409, code='credential_ineligible')
         if module in EXPLICIT_INELIGIBLE_MODULES:
             raise AppError(
@@ -605,7 +607,14 @@ def make_temp_filename(request_id: str) -> str:
 def _open_verified_secrets_dir_fd(secrets_dir: Path, *, strict_private_from: Path) -> int:
     _verify_ancestors(secrets_dir, strict_private_from=strict_private_from)
     dir_flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
-    dir_fd = os.open(str(secrets_dir), dir_flags)
+    try:
+        dir_fd = os.open(str(secrets_dir), dir_flags)
+    except OSError as exc:
+        raise AppError(
+            'Unable to open target secrets directory for verification.',
+            500,
+            code='handoff_delivery_failed',
+        ) from exc
     try:
         st = os.fstat(dir_fd)
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or (stat.S_IMODE(st.st_mode) & 0o077):
@@ -620,11 +629,12 @@ def _open_verified_secrets_dir_fd(secrets_dir: Path, *, strict_private_from: Pat
         raise
 
 
-def _deliver_private_file(target: TargetSpec, secret_value: str, *, temp_name: str, allow_replace: bool) -> None:
+def _deliver_private_file(target: TargetSpec, secret_value: str, *, temp_name: str, allow_replace: bool) -> bool:
     """Atomically write secret_value as 0600 inside target.secrets_dir using dir_fd + O_NOFOLLOW.
 
     When allow_replace is False, uses atomic os.link + os.unlink so a file created concurrently
     between consent and delivery is never silently overwritten.
+    Returns True iff no temporary file remains (renamed away or confirmed unlinked/absent).
     """
     if not _TEMP_NAME_RE.match(temp_name):
         raise AppError('Invalid handoff temporary filename.', 400, code='handoff_delivery_failed')
@@ -632,6 +642,7 @@ def _deliver_private_file(target: TargetSpec, secret_value: str, *, temp_name: s
     dir_fd = _open_verified_secrets_dir_fd(target.secrets_dir, strict_private_from=target.home_dir)
     created_temp = False
     committed = False
+    temp_cleaned = True
     try:
         try:
             dest_st = os.lstat(target.secret_name, dir_fd=dir_fd)
@@ -665,6 +676,7 @@ def _deliver_private_file(target: TargetSpec, secret_value: str, *, temp_name: s
         file_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
         file_fd = os.open(temp_name, file_flags, 0o600, dir_fd=dir_fd)
         created_temp = True
+        temp_cleaned = False
         try:
             os.fchmod(file_fd, 0o600)
             payload = (secret_value.rstrip('\r\n') + '\n').encode('utf-8')
@@ -679,6 +691,7 @@ def _deliver_private_file(target: TargetSpec, secret_value: str, *, temp_name: s
         if allow_replace:
             os.replace(temp_name, target.secret_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
             committed = True
+            temp_cleaned = True
         else:
             try:
                 os.link(temp_name, target.secret_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
@@ -691,26 +704,44 @@ def _deliver_private_file(target: TargetSpec, secret_value: str, *, temp_name: s
                 ) from exc
             try:
                 os.unlink(temp_name, dir_fd=dir_fd)
+                temp_cleaned = True
+            except FileNotFoundError:
+                temp_cleaned = True
             except OSError:
-                pass
+                temp_cleaned = False
         try:
             os.fsync(dir_fd)
         except OSError:
             pass
-    except AppError:
-        raise
-    except OSError as exc:
-        raise AppError(
-            'Credential handoff could not write the target secret file.',
-            500,
-            code='handoff_delivery_failed',
-        ) from exc
-    finally:
+        return temp_cleaned
+    except AppError as exc:
         if created_temp and not committed:
             try:
                 os.unlink(temp_name, dir_fd=dir_fd)
+                temp_cleaned = True
+            except FileNotFoundError:
+                temp_cleaned = True
             except OSError:
-                pass
+                temp_cleaned = False
+        exc.temp_cleaned = temp_cleaned  # type: ignore[attr-defined]
+        raise
+    except OSError as exc:
+        if created_temp and not committed:
+            try:
+                os.unlink(temp_name, dir_fd=dir_fd)
+                temp_cleaned = True
+            except FileNotFoundError:
+                temp_cleaned = True
+            except OSError:
+                temp_cleaned = False
+        err = AppError(
+            'Credential handoff could not write the target secret file.',
+            500,
+            code='handoff_delivery_failed',
+        )
+        err.temp_cleaned = temp_cleaned  # type: ignore[attr-defined]
+        raise err from exc
+    finally:
         os.close(dir_fd)
 
 
@@ -801,8 +832,11 @@ def deliver_secret(
     *,
     temp_name: str | None = None,
     allow_replace: bool = False,
-) -> None:
-    """Deliver secret_value through the registered target-owned seam."""
+) -> bool:
+    """Deliver secret_value through the registered target-owned seam.
+
+    Returns True iff no temporary file remains on disk (or no temp file was used).
+    """
     if is_windows_platform():
         raise AppError(
             'Local provider key handoff is unavailable on Windows.',
@@ -811,7 +845,7 @@ def deliver_secret(
         )
     if target.delivery_mode == 'stdin-command':
         _deliver_vigil_stdin(target, secret_value)
-    else:
-        if not temp_name:
-            raise AppError('Missing temporary filename for private-file delivery.', 500, code='handoff_delivery_failed')
-        _deliver_private_file(target, secret_value, temp_name=temp_name, allow_replace=allow_replace)
+        return True
+    if not temp_name:
+        raise AppError('Missing temporary filename for private-file delivery.', 500, code='handoff_delivery_failed')
+    return _deliver_private_file(target, secret_value, temp_name=temp_name, allow_replace=allow_replace)
