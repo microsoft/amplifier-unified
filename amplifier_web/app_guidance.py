@@ -352,9 +352,22 @@ async def install_app_access(coordinator, bridge, *, execution_role):
             from .host.media import replace_adapter
             replace_adapter(coordinator, 'tools', name, tool, wrapped(name, tool))
     coordinator.register_capability('web.work_guard_tools', guard_tools)
+    from contextlib import contextmanager
+    from contextvars import ContextVar
+    restore_bypass = ContextVar('web_work_guard_restore_bypass', default=False)
+
+    @contextmanager
+    def restore_bypass_scope():
+        token = restore_bypass.set(True)
+        try:
+            yield
+        finally:
+            restore_bypass.reset(token)
+
+    coordinator.register_capability('web.work_guard_restore_scope', restore_bypass_scope)
     original_mount = coordinator.mount
     async def guarded_mount(mount_point, module, name=None):
-        if mount_point == 'tools':
+        if mount_point == 'tools' and not restore_bypass.get():
             module = guard_tools((name or getattr(module, 'name', None), module))
         return await original_mount(mount_point, module, name=name)
     coordinator.mount = guarded_mount
@@ -483,7 +496,8 @@ async def install_app_access(coordinator, bridge, *, execution_role):
                     result = delivery.remember_pair(result, input)
                 if input['operation'] == 'dispatch' and input.get('args', {}).get('action', '').startswith(('computers.', 'smartTools.')):
                     from .computer_result import tool_result
-                    return tool_result(result, unavailable_reason=coordinator.get_capability("web.media.unavailable_reason"))
+                    from .host.media import media_unavailable_reason
+                    return tool_result(result, unavailable_reason=media_unavailable_reason(coordinator))
                 return ToolResult(success=True, output=result)
             except Exception as exc:
                 message = str(exc)
@@ -542,7 +556,8 @@ async def install_app_access(coordinator, bridge, *, execution_role):
             try:
                 result = await bridge('dispatch', _computer_dispatch_payload(input))
                 from .computer_result import tool_result
-                return tool_result(result, unavailable_reason=coordinator.get_capability("web.media.unavailable_reason"))
+                from .host.media import media_unavailable_reason
+                return tool_result(result, unavailable_reason=media_unavailable_reason(coordinator))
             except Exception as exc:
                 message = str(exc)
                 if isinstance(exc, (TimeoutError, ConnectionError)):

@@ -101,7 +101,8 @@ def test_large_typed_image_does_not_hit_text_json_limit():
 
 
 @pytest.mark.parametrize("reason", [None, "media-store-refused", "media-import-unavailable",
-                                   "unavailable-provider", "unobserved-tool-registration"])
+                                   "unavailable-provider", "unobserved-tool-registration",
+                                   "media-seal-refused", "media-graph-invalidated"])
 def test_capture_receipt_is_not_model_delivery_confirmation(reason):
     from tests.test_computer_visual import PNG
     captured = {'isError': False, 'content': [{'type': 'image', 'mimeType': 'image/png', 'data': PNG}]}

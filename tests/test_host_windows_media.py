@@ -296,3 +296,81 @@ async def test_host_computer_tools_forward_media_unavailability(tool_name):
         assert result.content[-1].type == "image"
     finally:
         await session.cleanup()
+
+
+async def test_bind_media_logs_path_free_warning_on_store_refusal(tmp_path, monkeypatch, caplog):
+    import logging
+
+    session = fresh_session("log-redaction")
+    store = SessionStore(tmp_path / "sessions")
+    sentinel = r"C:\Users\secret-user\AppData\Local\Amplifier\private-dir"
+
+    def refuse(*args, **kwargs):
+        err = PermissionError(f"access denied: {sentinel}")
+        err.winerror = 5
+        raise err
+
+    monkeypatch.setattr(store, "media", refuse)
+    with caplog.at_level(logging.WARNING, logger="amplifier_web.host.media"):
+        media.bind_media(session, store)
+    assert media.media_unavailable_reason(session.coordinator) == "media-store-refused"
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("media-store-refused" in msg and "PermissionError" in msg and "winerror=5" in msg for msg in messages)
+    assert all(sentinel not in msg and "secret-user" not in msg for msg in messages)
+    await session.coordinator.cleanup()
+
+
+async def test_media_unavailable_reason_derived_across_lifecycle(tmp_path):
+    from amplifier_web.app_guidance import install_app_access
+
+    session = fresh_session("derived-reason")
+    store = SessionStore(tmp_path / "sessions")
+    media.bind_media(session, store)
+    coordinator = session.coordinator
+    await session.initialize()
+
+    async def checkpoint():
+        return []
+
+    async def bridge(operation, args):
+        return {"result": {"image": {"type": "image", "mimeType": "image/png", "data": "eA=="}}}
+
+    try:
+        coordinator.register_capability("session.durable_checkpoint", checkpoint)
+        await install_app_access(coordinator, bridge, execution_role="root")
+        await media.flush_adapters(coordinator)
+        # Pre-seal open construction is not an error.
+        assert media.media_unavailable_reason(coordinator) is None
+        await coordinator.get("orchestrator")._media_consumer.refresh()
+        assert media.seal_hook_graph(coordinator) is True
+        assert media.media_unavailable_reason(coordinator) is None
+        # Mutating a mounted tool outside a configuration phase invalidates the sealed receipt.
+        coordinator.get("tools")["rogue"] = SimpleNamespace(name="rogue")
+        assert media.media_unavailable_reason(coordinator) == "media-graph-invalidated"
+        result = await coordinator.get("tools")["computers"].execute({"operation": "preview"})
+        receipt = result.output["result"]["image"]
+        assert receipt["modelDelivery"] == "unavailable"
+        assert receipt["unavailableReason"] == "media-graph-invalidated"
+    finally:
+        await session.cleanup()
+
+
+def test_apply_pending_adapters_direct_checks_slot_identity():
+    raw_a, wrapped_a = SimpleNamespace(name="a"), SimpleNamespace(name="a-wrapped")
+    raw_b, other_b, wrapped_b = SimpleNamespace(name="b"), SimpleNamespace(name="b-other"), SimpleNamespace(name="b-wrapped")
+    raw_c, wrapped_c = SimpleNamespace(name="c"), SimpleNamespace(name="c-wrapped")
+    tools = {"a": raw_a, "b": other_b}  # c is absent (e.g. disabled after queueing)
+    pending = [
+        ("tools", "a", raw_a, wrapped_a),
+        ("tools", "b", raw_b, wrapped_b),
+        ("tools", "c", raw_c, wrapped_c),
+    ]
+    coordinator = SimpleNamespace(
+        get=lambda kind: tools if kind == "tools" else {},
+        get_capability=lambda name: pending if name == "web.media.adapters" else None,
+    )
+    media.apply_pending_adapters_direct(coordinator)
+    assert tools["a"] is wrapped_a
+    assert tools["b"] is other_b
+    assert "c" not in tools
+    assert pending == []

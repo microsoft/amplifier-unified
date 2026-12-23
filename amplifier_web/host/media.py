@@ -11,13 +11,30 @@ import copy
 import hashlib
 import inspect
 import json
+import logging
 import os
 from contextlib import contextmanager
 from contextvars import ContextVar
 
+LOG = logging.getLogger(__name__)
 NAMESPACE = "experimental.media.v1"
+_ALLOWED_REFUSAL_CODES = frozenset({"refused", "source_policy"})
 _ISSUED = ContextVar("unified_request_only_images", default=None)
 _TOOL = object()
+
+
+def _safe_error_detail(exc):
+    parts = [type(exc).__name__]
+    winerror = getattr(exc, "winerror", None)
+    if type(winerror) is int:
+        parts.append(f"winerror={winerror}")
+    errno = getattr(exc, "errno", None)
+    if type(errno) is int:
+        parts.append(f"errno={errno}")
+    code = getattr(exc, "code", None)
+    if isinstance(code, str) and code in _ALLOWED_REFUSAL_CODES:
+        parts.append(f"code={code}")
+    return " ".join(parts)
 
 
 def _digest(value):
@@ -99,6 +116,68 @@ async def flush_adapters(coordinator):
         pending.pop(0)
 
 
+def apply_pending_adapters_direct(coordinator):
+    """Apply pending adapter rows only when the slot still holds ``previous``."""
+    pending = coordinator.get_capability("web.media.adapters") or []
+    for kind, name, previous, wrapped in pending:
+        slots = coordinator.get(kind)
+        if isinstance(slots, dict) and slots.get(name) is previous:
+            slots[name] = wrapped
+    pending.clear()
+
+
+def downgrade_media(coordinator, reason):
+    """Pre-seal downgrade to text-only operation, preserving specific prior reasons."""
+    apply_pending_adapters_direct(coordinator)
+    state = coordinator.get_capability("web.media.construction")
+    if state is not None:
+        state.capability.enabled = False
+    coordinator.register_capability("web.media.registration", None)
+    coordinator.register_capability("web.media.construction", None)
+    if not coordinator.get_capability("web.media.unavailable_reason"):
+        coordinator.register_capability("web.media.unavailable_reason", reason)
+    LOG.warning("Session media unavailable: %s", reason)
+
+
+def ensure_pre_seal_media(coordinator):
+    """Downgrade an unenterable pre-seal media graph before execution registration."""
+    state = coordinator.get_capability("web.media.construction")
+    if state is None or state.bridge.graph_receipt is not None:
+        return None
+    if state.graph.participants_evidence().get("state") != "open":
+        downgrade_media(coordinator, "media-seal-refused")
+        return "media-seal-refused"
+    try:
+        with state.configure():
+            pass
+    except ValueError:
+        downgrade_media(coordinator, "media-seal-refused")
+        return "media-seal-refused"
+    return None
+
+
+def media_unavailable_reason(coordinator):
+    """Derive the current closed-vocabulary media unavailability reason on read."""
+    if coordinator is None:
+        return None
+    explicit = coordinator.get_capability("web.media.unavailable_reason")
+    if explicit:
+        return explicit
+    state = coordinator.get_capability("web.media.construction")
+    if state is None:
+        return None
+    receipt = state.bridge.graph_receipt
+    if receipt is not None:
+        if not state.bridge.validate_receipt(receipt):
+            return "media-graph-invalidated"
+        if state.capability.enabled is not True:
+            return "media-seal-refused"
+        return None
+    if state.graph.participants_evidence().get("state") != "open":
+        return "media-seal-refused"
+    return None
+
+
 @contextmanager
 def hook_configuration(coordinator):
     state = coordinator.get_capability("web.media.construction")
@@ -114,9 +193,17 @@ def seal_hook_graph(coordinator):
     if state is None:
         return False
     try:
-        return state.seal()
+        sealed = state.seal()
     except ValueError:
+        status = state.bridge.receipt_status(state.bridge.graph_receipt)
+        detail = status.get("reason") if isinstance(status, dict) else None
+        LOG.warning("Session media seal refused: %s", detail or "seal-refused")
         return False
+    if not sealed:
+        status = state.bridge.receipt_status(state.bridge.graph_receipt)
+        detail = status.get("reason") if isinstance(status, dict) else None
+        LOG.warning("Session media seal incomplete: %s", detail or "seal-incomplete")
+    return sealed
 
 
 def finish_initial_media_mounts(coordinator):
@@ -144,6 +231,7 @@ def finish_initial_media_mounts(coordinator):
     coordinator.register_capability("web.media.registration", None)
     coordinator.register_capability("web.media.construction", None)
     coordinator.register_capability("web.media.unavailable_reason", reason)
+    LOG.warning("Session media unavailable: %s", reason)
     return reason
 
 
@@ -391,8 +479,9 @@ def bind_media(session, store):
             participating_module_ids,
         )
         from amplifier_foundation.session.media_host import SessionMediaBinding
-    except ImportError:
+    except ImportError as exc:
         coordinator.register_capability("web.media.unavailable_reason", "media-import-unavailable")
+        LOG.warning("Session media unavailable (media-import-unavailable): %s", _safe_error_detail(exc))
         return
     policy = SourcePolicy(coordinator)
     media = None
@@ -403,15 +492,17 @@ def bind_media(session, store):
         registry = RequestOnlyRegistry(store.directory(session.session_id) / "media-upload-issuance.json")
         media = store.media(session.session_id, policy_verifier=policy.validate,
                             request_only_verifier=registry.validate)
-    except ImportError:
+    except ImportError as exc:
         if media is not None:
             media.close()
         coordinator.register_capability("web.media.unavailable_reason", "media-import-unavailable")
+        LOG.warning("Session media unavailable (media-import-unavailable): %s", _safe_error_detail(exc))
         return
-    except (MediaRefusal, OSError, ValueError):
+    except (MediaRefusal, OSError, ValueError) as exc:
         if media is not None:
             media.close()
         coordinator.register_capability("web.media.unavailable_reason", "media-store-refused")
+        LOG.warning("Session media unavailable (media-store-refused): %s", _safe_error_detail(exc))
         return
     policy.store = media
     try:
