@@ -699,6 +699,10 @@ class ClientViews:
             # The artifact store already owns large bodies. A presentation
             # record keeps only the currently selected artifact and controls.
             canvas = value.get("canvas", {})
+            if isinstance(canvas, dict) and canvas.get("kind") == "setup-proxy":
+                # Transient local setup proxy views must never persist across host restarts (LH4).
+                value["canvas"] = {}
+                canvas = value["canvas"]
             artifact = next((a for a in self.service._state.get("canvasArtifacts", []) if a["id"] == canvas.get("id")), None)
             if artifact and artifact.get("body"):
                 from .canvas_versions import view_definition

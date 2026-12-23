@@ -15,6 +15,7 @@ Implements LH1, LH2, and LH4 of ``contracts/local-app-setup-handoff.v1.md``:
 from __future__ import annotations
 
 import asyncio
+import email.utils
 import hashlib
 import http.cookies
 import json
@@ -25,6 +26,7 @@ import socket
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -43,6 +45,22 @@ VALID_HTTP_METHODS = frozenset(ALLOWED_METHODS_DEFAULT)
 TERMINAL_STATES = frozenset({'ended', 'declined', 'expired', 'unavailable', 'unknown'})
 
 _STRICT_PATH_RE = re.compile(r'^/[A-Za-z0-9._~/%@:+=-]*$')
+_STRICT_REQUEST_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+
+# Cross-platform registry of Amplifier's own listening ports (Linux, macOS, Windows).
+_REGISTERED_AMPLIFIER_PORTS: set[int] = set()
+
+
+def register_amplifier_port(port: int | None) -> None:
+    """Register a listening port owned by Amplifier so setupProxy refuses self-SSRF on all OSes."""
+    if isinstance(port, int) and 1 <= port <= 65535:
+        _REGISTERED_AMPLIFIER_PORTS.add(port)
+
+
+def unregister_amplifier_port(port: int | None) -> None:
+    """Remove an Amplifier-owned listening port from the self-SSRF exclusion registry."""
+    if isinstance(port, int):
+        _REGISTERED_AMPLIFIER_PORTS.discard(port)
 
 
 def definitions(schema_fn: Any, string_fn: Any) -> dict[str, tuple[str, dict[str, Any]]]:
@@ -362,6 +380,7 @@ class LiveProxySession:
     expires_at: float
     cookies: dict[tuple[str, str], EphemeralCookie] = field(default_factory=dict)
     in_flight: set[asyncio.Task[Any]] = field(default_factory=set)
+    last_pid_check_at: float = 0.0
 
     def store_set_cookie(self, header_value: str, request_path: str, now: float) -> None:
         jar = http.cookies.SimpleCookie()
@@ -374,6 +393,7 @@ class LiveProxySession:
             if not cookie_path.startswith('/'):
                 cookie_path = '/'
             max_age_raw = morsel['max-age']
+            expires_raw = morsel['expires']
             expires_at: float | None = None
             if max_age_raw:
                 try:
@@ -383,6 +403,19 @@ class LiveProxySession:
                         continue
                     expires_at = now + max_age
                 except ValueError:
+                    pass
+            elif expires_raw:
+                try:
+                    parsed_dt = email.utils.parsedate_to_datetime(expires_raw)
+                    if parsed_dt is not None:
+                        if parsed_dt.tzinfo is None:
+                            parsed_dt = parsed_dt.replace(tzinfo=timezone.utc)
+                        exp_ts = parsed_dt.timestamp()
+                        if exp_ts <= now:
+                            self.cookies.pop((name, cookie_path), None)
+                            continue
+                        expires_at = exp_ts
+                except (TypeError, ValueError, OverflowError):
                     pass
             self.cookies[(name, cookie_path)] = EphemeralCookie(
                 name=name,
@@ -486,10 +519,22 @@ class SetupProxyManager:
                 self._update_session_card(record, status=_settled_card_status(new_state), outcome=new_state, reason='host_restarted')
             else:
                 self._records[rid] = record
-        # Ensure no stale transient setup-proxy canvas survives restart!
+        # Ensure no stale transient setup-proxy canvas survives restart on global OR restored client views!
         canvas = self.service.state.get('canvas')
         if isinstance(canvas, dict) and canvas.get('kind') == 'setup-proxy':
             self.service.state['canvas'] = {'open': False}
+        clients = getattr(self.service, 'clients', None)
+        records = getattr(clients, 'records', None)
+        if isinstance(records, dict):
+            dirty = getattr(clients, 'dirty', None)
+            for cid, rec in list(records.items()):
+                if not isinstance(rec, dict):
+                    continue
+                rec_canvas = rec.get('canvas')
+                if isinstance(rec_canvas, dict) and rec_canvas.get('kind') == 'setup-proxy':
+                    rec['canvas'] = {'open': False}
+                    if isinstance(dirty, set):
+                        dirty.add(cid)
 
     def _update_session_card(
         self,
@@ -565,13 +610,18 @@ class SetupProxyManager:
                             dirty.add(cid)
 
     def _amplifier_own_ports(self) -> set[int]:
-        ports = current_process_listening_ports()
+        ports = current_process_listening_ports() | set(_REGISTERED_AMPLIFIER_PORTS)
         svc_port = getattr(self.service, 'port', None)
         if isinstance(svc_port, int) and svc_port > 0:
             ports.add(svc_port)
         cfg = getattr(self.service, 'server_config', None)
         if isinstance(cfg, dict) and isinstance(cfg.get('port'), int) and cfg['port'] > 0:
             ports.add(cfg['port'])
+        for attr in ('external_canvas', 'mcp_sandbox'):
+            sub = getattr(self.service, attr, None)
+            sub_port = getattr(sub, 'port', None)
+            if isinstance(sub_port, int) and sub_port > 0:
+                ports.add(sub_port)
         return ports
 
     def _cancel_timer(self, request_id: str) -> None:
@@ -672,13 +722,23 @@ class SetupProxyManager:
         return sid
 
     def _originating_locality_and_canvas(self, session_id: str) -> tuple[str | None, bool]:
-        """Inspect originating client locality and Canvas support (HP5/LH1)."""
-        origin_info = self.service.state.get('inputOrigin')
-        locality = origin_info.get('locality') if isinstance(origin_info, dict) else None
-        # Check if any client is explicitly declared non-canvas; default to canvas-capable
-        # when web client or headless test harness is attached unless explicitly marked non-canvas.
+        """Inspect originating client locality and Canvas support (LH1)."""
         clients = getattr(self.service, 'clients', None)
         records = getattr(clients, 'records', None) if clients is not None else None
+        locality: str | None = None
+        if clients is not None and callable(getattr(clients, 'transport_metadata', None)):
+            candidate_cid = clients.current.get() if hasattr(clients, 'current') else None
+            if not candidate_cid and isinstance(records, dict):
+                candidate_cid = next(
+                    (cid for cid, rec in records.items() if isinstance(rec, dict) and rec.get('selectedSessionId') == session_id),
+                    None,
+                )
+            if candidate_cid:
+                meta = clients.transport_metadata(candidate_cid)
+                if isinstance(meta, dict) and isinstance(meta.get('locality'), str):
+                    locality = meta['locality']
+        if getattr(self.service, 'headless', False) or getattr(self.service, '_headless', False):
+            return locality, False
         if isinstance(records, dict) and records:
             current_cid = clients.current.get() if hasattr(clients, 'current') else None
             if current_cid and current_cid in records:
@@ -750,8 +810,11 @@ class SetupProxyManager:
 
         raw_rid = args.get('requestId')
         request_id = (raw_rid.strip() if isinstance(raw_rid, str) and raw_rid.strip() else uuid.uuid4().hex)
-        if len(request_id) > 64 or ':' in request_id or '\x00' in request_id:
-            raise AppError('Invalid setup proxy requestId (must be <= 64 chars without colons).', 400)
+        if not _STRICT_REQUEST_ID_RE.fullmatch(request_id):
+            raise AppError(
+                'Invalid setup proxy requestId (must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$).',
+                400,
+            )
 
         # Refuse Amplifier's own listening ports (prevent loopback self-SSRF, LH2).
         if port in self._amplifier_own_ports():
@@ -844,7 +907,7 @@ class SetupProxyManager:
                 'kind': 'setup-proxy',
                 'requiresHuman': True,
                 'tool': 'setupProxy',
-                'title': f'Open local setup: {label}',
+                'title': 'Open local setup page',
                 'prompt': (
                     f'Open local setup page at {scheme}://{authority}{redacted_path} inside an isolated Canvas frame. '
                     f'Label and purpose are provided by the assistant.'
@@ -935,15 +998,36 @@ class SetupProxyManager:
         """Called synchronously under service.lock when owner explicitly closes a setup-proxy Canvas view."""
         if not isinstance(canvas, dict) or canvas.get('kind') != 'setup-proxy':
             return False
-        cid = canvas.get('id')
-        if not isinstance(cid, str) or not cid.startswith(APPROVAL_PREFIX):
+        rid: str | None = None
+        sp = canvas.get('setupProxy')
+        if isinstance(sp, dict) and isinstance(sp.get('requestId'), str) and sp['requestId']:
+            rid = sp['requestId']
+        else:
+            cid = canvas.get('id')
+            if isinstance(cid, str):
+                for prefix in (CANVAS_ID_PREFIX, APPROVAL_PREFIX):
+                    if cid.startswith(prefix):
+                        rid = cid[len(prefix):]
+                        break
+        if not rid:
             return False
-        rid = cid[len(APPROVAL_PREFIX):]
         record = self._records.get(rid)
         if record is not None and record['state'] == 'active':
             self._terminate_locked(record, new_state='ended', reason='owner_closed_canvas')
             return True
         return False
+
+    def end_for_session(self, session_id: str) -> int:
+        """Terminate any pending or active setup proxy sessions belonging to a deleted chat (under service.lock)."""
+        ended = 0
+        for record in list(self._records.values()):
+            if record.get('sessionId') != session_id:
+                continue
+            if record.get('state') in {'pending_approval', 'active'}:
+                new_state = 'ended' if record['state'] == 'active' else 'declined'
+                self._terminate_locked(record, new_state=new_state, reason='session_deleted')
+                ended += 1
+        return ended
 
     async def decide(
         self,
@@ -1048,6 +1132,18 @@ class SetupProxyManager:
                     **({'state': self.service.browser_state()} if include_state else {}),
                 }
 
+            # LH1 changed-target fence: if the consent card observed a listening PID,
+            # fail closed when a different process has taken over the port before approval.
+            card_pid = meta.get('listenerPid')
+            if card_pid is not None and live_pid != card_pid:
+                self._terminate_locked(record, new_state='unavailable', reason='listener_identity_changed')
+                self.service._publish_changes(sessions={sid})
+                return {
+                    'accepted': True,
+                    'result': _receipt(record),
+                    **({'state': self.service.browser_state()} if include_state else {}),
+                }
+
             now = self._now()
             expires_at = now + DEFAULT_TTL_SECONDS
             token = secrets.token_urlsafe(24)  # 192 bits >= 128-bit requirement (LH3)
@@ -1062,10 +1158,11 @@ class SetupProxyManager:
                 initial_path_redacted=meta['initialPath'],
                 allowed_routes=tuple(meta['allowedRoutes']),
                 allowed_methods=tuple(meta['allowedMethods']),
-                listener_pid=live_pid if live_pid is not None else meta.get('listenerPid'),
+                listener_pid=live_pid if live_pid is not None else card_pid,
                 listener_process=live_proc or meta.get('listenerProcess'),
                 created_at=now,
                 expires_at=expires_at,
+                last_pid_check_at=now,
             )
             self._live_by_id[request_id] = live
             self._live_by_token[token] = live
@@ -1085,18 +1182,25 @@ class SetupProxyManager:
 
     def get_live_by_id(self, request_id: str) -> LiveProxySession | None:
         live = self._live_by_id.get(request_id)
-        if live is None:
-            return None
-        if self._now() >= live.expires_at:
-            record = self._records.get(request_id)
-            if record is not None and record['state'] == 'active':
-                self._terminate_locked(record, new_state='expired', reason='expired')
-                self.service._publish_changes(sessions={record['sessionId']}, globals={'canvas'})
+        if live is None or self._now() >= live.expires_at:
             return None
         return live
 
-    def lookup_token(self, token: str) -> tuple[LiveProxySession | None, int]:
-        """Constant-time token lookup returning (live_session, error_status: 404 or 410)."""
+    async def get_live_by_id_async(self, request_id: str) -> LiveProxySession | None:
+        live = self._live_by_id.get(request_id)
+        if live is None:
+            return None
+        if self._now() >= live.expires_at:
+            async with self.service.lock:
+                record = self._records.get(request_id)
+                if record is not None and record['state'] == 'active':
+                    self._terminate_locked(record, new_state='expired', reason='expired')
+                    self.service._publish_changes(sessions={record['sessionId']}, globals={'canvas'})
+            return None
+        return live
+
+    async def lookup_token_async(self, token: str) -> tuple[LiveProxySession | None, int]:
+        """Constant-time token lookup returning (live_session, error_status: 404 or 410), lock-safe on expiry."""
         matched: LiveProxySession | None = None
         for active_token, session in list(self._live_by_token.items()):
             if hmac_compare(active_token, token):
@@ -1104,12 +1208,25 @@ class SetupProxyManager:
                 break
         if matched is not None:
             if self._now() >= matched.expires_at:
-                record = self._records.get(matched.request_id)
-                if record is not None and record['state'] == 'active':
-                    self._terminate_locked(record, new_state='expired', reason='expired')
-                    self.service._publish_changes(sessions={record['sessionId']}, globals={'canvas'})
+                async with self.service.lock:
+                    record = self._records.get(matched.request_id)
+                    if record is not None and record['state'] == 'active':
+                        self._terminate_locked(record, new_state='expired', reason='expired')
+                        self.service._publish_changes(sessions={record['sessionId']}, globals={'canvas'})
                 return None, 410
             return matched, 200
+        for dead_token in list(self._terminated_tokens):
+            if hmac_compare(dead_token, token):
+                return None, 410
+        return None, 404
+
+    def lookup_token(self, token: str) -> tuple[LiveProxySession | None, int]:
+        """Non-mutating constant-time token lookup returning (live_session, error_status: 404 or 410)."""
+        for active_token, session in list(self._live_by_token.items()):
+            if hmac_compare(active_token, token):
+                if self._now() >= session.expires_at:
+                    return None, 410
+                return session, 200
         for dead_token in list(self._terminated_tokens):
             if hmac_compare(dead_token, token):
                 return None, 410

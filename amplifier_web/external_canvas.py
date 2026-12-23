@@ -187,7 +187,10 @@ class ExternalCanvas:
                 if self.closed or self.service.closed or not self._active:
                     await _stop_loopback(owned, runner, stop, task, runner_started=True)
                     return None
+                from .setup_proxy import register_amplifier_port
                 self._loopback = (owned, runner, stop, task)
+                self.port = port
+                register_amplifier_port(port)
                 self.loopback_origin = origin
                 return origin
             except BaseException:
@@ -195,8 +198,12 @@ class ExternalCanvas:
                 raise
 
     async def _close_loopback(self) -> None:
+        from .setup_proxy import unregister_amplifier_port
         async with self._loopback_lock:
             state, self._loopback = self._loopback, None
+            old_port = getattr(self, 'port', None)
+            self.port = None
+            unregister_amplifier_port(old_port)
             self.loopback_origin = None
         if state is not None:
             owned, runner, stop, task = state

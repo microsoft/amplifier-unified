@@ -165,15 +165,43 @@ async def test_lh1_lh2_ssrf_fences_full_access_and_companion_refusal(tmp_path: P
         created = await app.dispatch('session.create', {'title': 'Setup Proxy Fences'})
         sid = created['state']['selectedSessionId']
 
-        # Real /proc/self/fd self-SSRF check refuses an in-process listener automatically on Linux!
-        with pytest.raises(AppError) as e_self_proc:
-            await app.dispatch(
-                'setupProxy.request',
-                {'sessionId': sid, 'host': '127.0.0.1', 'port': up_port, 'label': 'Own Proc', 'purpose': 'Verify self-SSRF'},
-                origin='agent',
-                caller_session_id=sid,
-            )
-        assert e_self_proc.value.code == 'self_ssrf_forbidden'
+        # Cross-platform self-SSRF registry refuses Amplifier's own listening ports on ALL OSes (Linux/macOS/Windows)
+        from amplifier_web.setup_proxy import register_amplifier_port, unregister_amplifier_port
+        register_amplifier_port(up_port)
+        try:
+            with pytest.raises(AppError) as e_self_reg:
+                await app.dispatch(
+                    'setupProxy.request',
+                    {'sessionId': sid, 'host': '127.0.0.1', 'port': up_port, 'label': 'Own Proc', 'purpose': 'Verify cross-platform self-SSRF'},
+                    origin='agent',
+                    caller_session_id=sid,
+                )
+            assert e_self_reg.value.code == 'self_ssrf_forbidden'
+        finally:
+            unregister_amplifier_port(up_port)
+
+        # On Linux, /proc/self/fd defense-in-depth ALSO refuses an unregistered in-process listener automatically
+        if Path('/proc/self/fd').exists():
+            with pytest.raises(AppError) as e_self_proc:
+                await app.dispatch(
+                    'setupProxy.request',
+                    {'sessionId': sid, 'host': '127.0.0.1', 'port': up_port, 'label': 'Own Proc', 'purpose': 'Verify Linux /proc self-SSRF'},
+                    origin='agent',
+                    caller_session_id=sid,
+                )
+            assert e_self_proc.value.code == 'self_ssrf_forbidden'
+
+        # Invalid requestId characters (spaces/slashes/colons) must be rejected so canvas ID matches IDENTITY
+        for bad_rid in ('a b/c', 'bad:id', '../escape', ''):
+            if bad_rid == '':
+                continue
+            with pytest.raises(AppError):
+                await app.dispatch(
+                    'setupProxy.request',
+                    {'sessionId': sid, 'host': '127.0.0.1', 'port': up_port, 'label': 'Bad ID', 'purpose': 'Check charset', 'requestId': bad_rid},
+                    origin='agent',
+                    caller_session_id=sid,
+                )
 
         # Now treat up_port as an external local process (keeping Amplifier's own port 8941 blocked)
         monkeypatch.setattr('amplifier_web.setup_proxy.current_process_listening_ports', lambda: {8941})
@@ -591,3 +619,263 @@ async def test_attached_client_canvas_views_projection_and_status(tmp_path: Path
     finally:
         await app.close()
         await runner.cleanup()
+
+
+async def test_review_regressions_canvas_close_restart_streaming_traversal_errors_and_pid_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Covers B1-B7 + Astra/Fable findings: canvas.close, attached-client restart, multi-chunk streaming,
+    raw path allowlist & query preservation, sandbox headers on all errors, timeout vs refusal,
+    listener PID swap fail-closed, session.delete teardown, cookie Expires deletion, and log redaction.
+    """
+    from aiohttp import ClientSession
+    from amplifier_web.mcp_oauth import SafeAccessLogger
+    from amplifier_web.server import create_app
+
+    # 1. Log redaction check
+    assert SafeAccessLogger._redact_path('/api/setup-proxy-session/SECRET_TOKEN_123/setup') == '/api/setup-proxy-session/[redacted]/setup'
+
+    # Custom upstream with multi-chunk streaming, raw query echo, cookie Expires deletion, slow route, disconnect, bad redirect port
+    up_app = web.Application()
+
+    async def setup_stream(request: web.Request) -> web.StreamResponse:
+        resp = web.StreamResponse(status=200, headers={'Content-Type': 'text/html; charset=utf-8'})
+        await resp.prepare(request)
+        await resp.write(b'<!doctype html><html><body><div id="chunked">')
+        for idx in range(8):
+            await asyncio.sleep(0.01)
+            await resp.write((f'chunk-{idx}:' + ('x' * 24000) + '|').encode())
+        await resp.write(b'END-MARKER</div></body></html>')
+        await resp.write_eof()
+        return resp
+
+    async def setup_echo(request: web.Request) -> web.Response:
+        return web.json_response({
+            'raw_path': request.raw_path,
+            'x_csrftoken': request.headers.get('X-CSRFToken'),
+            'x_xsrf_token': request.headers.get('X-XSRF-TOKEN'),
+            'cookie': request.headers.get('Cookie', ''),
+        })
+
+    async def setup_cookie_ops(request: web.Request) -> web.Response:
+        resp = web.Response(text='ok')
+        if request.query.get('clear') == '1':
+            resp.headers.add('Set-Cookie', 'flash=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT')
+        else:
+            resp.headers.add('Set-Cookie', 'flash=hello; Path=/')
+        return resp
+
+    async def setup_slow(request: web.Request) -> web.Response:
+        await asyncio.sleep(0.4)
+        return web.Response(text='too late')
+
+    async def setup_bad_redirect(request: web.Request) -> web.Response:
+        return web.Response(status=302, headers={'Location': 'http://127.0.0.1:99999/bad'})
+
+    async def setup_disconnect(request: web.Request) -> web.Response:
+        assert request.transport is not None
+        request.transport.close()
+        return web.Response(text='never')
+
+    async def admin_secret(request: web.Request) -> web.Response:
+        return web.Response(text='ADMIN_SECRET_REACHED')
+
+    up_app.router.add_get('/setup/stream', setup_stream)
+    up_app.router.add_get('/setup/echo', setup_echo)
+    up_app.router.add_get('/setup/item%3Ffoo', setup_echo)
+    up_app.router.add_get('/setup/cookie', setup_cookie_ops)
+    up_app.router.add_get('/setup/slow', setup_slow)
+    up_app.router.add_get('/setup/bad-redirect', setup_bad_redirect)
+    up_app.router.add_get('/setup/disconnect', setup_disconnect)
+    up_app.router.add_get('/admin', admin_secret)
+
+    up_runner = web.AppRunner(up_app)
+    await up_runner.setup()
+    up_site = web.TCPSite(up_runner, '127.0.0.1', 0)
+    await up_site.start()
+    up_port = up_site._server.sockets[0].getsockname()[1]
+
+    data_dir = tmp_path / 'app-data'
+    monkeypatch.setattr('amplifier_web.setup_proxy_http._UPSTREAM_TIMEOUT_SECONDS', 0.15)
+    web_app = await create_app(data_dir, workspace=tmp_path)
+    service = web_app['service']
+    monkeypatch.setattr(service.setup_proxy, '_amplifier_own_ports', lambda: set())
+    amp_runner = web.AppRunner(web_app)
+    await amp_runner.setup()
+    amp_site = web.TCPSite(amp_runner, '127.0.0.1', 0)
+    await amp_site.start()
+    amp_port = amp_site._server.sockets[0].getsockname()[1]
+
+    try:
+        cid = 'browser-reg-1'
+        service.clients.attach(cid)
+        with service.clients.bind(cid):
+            created = await service.dispatch('session.create', {'title': 'Regressions'})
+            sid = created['state']['selectedSessionId']
+
+            # B7: Listener PID swap between card creation and approval MUST fail closed!
+            fake_pid = [11111]
+            monkeypatch.setattr('amplifier_web.setup_proxy.inspect_listening_process', lambda h, p: (fake_pid[0], 'vigil'))
+            req_swap = await service.dispatch(
+                'setupProxy.request',
+                {'sessionId': sid, 'host': '127.0.0.1', 'port': up_port, 'label': 'Vigil', 'purpose': 'Swap test', 'requestId': 'req-swap'},
+                origin='agent',
+                caller_session_id=sid,
+            )
+            card_swap = _card_for(service, sid, req_swap['approvalId'])
+            assert card_swap['title'] == 'Open local setup page'
+            fake_pid[0] = 22222  # different process took over the port before user clicked Open setup!
+            res_swap = await service.dispatch(
+                'approval.respond',
+                {'sessionId': sid, 'id': req_swap['approvalId'], 'decision': 'allow', 'expectedRequestHash': card_swap['requestHash']},
+                origin='ui',
+            )
+            assert res_swap['result']['state'] == 'unavailable'
+            assert service.setup_proxy.get_live_by_id('req-swap') is None
+
+            # Now approve a restricted-route session (/setup only) with stable PID
+            monkeypatch.setattr('amplifier_web.setup_proxy.inspect_listening_process', lambda h, p: (33333, 'vigil'))
+            monkeypatch.setattr('amplifier_web.setup_proxy_http.inspect_listening_process', lambda h, p: (33333, 'vigil'))
+            req = await service.dispatch(
+                'setupProxy.request',
+                {
+                    'sessionId': sid,
+                    'host': '127.0.0.1',
+                    'port': up_port,
+                    'path': '/setup/stream',
+                    'allowedRoutes': ['/setup'],
+                    'label': 'Vigil',
+                    'purpose': 'Streaming & traversal test',
+                    'requestId': 'req-reg-1',
+                },
+                origin='agent',
+                caller_session_id=sid,
+            )
+            card = _card_for(service, sid, req['approvalId'])
+            res = await service.dispatch(
+                'approval.respond',
+                {'sessionId': sid, 'id': req['approvalId'], 'decision': 'allow', 'expectedRequestHash': card['requestHash']},
+                origin='ui',
+            )
+            assert res['result']['state'] == 'active'
+            live = service.setup_proxy.get_live_by_id('req-reg-1')
+            assert live is not None
+            prefix = f'http://127.0.0.1:{amp_port}/api/setup-proxy-session/{live.token}'
+
+            async with ClientSession() as client:
+                # B3: Multi-chunk response arrives 100% complete (>192 KB across 8 delayed chunks)
+                async with client.get(f'{prefix}/setup/stream') as r:
+                    assert r.status == 200
+                    text = await r.text()
+                    assert 'chunk-0:' in text and 'chunk-7:' in text and 'END-MARKER' in text
+                    assert len(text) > 190_000
+
+                # B4: Traversal bypasses blocked with sandboxed 403
+                for bad_url in (
+                    f'{prefix}/setup/..%2Fadmin',
+                    f'{prefix}/setup/%2e%2e/admin',
+                    f'{prefix}/admin',
+                ):
+                    async with client.get(bad_url) as r:
+                        assert r.status == 403
+                        assert 'sandbox' in r.headers.get('Content-Security-Policy', '')
+                        assert r.headers.get('X-Content-Type-Options') == 'nosniff'
+                        assert r.headers.get('Cache-Control') == 'no-store'
+
+                # B4 + CSRF headers: raw query & %23 / %2541 preserved verbatim, Django/Axios CSRF forwarded
+                async with client.get(
+                    f'{prefix}/setup/echo?a=%23frag&b=%2541',
+                    headers={'X-CSRFToken': 'dj-tok', 'X-XSRF-TOKEN': 'ax-tok'},
+                ) as r:
+                    assert r.status == 200
+                    data = await r.json()
+                    assert data['raw_path'] == '/setup/echo?a=%23frag&b=%2541'
+                    assert data['x_csrftoken'] == 'dj-tok'
+                    assert data['x_xsrf_token'] == 'ax-tok'
+
+                # Cookie Expires deletion removes cookie from private server-side jar
+                async with client.get(f'{prefix}/setup/cookie') as r:
+                    assert r.status == 200
+                async with client.get(f'{prefix}/setup/echo') as r:
+                    assert 'flash=hello' in (await r.json())['cookie']
+                async with client.get(f'{prefix}/setup/cookie?clear=1') as r:
+                    assert r.status == 200
+                async with client.get(f'{prefix}/setup/echo') as r:
+                    assert 'flash' not in (await r.json())['cookie']
+
+                # B6: Invalid redirect port returns sandboxed intercepted page (never 400 with app CSP)
+                async with client.get(f'{prefix}/setup/bad-redirect', allow_redirects=False) as r:
+                    assert r.status == 200
+                    assert 'sandbox' in r.headers.get('Content-Security-Policy', '')
+                    assert r.headers.get('X-Content-Type-Options') == 'nosniff'
+                    assert r.headers.get('Cache-Control') == 'no-store'
+
+                # B6: Upstream abrupt disconnect returns sandboxed 502 (with CSP/nosniff/no-store)
+                async with client.get(f'{prefix}/setup/disconnect') as r:
+                    assert r.status == 502
+                    assert 'sandbox' in r.headers.get('Content-Security-Policy', '')
+                    assert r.headers.get('X-Content-Type-Options') == 'nosniff'
+                    assert r.headers.get('Cache-Control') == 'no-store'
+
+                # Astra #3: Upstream timeout returns sandboxed 504 WITHOUT killing active session!
+                async with client.get(f'{prefix}/setup/slow') as r:
+                    assert r.status == 504
+                    assert 'sandbox' in r.headers.get('Content-Security-Policy', '')
+                assert service.setup_proxy.get_live_by_id('req-reg-1') is not None
+
+                # B1: canvas.close MUST terminate active session immediately!
+                await service.dispatch('canvas.close', {}, origin='ui')
+                assert service.setup_proxy.get_live_by_id('req-reg-1') is None
+                st_closed = await service.dispatch('setupProxy.status', {'sessionId': sid, 'requestId': 'req-reg-1'}, origin='ui')
+                assert st_closed['result']['state'] == 'ended'
+                async with client.get(f'{prefix}/setup/echo') as r:
+                    assert r.status == 410
+
+            # Start a second active session, force client_views save, then restart AppService (B2 / Astra #1)!
+            req2 = await service.dispatch(
+                'setupProxy.request',
+                {'sessionId': sid, 'host': '127.0.0.1', 'port': up_port, 'label': 'Vigil', 'purpose': 'Restart test', 'requestId': 'req-reg-2'},
+                origin='agent',
+                caller_session_id=sid,
+            )
+            card2 = _card_for(service, sid, req2['approvalId'])
+            await service.dispatch(
+                'approval.respond',
+                {'sessionId': sid, 'id': req2['approvalId'], 'decision': 'allow', 'expectedRequestHash': card2['requestHash']},
+                origin='ui',
+            )
+            service.clients.save()
+    finally:
+        await amp_runner.cleanup()
+        await service.close()
+
+    # Restart AppService: attached client record MUST NOT retain active setup-proxy Canvas!
+    restarted = AppService(data_dir, workspace=tmp_path)
+    monkeypatch.setattr(restarted.setup_proxy, '_amplifier_own_ports', lambda: set())
+    try:
+        rec_canvas = (restarted.clients.records.get('browser-reg-1') or {}).get('canvas') or {}
+        assert rec_canvas.get('kind') != 'setup-proxy'
+        assert rec_canvas.get('open') is not True
+        st2 = await restarted.dispatch('setupProxy.status', {'sessionId': sid, 'requestId': 'req-reg-2'}, origin='ui')
+        assert st2['result']['state'] == 'ended'
+
+        # session.delete MUST terminate any active setup proxy belonging to that chat!
+        req3 = await restarted.dispatch(
+            'setupProxy.request',
+            {'sessionId': sid, 'host': '127.0.0.1', 'port': up_port, 'label': 'Vigil', 'purpose': 'Delete test', 'requestId': 'req-reg-3'},
+            origin='agent',
+            caller_session_id=sid,
+        )
+        card3 = _card_for(restarted, sid, req3['approvalId'])
+        monkeypatch.setattr('amplifier_web.setup_proxy.inspect_listening_process', lambda h, p: (33333, 'vigil'))
+        await restarted.dispatch(
+            'approval.respond',
+            {'sessionId': sid, 'id': req3['approvalId'], 'decision': 'allow', 'expectedRequestHash': card3['requestHash']},
+            origin='ui',
+        )
+        assert restarted.setup_proxy.get_live_by_id('req-reg-3') is not None
+        await restarted.dispatch('session.delete', {'id': sid}, origin='ui')
+        assert restarted.setup_proxy.get_live_by_id('req-reg-3') is None
+    finally:
+        await restarted.close()
+        await up_runner.cleanup()

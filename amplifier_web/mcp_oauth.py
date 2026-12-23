@@ -274,11 +274,25 @@ class Authorization:
 
 
 from aiohttp.web_log import AccessLogger
+import re as _re
+
+_SETUP_PROXY_LOG_TOKEN_RE = _re.compile(r'(/api/setup-proxy-session/)[^/\s?]+')
 
 
 class SafeAccessLogger(AccessLogger):
     @staticmethod
+    def _redact_path(path: str) -> str:
+        return _SETUP_PROXY_LOG_TOKEN_RE.sub(r'\1[redacted]', path)
+
+    @staticmethod
     def _format_r(request, response, elapsed):
-        # OAuth callbacks carry one-time codes in the query. Never put them (or
-        # a Referer containing them) in the CLI server's access log.
-        return f"{request.method} {request.path} HTTP/{request.version.major}.{request.version.minor}"
+        # OAuth callbacks carry one-time codes in the query, and setup-proxy routes carry
+        # ephemeral bearer path tokens. Never write either to access logs.
+        safe_path = SafeAccessLogger._redact_path(request.path)
+        return f"{request.method} {safe_path} HTTP/{request.version.major}.{request.version.minor}"
+
+    def _format_atoms(self, request, response, time):
+        atoms = super()._format_atoms(request, response, time)
+        if isinstance(atoms, dict) and isinstance(atoms.get('r'), str):
+            atoms['r'] = self._redact_path(f"{request.method} {request.path} HTTP/{request.version.major}.{request.version.minor}")
+        return atoms

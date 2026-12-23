@@ -2952,7 +2952,11 @@ class AppService:
                 return {'accepted': True, 'result': result, **({'state': self.browser_state()} if include_state else {})}
         if action in {'session.deletePreview', 'session.delete'}:
             from .managed_deletion import dispatch as delete_managed_chat
-            return await delete_managed_chat(self, action, args, origin, include_state)
+            out = await delete_managed_chat(self, action, args, origin, include_state)
+            if action == 'session.delete':
+                async with self.lock:
+                    self.setup_proxy.end_for_session(args['id'])
+            return out
         if action == 'smartTools.call' and self.computers.recognized(args.get('id'), args.get('name')):
             # Reuse the durable generic operation owner but return its actual
             # image content. A Reach task has no arbitrary host task deadline.

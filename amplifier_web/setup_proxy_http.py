@@ -11,6 +11,7 @@ from urllib.parse import urljoin, urlsplit
 
 import aiohttp
 from aiohttp import web
+import yarl
 
 from .setup_proxy import SESSION_PATH_PREFIX, LiveProxySession, SetupProxyManager, inspect_listening_process
 
@@ -19,6 +20,8 @@ _ALLOWED_REQ_HEADERS = frozenset({
     'accept-language',
     'content-type',
     'x-csrf-token',
+    'x-csrftoken',
+    'x-xsrf-token',
     'x-requested-with',
     'if-none-match',
     'if-modified-since',
@@ -34,6 +37,11 @@ _ALLOWED_RESP_HEADERS = frozenset({
 
 _MAX_PROXY_BODY_BYTES = 4 * 1024 * 1024  # 4 MiB bounded proxy payload
 _UPSTREAM_TIMEOUT_SECONDS = 20.0
+_PID_RECHECK_INTERVAL_SECONDS = 1.0
+
+# Reject encoded path separators (%2f, %5c), NUL (%00), backslashes, or dot segments (including %2e).
+_FORBIDDEN_RAW_PATH_RE = re.compile(r'(?i)(?:%2f|%5c|%00|\\)')
+_DOT_SEGMENT_RE = re.compile(r'(?i)^(?:\.|%2e){1,2}$')
 
 # Rewrite root-relative href="/...", src="/...", action="/..." inside HTML bodies
 # while leaving protocol-relative "//...", http(s):, data:, #, and already-prefixed paths untouched.
@@ -129,6 +137,37 @@ def _intercepted_redirect_html(request_id: str, dest_origin: str, dest_url: str 
     )
 
 
+def _validate_raw_upstream_path(raw_path: str) -> str | None:
+    """Validate a raw (still percent-encoded) upstream path against traversal & separator smuggling (LH2).
+
+    Returns normalized raw path starting with '/' or None if invalid/unsafe.
+    """
+    if not raw_path:
+        return '/'
+    if not raw_path.startswith('/'):
+        raw_path = '/' + raw_path
+    if '?' in raw_path or '#' in raw_path or _FORBIDDEN_RAW_PATH_RE.search(raw_path):
+        return None
+    for seg in raw_path.split('/'):
+        if seg and _DOT_SEGMENT_RE.fullmatch(seg):
+            return None
+    return raw_path
+
+
+def _extract_raw_upstream_target(request: web.Request, token: str) -> tuple[str | None, str]:
+    """Extract raw (percent-encoded) upstream path and raw query string without double-decoding."""
+    raw = request.raw_path or '/'
+    raw_path_part, _, raw_query = raw.partition('?')
+    prefix = f'{SESSION_PATH_PREFIX}{token}'
+    if raw_path_part == prefix:
+        raw_tail = '/'
+    elif raw_path_part.startswith(prefix + '/'):
+        raw_tail = raw_path_part[len(prefix):]
+    else:
+        return None, ''
+    return _validate_raw_upstream_path(raw_tail), raw_query
+
+
 def _classify_redirect(location: str, live: LiveProxySession, current_upstream_path: str) -> tuple[str, str, str | None]:
     """Classify an upstream Location header as ('same_target', path, None) or ('external', origin, https_url_or_None)."""
     base_authority = f'[{live.host}]:{live.port}' if live.host == '::1' else f'{live.host}:{live.port}'
@@ -137,9 +176,15 @@ def _classify_redirect(location: str, live: LiveProxySession, current_upstream_p
     parsed = urlsplit(resolved)
     scheme = (parsed.scheme or '').lower()
 
+    # Safely parse port (invalid/out-of-range ports must fail closed, never raise 400 with app CSP!).
+    try:
+        parsed_port = parsed.port
+    except ValueError:
+        return 'blocked', f'{scheme}://invalid-port' if scheme else 'invalid-port', None
+
     # Check exact same-target loopback authority (same scheme, host, port, no userinfo)
     target_host = '::1' if parsed.hostname in {'::1', '[::1]'} else (parsed.hostname or '')
-    target_port = parsed.port or (443 if scheme == 'https' else 80 if scheme == 'http' else None)
+    target_port = parsed_port or (443 if scheme == 'https' else 80 if scheme == 'http' else None)
     if (
         scheme == live.scheme
         and not parsed.username
@@ -147,12 +192,11 @@ def _classify_redirect(location: str, live: LiveProxySession, current_upstream_p
         and target_host == live.host
         and target_port == live.port
     ):
-        rewritten_path = parsed.path or '/'
-        if not rewritten_path.startswith('/'):
-            rewritten_path = '/' + rewritten_path
-        if parsed.query:
-            rewritten_path = f'{rewritten_path}?{parsed.query}'
-        return 'same_target', rewritten_path, None
+        raw_path = _validate_raw_upstream_path(parsed.path or '/')
+        if raw_path is None:
+            return 'blocked', f'{scheme}://{base_authority}', None
+        rewritten = f'{raw_path}?{parsed.query}' if parsed.query else raw_path
+        return 'same_target', rewritten, None
 
     if scheme == 'https' and parsed.hostname and not parsed.username and not parsed.password:
         origin = f'https://{parsed.netloc}'
@@ -228,7 +272,7 @@ def setup_routes(app: web.Application) -> None:
 
     async def outer_frame(request: web.Request) -> web.Response:
         request_id = request.match_info['request_id']
-        live = manager().get_live_by_id(request_id)
+        live = await manager().get_live_by_id_async(request_id)
         if live is None:
             return web.Response(
                 text='<!doctype html><html><body><p>This local setup session has ended or expired.</p></body></html>',
@@ -246,8 +290,21 @@ def setup_routes(app: web.Application) -> None:
     async def proxy_request(request: web.Request) -> web.StreamResponse:
         token = request.match_info['token']
         base_headers = _sandbox_headers(request, token)
+        try:
+            return await _handle_proxy_request(request, token, base_headers)
+        except asyncio.CancelledError:
+            return web.Response(text='Setup session ended.', status=410, content_type='text/plain', headers=base_headers)
+        except Exception:
+            return web.Response(
+                text='Local setup proxy encountered an upstream error.',
+                status=502,
+                content_type='text/plain',
+                headers=base_headers,
+            )
+
+    async def _handle_proxy_request(request: web.Request, token: str, base_headers: dict[str, str]) -> web.StreamResponse:
         mgr = manager()
-        live, status_code = mgr.lookup_token(token)
+        live, status_code = await mgr.lookup_token_async(token)
         if live is None:
             msg = 'This local setup session has ended or expired.' if status_code == 410 else 'Local setup session not found.'
             return web.Response(text=msg, status=status_code, content_type='text/plain', headers=base_headers)
@@ -271,7 +328,7 @@ def setup_routes(app: web.Application) -> None:
                 headers={
                     **base_headers,
                     'Access-Control-Allow-Methods': ', '.join(live.allowed_methods),
-                    'Access-Control-Allow-Headers': 'Content-Type, X-CSRF-Token, X-Requested-With, Accept',
+                    'Access-Control-Allow-Headers': 'Content-Type, X-CSRF-Token, X-CSRFToken, X-XSRF-TOKEN, X-Requested-With, Accept',
                     'Access-Control-Max-Age': '60',
                 },
             )
@@ -279,17 +336,19 @@ def setup_routes(app: web.Application) -> None:
         if request.method.upper() not in live.allowed_methods:
             return web.Response(text='Method not permitted for this setup session.', status=405, content_type='text/plain', headers=base_headers)
 
-        tail = request.match_info.get('tail', '')
-        upstream_path = '/' + tail.lstrip('/') if tail else '/'
-        if not _route_allowed(upstream_path, live.allowed_routes):
+        # Extract raw path & raw query without double-decoding or traversal bypass (LH2).
+        raw_upstream_path, raw_query = _extract_raw_upstream_target(request, token)
+        if raw_upstream_path is None or not _route_allowed(raw_upstream_path, live.allowed_routes):
             return web.Response(text='Route not permitted for this setup session.', status=403, content_type='text/plain', headers=base_headers)
 
-        # Re-verify port is not Amplifier's own port and check listener PID continuity if observable (LH2).
+        # Re-verify port is not Amplifier's own port and check listener PID continuity (with 1s cache) (LH2).
         if live.port in mgr._amplifier_own_ports():
             await mgr.terminate_unavailable(live.request_id, 'self_ssrf_forbidden')
             return web.Response(text='Target port is forbidden.', status=403, content_type='text/plain', headers=base_headers)
-        if live.listener_pid is not None:
+        now_ts = mgr._now()
+        if live.listener_pid is not None and (now_ts - live.last_pid_check_at) >= _PID_RECHECK_INTERVAL_SECONDS:
             cur_pid, _ = await asyncio.to_thread(inspect_listening_process, live.host, live.port)
+            live.last_pid_check_at = mgr._now()
             if cur_pid is not None and cur_pid != live.listener_pid:
                 await mgr.terminate_unavailable(live.request_id, 'listener_identity_changed')
                 return web.Response(
@@ -314,12 +373,18 @@ def setup_routes(app: web.Application) -> None:
             lower = key.lower()
             if lower in _ALLOWED_REQ_HEADERS and not lower.startswith('x-amplifier-'):
                 upstream_headers[key] = value
-        jar_cookie = live.cookie_header_for(upstream_path, is_https=(live.scheme == 'https'), now=mgr._now())
+        jar_cookie = live.cookie_header_for(raw_upstream_path, is_https=(live.scheme == 'https'), now=mgr._now())
         if jar_cookie:
             upstream_headers['Cookie'] = jar_cookie
 
-        query_string = request.query_string
-        upstream_url = f'{live.scheme}://{authority}{upstream_path}' + (f'?{query_string}' if query_string else '')
+        upstream_url = yarl.URL.build(
+            scheme=live.scheme,
+            host=live.host,
+            port=live.port,
+            path=raw_upstream_path,
+            query_string=raw_query,
+            encoded=True,
+        )
 
         async def _forward() -> tuple[int, dict[str, str], list[str], bytes, str]:
             timeout = aiohttp.ClientTimeout(total=_UPSTREAM_TIMEOUT_SECONDS)
@@ -344,10 +409,12 @@ def setup_routes(app: web.Application) -> None:
                     loc = resp.headers.get('Location')
                     if loc:
                         safe_hdrs['Location'] = loc
-                    data = await resp.content.read(_MAX_PROXY_BODY_BYTES + 1)
-                    if len(data) > _MAX_PROXY_BODY_BYTES:
-                        return 502, {}, [], b'Upstream response exceeded setup proxy size limit.', 'text/plain'
-                    return resp.status, safe_hdrs, list(raw_set_cookies), data, resp.content_type or 'application/octet-stream'
+                    chunks = bytearray()
+                    async for chunk in resp.content.iter_chunked(65536):
+                        chunks.extend(chunk)
+                        if len(chunks) > _MAX_PROXY_BODY_BYTES:
+                            return 413, {}, [], b'Upstream response exceeded setup proxy size limit.', 'text/plain'
+                    return resp.status, safe_hdrs, list(raw_set_cookies), bytes(chunks), resp.content_type or 'application/octet-stream'
 
         task = asyncio.create_task(_forward())
         live.in_flight.add(task)
@@ -355,6 +422,8 @@ def setup_routes(app: web.Application) -> None:
             up_status, safe_hdrs, raw_set_cookies, resp_body, content_type = await task
         except asyncio.CancelledError:
             return web.Response(text='Setup session ended.', status=410, content_type='text/plain', headers=base_headers)
+        except (TimeoutError, asyncio.TimeoutError):
+            return web.Response(text='Local setup service timed out.', status=504, content_type='text/plain', headers=base_headers)
         except (aiohttp.ClientConnectorError, OSError):
             await mgr.terminate_unavailable(live.request_id, 'upstream_connection_refused')
             return web.Response(
@@ -363,19 +432,24 @@ def setup_routes(app: web.Application) -> None:
                 content_type='text/plain',
                 headers=base_headers,
             )
-        except TimeoutError:
-            return web.Response(text='Local setup service timed out.', status=504, content_type='text/plain', headers=base_headers)
+        except aiohttp.ClientError:
+            return web.Response(
+                text='Local setup service closed the connection unexpectedly.',
+                status=502,
+                content_type='text/plain',
+                headers=base_headers,
+            )
         finally:
             live.in_flight.discard(task)
 
         # Check session is still active after upstream await (may have been ended concurrently).
-        if mgr.lookup_token(token)[0] is None:
+        if (await mgr.lookup_token_async(token))[0] is None:
             return web.Response(text='Setup session ended.', status=410, content_type='text/plain', headers=base_headers)
 
         # Consume ALL upstream Set-Cookie into the ephemeral server-side jar — NEVER forward to browser (LH3)!
         now = mgr._now()
         for cookie_hdr in raw_set_cookies:
-            live.store_set_cookie(cookie_hdr, upstream_path, now)
+            live.store_set_cookie(cookie_hdr, raw_upstream_path, now)
 
         _, prefix, _ = _session_origin_and_prefix(request, token)
         out_headers = dict(base_headers)
@@ -386,7 +460,7 @@ def setup_routes(app: web.Application) -> None:
 
         # Handle redirects manually (LH2): rewrite same-target, intercept cross-port / external!
         if up_status in {301, 302, 303, 307, 308} and 'Location' in safe_hdrs:
-            kind, dest, https_url = _classify_redirect(safe_hdrs['Location'], live, upstream_path)
+            kind, dest, https_url = _classify_redirect(safe_hdrs['Location'], live, raw_upstream_path)
             if kind == 'same_target':
                 if not _route_allowed(dest.split('?', 1)[0], live.allowed_routes):
                     return web.Response(
