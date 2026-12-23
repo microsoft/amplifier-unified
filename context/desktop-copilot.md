@@ -17,15 +17,15 @@ Inspect current targets and discover Reach method schemas before calling them.
 Use `desktop.displays` to identify displays and their coordinate systems.
 Resolve “other display”/“display 2” to its exact `display_id`; target actions there
 and ink with `anchor: {type: "display", displayID: ...}` from that same inventory.
-For fast visual frames, use `desktop.observe` with `accessibility: false`
-and a `target` of kind `"display"` or `"region"` using its discovered schema.
-Request accessibility data only when it helps resolve the current action.
-Use authorized window or browser observation when it better fits the task.
+For fast visual frames, use `desktop.observe` (`accessibility: false`, `detail: "fast"`)
+or `browser.observe` (`detail: "fast"` on Microsoft Edge and other supported browsers);
+reserve default `"inspect"` PNG for fine text. Use `target` kind `"display"`, `"region"`,
+or window/browser targets as appropriate; request accessibility only when needed.
 When the native macOS overlay is attached and exclusion is supported,
 the host automatically excludes its windows for 0% ink leakage.
 Never choose window exclusions yourself or hide application windows.
 An absent overlay or unsupported backend does not establish that guarantee.
-Ground descriptions and coordinates in a current successful observation.
+Ground descriptions, coordinates, and window or Edge actions in the latest observed `target`.
 Keep display points, screenshot pixels, and window coordinates distinct.
 
 ## Explain with persistent answer ink
@@ -47,15 +47,16 @@ Status is separate from persistent answers and does not prove completion.
 
 ## Act through bounded primitives
 
-Prefer a small deterministic `operations.batch` with current target evidence.
+Prefer a small deterministic `operations.batch` with current target evidence,
+appending an observe step (`detail: "fast"`, `settle_ms`) to verify in one round trip.
 Use bounded cross-window `drag` only within the device's supported spaces.
-Use supervisor-leased `hold` only when needed: its deadman is 50–5000 ms.
-Never rely on indefinite key/button holds or renew them to evade the deadman.
+Use supervisor-leased `hold` only when needed: its deadman is 50–5000 ms;
+never rely on indefinite holds or renew them to evade the deadman.
 Use `jitter_tolerance_px` only for supported provenance micro-jitter filtering;
 it is not permission to suppress genuine user intervention.
-The host synchronizes native click-through control leases before OS input.
-Do not spoof lease acknowledgments or work around a lease timeout.
-Re-observe after an action; a sent batch is not proof of the visible result.
+The host synchronizes native click-through control leases before OS input;
+do not spoof lease acknowledgments or work around a lease timeout.
+On `stale_observation` (`effect: "none"`), use the refreshed observation and `target` if present; else re-observe.
 After user takeover, `reobserve_required` blocks input until a fresh successful
 `desktop.observe` or `browser.observe`; display metadata alone cannot clear it.
 

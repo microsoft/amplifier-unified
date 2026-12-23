@@ -221,6 +221,40 @@ def _is_visual_observe_call(name, arguments, operation=None):
         and arguments.get('method') in {'desktop.observe', 'browser.observe'})
 
 
+def _extract_reach_timings(envelope):
+    """Extract numeric per-stage timings from a Reach response, including batch steps."""
+    if not isinstance(envelope, dict):
+        return None
+    merged = {}
+
+    def absorb(timings, *, accumulate=False):
+        if not isinstance(timings, dict):
+            return
+        for key, val in timings.items():
+            if type(val) not in {int, float} or not (0 <= val < 2**63):
+                continue
+            if accumulate and key in merged:
+                merged[key] = round(merged[key] + val, 2) if isinstance(val, float) or isinstance(merged[key], float) else merged[key] + val
+            else:
+                merged[key] = val
+
+    steps = envelope.get('steps')
+    if isinstance(steps, list):
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            step_res = step.get('result')
+            if isinstance(step_res, dict):
+                step_timings = step_res.get('timings')
+                if isinstance(step_timings, dict):
+                    absorb({k: v for k, v in step_timings.items() if k != 'total_ms'}, accumulate=True)
+    inner = envelope.get('result')
+    if isinstance(inner, dict):
+        absorb(inner.get('timings'))
+    absorb(envelope.get('timings'))
+    return merged or None
+
+
 def _extract_takeover_signal(result):
     """Read structured control outcomes, never screen text or arbitrary tool data."""
     codes = {'user_takeover', 'human_activity', 'control_interrupted',
@@ -1637,15 +1671,42 @@ class Computers:
             steps = [result]
         if not isinstance(steps, list):
             return result
+        def _merge_exclusions(container, extra_outer=None):
+            excluded = container.get('exclude_window_ids', [])
+            if not isinstance(excluded, list) or any(type(wid) is not int for wid in excluded):
+                return None
+            outer_list = extra_outer if isinstance(extra_outer, list) and all(type(wid) is int for wid in extra_outer) else []
+            return {**container, 'exclude_window_ids': sorted(set(excluded) | set(outer_list) | set(ids))}
+
         for step in steps:
-            if isinstance(step, dict) and step.get('method') == 'desktop.observe':
-                params = step.get('params', {})
-                if not isinstance(params, dict):
+            if not isinstance(step, dict):
+                continue
+            step_method = step.get('method')
+            if step_method == 'desktop.observe':
+                step_params = step.get('params', {})
+                if not isinstance(step_params, dict):
                     continue
-                excluded = params.get('exclude_window_ids', [])
-                if not isinstance(excluded, list) or any(type(wid) is not int for wid in excluded):
+                merged = _merge_exclusions(step_params)
+                if merged is not None:
+                    step['params'] = merged
+            elif step_method == 'desktop.action':
+                step_params = step.get('params', {})
+                if not isinstance(step_params, dict) or step_params.get('action') != 'clipboard_capture':
                     continue
-                step['params'] = {**params, 'exclude_window_ids': sorted(set(excluded) | set(ids))}
+                raw_action_params = step_params.get('params')
+                action_params = {} if raw_action_params is None else raw_action_params
+                if not isinstance(action_params, dict):
+                    continue
+                include_overlays = (
+                    action_params['include_overlays']
+                    if 'include_overlays' in action_params
+                    else step_params.get('include_overlays')
+                )
+                if include_overlays is True:
+                    continue
+                merged = _merge_exclusions(action_params, extra_outer=step_params.get('exclude_window_ids'))
+                if merged is not None:
+                    step['params'] = {**step_params, 'params': merged}
         return result
 
     @staticmethod
@@ -1896,6 +1957,9 @@ class Computers:
                 ink = getattr(self.service, 'ink_overlay', None)
                 lease_holder = uuid.uuid4().hex if ink and self._is_mutating_computer_call(name, arguments) else None
                 outcome = 'unavailable'
+                op_marks = {'start': time.monotonic_ns()}
+                op_reach_timings = None
+                op_timing_outcome = 'failed'
                 self.running.setdefault(sid, {})[task] = record
                 try:
                     self.activity[sid] = {'state': 'working', 'summary': 'Using the selected computer', 'canInterrupt': True, 'deviceId': identity, 'target': record['target']}
@@ -1905,14 +1969,18 @@ class Computers:
                         acquired = True
                     current()
                     if lease_holder:
+                        op_marks['lease.start'] = time.monotonic_ns()
                         generation = ink.acquire_control_lease(identity, lease_holder)
                         if not await ink.wait_for_lease_ack(identity, generation,
                                 is_local=self.manager._server(identity).get('reachLocal') is not False):
                             raise AppError('The native overlay did not confirm click-through. No computer input was dispatched.',
                                            409, code='ink_lease_ack_timeout')
+                        op_marks['lease.ack'] = time.monotonic_ns()
                         current()
                     prior_takeover = self.reobserve_required.get((sid, identity))
+                    op_marks['reach.start'] = time.monotonic_ns()
                     result = await self.tool(identity, name, arguments, guard=current)
+                    op_marks['reach.end'] = time.monotonic_ns()
                     signal = _extract_takeover_signal(result)
                     if signal:
                         raw_target = record['target']
@@ -1948,9 +2016,14 @@ class Computers:
                             except AppError:
                                 pass
                     result = self._tokenize_work_result(sid, identity, epoch, selection_epoch, result)
-                    observed_result = payload(result) if not result.get('isError') else {}
+                    try:
+                        observed_envelope = payload({**result, 'isError': False})
+                    except (ValueError, TypeError, KeyError, AppError):
+                        observed_envelope = {}
+                    observed_result = observed_envelope if not result.get('isError') else {}
                     if isinstance(observed_result, dict) and 'request_id' in observed_result and isinstance(observed_result.get('result'), dict):
                         observed_result = observed_result['result']
+                    op_reach_timings = _extract_reach_timings(observed_envelope)
                     returned_target = observed_result.get('target') if isinstance(observed_result, dict) else None
                     if result.get('isError'):
                         from .computer_resolution import invalidate_client_defaults, is_revocation_error
@@ -1985,10 +2058,32 @@ class Computers:
                                   'observation': observed}
                     if not signal:
                         outcome = 'finished' if not result.get('isError') else 'unavailable'
+                    op_timing_outcome = 'failed' if result.get('isError') else 'completed'
                 except asyncio.CancelledError:
+<<<<<<< HEAD
                     await asyncio.shield(self.interrupt(sid, origin=origin))
+=======
+                    op_timing_outcome = 'cancelled'
+                    await asyncio.shield(self.interrupt(sid))
+>>>>>>> origin/main
                     raise
                 finally:
+                    op_marks['end'] = time.monotonic_ns()
+                    perf = getattr(self.service, 'performance_diagnostics', None)
+                    if perf is not None and hasattr(perf, 'record_runtime_timing'):
+                        op_name = arguments.get('method') if name == CALL else name
+                        timing_payload = {
+                            'kind': 'reach.op',
+                            'operation': op_name if isinstance(op_name, str) else 'reach.call',
+                            'outcome': op_timing_outcome,
+                            'marks': op_marks,
+                        }
+                        if op_reach_timings:
+                            timing_payload['reachTimings'] = op_reach_timings
+                        try:
+                            perf.record_runtime_timing(sid, timing_payload)
+                        except Exception:
+                            pass
                     try:
                         if lease_holder:
                             ink.release_control_lease(identity, lease_holder)

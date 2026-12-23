@@ -210,9 +210,9 @@ async def test_new_tasks_are_distinct_user_owned_and_preserve_source_and_draft(t
         assert app._session(target)['selection'] == source['selection']
         assert not app._session(target).get('parentSessionId')
         assert app._session(target)['workspace'] == source['workspace']
-        plan = json.loads((app.data_dir / 'sessions' / target / 'configuration.json').read_text())
-        assert plan['providers'][0]['config']['default_model'] == 'test-model'
+        assert not (app.data_dir / 'sessions' / target / 'configuration.json').exists()
         controls = json.loads((app.data_dir / 'sessions' / target / 'control-state.json').read_text())
+        assert controls.get('selection') == source['selection']
         assert controls.get('task', {}).get('id') != 'must-not-copy'
         incoming = (await app.app_bridge('dispatch', {'action':'schedule.list','args':{}}, target))['result']
         assert incoming['items'] == [] and incoming['incomingRuns'][0]['id'] == run['id']
@@ -252,9 +252,13 @@ async def test_agent_new_task_choice_requires_user_provenance_and_exact_configur
         app._session(sid)['selection']['effort'] = 'low'
         with pytest.raises(AppError, match='preview changed'):
             await app.dispatch('schedule.create', request, command_id='stale')
+        # Subsequent owner model tweaks do not halt an already-authorized schedule;
+        # the scheduled run executes cleanly with the reviewed selection.
         now[0] += 61; await app.schedules.tick()
-        assert not runtime.inputs and len(app.state['sessions']) == 1
-        assert 'configuration' in app.schedules.store.get(sid, record['id'])['reviewReason']
+        run, = app.schedules.store.runs(sid)
+        assert run['phase'] == 'accepted' and len(runtime.inputs) == 1
+        assert app._session(run['destinationSessionId'])['selection']['effort'] == 'high'
+        assert app.schedules.store.get(sid, record['id'])['status'] == 'active'
     finally: await app.close()
 
 
@@ -295,7 +299,7 @@ async def test_unknown_new_task_preparation_or_submission_never_replays_after_re
     finally: await restored.close()
 
 
-@pytest.mark.parametrize('mutation', ['source_stop', 'destination_stop', 'destination_configuration', 'cancel'])
+@pytest.mark.parametrize('mutation', ['source_stop', 'destination_stop', 'cancel'])
 async def test_changes_winning_admission_leave_one_visible_destination_without_execution(tmp_path, monkeypatch, mutation):
     app, runtime, now, sid = await fixture(tmp_path, monkeypatch)
     try:
@@ -304,7 +308,6 @@ async def test_changes_winning_admission_leave_one_visible_destination_without_e
             run = app.schedules.store.runs(sid)[0]
             if mutation == 'source_stop': app._session(sid)['interruptionRevision'] = 1
             if mutation == 'destination_stop': app._session(run['destinationSessionId'])['interruptionRevision'] = 1
-            if mutation == 'destination_configuration': app._session(run['destinationSessionId'])['selection']['model'] = 'another'
             if mutation == 'cancel':
                 saved = app.schedules.store.get(sid, record['id']); saved.update(status='cancelled', revision=2); app.schedules.store.put(saved)
         runtime.before_admission = change
@@ -312,46 +315,20 @@ async def test_changes_winning_admission_leave_one_visible_destination_without_e
         assert not runtime.inputs
         run = app.schedules.store.runs(sid)[0]
         assert run['phase'] == 'skipped' and run['creationConfirmed']
-        if mutation == 'destination_configuration':
-            comparison = run['destinationConfigurationComparison']
-            assert comparison['before']['stage'] == 'destination_created'
-            assert comparison['after']['stage'] == 'input_admission'
-            assert comparison['before']['configurationHash'] == run['destinationConfigurationHash']
-            assert comparison['after']['configurationHash'] != run['destinationConfigurationHash']
-            assert comparison['changedCategories'] == ['controls.selection', 'selection']
-            assert 'selection' in run['detail']
-            assert 'another' not in json.dumps(comparison)
-            assert 'synthetic-private-value' not in json.dumps(comparison)
         assert len(app.state['sessions']) == 2
     finally: await app.close()
 
 
-@pytest.mark.parametrize('mutation', [
-    'configuration', 'configuration_without_parts', 'stop', 'stop_and_configuration',
-    'execution', 'busy', 'pending_access',
-])
-async def test_task_creation_guard_retains_only_actual_configuration_comparison(tmp_path, monkeypatch, mutation):
-    from amplifier_web.session_creation import template
+@pytest.mark.parametrize('mutation', ['stop', 'execution', 'busy', 'pending_access'])
+async def test_task_creation_guard_rejects_destination_stop_or_busy_changes(tmp_path, monkeypatch, mutation):
     app, runtime, now, sid = await fixture(tmp_path, monkeypatch)
     record, _ = await create(app, sid, now[0])
     original = app.dispatch
-    compared = {}
-    destination_reads = []
-    if mutation == 'configuration_without_parts':
-        transition = app.schedules.store.transition
-        def without_parts(*args, **kwargs):
-            if kwargs.get('creationConfirmed'):
-                kwargs['destinationConfigurationParts'] = {}
-            return transition(*args, **kwargs)
-        monkeypatch.setattr(app.schedules.store, 'transition', without_parts)
 
     async def change(action, args=None, **kwargs):
         if action == 'task.create' and kwargs.get('origin') == 'scheduler':
             target = app._session(args['sessionId'])
-            compared['before'] = template(app, target)[1]
-            if 'configuration' in mutation:
-                target['selection']['model'] = 'private-changed-model'
-            if mutation.startswith('stop'):
+            if mutation == 'stop':
                 target['interruptionRevision'] = 1
             if mutation == 'execution':
                 target['executionRevision'] = 1
@@ -359,11 +336,6 @@ async def test_task_creation_guard_retains_only_actual_configuration_comparison(
                 target['configurationBusy'] = True
             if mutation == 'pending_access':
                 target['fileAccessPending'] = True
-            compared['after'] = template(app, target)[1]
-            def observed_template(service, row):
-                destination_reads.append(row['id'])
-                return template(service, row)
-            monkeypatch.setattr('amplifier_web.scheduled_destinations.template', observed_template)
         return await original(action, args, **kwargs)
 
     app.dispatch = change
@@ -376,27 +348,7 @@ async def test_task_creation_guard_retains_only_actual_configuration_comparison(
         assert app.schedules.store.get(sid, record['id'])['status'] == 'needs_review'
         identities = {row['id'] for row in app.directory.select(limit=-1)}
         assert len(identities) == 2
-        if mutation.startswith('configuration'):
-            assert destination_reads == [run['destinationSessionId']]
-            comparison = run['destinationConfigurationComparison']
-            assert comparison['before']['stage'] == 'destination_created'
-            assert comparison['after']['stage'] == 'task_creation_admission'
-            assert comparison['before']['configurationHash'] == compared['before']['configurationHash']
-            assert comparison['after']['configurationHash'] == compared['after']['configurationHash']
-            assert comparison['before']['configurationHash'] != comparison['after']['configurationHash']
-            assert comparison['changedCategories'] == (
-                [] if mutation == 'configuration_without_parts' else ['controls.selection', 'selection'])
-            for side in ('before', 'after'):
-                assert set(comparison[side]) == {'stage', 'configurationHash', 'configurationParts'}
-            encoded = json.dumps(comparison)
-            assert all(value not in encoded for value in (
-                'private-changed-model', 'synthetic-private-value', str(tmp_path), 'test-model'))
-            public = (await app.dispatch('schedule.read', {'sessionId': sid, 'id': record['id']}))['result']['runs'][0]
-            assert public['destinationConfigurationComparison'] == comparison
-        else:
-            assert destination_reads == []
-            assert 'destinationConfigurationComparison' not in run
-            assert 'destination changed or stopped' in run['detail']
+        assert 'destination changed or stopped' in run['detail']
     finally:
         await app.close()
 

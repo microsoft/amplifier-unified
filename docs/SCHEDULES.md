@@ -28,7 +28,7 @@ The schedule stores that actor separately from its canonical conversation owner,
 with the exact access, native owner, workspace, execution and Stop revisions.
 Normal turn/child completion and host restart do not revoke accepted future work.
 Changing Full off and on does not renew an older capture. Stop, source moves,
-assignment suspension, configuration changes and exact task revisions still fence
+assignment suspension and exact task revisions (for `same_task`) still fence
 future effects. An old stopped actor cannot capture new schedule authority.
 
 Exact command retries return their original receipt without preparing a runtime
@@ -56,41 +56,47 @@ over, admission checks still prevent further effects. A startup rejection that
 leaves the schedule needing review qualifies for a failure notification.
 Ordinary missed occurrences skipped by their saved policy stay quiet.
 
-When the saved configuration for a new task changes, the due occurrence appears
-in run history as skipped before start. The schedule enters review. Its notice
-names the changed configuration categories when those are known and asks the
-owner to review the schedule. It retains the existing notification preferences.
-No worker is started and the blocked occurrence is never replayed. If the
-missed-run policy already skips that occurrence, it remains quiet. A recurring
-schedule still holds future work for review. A missed one-time schedule finishes.
-
-For `new_task`, preview also binds a hash of the source's effective configuration,
-provider/model/effort selection, budget settings, bundle, and execution workspace.
-The UI displays the workspace, bundle, model and turn cap before activation.
-Due execution rechecks this configuration and the source stop/execution revisions.
-The source objective is independent: its pause or completion does not pause a
-separately authorized new-task schedule. Pause/cancel the schedule to stop future
-creation; a source conversation Stop still requires schedule review.
+For `new_task`, preview binds the owner's workspace/location (`managed` or
+explicit folder), bundle, and model selection (without hashing or freezing the
+compiled mount plan). The UI displays the workspace, bundle, model and turn cap
+before activation. Routine app or bundle updates (such as updated built-in
+agents, hooks, or tools) do not trigger `needs_review` or block future runs;
+each occurrence boots cleanly on the current installed bundle using the reviewed
+model selection while reading lightweight user controls (`budget`, `capacity`,
+`configurator`, `mode`) from the owner's current `control-state.json` and
+carrying over the owner's current per-chat session file-access deny lists
+(`denied_write_paths`, `denied_read_paths`, and `tool-search` `denied_paths`,
+never allowlists or session-scoped module sources). Named `tool-filesystem`
+declarations in session settings are mirrored onto `tool-filesystem` and unioned
+with inherited global/workspace deny lists so fresh bundle composition cannot
+drop or shadow broader restrictions; a deny path referencing an unset required
+environment variable skips the run before destination allocation and holds the
+schedule for review. When the destination folder differs from the owner's
+history workspace (managed destinations or owners executing in a worktree), both
+the resolved source path and the rebound child path stay denied; per-chat
+allowlist narrowing does not carry over because workspace/global allowlists
+govern fresh chats. For workspace-backed schedules, a missing workspace folder
+holds the schedule for review rather than silently recreating it. The source objective is
+independent: its pause or completion does not pause a separately authorized
+new-task schedule. Pause/cancel the schedule to stop future creation; a source
+conversation Stop or execution-folder change still requires schedule review.
 
 Each new-task occurrence first durably reserves a deterministic conversation UUID
 in its `creating` receipt, then uses shared `session.create` with `select:false`
-and reviewed configuration inheritance. This copies configuration through the
-existing private override mechanism, never transcript, task/goal, execution
-receipts, approvals, usage, or workers (and source session-scoped file grants remain constrained by the destination's configured file-access policy). For
-managed chats, inherited file-access allowlists and working directories under the
-source managed folder are rebound to the freshly allocated destination folder,
-while inherited deny paths retain the original source denials alongside the
-rebound destination paths; pre-mount baseline checks project the destination's
-canonical host file-access policy so mounted admission stays aligned without
-weakening drift detection. Shared `task.create` records the fresh
-objective and finite turn cap; its identity/revision is saved before scheduled
-input admission. Recurring occurrences have distinct destinations. Creation or
-submission uncertainty retains the reserved UUID and requires inspection and
-explicit reconciliation; it never automatically retries creation or input.
-Shared creation command receipts deduplicate the exact command, and another
-command cannot overwrite that identity. Source/destination Stop, revoked Full or configuration changes winning conversation
-creation, task-control admission or scheduled input admission produce a skipped
-run, retaining any already confirmed creation. Uncertain effects remain unknown.
+and `scheduledRun` lineage. It never copies transcript, task/goal, compiled
+`effective-configuration.json` snapshots, execution receipts, approvals, usage,
+or workers. Managed chats allocate a fresh destination folder and apply the
+host's ordinary file-access policy at mount time. Shared `task.create` records
+the fresh objective and finite turn cap; its identity/revision is saved before
+scheduled input admission. Recurring occurrences have distinct destinations.
+Creation or submission uncertainty retains the reserved UUID and requires
+inspection and explicit reconciliation; it never automatically retries creation
+or input. Shared creation command receipts deduplicate the exact command, and
+another command cannot overwrite that identity. Source/destination Stop, revoked
+Full, execution-folder changes, or busy configuration transitions winning
+conversation creation, task-control admission or scheduled input admission
+produce a skipped run, retaining any already confirmed creation. Uncertain
+effects remain unknown.
 
 Run receipts remain owned by the source schedule. The exact destination can read
 that schedule's history and report its own run (`schedule.list.incomingRuns`
@@ -139,9 +145,10 @@ provider work. Live provider behavior, physical voice and deployment are not
 claimed by that fixture. Source composition and release remain integration work.
 
 New-task validation additionally covers no source objective, independent source
-pause, exact configuration hashes, mode changes, UI/agent provenance, recurring
-distinct destinations, wrong-session report rejection, creation/admission failure
-boundaries, and full host restart with no replay. The new Chromium fixture uses
+pause, reviewed bundle/model binding across owner updates, per-chat deny-list
+preservation, missing workspace refusal, mode changes, UI/agent provenance,
+recurring distinct destinations, wrong-session report rejection,
+creation/admission failure boundaries, and full host restart with no replay. The new Chromium fixture uses
 production host/worker/loop execution with a deterministic local provider and two
 real scheduled generations. It makes no paid calls and does not claim remote
 provider acceptance; same-task configured-provider evidence remains separately

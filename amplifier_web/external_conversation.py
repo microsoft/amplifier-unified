@@ -331,7 +331,7 @@ class ExternalConversations:
 
     def create(self, args, workspace):
         if args.get('location', {}).get('kind') == 'managed' or any(
-                args.get(key) for key in ('bundle', 'selection', 'inheritConfiguration', 'purpose')):
+                args.get(key) for key in ('bundle', 'selection', 'inheritConfiguration', 'scheduledRun', 'purpose')):
             raise AppError('External chats use an existing workspace and their agent’s own configuration.')
         if args.get('externalAgentId') and args.get('externalAgentIds'):
             raise AppError('Choose one external agent selection, not both forms.')

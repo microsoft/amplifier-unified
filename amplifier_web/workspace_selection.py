@@ -10,7 +10,7 @@ from pathlib import Path
 import uuid
 import time
 
-from .errors import _error
+from .errors import AppError, _error
 from amplifier_workspace_metadata import edit, local_location, register
 
 
@@ -125,6 +125,19 @@ def select_session_workspace(state, session):
     _select_registration(state, row)
     if changed:
         state["canvas"]["open"] = False
+
+
+def _existing_workspace_folder(raw_path):
+    """Require an existing workspace folder without creating directories."""
+    if not raw_path.strip():
+        _error("Enter a folder path for the workspace.")
+    try:
+        path = Path(raw_path).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        _error(f"Could not access the workspace folder: {exc}")
+    if not path.is_dir():
+        raise AppError("The scheduled workspace folder is unavailable.", 409, code="scheduled_workspace_unavailable")
+    return path
 
 
 def _create_workspace_folder(raw_path):
