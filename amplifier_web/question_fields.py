@@ -11,14 +11,20 @@ FIELD_ID_PATTERN = r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
 FIELD_ID_RE = re.compile(FIELD_ID_PATTERN)
 FIELD_TEXT_LIMIT = 500
 
-# Reject ASCII control characters (including \r, \n, NUL) and Unicode line/paragraph separators.
+# Exact ECMAScript WhiteSpace + LineTerminator characters matched by String.prototype.trim().
+_ECMA_WS = (
+    '\t\n\x0b\x0c\r \xa0\u1680'
+    '\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a'
+    '\u2028\u2029\u202f\u205f\u3000\ufeff'
+)
+# Reject ASCII control characters (including \r, \n, \t, NUL) and Unicode line/paragraph separators.
 _FORBIDDEN_SINGLE_LINE_RE = re.compile(r'[\x00-\x1f\x7f\u0085\u2028\u2029]')
-_MD_ESCAPE_RE = re.compile(r'([\\*_\[\]`<>])')
+_MD_ESCAPE_RE = re.compile(r'([\\*_\[\]`<>~])')
 
 
 def _js_trim(value: str) -> str:
-    """Trim whitespace matching ECMAScript String.prototype.trim() (including U+FEFF)."""
-    return value.strip().strip('\ufeff').strip()
+    """Trim whitespace matching ECMAScript String.prototype.trim() in one pass."""
+    return value.strip(_ECMA_WS)
 
 
 def _require_single_line(value: str, what: str) -> str:
@@ -76,9 +82,9 @@ def _normalize_text_field(fid: str, item: dict[str, Any], field: dict[str, Any])
     if ph is not None:
         if not isinstance(ph, str):
             raise AppError(f'Placeholder for field {fid!r} must be a string.')
+        _require_single_line(ph, f'Placeholder for field {fid!r}')
         trimmed_ph = _js_trim(ph)
         if trimmed_ph:
-            _require_single_line(trimmed_ph, f'Placeholder for field {fid!r}')
             if len(trimmed_ph) > 120:
                 raise AppError(f'Placeholder for field {fid!r} must be at most 120 characters.')
             field['placeholder'] = trimmed_ph
@@ -103,21 +109,21 @@ def _normalize_select_field(fid: str, item: dict[str, Any], field: dict[str, Any
         raw_val, raw_lbl = opt.get('value'), opt.get('label')
         if not isinstance(raw_val, str) or not isinstance(raw_lbl, str):
             raise AppError(f'Select field {fid!r} options need string values and labels.')
+        _require_single_line(raw_val, f'Option value in select field {fid!r}')
+        _require_single_line(raw_lbl, f'Option label in select field {fid!r}')
         val = _js_trim(raw_val)
         olabel = _js_trim(raw_lbl)
         if not val or len(val) > 100 or not olabel or len(olabel) > 120 or val in opt_seen:
             raise AppError(f'Select field {fid!r} options need unique non-empty values and labels.')
-        _require_single_line(val, f'Option value in select field {fid!r}')
-        _require_single_line(olabel, f'Option label in select field {fid!r}')
         opt_seen.add(val)
         entry: dict[str, Any] = {'value': val, 'label': olabel}
         odesc = opt.get('description')
         if odesc is not None:
             if not isinstance(odesc, str):
                 raise AppError(f'Option description in select field {fid!r} must be a string.')
+            _require_single_line(odesc, f'Option description in select field {fid!r}')
             trimmed_odesc = _js_trim(odesc)
             if trimmed_odesc:
-                _require_single_line(trimmed_odesc, f'Option description in select field {fid!r}')
                 if len(trimmed_odesc) > 300:
                     raise AppError(f'Option description in select field {fid!r} must be at most 300 characters.')
                 entry['description'] = trimmed_odesc
@@ -151,6 +157,7 @@ def normalize_fields(raw_fields: Any) -> list[dict[str, Any]]:
         raw_id, raw_lbl, raw_type = item.get('id'), item.get('label'), item.get('type')
         if not isinstance(raw_id, str) or not isinstance(raw_lbl, str) or not isinstance(raw_type, str):
             raise AppError('Each question field requires string id, label, and type.')
+        _require_single_line(raw_lbl, 'Field label')
         fid = _js_trim(raw_id)
         label = _js_trim(raw_lbl)
         ftype = _js_trim(raw_type)
@@ -158,7 +165,6 @@ def normalize_fields(raw_fields: Any) -> list[dict[str, Any]]:
             raise AppError('Question fields require unique valid IDs.')
         if not label or len(label) > 120:
             raise AppError(f'Question field {fid!r} requires a non-empty label up to 120 characters.')
-        _require_single_line(label, f'Label for field {fid!r}')
         if ftype not in {'text', 'select', 'boolean'}:
             raise AppError(f'Unsupported question field type {ftype!r}.')
         seen.add(fid)
@@ -170,9 +176,9 @@ def normalize_fields(raw_fields: Any) -> list[dict[str, Any]]:
         if desc is not None:
             if not isinstance(desc, str):
                 raise AppError(f'Description for field {fid!r} must be a string.')
+            _require_single_line(desc, f'Description for field {fid!r}')
             trimmed_desc = _js_trim(desc)
             if trimmed_desc:
-                _require_single_line(trimmed_desc, f'Description for field {fid!r}')
                 if len(trimmed_desc) > 300:
                     raise AppError(f'Description for field {fid!r} must be at most 300 characters.')
                 field['description'] = trimmed_desc
@@ -219,10 +225,13 @@ def validate_field_values(fields: list[dict[str, Any]], raw_values: Any) -> tupl
             cleaned[fid] = val
             lines.append(f"- **{safe_label}:** {_escape_md(match['label'])}")
         else:
-            if present and not isinstance(val, str):
-                raise AppError(f'Field {fid!r} expects a string value.')
-            tval = '' if not present else _js_trim(val)
-            _require_single_line(tval, f'Field {fid!r}')
+            if present:
+                if not isinstance(val, str):
+                    raise AppError(f'Field {fid!r} expects a string value.')
+                _require_single_line(val, f'Field {fid!r}')
+                tval = _js_trim(val)
+            else:
+                tval = ''
             if len(tval) > FIELD_TEXT_LIMIT:
                 raise AppError(f'Field {fid!r} must be at most {FIELD_TEXT_LIMIT} characters.')
             if not tval and field.get('required'):
