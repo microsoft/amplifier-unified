@@ -20,6 +20,9 @@ async def client_context(request, handler):
     if request.path == '/api/connections/v1' or request.path.startswith('/api/connections/v1/'):
         # Device enrollment is independent of conversation/view attachment.
         return await handler(request)
+    if request.path.startswith('/api/setup-proxy-session/'):
+        # Opaque-sandbox setup proxy requests never bind an Amplifier client or principal.
+        return await handler(request)
     service = request.app["service"]
     header = request.headers.get("X-Amplifier-Client")
     query = request.query.get("clientId")

@@ -18,7 +18,7 @@ INLINE_KINDS = frozenset({'markdown', 'text', 'code', 'json', 'jsonl', 'image', 
 CAPABILITIES = ['canvas.resource.read', 'canvas.view.update', 'canvas.view.report']
 LABELS = {'markdown': 'Markdown', 'text': 'Plain text', 'code': 'Code', 'json': 'JSON', 'jsonl': 'JSON lines',
           'image': 'Image', 'gif': 'Retained GIF', 'pdf': 'PDF', 'html': 'HTML', 'babylon': '3D scene', 'mermaid': 'Mermaid', 'dot': 'Graphviz',
-          'a2ui': 'Interactive controls', 'browser': 'Website', 'mcp-app': 'Tool app', 'canvas-app': 'Interactive surface', 'settings': 'Settings', 'context-inspector': 'Context inspector'}
+          'a2ui': 'Interactive controls', 'browser': 'Website', 'mcp-app': 'Tool app', 'canvas-app': 'Interactive surface', 'settings': 'Settings', 'context-inspector': 'Context inspector', 'setup-proxy': 'Local setup'}
 BUILTINS = {'builtin.canvas.' + kind: {'id': 'builtin.canvas.' + kind, 'label': label,
     'version': '1.0.0', 'apiVersion': '1.0', 'profile': PROFILE, 'stateSchema': 'canvas-view-v1',
     'capabilities': CAPABILITIES, 'resourceKinds': [kind]} for kind, label in LABELS.items()}
@@ -293,7 +293,10 @@ class CanvasViews:
             if not current:
                 fail('Unknown canvas view.', 404)
             identity = current['resourceId']
-        row = self.artifact(identity)
+        if view_id == 'primary' and current.get('kind') == 'setup-proxy':
+            row = copy.deepcopy(current)
+        else:
+            row = self.artifact(identity)
         if view_id != 'primary':
             if (row.get('sessionId') != self.service.state.get('selectedSessionId')
                     or row.get('workspaceId') != self.service.state.get('selectedWorkspaceId')):
@@ -301,8 +304,9 @@ class CanvasViews:
             if current.get('questionId'):
                 self.service.questions.review_artifact(row['sessionId'], current['questionId'],
                     current['questionContentRevision'], identity, current['selectedVersion'])
-        from .canvas_versions import view_definition
-        row = view_definition(row, current, self.service.db)
+        if row.get('kind') != 'setup-proxy':
+            from .canvas_versions import view_definition
+            row = view_definition(row, current, self.service.db)
         preference = self.preference(view_id, row)
         previous_binding = record.get(view_id + 'Binding')
         visible_binding = (previous_binding[2] if record.get('retained') and previous_binding else bool(current.get('open'))) if view_id == 'primary' else True
@@ -422,7 +426,7 @@ class CanvasViews:
                 'selectedVersion': row.get('selectedVersion'),
                 'runningVersion': row.get('runningVersion'),
                 'previewRetained': row.get('previewRetained', False),
-                'latestStateRevision': self.artifact(row['id']).get('app', {}).get('stateRevision'),
+                'latestStateRevision': (None if row.get('kind') == 'setup-proxy' else self.artifact(row['id']).get('app', {}).get('stateRevision')),
                 'latestVersion': row.get('latestVersion', row.get('app', {}).get('revision', row.get('revision', 1))),
                 'versions': [{k: item.get(k) for k in ('version', 'title', 'createdAt')} for item in row.get('app', {}).get('versions', row.get('versions', []))],
                 'activation': preference.get('activation'),

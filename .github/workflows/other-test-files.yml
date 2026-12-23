@@ -85,6 +85,7 @@ on:
       - tests/test_reset.py
       - tests/test_sandbox_guest_reach.py
       - tests/test_sealed_bundle_bytecode.py
+      - tests/test_setup_proxy.py
       - tests/test_stage2a0.py
       - tests/test_stage2b1_streaming.py
       - tests/test_stage2c_effective_index.py
@@ -196,6 +197,7 @@ jobs:
           tests/test_reset.py
           tests/test_sandbox_guest_reach.py
           tests/test_sealed_bundle_bytecode.py
+          tests/test_setup_proxy.py
           tests/test_stage2a0.py
           tests/test_stage2b1_streaming.py
           tests/test_stage2c_effective_index.py

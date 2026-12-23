@@ -46,7 +46,7 @@ def presentation(state, row):
 def remember(state, db):
     rows = state.setdefault('canvasArtifacts', [])
     canvas = state.get('canvas', {})
-    if not canvas.get('kind') or canvas.get('placeholder') or canvas.get('app'):
+    if not canvas.get('kind') or canvas.get('placeholder') or canvas.get('app') or canvas.get('kind') == 'setup-proxy':
         return
     if canvas.get('renderReports', {}).get('stored-source', {}).get('status') == 'error' and not any(key in canvas for key in ('content', 'surface', 'mediaReference')):
         return

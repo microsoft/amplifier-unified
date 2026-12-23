@@ -437,6 +437,8 @@ from .deliverable_verification import definitions as verification_definitions
 VERIFICATION_ACTIONS = _register_actions(verification_definitions(schema, string))
 from .provider_handoff import ProviderHandoffs, definitions as provider_handoff_definitions
 PROVIDER_HANDOFF_ACTIONS = _register_actions(provider_handoff_definitions(schema, string))
+from .setup_proxy import SetupProxyManager, definitions as setup_proxy_definitions
+SETUP_PROXY_ACTIONS = _register_actions(setup_proxy_definitions(schema, string))
 
 from .session_identity import ID_ACTIONS as SESSION_ID_ACTIONS
 # Host-owned classifications, not capabilities inferred from an action's suffix.
@@ -458,6 +460,7 @@ for _access, _actions in {
         "worktree.remove", "worktree.archive", "worktree.restore", "worktree.reconcile",
         "coordination.intent",
         "requestedReturn.cancel",
+        "setupProxy.keepOpen", "setupProxy.end",
     },
     "presentation": {
         *SETTINGS_NAVIGATION,
@@ -469,6 +472,7 @@ for _access, _actions in {
         "instanceBranding.get",
         "verification.surfaces",
         "providerHandoff.status",
+        "setupProxy.status",
         "settings.connection.services",
         "session.inspect", "session.titlePreview", "session.history", "session.deletePreview", "session.export",
         "session.exportDeliver", "session.sharePreview", "session.shareRead", "session.shareList",
@@ -488,6 +492,7 @@ for _access, _actions in {
         "instanceBranding.update", "instanceBranding.reset",
         "verification.fast", "verification.deep",
         "providerHandoff.request",
+        "setupProxy.request",
         *configuration_recovery_definitions(schema, string),
         *patch_placement_definitions(schema, string),
         "worktree.create", "worktree.attach", "worktree.handoff",
@@ -858,6 +863,7 @@ class AppService:
         from .configuration_authority import ConfigurationAuthority
         self.configuration_authority = ConfigurationAuthority(self)
         self.provider_handoff = ProviderHandoffs(self)
+        self.setup_proxy = SetupProxyManager(self)
         from .access_mode import AccessMode
         self.access_mode = AccessMode(self)
         from .assignments import Assignments
@@ -2037,6 +2043,8 @@ class AppService:
             return self.configuration_authority.request_view(session, approval['id'])['requestHash']
         if approval['id'].startswith('provider-handoff:'):
             return self.provider_handoff.request_hash(approval['id'])
+        if approval['id'].startswith('setup-proxy:'):
+            return self.setup_proxy.request_hash(approval['id'])
         value = {'approval': approval, 'workspace': session['workspace'],
                  'interruptionRevision': session.get('interruptionRevision', 0),
                  'executionRevision': session.get('executionRevision', 0)}
@@ -2603,6 +2611,9 @@ class AppService:
         if action == 'approval.respond' and args['id'].startswith('provider-handoff:'):
             return await self.provider_handoff.decide(args, origin, command_id,
                                                       admission_check=admission_check)
+        if action == 'approval.respond' and args['id'].startswith('setup-proxy:'):
+            return await self.setup_proxy.decide(args, origin, command_id,
+                                                 admission_check=admission_check)
         guard_history_action(self, action, args, origin, caller_session_id)
         if action.startswith('session.suggestion.'):
             return {'accepted': True, 'result': await self.prompt_suggestions.dispatch(
@@ -2956,6 +2967,11 @@ class AppService:
             return await verification_dispatch(self, action, args, origin, caller_session_id, admission_check=admission_check)
         if action in PROVIDER_HANDOFF_ACTIONS:
             return await self.provider_handoff.dispatch(
+                action, args, origin, command_id, caller_session_id,
+                admission_check=admission_check,
+            )
+        if action in SETUP_PROXY_ACTIONS:
+            return await self.setup_proxy.dispatch(
                 action, args, origin, command_id, caller_session_id,
                 admission_check=admission_check,
             )
@@ -3486,6 +3502,8 @@ class AppService:
             from .canvas_library import remember, fork_artifacts
             if action != "session.create" or args.get("select", True):
                 self.canvas_views.guard_transition(action, args)
+            if action == 'canvas.close':
+                self.setup_proxy.end_for_canvas_close(self.state.get('canvas'))
             if action == 'canvas.close' and client_id is not None:
                 views = self.canvas_views.record()
                 views.pop('retained', None)
@@ -6675,8 +6693,9 @@ class AppService:
                     approval = next((a for a in session['approvals'] if a['id'] == identity), None)
                     if not approval or approval.get('status') != 'pending':
                         return
-                elif identity.startswith('provider-handoff:') or payload.get('kind') == 'provider-handoff':
-                    # The host owns provider-handoff cards exclusively; a worker
+                elif (identity.startswith(('provider-handoff:', 'setup-proxy:'))
+                      or payload.get('kind') in {'provider-handoff', 'setup-proxy'}):
+                    # The host owns provider-handoff and setup-proxy cards exclusively; a worker
                     # cannot forge or replace one via approval.requested.
                     return
                 else:
@@ -6696,7 +6715,7 @@ class AppService:
                     self.ink_overlay.notify_approval(session["id"])
             elif kind == "approval.resolved":
                 resolved_id = payload.get("id")
-                if isinstance(resolved_id, str) and resolved_id.startswith("provider-handoff:"):
+                if isinstance(resolved_id, str) and resolved_id.startswith(("provider-handoff:", "setup-proxy:")):
                     return
                 for approval in session["approvals"]:
                     if approval["id"] == resolved_id:
@@ -7648,6 +7667,8 @@ class AppService:
         await self.computer_visual.close()
         if getattr(self, 'provider_handoff', None) is not None:
             self.provider_handoff.close()
+        if getattr(self, 'setup_proxy', None) is not None:
+            self.setup_proxy.close()
         await self.schedules.close()
         if getattr(self, '_storage_scans', None):
             await self._storage_scans.close()
