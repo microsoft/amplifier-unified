@@ -484,7 +484,7 @@ def discover_connections(
     ineligible: list[dict[str, Any]] = []
 
     for option_id, module, label, config, row in _iter_provider_rows(rows):
-        if not module:
+        if not isinstance(row.get('module'), str) or not module:
             continue
         if row.get('enabled') is False or provider_dropped(row, user_settings):
             ineligible.append({
@@ -557,6 +557,8 @@ def resolve_secret_for_option(
     for cur_id, module, label, config, row in _iter_provider_rows(rows):
         if cur_id != option_id:
             continue
+        if not isinstance(row.get('module'), str) or not module:
+            raise AppError('Selected provider connection is malformed.', 409, code='credential_ineligible')
         if row.get('enabled') is False or provider_dropped(row, user_settings):
             raise AppError('Selected provider connection is disabled.', 409, code='credential_ineligible')
         if module in EXPLICIT_INELIGIBLE_MODULES:
@@ -742,6 +744,11 @@ def _deliver_private_file(target: TargetSpec, secret_value: str, *, temp_name: s
         err.temp_cleaned = temp_cleaned  # type: ignore[attr-defined]
         raise err from exc
     finally:
+        if created_temp and not committed and not temp_cleaned:
+            try:
+                os.unlink(temp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
         os.close(dir_fd)
 
 

@@ -286,12 +286,14 @@ class ProviderHandoffs:
             if state == 'pending_approval':
                 record['state'] = 'failed'
                 record['reason'] = 'host_restarted'
+                record.pop('options', None)
                 record['updatedAt'] = now
                 changed = True
                 self._update_session_card(record, status='expired', outcome='failed', reason='host_restarted')
             elif state == 'delivering':
                 record['state'] = 'unknown'
                 record['reason'] = 'interrupted_during_delivery'
+                record.pop('options', None)
                 record['updatedAt'] = now
                 changed = True
                 self._update_session_card(record, status='retired', outcome='unknown', reason='interrupted_during_delivery')
@@ -822,8 +824,9 @@ class ProviderHandoffs:
             allow_replace = bool(record.get('replacesExisting'))
 
             # Copy-before-store so a Phase-1 persistence failure leaves pending_approval intact.
+            # Drop server-side options/digests once live binding has been verified.
             delivering_record = {
-                **record,
+                **{k: v for k, v in record.items() if k != 'options'},
                 'state': 'delivering',
                 'selectedOptionId': option_id,
                 'providerLabel': resolved.provider_label,

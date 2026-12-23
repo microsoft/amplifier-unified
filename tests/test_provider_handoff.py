@@ -692,12 +692,22 @@ async def test_two_phase_recovery_duplicate_decision_cleanup_retry_and_timeout(h
         assert dup_after['result']['state'] == 'unknown'
         st_un = await restarted1.dispatch('providerHandoff.status', {'sessionId': sid, 'requestId': 'req-unanswered'}, origin='ui')
         assert st_un['result']['state'] == 'failed'
-        # Verify cleanupTempFile was preserved in SQLite for next restart retry
+        # Verify cleanupTempFile was preserved AND options/credentialDigest were pruned on BOTH restarted records!
         row = restarted1.db.execute(
             'SELECT value FROM shell_records WHERE kind = ? AND id = ?',
             (HANDOFF_RECORD_KIND, 'req-post-fail'),
         ).fetchone()
-        assert json.loads(row[0])['cleanupTempFile'] == leftover_tmp
+        parsed_post = json.loads(row[0])
+        assert parsed_post['cleanupTempFile'] == leftover_tmp
+        assert 'options' not in parsed_post
+
+        row_un = restarted1.db.execute(
+            'SELECT value FROM shell_records WHERE kind = ? AND id = ?',
+            (HANDOFF_RECORD_KIND, 'req-unanswered'),
+        ).fetchone()
+        parsed_un = json.loads(row_un[0])
+        assert parsed_un['state'] == 'failed'
+        assert 'options' not in parsed_un
     finally:
         await restarted1.close()
 
