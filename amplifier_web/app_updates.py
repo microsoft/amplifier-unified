@@ -574,7 +574,7 @@ async def check(*, channel=None):
     try:
         selected = await asyncio.to_thread(release_channels.resolve, chosen)
         recipe = selected['recipe']
-        installed = current_delivery()
+        installed = await asyncio.to_thread(current_delivery)
         current_recipe = installed.get('recipe') if installed else None
         comparison = release_channels.compare(recipe, version=__version__, installed_recipe=current_recipe)
         available = comparison == 'update'
@@ -648,20 +648,25 @@ async def _composed_bootstrap_ready(home=None):
     from .host.config import app_home
     from .consumer_updates import running_runtime
     home = app_home() if home is None else home
-    selected = active(home)
-    if running_runtime(home) is not None:
-        from .consumer_installation import record
-        stable = Path(record(home)['bootstrap']).resolve()
-    else:
+    def read_packaged():
+        selected = active(home)
+        if running_runtime(home) is not None:
+            from .consumer_installation import record
+            return selected, Path(record(home)['bootstrap']).resolve()
+        return selected, None
+    selected, stable = await asyncio.to_thread(read_packaged)
+    if stable is None:
         _, _, _, installed = await installed_target()
         stable = Path(installed['installation']).resolve()
-    prefix = Path(sys.prefix).resolve()
-    if not Path(__file__).resolve().is_relative_to(prefix) or not supports(stable):
-        return False
-    if selected is None:
-        return prefix == stable
-    return (prefix == selected['prefix'].resolve()
-            and selected['bootstrap'] == bootstrap_identity(stable))
+    def check_binding():
+        prefix = Path(sys.prefix).resolve()
+        if not Path(__file__).resolve().is_relative_to(prefix) or not supports(stable):
+            return False
+        if selected is None:
+            return prefix == stable
+        return (prefix == selected['prefix'].resolve()
+                and selected['bootstrap'] == bootstrap_identity(stable))
+    return await asyncio.to_thread(check_binding)
 
 
 async def _require_composed_bootstrap(release, home):
@@ -673,9 +678,13 @@ async def _require_composed_bootstrap(release, home):
 async def stage(manager, *, feature=None, request_id=None):
     review_mode.require_public_host(__version__)
     from .app_features import selection
+    if feature:
+        # Warm the _observed_runtime cache off-loop before synchronous selection() reads it.
+        from .consumer_updates import running_runtime
+        await asyncio.to_thread(running_runtime, manager.home)
     selected = selection(manager, feature, request_id) if feature else None
     revision = selected['hostApp']['revision'] if selected else manager.service.state['updates'].get('application',{}).get('revision')
-    extras = validated_extras(selected['extras'] if selected else installed_extras())
+    extras = validated_extras(selected['extras'] if selected else await asyncio.to_thread(installed_extras))
     manager.diagnostics.begin('application',revision,application_extras=extras)
     manager.diagnostics.record('stage','started')
     try:await _stage(manager, selected=selected, extras=extras)
@@ -704,7 +713,7 @@ async def _stage(manager, *, selected=None, extras):
     revision=release['revision']
     if not re.fullmatch('[0-9a-f]{40}',revision):raise ValueError('Invalid release revision')
     from .consumer_updates import running_runtime
-    packaged = running_runtime(manager.home)
+    packaged = await asyncio.to_thread(running_runtime, manager.home)
     if packaged is not None or release.get('consumerBundle') is not None:
         if selected:
             raise ValueError('Packaged optional capability updates require a complete selected payload.')
@@ -716,7 +725,7 @@ async def _stage(manager, *, selected=None, extras):
     env={**git_environment(),'UV_TOOL_DIR':str(folder/'tools'),'UV_TOOL_BIN_DIR':str(folder/'bin')}
     uv=shutil.which('uv')
     if not uv:raise ValueError('Install uv before updating the application')
-    host_graph=manager.diagnostics.sync('host-components',components.installed_graph)
+    host_graph=await manager.diagnostics.run('host-components',asyncio.to_thread,components.installed_graph)
     resolution_args=['--upgrade','--refresh']
     if selected:
         # This explicit addition must not opportunistically upgrade or omit a
@@ -784,7 +793,7 @@ async def _stage_consumer(manager, release, extras):
     folder = directory(manager.home, release['revision'], generation)
     # Download belongs to the attempt, outside the not-yet-created generation.
     download_folder = manager.directory / 'consumer-downloads' / generation
-    host_graph = manager.diagnostics.sync('host-components', components.installed_graph)
+    host_graph = await manager.diagnostics.run('host-components', asyncio.to_thread, components.installed_graph)
     total_bytes = None
     if selection.get('kind') == 'composed':
         from . import release_channels
@@ -1133,7 +1142,7 @@ async def _activate(manager, *, force=None):
         raise ValueError('App release must pass isolated validation before activation')
     artifacts.stable_version(validated.get('version'))
     from . import consumer_updates
-    consumer = (consumer_updates.selected_runtime(folder, validated)
+    consumer = (await consumer_updates._preparation_file_work(consumer_updates.selected_runtime, folder, validated)
                 if 'consumerBundle' in validated else None)
     if consumer is not None and validated['consumerBundle'] != release.get('consumerBundle'):
         raise ValueError('The selected consumer release changed after qualification')
@@ -1154,7 +1163,7 @@ async def _activate(manager, *, force=None):
             validate_selection(manager, selected, extras)
             extras_match=True
         else:
-            extras_match=extras==installed_extras()
+            extras_match=extras==await asyncio.to_thread(installed_extras)
     except ValueError:
         extras_match=False
     if not extras_match:
@@ -1172,7 +1181,8 @@ async def _activate(manager, *, force=None):
         if validated.get('generation')!=generation or components.digest(graph)!=validated.get('componentDigest'):
             raise ValueError('The component receipt does not match this application generation')
         host_graph=components.validate_graph(validated.get('hostGraph'))
-        if components.digest(host_graph)!=validated.get('hostDigest') or components.installed_graph()!=host_graph:
+        current_host_graph = await asyncio.to_thread(components.installed_graph)
+        if components.digest(host_graph)!=validated.get('hostDigest') or current_host_graph!=host_graph:
             raise ValueError('The installed host components changed after validation; prepare a new candidate')
         if (folder/'components.txt').read_text()!=components.requirements(graph):
             raise ValueError('The component resolution changed after validation')
@@ -1238,7 +1248,7 @@ async def _activate(manager, *, force=None):
         from .application_generations import bootstrap_identity
         try:
             old_pointer = active(manager.home)
-            previous_runtime = consumer_updates.running_runtime(manager.home)
+            previous_runtime = await asyncio.to_thread(consumer_updates.running_runtime, manager.home)
             old_prefix = previous_runtime.folder / 'python' if previous_runtime is not None else Path(installed_python).parent.parent
             if old_prefix.resolve() != (old_pointer['prefix'] if old_pointer else bootstrap).resolve():
                 raise ValueError('The serving interpreter does not match the previous launch target')
@@ -1253,7 +1263,7 @@ async def _activate(manager, *, force=None):
                 'identity': dict(manager.running_identity),
                 'graph': sorted([*host_graph, running_app], key=lambda row: row['name'])}
             if previous_runtime is not None:
-                recovery['consumerBundle'] = consumer_updates.current_delivery(manager.home)
+                recovery['consumerBundle'] = await asyncio.to_thread(consumer_updates.current_delivery, manager.home)
                 recovery['consumerFolder'] = str(previous_runtime.folder)
         except (OSError, ValueError, metadata.PackageNotFoundError) as error:
             raise ValueError('Windows activation requires a verified untouched previous installation for recovery; '
@@ -1503,9 +1513,9 @@ async def restore_promoted_application(manager, promoted, recovery, bootstrap):
     probe_options = {}
     if recovery.get('consumerBundle'):
         from .consumer_updates import running_runtime, current_delivery
-        previous_runtime = running_runtime(manager.home)
+        previous_runtime = await asyncio.to_thread(running_runtime, manager.home)
         if (previous_runtime is None or str(previous_runtime.folder) != recovery.get('consumerFolder')
-                or current_delivery(manager.home) != recovery['consumerBundle']):
+                or await asyncio.to_thread(current_delivery, manager.home) != recovery['consumerBundle']):
             raise ValueError('The previous consumer installation changed during recovery')
         probe_options = {'env': {**os.environ, **previous_runtime.environment()}}
     output = await manager.diagnostics.run('replacement-previous-probe', process,

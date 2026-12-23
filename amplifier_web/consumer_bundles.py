@@ -319,6 +319,25 @@ def _stage_directory(path, root):
             raise
 
 
+def _ensure_stage_directory(path, root, created):
+    """Create each uncached ancestor parent-first, only inside the newly owned stage."""
+    if path in created:
+        return
+    missing, current = [], path
+    while current not in created:
+        if current == root:
+            created.add(root)
+            break
+        parent = current.parent
+        if parent == current:
+            raise ValueError("Staging directory escaped its owned root")
+        missing.append(current)
+        current = parent
+    for directory in reversed(missing):
+        _stage_directory(directory, root)
+        created.add(directory)
+
+
 def stage_bundle(source, destination, *, expected_sha256, target, on_created=None):
     """Copy a verified payload into a new owned stage; never touch a live host."""
     if expected_sha256 is None:
@@ -330,6 +349,7 @@ def stage_bundle(source, destination, *, expected_sha256, target, on_created=Non
     if _io_path(destination.parent).resolve() != _io_path(destination.parent):
         raise ValueError("Staging parent cannot contain links")
     _create_stage_dir(destination)  # No existing directory is ever reused or removed.
+    created = {destination}
     handed_off = False
     try:
         if on_created is not None:
@@ -338,7 +358,7 @@ def stage_bundle(source, destination, *, expected_sha256, target, on_created=Non
         for entry in value["files"]:
             relative = _path(entry["path"])
             output = destination / relative
-            _stage_directory(output.parent, destination)
+            _ensure_stage_directory(output.parent, destination, created)
             with _io_path(source / relative).open("rb") as incoming, _io_path(output).open("xb") as outgoing:
                 shutil.copyfileobj(incoming, outgoing, length=1024 * 1024)
             _io_path(output).chmod(entry["mode"])
@@ -453,12 +473,13 @@ def _extract_archive(archive, destination, *, expected_archive_sha256, expected_
         if _io_path(destination.parent).resolve() != _io_path(destination.parent):
             raise ValueError("Staging parent cannot contain links")
         _create_stage_dir(destination)
+        created = {destination}
         try:
             for info in package.infolist():
                 if check_cancelled is not None:
                     check_cancelled()
                 path = destination / _path(info.filename)
-                _stage_directory(path.parent, destination)
+                _ensure_stage_directory(path.parent, destination, created)
                 with package.open(info) as incoming, _io_path(path).open("xb") as outgoing:
                     _copy_member(incoming, outgoing, info.file_size, check_cancelled=check_cancelled)
                 _io_path(path).chmod(0o644 if info.filename == MANIFEST else wanted[info.filename]["mode"])

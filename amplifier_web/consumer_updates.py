@@ -8,6 +8,7 @@ remain responsible for switching a serving installation.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 from functools import lru_cache
 import os
@@ -28,6 +29,12 @@ from .consumer_runtime import load_runtime
 
 TARGETS = {f"{system}-{arch}" for system in ("darwin", "windows", "linux")
            for arch in ("aarch64", "x86_64")}
+# Cooperative deadline shared across candidate extraction, verification, and
+# qualification probes. Generous enough for slow antivirus-scanned Windows
+# volumes while preventing indefinite staging wedges; worker threads still
+# settle cleanly at their next cancellation checkpoint before returning.
+STAGE_CANDIDATE_TIMEOUT = 1800
+_UNSET = object()
 
 
 def validate_delivery(value, *, version, target):
@@ -281,7 +288,8 @@ async def qualify_runtime(runtime, *, run=None):
 
 
 async def stage_candidate(home, archive, *, delivery, revision, version, target,
-                          generation=None, run=None, publish_receipt=True):
+                          generation=None, run=None, publish_receipt=True,
+                          stage_timeout=_UNSET):
     """Expand and qualify offline; leave activation to the existing update owner.
 
     A bounded selection receipt owns the new files before qualification. Failed
@@ -303,20 +311,22 @@ async def stage_candidate(home, archive, *, delivery, revision, version, target,
         "generation": generation, "version": version, "consumerBundle": delivery}), **options)
     validated = {"revision": revision, "generation": generation, "version": version,
                  "extras": [], "consumerBundle": delivery}
-    if delivery.get("kind") == "composed":
-        from .consumer_composition import compose_runtime
-        source = Path(archive).absolute()
-        if source.is_symlink() or not source.is_dir() or source.resolve() != source:
-            raise ValueError("Composition inputs must be an ordinary staged directory")
-        runtime = await _preparation_file_work(compose_runtime,
-            source / "application.zip", source / "runtime.zip", source / "manifest.json",
-            folder / "payload", recipe=delivery["recipe"])
-        if runtime.manifest["source"] != revision or runtime.manifest["version"] != version:
-            raise ValueError("Consumer payload differs from its qualified release")
-    else:
-        await _preparation_file_work(stage_payload, archive, folder / "payload", delivery)
-        runtime = await _preparation_file_work(selected_runtime, folder, validated)
-    qualification = await qualify_runtime(runtime, run=run)
+    timeout = STAGE_CANDIDATE_TIMEOUT if stage_timeout is _UNSET else stage_timeout
+    async with asyncio.timeout(timeout):
+        if delivery.get("kind") == "composed":
+            from .consumer_composition import compose_runtime
+            source = Path(archive).absolute()
+            if source.is_symlink() or not source.is_dir() or source.resolve() != source:
+                raise ValueError("Composition inputs must be an ordinary staged directory")
+            runtime = await _preparation_file_work(compose_runtime,
+                source / "application.zip", source / "runtime.zip", source / "manifest.json",
+                folder / "payload", recipe=delivery["recipe"])
+            if runtime.manifest["source"] != revision or runtime.manifest["version"] != version:
+                raise ValueError("Consumer payload differs from its qualified release")
+        else:
+            await _preparation_file_work(stage_payload, archive, folder / "payload", delivery)
+            runtime = await _preparation_file_work(selected_runtime, folder, validated)
+        qualification = await qualify_runtime(runtime, run=run)
     validated.update(qualification)
     graph = qualification["componentGraph"]
     write_private(folder / "components.txt", components.requirements(graph), **options)
