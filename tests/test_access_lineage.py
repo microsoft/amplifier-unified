@@ -391,8 +391,7 @@ async def test_scheduled_origin_requires_the_reserved_source_run_and_destination
             await app.dispatch('session.create', {'id': identity, 'select': False,
                 'workspace': record['newTaskConfiguration']['workspace'],
                 'bundle': record['newTaskConfiguration']['bundle'],
-                'inheritConfiguration': {'sessionId': source_id, 'scheduledRunId': run_id,
-                    'configurationHash': record['newTaskConfiguration']['configurationHash']}},
+                'scheduledRun': {'sessionId': source_id, 'runId': run_id}},
                 origin='scheduler', command_id='invalid-scheduled-source')
         assert {row['id'] for row in app.state['sessions']} == {sid}
         assert not runtime.workers and not runtime.inputs

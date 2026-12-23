@@ -102,13 +102,7 @@ def configuration_matches(previous, current):
     expected = previous.get('configurationHash')
     return (isinstance(expected, str) and len(expected) == 64
             and all(char in '0123456789abcdef' for char in expected)
-            and expected in {current.get('configurationHash'), current.get('legacyConfigurationHash')})
-
-
-def configuration_changes(previous, current):
-    before, after = previous.get('configurationParts'), current.get('configurationParts')
-    if not before or not after: return []
-    return sorted(key for key in before.keys() | after.keys() if before.get(key) != after.get(key))
+            and expected == current.get('configurationHash'))
 
 
 _ENV_REFERENCE = re.compile(r"\$(?:\{[A-Za-z_][A-Za-z0-9_]*[^}]*\}|[A-Za-z_][A-Za-z0-9_]*)")
@@ -205,46 +199,16 @@ def _rebind_managed_workspace(plan, source_workspace, target_workspace):
     return rebound
 
 
-def _project_host_policy(service, session, plan):
-    """Project the destination's canonical host file-access policy onto an unmounted plan."""
-    if not isinstance(plan, dict):
-        return plan
-    workspace = session.get('workspace')
-    if not workspace or not Path(workspace).expanduser().exists():
-        return plan
-    execution_workspace = session.get('workingDirectory') or workspace
-    if not Path(execution_workspace).expanduser().exists():
-        execution_workspace = workspace
-    identity = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
-    from types import SimpleNamespace
-    from .host.config import read_config
-    from .host.session import _apply_host_policy, _expand_module_configuration, _retire_control_plan
-    config = read_config(
-        workspace,
-        home=service.data_dir,
-        session_id=identity,
-        global_only=is_managed(session),
-        owner_session_id=session['id'],
-    )
-    projected = copy.deepcopy(plan)
-    bundle = SimpleNamespace(
-        tools=projected.get('tools') or [],
-        hooks=projected.get('hooks') or [],
-        agents=projected.get('agents') or {},
-        context=projected.get('context') or {},
-        _pending_context={},
-    )
-    bundle = _retire_control_plan(bundle)
-    bundle = _apply_host_policy(bundle, config, execution_workspace=execution_workspace)
-    if 'tools' in projected:
-        projected['tools'] = _expand_module_configuration(bundle.tools)
-    if 'hooks' in projected:
-        projected['hooks'] = bundle.hooks
-    if 'agents' in projected:
-        projected['agents'] = _expand_module_configuration(bundle.agents)
-    if 'context' in projected:
-        projected['context'] = bundle.context
-    return projected
+def scheduled_controls(service, source, selection=None):
+    """Copy only lightweight user controls for a fresh scheduled task, never compiled mount plans."""
+    identity = source.get('runtimeSessionId') or source['id']
+    state_path = service.data_dir / 'sessions' / identity / 'control-state.json'
+    state = json.loads(state_path.read_text()) if state_path.exists() else {}
+    controls = {key: copy.deepcopy(state[key]) for key in ('configurator', 'mode', 'budget') if key in state}
+    if 'capacity' in state:
+        controls['capacity'] = {**copy.deepcopy(state['capacity']), 'revision': 0}
+    chosen = copy.deepcopy(selection if selection is not None else source.get('selection') or state.get('selection'))
+    return {'selection': chosen, 'controls': normalized_controls(controls, chosen)}
 
 
 def template(service, source):
@@ -254,10 +218,8 @@ def template(service, source):
     override = directory / 'configuration.json'
     path = effective if effective.exists() else override
     if not path.exists():
-        raise ValueError('Prepare the source configuration before previewing a new-task schedule')
+        raise ValueError('Prepare the source configuration before inheriting it')
     plan = json.loads(path.read_text())
-    if path == override:
-        plan = _project_host_policy(service, source, plan)
     from .host.hook_config import omit_inherited_literals
     diagnostics = omit_inherited_literals(plan)
     state_path = directory / 'control-state.json'
@@ -273,19 +235,11 @@ def template(service, source):
     sources = source_settings(service, source, plan)
     if sources:
         config['sourceSettings'] = sources
-    legacy = fingerprint(config)
     from .host.components import portable_module_sources
     config['plan'] = plan = portable_module_sources(plan, service.data_dir)
     config['controls'] = normalized_controls(controls, selection)
-    categories = {key: config.get(key) for key in ('workspace', 'bundle', 'selection', 'sourceSettings', 'location')}
-    from .runtime_controls import PLAN_KEYS
-    categories.update({'plan.' + key: plan.get(key) for key in PLAN_KEYS})
-    categories['plan.other'] = {key: value for key, value in plan.items() if key not in PLAN_KEYS}
-    categories.update({'controls.' + key: value for key, value in config['controls'].items()})
     return config, {**location, **diagnostics, 'workspace': config['workspace'], 'bundle': config['bundle'],
-                    'selection': public_config(selection), 'configurationHash': fingerprint(config),
-                    'legacyConfigurationHash': legacy,
-                    'configurationParts': {key: fingerprint(value) for key, value in categories.items()}}
+                    'selection': public_config(selection), 'configurationHash': fingerprint(config)}
 
 
 def prepare(service, args, origin, caller_session_id, *, prepared_identity=None):
@@ -306,15 +260,20 @@ def prepare(service, args, origin, caller_session_id, *, prepared_identity=None)
             raise ValueError('This conversation identity already exists; reuse the original creation command receipt')
     if any(row.get('_deleting') and not row.get('_deleting_preserve_workspace') and row.get('workspace') == args.get('workspace') for row in service.state['sessions']):
         raise ValueError('This chat folder is being deleted. Start a new chat instead.')
+    scheduled = args.get('scheduledRun')
+    if scheduled:
+        if origin != 'scheduler':
+            raise ValueError('Scheduled creation is reserved for the owning scheduler')
+        from .scheduled_destinations import creation_guard
+        source_id = scheduled['sessionId']
+        creation_guard(service.schedules, source_id, scheduled['runId'], identity)
+        source = service._session(source_id)
+        return scheduled_controls(service, source, selection=args.get('selection'))
     inheritance = args.get('inheritConfiguration')
     if not inheritance: return None
     source_id = inheritance['sessionId']
     if origin not in {'ui', 'user', 'scheduler'} and source_id != caller_session_id:
         raise ValueError('Configuration inheritance belongs to the calling conversation')
-    if inheritance.get('scheduledRunId'):
-        if origin != 'scheduler': raise ValueError('Scheduled creation is reserved for the owning scheduler')
-        from .scheduled_destinations import creation_guard
-        creation_guard(service.schedules, source_id, inheritance['scheduledRunId'], identity)
     source = service._session(source_id)
     if source.get('configurationBusy') or source.get('fileAccessPending'):
         raise ValueError('Source configuration is changing; review it again')
@@ -336,30 +295,32 @@ def apply(service, target, config):
     if config is None: return
     identity = target.get('runtimeSessionId') or target['id']
     directory = service.data_dir / 'sessions' / identity
-    sources = config.get('sourceSettings')
-    if sources:
-        from .host.config import HostConfig, read_config, merge
-        # Use the ordinary session path: qualification and workers both read it.
-        path = settings_paths(target['workspace'], session_id=identity)['session']
-        def inherit(current):
-            result = overlay(current, sources)
-            if sources.get('config', {}).get('providers'):
-                result['config']['providers'] = merge(current.get('config', {}).get('providers', []),
-                                                       sources['config']['providers'])
-            return result
-        update_settings(path, inherit)
-        configured = read_config(target['workspace'], home=service.data_dir, session_id=identity)
-        # Provider lists merge by instance in shared settings; a new/different
-        # destination provider source can still outrank a sources.modules choice.
-        # Refuse before writing the execution plan, never quietly execute it.
-        expected = HostConfig(service.data_dir, target['workspace'], sources, service.data_dir).module_sources
-        if any(configured.module_sources.get(name) != value for name, value in expected.items()):
-            raise ValueError('The new conversation cannot preserve the reviewed module sources; no task was started.')
-    # The existing configuration override/restore mechanism owns these files.
-    from .host.components import portable_module_sources
-    plan = portable_module_sources(config['plan'], service.data_dir)
-    if is_managed(target) and config.get('workspace') and target.get('workspace'):
-        plan = _rebind_managed_workspace(plan, config['workspace'], target['workspace'])
-    write_private(directory / 'configuration.json', json.dumps(plan))
-    write_private(directory / 'control-state.json', json.dumps(config['controls']))
-    if config['selection']: target['selection'] = copy.deepcopy(config['selection'])
+    if 'plan' in config:
+        sources = config.get('sourceSettings')
+        if sources:
+            from .host.config import HostConfig, read_config, merge
+            # Use the ordinary session path: qualification and workers both read it.
+            path = settings_paths(target['workspace'], session_id=identity)['session']
+            def inherit(current):
+                result = overlay(current, sources)
+                if sources.get('config', {}).get('providers'):
+                    result['config']['providers'] = merge(current.get('config', {}).get('providers', []),
+                                                           sources['config']['providers'])
+                return result
+            update_settings(path, inherit)
+            configured = read_config(target['workspace'], home=service.data_dir, session_id=identity)
+            # Provider lists merge by instance in shared settings; a new/different
+            # destination provider source can still outrank a sources.modules choice.
+            # Refuse before writing the execution plan, never quietly execute it.
+            expected = HostConfig(service.data_dir, target['workspace'], sources, service.data_dir).module_sources
+            if any(configured.module_sources.get(name) != value for name, value in expected.items()):
+                raise ValueError('The new conversation cannot preserve the reviewed module sources; no task was started.')
+        # The existing configuration override/restore mechanism owns these files.
+        from .host.components import portable_module_sources
+        plan = portable_module_sources(config['plan'], service.data_dir)
+        if is_managed(target) and config.get('workspace') and target.get('workspace'):
+            plan = _rebind_managed_workspace(plan, config['workspace'], target['workspace'])
+        write_private(directory / 'configuration.json', json.dumps(plan))
+    if 'controls' in config:
+        write_private(directory / 'control-state.json', json.dumps(config['controls']))
+    if config.get('selection'): target['selection'] = copy.deepcopy(config['selection'])

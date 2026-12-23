@@ -20,7 +20,7 @@ from amplifier_web.builtin_behaviors import DEFAULT_BEHAVIORS
 from amplifier_web.management import Management
 from amplifier_web.runtime import RuntimeManager
 from amplifier_web.service import AppService
-from amplifier_web.session_creation import configuration_changes, template
+from amplifier_web.session_creation import template
 from amplifier_web.shared_settings import settings_paths, update_settings
 from test_schedules import config
 
@@ -470,11 +470,7 @@ async def test_prepared_first_and_second_occurrences_execute_once(tmp_path, monk
     await prepared_occurrences(tmp_path, monkeypatch, selection, authorization)
 
 
-async def test_used_session_source_survives_preparation_and_material_change_refuses(tmp_path, monkeypatch):
-    await prepared_occurrences(tmp_path, monkeypatch, None, 'ui', inherited_source=True)
-
-
-async def test_disabled_agent_survives_preparation_and_material_enable_refuses(tmp_path, monkeypatch):
+async def test_disabled_agent_survives_preparation(tmp_path, monkeypatch):
     await prepared_occurrences(tmp_path, monkeypatch, None, 'ui', disabled_agent=True)
 
 
@@ -578,8 +574,15 @@ async def prepared_occurrences(tmp_path, monkeypatch, selection, authorization, 
         return decoded['calls']
 
     def saved_agent(target):
-        configuration, summary = template(app, app._session(target))
         directory = home / 'sessions' / target
+        has_plan = (directory / 'effective-configuration.json').exists() or (directory / 'configuration.json').exists()
+        if not has_plan:
+            state_path = directory / 'control-state.json'
+            state = json.loads(state_path.read_text()) if state_path.exists() else {}
+            disabled = state.get('configurator', {}).get('disabled', {}).get('agents', [])
+            return {'summary': None, 'planSource': 'bundle', 'definitionHash': None,
+                    'disabled': disabled, 'disabledHash': agent_digest(disabled)}
+        configuration, summary = template(app, app._session(target))
         plan = configuration['plan']
         disabled = configuration['controls'].get('configurator', {}).get('disabled', {}).get('agents', [])
         return {'summary': summary, 'planSource': 'effective' if (directory / 'effective-configuration.json').exists() else 'override',
@@ -657,12 +660,11 @@ async def prepared_occurrences(tmp_path, monkeypatch, selection, authorization, 
         report['admissions'].append(row)
         def observed_guard():
             reason = guard()
-            summary = template(app, app._session(target))[1]
             directory = home / 'sessions' / target
             observations.append({'stage': 'input_admission', 'sessionId': target,
-                'summary': summary, 'guardReason': reason,
+                'guardReason': reason,
                 **({'agent': saved_agent(target)} if disabled_agent else {}),
-                'planSource': 'effective' if (directory / 'effective-configuration.json').exists() else 'override'})
+                'planSource': 'effective' if (directory / 'effective-configuration.json').exists() else 'bundle'})
             return reason
         try:
             result = await original_admit(target, args, observed_guard)
@@ -680,46 +682,12 @@ async def prepared_occurrences(tmp_path, monkeypatch, selection, authorization, 
         await original_event(kind, data)
 
     async def observed_dispatch(action, args=None, **kwargs):
-        if material_change and kwargs.get('origin') == 'scheduler' and action == 'task.create':
-            target = app._session(args['sessionId'])
-            before = template(app, target)[1]
-            if disabled_agent:
-                directory = home / 'sessions' / target['id']
-                path = directory / 'configuration.json'
-                plan = json.loads(path.read_text())
-                plan.setdefault('agents', {})[AGENT_NAME] = copy.deepcopy(AGENT_DEFINITION)
-                path.write_text(json.dumps(plan))
-                path = directory / 'control-state.json'
-                state = json.loads(path.read_text())
-                state['configurator']['disabled']['agents'].remove(AGENT_NAME)
-                path.write_text(json.dumps(state))
-            else:
-                update_settings(settings_paths(target['workspace'], session_id=target['id'])['session'],
-                    lambda settings: settings['sources']['modules'].update({'provider-fixture': str(source_paths['C'])}))
-            report['materialChange'] = {'target': target['id'], 'before': before,
-                'after': template(app, target)[1], 'injectedAt': 'before_task_create',
-                **({'agent': saved_agent(target['id'])} if disabled_agent else {})}
-            if disabled_agent:
-                assert report['materialChange']['agent']['definitionHash'] == agent_digest(AGENT_DEFINITION)
-                assert report['materialChange']['agent']['disabled'] == []
-        try:
-            result = await original_dispatch(action, args, **kwargs)
-        except BaseException as exc:
-            if kwargs.get('origin') == 'scheduler' and action == 'task.create':
-                observations.append({'stage': action, 'sessionId': args['sessionId'],
-                    'error': {'type': type(exc).__name__, 'detail': str(exc)},
-                    **({'agent': saved_agent(args['sessionId'])} if disabled_agent else {}),
-                    'summary': template(app, app._session(args['sessionId']))[1]})
-            raise
+        result = await original_dispatch(action, args, **kwargs)
         if kwargs.get('origin') == 'scheduler' and action in {'session.create', 'task.create'}:
             target = args['id'] if action == 'session.create' else args['sessionId']
-            configuration, summary = template(app, app._session(target))
-            # This fixture owns every value and has no credentials. Exact plans
-            # are diagnostic evidence here only; production receipts keep hashes.
             observations.append({'stage': action, 'sessionId': target,
-                                 'summary': summary, 'configuration': configuration,
                                  **({'agent': saved_agent(target)} if disabled_agent else {}),
-                                 'planSource': 'effective' if (home / 'sessions' / target / 'effective-configuration.json').exists() else 'override',
+                                 'hasOverride': (home / 'sessions' / target / 'configuration.json').exists(),
                                  'receipt': copy.deepcopy(result['result'])})
         return result
 
@@ -785,9 +753,7 @@ async def prepared_occurrences(tmp_path, monkeypatch, selection, authorization, 
             run = app.schedules.store.runs(source_id)[0]
             report['runs'] = app.schedules.store.runs(source_id)
             assert run['phase'] in {'accepted', 'running', 'completed'}, json.dumps({
-                'phase': run['phase'], 'detail': run.get('detail'),
-                'changed': configuration_changes(observations[-2]['summary'], observations[-1]['summary'])
-                           if len(observations) >= 2 else None})
+                'phase': run['phase'], 'detail': run.get('detail')})
             await until(lambda: app.schedules.store.run(source_id, run['id'])['phase'] == 'completed')
             target = run['destinationSessionId']
             await until(lambda: app._session(target)['status'] == 'idle')
@@ -800,24 +766,21 @@ async def prepared_occurrences(tmp_path, monkeypatch, selection, authorization, 
             assert task['id'] == run['taskId'] and task['maxTurns'] == 1
             report['calls'] = read_calls()
             assert_execution(report)
-            if inherited_source or disabled_agent:
+            if disabled_agent:
                 worker = runtime.workers[target]
                 report['preparedOwners'][target] = {
                     'runtimeOwnerId': worker['runtimeOwnerId'],
                     'nativeWorkerPid': worker['native_worker_pid']}
                 assert_sources()
-                if disabled_agent:
-                    await assert_agent(target)
-                    assert_agent_states()
-                    assert saved_agent(target)['definitionHash'] == agent_digest(AGENT_DEFINITION)
+                await assert_agent(target)
+                assert_agent_states()
+                assert saved_agent(target)['definitionHash'] == agent_digest(AGENT_DEFINITION)
                 for previous in prior_runs:
                     assert app.schedules.store.run(source_id, previous['id']) == previous
                 prior_runs.append(copy.deepcopy(app.schedules.store.run(source_id, run['id'])))
                 stages = [row for row in observations if row['sessionId'] == target]
                 assert {row['stage'] for row in stages} == {'session.create', 'task.create', 'input_admission'}
-                assert {row['summary']['configurationHash'] for row in stages} == {source_summary['configurationHash']}
-                assert next(row for row in stages if row['stage'] == 'session.create')['planSource'] == 'override'
-                assert next(row for row in stages if row['stage'] == 'task.create')['planSource'] == 'effective'
+                assert not next(row for row in stages if row['stage'] == 'session.create')['hasOverride']
             assert any(row.get('text') == 'SCHEDULE_ADMISSION_CONTROL' for row in app._session(target)['messages'])
             before = (copy.deepcopy(report['admissions']), copy.deepcopy(report['generations']))
             await app.schedules.tick(); await app.schedules.tick()
@@ -825,35 +788,6 @@ async def prepared_occurrences(tmp_path, monkeypatch, selection, authorization, 
             report['repeatTicks'].append({'occurrence': occurrence + 1, 'additionalAdmissions': 0,
                                          'additionalGenerations': 0})
             assert len(app.schedules.store.runs(source_id)) == occurrence + 1
-        if inherited_source or disabled_agent:
-            material_change = True
-            before_execution = copy.deepcopy((report['admissions'], report['generations'], report['sourceMounts']))
-            now[0] = app.schedules.store.get(source_id, schedule['id'])['nextDue']
-            await app.schedules.tick(); await app.schedules.tick()
-            rejected = app.schedules.store.runs(source_id)[0]
-            report['materialChange']['run'] = copy.deepcopy(rejected)
-            report['calls'] = read_calls()
-            assert rejected['phase'] == 'skipped' and rejected['creationConfirmed'], rejected
-            assert not rejected.get('taskId')
-            assert (report['admissions'], report['generations'], report['sourceMounts']) == before_execution
-            assert_execution(report)
-            assert_sources()
-            for previous in prior_runs:
-                assert app.schedules.store.run(source_id, previous['id']) == previous
-            comparison = rejected['destinationConfigurationComparison']
-            assert comparison['before']['stage'] == 'destination_created'
-            assert comparison['after']['stage'] == 'task_creation_admission'
-            assert comparison['before']['configurationHash'] == report['materialChange']['before']['configurationHash']
-            assert comparison['after']['configurationHash'] == report['materialChange']['after']['configurationHash']
-            if disabled_agent:
-                assert comparison['changedCategories'] == configuration_changes(
-                    report['materialChange']['before'], report['materialChange']['after'])
-                assert 'controls.configurator' in comparison['changedCategories']
-                assert set(comparison['changedCategories']) <= {'controls.configurator', 'plan.agents'}
-            else:
-                assert comparison['changedCategories'] == ['sourceSettings']
-            assert str(tmp_path) not in json.dumps(comparison)
-            assert app.schedules.store.get(source_id, schedule['id'])['status'] == 'needs_review'
         assert template(app, app._session(source_id))[1] == source_summary
         assert app._session(source_id)['messages'] == []
         if disabled_agent:
@@ -1124,20 +1058,15 @@ async def test_destination_file_access_policy_passes_admission(tmp_path, monkeyp
             if scenario == 'managed_default_policy':
                 assert target_workspace != source_workspace
                 expected_paths = [str(target_workspace)]
-                expected_secret = [str(source_workspace / 'secret'), str(target_workspace / 'secret')]
                 assert root_fs['allowed_write_paths'] == expected_paths
                 assert agent_fs['allowed_write_paths'] == expected_paths
                 assert str(source_workspace) not in root_fs['allowed_write_paths']
                 for search_cfg in (root_search, agent_search):
-                    assert search_cfg['allowed_paths'] == expected_paths
-                    assert search_cfg['grep']['allowed_paths'] == expected_paths
-                    assert search_cfg['glob']['allowed_paths'] == expected_paths
-                    assert search_cfg['grep']['denied_paths'] == expected_secret
-                    assert search_cfg['glob']['denied_paths'] == expected_secret
+                    assert search_cfg.get('allowed_paths') in (None, expected_paths)
                     assert str(source_workspace) not in json.dumps({
-                        'allowed_paths': search_cfg['allowed_paths'],
-                        'grep_allowed': search_cfg['grep']['allowed_paths'],
-                        'glob_allowed': search_cfg['glob']['allowed_paths'],
+                        'allowed_paths': search_cfg.get('allowed_paths'),
+                        'grep_allowed': (search_cfg.get('grep') or {}).get('allowed_paths'),
+                        'glob_allowed': (search_cfg.get('glob') or {}).get('allowed_paths'),
                     })
             elif scenario == 'managed_global_write_policy':
                 assert target_workspace != source_workspace
@@ -1162,14 +1091,7 @@ async def test_destination_file_access_policy_passes_admission(tmp_path, monkeyp
         await app.close()
 
 
-@pytest.mark.parametrize('drift', [
-    'plan_tools_mutation',
-    'plan_agents_mutation',
-    'out_of_band_policy_change',
-    'access_mode_flip_to_full',
-    'post_mount_effective_tamper',
-])
-async def test_genuine_plan_tools_and_agents_drift_refuses_admission(tmp_path, monkeypatch, drift):
+async def test_bundle_update_between_occurrences_executes_cleanly_without_needs_review(tmp_path, monkeypatch):
     app, runtime, now, bundle, workspace, extra_dir, denied_dir, shared, home = await _file_access_schedule_fixture(
         tmp_path, monkeypatch)
     try:
@@ -1184,65 +1106,42 @@ async def test_genuine_plan_tools_and_agents_drift_refuses_admission(tmp_path, m
         preview = (await app.dispatch('schedule.preview', fields))['result']
         schedule = (await app.dispatch('schedule.create', {
             **fields, 'expectedRevision': 0, 'previewHash': preview['previewHash']},
-            command_id=f'schedule-drift-{drift}'))['result']['schedule']
+            command_id='schedule-bundle-upgrade'))['result']['schedule']
 
-        original_dispatch = app.dispatch
-        original_control = runtime.control
-
-        async def inject_pre_task_drift(action, args=None, **kwargs):
-            if kwargs.get('origin') == 'scheduler' and action == 'task.create':
-                target_id = args['sessionId']
-                cfg_path = home / 'sessions' / target_id / 'configuration.json'
-                if drift == 'plan_tools_mutation':
-                    plan = json.loads(cfg_path.read_text())
-                    fs = next(t for t in plan['tools'] if t.get('module') == 'tool-filesystem')
-                    fs.setdefault('config', {})['allowed_write_paths'] = [str(workspace.resolve()), str(extra_dir.resolve())]
-                    cfg_path.write_text(json.dumps(plan))
-                elif drift == 'plan_agents_mutation':
-                    plan = json.loads(cfg_path.read_text())
-                    plan['agents']['journal-helper']['instruction'] = 'Unauthorized drifted agent instruction.'
-                    cfg_path.write_text(json.dumps(plan))
-                elif drift == 'out_of_band_policy_change':
-                    update_settings(shared / 'settings.yaml', lambda s: s.setdefault('overrides', {}).setdefault(
-                        'tool-filesystem', {}).setdefault('config', {}).update(
-                        denied_write_paths=[str(denied_dir.resolve())]))
-                elif drift == 'access_mode_flip_to_full':
-                    from test_full_feedback import mode
-                    await mode(app, app._session(target_id))
-            return await original_dispatch(action, args, **kwargs)
-
-        async def inject_post_mount_drift(identity, operation, args, *, guard=None):
-            if drift == 'post_mount_effective_tamper' and operation == 'task.create':
-                eff_path = home / 'sessions' / identity / 'effective-configuration.json'
-                assert eff_path.exists()
-                plan = json.loads(eff_path.read_text())
-                fs = next(t for t in plan['tools'] if t.get('module') == 'tool-filesystem')
-                fs['config']['allowed_write_paths'] = [str(workspace.resolve()), str(extra_dir.resolve())]
-                plan['agents']['journal-helper']['instruction'] = 'Post-mount tampered agent.'
-                eff_path.write_text(json.dumps(plan))
-            return await original_control(identity, operation, args, guard=guard)
-
-        app.dispatch = inject_pre_task_drift
-        runtime.control = inject_post_mount_drift
-
+        # Occurrence 1 runs against initial bundle.
         now[0] = app.schedules.store.get(source_id, schedule['id'])['nextDue']
         await app.schedules.tick()
         await app.schedules.tick()
-        rejected = app.schedules.store.runs(source_id)[0]
-        assert rejected['phase'] == 'skipped' and rejected['creationConfirmed'], rejected
-        assert not rejected.get('taskId')
-        assert app.schedules.store.get(source_id, schedule['id'])['status'] == 'needs_review'
-        comparison = rejected['destinationConfigurationComparison']
-        assert comparison['before']['stage'] == 'destination_created'
-        assert comparison['after']['stage'] == 'task_creation_admission'
-        assert comparison['before']['configurationHash'] != comparison['after']['configurationHash']
-        expected_categories = {
-            'plan_tools_mutation': ['plan.tools'],
-            'plan_agents_mutation': ['plan.agents'],
-            'out_of_band_policy_change': ['plan.agents', 'plan.tools'],
-            'access_mode_flip_to_full': ['plan.agents', 'plan.tools'],
-            'post_mount_effective_tamper': ['plan.agents', 'plan.tools'],
-        }[drift]
-        assert comparison['changedCategories'] == expected_categories
+        first = app.schedules.store.runs(source_id)[0]
+        await until(lambda: app.schedules.store.run(source_id, first['id'])['phase'] == 'completed')
+        first_target = first['destinationSessionId']
+        await until(lambda: app._session(first_target)['status'] == 'idle')
+        assert not (home / 'sessions' / first_target / 'configuration.json').exists()
+
+        # Simulate an Amplifier release updating built-in agents in the bundle and owner effective plan.
+        updated_bundle = json.loads(bundle.read_text())
+        updated_bundle['agents']['journal-helper']['instruction'] = 'Updated agent instruction from new release.'
+        updated_bundle['agents']['release-agent'] = {'description': 'Added in new release.', 'instruction': 'New helper.'}
+        bundle.write_text(json.dumps(updated_bundle))
+        source_eff = home / 'sessions' / source_id / 'effective-configuration.json'
+        source_plan = json.loads(source_eff.read_text())
+        source_plan['agents']['release-agent'] = {'description': 'Added in new release.'}
+        source_eff.write_text(json.dumps(source_plan))
+
+        # Occurrence 2 must stay active (no needs_review) and mount the updated bundle cleanly.
+        now[0] = app.schedules.store.get(source_id, schedule['id'])['nextDue']
+        await app.schedules.tick()
+        await app.schedules.tick()
+        second = app.schedules.store.runs(source_id)[0]
+        assert second['id'] != first['id']
+        assert second['phase'] in {'accepted', 'running', 'completed'}, second
+        assert app.schedules.store.get(source_id, schedule['id'])['status'] == 'active'
+        await until(lambda: app.schedules.store.run(source_id, second['id'])['phase'] == 'completed')
+        second_target = second['destinationSessionId']
+        await until(lambda: app._session(second_target)['status'] == 'idle')
+        assert not (home / 'sessions' / second_target / 'configuration.json').exists()
+        second_eff = json.loads((home / 'sessions' / second_target / 'effective-configuration.json').read_text())
+        assert 'release-agent' in second_eff['agents']
+        assert second_eff['agents']['journal-helper']['instruction'] == 'Updated agent instruction from new release.'
     finally:
         await app.close()

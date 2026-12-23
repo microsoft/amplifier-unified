@@ -41,7 +41,7 @@ metadata, background polling, new executor or change to the rules below.
 
 A person may review an existing **new-task** schedule directly in this overview
 when its owner has exited. This is a host-owned human action, not peer-agent repair
-authority. Preview uses the owner's saved effective configuration without warming
+authority. Preview reads the owner's current workspace/bundle/model without warming
 the old worker, displays the unchanged prompt/timing/destination and current
 workspace/bundle/model, and binds exact schedule, execution and stop revisions.
 Confirmation resumes future occurrences only. An owner explicitly stopped by the
@@ -77,13 +77,13 @@ a stopped owner without restarting it or renewing the original run authority; sa
 Existing peer handoff rules in [schedule-repair-handoff.md](schedule-repair-handoff.md)
 are unchanged. Account/credential selection is not rewritten by recovery.
 
-Configuration comparison excludes only demonstrated representation differences:
-empty/null no-op controls, ordering of disabled-module sets and control copies of
-the already-bound model selection. Material configuration, tool permissions,
-budgets, modules, source choices and effective model changes remain binding.
-Changed-field diagnostics name categories only, without exposing configuration
-values or credentials. Legacy bindings remain valid when their original hash still
-matches; an unprovable old change requires review rather than guessed migration.
+New-task schedules bind workspace/location, bundle, and model selection rather
+than hashing or freezing the owner's compiled mount plan (`effective-configuration.json`).
+Routine app or bundle updates (updated built-in agents, hooks, or tools) do not
+invalidate active new-task schedules; each occurrence boots cleanly on the
+installed bundle while preserving lightweight user controls from `control-state.json`.
+Explicit review/recovery still enforces Stop, execution-folder moves, revoked
+Full authority, assignment suspension, missing workspace, and uncertain prior runs.
 
 Synthetic qualification must include a real due admission after recovery and a
 checkpoint, separate from active readback. It does not reproduce the original
