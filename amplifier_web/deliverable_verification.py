@@ -1927,7 +1927,11 @@ def _resolve_default_deep_completer(
     app: Any,
     session_id: str | None,
 ) -> tuple[Callable[..., Awaitable[str]] | None, str | None]:
-    from .chat_helpers import complete_helper, resolve_helper_model
+    from .chat_helpers import (
+        DEFAULT_HELPER_MAX_OUTPUT_TOKENS,
+        complete_helper,
+        resolve_helper_model,
+    )
     from .provider_catalog import ProviderCatalog
     from .setup import SetupManager
 
@@ -1953,7 +1957,7 @@ def _resolve_default_deep_completer(
             workspace,
             prompt=prompt,
             system_prompt=system_prompt,
-            max_output_tokens=1024,
+            max_output_tokens=DEFAULT_HELPER_MAX_OUTPUT_TOKENS,
             timeout=max(5, math.ceil(timeout)),
         )
         if isinstance(result, Mapping):

@@ -3383,3 +3383,34 @@ async def test_verification_authorize_session_grant_lifecycle(tmp_path, monkeypa
     finally:
         await app.close()
         server.close()
+
+
+@pytest.mark.asyncio
+async def test_default_deep_completer_uses_default_helper_output_token_budget(tmp_path, monkeypatch):
+    from amplifier_web import chat_helpers
+    from amplifier_web.deliverable_verification import _resolve_default_deep_completer
+
+    captured: list[dict[str, Any]] = []
+
+    async def _fake_complete(_setup, _ws, **kwargs):
+        captured.append(dict(kwargs))
+        return {"text": '{"tool": "observe", "params": {}}'}
+
+    monkeypatch.setattr(chat_helpers, "complete_helper", _fake_complete)
+    monkeypatch.setattr(
+        chat_helpers,
+        "resolve_helper_model",
+        lambda _setup, _ws=None: {"configured": True, "provider": "mock", "model": "mock-reasoning"},
+    )
+
+    app = SimpleNamespace(data_dir=tmp_path, default_workspace=tmp_path)
+    completer, err = _resolve_default_deep_completer(app, None)
+    assert err is None
+    assert completer is not None
+
+    reply = await completer(prompt="step prompt", system_prompt="sys prompt", timeout=12.2)
+    assert reply == '{"tool": "observe", "params": {}}'
+    assert len(captured) == 1
+    assert captured[0]["max_output_tokens"] == chat_helpers.DEFAULT_HELPER_MAX_OUTPUT_TOKENS
+    assert captured[0]["max_output_tokens"] >= 2048
+    assert captured[0]["timeout"] == 13
