@@ -7,16 +7,37 @@ from typing import Any
 
 from .errors import AppError
 
-FIELD_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+FIELD_ID_PATTERN = r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+FIELD_ID_RE = re.compile(FIELD_ID_PATTERN)
 FIELD_TEXT_LIMIT = 500
+
+# Reject ASCII control characters (including \r, \n, NUL) and Unicode line/paragraph separators.
+_FORBIDDEN_SINGLE_LINE_RE = re.compile(r'[\x00-\x1f\x7f\u0085\u2028\u2029]')
+_MD_ESCAPE_RE = re.compile(r'([\\*_\[\]`<>])')
+
+
+def _js_trim(value: str) -> str:
+    """Trim whitespace matching ECMAScript String.prototype.trim() (including U+FEFF)."""
+    return value.strip().strip('\ufeff').strip()
+
+
+def _require_single_line(value: str, what: str) -> str:
+    if _FORBIDDEN_SINGLE_LINE_RE.search(value):
+        raise AppError(f'{what} must be a single line without control characters.')
+    return value
+
+
+def _escape_md(value: str) -> str:
+    return _MD_ESCAPE_RE.sub(r'\\\1', value)
 
 
 def field_schema(schema, string) -> dict[str, Any]:
     return {
         'type': 'array',
+        'minItems': 1,
         'maxItems': 8,
         'items': schema({
-            'id': {**string(64), 'pattern': r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'},
+            'id': {**string(64), 'pattern': FIELD_ID_PATTERN},
             'label': {**string(120), 'minLength': 1},
             'type': {'enum': ['text', 'select', 'boolean']},
             'required': {'type': 'boolean'},
@@ -37,22 +58,39 @@ def field_schema(schema, string) -> dict[str, Any]:
     }
 
 
+def values_schema() -> dict[str, Any]:
+    return {
+        'type': 'object',
+        'maxProperties': 8,
+        'patternProperties': {
+            FIELD_ID_PATTERN: {'type': ['string', 'boolean']},
+        },
+        'additionalProperties': False,
+    }
+
+
 def _normalize_text_field(fid: str, item: dict[str, Any], field: dict[str, Any]) -> None:
-    if item.get('options'):
+    if item.get('options') is not None:
         raise AppError(f'Text field {fid!r} cannot declare options.')
     ph = item.get('placeholder')
-    if isinstance(ph, str) and ph.strip():
-        if len(ph.strip()) > 120:
-            raise AppError(f'Placeholder for field {fid!r} must be at most 120 characters.')
-        field['placeholder'] = ph.strip()
+    if ph is not None:
+        if not isinstance(ph, str):
+            raise AppError(f'Placeholder for field {fid!r} must be a string.')
+        trimmed_ph = _js_trim(ph)
+        if trimmed_ph:
+            _require_single_line(trimmed_ph, f'Placeholder for field {fid!r}')
+            if len(trimmed_ph) > 120:
+                raise AppError(f'Placeholder for field {fid!r} must be at most 120 characters.')
+            field['placeholder'] = trimmed_ph
     if 'default' in item and item['default'] is not None:
         if not isinstance(item['default'], str) or len(item['default']) > FIELD_TEXT_LIMIT:
             raise AppError(f'Default for text field {fid!r} must be a string up to {FIELD_TEXT_LIMIT} characters.')
+        _require_single_line(item['default'], f'Default for text field {fid!r}')
         field['default'] = item['default']
 
 
 def _normalize_select_field(fid: str, item: dict[str, Any], field: dict[str, Any]) -> None:
-    if item.get('placeholder'):
+    if item.get('placeholder') is not None:
         raise AppError(f'Select field {fid!r} cannot declare a placeholder.')
     raw_opts = item.get('options')
     if not isinstance(raw_opts, list) or not (2 <= len(raw_opts) <= 8):
@@ -62,15 +100,27 @@ def _normalize_select_field(fid: str, item: dict[str, Any], field: dict[str, Any
     for opt in raw_opts:
         if not isinstance(opt, dict):
             raise AppError(f'Invalid option in select field {fid!r}.')
-        val = str(opt.get('value') or '').strip()
-        olabel = str(opt.get('label') or '').strip()
+        raw_val, raw_lbl = opt.get('value'), opt.get('label')
+        if not isinstance(raw_val, str) or not isinstance(raw_lbl, str):
+            raise AppError(f'Select field {fid!r} options need string values and labels.')
+        val = _js_trim(raw_val)
+        olabel = _js_trim(raw_lbl)
         if not val or len(val) > 100 or not olabel or len(olabel) > 120 or val in opt_seen:
             raise AppError(f'Select field {fid!r} options need unique non-empty values and labels.')
+        _require_single_line(val, f'Option value in select field {fid!r}')
+        _require_single_line(olabel, f'Option label in select field {fid!r}')
         opt_seen.add(val)
         entry: dict[str, Any] = {'value': val, 'label': olabel}
         odesc = opt.get('description')
-        if isinstance(odesc, str) and odesc.strip():
-            entry['description'] = odesc.strip()[:300]
+        if odesc is not None:
+            if not isinstance(odesc, str):
+                raise AppError(f'Option description in select field {fid!r} must be a string.')
+            trimmed_odesc = _js_trim(odesc)
+            if trimmed_odesc:
+                _require_single_line(trimmed_odesc, f'Option description in select field {fid!r}')
+                if len(trimmed_odesc) > 300:
+                    raise AppError(f'Option description in select field {fid!r} must be at most 300 characters.')
+                entry['description'] = trimmed_odesc
         opts.append(entry)
     field['options'] = opts
     if 'default' in item and item['default'] is not None:
@@ -80,7 +130,7 @@ def _normalize_select_field(fid: str, item: dict[str, Any], field: dict[str, Any
 
 
 def _normalize_boolean_field(fid: str, item: dict[str, Any], field: dict[str, Any]) -> None:
-    if item.get('options') or item.get('placeholder'):
+    if item.get('options') is not None or item.get('placeholder') is not None:
         raise AppError(f'Boolean field {fid!r} cannot declare options or placeholder.')
     if 'default' in item and item['default'] is not None:
         if not isinstance(item['default'], bool):
@@ -91,22 +141,24 @@ def _normalize_boolean_field(fid: str, item: dict[str, Any], field: dict[str, An
 
 
 def normalize_fields(raw_fields: Any) -> list[dict[str, Any]]:
-    if raw_fields is None:
-        return []
-    if not isinstance(raw_fields, list) or len(raw_fields) > 8:
-        raise AppError('A structured question accepts between 1 and 8 fields.')
+    if not isinstance(raw_fields, list) or not (1 <= len(raw_fields) <= 8):
+        raise AppError('A structured question requires between 1 and 8 fields.')
     seen: set[str] = set()
     fields: list[dict[str, Any]] = []
     for item in raw_fields:
         if not isinstance(item, dict):
             raise AppError('Each question field must be an object.')
-        fid = str(item.get('id') or '').strip()
-        label = str(item.get('label') or '').strip()
-        ftype = str(item.get('type') or '').strip()
+        raw_id, raw_lbl, raw_type = item.get('id'), item.get('label'), item.get('type')
+        if not isinstance(raw_id, str) or not isinstance(raw_lbl, str) or not isinstance(raw_type, str):
+            raise AppError('Each question field requires string id, label, and type.')
+        fid = _js_trim(raw_id)
+        label = _js_trim(raw_lbl)
+        ftype = _js_trim(raw_type)
         if not FIELD_ID_RE.fullmatch(fid) or fid in seen:
             raise AppError('Question fields require unique valid IDs.')
         if not label or len(label) > 120:
             raise AppError(f'Question field {fid!r} requires a non-empty label up to 120 characters.')
+        _require_single_line(label, f'Label for field {fid!r}')
         if ftype not in {'text', 'select', 'boolean'}:
             raise AppError(f'Unsupported question field type {ftype!r}.')
         seen.add(fid)
@@ -115,10 +167,15 @@ def normalize_fields(raw_fields: Any) -> list[dict[str, Any]]:
             raise AppError(f'Question field {fid!r} required flag must be a boolean.')
         field: dict[str, Any] = {'id': fid, 'label': label, 'type': ftype, 'required': raw_req}
         desc = item.get('description')
-        if isinstance(desc, str) and desc.strip():
-            if len(desc.strip()) > 300:
-                raise AppError(f'Description for field {fid!r} must be at most 300 characters.')
-            field['description'] = desc.strip()
+        if desc is not None:
+            if not isinstance(desc, str):
+                raise AppError(f'Description for field {fid!r} must be a string.')
+            trimmed_desc = _js_trim(desc)
+            if trimmed_desc:
+                _require_single_line(trimmed_desc, f'Description for field {fid!r}')
+                if len(trimmed_desc) > 300:
+                    raise AppError(f'Description for field {fid!r} must be at most 300 characters.')
+                field['description'] = trimmed_desc
         if ftype == 'text':
             _normalize_text_field(fid, item, field)
         elif ftype == 'select':
@@ -133,27 +190,24 @@ def validate_field_values(fields: list[dict[str, Any]], raw_values: Any) -> tupl
     if not isinstance(raw_values, dict):
         raise AppError('Provide structured field values as an object.')
     allowed = {f['id'] for f in fields}
-    unknown = [k for k in raw_values if k not in allowed]
-    if unknown:
-        raise AppError(f"Unknown question field(s): {', '.join(unknown)}.")
+    if any(k not in allowed for k in raw_values):
+        raise AppError('Answer contains unknown question field(s).')
     cleaned: dict[str, Any] = {}
     lines: list[str] = []
     for field in fields:
         fid, ftype = field['id'], field['type']
-        val = raw_values.get(fid)
+        present = fid in raw_values
+        val = raw_values[fid] if present else None
+        if present and val is None:
+            raise AppError(f'Field {fid!r} cannot be null.')
+        safe_label = _escape_md(field['label'])
         if ftype == 'boolean':
-            if val is None:
-                if field.get('required'):
-                    raise AppError(f'Field {fid!r} is required.')
-                bval = bool(field.get('default', False))
-            elif isinstance(val, bool):
-                bval = val
-            else:
-                raise AppError(f'Field {fid!r} expects a boolean value.')
-            cleaned[fid] = bval
-            lines.append(f"- **{field['label']}:** {'Yes' if bval else 'No'}")
+            if not present or not isinstance(val, bool):
+                raise AppError(f'Field {fid!r} requires an explicit boolean value.')
+            cleaned[fid] = val
+            lines.append(f"- **{safe_label}:** {'Yes' if val else 'No'}")
         elif ftype == 'select':
-            if val is None or val == '':
+            if not present or val == '':
                 if field.get('required'):
                     raise AppError(f'Field {fid!r} is required.')
                 continue
@@ -163,16 +217,17 @@ def validate_field_values(fields: list[dict[str, Any]], raw_values: Any) -> tupl
             if match is None:
                 raise AppError(f'Field {fid!r} must be one of the offered options.')
             cleaned[fid] = val
-            lines.append(f"- **{field['label']}:** {match['label']}")
+            lines.append(f"- **{safe_label}:** {_escape_md(match['label'])}")
         else:
-            if val is not None and not isinstance(val, str):
+            if present and not isinstance(val, str):
                 raise AppError(f'Field {fid!r} expects a string value.')
-            tval = '' if val is None else val.strip()
+            tval = '' if not present else _js_trim(val)
+            _require_single_line(tval, f'Field {fid!r}')
             if len(tval) > FIELD_TEXT_LIMIT:
                 raise AppError(f'Field {fid!r} must be at most {FIELD_TEXT_LIMIT} characters.')
             if not tval and field.get('required'):
                 raise AppError(f'Field {fid!r} is required.')
             cleaned[fid] = tval
             if tval:
-                lines.append(f"- **{field['label']}:** {tval}")
-    return cleaned, '\n'.join(lines) if lines else 'Submitted.'
+                lines.append(f'- **{safe_label}:** {_escape_md(tval)}')
+    return cleaned, '\n'.join(lines) if lines else '(No optional fields filled.)'

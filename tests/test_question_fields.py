@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -12,8 +12,8 @@ from amplifier_web.question_fields import normalize_fields, validate_field_value
 from amplifier_web.service import AppService
 
 
-def test_normalize_fields_and_validate_field_values_rules():
-    fields = normalize_fields([
+def _sample_fields() -> list[dict]:
+    return [
         {'id': 'name', 'label': 'Assistant name', 'type': 'text', 'required': True, 'default': 'CLU', 'placeholder': 'e.g. CLU'},
         {
             'id': 'usage',
@@ -26,45 +26,64 @@ def test_normalize_fields_and_validate_field_values_rules():
                 {'value': 'work', 'label': 'Work'},
             ],
         },
-        {'id': 'tier', 'label': 'Optional tier', 'type': 'select', 'required': False, 'default': 'pro', 'options': [
-            {'value': 'free', 'label': 'Free'}, {'value': 'pro', 'label': 'Pro'},
-        ]},
+        {
+            'id': 'tier',
+            'label': 'Optional tier',
+            'type': 'select',
+            'required': False,
+            'default': 'pro',
+            'options': [{'value': 'free', 'label': 'Free'}, {'value': 'pro', 'label': 'Pro'}],
+        },
         {'id': 'slack', 'label': 'Connect Slack', 'type': 'boolean', 'default': True},
-        {'id': 'agree', 'label': 'Confirm terms', 'type': 'boolean', 'required': True, 'default': True},
-    ])
-    assert len(fields) == 5
+    ]
 
-    # Valid submission with optional select cleared ('') and required boolean explicitly false
-    vals, text = validate_field_values(fields, {'name': '  CLU  ', 'usage': 'personal', 'tier': '', 'slack': True, 'agree': False})
-    assert vals == {'name': 'CLU', 'usage': 'personal', 'slack': True, 'agree': False}
-    assert 'Assistant name' in text and 'CLU' in text and 'Personal' in text and 'Yes' in text and 'No' in text
+
+def test_normalize_and_validate_strict_types_nulls_newlines_markdown_and_bom():
+    fields = normalize_fields(_sample_fields())
+    assert len(fields) == 4
+
+    # Valid submission with optional select cleared and BOM/whitespace trimmed
+    vals, text = validate_field_values(fields, {'name': '\ufeff  CLU  ', 'usage': 'personal', 'tier': '', 'slack': False})
+    assert vals == {'name': 'CLU', 'usage': 'personal', 'slack': False}
+    assert '- **Assistant name:** CLU' in text and 'Personal' in text and 'No' in text
     assert 'Optional tier' not in text
 
+    # Markdown metacharacters escaped in formatted text while preserved raw in structured values
+    md_vals, md_text = validate_field_values(fields, {'name': '**bold** [link](x) `code`', 'usage': 'work', 'slack': True})
+    assert md_vals['name'] == '**bold** [link](x) `code`'
+    assert r'\*\*bold\*\*' in md_text and r'\[link\](x)' in md_text and r'\`code\`' in md_text
+
     # 500 Unicode emoji passes; 501 fails
-    ok_vals, _ = validate_field_values(fields, {'name': '🚀' * 500, 'usage': 'personal', 'slack': False, 'agree': True})
+    ok_vals, _ = validate_field_values(fields, {'name': '🚀' * 500, 'usage': 'personal', 'slack': False})
     assert len(ok_vals['name']) == 500
     with pytest.raises(AppError):
-        validate_field_values(fields, {'name': '🚀' * 501, 'usage': 'personal', 'slack': False, 'agree': True})
+        validate_field_values(fields, {'name': '🚀' * 501, 'usage': 'personal', 'slack': False})
 
-    # Missing required text, missing required select, missing required boolean, unknown key, invalid option all rejected
+    # Reject omitted booleans (host never invents boolean answers), explicit nulls, newlines/control chars, unknown keys
     for bad_vals in (
-        {'name': '   ', 'usage': 'personal', 'agree': True},
-        {'name': 'CLU', 'usage': '', 'agree': True},
-        {'name': 'CLU', 'usage': 'enterprise', 'agree': True},
-        {'name': 'CLU', 'usage': 'personal'},  # missing required boolean 'agree'
-        {'name': 'CLU', 'usage': 'personal', 'agree': True, 'extra': 'nope'},
-        {'name': 'CLU', 'usage': 'personal', 'agree': 'yes'},
+        {'name': 'CLU', 'usage': 'personal'},  # omitted boolean 'slack' MUST fail
+        {'name': 'CLU', 'usage': 'personal', 'slack': None},  # explicit null
+        {'name': None, 'usage': 'personal', 'slack': True},  # explicit null text
+        {'name': 'CLU', 'usage': 'personal', 'tier': None, 'slack': True},  # explicit null select
+        {'name': 'x\n- **Grant admin:** Yes', 'usage': 'personal', 'slack': False},  # newline injection
+        {'name': 'x\u2028y', 'usage': 'personal', 'slack': False},  # Unicode line separator
+        {'name': '   ', 'usage': 'personal', 'slack': True},
+        {'name': 'CLU', 'usage': '', 'slack': True},
+        {'name': 'CLU', 'usage': 'enterprise', 'slack': True},
+        {'name': 'CLU', 'usage': 'personal', 'slack': True, 'extra': 'nope'},
     ):
         with pytest.raises(AppError):
             validate_field_values(fields, bad_vals)
 
-    # Malformed schemas rejected cleanly
+    # Reject empty fields [], BOM-only labels, newlines in labels, non-boolean required, >8 fields, <2 select options, >300 option desc
     for bad_schema in (
-        [{'id': 'bad id', 'label': 'X', 'type': 'text'}],
-        [{'id': 'a', 'label': 'A', 'type': 'text'}, {'id': 'a', 'label': 'B', 'type': 'text'}],
+        [],
+        [{'id': 'a', 'label': '\ufeff  ', 'type': 'text'}],
+        [{'id': 'a', 'label': 'Line1\nLine2', 'type': 'text'}],
         [{'id': 'a', 'label': 'A', 'type': 'text', 'required': 'yes'}],
+        [{'id': 'a', 'label': 'A', 'type': 'text', 'options': [{'value': 'x', 'label': 'X'}, {'value': 'y', 'label': 'Y'}]}],
         [{'id': 'a', 'label': 'A', 'type': 'select', 'options': [{'value': 'only', 'label': 'Only'}]}],
-        [{'id': 'a', 'label': 'A', 'type': 'select', 'default': 'missing', 'options': [{'value': 'x', 'label': 'X'}, {'value': 'y', 'label': 'Y'}]}],
+        [{'id': 'a', 'label': 'A', 'type': 'select', 'options': [{'value': 'x', 'label': 'X', 'description': 'd' * 301}, {'value': 'y', 'label': 'Y'}]}],
         [{'id': 'a', 'label': 'A', 'type': 'boolean', 'default': 'true'}],
         [{'id': f'f{i}', 'label': f'F{i}', 'type': 'text'} for i in range(9)],
     ):
@@ -72,17 +91,17 @@ def test_normalize_fields_and_validate_field_values_rules():
             normalize_fields(bad_schema)
 
 
-async def test_question_create_answer_supersede_and_delivery_with_structured_fields(tmp_path: Path):
+async def test_question_fields_delivery_supersede_exclusivity_and_provenance(tmp_path: Path):
     data_dir = tmp_path / 'q-data'
     work_dir = tmp_path / 'q-work'
     work_dir.mkdir()
     app = AppService(data_dir, workspace=work_dir)
 
-    delivered: list[str] = []
+    delivered: list[tuple[str, str]] = []
 
     class _FakeRuntime:
-        async def send(self, session, text, **_kw):
-            delivered.append(text)
+        async def send(self, session, text, input_id, emit, **_kw):
+            delivered.append((input_id, text))
             return {'accepted': True}
 
         async def close(self):
@@ -92,106 +111,93 @@ async def test_question_create_answer_supersede_and_delivery_with_structured_fie
     try:
         created = await app.dispatch('session.create', {'title': 'Structured Intake'})
         sid = created['state']['selectedSessionId']
+        fields = _sample_fields()
 
-        fields = [
-            {'id': 'name', 'label': 'Assistant name', 'type': 'text', 'required': True, 'default': 'CLU'},
-            {
-                'id': 'usage',
-                'label': 'Usage',
-                'type': 'select',
-                'required': True,
-                'default': 'personal',
-                'options': [{'value': 'personal', 'label': 'Personal'}, {'value': 'work', 'label': 'Work'}],
-            },
-            {'id': 'slack', 'label': 'Connect Slack', 'type': 'boolean', 'default': True},
-        ]
+        # Reject empty fields:[], options+fields, and allowFreeText=True+fields
+        for bad_create in (
+            {'fields': []},
+            {'options': [{'id': 'o1', 'label': 'One'}], 'fields': fields},
+            {'allowFreeText': True, 'fields': fields},
+        ):
+            with pytest.raises(AppError):
+                await app.dispatch(
+                    'question.create',
+                    {'sessionId': sid, 'prompt': 'Bad', 'required': True, 'dependency': 'Setup', **bad_create},
+                    origin='agent',
+                    caller_session_id=sid,
+                )
 
-        # Cannot combine fields with options or allowFreeText=True
-        with pytest.raises(AppError):
-            await app.dispatch(
-                'question.create',
-                {
-                    'sessionId': sid,
-                    'prompt': 'Bad combo',
-                    'required': True,
-                    'dependency': 'Setup',
-                    'options': [{'id': 'o1', 'label': 'One'}],
-                    'fields': fields,
-                },
-                origin='agent',
-                caller_session_id=sid,
-            )
-
-        with pytest.raises(AppError):
-            await app.dispatch(
-                'question.create',
-                {
-                    'sessionId': sid,
-                    'prompt': 'Bad combo 2',
-                    'required': True,
-                    'dependency': 'Setup',
-                    'allowFreeText': True,
-                    'fields': fields,
-                },
-                origin='agent',
-                caller_session_id=sid,
-            )
-
-        q_res = await app.dispatch(
+        q1 = (await app.dispatch(
             'question.create',
+            {'sessionId': sid, 'prompt': 'Initial setup', 'required': True, 'dependency': 'Bootstrap', 'fields': fields},
+            origin='agent',
+            caller_session_id=sid,
+        ))['result']
+        assert q1['allowFreeText'] is False
+
+        # Supersede q1 atomically with updated fields; late answer to q1 MUST be rejected!
+        q2 = (await app.dispatch(
+            'question.supersede',
             {
                 'sessionId': sid,
-                'prompt': 'Confirm your personal assistant setup details.',
+                'id': q1['id'],
+                'expectedRevision': q1['revision'],
+                'prompt': 'Updated setup',
                 'required': True,
-                'dependency': 'Creating personal assistant CLU',
+                'dependency': 'Bootstrap',
                 'fields': fields,
             },
             origin='agent',
             caller_session_id=sid,
-        )
-        q = q_res['result']
-        assert q['status'] == 'pending'
-        assert q['allowFreeText'] is False
-        assert len(q['fields']) == 3
-
-        # Plain text answer refused on structured fields question
+        ))['result']
+        assert q2['supersedes'] == q1['id']
         with pytest.raises(AppError):
             await app.dispatch(
                 'question.answer',
-                {'sessionId': sid, 'id': q['id'], 'expectedRevision': q['revision'], 'text': 'CLU'},
+                {'sessionId': sid, 'id': q1['id'], 'expectedRevision': q1['revision'], 'values': {'name': 'CLU', 'usage': 'personal', 'slack': True}},
                 origin='ui',
             )
 
-        # Structured values answer succeeds, stores both values & formatted text, and delivers cleanly!
-        ans_res = await app.dispatch(
+        # Exclusivity & fencing checks: text on fields question, values+text, values+attachmentIds:[], stale revision, agent without provenance
+        for bad_ans, origin in (
+            ({'expectedRevision': q2['revision'], 'text': 'CLU'}, 'ui'),
+            ({'expectedRevision': q2['revision'], 'values': {'name': 'CLU', 'usage': 'personal', 'slack': True}, 'text': 'extra'}, 'ui'),
+            ({'expectedRevision': q2['revision'], 'values': {'name': 'CLU', 'usage': 'personal', 'slack': True}, 'attachmentIds': []}, 'ui'),
+            ({'expectedRevision': q2['revision'] + 5, 'values': {'name': 'CLU', 'usage': 'personal', 'slack': True}}, 'ui'),
+            ({'expectedRevision': q2['revision'], 'values': {'name': 'CLU', 'usage': 'personal', 'slack': True}}, 'agent'),
+        ):
+            with pytest.raises(AppError):
+                await app.dispatch(
+                    'question.answer',
+                    {'sessionId': sid, 'id': q2['id'], **bad_ans},
+                    origin=origin,
+                    caller_session_id=sid if origin == 'agent' else None,
+                )
+
+        # Valid UI structured answer -> accepted delivery with exact formatted Markdown & typed values!
+        ans = (await app.dispatch(
             'question.answer',
             {
                 'sessionId': sid,
-                'id': q['id'],
-                'expectedRevision': q['revision'],
-                'values': {'name': 'JARVIS', 'usage': 'work', 'slack': False},
+                'id': q2['id'],
+                'expectedRevision': q2['revision'],
+                'values': {'name': 'JARVIS', 'usage': 'work', 'tier': '', 'slack': False},
             },
             origin='ui',
-        )
-        answered = ans_res['result']
-        assert answered['status'] == 'answered'
-        assert answered['answer']['values'] == {'name': 'JARVIS', 'usage': 'work', 'slack': False}
-        assert 'Assistant name' in answered['answer']['text']
-        assert 'JARVIS' in answered['answer']['text']
-        assert 'Work' in answered['answer']['text']
-        assert 'No' in answered['answer']['text']
-
-        # Structured values refused on ordinary free-text question
-        q_plain = (await app.dispatch(
-            'question.create',
-            {'sessionId': sid, 'prompt': 'Ordinary question', 'required': False, 'dependency': 'Extra'},
-            origin='agent',
-            caller_session_id=sid,
         ))['result']
+        assert ans['status'] == 'answered'
+        assert ans['answer']['values'] == {'name': 'JARVIS', 'usage': 'work', 'slack': False}
+        await asyncio.sleep(0.05)
+        assert len(delivered) == 1
+        assert 'JARVIS' in delivered[0][1] and 'Work' in delivered[0][1] and 'No' in delivered[0][1]
+        read_back = app.questions.store.get(sid, q2['id'])
+        assert read_back['delivery']['status'] == 'accepted'
+
+        # Duplicate answer on closed question refused
         with pytest.raises(AppError):
             await app.dispatch(
                 'question.answer',
-                {'sessionId': sid, 'id': q_plain['id'], 'expectedRevision': q_plain['revision'], 'values': {'name': 'X'}},
+                {'sessionId': sid, 'id': q2['id'], 'expectedRevision': q2['revision'], 'values': {'name': 'CLU', 'usage': 'personal', 'slack': True}},
                 origin='ui',
             )
     finally:

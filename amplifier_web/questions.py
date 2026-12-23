@@ -24,7 +24,7 @@ def reminder_dismissed(record):
 
 def definitions(schema, string):
     from .attachments import MAX_ENCODED_BYTES, MAX_FILES
-    from .question_fields import field_schema
+    from .question_fields import field_schema, values_schema
     identity = {"sessionId": {**string(200), "minLength": 1}, "id": {**string(100), "minLength": 1}}
     revision = {"expectedRevision": {"type": "integer", "minimum": 1}}
     upload_scope = {"sessionId": identity["sessionId"], "questionId": identity["id"],
@@ -48,7 +48,7 @@ def definitions(schema, string):
         "question.create": ("Ask a durable question in this conversation. Supply options/allowFreeText OR compact structured fields (1-8 text/select/boolean inputs with optional smart defaults for single-card setup intake). Use Markdown and artifacts:[{id,version}] from saved Canvas receipts when review material informs the answer; versions are exact, not Latest. required=true blocks only the named dependency. This never grants permission. Keep a stable command ID for retries.", schema({"sessionId": identity["sessionId"], **content}, ["sessionId", "prompt", "required", "dependency"])),
         "question.list": ("Read this conversation's saved questions without selecting it or starting work. Pending is not answered, regardless of elapsed time.", schema({"sessionId": identity["sessionId"], "status": {"enum": ["pending", "answered", "cancelled", "superseded"]}, "offset": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1, "maximum": 50}}, ["sessionId"])),
         "question.read": ("Read one exact question, its answer provenance and separate runtime delivery state.", schema(identity)),
-        "question.answer": ("Record an explicit answer once for this question revision. Choose optionId, Markdown text (up to 8000 characters), or structured values (for a fields question). An originating UI client may include attachmentIds from its private question upload; text may be empty with attachments. Options, structured values, and agent-attributed answers cannot include private uploads. Cite the actual user's sourceMessageId. For an answer delivered from another chat, also supply sourceRequestId from that coordination.send; the host verifies the original human input and exact handoff. Answering does not grant tool permissions or reset budgets. Duplicate answers never replay work.", schema({**identity, **revision, "optionId": string(100), "text": string(8000), "values": {"type": "object"}, "attachmentIds": {"type": "array", "maxItems": MAX_FILES, "uniqueItems": True, "items": {**string(32), "pattern": "^[a-f0-9]{32}$"}}, "sourceMessageId": string(200), "sourceRequestId": string(200)}, ["sessionId", "id", "expectedRevision"])),
+        "question.answer": ("Record an explicit answer once for this question revision. Choose optionId, Markdown text (up to 8000 characters), or structured values (for a fields question; every boolean field must be supplied explicitly). An originating UI client may include attachmentIds from its private question upload; text may be empty with attachments. Options, structured values, and agent-attributed answers cannot include private uploads. Cite the actual user's sourceMessageId. For an answer delivered from another chat, also supply sourceRequestId from that coordination.send; the host verifies the original human input and exact handoff. Answering does not grant tool permissions or reset budgets. Duplicate answers never replay work.", schema({**identity, **revision, "optionId": string(100), "text": string(8000), "values": values_schema(), "attachmentIds": {"type": "array", "maxItems": MAX_FILES, "uniqueItems": True, "items": {**string(32), "pattern": "^[a-f0-9]{32}$"}}, "sourceMessageId": string(200), "sourceRequestId": string(200)}, ["sessionId", "id", "expectedRevision"])),
         "question.attachment.add": ("Upload a private file for one pending free-text answer from its originating UI client. Uses ordinary attachment storage, not the chat draft. uploadId is the stable command ID; keep it after an uncertain reply. No bytes are published before explicit answer.", schema({**upload_scope, "uploadId": upload_id, "name": string(200), "base64": string(MAX_ENCODED_BYTES), "source": {"enum": ["clipboard-text"]}}, [*upload_scope, "uploadId", "name", "base64"])),
         "question.attachment.remove": ("Remove a private pending answer attachment from this UI client only. Does not delete retained bytes or change the ordinary chat draft.", schema({**upload_scope, "id": {**string(32), "pattern": "^[a-f0-9]{32}$"}}, [*upload_scope, "id"])),
         "question.attachment.list": ("Read only this UI client's private attachments for the pending question content revision.", schema(upload_scope, list(upload_scope))),
@@ -217,7 +217,7 @@ class Questions:
         from .question_fields import normalize_fields
         prompt, dependency = args["prompt"], args["dependency"]
         options = copy.deepcopy(args.get("options", []))
-        fields = normalize_fields(args.get("fields")) if "fields" in args and args["fields"] is not None else []
+        fields = normalize_fields(args["fields"]) if "fields" in args else []
         if not prompt.strip() or not dependency.strip():
             raise AppError("Provide the question and the work depending on its answer.")
         if fields:
@@ -393,10 +393,12 @@ class Questions:
     def answer_attachments(self, record, args, origin):
         from .attachments import question_snapshot
         from .errors import AppError
+        if 'attachmentIds' in args and ('values' in args or record.get('fields')):
+            raise AppError('Private attachments cannot be combined with structured field answers.', 409)
         identities = args.get('attachmentIds', [])
         if not identities:
             return []
-        if 'optionId' in args or 'values' in args or args.get('sourceMessageId') or args.get('sourceRequestId'):
+        if 'optionId' in args or args.get('sourceMessageId') or args.get('sourceRequestId'):
             raise AppError('Private attachments belong only to an explicit UI free-text answer.', 409)
         client, owner = self.attachment_scope({
             'sessionId': record['sessionId'], 'questionId': record['id'],
