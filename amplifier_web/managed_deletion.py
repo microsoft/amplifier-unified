@@ -193,10 +193,6 @@ def _mountpoints():
     return tuple(mounts)
 
 
-def _is_junction(entry):
-    return hasattr(entry, 'is_junction') and entry.is_junction()
-
-
 def _check_no_mounts(path, root_dev=None):
     """Refuse mounted filesystems (including same-fs bind mounts) without refusing symlinks.
 
@@ -227,7 +223,7 @@ def _check_no_mounts(path, root_dev=None):
                     continue
                 if child_info.st_dev != root_dev or os.path.ismount(item.path):
                     raise ValueError('This chat contains a mounted filesystem. Its files were preserved.')
-                if _is_junction(item):
+                if item.is_junction():
                     continue
                 stack.append(Path(item.path))
 
@@ -244,7 +240,7 @@ def _file_stamp(path, info):
             entries = sorted(it, key=lambda e: e.name)
         for item in entries:
             rel = str(Path(item.path).relative_to(path))
-            if item.is_symlink() or _is_junction(item):
+            if item.is_symlink() or item.is_junction():
                 rows.append([rel, 'L', os.readlink(item.path)])
                 continue
             st = os.lstat(item.path)
@@ -300,7 +296,7 @@ def _count_files(path, info, *, max_entries=10000):
                     if seen > max_entries:
                         break
                     try:
-                        if item.is_symlink() or _is_junction(item):
+                        if item.is_symlink() or item.is_junction():
                             continue
                         if item.is_dir(follow_symlinks=False):
                             stack.append(Path(item.path))

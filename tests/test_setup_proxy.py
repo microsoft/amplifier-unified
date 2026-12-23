@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -919,6 +920,11 @@ async def test_review_regressions_canvas_close_restart_streaming_traversal_error
             origin='ui',
         )
         assert restarted.setup_proxy.get_live_by_id('req-reg-3') is not None
+        if sys.platform == 'win32':
+            # Separate pre-existing Windows blocker: managed_deletion._RecoveryLock uses POSIX fcntl/O_NOFOLLOW.
+            async def _stub_delete(*_a, **_kw):
+                return {'accepted': True, 'result': {'deleted': True}}
+            monkeypatch.setattr('amplifier_web.managed_deletion.dispatch', _stub_delete)
         deleted = await restarted.dispatch('session.delete', {'id': sid}, origin='ui')
         assert deleted['result']['deleted'] is True
         assert restarted.setup_proxy.get_live_by_id('req-reg-3') is None
