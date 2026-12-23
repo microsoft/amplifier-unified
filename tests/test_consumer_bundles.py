@@ -942,3 +942,60 @@ def test_create_private_directory_applies_private_security_and_refuses_existing(
     assert calls[1][0] == "CreateDirectoryW" and calls[1][2] is True
     with pytest.raises(FileExistsError):
         windows_files.create_private_directory(target)
+
+
+def test_extract_archive_and_stage_bundle_create_each_unique_directory_once(tmp_path, monkeypatch):
+    source, value, _ = fixture_bundle(tmp_path)
+    extra_files = {
+        "python/lib/pkg/sub/a.txt": b"a",
+        "python/lib/pkg/sub/b.txt": b"b",
+        "python/lib/pkg/sub/c.txt": b"c",
+        "python/lib/pkg/other/d.txt": b"d",
+        "python/lib/pkg/other/e.txt": b"e",
+        "python/lib/pkg/root.txt": b"r",
+    }
+    for rel, body in extra_files.items():
+        path = source / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
+        path.chmod(0o644)
+        value["files"].append({
+            "path": rel,
+            "sha256": hashlib.sha256(body).hexdigest(),
+            "size": len(body),
+            "mode": 0o644,
+        })
+    (source / "bundle.json").write_text(json.dumps(value))
+    digest = bundles.manifest_digest(source)
+    archive = tmp_path / "host.zip"
+    archive_sha = archive_bundle(source, archive)
+
+    original = bundles._create_stage_dir
+    created = []
+
+    def record(path):
+        created.append(Path(path))
+        return original(path)
+
+    monkeypatch.setattr(bundles, "_create_stage_dir", record)
+
+    archive_dest = tmp_path / "staged-archive"
+    bundles.stage_archive(archive, archive_dest, expected_archive_sha256=archive_sha,
+                          expected_sha256=digest, target="linux-aarch64")
+    # Every unique directory (root + nested ancestors) is created exactly once,
+    # never repeated for sibling files or double-attempted via FileNotFoundError.
+    assert len(created) == len(set(created))
+    assert archive_dest in created
+    assert (archive_dest / "python/lib/pkg/sub") in created
+    assert (archive_dest / "python/lib/pkg/other") in created
+
+    created.clear()
+    bundle_dest = tmp_path / "staged-bundle"
+    bundles.stage_bundle(source, bundle_dest, expected_sha256=digest, target="linux-aarch64")
+    assert len(created) == len(set(created))
+    assert bundle_dest in created
+    assert (bundle_dest / "python/lib/pkg/sub") in created
+
+    # Ancestor walk guard rejects paths outside the owned stage root.
+    with pytest.raises(ValueError, match="escaped its owned root"):
+        bundles._ensure_stage_directory(tmp_path / "outside", bundle_dest, {bundle_dest})

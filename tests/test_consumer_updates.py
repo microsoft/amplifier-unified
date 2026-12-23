@@ -829,3 +829,176 @@ async def test_decisions_enabled_openai_worker_startup_and_missing_extra_detecti
             app_features.require_provider_support("decisions-openai")
 
 
+async def _expire_stage_timeout(captured):
+    import asyncio
+    assert captured, "stage_candidate did not enter asyncio.timeout"
+    cm = captured[-1]
+    cm.reschedule(asyncio.get_running_loop().time())
+    for _ in range(50):
+        if cm.expired():
+            return
+        await asyncio.sleep(0)
+    assert cm.expired(), "asyncio.timeout did not expire after reschedule"
+
+
+async def test_stage_candidate_timeout_cancels_extraction_keeps_http_responsive_and_cleans_payload(
+        tmp_path, monkeypatch):
+    import asyncio
+    from aiohttp import web, ClientSession, ClientTimeout
+    from test_update_readiness import HeldOwner, listener
+
+    archive, delivery, rows = payload(tmp_path)
+    run, calls = fake_runner(rows)
+    home = tmp_path / "home"
+    folder = generations.directory(home, SOURCE, "e" * 32)
+    held = HeldOwner(None, questions=1)
+    original_read = zipfile.ZipExtFile.read
+    entered = False
+
+    def slow_read(stream, *args, **kwargs):
+        nonlocal entered
+        if stream.name != "bundle.json" and not entered:
+            entered = True
+            held(None)
+        return original_read(stream, *args, **kwargs)
+
+    captured = []
+    real_timeout = asyncio.timeout
+
+    def track_timeout(delay):
+        cm = real_timeout(delay)
+        captured.append(cm)
+        return cm
+
+    monkeypatch.setattr(zipfile.ZipExtFile, "read", slow_read)
+    monkeypatch.setattr(updates, "STAGE_CANDIDATE_TIMEOUT", 30)
+    monkeypatch.setattr(updates.asyncio, "timeout", track_timeout)
+
+    service = SimpleNamespace()
+
+    async def health(request):
+        return web.json_response({"ok": True})
+
+    runner, site, sock = await listener(SimpleNamespace(service=service), health)
+    await site.start()
+    task = asyncio.create_task(updates.stage_candidate(
+        home, archive, delivery=delivery, revision=SOURCE, version=VERSION,
+        target=TARGET, generation="e" * 32, run=run))
+    try:
+        await held.started(0)
+        # Expire the cooperative timeout deterministically once the worker is held.
+        await _expire_stage_timeout(captured)
+        assert not task.done()
+        async with ClientSession(timeout=ClientTimeout(total=1)) as client:
+            async with client.get(f"http://127.0.0.1:{service.port}/api/health") as response:
+                assert response.status == 200 and (await response.json())["ok"]
+        held.go()
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(task, 5)
+        assert (folder / "selection.json").is_file()
+        assert not (folder / "payload").exists()
+        assert not (folder / "validated.json").exists()
+        assert not calls
+        assert generations.active(home) is None
+    finally:
+        held.go()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await runner.cleanup()
+        sock.close()
+
+
+async def test_stage_candidate_external_cancel_during_timeout_settlement_preserves_cancelled_error(
+        tmp_path, monkeypatch):
+    import asyncio
+    from test_update_readiness import HeldOwner
+
+    archive, delivery, rows = payload(tmp_path)
+    run, _ = fake_runner(rows)
+    home = tmp_path / "home"
+    held = HeldOwner(None, questions=1)
+    original = updates.stage_payload
+
+    def slow_stage(*args, **kwargs):
+        held(None)
+        return original(*args, **kwargs)
+
+    captured = []
+    real_timeout = asyncio.timeout
+
+    def track_timeout(delay):
+        cm = real_timeout(delay)
+        captured.append(cm)
+        return cm
+
+    monkeypatch.setattr(updates, "stage_payload", slow_stage)
+    monkeypatch.setattr(updates.asyncio, "timeout", track_timeout)
+    task = asyncio.create_task(updates.stage_candidate(
+        home, archive, delivery=delivery, revision=SOURCE, version=VERSION,
+        target=TARGET, generation="f" * 32, run=run, stage_timeout=30))
+    try:
+        await held.started(0)
+        await _expire_stage_timeout(captured)
+        assert not task.done()
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        held.go()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+        assert generations.active(home) is None
+    finally:
+        held.go()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_stage_candidate_timeout_during_qualification_blocks_validated_receipt(tmp_path, monkeypatch):
+    import asyncio
+    from test_update_readiness import HeldOwner
+
+    archive, delivery, rows = payload(tmp_path)
+    run, calls = fake_runner(rows)
+    home = tmp_path / "home"
+    folder = generations.directory(home, SOURCE, "c" * 32)
+    held = HeldOwner(None, questions=1)
+    original_load = updates.load_runtime
+    load_calls = 0
+
+    def slow_final_load(*args, **kwargs):
+        nonlocal load_calls
+        load_calls += 1
+        if load_calls == 2:
+            held(None)
+        return original_load(*args, **kwargs)
+
+    captured = []
+    real_timeout = asyncio.timeout
+
+    def track_timeout(delay):
+        cm = real_timeout(delay)
+        captured.append(cm)
+        return cm
+
+    monkeypatch.setattr(updates, "load_runtime", slow_final_load)
+    monkeypatch.setattr(updates.asyncio, "timeout", track_timeout)
+    task = asyncio.create_task(updates.stage_candidate(
+        home, archive, delivery=delivery, revision=SOURCE, version=VERSION,
+        target=TARGET, generation="c" * 32, run=run, stage_timeout=30))
+    try:
+        await held.started(0)
+        await _expire_stage_timeout(captured)
+        assert not task.done()
+        held.go()
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(task, 5)
+        assert len(calls) == 2
+        assert (folder / "selection.json").is_file()
+        assert not (folder / "validated.json").exists()
+        assert generations.active(home) is None
+    finally:
+        held.go()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
