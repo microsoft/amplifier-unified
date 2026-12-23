@@ -439,6 +439,8 @@ from .provider_handoff import ProviderHandoffs, definitions as provider_handoff_
 PROVIDER_HANDOFF_ACTIONS = _register_actions(provider_handoff_definitions(schema, string))
 from .setup_proxy import SetupProxyManager, definitions as setup_proxy_definitions
 SETUP_PROXY_ACTIONS = _register_actions(setup_proxy_definitions(schema, string))
+from .browser_handoff import BrowserHandoffManager, definitions as browser_handoff_definitions
+BROWSER_HANDOFF_ACTIONS = _register_actions(browser_handoff_definitions(schema, string))
 
 from .session_identity import ID_ACTIONS as SESSION_ID_ACTIONS
 # Host-owned classifications, not capabilities inferred from an action's suffix.
@@ -461,6 +463,7 @@ for _access, _actions in {
         "coordination.intent",
         "requestedReturn.cancel",
         "setupProxy.keepOpen", "setupProxy.end",
+        "computers.handoff.continue", "computers.handoff.complete", "computers.handoff.cancel",
     },
     "presentation": {
         *SETTINGS_NAVIGATION,
@@ -473,6 +476,7 @@ for _access, _actions in {
         "verification.surfaces",
         "providerHandoff.status",
         "setupProxy.status",
+        "computers.handoff.status",
         "settings.connection.services",
         "session.inspect", "session.titlePreview", "session.history", "session.deletePreview", "session.export",
         "session.exportDeliver", "session.sharePreview", "session.shareRead", "session.shareList",
@@ -493,6 +497,7 @@ for _access, _actions in {
         "verification.authorize", "verification.fast", "verification.deep",
         "providerHandoff.request",
         "setupProxy.request",
+        "computers.handoff.request",
         *configuration_recovery_definitions(schema, string),
         *patch_placement_definitions(schema, string),
         "worktree.create", "worktree.attach", "worktree.handoff",
@@ -864,6 +869,7 @@ class AppService:
         self.configuration_authority = ConfigurationAuthority(self)
         self.provider_handoff = ProviderHandoffs(self)
         self.setup_proxy = SetupProxyManager(self)
+        self.browser_handoff = BrowserHandoffManager(self)
         from .access_mode import AccessMode
         self.access_mode = AccessMode(self)
         from .assignments import Assignments
@@ -2047,6 +2053,8 @@ class AppService:
             return self.provider_handoff.request_hash(approval['id'])
         if approval['id'].startswith('setup-proxy:'):
             return self.setup_proxy.request_hash(approval['id'])
+        if approval['id'].startswith('browser-handoff:'):
+            return self.browser_handoff.request_hash(approval['id'])
         value = {'approval': approval, 'workspace': session['workspace'],
                  'interruptionRevision': session.get('interruptionRevision', 0),
                  'executionRevision': session.get('executionRevision', 0)}
@@ -2616,6 +2624,8 @@ class AppService:
         if action == 'approval.respond' and args['id'].startswith('setup-proxy:'):
             return await self.setup_proxy.decide(args, origin, command_id,
                                                  admission_check=admission_check)
+        if action == 'approval.respond' and args['id'].startswith('browser-handoff:'):
+            raise AppError('Use computers.handoff.continue, complete, or cancel for browser handoffs.', 409)
         guard_history_action(self, action, args, origin, caller_session_id)
         if action.startswith('session.suggestion.'):
             return {'accepted': True, 'result': await self.prompt_suggestions.dispatch(
@@ -2958,6 +2968,7 @@ class AppService:
             if action == 'session.delete':
                 async with self.lock:
                     self.setup_proxy.end_for_session(args['id'])
+                    self.browser_handoff.end_for_session(args['id'])
             return out
         if action == 'smartTools.call' and self.computers.recognized(args.get('id'), args.get('name')):
             # Reuse the durable generic operation owner but return its actual
@@ -2966,6 +2977,10 @@ class AppService:
                 'deviceId': args['id'], 'sessionId': args.get('sessionId') or caller_session_id,
                 'name': args['name'], 'arguments': args.get('arguments', {})},
                 origin, caller_session_id, command_id)
+        if action in BROWSER_HANDOFF_ACTIONS:
+            if callable(admission_check):
+                admission_check()
+            return await self.browser_handoff.dispatch(action, args, origin, caller_session_id, command_id)
         if action.startswith('computers.'):
             return await self.computers.dispatch(action, args, origin, caller_session_id, command_id)
         if action in VERIFICATION_ACTIONS:
@@ -6701,9 +6716,9 @@ class AppService:
                     approval = next((a for a in session['approvals'] if a['id'] == identity), None)
                     if not approval or approval.get('status') != 'pending':
                         return
-                elif (identity.startswith(('provider-handoff:', 'setup-proxy:'))
-                      or payload.get('kind') in {'provider-handoff', 'setup-proxy'}):
-                    # The host owns provider-handoff and setup-proxy cards exclusively; a worker
+                elif (identity.startswith(('provider-handoff:', 'setup-proxy:', 'browser-handoff:'))
+                      or payload.get('kind') in {'provider-handoff', 'setup-proxy', 'browser-handoff'}):
+                    # The host owns provider-handoff, setup-proxy, and browser-handoff cards exclusively; a worker
                     # cannot forge or replace one via approval.requested.
                     return
                 else:
@@ -6723,7 +6738,7 @@ class AppService:
                     self.ink_overlay.notify_approval(session["id"])
             elif kind == "approval.resolved":
                 resolved_id = payload.get("id")
-                if isinstance(resolved_id, str) and resolved_id.startswith(("provider-handoff:", "setup-proxy:")):
+                if isinstance(resolved_id, str) and resolved_id.startswith(("provider-handoff:", "setup-proxy:", "browser-handoff:")):
                     return
                 for approval in session["approvals"]:
                     if approval["id"] == resolved_id:
@@ -7686,6 +7701,8 @@ class AppService:
             self.provider_handoff.close()
         if getattr(self, 'setup_proxy', None) is not None:
             self.setup_proxy.close()
+        if getattr(self, 'browser_handoff', None) is not None:
+            self.browser_handoff.close()
         await self.schedules.close()
         if getattr(self, '_storage_scans', None):
             await self._storage_scans.close()

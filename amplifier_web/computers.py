@@ -950,7 +950,7 @@ class Computers:
             self.readiness[identity] = result
         return {'kind': 'reach-setup', 'deviceId': identity, **result}
 
-    async def interrupt(self, sid):
+    async def interrupt(self, sid, *, origin='ui'):
         self.epochs[sid] = self.epochs.get(sid, 0) + 1
         self.work_handles.pop(sid, None)
         active = list(self.running.get(sid, {}).values())
@@ -970,7 +970,20 @@ class Computers:
                 receipts.append({'isError': True, 'message': str(exc),
                     'effect': 'unknown', 'taskId': record['taskId']})
         self.activity[sid] = {'state': 'interrupted', 'summary': 'Interrupted', 'canInterrupt': False}
-        return {'state': 'interrupted', 'results': receipts, 'effects': 'not_rolled_back'}
+        handoff_mgr = getattr(self.service, 'browser_handoff', None)
+        # Only human/owner/stop interruption cancels an active browser handoff; an agent
+        # must never call computers.interrupt to lift its own observation block mid-sign-in!
+        cancelled_handoffs = (
+            await handoff_mgr.cancel_for_interrupt(sid)
+            if handoff_mgr is not None and origin != 'agent'
+            else []
+        )
+        return {
+            'state': 'interrupted',
+            'results': receipts,
+            'effects': 'not_rolled_back',
+            **({'cancelledHandoffs': cancelled_handoffs} if cancelled_handoffs else {}),
+        }
 
     async def probe_readiness(self, identity, *, passive=False):
         bridge = self.guest_bridge(identity)
@@ -1777,7 +1790,7 @@ class Computers:
                 self.deterministic_only.discard(sid)
             result = {'sessionId': sid, 'deterministicOnly': sid in self.deterministic_only}
         elif operation == 'interrupt':
-            result = await self.interrupt(sid)
+            result = await self.interrupt(sid, origin=origin)
         elif operation == 'setClientDefault':
             from .computer_resolution import set_client_default, verified_device_id
             target_id = args.get('deviceId')
@@ -1820,6 +1833,13 @@ class Computers:
                     self.service._publish_changes(globals={'computerSelections'})
                 result = self.project(sid)
             elif operation == 'targets':
+                handoff_mgr = getattr(self.service, 'browser_handoff', None)
+                if handoff_mgr is not None and handoff_mgr.is_observation_blocked(sid, identity):
+                    raise AppError(
+                        'Listing browser and desktop targets is blocked while an interactive browser handoff is active.',
+                        403,
+                        code='handoff_observation_blocked',
+                    )
                 kind_filter = args.get('kind') or 'all'
                 query = (args.get('query') or '').strip().lower()
                 include_hidden = args.get('includeHidden') is True
@@ -1894,6 +1914,15 @@ class Computers:
                     raise AppError('Computer method must be a string.')
                 if name == CALL and isinstance(arguments.get('method'), str) and arguments['method'].strip() == 'caller.handoff':
                     raise AppError('Use Computers → Manage for private setup. Handoff credentials do not belong in agent transcripts.', 403)
+                if name == CALL and isinstance(arguments.get('method'), str) and arguments['method'].strip().startswith('browser.handoff'):
+                    raise AppError('Use computers.handoff.request for interactive browser handoffs.', 403)
+                handoff_mgr = getattr(self.service, 'browser_handoff', None)
+                if handoff_mgr is not None and handoff_mgr.is_observation_blocked(sid, identity):
+                    raise AppError(
+                        'Observation, screenshots, and automated input are blocked while an interactive browser handoff is active.',
+                        403,
+                        code='handoff_observation_blocked',
+                    )
                 arguments = self._hydrate_work_arguments(sid, identity, name, arguments)
                 self._check_deterministic_mode(sid, name)
                 arguments = self._inject_overlay_exclusions(identity, name, arguments)
@@ -2032,7 +2061,7 @@ class Computers:
                     op_timing_outcome = 'failed' if result.get('isError') else 'completed'
                 except asyncio.CancelledError:
                     op_timing_outcome = 'cancelled'
-                    await asyncio.shield(self.interrupt(sid))
+                    await asyncio.shield(self.interrupt(sid, origin=origin))
                     raise
                 finally:
                     op_marks['end'] = time.monotonic_ns()
