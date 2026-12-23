@@ -1659,9 +1659,7 @@ class Computers:
         if not isinstance(steps, list):
             return result
         def _merge_exclusions(container, extra_outer=None):
-            excluded = container.get('exclude_window_ids')
-            if excluded is None:
-                excluded = []
+            excluded = container.get('exclude_window_ids', [])
             if not isinstance(excluded, list) or any(type(wid) is not int for wid in excluded):
                 return None
             outer_list = extra_outer if isinstance(extra_outer, list) and all(type(wid) is int for wid in extra_outer) else []
