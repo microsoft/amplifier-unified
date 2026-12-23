@@ -2564,6 +2564,8 @@ class AppService:
         except ValidationError as exc:
             if action == 'question.attachment.add':
                 raise AppError('Invalid question upload request. Nothing was sent.') from None
+            if action == 'question.answer' and list(exc.path)[:1] == ['values']:
+                raise AppError('Invalid structured question values. Nothing was sent.') from None
             if action.startswith('feedback.excerpt.'):
                 message = 'Choose a smaller excerpt, up to 64 KB. Nothing was sent.' if list(exc.path) == ['text'] else 'Invalid feedback excerpt request. Nothing was sent.'
                 raise AppError(message) from None

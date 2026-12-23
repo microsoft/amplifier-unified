@@ -24,6 +24,7 @@ def reminder_dismissed(record):
 
 def definitions(schema, string):
     from .attachments import MAX_ENCODED_BYTES, MAX_FILES
+    from .question_fields import field_schema, values_schema
     identity = {"sessionId": {**string(200), "minLength": 1}, "id": {**string(100), "minLength": 1}}
     revision = {"expectedRevision": {"type": "integer", "minimum": 1}}
     upload_scope = {"sessionId": identity["sessionId"], "questionId": identity["id"],
@@ -34,6 +35,7 @@ def definitions(schema, string):
         "options": {"type": "array", "maxItems": 8, "items": schema({
             "id": {**string(100), "minLength": 1}, "label": {**string(200), "minLength": 1},
             "description": string(1000)}, ["id", "label"])},
+        "fields": field_schema(schema, string),
         "allowFreeText": {"type": "boolean"},
         "required": {"type": "boolean"},
         "dependency": {**string(1000), "minLength": 1},
@@ -43,10 +45,10 @@ def definitions(schema, string):
         }, ["id", "version"])},
     }
     return {
-        "question.create": ("Ask a durable question in this conversation. Use Markdown and artifacts:[{id,version}] from saved Canvas receipts when review material informs the answer; versions are exact, not Latest. required=true blocks only the named dependency. This never grants permission. Keep a stable command ID for retries.", schema({"sessionId": identity["sessionId"], **content}, ["sessionId", "prompt", "required", "dependency"])),
+        "question.create": ("Ask a durable question in this conversation. Supply options/allowFreeText OR compact structured fields (1-8 text/select/boolean inputs with optional smart defaults for single-card setup intake). Use Markdown and artifacts:[{id,version}] from saved Canvas receipts when review material informs the answer; versions are exact, not Latest. required=true blocks only the named dependency. This never grants permission. Keep a stable command ID for retries.", schema({"sessionId": identity["sessionId"], **content}, ["sessionId", "prompt", "required", "dependency"])),
         "question.list": ("Read this conversation's saved questions without selecting it or starting work. Pending is not answered, regardless of elapsed time.", schema({"sessionId": identity["sessionId"], "status": {"enum": ["pending", "answered", "cancelled", "superseded"]}, "offset": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1, "maximum": 50}}, ["sessionId"])),
         "question.read": ("Read one exact question, its answer provenance and separate runtime delivery state.", schema(identity)),
-        "question.answer": ("Record an explicit answer once for this question revision. Choose optionId or Markdown text (up to 8000 characters). An originating UI client may include attachmentIds from its private question upload; text may be empty with attachments. Options and agent-attributed answers cannot include private uploads. Cite the actual user's sourceMessageId. For an answer delivered from another chat, also supply sourceRequestId from that coordination.send; the host verifies the original human input and exact handoff. Answering does not grant tool permissions or reset budgets. Duplicate answers never replay work.", schema({**identity, **revision, "optionId": string(100), "text": string(8000), "attachmentIds": {"type": "array", "maxItems": MAX_FILES, "uniqueItems": True, "items": {**string(32), "pattern": "^[a-f0-9]{32}$"}}, "sourceMessageId": string(200), "sourceRequestId": string(200)}, ["sessionId", "id", "expectedRevision"])),
+        "question.answer": ("Record an explicit answer once for this question revision. Choose optionId, Markdown text (up to 8000 characters), or structured values (for a fields question; every boolean field must be supplied explicitly). An originating UI client may include attachmentIds from its private question upload; text may be empty with attachments. Options, structured values, and agent-attributed answers cannot include private uploads. Cite the actual user's sourceMessageId. For an answer delivered from another chat, also supply sourceRequestId from that coordination.send; the host verifies the original human input and exact handoff. Answering does not grant tool permissions or reset budgets. Duplicate answers never replay work.", schema({**identity, **revision, "optionId": string(100), "text": string(8000), "values": values_schema(), "attachmentIds": {"type": "array", "maxItems": MAX_FILES, "uniqueItems": True, "items": {**string(32), "pattern": "^[a-f0-9]{32}$"}}, "sourceMessageId": string(200), "sourceRequestId": string(200)}, ["sessionId", "id", "expectedRevision"])),
         "question.attachment.add": ("Upload a private file for one pending free-text answer from its originating UI client. Uses ordinary attachment storage, not the chat draft. uploadId is the stable command ID; keep it after an uncertain reply. No bytes are published before explicit answer.", schema({**upload_scope, "uploadId": upload_id, "name": string(200), "base64": string(MAX_ENCODED_BYTES), "source": {"enum": ["clipboard-text"]}}, [*upload_scope, "uploadId", "name", "base64"])),
         "question.attachment.remove": ("Remove a private pending answer attachment from this UI client only. Does not delete retained bytes or change the ordinary chat draft.", schema({**upload_scope, "id": {**string(32), "pattern": "^[a-f0-9]{32}$"}}, [*upload_scope, "id"])),
         "question.attachment.list": ("Read only this UI client's private attachments for the pending question content revision.", schema(upload_scope, list(upload_scope))),
@@ -212,15 +214,22 @@ class Questions:
 
     def _new(self, args, origin, client_id):
         from .errors import AppError
+        from .question_fields import normalize_fields
         prompt, dependency = args["prompt"], args["dependency"]
         options = copy.deepcopy(args.get("options", []))
+        fields = normalize_fields(args["fields"]) if "fields" in args else []
         if not prompt.strip() or not dependency.strip():
             raise AppError("Provide the question and the work depending on its answer.")
+        if fields:
+            if options or args.get("allowFreeText") is True:
+                raise AppError("Structured field questions cannot be combined with options or allowFreeText=true.")
+            allow_text = False
+        else:
+            allow_text = args.get("allowFreeText", True)
         if any(not row["id"].strip() or not row["label"].strip() for row in options) or len({row["id"] for row in options}) != len(options):
             raise AppError("Question options need unique nonempty IDs and labels.")
-        allow_text = args.get("allowFreeText", True)
-        if not options and not allow_text:
-            raise AppError("A question needs options or free text.")
+        if not options and not allow_text and not fields:
+            raise AppError("A question needs options, free text, or structured fields.")
         now = time.time()
         from .external_canvas import ACCESS
         access = ACCESS.get(None)
@@ -229,7 +238,8 @@ class Questions:
             creator.update(conversationId=access.session_id, participantId=access.participant)
         return {"id": str(uuid.uuid4()), "sessionId": args["sessionId"], "revision": 1,
                 "status": "pending", "createdAt": now, "updatedAt": now, "prompt": prompt,
-                "options": options, "allowFreeText": allow_text, "required": args["required"],
+                "options": options, **({"fields": fields} if fields else {}),
+                "allowFreeText": allow_text, "required": args["required"],
                 "dependency": dependency, "createdBy": creator,
                 "artifacts": self._artifacts(args["sessionId"], args.get("artifacts", [])),
                 "contentRevision": 1, "answer": None, "delivery": None}
@@ -383,6 +393,8 @@ class Questions:
     def answer_attachments(self, record, args, origin):
         from .attachments import question_snapshot
         from .errors import AppError
+        if 'attachmentIds' in args and ('values' in args or record.get('fields')):
+            raise AppError('Private attachments cannot be combined with structured field answers.', 409)
         identities = args.get('attachmentIds', [])
         if not identities:
             return []
@@ -476,14 +488,25 @@ class Questions:
         elif action == "question.answer":
             if not app.runtime and not session.get('externalAgent'):
                 raise AppError("The Amplifier runtime is unavailable. The question is still pending.", 409)
-            has_option, has_text = "optionId" in args, "text" in args
-            if has_option == has_text:
-                raise AppError("Choose one option or enter one free-text answer.")
-            option = next((r for r in record["options"] if r["id"] == args.get("optionId")), None)
-            text = option["label"] if option else args.get("text", "")
+            has_option, has_text, has_values = "optionId" in args, "text" in args, "values" in args
+            if sum((has_option, has_text, has_values)) != 1:
+                raise AppError("Choose one option, enter one free-text answer, or submit structured field values.")
+            record_fields = record.get("fields") or []
+            values = None
+            option = None
             attachments = self.answer_attachments(record, args, origin)
-            if (has_option and option is None) or (has_text and (not record["allowFreeText"] or not text.strip() and not attachments)):
-                raise AppError("Use an offered option or an allowed nonempty free-text answer.")
+            if record_fields:
+                if not has_values:
+                    raise AppError("This structured question requires field values.")
+                from .question_fields import validate_field_values
+                values, text = validate_field_values(record_fields, args["values"])
+            else:
+                if has_values:
+                    raise AppError("Structured field values are only accepted for structured field questions.")
+                option = next((r for r in record["options"] if r["id"] == args.get("optionId")), None)
+                text = option["label"] if option else args.get("text", "")
+                if (has_option and option is None) or (has_text and (not record["allowFreeText"] or not text.strip() and not attachments)):
+                    raise AppError("Use an offered option or an allowed nonempty free-text answer.")
             source = None
             source_session_id = session['id']
             if args.get("sourceMessageId") or args.get('sourceRequestId'):
@@ -497,6 +520,7 @@ class Questions:
                     provenance.update(sourceSessionId=source_session_id, sourceRequestId=args['sourceRequestId'])
             input_id = "question:" + record["id"] + ":answer"
             record.update(status="answered", answer={"text": text, "optionId": option["id"] if option else None,
+                **({"values": values} if values is not None else {}),
                 "questionRevision": record["revision"], "answeredAt": time.time(), "provenance": provenance,
                 "artifacts": copy.deepcopy(record.get("artifacts", []))},
                 delivery={"status": "sending", "inputId": input_id, "updatedAt": time.time()})
