@@ -1296,3 +1296,60 @@ def test_sandbox_check_setup_omits_preset_by_default_and_forwards_or_rejects_pre
 
     with pytest.raises(ValueError, match='supported Ubuntu setup preset'):
         sandbox.check_setup(str(tmp_path), preset='ubuntu-invalid')
+
+
+@pytest.mark.parametrize('incomplete_fields', [
+    {'reachChannel': True, 'previewChannel': True, 'networkProxy': False},
+    {'reachChannel': True, 'previewChannel': True},
+    {'reachChannel': True, 'previewChannel': False, 'networkProxy': True},
+    {'reachChannel': False, 'previewChannel': True, 'networkProxy': True},
+])
+async def test_sandbox_setup_reach_dtu_preset_requires_reach_preview_and_network_proxy(
+    sandbox_app, monkeypatch, incomplete_fields,
+):
+    from amplifier_web import sandbox_environments as sandbox
+    monkeypatch.setattr(sandbox, 'engine_prefix', lambda home: '/original/runtime/sandbox')
+    base_inspection = sandbox_setup_inspection(sandbox_app)
+    incomplete_choice = {
+        'id': 'ubuntu-partial-r1', 'baselineId': 'ubuntu-partial', 'baselineRevision': 1,
+        'token': 'c' * 64, 'label': 'linux 24.04 arm64', 'available': True, 'reasons': [],
+        **incomplete_fields,
+    }
+    complete_choice = {
+        'id': 'ubuntu-reach-dtu-r1', 'baselineId': 'ubuntu-reach-dtu', 'baselineRevision': 1,
+        'token': 'd' * 64, 'label': 'linux 24.04 arm64', 'available': True, 'reasons': [],
+        'reachChannel': True, 'previewChannel': True, 'networkProxy': True,
+    }
+    assert setup._choice_matches_preset(incomplete_choice, 'ubuntu-reach-dtu') is False
+    assert setup._choice_matches_preset(complete_choice, 'ubuntu-reach-dtu') is True
+
+    calls = []
+    def check(folder, **kwargs):
+        action = kwargs.get('action', 'setup-check')
+        calls.append((action, kwargs.get('preset')))
+        if action == 'setup-prepare':
+            return {
+                'ok': True, 'stateRoot': base_inspection['stateRoot'],
+                'source': {
+                    'preset': 'ubuntu-reach-dtu', 'stage': 'imported-unobserved',
+                    'baselineId': 'ubuntu-reach-dtu', 'baselineRevision': 1,
+                },
+            }
+        choices = [incomplete_choice] if len(calls) == 1 else [incomplete_choice, complete_choice]
+        return {**base_inspection, 'choices': choices}
+    monkeypatch.setattr(sandbox, 'check_setup', check)
+
+    before = setup.sandbox_snapshot(sandbox_app)
+    await setup.sandbox_dispatch(sandbox_app, 'testing.sandbox.setup',
+        {'requestId': 'setup-require-all-flags', 'expectedRevision': before['revision'], 'preset': 'ubuntu-reach-dtu'}, None)
+    await asyncio.gather(*list(sandbox_app._test_setup_tasks.values()))
+    current = setup.sandbox_snapshot(sandbox_app)
+    assert current['operation']['state'] == 'completed'
+    assert calls == [
+        ('setup-check', 'ubuntu-reach-dtu'),
+        ('setup-prepare', 'ubuntu-reach-dtu'),
+        ('setup-check', 'ubuntu-reach-dtu'),
+    ]
+    saved = setup.read_json(sandbox_app.data_dir / 'test-environments.json')
+    assert saved['sandbox']['baselineId'] == 'ubuntu-reach-dtu'
+    assert saved['sandbox']['baselineRevision'] == 1

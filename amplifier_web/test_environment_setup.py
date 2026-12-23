@@ -252,7 +252,9 @@ def _sandbox_already_selected(primary, sibling):
 
 def _choice_matches_preset(item, preset=None):
     if preset == 'ubuntu-reach-dtu':
-        return item.get('reachChannel') is True and item.get('previewChannel') is True
+        return (item.get('reachChannel') is True
+                and item.get('previewChannel') is True
+                and item.get('networkProxy') is True)
     return True
 
 
