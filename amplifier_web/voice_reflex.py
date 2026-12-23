@@ -1053,9 +1053,12 @@ async def _execute_plan(
         if is_err and err_code in {"reobserve_required", "observation_required"} and err_effect == "none":
             if cancel_check and cancel_check():
                 raise _ReflexSuperseded()
-            tab = await _resolve_fresh_browser_tab(
-                computers, session_id, command_id=f"{command_id}:focus_prof", prefer_window_id=win_id,
-            )
+            try:
+                tab = await _resolve_fresh_browser_tab(
+                    computers, session_id, command_id=f"{command_id}:focus_prof", prefer_window_id=win_id,
+                )
+            except AppError:
+                tab = None
             if tab and tab.get("tab_id") is not None:
                 obs = await _reach_call(
                     computers, session_id, "browser.observe",
