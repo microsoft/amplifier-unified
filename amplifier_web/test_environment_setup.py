@@ -88,16 +88,17 @@ def sandbox_definitions(schema, string):
     return {
         'testing.sandbox.read': ('Read included Sandbox software, saved selection and the last explicit availability check. Does not import or initialize Sandbox, probe an engine or create a guest.', schema()),
         'testing.sandbox.check': ('Explicitly check included Sandbox engines and existing prepared starting images. May initialize or upgrade Sandbox’s own local records. No package installation, image download, guest creation or model call. An optional existing private folder overrides the library’s default location.', schema({**request, 'stateRoot': string(4096)}, list(request))),
-        'testing.sandbox.setup': ('Set up Sandbox using an available prepared image, or download and verify its fixed Ubuntu starting image on a supported Mac or Linux computer, and select it for future work unless Sandbox is disabled or autoSelect is false. Existing container or Incus defaults remain unchanged; no guest, model or host permission change. Windows only checks its desktop capability. Keep requestId unchanged to inspect an interrupted import without repeating it.', schema({**request, 'stateRoot': string(4096), 'autoSelect': {'type': 'boolean'}, 'preset': {'type': 'string', 'enum': list(ALLOWED_PRESETS), 'default': DEFAULT_PRESET}}, list(request))),
+        'testing.sandbox.setup': ('Set up Sandbox using an available prepared image, or download and verify its fixed Ubuntu starting image on a supported Mac or Linux computer (with preset "ubuntu-reach-dtu", runs a one-time setup VM to install browser automation and container tools, then removes it), and select it for future work unless Sandbox is disabled or autoSelect is false. Existing container or Incus defaults remain unchanged; no working guest, model or host permission change. Windows only checks its desktop capability. Keep requestId unchanged to inspect an interrupted import without repeating it.', schema({**request, 'stateRoot': string(4096), 'autoSelect': {'type': 'boolean'}, 'preset': {'type': 'string', 'enum': list(ALLOWED_PRESETS), 'default': DEFAULT_PRESET}}, list(request))),
         'testing.sandbox.select': ('Use an exact prepared Sandbox image for future task environments after checking its current identity and prerequisites. Existing environments retain their original connections; no guest is created.', schema({**request, 'inspectionId': string(64), 'candidateId': string(200)}, [*request, 'inspectionId', 'candidateId'])),
     }
 
 
 def sandbox_snapshot(app, operation_id=None):
+    from .sandbox_environment_worker import ALLOWED_PRESETS
     from .sandbox_environments import installed_package
     package = installed_package()
     if os.name not in {'posix', 'nt'}:
-        return {'supported': False, 'package': package, 'selected': None, 'operation': None,
+        return {'supported': False, 'package': package, 'selected': None, 'operation': None, 'presets': [],
                 'reason': 'Sandbox task integration on native Windows is not qualified yet.'}
     config = read_json(Path(app.data_dir) / 'test-environments.json')
     coexisting_sandbox = read_json(Path(app.data_dir) / 'sandbox-environment.json')
@@ -124,7 +125,8 @@ def sandbox_snapshot(app, operation_id=None):
         selected = coexisting_sandbox.get('sandbox')
     else:
         selected = None
-    return {'supported': True, 'package': package, 'revision': revision,
+    presets = list(ALLOWED_PRESETS) if os.name != 'nt' and sys.platform != 'win32' else []
+    return {'supported': True, 'package': package, 'revision': revision, 'presets': presets,
             'selected': selected, 'selectedBackend': config.get('backend', 'docker') if config else ('sandbox' if selected else None),
             'stateRoot': _configured_sandbox_state_root(config, coexisting_sandbox),
             'operation': operation,
@@ -254,7 +256,8 @@ def _choice_matches_preset(item, preset=None):
     if preset == 'ubuntu-reach-dtu':
         return (item.get('reachChannel') is True
                 and item.get('previewChannel') is True
-                and item.get('networkProxy') is True)
+                and item.get('networkProxy') is True
+                and item.get('provisioned') is True)
     return True
 
 
@@ -346,7 +349,10 @@ async def _run_sandbox_settings(app, record, lock, authority, *, recovering=Fals
                     inspection = {key: value for key, value in inspection.items() if key != 'stateIdentity'}
                 record['inspection'] = inspection
                 if source_action:
-                    record.update(phase='preparing-source', detail='Preparing Ubuntu. This may download its verified starting image; no guest is being started.')
+                    detail = ('Preparing Ubuntu with browser automation and container tools. This downloads Ubuntu and runs a one-time setup VM to install them, then removes the setup VM.'
+                              if preset == 'ubuntu-reach-dtu' else
+                              'Preparing Ubuntu. This may download its verified starting image; no guest is being started.')
+                    record.update(phase='preparing-source', detail=detail)
                 write_json(path, record)
         if source_action:
             source = await settled_thread(sandbox.check_setup, state_root, action=source_action,
@@ -359,7 +365,10 @@ async def _run_sandbox_settings(app, record, lock, authority, *, recovering=Fals
                 if source['source']['stage'] == 'blocked':
                     record.update(phase='prerequisites', state='failed', detail=source['source']['reason'])
                     return
-                record.update(phase='checking-image', detail='Checking the prepared Ubuntu image. No guest has been started.')
+                check_detail = ('Checking the prepared Ubuntu image. The one-time setup VM has been removed; no working guest is running.'
+                                if preset == 'ubuntu-reach-dtu' else
+                                'Checking the prepared Ubuntu image. No guest has been started.')
+                record.update(phase='checking-image', detail=check_detail)
                 write_json(path, record)
             inspection = await settled_thread(sandbox.check_setup, state_root, **options)
             if inspection.get('stateIdentity') != record['sourceStateIdentity']:
@@ -390,7 +399,9 @@ async def _run_sandbox_settings(app, record, lock, authority, *, recovering=Fals
                 subject = 'Windows desktop' if selected['id'] == 'windows-desktop' else 'Starting image'
                 detail = f'{subject} selected for future work. Existing environments keep their original connections. No guest was started.'
             elif auto_selected:
-                detail = 'Starting image prepared and selected for future work. Existing environments keep their original connections. No guest was started.'
+                detail = ('Starting image prepared using a one-time setup VM and selected for future work. Existing environments keep their original connections. No working guest is running.'
+                          if preset == 'ubuntu-reach-dtu' and source_action else
+                          'Starting image prepared and selected for future work. Existing environments keep their original connections. No guest was started.')
             else:
                 detail = inspection['reason']
             record.update(state='completed', detail=detail)

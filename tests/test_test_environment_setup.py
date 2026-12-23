@@ -1156,7 +1156,7 @@ async def test_sandbox_setup_reach_dtu_preset_prepares_despite_existing_command_
     reach_dtu_choice = {
         'id': 'ubuntu-reach-dtu-r1', 'baselineId': 'ubuntu-reach-dtu', 'baselineRevision': 1,
         'token': 'd' * 64, 'label': 'linux 24.04 arm64', 'available': True, 'reasons': [],
-        'reachChannel': True, 'previewChannel': True, 'networkProxy': True,
+        'reachChannel': True, 'previewChannel': True, 'networkProxy': True, 'provisioned': True,
     }
     calls = []
     def check(folder, **kwargs):
@@ -1227,7 +1227,7 @@ async def test_sandbox_setup_reach_dtu_preset_preserved_in_recovery_request(sand
     reach_dtu_choice = {
         'id': 'ubuntu-reach-dtu-r1', 'baselineId': 'ubuntu-reach-dtu', 'baselineRevision': 1,
         'token': 'e' * 64, 'label': 'linux 24.04 arm64', 'available': True, 'reasons': [],
-        'reachChannel': True, 'previewChannel': True, 'networkProxy': True,
+        'reachChannel': True, 'previewChannel': True, 'networkProxy': True, 'provisioned': True,
     }
     calls = []
     def check(folder, **kwargs):
@@ -1299,12 +1299,14 @@ def test_sandbox_check_setup_omits_preset_by_default_and_forwards_or_rejects_pre
 
 
 @pytest.mark.parametrize('incomplete_fields', [
-    {'reachChannel': True, 'previewChannel': True, 'networkProxy': False},
-    {'reachChannel': True, 'previewChannel': True},
-    {'reachChannel': True, 'previewChannel': False, 'networkProxy': True},
-    {'reachChannel': False, 'previewChannel': True, 'networkProxy': True},
+    {'reachChannel': True, 'previewChannel': True, 'networkProxy': False, 'provisioned': True},
+    {'reachChannel': True, 'previewChannel': True, 'provisioned': True},
+    {'reachChannel': True, 'previewChannel': False, 'networkProxy': True, 'provisioned': True},
+    {'reachChannel': False, 'previewChannel': True, 'networkProxy': True, 'provisioned': True},
+    {'reachChannel': True, 'previewChannel': True, 'networkProxy': True, 'provisioned': False},
+    {'reachChannel': True, 'previewChannel': True, 'networkProxy': True},
 ])
-async def test_sandbox_setup_reach_dtu_preset_requires_reach_preview_and_network_proxy(
+async def test_sandbox_setup_reach_dtu_preset_requires_reach_preview_network_proxy_and_provisioned(
     sandbox_app, monkeypatch, incomplete_fields,
 ):
     from amplifier_web import sandbox_environments as sandbox
@@ -1318,7 +1320,7 @@ async def test_sandbox_setup_reach_dtu_preset_requires_reach_preview_and_network
     complete_choice = {
         'id': 'ubuntu-reach-dtu-r1', 'baselineId': 'ubuntu-reach-dtu', 'baselineRevision': 1,
         'token': 'd' * 64, 'label': 'linux 24.04 arm64', 'available': True, 'reasons': [],
-        'reachChannel': True, 'previewChannel': True, 'networkProxy': True,
+        'reachChannel': True, 'previewChannel': True, 'networkProxy': True, 'provisioned': True,
     }
     assert setup._choice_matches_preset(incomplete_choice, 'ubuntu-reach-dtu') is False
     assert setup._choice_matches_preset(complete_choice, 'ubuntu-reach-dtu') is True
@@ -1353,3 +1355,117 @@ async def test_sandbox_setup_reach_dtu_preset_requires_reach_preview_and_network
     saved = setup.read_json(sandbox_app.data_dir / 'test-environments.json')
     assert saved['sandbox']['baselineId'] == 'ubuntu-reach-dtu'
     assert saved['sandbox']['baselineRevision'] == 1
+
+
+def test_sandbox_snapshot_advertises_presets_on_posix_only(sandbox_app, monkeypatch):
+    monkeypatch.setattr(setup.sys, 'platform', 'darwin')
+    assert setup.sandbox_snapshot(sandbox_app)['presets'] == ['ubuntu-command', 'ubuntu-reach-dtu']
+
+    monkeypatch.setattr(setup.sys, 'platform', 'linux')
+    assert setup.sandbox_snapshot(sandbox_app)['presets'] == ['ubuntu-command', 'ubuntu-reach-dtu']
+
+    monkeypatch.setattr(setup.sys, 'platform', 'win32')
+    assert setup.sandbox_snapshot(sandbox_app)['presets'] == []
+
+
+async def test_sandbox_setup_reach_dtu_progress_copy_is_truthful_while_ubuntu_command_unchanged(
+    sandbox_app, monkeypatch,
+):
+    from amplifier_web import sandbox_environments as sandbox
+    monkeypatch.setattr(sandbox, 'engine_prefix', lambda home: '/original/runtime/sandbox')
+    base_inspection = sandbox_setup_inspection(sandbox_app)
+    reach_dtu_choice = {
+        'id': 'ubuntu-reach-dtu-r1', 'baselineId': 'ubuntu-reach-dtu', 'baselineRevision': 1,
+        'token': 'd' * 64, 'label': 'linux 24.04 arm64', 'available': True, 'reasons': [],
+        'reachChannel': True, 'previewChannel': True, 'networkProxy': True, 'provisioned': True,
+    }
+    observed_details = []
+    call_count = 0
+
+    def check_reach(folder, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        action = kwargs.get('action', 'setup-check')
+        latest = setup.read_json(setup.root(sandbox_app) / 'sandbox-latest.json')
+        record = setup.read_json(setup.root(sandbox_app) / (latest['id'] + '.json'))
+        if action == 'setup-prepare':
+            observed_details.append((record['phase'], record['detail']))
+            return {
+                'ok': True, 'stateRoot': base_inspection['stateRoot'],
+                'source': {
+                    'preset': 'ubuntu-reach-dtu', 'stage': 'imported-unobserved',
+                    'baselineId': 'ubuntu-reach-dtu', 'baselineRevision': 1,
+                },
+            }
+        if call_count == 3:
+            observed_details.append((record['phase'], record['detail']))
+            return {**base_inspection, 'choices': [reach_dtu_choice]}
+        return {**base_inspection, 'choices': []}
+
+    monkeypatch.setattr(sandbox, 'check_setup', check_reach)
+    before = setup.sandbox_snapshot(sandbox_app)
+    await setup.sandbox_dispatch(sandbox_app, 'testing.sandbox.setup',
+        {'requestId': 'truthful-reach-copy', 'expectedRevision': before['revision'], 'preset': 'ubuntu-reach-dtu'}, None)
+    await asyncio.gather(*list(sandbox_app._test_setup_tasks.values()))
+    completed = setup.sandbox_snapshot(sandbox_app)
+    assert completed['operation']['state'] == 'completed'
+    assert observed_details[0][0] == 'preparing-source'
+    assert 'one-time setup VM' in observed_details[0][1]
+    assert 'no guest is being started' not in observed_details[0][1].lower()
+    assert observed_details[1][0] == 'checking-image'
+    assert 'one-time setup VM' in observed_details[1][1]
+    assert 'no guest has been started' not in observed_details[1][1].lower()
+    assert 'one-time setup VM' in completed['operation']['detail']
+    assert 'no guest was started' not in completed['operation']['detail'].lower()
+
+    # ubuntu-command copy remains unchanged.
+    (sandbox_app.data_dir / 'test-environments.json').unlink()
+    cmd_details = []
+    cmd_calls = 0
+
+    def check_cmd(folder, **kwargs):
+        nonlocal cmd_calls
+        cmd_calls += 1
+        action = kwargs.get('action', 'setup-check')
+        latest = setup.read_json(setup.root(sandbox_app) / 'sandbox-latest.json')
+        record = setup.read_json(setup.root(sandbox_app) / (latest['id'] + '.json'))
+        if action == 'setup-prepare':
+            cmd_details.append((record['phase'], record['detail']))
+            return source_inspection(sandbox_app)
+        if cmd_calls == 3:
+            cmd_details.append((record['phase'], record['detail']))
+            return base_inspection
+        return {**base_inspection, 'choices': []}
+
+    monkeypatch.setattr(sandbox, 'check_setup', check_cmd)
+    before_cmd = setup.sandbox_snapshot(sandbox_app)
+    await setup.sandbox_dispatch(sandbox_app, 'testing.sandbox.setup',
+        {'requestId': 'command-copy', 'expectedRevision': before_cmd['revision']}, None)
+    await asyncio.gather(*list(sandbox_app._test_setup_tasks.values()))
+    completed_cmd = setup.sandbox_snapshot(sandbox_app)
+    assert cmd_details[0] == ('preparing-source', 'Preparing Ubuntu. This may download its verified starting image; no guest is being started.')
+    assert cmd_details[1] == ('checking-image', 'Checking the prepared Ubuntu image. No guest has been started.')
+    assert completed_cmd['operation']['detail'] == 'Starting image prepared and selected for future work. Existing environments keep their original connections. No guest was started.'
+
+
+def test_sandbox_check_setup_surfaces_structured_bake_error_detail(monkeypatch, tmp_path):
+    from amplifier_web import sandbox_environments as sandbox
+    monkeypatch.setattr(sandbox, '_included', lambda value: value)
+    monkeypatch.setattr(sandbox, 'engine_environment', lambda **kwargs: {})
+
+    def respond(payload):
+        class FakeProcess:
+            returncode = 0
+            def communicate(self, data):
+                return json.dumps(payload).encode(), b''
+        monkeypatch.setattr(sandbox.subprocess, 'Popen', lambda *a, **k: FakeProcess())
+
+    respond({'ok': False, 'status': 'unknown', 'code': 'bake-cleanup-unresolved',
+             'message': 'Could not confirm teardown of bake-123.'})
+    with pytest.raises(RuntimeError, match=r'Sandbox setup failed \(bake-cleanup-unresolved\): Could not confirm teardown of bake-123\.'):
+        sandbox.check_setup(str(tmp_path), action='setup-recover')
+
+    respond({'ok': False, 'status': 'unknown', 'code': 'sandbox_result_unconfirmed',
+             'message': 'Ignored generic'})
+    with pytest.raises(RuntimeError, match='Continue the original setup to inspect it'):
+        sandbox.check_setup(str(tmp_path), action='setup-recover')

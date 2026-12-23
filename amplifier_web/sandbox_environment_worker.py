@@ -103,13 +103,15 @@ def setup_check(payload, lib):
         if candidate.get('license_eligible') is not True or candidate.get('no_charge') is not True:
             reasons.append('Review this image’s existing licensing and cost approval in Sandbox before using it.')
         spec = baseline.get('spec') if isinstance(baseline.get('spec'), dict) else {}
+        provenance = baseline.get('provenance') if isinstance(baseline.get('provenance'), dict) else {}
         choices.append({'id': candidate['id'], 'baselineId': identity['id'], 'baselineRevision': identity['revision'],
             'token': hashlib.sha256(json.dumps(baseline, sort_keys=True).encode()).hexdigest(),
             'label': ' '.join(str(candidate.get(key) or '') for key in ('guest_os', 'guest_release', 'guest_architecture')).strip(),
             'available': not reasons, 'reasons': reasons[:16],
             'reachChannel': bool(spec.get('reach_channel')),
             'previewChannel': bool(spec.get('preview_channel')),
-            'networkProxy': bool(spec.get('network_proxy'))})
+            'networkProxy': bool(spec.get('network_proxy')),
+            'provisioned': bool(not spec.get('answer_iso') and provenance.get('provisioned_stack') == 'reach-chromium-docker-dtu')})
     identity = setup_identity(state, expected) if payload.get('captureIdentity') or expected is not None else None
     return {'ok': True, 'stateRoot': str(state), 'guestReady': False,
             **({'stateIdentity': identity} if payload.get('captureIdentity') else {}),
@@ -151,10 +153,15 @@ def setup_source(payload, lib):
             # exact operation and commits its receipt before any image import.
             # Cached seed/media reuse is the source owner's existing behavior.
             prepare = True
-        if not prepare and value.get('stage') == 'importing':
-            # The public owner rechecks the exact original fingerprint and only
-            # finalizes a uniquely committed import. It never repeats a download.
+        if not prepare and value.get('stage') in {'importing', 'baking'}:
+            # The public owner rechecks the exact original fingerprint and
+            # finalizes a uniquely committed import or tears down an interrupted
+            # preparation bake without repeating downloads.
             value = onboard('reconcile')
+        if not prepare and value.get('stage') in {'baking', 'abandoned'}:
+            # A reconciled or cleanly abandoned preparation bake retries apply
+            # under the same operation_id without replacing its saved identity.
+            value = onboard('apply')
     if prepare:
         plan = onboard('plan')
         if plan.get('action') == 'plan':
@@ -360,16 +367,42 @@ def execute_call(payload, lib):
     return result(changed, payload, advancing=True)
 
 
+def _setup_error_response(error):
+    code = getattr(error, 'code', None)
+    if not isinstance(code, str) or not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,63}', code):
+        return None
+    parts = [part for part in (getattr(error, 'message', None), getattr(error, 'remedy', None))
+             if isinstance(part, str) and part.strip()]
+    if not parts:
+        return None
+    cleaned = re.sub(r'[\x00-\x1f\x7f]+', ' ', ' '.join(parts))
+    message = ' '.join(cleaned.split())[:600]
+    if not message:
+        return None
+    return {'ok': False, 'status': 'unknown', 'code': code, 'message': message}
+
+
 def main():
     # Library exceptions may include paths/guest content. Keep only a fixed
-    # message; after dispatch a missing receipt is uncertainty, never no-effect.
+    # message for general calls; structured SandboxComputerError failures during
+    # explicit setup preparation/recovery keep their bounded code and guidance.
+    payload = None
     try:
         payload = json.loads(sys.stdin.buffer.read(128 * 1024))
         from sandbox_computer import lib
         value = execute_call(payload, lib)
-    except Exception:
-        value = {'ok': False, 'status': 'unknown', 'code': 'sandbox_result_unconfirmed',
-                 'message': 'Sandbox did not confirm the operation. Inspect its retained owner and original result; nothing was replayed.'}
+    except Exception as exc:
+        value = None
+        if isinstance(payload, dict) and payload.get('action') in {'setup-prepare', 'setup-recover'}:
+            try:
+                from sandbox_computer.schemas import SandboxComputerError
+            except ImportError:
+                SandboxComputerError = ()
+            if isinstance(exc, SandboxComputerError):
+                value = _setup_error_response(exc)
+        if value is None:
+            value = {'ok': False, 'status': 'unknown', 'code': 'sandbox_result_unconfirmed',
+                     'message': 'Sandbox did not confirm the operation. Inspect its retained owner and original result; nothing was replayed.'}
     print(json.dumps(value))
 
 

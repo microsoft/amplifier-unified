@@ -170,6 +170,14 @@ def check_setup(state_root=None, *, action='setup-check', source_operation=None,
         raise RuntimeError('Sandbox did not confirm its setup result. Its existing records were kept.')
     result = json.loads(output)
     if not isinstance(result, dict) or result.get('ok') is not True:
+        code = result.get('code') if isinstance(result, dict) else None
+        message = result.get('message') if isinstance(result, dict) else None
+        if (isinstance(code, str) and re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,63}', code)
+                and code != 'sandbox_result_unconfirmed'
+                and isinstance(message, str) and message.strip()):
+            clean_message = ' '.join(re.sub(r'[\x00-\x1f\x7f]+', ' ', message).split())[:600]
+            if clean_message:
+                raise RuntimeError(f'Sandbox setup failed ({code}): {clean_message}')
         raise RuntimeError('Sandbox did not confirm its setup result. Continue the original setup to inspect it; nothing was replayed.')
     return result
 
