@@ -2955,7 +2955,10 @@ class AppService:
             from .deliverable_verification import dispatch as verification_dispatch
             return await verification_dispatch(self, action, args, origin, caller_session_id, admission_check=admission_check)
         if action in PROVIDER_HANDOFF_ACTIONS:
-            return await self.provider_handoff.dispatch(action, args, origin, command_id, caller_session_id)
+            return await self.provider_handoff.dispatch(
+                action, args, origin, command_id, caller_session_id,
+                admission_check=admission_check,
+            )
         if action.startswith('ink.'):
             if origin == 'agent' and (not caller_session_id or args.get('sessionId') != caller_session_id):
                 raise AppError('Ink operations belong to the calling conversation.', 403)
@@ -7636,6 +7639,8 @@ class AppService:
             await asyncio.gather(*lifecycle_tasks, return_exceptions=True)
         await self.voice_visual.close()
         await self.computer_visual.close()
+        if getattr(self, 'provider_handoff', None) is not None:
+            self.provider_handoff.close()
         await self.schedules.close()
         if getattr(self, '_storage_scans', None):
             await self._storage_scans.close()

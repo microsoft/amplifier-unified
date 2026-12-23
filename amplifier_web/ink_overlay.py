@@ -375,7 +375,7 @@ class InkOverlayManager:
 
         approval = next((row for row in session.get('approvals', [])
                          if row.get('status') == 'pending' and isinstance(row.get('id'), str)
-                         and not row['id'].startswith(('external:', 'capability:'))
+                         and not row['id'].startswith(('external:', 'capability:', 'provider-handoff:'))
                          and (row.get('approvedBy') != 'full-access'
                               or row.get('deliveryError') or row.get('requiresHuman'))
                          and not auto_eligible(row)
