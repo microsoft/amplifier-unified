@@ -1070,9 +1070,19 @@ def test_payload_main_service_status_skips_full_hash_and_delegate_while_enforcin
     assert exited.value.code == 1
     assert json.loads(capsys.readouterr().out)['ok'] is False
 
-    # --workspace or non-status commands keep full verification and delegate().
+    # --workspace, non-ASCII digits, or non-status commands keep full verification and delegate().
     assert native._parse_readonly_service_status(['--workspace', str(t.root), 'service', 'status', '--json']) is None
     assert native._parse_readonly_service_status(['service', 'status', '--unknown']) is None
+    assert native._parse_readonly_service_status(['service', 'status', '--wait', '²']) is None
+    assert native._parse_readonly_service_status(['service', 'status', '--wait=²']) is None
     assert native._parse_readonly_service_status(['runtime', 'status', '--json']) is None
     assert native._parse_readonly_service_status(['status', '--json']) is None
     assert native._parse_readonly_service_status(['service', 'status', '--data-dir', str(t.home)]) is None
+
+    # Tampered active generation (missing pythonw.exe) raises before calling installation_health.status().
+    active = generations.active(t.home)
+    assert active is not None
+    (Path(active['folder']) / 'payload/python/pythonw.exe').unlink()
+    monkeypatch.setattr(installation_health, 'status', forbidden)
+    with pytest.raises((ValueError, FileNotFoundError)):
+        native.main(['--root', str(t.root), '--', 'service', 'status', '--json'])

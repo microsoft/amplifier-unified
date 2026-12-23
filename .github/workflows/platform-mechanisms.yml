@@ -119,6 +119,7 @@ on:
       - tests/test_consumer_online_windows.py
       - tests/test_windows_first_open.py
       - tests/test_windows_start.py
+      - tests/test_windows_consumer_desktop.py
       - tests/test_windows_consumer_shell.py
       - tests/test_windows_removal.py
       - tests/test_windows_uninstall.py
@@ -550,6 +551,12 @@ jobs:
             if (-not $text.Contains('UNINSTALL_HELD {' + $held)) { throw ('The case of a held shortcut did not print: ' + $held) }
           }
           if (-not $text.Contains('ENTRIES_AGAIN {"shortcuts": 4, "appsEntry": true, "kept": ["My own note.txt"], "unchanged": true')) { throw 'The case of a Start-menu folder that stayed did not print its result.' }
+      - name: Check native Win32 desktop window, session, and process-time primitives
+        shell: pwsh
+        run: |
+          .\.native-test-venv\Scripts\python.exe -B -m pytest -q -ra -p no:cacheprovider tests/test_windows_consumer_desktop.py -k "pids_with_visible_windows_distinguishes_real_hidden_and_visible_windows or win32_process_time_session_and_filetime_primitives" | Tee-Object -Variable report
+          if ($LASTEXITCODE -ne 0) { throw 'Native Win32 desktop primitive checks failed.' }
+          if (($report -join "`n") -match '\d+ skipped') { throw 'A native Win32 desktop primitive case was skipped; on this lane it must run.' }
       # Uninstall asks the running app whether a chat is at work. Real sockets
       # and aiohttp's own errors on Windows: a listener that takes the
       # connection and gives no answer is asked again, and the refusal of a

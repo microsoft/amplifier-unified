@@ -1639,6 +1639,12 @@ async def test_finish_refreshed_on_settled_bootstrap_publishes_only_observed_lau
     follow.project(rig.m)
     detail = rig.m.state['currentStatus']['detail']
     assert ('The program that starts Amplifier now has version' in detail) is expect_detail_has_version
+    # A subsequent _consider() pass must never flip a recorded mismatch/unconfirmed state to confirmed.
+    await follow._consider(rig.m, f)
+    assert rig.m.state['launcherRefresh']['launcherObserved'] is expect_confirmed
+    rig.m.state['currentStatus'] = rig.m.health('current')
+    follow.project(rig.m)
+    assert ('The program that starts Amplifier now has version' in rig.m.state['currentStatus']['detail']) is expect_detail_has_version
 
 
 @pytest.mark.asyncio

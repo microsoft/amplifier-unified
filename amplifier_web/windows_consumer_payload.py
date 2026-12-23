@@ -294,7 +294,7 @@ async def start_installed(root):
 
 
 def _parse_wait(raw_wait):
-    if not raw_wait.isdigit():
+    if not (raw_wait.isascii() and raw_wait.isdigit()):
         return None
     wait = int(raw_wait)
     return wait if 0 <= wait <= 120 else None

@@ -1076,10 +1076,23 @@ def test_launch_verifies_before_recycling_and_retries_foreground_after_headless_
     assert len(attempts) == 1
     assert events == []
 
+    # 4. A recycle exception never skips background Popen and never replaces foreground SubprocessError.
+    events.clear()
+    attempts.clear()
+    monkeypatch.setattr(desktop, 'close_running', lambda *a, **kw: (_ for _ in ()).throw(OSError('enum failed')))
+    assert desktop.launch(root, background=True, recycle_headless=True, created_before=5000)
+    assert [e[0] for e in events] == ['popen']
+    events.clear()
+    with pytest.raises(subprocess.CalledProcessError):
+        desktop.launch(root, background=False)
+    assert len(attempts) == 1
+    assert events == []
+
 
 @pytest.mark.skipif(desktop.sys.platform != 'win32', reason='native Win32 window enumeration check')
 def test_pids_with_visible_windows_distinguishes_real_hidden_and_visible_windows():
     import ctypes
+    import os
     from ctypes import wintypes as W
     user32 = ctypes.WinDLL('user32', use_last_error=True)
     user32.CreateWindowExW.argtypes = [
@@ -1104,3 +1117,23 @@ def test_pids_with_visible_windows_distinguishes_real_hidden_and_visible_windows
         assert isinstance(after, set) and own_pid in after
     finally:
         user32.DestroyWindow(hwnd)
+
+
+@pytest.mark.skipif(desktop.sys.platform != 'win32', reason='native Win32 process-time and session check')
+def test_win32_process_time_session_and_filetime_primitives():
+    import os
+    kernel = desktop._kernel32()
+    own_pid = os.getpid()
+    own_created = desktop._pid_created(own_pid, kernel=kernel)
+    assert isinstance(own_created, int) and own_created > 0
+    now_ft = desktop.current_filetime()
+    assert isinstance(now_ft, int) and now_ft >= own_created
+    times = desktop._system_process_times(own_pid=own_pid, own_created=own_created)
+    assert times.get(own_pid) == own_created
+    ppid = os.getppid()
+    if ppid > 0:
+        assert ppid in times and times[ppid] <= own_created
+    session_id = desktop._pid_session_id(own_pid, kernel=kernel)
+    assert isinstance(session_id, int)
+    interactive = desktop._interactive_session_id(kernel=kernel)
+    assert interactive is None or interactive == session_id

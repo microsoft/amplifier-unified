@@ -1207,3 +1207,28 @@ def test_start_classifies_desktop_subprocess_errors_without_progress_or_browser_
     assert steps == ["ready"]
     assert browser_called == []
 
+
+def test_maintenance_skips_full_file_verification_only_for_status(tmp_path, monkeypatch):
+    from amplifier_web import installation_health, windows_installation
+    seen = []
+
+    def fake_env(root, value, **kw):
+        seen.append(kw)
+        return {}
+
+    async def fake_status(home):
+        return {"ok": True, "message": "Ready."}
+
+    monkeypatch.setattr(consumer, "installation", lambda root: (root, {}))
+    monkeypatch.setattr(consumer, "environment", fake_env)
+    monkeypatch.setattr(installation_health, "status", fake_status)
+    monkeypatch.setattr(windows_installation, "owner_notice", lambda text, confirm=False: False)
+
+    assert asyncio.run(consumer.maintenance(tmp_path, "status"))["ok"] is True
+    assert seen == [{"verify_files": False}]
+
+    seen.clear()
+    assert asyncio.run(consumer.maintenance(tmp_path, "stop")) == {"ok": True, "cancelled": True}
+    assert seen == [{}]
+
+

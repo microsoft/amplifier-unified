@@ -749,35 +749,37 @@ def close_running(root, *, timeout=10.0, only_headless=False, created_before=Non
         stats['candidates'] = len(pinned)
     targets = pinned
     if only_headless:
-        own_session = _interactive_session_id(kernel=kernel)
-        visible = _pids_with_visible_windows() if own_session is not None else None
-        if own_session is None or visible is None:
+        remaining = list(pinned)
+        try:
+            own_session = _interactive_session_id(kernel=kernel)
+            visible = _pids_with_visible_windows() if own_session is not None else None
+            if own_session is None or visible is None:
+                if stats is not None:
+                    stats['excluded'] = len(pinned)
+                return []
+            targets, excluded = [], []
             for item in pinned:
-                kernel.CloseHandle(item['handle'])
-            if stats is not None:
-                stats['excluded'] = len(pinned)
-            return []
-        targets, excluded = [], []
-        for item in pinned:
-            if (
-                _pid_session_id(item['pid'], kernel=kernel) != own_session
-                or item['pid'] in visible
-                or (entrypoint is not None and not _same_entrypoint(item['image'], entrypoint))
-            ):
-                excluded.append(item)
-                continue
-            if created_before is not None:
-                created = _process_created(item['handle'], kernel=kernel)
-                if created is None or created >= created_before:
+                if (
+                    _pid_session_id(item['pid'], kernel=kernel) != own_session
+                    or item['pid'] in visible
+                    or (entrypoint is not None and not _same_entrypoint(item['image'], entrypoint))
+                ):
                     excluded.append(item)
                     continue
-            targets.append(item)
-        for item in excluded:
-            kernel.CloseHandle(item['handle'])
-        if stats is not None:
-            stats['excluded'] = len(excluded)
-        if not targets:
-            return []
+                if created_before is not None:
+                    created = _process_created(item['handle'], kernel=kernel)
+                    if created is None or created >= created_before:
+                        excluded.append(item)
+                        continue
+                targets.append(item)
+            remaining = excluded
+            if stats is not None:
+                stats['excluded'] = len(excluded)
+            if not targets:
+                return []
+        finally:
+            for item in remaining:
+                kernel.CloseHandle(item['handle'])
     closed = []
     start = time.monotonic()
     total_deadline = start + max(0.0, timeout)
@@ -1040,16 +1042,23 @@ def launch(root, *, background=False, recycle_headless=False, created_before=Non
                    'env': {**os.environ, 'NoDefaultCurrentDirectoryInExePath': '1'}}
         if background:
             if recycle_headless:
-                close_running(
-                    root, only_headless=True, created_before=created_before,
-                    require_created_before=True, entrypoint=executable, stats=stats,
-                )
+                try:
+                    close_running(
+                        root, only_headless=True, created_before=created_before,
+                        require_created_before=True, entrypoint=executable, stats=stats,
+                    )
+                except Exception:
+                    pass
             subprocess.Popen([str(executable), *arguments], **options)
         else:
             try:
                 subprocess.run([str(executable), *arguments], check=True, timeout=65, **options)
             except subprocess.SubprocessError:
-                if not close_running(root, only_headless=True, entrypoint=executable, stats=stats):
+                try:
+                    closed = close_running(root, only_headless=True, entrypoint=executable, stats=stats)
+                except Exception:
+                    closed = []
+                if not closed:
                     raise
                 subprocess.run([str(executable), *arguments], check=True, timeout=65, **options)
             subprocess.Popen([str(executable)], **options)

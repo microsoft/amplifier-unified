@@ -357,17 +357,21 @@ def _observed_launcher(manager, follow):
 
 async def _reconcile_settled(manager, follow):
     saved = _saved(manager)
-    if follow.reconciled or follow.spec is None or saved.get('phase') != 'done':
+    if (follow.reconciled or follow.spec is None or saved.get('phase') != 'done'
+            or saved.get('launcherObserved') is False):
         return
     follow.reconciled = True
     observed = await asyncio.to_thread(_observed_launcher, manager, follow)
     if observed is None:
         return
-    patch = {**saved, 'launcher': observed}
-    app_version = (saved.get('app') or {}).get('version')
+    current = _saved(manager)
+    if current.get('phase') != 'done' or current.get('launcherObserved') is False:
+        return
+    patch = {**current, 'launcher': observed}
+    app_version = (current.get('app') or {}).get('version')
     if app_version is not None:
         patch['launcherObserved'] = observed.get('version') == app_version
-    if patch != saved:
+    if patch != current:
         await manager.publish(launcherRefresh=patch)
 
 

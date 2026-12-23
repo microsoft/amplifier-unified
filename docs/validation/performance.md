@@ -135,12 +135,12 @@ for exact `service status` flags without `--workspace`), and the Start-menu
 the baseline payload (`runtime(..., verify_files=False)`) and any selected active
 application generation (`selected_runtime(..., verify_files=False)` for packaged
 generations, or `bootstrap_identity` plus `Scripts/pythonw.exe` regular-file
-checks for legacy generations): they verify the private installation record, task
-ownership, qualification bindings, manifest digest/schema/source/version/target,
-and interpreter regular-file presence without hashing every payload member or
-running the 30-second graph probe, and run status observation directly from the
-stable command without delegating execution to an unhashed generation. Explicit
-service-start (`--consumer-setup-service`), `runtime status`, launch, stop,
+checks for legacy generations): they verify the private installation record,
+qualification bindings, manifest digest/schema/source/version/target, and
+interpreter regular-file presence (`observe_installed` also verifies task
+ownership) without hashing every payload member or running the 30-second graph
+probe, and run status observation directly from the stable command without
+delegating execution to an unhashed generation. Explicit service-start (`--consumer-setup-service`), `runtime status`, launch, stop,
 uninstall, and setup/maintenance paths (including `--workspace`) retain complete
 payload and graph verification; this status observation is not complete
 executable-integrity evidence and has not yet been timed on native Windows.
