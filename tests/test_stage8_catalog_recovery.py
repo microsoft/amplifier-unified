@@ -544,6 +544,12 @@ def test_recreated_session_reusing_deleted_metadata_never_freezes_exclusion(
                 twin_dir / "context-intelligence" / "metadata.json",
                 {"format": "context-intelligence", "working_dir": str(sibling_foo), "session_id": "twin-s1"},
             )
+        # First pass after recreation drops `shared_slug` from `_projects`; a second
+        # pass exercises `before is None` and would freeze `_excluded_project_stamps`
+        # without the absent-file-reuse guard.
+        index._reconcile_at = 0
+        token, _ = _drain_recovery(index, token=token)
+        assert shared_slug not in index._projects
         index._reconcile_at = 0
         token, _ = _drain_recovery(index, token=token)
         # Relying on deleted-file cached metadata MUST NOT freeze an exclusion cache entry.
@@ -606,6 +612,62 @@ def test_found_issues_short_circuits_before_iterating_sessions(tmp_path, monkeyp
         index._reconcile_at = 0
         token, _ = _drain_recovery(index, known_workspaces=[str(ws)], token=token)
         assert (slug, "ci-issue") not in index._empty_session_stamps
+    finally:
+        index.close()
+
+
+def test_watcher_targeted_metadata_scan_drops_empty_session_stamp(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    ws1 = tmp_path / "a-b" / "c"
+    ws2 = tmp_path / "a" / "b-c"
+    ws1.mkdir(parents=True)
+    ws2.mkdir(parents=True)
+    assert project_slug(ws1) == project_slug(ws2)
+    slug = project_slug(ws1)
+
+    alias = tmp_path / "watch-alias"
+    alias.symlink_to(ws1)
+
+    session(home, ws1, "real-1", {"working_dir": str(ws1), "bundle": "work"})
+    stub_dir = home / "projects" / slug / "sessions" / "watched-stub"
+    (stub_dir / "context-intelligence").mkdir(parents=True)
+    write_json(
+        stub_dir / "context-intelligence" / "metadata.json",
+        {"format": "context-intelligence", "working_dir": str(ws1), "session_id": "watched-stub"},
+    )
+
+    index = NativeHistory(
+        home,
+        watch=True,
+        cache_path=tmp_path / "catalog.sqlite3",
+        directory=True,
+    )
+    dirty_events = [set()]
+    monkeypatch.setattr(index, "_invalidations", lambda: (True, dirty_events[0]))
+    try:
+        # Establish an _empty_session_stamps entry for watched-stub.
+        token, _ = _drain_recovery(index)
+        index._reconcile_at = 0
+        token, _ = _drain_recovery(index, token=token)
+        assert (slug, "watched-stub") in index._empty_session_stamps
+
+        # Write a native metadata.json referencing the alias and deliver a targeted watcher event.
+        meta_file = stub_dir / "metadata.json"
+        write_json(meta_file, {"working_dir": str(alias), "bundle": "work", "turn_count": 0})
+        dirty_events[0] = {(slug, "watched-stub", "metadata")}
+        token, _ = index.scan_changes(since=token)
+        dirty_events[0] = set()
+        assert (slug, "watched-stub") not in index._empty_session_stamps
+
+        # Delete the brief metadata.json and retarget the alias to the same-slug sibling ws2.
+        meta_file.unlink()
+        alias.unlink()
+        alias.symlink_to(ws2)
+
+        index._reconcile_at = 0
+        token, delta = _drain_recovery(index, token=token)
+        assert index._projects[slug]["workspace"]["path"] is None
+        assert {"kind": "unresolved-workspace", "nativeProject": slug} in delta["issues"]
     finally:
         index.close()
 
