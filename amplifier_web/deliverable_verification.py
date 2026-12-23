@@ -1729,6 +1729,13 @@ def _same_verification_origin(initial_url: str, observed_url: str | None) -> boo
     return False
 
 
+def _origin_mismatch_reason(observed_url: str | None) -> str:
+    """Return a fail-closed reason distinguishing a missing/empty URL from cross-origin navigation."""
+    if not isinstance(observed_url, str) or not observed_url.strip():
+        return "Observed page URL was missing or empty; cannot verify origin."
+    return "Deep verification navigated away from the target origin and stopped fail-closed."
+
+
 def _observation_fingerprint(obs: Mapping[str, Any] | None) -> tuple[str, str, str, str]:
     if not isinstance(obs, Mapping):
         return ("", "", "", "")
@@ -1920,7 +1927,11 @@ def _resolve_default_deep_completer(
     app: Any,
     session_id: str | None,
 ) -> tuple[Callable[..., Awaitable[str]] | None, str | None]:
-    from .chat_helpers import complete_helper, resolve_helper_model
+    from .chat_helpers import (
+        DEFAULT_HELPER_MAX_OUTPUT_TOKENS,
+        complete_helper,
+        resolve_helper_model,
+    )
     from .provider_catalog import ProviderCatalog
     from .setup import SetupManager
 
@@ -1946,7 +1957,7 @@ def _resolve_default_deep_completer(
             workspace,
             prompt=prompt,
             system_prompt=system_prompt,
-            max_output_tokens=1024,
+            max_output_tokens=DEFAULT_HELPER_MAX_OUTPUT_TOKENS,
             timeout=max(5, math.ceil(timeout)),
         )
         if isinstance(result, Mapping):
@@ -2209,7 +2220,7 @@ async def verify_web_deliverable_deep(
                 pinned_origin_url = browser.target_url
                 initial_obs_url = _observation_url(last_observation)
                 if not _same_verification_origin(pinned_origin_url, initial_obs_url):
-                    return browser.unknown("Deep verification navigated away from the target origin and stopped fail-closed.")
+                    return browser.unknown(_origin_mismatch_reason(initial_obs_url))
                 if (install_err := await browser.install_error_collector()) is not None:
                     return browser.unknown(install_err)
 
@@ -2286,7 +2297,7 @@ async def verify_web_deliverable_deep(
                         obs_dict = obs_data if isinstance(obs_data, dict) else {}
                         obs_url = _observation_url(obs_dict)
                         if not _same_verification_origin(pinned_origin_url, obs_url):
-                            incomplete_reason = "Deep verification navigated away from the target origin and stopped fail-closed."
+                            incomplete_reason = _origin_mismatch_reason(obs_url)
                             break
                         last_observation = obs_dict
                         last_query_result = None
@@ -2338,7 +2349,7 @@ async def verify_web_deliverable_deep(
                         post_obs_dict = post_obs if isinstance(post_obs, dict) else {}
                         post_obs_url = _observation_url(post_obs_dict)
                         if not _same_verification_origin(pinned_origin_url, post_obs_url):
-                            incomplete_reason = "Deep verification navigated away from the target origin and stopped fail-closed."
+                            incomplete_reason = _origin_mismatch_reason(post_obs_url)
                             break
                         last_observation = post_obs_dict
                         last_query_result = None
@@ -2416,7 +2427,7 @@ async def verify_web_deliverable_deep(
                             exp_obs_dict = exp_obs if isinstance(exp_obs, dict) else {}
                             exp_obs_url = _observation_url(exp_obs_dict)
                             if not _same_verification_origin(pinned_origin_url, exp_obs_url):
-                                incomplete_reason = "Deep verification navigated away from the target origin and stopped fail-closed."
+                                incomplete_reason = _origin_mismatch_reason(exp_obs_url)
                             else:
                                 last_observation = exp_obs_dict
                                 if browser.verified_interactions > 0:
@@ -3111,6 +3122,16 @@ def definitions(schema: Callable[..., dict[str, Any]], string: Callable[..., dic
         {"required": ["stageFiles", "entryFile"]},
     ]
     return {
+        "verification.authorize": (
+            "User-only: grant or revoke deep verification spend authorization for one chat session.",
+            schema(
+                {
+                    "sessionId": {**string(200), "minLength": 1},
+                    "authorized": {"type": "boolean"},
+                },
+                ["sessionId", "authorized"],
+            ),
+        ),
         "verification.surfaces": (
             "Read currently ready local execution surfaces without starting VMs, probing daemons, or mutating configuration.",
             schema({"sessionId": string(200)}, []),
@@ -3165,10 +3186,8 @@ def definitions(schema: Callable[..., dict[str, Any]], string: Callable[..., dic
     }
 
 
-def _is_deep_verification_authorized(app: Any, *, origin: str, session_id: str | None) -> bool:
-    """Return True only when deep verification is authorized by UI/user origin or a host-backed grant."""
-    if origin in {"ui", "user"}:
-        return True
+def _has_deep_verification_session_grant(app: Any, session_id: str | None) -> bool:
+    """Return True when ``session_id`` holds an active host-backed deep verification spend grant."""
     if not isinstance(session_id, str) or not session_id:
         return False
     checker = getattr(app, "is_deep_verification_authorized", None)
@@ -3182,6 +3201,40 @@ def _is_deep_verification_authorized(app: Any, *, origin: str, session_id: str |
     return False
 
 
+def _is_deep_verification_authorized(app: Any, *, origin: str, session_id: str | None) -> bool:
+    """Return True only when deep verification is authorized by UI/user origin or a host-backed grant."""
+    if origin in {"ui", "user"}:
+        return True
+    return _has_deep_verification_session_grant(app, session_id)
+
+
+def _resolve_existing_session_id(app: Any, session_id: str) -> str:
+    """Resolve and verify an existing session ID or raise a 404 ``unknown_session`` error."""
+    session_resolver = getattr(app, "_session", None)
+    if callable(session_resolver):
+        try:
+            try:
+                session = session_resolver(session_id, hydrate=False)
+            except TypeError:
+                session = session_resolver(session_id)
+        except AppError as exc:
+            if exc.status == 404:
+                raise AppError("Unknown session.", status=404, code="unknown_session") from None
+            raise
+        if isinstance(session, Mapping) and isinstance(session.get("id"), str) and session["id"]:
+            return session["id"]
+        return session_id
+    state = getattr(app, "state", None)
+    sessions = state.get("sessions") if isinstance(state, Mapping) else None
+    if isinstance(sessions, Mapping) and session_id in sessions:
+        return session_id
+    if isinstance(sessions, list) and any(
+        isinstance(row, Mapping) and row.get("id") == session_id for row in sessions
+    ):
+        return session_id
+    raise AppError("Unknown session.", status=404, code="unknown_session")
+
+
 async def dispatch(
     app: Any,
     action: str,
@@ -3192,16 +3245,49 @@ async def dispatch(
     admission_check: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Dispatch ``verification.*`` host actions with calling-conversation scoping."""
+    if action == "verification.authorize":
+        if origin not in {"ui", "user"}:
+            raise AppError(
+                "Deep verification authorization can only be changed by the user in the UI.",
+                status=403,
+                code="user_only_action",
+            )
+        if admission_check is not None:
+            admission_check()
+        raw_sid = args.get("sessionId")
+        if not isinstance(raw_sid, str) or not raw_sid:
+            raise AppError("sessionId must be a non-empty string.", 400)
+        raw_authorized = args.get("authorized")
+        if not isinstance(raw_authorized, bool):
+            raise AppError("authorized must be a boolean.", 400)
+        app_lock = getattr(app, "lock", None)
+        if app_lock is not None:
+            async with app_lock:
+                resolved_sid = _resolve_existing_session_id(app, raw_sid)
+                granted = bool(app.authorize_deep_verification(resolved_sid, authorized=raw_authorized))
+        else:
+            resolved_sid = _resolve_existing_session_id(app, raw_sid)
+            granted = bool(app.authorize_deep_verification(resolved_sid, authorized=raw_authorized))
+        return {
+            "accepted": True,
+            "effects": [],
+            "result": {
+                "sessionId": resolved_sid,
+                "deepVerificationAuthorized": granted,
+            },
+        }
     if admission_check is not None:
         admission_check()
     sid = args.get("sessionId") or caller
     if origin not in {"ui", "user"} and (not caller or sid != caller):
         raise AppError("Verification actions must target the calling conversation.", 409)
     if action == "verification.surfaces":
+        surfaces_result = resolve_local_surfaces(app, session_id=sid)
+        surfaces_result["deepVerificationAuthorized"] = _has_deep_verification_session_grant(app, sid)
         return {
             "accepted": True,
             "effects": [],
-            "result": resolve_local_surfaces(app, session_id=sid),
+            "result": surfaces_result,
         }
     if action == "verification.fast":
         timeout_raw = args.get("timeoutSeconds", 15.0)

@@ -1877,6 +1877,9 @@ async def dispatch(app, action, args, origin, include_state, history=None):
             app.db.execute("INSERT OR REPLACE INTO managed_deletions VALUES (?,?,'confirmed',?)", (sid, value['token'], _json(value)))
             app.db.commit()  # deletion authorization survives process interruption
             app._deleted_session_ids.update(value['ids'])
+            grants = getattr(app, '_deep_verification_grants', None)
+            if isinstance(grants, set):
+                grants.difference_update(value['ids'])
             scrub_state(app._state, value)
             for identity, record in list(app.clients.records.items()):
                 app.clients.records[identity] = _scrub_local(record, set(value['ids']), set(value['artifactIds']))

@@ -486,7 +486,7 @@ for _access, _actions in {
         *suggestion_definitions(schema, string),
         "providers.configureChatHelpers",
         "instanceBranding.update", "instanceBranding.reset",
-        "verification.fast", "verification.deep",
+        "verification.authorize", "verification.fast", "verification.deep",
         "providerHandoff.request",
         *configuration_recovery_definitions(schema, string),
         *patch_placement_definitions(schema, string),
@@ -1121,7 +1121,9 @@ class AppService:
 
     def forget_session_records(self, identities):
         """Stage explicit local record deletion; a missing resident is not deletion."""
-        self._forgotten_session_ids = getattr(self, '_forgotten_session_ids', set()) | set(identities)
+        removed = set(identities)
+        self._forgotten_session_ids = getattr(self, '_forgotten_session_ids', set()) | removed
+        self._deep_verification_grants.difference_update(removed)
 
     @measured('state.save')
     def _save(self, *, session_ids=None, record_only=False):
@@ -7596,15 +7598,24 @@ class AppService:
         """Grant or revoke host-backed deep verification spend authorization for one session."""
         if not isinstance(session_id, str) or not session_id:
             raise ValueError("session_id must be a non-empty string.")
-        if authorized:
+        granted = bool(authorized)
+        previous = session_id in self._deep_verification_grants
+        if granted:
             self._deep_verification_grants.add(session_id)
         else:
             self._deep_verification_grants.discard(session_id)
-        return authorized
+        if previous != granted:
+            self._publish_changes(sessions={session_id})
+        return granted
 
     def is_deep_verification_authorized(self, session_id: str | None) -> bool:
         """Return True if ``session_id`` holds an active host-backed deep verification spend grant."""
-        return isinstance(session_id, str) and bool(session_id) and session_id in self._deep_verification_grants
+        return (
+            isinstance(session_id, str)
+            and bool(session_id)
+            and session_id in self._deep_verification_grants
+            and session_id not in getattr(self, '_deleted_session_ids', ())
+        )
 
     async def close(self):
         if self._close_started:
