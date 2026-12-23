@@ -1986,7 +1986,7 @@ class Computers:
                     if not signal:
                         outcome = 'finished' if not result.get('isError') else 'unavailable'
                 except asyncio.CancelledError:
-                    await asyncio.shield(self.interrupt(sid))
+                    await asyncio.shield(self.interrupt(sid, origin=origin))
                     raise
                 finally:
                     try:

@@ -491,18 +491,40 @@ async def test_component_mode_auto_resolve_concurrency_targets_block_request_bou
         await app.computers.dispatch('computers.interrupt', {'sessionId': sid}, 'agent', sid)
         assert app.browser_handoff.is_observation_blocked(sid, 'dev-ready') is True
 
-        # Unidentified status response (wrong request_id/handoff_id) MUST be ignored (Astra #3)!
-        comp_status_response.clear()
-        comp_status_response.update({'request_id': 'other-req', 'state': 'completed', 'return_origin': 'https://app.slack.com'})
-        st_ign = await app.dispatch('computers.handoff.status', {'sessionId': sid, 'requestId': 'bh-comp-1'}, origin='agent', caller_session_id=sid)
-        assert st_ign['result']['state'] == 'active'
+        # Unidentified or CONFLICTING status responses (in both directions!) MUST be ignored (Astra #1)!
+        for bad_payload in (
+            {'request_id': 'other-req', 'state': 'completed', 'return_origin': 'https://app.slack.com'},
+            {'request_id': 'bh-comp-1', 'handoff_id': 'wrong-hid', 'state': 'completed', 'return_origin': 'https://app.slack.com'},
+            {'request_id': 'wrong-req', 'handoff_id': 'reach-h-42', 'state': 'completed', 'return_origin': 'https://app.slack.com'},
+            {'state': 'completed', 'return_origin': 'https://app.slack.com'},
+        ):
+            comp_status_response.clear()
+            comp_status_response.update(bad_payload)
+            st_ign = await app.dispatch('computers.handoff.status', {'sessionId': sid, 'requestId': 'bh-comp-1'}, origin='agent', caller_session_id=sid)
+            assert st_ign['result']['state'] == 'active', bad_payload
 
         # Request-bound matching return_origin completes automatically!
         comp_status_response.clear()
-        comp_status_response.update({'request_id': 'bh-comp-1', 'state': 'completed', 'return_origin': 'https://app.slack.com'})
+        comp_status_response.update({'request_id': 'bh-comp-1', 'handoff_id': 'reach-h-42', 'state': 'completed', 'return_origin': 'https://app.slack.com'})
         st_ok = await app.dispatch('computers.handoff.status', {'sessionId': sid, 'requestId': 'bh-comp-1'}, origin='agent', caller_session_id=sid)
         assert st_ok['result']['state'] == 'completed'
         assert app.browser_handoff.is_observation_blocked(sid, 'dev-ready') is False
+
+        # Astra #2: Lazy expiry via status BEFORE timer fires MUST still notify component with browser.handoff.cancel!
+        req_exp = await app.dispatch(
+            'computers.handoff.request',
+            {'sessionId': sid, 'deviceId': 'dev-ready', 'url': 'https://slack.com/signin', 'purpose': 'Lazy expiry', 'mode': 'component', 'requestId': 'bh-lazy-exp'},
+            origin='agent',
+            caller_session_id=sid,
+        )
+        card_exp = _card_for(app, sid, req_exp['approvalId'])
+        await app.dispatch('computers.handoff.continue', {'sessionId': sid, 'requestId': 'bh-lazy-exp', 'expectedRequestHash': card_exp['requestHash']}, origin='ui')
+        # Force record past expiresAt before the 10-minute timer fires
+        app.browser_handoff._records['bh-lazy-exp']['expiresAt'] = app.browser_handoff._now() - 1.0
+        st_exp = await app.dispatch('computers.handoff.status', {'sessionId': sid, 'requestId': 'bh-lazy-exp'}, origin='agent', caller_session_id=sid)
+        assert st_exp['result']['state'] == 'expired'
+        await asyncio.sleep(0.05)  # allow scheduled best-effort cancel task to run
+        assert any(c[1] == 'browser.handoff.cancel' and c[2].get('request_id') == 'bh-lazy-exp' for c in comp_calls)
 
         # Without expectedReturnOrigin, component 'completed' does NOT auto-complete -> requires explicit human Done (which notifies component!)
         req_nodest = await app.dispatch(

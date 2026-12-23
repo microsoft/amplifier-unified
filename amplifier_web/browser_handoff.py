@@ -653,8 +653,24 @@ class BrowserHandoffManager:
 
     def _expire_if_needed_locked(self, record: dict[str, Any]) -> bool:
         if record['state'] in IN_FLIGHT_STATES and self._now() >= record['expiresAt']:
-            new_state = 'unknown' if record['state'] == 'starting' else 'expired'
-            self._settle_locked(record, new_state=new_state, reason='expired')
+            rid = record['requestId']
+            live = self._live.get(rid)
+            notify: tuple[str, str, str] | None = None
+            if record['state'] == 'starting':
+                if live is not None:
+                    live.cancel_requested_while_starting = True
+                self._settle_locked(record, new_state='unknown', reason='expired_while_starting')
+            else:
+                if live is not None and live.mode == 'component' and live.device_id and record['state'] == 'active':
+                    notify = (live.device_id, rid, live.component_handoff_id or rid)
+                self._settle_locked(record, new_state='expired', reason='expired')
+            if notify is not None:
+                try:
+                    asyncio.get_running_loop().create_task(
+                        self._notify_component_end(notify[0], 'browser.handoff.cancel', notify[1], notify[2])
+                    )
+                except RuntimeError:
+                    pass
             return True
         return False
 
@@ -1253,6 +1269,8 @@ class BrowserHandoffManager:
             if expected_hash != record.get('requestHash'):
                 raise AppError('Browser handoff hash does not match the current card.', 409, code='stale_request_hash')
             if record['state'] in TERMINAL_STATES:
+                self._update_session_card(record, status=_settled_card_status(record['state']), outcome=record['state'])
+                self.service._publish_changes(sessions={sid})
                 return {'accepted': True, 'result': _receipt(record), 'state': self.service.browser_state()}
             live = self._live.get(request_id)
             if record['state'] == 'starting':
@@ -1313,14 +1331,15 @@ class BrowserHandoffManager:
                     self._settle_locked(record, new_state='unknown', reason='component_transport_lost')
                     self.service._publish_changes(sessions={record['sessionId']})
                 else:
-                    # Verify request-bound component response identity before accepting any state transition!
-                    resp_rid = poll_data.get('request_id') or poll_data.get('requestId')
-                    resp_hid = poll_data.get('handoff_id') or poll_data.get('handoffId')
-                    id_matches = (
-                        (isinstance(resp_rid, str) and resp_rid.strip() == request_id)
-                        or (isinstance(resp_hid, str) and resp_hid.strip() == poll_info[1])
-                    )
-                    if not id_matches:
+                    # Verify request-bound component response identity before accepting any state transition:
+                    # require at least one recognized identifier AND agreement from EVERY supplied identifier!
+                    has_rid = 'request_id' in poll_data or 'requestId' in poll_data
+                    has_hid = 'handoff_id' in poll_data or 'handoffId' in poll_data
+                    resp_rid = poll_data.get('request_id') if 'request_id' in poll_data else poll_data.get('requestId')
+                    resp_hid = poll_data.get('handoff_id') if 'handoff_id' in poll_data else poll_data.get('handoffId')
+                    rid_ok = isinstance(resp_rid, str) and resp_rid.strip() == request_id
+                    hid_ok = isinstance(resp_hid, str) and resp_hid.strip() == poll_info[1]
+                    if (not has_rid and not has_hid) or (has_rid and not rid_ok) or (has_hid and not hid_ok):
                         return {'accepted': True, 'result': _receipt(record)}
                     comp_state = str(poll_data.get('state') or poll_data.get('status') or '').strip().lower()
                     if comp_state == 'completed':
