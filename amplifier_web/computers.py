@@ -916,7 +916,7 @@ class Computers:
             self.readiness[identity] = result
         return {'kind': 'reach-setup', 'deviceId': identity, **result}
 
-    async def interrupt(self, sid):
+    async def interrupt(self, sid, *, origin='ui'):
         self.epochs[sid] = self.epochs.get(sid, 0) + 1
         self.work_handles.pop(sid, None)
         active = list(self.running.get(sid, {}).values())
@@ -937,7 +937,13 @@ class Computers:
                     'effect': 'unknown', 'taskId': record['taskId']})
         self.activity[sid] = {'state': 'interrupted', 'summary': 'Interrupted', 'canInterrupt': False}
         handoff_mgr = getattr(self.service, 'browser_handoff', None)
-        cancelled_handoffs = await handoff_mgr.cancel_for_interrupt(sid) if handoff_mgr is not None else []
+        # Only human/owner/stop interruption cancels an active browser handoff; an agent
+        # must never call computers.interrupt to lift its own observation block mid-sign-in!
+        cancelled_handoffs = (
+            await handoff_mgr.cancel_for_interrupt(sid)
+            if handoff_mgr is not None and origin != 'agent'
+            else []
+        )
         return {
             'state': 'interrupted',
             'results': receipts,
@@ -1723,7 +1729,7 @@ class Computers:
                 self.deterministic_only.discard(sid)
             result = {'sessionId': sid, 'deterministicOnly': sid in self.deterministic_only}
         elif operation == 'interrupt':
-            result = await self.interrupt(sid)
+            result = await self.interrupt(sid, origin=origin)
         elif operation == 'setClientDefault':
             from .computer_resolution import set_client_default, verified_device_id
             target_id = args.get('deviceId')
@@ -1766,6 +1772,13 @@ class Computers:
                     self.service._publish_changes(globals={'computerSelections'})
                 result = self.project(sid)
             elif operation == 'targets':
+                handoff_mgr = getattr(self.service, 'browser_handoff', None)
+                if handoff_mgr is not None and handoff_mgr.is_observation_blocked(sid, identity):
+                    raise AppError(
+                        'Listing browser and desktop targets is blocked while an interactive browser handoff is active.',
+                        403,
+                        code='handoff_observation_blocked',
+                    )
                 kind_filter = args.get('kind') or 'all'
                 query = (args.get('query') or '').strip().lower()
                 include_hidden = args.get('includeHidden') is True
@@ -1843,8 +1856,7 @@ class Computers:
                 if name == CALL and isinstance(arguments.get('method'), str) and arguments['method'].strip().startswith('browser.handoff'):
                     raise AppError('Use computers.handoff.request for interactive browser handoffs.', 403)
                 handoff_mgr = getattr(self.service, 'browser_handoff', None)
-                call_target = arguments.get('target') or (arguments.get('params') or {}).get('target') or (target if operation == 'preview' else None)
-                if handoff_mgr is not None and handoff_mgr.is_observation_blocked(sid, identity, call_target):
+                if handoff_mgr is not None and handoff_mgr.is_observation_blocked(sid, identity):
                     raise AppError(
                         'Observation, screenshots, and automated input are blocked while an interactive browser handoff is active.',
                         403,

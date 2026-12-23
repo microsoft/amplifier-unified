@@ -5,21 +5,23 @@ Implements the interactive browser handoff section of ``contracts/computers.v1.m
   an interactive computer whose public interface advertises interactive handoff;
   headless targets and unadvertised components return truthful ``unavailable``.
   Reach-free link-card mode presents the same trusted origin-disclosing chat card
-  with explicit **Continue in browser**, **Done**, and **Cancel** controls.
-- At most one active (``pending`` or ``active``) handoff per conversation.
-- Trusted presentation & destination policy: host-derived punycode origin, target
-  computer display name, assistant-labeled purpose; rejects userinfo, non-http(s),
-  model-visible OAuth/secret parameters, host-loopback callbacks, and disallowed
-  loopback targets (always refused for link mode, remote computers, and isolated
-  guest private computers).
+  with explicit **Continue in browser**, **Done**, and **Cancel** controls when no
+  linked interactive computer is selected for the conversation.
+- At most one active (``pending``, ``starting``, or ``active``) handoff per conversation.
+- Trusted presentation & destination policy: host-derived canonical punycode origin,
+  target computer display name, assistant-labeled purpose; rejects userinfo,
+  non-canonical IPv4/percent-encoded hosts, non-http(s), model-visible OAuth/secret
+  parameters (including SAML, JWT, semicolon-delimited, and fragment sub-queries),
+  host-loopback callbacks, and disallowed loopback targets.
 - Credential & observation confidentiality: validated open URLs live strictly in
   memory (never in SQLite durable receipts, card payloads, transcripts, or logs);
-  observation and input tools targeting the handoff device/tab are blocked until
-  terminal state.
-- Finite, interruptible, non-replaying lifecycle with explicit terminal states:
-  ``completed``, ``cancelled``, ``expired``, ``unavailable``, and ``unknown``.
-  Host restart reconciles ``active`` -> ``unknown`` and ``pending`` -> ``expired``
-  without ever reopening or replaying a handoff.
+  observation, targets listing, screenshots, and automated input on the conversation
+  are blocked until terminal state.
+- Finite, interruptible, non-replaying lifecycle with atomic ``starting`` fence before
+  component dispatch, bounded start timeout, request-bound return-origin auto-completion,
+  and explicit terminal states (``completed``, ``cancelled``, ``expired``, ``unavailable``,
+  ``unknown``). Host restart reconciles ``starting``/``active`` -> ``unknown`` and
+  ``pending`` -> ``expired`` without ever reopening or replaying a handoff.
 """
 
 from __future__ import annotations
@@ -33,16 +35,20 @@ import time
 import uuid
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from .errors import AppError
 
 BROWSER_HANDOFF_RECORD_KIND = 'browser_handoff'
 APPROVAL_PREFIX = 'browser-handoff:'
 DEFAULT_TTL_SECONDS = 10 * 60
+COMPONENT_CALL_TIMEOUT_SECONDS = 30.0
+IN_FLIGHT_STATES = frozenset({'pending', 'starting', 'active'})
 TERMINAL_STATES = frozenset({'completed', 'cancelled', 'expired', 'unavailable', 'unknown'})
 
 _STRICT_REQUEST_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+_NUMERIC_OR_HEX_LABEL_RE = re.compile(r'^(?:0[xX][0-9a-fA-F]+|[0-9]+)$')
+_VALID_DNS_LABEL_RE = re.compile(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$')
 
 _SENSITIVE_PARAM_NAMES = frozenset({
     'code',
@@ -51,12 +57,15 @@ _SENSITIVE_PARAM_NAMES = frozenset({
     'code_challenge_method',
     'code_verifier',
     'token',
+    'oauth_token',
     'access_token',
     'id_token',
     'refresh_token',
     'session_id',
     'session_state',
+    'session_token',
     'client_secret',
+    'client_assertion',
     'api_key',
     'apikey',
     'secret',
@@ -68,17 +77,31 @@ _SENSITIVE_PARAM_NAMES = frozenset({
     'nonce',
     'sid',
     'session',
+    'samlrequest',
+    'samlresponse',
+    'relaystate',
+    'jwt',
+    'user_code',
+    'csrf',
+    'xsrf',
 })
 
 _REDIRECT_PARAM_NAMES = frozenset({
     'redirect_uri',
+    'redirect_url',
+    'redirecturi',
     'redirect',
     'callback',
     'callback_url',
+    'callbackurl',
     'return_to',
+    'returnto',
     'return_url',
+    'returnurl',
+    'post_logout_redirect_uri',
     'next',
     'continue',
+    'continue_url',
 })
 
 BROWSER_HANDOFF_ACTIONS = frozenset({
@@ -140,23 +163,67 @@ def definitions(schema, string) -> dict[str, tuple[str, dict[str, Any]]]:
     }
 
 
-def _punycode_host(hostname: str) -> str:
-    """Convert an internationalized hostname to ASCII punycode (contracts/computers.v1.md)."""
-    raw = hostname.strip().rstrip('.')
-    if not raw:
-        raise AppError('Browser handoff destination requires a valid hostname.', 400, code='invalid_handoff_url')
-    # Literal IPv6 or IPv4 addresses do not go through IDNA.
+def _safe_urlsplit(raw: str):
     try:
-        ip = ipaddress.ip_address(raw)
-        return str(ip)
+        return urlsplit(raw)
+    except ValueError as exc:
+        raise AppError('Browser handoff URL is malformed.', 400, code='invalid_handoff_url') from exc
+
+
+def _punycode_host(hostname: str) -> str:
+    """Validate and canonicalize a hostname to ASCII punycode or canonical IPv4/IPv6 literal.
+
+    Rejects percent-encoded hosts (e.g. ``exa%6dple.com``) and non-canonical numeric/octal/hex
+    IPv4 encodings (e.g. ``2130706433``, ``127.1``, ``0x7f.0.0.1``, ``0177.0.0.1``, ``0``) that
+    browsers normalize to loopback.
+    """
+    raw = hostname.strip()
+    if not raw or '%' in raw:
+        raise AppError('Browser handoff destination hostname is invalid.', 400, code='invalid_handoff_url')
+    # Strip single trailing dot for DNS names only.
+    cleaned = raw[:-1] if raw.endswith('.') and ':' not in raw else raw
+    if not cleaned or any(c.isspace() or c in '/\\@?#%' for c in cleaned):
+        raise AppError('Browser handoff destination hostname is invalid.', 400, code='invalid_handoff_url')
+
+    # IPv6 literal
+    if ':' in cleaned:
+        try:
+            ip = ipaddress.IPv6Address(cleaned)
+            return str(ip)
+        except ValueError as exc:
+            raise AppError('Browser handoff IPv6 hostname is invalid.', 400, code='invalid_handoff_url') from exc
+
+    # Canonical dotted-quad IPv4 literal check
+    try:
+        ip4 = ipaddress.IPv4Address(cleaned)
+        # Reject leading zeros or non-canonical forms where str(ip4) != cleaned
+        if str(ip4) != cleaned:
+            raise AppError('Non-canonical IPv4 addresses are rejected.', 400, code='invalid_handoff_url')
+        return str(ip4)
     except ValueError:
         pass
+
+    # Encode IDN to ASCII punycode
     try:
-        ascii_host = raw.encode('idna').decode('ascii').lower()
+        ascii_host = cleaned.encode('idna').decode('ascii').lower()
     except UnicodeError as exc:
         raise AppError('Browser handoff hostname could not be encoded as valid ASCII/punycode.', 400, code='invalid_handoff_url') from exc
-    if not ascii_host or any(c.isspace() or c in '/\\@?#' for c in ascii_host):
+
+    labels = ascii_host.split('.')
+    if not labels or any(not lbl for lbl in labels):
         raise AppError('Browser handoff destination hostname is invalid.', 400, code='invalid_handoff_url')
+
+    # Reject non-canonical IPv4 encodings (e.g. 2130706433, 127.1, 0x7f.0.0.1, 0177.0.0.1, 0)
+    # where all labels are numeric/hex/octal OR the final TLD label is all-numeric/hex!
+    if all(_NUMERIC_OR_HEX_LABEL_RE.fullmatch(lbl) for lbl in labels) or _NUMERIC_OR_HEX_LABEL_RE.fullmatch(labels[-1]):
+        raise AppError(
+            'Non-canonical numeric or hex IPv4 hostnames are rejected.',
+            400,
+            code='loopback_handoff_rejected',
+        )
+
+    if any(not _VALID_DNS_LABEL_RE.fullmatch(lbl) for lbl in labels):
+        raise AppError('Browser handoff destination hostname contains invalid characters.', 400, code='invalid_handoff_url')
     return ascii_host
 
 
@@ -185,11 +252,44 @@ def _format_origin(scheme: str, punycode_host: str, port: int | None) -> str:
     return f'{scheme}://{host_part}'
 
 
+def _callback_targets_loopback(raw_value: str) -> bool:
+    """True if a redirect/callback parameter value points to loopback (including schemeless or non-canonical IPv4)."""
+    decoded = unquote(raw_value.strip())
+    if not decoded:
+        return False
+    candidate = decoded if '://' in decoded else f'http://{decoded}'
+    try:
+        cb = urlsplit(candidate)
+    except ValueError:
+        return True  # fail closed on malformed callback
+    if not cb.hostname:
+        return False
+    try:
+        host = _punycode_host(cb.hostname)
+    except AppError:
+        # Non-canonical IPv4 (e.g. 127.1, 2130706433, 0x7f.0.0.1) in a callback -> treat as unsafe/loopback!
+        return True
+    return is_loopback_host(host)
+
+
+def _iter_param_pairs(raw_part: str) -> list[tuple[str, str]]:
+    """Extract key/value pairs from query or fragment, supporting '&', ';', and fragment sub-queries (#/cb?state=...)."""
+    chunks: list[str] = [raw_part]
+    if '?' in raw_part:
+        chunks.append(raw_part.split('?', 1)[1])
+    pairs: list[tuple[str, str]] = []
+    for chunk in chunks:
+        for segment in chunk.split(';'):
+            if segment:
+                pairs.extend(parse_qsl(segment, keep_blank_values=True))
+    return pairs
+
+
 def validate_origin_only(raw_origin: str) -> str:
     """Validate an origin-only string (e.g. expectedReturnOrigin) and return canonical punycode origin."""
     if not isinstance(raw_origin, str) or not raw_origin.strip():
         raise AppError('Expected return origin must be a non-empty origin URL.', 400, code='invalid_handoff_url')
-    parsed = urlsplit(raw_origin.strip())
+    parsed = _safe_urlsplit(raw_origin.strip())
     scheme = (parsed.scheme or '').lower()
     if scheme not in {'https', 'http'}:
         raise AppError('Expected return origin must use https:// or http://.', 400, code='invalid_handoff_url')
@@ -212,22 +312,13 @@ def validate_origin_only(raw_origin: str) -> str:
 
 
 def validate_handoff_url(raw_url: str, *, allow_loopback: bool = False) -> tuple[str, str, bool]:
-    """Validate a handoff destination URL.
-
-    Returns ``(canonical_punycode_origin, validated_url, is_loopback)``.
-    Enforces contracts/computers.v1.md destination policy and credential confidentiality:
-    - Rejects userinfo (user:pass@) always.
-    - Rejects non-https/http schemes; non-loopback requires https://.
-    - Converts IDN hostnames to ASCII punycode.
-    - Rejects model-visible OAuth/secret query or fragment parameters and host-loopback callbacks.
-    - Rejects loopback destinations unless ``allow_loopback`` is explicitly True.
-    """
+    """Validate a handoff destination URL and return ``(canonical_punycode_origin, validated_url, is_loopback)``."""
     if not isinstance(raw_url, str) or not raw_url.strip():
         raise AppError('Browser handoff requires a destination URL.', 400, code='invalid_handoff_url')
     cleaned = raw_url.strip()
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
         raise AppError('Browser handoff URL contains invalid control characters.', 400, code='invalid_handoff_url')
-    parsed = urlsplit(cleaned)
+    parsed = _safe_urlsplit(cleaned)
     scheme = (parsed.scheme or '').lower()
     if scheme not in {'https', 'http'}:
         raise AppError('Browser handoff destination must use https:// (or http:// only for permitted local context).', 400, code='invalid_handoff_url')
@@ -251,11 +342,10 @@ def validate_handoff_url(raw_url: str, *, allow_loopback: bool = False) -> tuple
     if not loopback and scheme != 'https':
         raise AppError('Non-loopback browser handoff destinations must use https://.', 400, code='invalid_handoff_url')
 
-    # Reject model-visible OAuth/auth parameters and loopback callbacks in query or fragment.
     for raw_part in (parsed.query, parsed.fragment):
         if not raw_part:
             continue
-        for key, value in parse_qsl(raw_part, keep_blank_values=True):
+        for key, value in _iter_param_pairs(raw_part):
             lower_key = key.strip().lower()
             if lower_key in _SENSITIVE_PARAM_NAMES:
                 raise AppError(
@@ -264,22 +354,14 @@ def validate_handoff_url(raw_url: str, *, allow_loopback: bool = False) -> tuple
                     400,
                     code='sensitive_handoff_url_rejected',
                 )
-            if lower_key in _REDIRECT_PARAM_NAMES and value:
-                try:
-                    cb = urlsplit(value.strip())
-                    if cb.hostname and is_loopback_host(_punycode_host(cb.hostname)):
-                        raise AppError(
-                            'Interactive browser handoff rejects host-loopback callback parameters.',
-                            400,
-                            code='sensitive_handoff_url_rejected',
-                        )
-                except AppError:
-                    raise
-                except ValueError:
-                    pass
+            if lower_key in _REDIRECT_PARAM_NAMES and value and _callback_targets_loopback(value):
+                raise AppError(
+                    'Interactive browser handoff rejects host-loopback or non-canonical callback parameters.',
+                    400,
+                    code='sensitive_handoff_url_rejected',
+                )
 
     origin = _format_origin(scheme, host, port)
-    # Rebuild canonical ASCII URL with punycode host so browser opens the exact disclosed origin.
     path = parsed.path or '/'
     rebuilt = f'{origin}{path}'
     if parsed.query:
@@ -291,9 +373,10 @@ def validate_handoff_url(raw_url: str, *, allow_loopback: bool = False) -> tuple
 
 def _receipt(record: dict[str, Any]) -> dict[str, Any]:
     """Strict non-sensitive browser handoff receipt — NEVER includes path, query, fragment, or raw URL."""
+    public_state = 'pending' if record['state'] == 'starting' else record['state']
     out: dict[str, Any] = {
         'requestId': record['requestId'],
-        'state': record['state'],
+        'state': public_state,
         'origin': record['origin'],
         'mode': record['mode'],
         'deviceLabel': record['deviceLabel'],
@@ -305,22 +388,36 @@ def _receipt(record: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _settled_card_status(state: str) -> str:
+    """Map terminal handoff state onto update_blockers.py's canonical settled approval statuses."""
+    return {
+        'completed': 'allow',
+        'cancelled': 'deny',
+        'expired': 'expired',
+        'unavailable': 'retired',
+        'unknown': 'retired',
+    }.get(state, 'retired')
+
+
 def _intent_hash(
     session_id: str,
-    origin: str,
+    validated_url: str,
     mode: str,
     device_id: str | None,
     purpose: str,
     expected_return_origin: str | None,
+    target: dict[str, Any] | None,
 ) -> str:
+    url_digest = hashlib.sha256(validated_url.encode('utf-8')).hexdigest()
     payload = json.dumps(
         {
             'sessionId': session_id,
-            'origin': origin,
+            'urlDigest': url_digest,
             'mode': mode,
             'deviceId': device_id,
             'purpose': purpose,
             'expectedReturnOrigin': expected_return_origin,
+            'target': target,
         },
         sort_keys=True,
         separators=(',', ':'),
@@ -368,11 +465,7 @@ def _component_handoff_method(readiness: dict[str, Any] | None) -> str | None:
             return 'browser.handoff.start'
     methods = readiness.get('methods')
     if isinstance(methods, list):
-        names = {
-            (m.get('name') if isinstance(m, dict) else m)
-            for m in methods
-            if isinstance(m, (str, dict))
-        }
+        names = {(m.get('name') if isinstance(m, dict) else m) for m in methods if isinstance(m, (str, dict))}
         for candidate in ('browser.handoff.start', 'browser.handoff'):
             if candidate in names:
                 return candidate
@@ -381,7 +474,7 @@ def _component_handoff_method(readiness: dict[str, Any] | None) -> str | None:
 
 @dataclass
 class LiveBrowserHandoff:
-    """Strictly in-memory state for a pending/active browser handoff (never persisted to SQLite)."""
+    """Strictly in-memory state for a pending/starting/active browser handoff (never persisted to SQLite)."""
 
     request_id: str
     session_id: str
@@ -397,6 +490,7 @@ class LiveBrowserHandoff:
     component_method: str | None = None
     component_handoff_id: str | None = None
     handoff_target: dict[str, Any] | None = None
+    cancel_requested_while_starting: bool = False
 
 
 class BrowserHandoffManager:
@@ -436,13 +530,38 @@ class BrowserHandoffManager:
 
         self._timers[request_id] = loop.call_later(delay, _on_expire)
 
+    async def _notify_component_end(self, device_id: str, method: str, request_id: str, handoff_id: str) -> None:
+        try:
+            await asyncio.wait_for(
+                self.service.computers.call(
+                    device_id,
+                    method,
+                    {'request_id': request_id, 'handoff_id': handoff_id, 'preserve_existing_tabs': True},
+                ),
+                timeout=10.0,
+            )
+        except Exception:
+            pass
+
     async def _expire_from_timer(self, request_id: str) -> None:
         self._timers.pop(request_id, None)
+        notify: tuple[str, str, str] | None = None
         async with self.service.lock:
             record = self._records.get(request_id)
-            if record is not None and record['state'] in {'pending', 'active'}:
-                self._settle_locked(record, new_state='expired', reason='expired')
+            if record is not None and record['state'] in IN_FLIGHT_STATES:
+                live = self._live.get(request_id)
+                if record['state'] == 'starting':
+                    if live is not None:
+                        live.cancel_requested_while_starting = True
+                    # Navigation was already dispatched -> uncertain outcome on expiry!
+                    self._settle_locked(record, new_state='unknown', reason='expired_while_starting')
+                else:
+                    if live is not None and live.mode == 'component' and live.device_id and record['state'] == 'active':
+                        notify = (live.device_id, request_id, live.component_handoff_id or request_id)
+                    self._settle_locked(record, new_state='expired', reason='expired')
                 self.service._publish_changes(sessions={record['sessionId']})
+        if notify is not None:
+            await self._notify_component_end(notify[0], 'browser.handoff.cancel', notify[1], notify[2])
 
     def _store_record(self, record: dict[str, Any]) -> None:
         """Persist strictly non-sensitive receipt fields to SQLite (NEVER URLs, paths, or tokens)."""
@@ -468,7 +587,7 @@ class BrowserHandoffManager:
         self.service.db.commit()
 
     def _load_and_reconcile_on_startup(self) -> None:
-        """Reconcile any in-flight handoffs across host restart: active -> unknown, pending -> expired."""
+        """Reconcile any in-flight handoffs across host restart: starting/active -> unknown, pending -> expired."""
         rows = self.service.db.execute(
             'SELECT id, value FROM shell_records WHERE kind = ?',
             (BROWSER_HANDOFF_RECORD_KIND,),
@@ -482,13 +601,12 @@ class BrowserHandoffManager:
             if not isinstance(record, dict) or record.get('requestId') != rid:
                 continue
             state = record.get('state')
-            if state in {'pending', 'active'}:
-                # Active handoffs had a dispatched navigation whose outcome is uncertain after restart -> unknown.
-                new_state = 'unknown' if state == 'active' else 'expired'
+            if state in IN_FLIGHT_STATES:
+                new_state = 'unknown' if state in {'starting', 'active'} else 'expired'
                 record['state'] = new_state
                 record['endedAt'] = now
                 self._store_record(record)
-                self._update_session_card(record, status=new_state, outcome=new_state, reason='host_restarted')
+                self._update_session_card(record, status=_settled_card_status(new_state), outcome=new_state, reason='host_restarted')
             else:
                 self._records[rid] = record
 
@@ -513,7 +631,7 @@ class BrowserHandoffManager:
                 if outcome is not None:
                     approval['browserHandoffOutcome'] = outcome
                 if isinstance(approval.get('browserHandoff'), dict):
-                    approval['browserHandoff']['state'] = record['state']
+                    approval['browserHandoff']['state'] = 'pending' if record['state'] == 'starting' else record['state']
                 if reason:
                     approval['resolutionReason'] = reason
                 break
@@ -526,11 +644,17 @@ class BrowserHandoffManager:
             record['state'] = new_state
             record['endedAt'] = self._now()
             self._store_record(record)
-            self._update_session_card(record, status=new_state, outcome=new_state, reason=reason)
+            self._update_session_card(
+                record,
+                status=_settled_card_status(new_state),
+                outcome=new_state,
+                reason=reason,
+            )
 
     def _expire_if_needed_locked(self, record: dict[str, Any]) -> bool:
-        if record['state'] in {'pending', 'active'} and self._now() >= record['expiresAt']:
-            self._settle_locked(record, new_state='expired', reason='expired')
+        if record['state'] in IN_FLIGHT_STATES and self._now() >= record['expiresAt']:
+            new_state = 'unknown' if record['state'] == 'starting' else 'expired'
+            self._settle_locked(record, new_state=new_state, reason='expired')
             return True
         return False
 
@@ -548,8 +672,8 @@ class BrowserHandoffManager:
         self.service._session(sid)
         return sid
 
-    def is_observation_blocked(self, session_id: str | None, device_id: str | None, target: Any = None) -> bool:
-        """True while a pending or active handoff blocks observation/input on this conversation."""
+    def is_observation_blocked(self, session_id: str | None, device_id: str | None = None) -> bool:
+        """True while a pending, starting, or active handoff blocks observation/targets/input on this conversation+device."""
         if not session_id:
             return False
         now = self._now()
@@ -557,18 +681,12 @@ class BrowserHandoffManager:
             if live.session_id != session_id:
                 continue
             record = self._records.get(live.request_id)
-            if record is None or record['state'] not in {'pending', 'active'} or now >= live.expires_at:
+            if record is None or record['state'] not in IN_FLIGHT_STATES or now >= live.expires_at:
                 continue
-            # Component-mode handoffs bind to their target device/tab; link-mode handoffs also block
-            # computer observation for this conversation so an agent cannot bypass observation blocking via mode='link'.
+            # Fail closed across the entire target device (covering browser tabs, desktop screenshots,
+            # and targets listings so no decoy target ID or desktop capture can observe sign-in!).
             if live.mode == 'component' and device_id and live.device_id and live.device_id != device_id:
                 continue
-            h_target = live.handoff_target or live.target
-            if live.mode == 'component' and isinstance(h_target, dict) and isinstance(target, dict):
-                h_id = h_target.get('id') or h_target.get('tab_id')
-                t_id = target.get('id') or target.get('tab_id')
-                if h_id is not None and t_id is not None and str(h_id) != str(t_id):
-                    continue
             return True
         return False
 
@@ -582,48 +700,63 @@ class BrowserHandoffManager:
         for rec in list(self._records.values()):
             if rec.get('sessionId') != session_id:
                 continue
-            if rec['state'] in {'pending', 'active'}:
-                if self._now() < rec['expiresAt']:
-                    return rec
+            if rec['state'] in IN_FLIGHT_STATES and self._now() < rec['expiresAt']:
+                return rec
         return None
 
     async def cancel_for_interrupt(self, session_id: str) -> list[dict[str, Any]]:
-        """Cancel any pending or active browser handoff on Interrupt without closing pre-existing tabs."""
+        """Cancel pending/active (or settle starting -> unknown) handoffs on owner/stop Interrupt without closing pre-existing tabs."""
         to_notify: list[tuple[str, str, str]] = []
         settled: list[dict[str, Any]] = []
         async with self.service.lock:
             for record in list(self._records.values()):
                 if record.get('sessionId') != session_id:
                     continue
-                if record['state'] in {'pending', 'active'}:
+                if record['state'] in IN_FLIGHT_STATES:
                     live = self._live.get(record['requestId'])
-                    if live is not None and live.mode == 'component' and live.device_id and record['state'] == 'active':
-                        to_notify.append((live.device_id, live.request_id, live.component_handoff_id or live.request_id))
-                    self._settle_locked(record, new_state='cancelled', reason='interrupted')
+                    was_starting = record['state'] == 'starting'
+                    if was_starting:
+                        if live is not None:
+                            live.cancel_requested_while_starting = True
+                        # Navigation already dispatched -> outcome is unknown (contracts/computers.v1.md)!
+                        self._settle_locked(record, new_state='unknown', reason='interrupted_while_starting')
+                    else:
+                        if live is not None and live.mode == 'component' and live.device_id and record['state'] == 'active':
+                            to_notify.append((live.device_id, live.request_id, live.component_handoff_id or live.request_id))
+                        self._settle_locked(record, new_state='cancelled', reason='interrupted')
                     settled.append(_receipt(record))
             if settled:
                 self.service._publish_changes(sessions={session_id})
 
         for device_id, rid, comp_id in to_notify:
-            try:
-                await self.service.computers.call(
-                    device_id,
-                    'browser.handoff.cancel',
-                    {'request_id': rid, 'handoff_id': comp_id, 'preserve_existing_tabs': True},
-                )
-            except Exception:
-                pass
+            await self._notify_component_end(device_id, 'browser.handoff.cancel', rid, comp_id)
         return settled
 
     def end_for_session(self, session_id: str) -> int:
-        """Terminate any pending/active handoffs belonging to a deleted chat (under service.lock)."""
+        """Terminate any pending/starting/active handoffs belonging to a deleted chat (under service.lock)."""
         ended = 0
+        to_notify: list[tuple[str, str, str]] = []
         for record in list(self._records.values()):
             if record.get('sessionId') != session_id:
                 continue
-            if record['state'] in {'pending', 'active'}:
-                self._settle_locked(record, new_state='cancelled', reason='session_deleted')
+            if record['state'] in IN_FLIGHT_STATES:
+                live = self._live.get(record['requestId'])
+                if record['state'] == 'starting':
+                    if live is not None:
+                        live.cancel_requested_while_starting = True
+                    self._settle_locked(record, new_state='unknown', reason='session_deleted')
+                else:
+                    if live is not None and live.mode == 'component' and live.device_id and record['state'] == 'active':
+                        to_notify.append((live.device_id, live.request_id, live.component_handoff_id or live.request_id))
+                    self._settle_locked(record, new_state='cancelled', reason='session_deleted')
                 ended += 1
+        for device_id, rid, comp_id in to_notify:
+            try:
+                asyncio.get_running_loop().create_task(
+                    self._notify_component_end(device_id, 'browser.handoff.cancel', rid, comp_id)
+                )
+            except RuntimeError:
+                pass
         return ended
 
     async def dispatch(
@@ -646,76 +779,106 @@ class BrowserHandoffManager:
             return await self._status(args, origin, caller_session_id)
         raise AppError(f'Unknown browser handoff action {action!r}.', 400)
 
-    def _resolve_target_computer(
+    def _select_candidate_device(
         self,
         sid: str,
         explicit_device_id: str | None,
         mode: str,
         expected_return_origin: str | None,
-    ) -> tuple[str, str | None, str, dict[str, Any] | None, bool, str | None]:
-        """Resolve mode & target computer.
+        origin: str,
+    ) -> tuple[str, str | None, str, str | None]:
+        """Resolve candidate mode & deviceId using canonical computer_resolution.
 
-        Returns ``(resolved_mode, device_id, device_label, readiness, allow_loopback, unavailable_reason)``.
+        Returns ``(resolved_mode, device_id, device_label, unavailable_reason)``.
+        Enforces contracts/computers.v1.md:163-167 link-card eligibility strictly:
+        - Explicit ``deviceId``, saved conversation selection, or invalidated client default never silently falls back to link mode.
+        - Link mode is eligible when no linked/selected computer is available for the originating browser and no return observation is needed.
         """
-        if mode == 'link':
-            return 'link', None, 'Your browser', None, False, None
-
         computers = self.service.computers
         rows = computers.rows()
-        chosen_id: str | None = None
-        if explicit_device_id:
-            if not any(r.get('id') == explicit_device_id for r in rows):
-                return 'component', explicit_device_id, explicit_device_id, None, False, 'Selected computer is not available.'
-            chosen_id = explicit_device_id
-        else:
-            from .computer_resolution import resolve_computer
-            try:
-                chosen_id, _ = resolve_computer(computers, sid, explicit_device_id=None, rows=rows)
-            except AppError:
-                chosen_id = None
+        from .computer_resolution import explicit_saved_selection, origin_context, resolve_client_default, resolve_computer
 
-        if not chosen_id:
-            if mode == 'auto' and not explicit_device_id and not expected_return_origin:
-                return 'link', None, 'Your browser', None, False, None
-            return 'component', None, 'Unavailable computer', None, False, 'No ready interactive computer is available.'
+        saved_sel = explicit_saved_selection(computers, sid, rows)
+        ctx = origin_context(computers.service, sid, origin)
+        client_default_id, invalidated_default = (
+            resolve_client_default(computers, ctx['clientId'], rows) if ctx.get('clientId') else (None, False)
+        )
+
+        if mode == 'link':
+            # Link card is for browsers without a linked/selected computer needing subsequent control.
+            if saved_sel or client_default_id:
+                raise AppError(
+                    'A computer is already selected or associated with this browser; use component or auto mode for computer-backed handoffs.',
+                    409,
+                    code='link_mode_ineligible',
+                )
+            return 'link', None, 'Your browser', None
+
+        if explicit_device_id:
+            row = next((r for r in rows if r.get('id') == explicit_device_id), None)
+            if row is None:
+                return 'component', None, 'Unavailable computer', 'Selected computer is not available.'
+            return 'component', explicit_device_id, str(row.get('name') or row.get('label') or 'Computer'), None
+
+        # Canonical default computer resolution (preserves originating-client locality & defaults!)
+        try:
+            chosen_id, _ = resolve_computer(computers, sid, {}, origin=origin)
+        except AppError as exc:
+            # Never silently fall back to link mode if a saved selection or browser default was invalidated/disconnected!
+            if saved_sel or invalidated_default or mode == 'component' or expected_return_origin is not None:
+                return 'component', None, 'Unavailable computer', str(exc) or 'No ready interactive computer is available.'
+            # Genuine no-computer case in auto mode -> eligible for Reach-free link-card baseline!
+            has_any_ready = any(
+                isinstance(computers.readiness.get(r.get('id')), dict) and computers.readiness[r['id']].get('ready') is True
+                for r in rows
+            )
+            if not rows or not has_any_ready or ctx.get('kind') in {'remote', 'unknown', 'detached', 'unassociated'}:
+                return 'link', None, 'Your browser', None
+            return 'component', None, 'Unavailable computer', str(exc) or 'Select a computer before requesting browser handoff.'
 
         row = next((r for r in rows if r.get('id') == chosen_id), None)
         if row is None:
-            return 'component', chosen_id, chosen_id, None, False, 'Selected computer is not available.'
+            return 'component', None, 'Unavailable computer', 'Selected computer is not available.'
+        return 'component', chosen_id, str(row.get('name') or row.get('label') or 'Computer'), None
 
-        device_label = str(row.get('name') or row.get('label') or chosen_id)
-        readiness = computers.readiness.get(chosen_id)
+    def _evaluate_component_readiness(
+        self,
+        device_id: str,
+        readiness: dict[str, Any] | None,
+    ) -> tuple[str | None, bool, str | None]:
+        """Evaluate headless/capability/loopback rules for a resolved computer.
+
+        Returns ``(component_method, allow_loopback, unavailable_reason)``.
+        """
+        computers = self.service.computers
+        row = next((r for r in computers.rows() if r.get('id') == device_id), None)
+        if row is None:
+            return None, False, 'Selected computer is not available.'
         is_headless = bool(
             row.get('managedBrowserOnly')
             or row.get('headless')
             or (isinstance(readiness, dict) and readiness.get('headless') is True)
             or (isinstance(readiness, dict) and isinstance(readiness.get('device'), dict) and readiness['device'].get('headless') is True)
         )
+        if is_headless:
+            return None, False, 'Headless browser targets do not support interactive browser handoff.'
+        if not isinstance(readiness, dict) or readiness.get('ready') is not True:
+            return None, False, 'Selected computer is not ready for interactive browser handoff.'
+        method = _component_handoff_method(readiness)
+        if not method:
+            return None, False, 'The selected computer does not advertise interactive browser handoff.'
         is_guest_private = bool(
             row.get('sandboxGuest')
             or row.get('privateComputer')
-            or computers.guest_bridge(chosen_id) is not None
+            or computers.guest_bridge(device_id) is not None
         )
         is_remote = not bool(row.get('reachLocal')) and not is_guest_private
-
-        if is_headless:
-            return 'component', chosen_id, device_label, readiness, False, 'Headless browser targets do not support interactive browser handoff.'
-
-        if not isinstance(readiness, dict) or readiness.get('ready') is not True:
-            return 'component', chosen_id, device_label, readiness, False, 'Selected computer is not ready for interactive browser handoff.'
-
-        method = _component_handoff_method(readiness)
-        if not method:
-            return 'component', chosen_id, device_label, readiness, False, 'The selected computer does not advertise interactive browser handoff.'
-
-        # Loopback destinations are permitted ONLY on a non-remote, non-guest local computer
-        # whose readiness explicitly establishes shared local network context.
         caps = readiness.get('capabilities') if isinstance(readiness.get('capabilities'), dict) else {}
         ih = caps.get('interactiveHandoff') if isinstance(caps.get('interactiveHandoff'), dict) else (
             caps.get('interactive_handoff') if isinstance(caps.get('interactive_handoff'), dict) else {}
         )
         shared_local = bool(not is_remote and not is_guest_private and (ih.get('localContext') is True or ih.get('local_context') is True))
-        return 'component', chosen_id, device_label, readiness, shared_local, None
+        return method, shared_local, None
 
     async def _request(self, args: dict[str, Any], origin: str, caller_session_id: str | None) -> dict[str, Any]:
         purpose = str(args['purpose']).strip()
@@ -743,32 +906,47 @@ class BrowserHandoffManager:
         if requested_mode == 'link' and explicit_device_id is not None:
             raise AppError('Reach-free link handoff does not target a linked computer; omit deviceId or use component mode.', 400)
 
-        # Preliminary URL validation (always rejects userinfo, OAuth params, invalid schemes before probing computers).
-        # Loopback allowance is verified once target locality is known.
+        # Preliminary URL validation (always rejects userinfo, non-canonical IPv4, OAuth params before touching computers).
         prelim_origin, _, prelim_loopback = validate_handoff_url(args['url'], allow_loopback=True)
+        req_target = args.get('target') if isinstance(args.get('target'), dict) else None
 
+        # Step 1: Resolve candidate device under lock.
+        probe_device_id: str | None = None
         async with self.service.lock:
             sid = self._resolve_session_id(args, origin, caller_session_id)
-            # Expire any stale handoffs in this session first.
+            resolved_mode, device_id, device_label, unavail_reason = self._select_candidate_device(
+                sid, explicit_device_id, requested_mode, expected_return_origin, origin,
+            )
+            if resolved_mode == 'component' and device_id and unavail_reason is None:
+                if self.service.computers.readiness.get(device_id) is None:
+                    probe_device_id = device_id
+
+        # Step 2: If readiness cache is cold (e.g., after restart), probe passively outside service.lock!
+        if probe_device_id is not None:
+            try:
+                await self.service.computers.probe_readiness(probe_device_id, passive=True)
+            except Exception:
+                pass
+
+        # Step 3: Finalize validation, fences, durable receipt, and card under service.lock.
+        async with self.service.lock:
+            sid = self._resolve_session_id(args, origin, caller_session_id)
             for existing_rec in list(self._records.values()):
                 if existing_rec.get('sessionId') == sid and self._expire_if_needed_locked(existing_rec):
                     self.service._publish_changes(sessions={sid})
 
-            resolved_mode, device_id, device_label, readiness, allow_loopback, unavail_reason = self._resolve_target_computer(
-                sid, explicit_device_id, requested_mode, expected_return_origin,
+            resolved_mode, device_id, device_label, unavail_reason = self._select_candidate_device(
+                sid, explicit_device_id, requested_mode, expected_return_origin, origin,
             )
+            comp_method: str | None = None
+            allow_loopback = False
+            if resolved_mode == 'component' and device_id and unavail_reason is None:
+                readiness = self.service.computers.readiness.get(device_id)
+                comp_method, allow_loopback, unavail_reason = self._evaluate_component_readiness(device_id, readiness)
 
-            # Enforce loopback policy against the resolved target!
             if prelim_loopback and not allow_loopback:
-                if unavail_reason is None:
-                    raise AppError(
-                        'Loopback browser handoff destinations are rejected for link mode, remote computers, and isolated guest private computers.',
-                        403,
-                        code='loopback_handoff_rejected',
-                    )
-                # Still reject loopback even if target is unavailable (never bypass loopback policy).
                 raise AppError(
-                    'Loopback browser handoff destinations are rejected for this target.',
+                    'Loopback browser handoff destinations are rejected for link mode, remote computers, and isolated guest private computers.',
                     403,
                     code='loopback_handoff_rejected',
                 )
@@ -776,7 +954,7 @@ class BrowserHandoffManager:
             dest_origin, validated_url, _ = validate_handoff_url(args['url'], allow_loopback=allow_loopback)
             assert dest_origin == prelim_origin
 
-            ihash = _intent_hash(sid, dest_origin, resolved_mode, device_id, purpose, expected_return_origin)
+            ihash = _intent_hash(sid, validated_url, resolved_mode, device_id, purpose, expected_return_origin, req_target)
             existing = self._records.get(request_id)
             if existing is not None:
                 if existing.get('intentHash') != ihash or existing.get('sessionId') != sid:
@@ -786,11 +964,10 @@ class BrowserHandoffManager:
                         code='browser_handoff_request_conflict',
                     )
                 out: dict[str, Any] = {'accepted': True, 'duplicate': True, 'result': _receipt(existing)}
-                if existing['state'] in {'pending', 'active'}:
+                if existing['state'] in IN_FLIGHT_STATES:
                     out['approvalId'] = f'{APPROVAL_PREFIX}{request_id}'
                 return out
 
-            # Truthful unavailable result for headless or unadvertised components (never opens a browser or widens access).
             now = self._now()
             if unavail_reason is not None:
                 record = {
@@ -814,7 +991,6 @@ class BrowserHandoffManager:
                     'result': {**_receipt(record), 'reason': unavail_reason},
                 }
 
-            # Enforce at most one active handoff per conversation (contracts/computers.v1.md).
             current_active = self.active_for_session(sid)
             if current_active is not None:
                 raise AppError(
@@ -842,7 +1018,6 @@ class BrowserHandoffManager:
             record['requestHash'] = req_hash
             self._store_record(record)
 
-            comp_method = _component_handoff_method(readiness) if resolved_mode == 'component' else None
             self._live[request_id] = LiveBrowserHandoff(
                 request_id=request_id,
                 session_id=sid,
@@ -854,7 +1029,7 @@ class BrowserHandoffManager:
                 device_label=device_label,
                 expected_return_origin=expected_return_origin,
                 expires_at=expires_at,
-                target=args.get('target') if isinstance(args.get('target'), dict) else None,
+                target=req_target,
                 component_method=comp_method,
             )
 
@@ -927,17 +1102,22 @@ class BrowserHandoffManager:
                 return {'accepted': True, 'result': _receipt(record), 'state': self.service.browser_state()}
 
             if live.mode == 'link':
+                open_url = live.open_url
+                live.open_url = ''
                 record['state'] = 'active'
                 self._store_record(record)
                 self._update_session_card(record, status='active')
                 self.service._publish_changes(sessions={sid})
                 return {
                     'accepted': True,
-                    'result': {**_receipt(record), 'openUrl': live.open_url},
+                    'result': {**_receipt(record), 'openUrl': open_url},
                     'state': self.service.browser_state(),
                 }
 
-            # Component mode: dispatch to Reach outside service.lock!
+            # Component mode: commit durable 'starting' state BEFORE releasing service.lock!
+            # Prevents concurrent duplicate dispatch and ensures host restart reconciles -> 'unknown'.
+            record['state'] = 'starting'
+            self._store_record(record)
             comp_device = live.device_id
             comp_method = live.component_method or 'browser.handoff.start'
             comp_params = {
@@ -947,49 +1127,80 @@ class BrowserHandoffManager:
                 **({'expected_return_origin': live.expected_return_origin} if live.expected_return_origin else {}),
                 **({'target': live.target} if live.target else {}),
             }
+            live.open_url = ''  # clear open_url immediately on dispatch (never replayed)
 
-        # Execute component open outside lock.
+        # Execute bounded component open outside lock.
         comp_error: Exception | None = None
+        comp_timed_out = False
         comp_payload: dict[str, Any] = {}
         try:
             from .computers import payload as extract_payload
-            raw = await self.service.computers.call(comp_device, comp_method, comp_params)
+            raw = await asyncio.wait_for(
+                self.service.computers.call(comp_device, comp_method, comp_params),
+                timeout=COMPONENT_CALL_TIMEOUT_SECONDS,
+            )
             extracted = extract_payload(raw)
             comp_payload = extracted if isinstance(extracted, dict) else {}
+        except (TimeoutError, asyncio.TimeoutError) as exc:
+            comp_error = exc
+            comp_timed_out = True
         except Exception as exc:
             comp_error = exc
 
+        late_cancel_hid: str | None = None
         async with self.service.lock:
             record = self._records.get(request_id)
             live = self._live.get(request_id)
-            if record is None or record['state'] != 'pending':
-                raise AppError('Browser handoff state changed while starting.', 409)
-            if comp_error is not None:
-                is_unavail = isinstance(comp_error, AppError) and comp_error.code in {'computer_unavailable', 'handoff_unavailable', 'disallowed_destination'}
-                final_state = 'unavailable' if is_unavail else 'unknown'
-                self._settle_locked(record, new_state=final_state, reason=str(comp_error)[:200])
-                self.service._publish_changes(sessions={sid})
-                return {'accepted': True, 'result': _receipt(record), 'state': self.service.browser_state()}
+            returned_hid = (
+                comp_payload.get('handoff_id') or comp_payload.get('handoffId')
+                if isinstance(comp_payload, dict) else None
+            )
+            cancel_hid = returned_hid.strip() if isinstance(returned_hid, str) and returned_hid.strip() else request_id
 
-            if comp_payload.get('state') == 'unavailable' or comp_payload.get('status') == 'unavailable':
+            # If cancelled, interrupted, expired, or deleted while starting, settle as unknown and cancel on component!
+            if record is None or record['state'] != 'starting' or (live is not None and live.cancel_requested_while_starting):
+                if comp_error is None and comp_device:
+                    late_cancel_hid = cancel_hid
+                if record is not None and record['state'] not in TERMINAL_STATES:
+                    self._settle_locked(record, new_state='unknown', reason='cancelled_while_starting')
+                    self.service._publish_changes(sessions={sid})
+                out_rec = _receipt(record) if record is not None else {'requestId': request_id, 'state': 'unknown'}
+                result_out = {'accepted': True, 'result': out_rec, 'state': self.service.browser_state()}
+            elif comp_error is not None:
+                is_unavail = (
+                    not comp_timed_out
+                    and isinstance(comp_error, AppError)
+                    and comp_error.code in {'computer_unavailable', 'handoff_unavailable', 'disallowed_destination'}
+                )
+                final_state = 'unavailable' if is_unavail else 'unknown'
+                reason_code = (
+                    'component_timeout' if comp_timed_out
+                    else ('component_unavailable' if is_unavail else 'component_dispatch_failed')
+                )
+                self._settle_locked(record, new_state=final_state, reason=reason_code)
+                self.service._publish_changes(sessions={sid})
+                if comp_timed_out and comp_device:
+                    late_cancel_hid = request_id
+                result_out = {'accepted': True, 'result': _receipt(record), 'state': self.service.browser_state()}
+            elif comp_payload.get('state') == 'unavailable' or comp_payload.get('status') == 'unavailable':
                 self._settle_locked(record, new_state='unavailable', reason='component_unavailable')
                 self.service._publish_changes(sessions={sid})
-                return {'accepted': True, 'result': _receipt(record), 'state': self.service.browser_state()}
+                result_out = {'accepted': True, 'result': _receipt(record), 'state': self.service.browser_state()}
+            else:
+                if live is not None:
+                    live.component_handoff_id = cancel_hid
+                    htarget = comp_payload.get('target')
+                    if isinstance(htarget, dict):
+                        live.handoff_target = htarget
+                record['state'] = 'active'
+                self._store_record(record)
+                self._update_session_card(record, status='active')
+                self.service._publish_changes(sessions={sid})
+                result_out = {'accepted': True, 'result': _receipt(record), 'state': self.service.browser_state()}
 
-            if live is not None:
-                hid = comp_payload.get('handoff_id') or comp_payload.get('handoffId')
-                if isinstance(hid, str) and hid.strip():
-                    live.component_handoff_id = hid.strip()
-                htarget = comp_payload.get('target')
-                if isinstance(htarget, dict):
-                    live.handoff_target = htarget
-                # Clear open_url from memory once dispatched to component (never replayed!).
-                live.open_url = ''
-            record['state'] = 'active'
-            self._store_record(record)
-            self._update_session_card(record, status='active')
-            self.service._publish_changes(sessions={sid})
-            return {'accepted': True, 'result': _receipt(record), 'state': self.service.browser_state()}
+        if late_cancel_hid is not None and comp_device:
+            await self._notify_component_end(comp_device, 'browser.handoff.cancel', request_id, late_cancel_hid)
+        return result_out
 
     async def _complete(self, args: dict[str, Any], origin: str, command_id: str | None) -> dict[str, Any]:
         if origin != 'ui':
@@ -997,6 +1208,7 @@ class BrowserHandoffManager:
         request_id = args['requestId']
         expected_hash = args['expectedRequestHash']
 
+        comp_notify: tuple[str, str] | None = None
         async with self.service.lock:
             sid = args.get('sessionId') or self.service.state.get('selectedSessionId')
             if not sid:
@@ -1012,9 +1224,16 @@ class BrowserHandoffManager:
                 raise AppError('Browser handoff hash does not match the current card.', 409, code='stale_request_hash')
             if record['state'] != 'active':
                 raise AppError(f'Browser handoff must be active before marking Done ({record["state"]}).', 409, code='browser_handoff_not_active')
+            live = self._live.get(request_id)
+            if live is not None and live.mode == 'component' and live.device_id:
+                comp_notify = (live.device_id, live.component_handoff_id or request_id)
             self._settle_locked(record, new_state='completed', reason='owner_done')
             self.service._publish_changes(sessions={sid})
-            return {'accepted': True, 'result': _receipt(record), 'state': self.service.browser_state()}
+            out = {'accepted': True, 'result': _receipt(record), 'state': self.service.browser_state()}
+
+        if comp_notify is not None:
+            await self._notify_component_end(comp_notify[0], 'browser.handoff.complete', request_id, comp_notify[1])
+        return out
 
     async def _cancel(self, args: dict[str, Any], origin: str, command_id: str | None) -> dict[str, Any]:
         if origin != 'ui':
@@ -1036,21 +1255,20 @@ class BrowserHandoffManager:
             if record['state'] in TERMINAL_STATES:
                 return {'accepted': True, 'result': _receipt(record), 'state': self.service.browser_state()}
             live = self._live.get(request_id)
-            if live is not None and live.mode == 'component' and live.device_id and record['state'] == 'active':
-                comp_notify = (live.device_id, live.component_handoff_id or request_id)
-            self._settle_locked(record, new_state='cancelled', reason='owner_cancelled')
+            if record['state'] == 'starting':
+                if live is not None:
+                    live.cancel_requested_while_starting = True
+                # Dispatched navigation cannot be guaranteed not to have occurred -> unknown!
+                self._settle_locked(record, new_state='unknown', reason='owner_cancelled_while_starting')
+            else:
+                if live is not None and live.mode == 'component' and live.device_id and record['state'] == 'active':
+                    comp_notify = (live.device_id, live.component_handoff_id or request_id)
+                self._settle_locked(record, new_state='cancelled', reason='owner_cancelled')
             self.service._publish_changes(sessions={sid})
             out = {'accepted': True, 'result': _receipt(record), 'state': self.service.browser_state()}
 
         if comp_notify is not None:
-            try:
-                await self.service.computers.call(
-                    comp_notify[0],
-                    'browser.handoff.cancel',
-                    {'request_id': request_id, 'handoff_id': comp_notify[1], 'preserve_existing_tabs': True},
-                )
-            except Exception:
-                pass
+            await self._notify_component_end(comp_notify[0], 'browser.handoff.cancel', request_id, comp_notify[1])
         return out
 
     async def _status(self, args: dict[str, Any], origin: str, caller_session_id: str | None) -> dict[str, Any]:
@@ -1069,15 +1287,17 @@ class BrowserHandoffManager:
             else:
                 return {'accepted': True, 'result': _receipt(record)}
 
-        # Poll component's public handoff status outside lock (for request-bound auto-return or tab-close detection).
         poll_err: Exception | None = None
         poll_data: dict[str, Any] = {}
         try:
             from .computers import payload as extract_payload
-            raw = await self.service.computers.call(
-                poll_info[0],
-                'browser.handoff.status',
-                {'request_id': request_id, 'handoff_id': poll_info[1]},
+            raw = await asyncio.wait_for(
+                self.service.computers.call(
+                    poll_info[0],
+                    'browser.handoff.status',
+                    {'request_id': request_id, 'handoff_id': poll_info[1]},
+                ),
+                timeout=COMPONENT_CALL_TIMEOUT_SECONDS,
             )
             extracted = extract_payload(raw)
             poll_data = extracted if isinstance(extracted, dict) else {}
@@ -1093,10 +1313,21 @@ class BrowserHandoffManager:
                     self._settle_locked(record, new_state='unknown', reason='component_transport_lost')
                     self.service._publish_changes(sessions={record['sessionId']})
                 else:
+                    # Verify request-bound component response identity before accepting any state transition!
+                    resp_rid = poll_data.get('request_id') or poll_data.get('requestId')
+                    resp_hid = poll_data.get('handoff_id') or poll_data.get('handoffId')
+                    id_matches = (
+                        (isinstance(resp_rid, str) and resp_rid.strip() == request_id)
+                        or (isinstance(resp_hid, str) and resp_hid.strip() == poll_info[1])
+                    )
+                    if not id_matches:
+                        return {'accepted': True, 'result': _receipt(record)}
                     comp_state = str(poll_data.get('state') or poll_data.get('status') or '').strip().lower()
                     if comp_state == 'completed':
                         expected_ret = poll_info[2]
                         obs_origin = poll_data.get('return_origin') or poll_data.get('returnOrigin')
+                        # Per contracts/computers.v1.md:206-207: automatic completion requires a
+                        # component-validated, request-bound return destination; without one, require human Done.
                         if expected_ret is not None:
                             try:
                                 norm_obs = validate_origin_only(obs_origin) if isinstance(obs_origin, str) else None
@@ -1106,12 +1337,8 @@ class BrowserHandoffManager:
                                 self._settle_locked(record, new_state='completed', reason='return_origin_matched')
                                 self.service._publish_changes(sessions={record['sessionId']})
                             else:
-                                # Disallowed or unexpected return origin stops automatic continuation!
                                 self._settle_locked(record, new_state='unknown', reason='unexpected_return_origin')
                                 self.service._publish_changes(sessions={record['sessionId']})
-                        else:
-                            self._settle_locked(record, new_state='completed', reason='component_completed')
-                            self.service._publish_changes(sessions={record['sessionId']})
                     elif comp_state in {'cancelled', 'closed', 'tab_closed'}:
                         self._settle_locked(record, new_state='cancelled', reason='handoff_tab_closed')
                         self.service._publish_changes(sessions={record['sessionId']})
