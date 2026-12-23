@@ -919,8 +919,10 @@ async def _run(service, home, wait, process, *, request=None, setup=None, setup_
             await _settled(_copy, selected["source"]["path"], wheel)
         if not selected.get("packaged"):
             await _refresh_wheel(service, home, selected, previous, root, receipts, process, stopped, state, wheel)
+        before_start = None
         if setup is None:
             state["step"] = "starting Amplifier"
+            before_start = _desktop_filetime()
             await asyncio.to_thread(service.start)
             if stop_started is not None:
                 stop_to_start = round(time.monotonic() - stop_started, 3)
@@ -976,10 +978,11 @@ async def _run(service, home, wait, process, *, request=None, setup=None, setup_
                 "started": False, "running": False, "ready": False, "stopPreserved": True,
                 "message": "Amplifier was updated and remains stopped. Your chats and settings were kept. "
                            "Open Amplifier from the Start menu when you are ready."}
-    await asyncio.to_thread(_notify_desktop_ready, root)
+    recycle = await asyncio.to_thread(_notify_desktop_ready, root, created_before=before_start)
     return {"ok": True, "changed": True, "action": "refresh", "launcher": fresh, "app": fresh,
             "previousLauncher": str(previous), "state": "refreshed", "running": True, "ready": True,
             **timing,
+            **({"desktopRecycle": recycle} if recycle is not None else {}),
             "message": "The launcher was updated and Amplifier is ready."}
 
 
@@ -1345,11 +1348,13 @@ async def _undo(service, home, journal, wait, *, earlier=False):
         _retire(home)
     # The previous state is confirmed on disk. Now the app's own running state.
     restarted = False
+    before_start = None
     running, ready = await _observe(service, wait if was_running else min(wait, 10))
     if was_running and running is not None and not (running and ready):
         # A stop that was asked for and not confirmed can still take effect.
         try:
             if not await asyncio.to_thread(service.running):
+                before_start = _desktop_filetime()
                 await asyncio.to_thread(service.start)
                 restarted = True
                 running, ready = await _observe(service, wait)
@@ -1385,7 +1390,7 @@ async def _undo(service, home, journal, wait, *, earlier=False):
         elif running and not ready:
             text += " Wait a minute, then open Amplifier."
     if not journal.get("setup") and restarted and running and ready:
-        await asyncio.to_thread(_notify_desktop_ready_for_home, home, service.launcher)
+        await asyncio.to_thread(_notify_desktop_ready_for_home, home, service.launcher, created_before=before_start)
     return {"rolledBack": changed, "state": "rolled-back" if changed else "unchanged", "changed": False,
             "settled": settled, "running": running, "ready": ready,
             "message": ("The previous launcher is back. " if changed else
@@ -1393,27 +1398,40 @@ async def _undo(service, home, journal, wait, *, earlier=False):
                        + (f" You can delete this unused folder: {leftover}" if leftover else "")}
 
 
-def _notify_desktop_ready(root):
+def _desktop_filetime():
+    try:
+        from . import windows_consumer_desktop as desktop
+        return desktop.current_filetime()
+    except Exception:
+        return None
+
+
+def _notify_desktop_ready(root, *, created_before=None):
     """Best-effort post-readiness background activation for the installed desktop tray.
 
     Must never raise ordinary exceptions or affect a committed refresh/rollback.
     """
     if root is None:
-        return False
+        return None
+    stats = {}
     try:
         from . import windows_consumer_desktop as desktop
-        return bool(desktop.launch(root, background=True))
+        launched = bool(desktop.launch(
+            root, background=True, recycle_headless=True,
+            created_before=created_before, stats=stats,
+        ))
+        return {"launched": launched, **stats}
     except Exception:
-        return False
+        return None
 
 
-def _notify_desktop_ready_for_home(home, launcher):
+def _notify_desktop_ready_for_home(home, launcher, *, created_before=None):
     """Resolve the consumer root best-effort and notify the desktop tray if applicable."""
     try:
         root = _consumer(home, Path(launcher))
     except Exception:
-        return False
-    return _notify_desktop_ready(root)
+        return None
+    return _notify_desktop_ready(root, created_before=created_before)
 
 
 def _retire_task(home):
@@ -1526,8 +1544,10 @@ async def _settle_automatic(service, home, request, record, wait):
     result = ("refreshed" if confirmed or bootstrap_identity(service.launcher) != request["launcher"] else
               "rolled-back" if record["state"] in {"stopped", "waiting"} else "withdrawn")
     ready = False
+    before_start = None
     if record.get("stoppedApp") and not service.running():
         try:
+            before_start = _desktop_filetime()
             await asyncio.to_thread(service.start)
             ready = bool(await service.ready(wait))
         except Exception as error:
@@ -1536,7 +1556,14 @@ async def _settle_automatic(service, home, request, record, wait):
             return _automatic_record(home, request, state="waiting")
     settled = _automatic_record(home, request, state="settled", result=result, prepared=False)
     if ready:
-        await asyncio.to_thread(_notify_desktop_ready_for_home, home, service.launcher)
+        recycle = await asyncio.to_thread(
+            _notify_desktop_ready_for_home, home, service.launcher, created_before=before_start,
+        )
+        if recycle is not None:
+            try:
+                settled = _automatic_record(home, request, desktopRecycle=recycle)
+            except Exception:
+                pass
     return settled
 
 
@@ -1621,7 +1648,7 @@ async def _first_automatic(service, home, request, wait, process, hold_wait, pol
             )
             _clear_prepare(home, expected_staging=prepared["staging"])
     if result["state"] == "refreshed":
-        timing = {k: result[k] for k in ("stopToStartSeconds", "stopToReadySeconds") if k in result}
+        timing = {k: result[k] for k in ("stopToStartSeconds", "stopToReadySeconds", "desktopRecycle") if k in result}
         return _automatic_record(home, request, state="settled", result="refreshed",
                                  previous=result["previousLauncher"], prepared=False, **timing)
     details = {key: result.get(key) for key in ("step", "errorType")}

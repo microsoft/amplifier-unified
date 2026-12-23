@@ -368,13 +368,109 @@ def _ancestry_guard(*, kernel):
     return _walk_ancestry(own_pid, parents, kernel=kernel)
 
 
-def _walk_ancestry(own_pid, parents, *, kernel):
+def current_filetime():
+    """Return current Windows UTC time as a 64-bit FILETIME int (100ns ticks), or None."""
+    if sys.platform != 'win32':
+        return None
+    try:
+        from ctypes import wintypes as W
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.GetSystemTimeAsFileTime.argtypes = [ctypes.POINTER(W.FILETIME)]
+        kernel.GetSystemTimeAsFileTime.restype = None
+        ft = W.FILETIME()
+        kernel.GetSystemTimeAsFileTime(ctypes.byref(ft))
+        value = (ft.dwHighDateTime << 32) | ft.dwLowDateTime
+        return value if value > 0 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _system_process_times(*, own_pid, own_created):
+    """Read {pid: create_time} from NtQuerySystemInformation without OpenProcess.
+
+    Self-checks that the table's CreateTime for own_pid matches GetProcessTimes
+    (own_created); returns {} if unavailable or if the self-check disagrees.
+    """
+    if sys.platform != 'win32' or own_created is None:
+        return {}
+    try:
+        from ctypes import wintypes as W
+
+        class UNICODE_STRING(ctypes.Structure):
+            _fields_ = [('Length', W.USHORT), ('MaximumLength', W.USHORT), ('Buffer', W.LPWSTR)]
+
+        class SYSTEM_PROCESS_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ('NextEntryOffset', W.ULONG),
+                ('NumberOfThreads', W.ULONG),
+                ('WorkingSetPrivateSize', ctypes.c_int64),
+                ('HardFaultCount', W.ULONG),
+                ('NumberOfThreadsHighWatermark', W.ULONG),
+                ('CycleTime', ctypes.c_uint64),
+                ('CreateTime', ctypes.c_int64),
+                ('UserTime', ctypes.c_int64),
+                ('KernelTime', ctypes.c_int64),
+                ('ImageName', UNICODE_STRING),
+                ('BasePriority', W.LONG),
+                ('UniqueProcessId', W.HANDLE),
+                ('InheritedFromUniqueProcessId', W.HANDLE),
+            ]
+
+        ntdll = ctypes.WinDLL('ntdll')
+        ntdll.NtQuerySystemInformation.argtypes = [
+            W.ULONG, ctypes.c_void_p, W.ULONG, ctypes.POINTER(W.ULONG),
+        ]
+        ntdll.NtQuerySystemInformation.restype = W.LONG
+
+        size = 256 * 1024
+        max_size = 32 * 1024 * 1024
+        buf = None
+        for _ in range(6):
+            buf = ctypes.create_string_buffer(size)
+            needed = W.ULONG(0)
+            status = ntdll.NtQuerySystemInformation(5, buf, size, ctypes.byref(needed)) & 0xFFFFFFFF
+            if status == 0:
+                break
+            if status == 0xC0000004:  # STATUS_INFO_LENGTH_MISMATCH
+                next_size = max(size * 2, needed.value + 65536)
+                if next_size > max_size:
+                    return {}
+                size = next_size
+                continue
+            return {}
+        else:
+            return {}
+
+        entry_size = ctypes.sizeof(SYSTEM_PROCESS_INFORMATION)
+        base = ctypes.addressof(buf)
+        offset = 0
+        times = {}
+        while offset + entry_size <= size:
+            info = SYSTEM_PROCESS_INFORMATION.from_address(base + offset)
+            pid = int(info.UniqueProcessId or 0)
+            if pid > 0 and info.CreateTime > 0:
+                times[pid] = int(info.CreateTime)
+            if not info.NextEntryOffset:
+                break
+            if info.NextEntryOffset < entry_size or offset + info.NextEntryOffset > size:
+                return {}
+            offset += info.NextEntryOffset
+        if times.get(own_pid) != own_created:
+            return {}
+        return times
+    except (OSError, ValueError):
+        return {}
+
+
+def _walk_ancestry(own_pid, parents, *, kernel, system_times=None):
     """Walk pid->parent verifying birth order; return (ancestors, broken_at_created) or None."""
     if own_pid not in parents:
         return None
-    current_created = _pid_created(own_pid, kernel=kernel)
-    if current_created is None:
+    own_created = _pid_created(own_pid, kernel=kernel)
+    if own_created is None:
         return None
+    current_created = own_created
+    fallback_times = None
     ancestors = {own_pid}
     current = own_pid
     broken_at = None
@@ -386,6 +482,13 @@ def _walk_ancestry(own_pid, parents, *, kernel):
             broken_at = current_created
             break
         parent_created = _pid_created(parent, kernel=kernel)
+        if parent_created is None:
+            if fallback_times is None:
+                fallback_times = (
+                    system_times if system_times is not None
+                    else _system_process_times(own_pid=own_pid, own_created=own_created)
+                )
+            parent_created = fallback_times.get(parent)
         if parent_created is None or parent_created > current_created:
             broken_at = current_created
             break
@@ -519,6 +622,8 @@ def _kernel32():
     kernel.GetProcessTimes.restype = W.BOOL
     kernel.QueryFullProcessImageNameW.argtypes = [W.HANDLE, W.DWORD, W.LPWSTR, ctypes.POINTER(W.DWORD)]
     kernel.QueryFullProcessImageNameW.restype = W.BOOL
+    kernel.ProcessIdToSessionId.argtypes = [W.DWORD, ctypes.POINTER(W.DWORD)]
+    kernel.ProcessIdToSessionId.restype = W.BOOL
     kernel.TerminateProcess.argtypes = [W.HANDLE, W.UINT]
     kernel.TerminateProcess.restype = W.BOOL
     kernel.WaitForSingleObject.argtypes = [W.HANDLE, W.DWORD]
@@ -528,29 +633,175 @@ def _kernel32():
     return kernel
 
 
-def close_running(root, *, timeout=10.0):
-    """Close only this installation's own verified non-ancestor desktop processes via pinned handles."""
+def _pid_session_id(pid, *, kernel):
+    """Return the Windows session ID for pid, or None on error."""
     if sys.platform != 'win32':
+        return None
+    try:
+        from ctypes import wintypes as W
+        session_id = W.DWORD(0)
+        if not kernel.ProcessIdToSessionId(pid, ctypes.byref(session_id)):
+            return None
+        return int(session_id.value)
+    except (OSError, ValueError):
+        return None
+
+
+def _interactive_session_id(*, kernel=None):
+    """Return this process's interactive Windows session ID, or None (fail closed)."""
+    if sys.platform != 'win32':
+        return None
+    try:
+        from ctypes import wintypes as W
+        kernel = kernel if kernel is not None else _kernel32()
+        own_session = _pid_session_id(os.getpid(), kernel=kernel)
+        if own_session is None or own_session == 0:
+            return None
+        user32 = ctypes.WinDLL('user32', use_last_error=True)
+        user32.GetProcessWindowStation.argtypes = []
+        user32.GetProcessWindowStation.restype = W.HANDLE
+        user32.GetUserObjectInformationW.argtypes = [
+            W.HANDLE, ctypes.c_int, ctypes.c_void_p, W.DWORD, ctypes.POINTER(W.DWORD),
+        ]
+        user32.GetUserObjectInformationW.restype = W.BOOL
+
+        class USEROBJECTFLAGS(ctypes.Structure):
+            _fields_ = [('fInherit', W.BOOL), ('fReserved', W.BOOL), ('dwFlags', W.DWORD)]
+
+        winsta = user32.GetProcessWindowStation()
+        if not winsta:
+            return None
+        flags = USEROBJECTFLAGS()
+        needed = W.DWORD(0)
+        # UOI_FLAGS = 1, WSF_VISIBLE = 0x0001
+        if not user32.GetUserObjectInformationW(winsta, 1, ctypes.byref(flags), ctypes.sizeof(flags), ctypes.byref(needed)):
+            return None
+        if not (flags.dwFlags & 0x0001):
+            return None
+        return own_session
+    except (OSError, ValueError):
+        return None
+
+
+def _pids_with_visible_windows():
+    """Return PIDs owning any visible top-level window on the caller's desktop, or None on error."""
+    if sys.platform != 'win32':
+        return set()
+    try:
+        from ctypes import wintypes as W
+        user32 = ctypes.WinDLL('user32', use_last_error=True)
+        WNDENUMPROC = ctypes.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
+        user32.EnumWindows.argtypes = [WNDENUMPROC, W.LPARAM]
+        user32.EnumWindows.restype = W.BOOL
+        user32.IsWindowVisible.argtypes = [W.HWND]
+        user32.IsWindowVisible.restype = W.BOOL
+        user32.GetWindowThreadProcessId.argtypes = [W.HWND, ctypes.POINTER(W.DWORD)]
+        user32.GetWindowThreadProcessId.restype = W.DWORD
+
+        visible = set()
+        failed = False
+
+        def callback(hwnd, _lparam):
+            nonlocal failed
+            try:
+                if user32.IsWindowVisible(hwnd):
+                    pid = W.DWORD(0)
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                    if not pid.value:
+                        failed = True
+                        return False
+                    visible.add(int(pid.value))
+                return True
+            except Exception:
+                failed = True
+                return False
+
+        proc = WNDENUMPROC(callback)
+        if not user32.EnumWindows(proc, 0) or failed:
+            return None
+        return visible
+    except Exception:
+        return None
+
+
+def _same_entrypoint(image, entrypoint):
+    try:
+        return bool(image) and os.path.samefile(image, entrypoint)
+    except OSError:
+        return False
+
+
+def close_running(root, *, timeout=10.0, only_headless=False, created_before=None,
+                  require_created_before=False, entrypoint=None, stats=None):
+    """Close only this installation's own verified non-ancestor desktop processes via pinned handles."""
+    if stats is not None:
+        stats.update({'candidates': 0, 'excluded': 0, 'closed': 0})
+    if sys.platform != 'win32':
+        return []
+    if only_headless and require_created_before and created_before is None:
         return []
     from .application_retention import process_references
     kernel = _kernel32()
     pinned = _open_verified_desktop_handles(root, kernel=kernel)
     if not pinned:
         return []
+    if stats is not None:
+        stats['candidates'] = len(pinned)
+    targets = pinned
+    if only_headless:
+        remaining = list(pinned)
+        try:
+            own_session = _interactive_session_id(kernel=kernel)
+            visible = _pids_with_visible_windows() if own_session is not None else None
+            if own_session is None or visible is None:
+                if stats is not None:
+                    stats['excluded'] = len(pinned)
+                return []
+            targets, excluded = [], []
+            for item in pinned:
+                if (
+                    _pid_session_id(item['pid'], kernel=kernel) != own_session
+                    or item['pid'] in visible
+                    or (entrypoint is not None and not _same_entrypoint(item['image'], entrypoint))
+                ):
+                    excluded.append(item)
+                    continue
+                if created_before is not None:
+                    created = _process_created(item['handle'], kernel=kernel)
+                    if created is None or created >= created_before:
+                        excluded.append(item)
+                        continue
+                targets.append(item)
+            remaining = excluded
+            if stats is not None:
+                stats['excluded'] = len(excluded)
+            if not targets:
+                return []
+        finally:
+            for item in remaining:
+                kernel.CloseHandle(item['handle'])
     closed = []
     start = time.monotonic()
     total_deadline = start + max(0.0, timeout)
     try:
-        for item in pinned:
+        for item in targets:
             if kernel.WaitForSingleObject(item['handle'], 0) == 258:
+                if only_headless:
+                    current_visible = _pids_with_visible_windows()
+                    if current_visible is None or item['pid'] in current_visible:
+                        if stats is not None:
+                            stats['excluded'] = stats.get('excluded', 0) + 1
+                        continue
                 remaining_ms = max(200, int((total_deadline - time.monotonic()) * 1000))
                 if kernel.TerminateProcess(item['handle'], 0):
                     kernel.WaitForSingleObject(item['handle'], remaining_ms)
-        closed = [item['pid'] for item in pinned if kernel.WaitForSingleObject(item['handle'], 0) == 0]
+        closed = [item['pid'] for item in targets if kernel.WaitForSingleObject(item['handle'], 0) == 0]
     finally:
-        for item in pinned:
+        for item in targets:
             kernel.CloseHandle(item['handle'])
-    if closed:
+    if stats is not None:
+        stats['closed'] = len(closed)
+    if closed and not only_headless:
         settle_deadline = max(total_deadline, time.monotonic() + min(3.0, max(0.0, timeout)))
         target = [str(Path(root) / FOLDER)]
         while process_references(target) and time.monotonic() < settle_deadline:
@@ -772,7 +1023,7 @@ def remove_previous(root, raw, selected):
             raise ValueError('The previous native app removal is unconfirmed. Keep its saved update.')
 
 
-def launch(root, *, background=False):
+def launch(root, *, background=False, recycle_headless=False, created_before=None, stats=None):
     from .windows_files import directory
     from .windows_consumer_shell import identity
     from .windows_uninstall import unfinished
@@ -790,8 +1041,25 @@ def launch(root, *, background=False):
         options = {'cwd': str(root / FOLDER), 'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0),
                    'env': {**os.environ, 'NoDefaultCurrentDirectoryInExePath': '1'}}
         if background:
+            if recycle_headless:
+                try:
+                    close_running(
+                        root, only_headless=True, created_before=created_before,
+                        require_created_before=True, entrypoint=executable, stats=stats,
+                    )
+                except Exception:
+                    pass
             subprocess.Popen([str(executable), *arguments], **options)
         else:
-            subprocess.run([str(executable), *arguments], check=True, timeout=65, **options)
+            try:
+                subprocess.run([str(executable), *arguments], check=True, timeout=65, **options)
+            except subprocess.SubprocessError:
+                try:
+                    closed = close_running(root, only_headless=True, entrypoint=executable, stats=stats)
+                except Exception:
+                    closed = []
+                if not closed:
+                    raise
+                subprocess.run([str(executable), *arguments], check=True, timeout=65, **options)
             subprocess.Popen([str(executable)], **options)
     return True

@@ -1009,3 +1009,80 @@ async def test_observe_installed_marks_not_ready_when_stopped_or_generation_chan
     monkeypatch.setattr(installation_health, 'status', healthy_status)
     changed = await native.observe_installed(t.root)
     assert not changed['ok'] and not changed['service']['ready']
+
+
+def test_payload_main_service_status_skips_full_hash_and_delegate_while_enforcing_binding(installed, monkeypatch, capsys):
+    import subprocess
+    from amplifier_web import (
+        application_generations as generations,
+        consumer_bundles,
+        consumer_runtime,
+        consumer_updates,
+        host_dependencies,
+        installation_health,
+        windows_consumer,
+    )
+    t = installed
+    for name in ('shared', 'ownership', 'capture', 'import', 'tools', 'tool-bin',
+                 'cache', 'python', 'python-bin', 'temp'):
+        (t.root / name).mkdir(exist_ok=True)
+    monkeypatch.setattr(windows_consumer, 'source_store', lambda root: root / 'store')
+    monkeypatch.setattr(native, 'installation', lambda root: (t.root, native.read(root)))
+    prepared = []
+    monkeypatch.setattr(host_dependencies, 'prepare_environment', lambda: prepared.append(True))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('service status fast path must not run full hashing, GRAPH_PROBE, or delegate()')
+
+    monkeypatch.setattr(generations, 'delegate', forbidden)
+    monkeypatch.setattr(generations, 'verify_candidate', forbidden)
+    monkeypatch.setattr(consumer_runtime, 'load_runtime', forbidden)
+    monkeypatch.setattr(consumer_updates, 'load_runtime', forbidden)
+    monkeypatch.setattr(consumer_bundles, '_verify_members', forbidden)
+    monkeypatch.setattr(subprocess, 'run', forbidden)
+
+    seen_calls = []
+
+    async def fake_status(home, wait=0, *, maintenance=False):
+        seen_calls.append((Path(home), wait, maintenance))
+        return {'ok': True, 'service': 'running', 'responding': True, 'message': 'Ready.'}
+
+    monkeypatch.setattr(installation_health, 'status', fake_status)
+
+    # Bootstrap (0.145.22-like) older than active generation (t.new): succeeds via fast path, prints JSON.
+    native.main(['--root', str(t.root), '--', '--data-dir', str(t.home), 'service', 'status', '--json', '--wait', '5'])
+    out = json.loads(capsys.readouterr().out)
+    assert out['ok'] is True and out['service'] == 'running'
+    assert seen_calls == [(t.home, 5, True)]
+    assert prepared == [True]
+
+    # Foreign --data-dir is still rejected.
+    with pytest.raises(ValueError, match='another data folder'):
+        native.main(['--root', str(t.root), '--', '--data-dir', str(t.root / 'other'), 'service', 'status', '--json'])
+
+    # Non-ok status exits with code 1.
+    async def down_status(home, wait=0, *, maintenance=False):
+        return {'ok': False, 'service': 'stopped', 'responding': False, 'message': 'Stopped.'}
+
+    monkeypatch.setattr(installation_health, 'status', down_status)
+    with pytest.raises(SystemExit) as exited:
+        native.main(['--root', str(t.root), '--', 'service', 'status', '--json'])
+    assert exited.value.code == 1
+    assert json.loads(capsys.readouterr().out)['ok'] is False
+
+    # --workspace, non-ASCII digits, or non-status commands keep full verification and delegate().
+    assert native._parse_readonly_service_status(['--workspace', str(t.root), 'service', 'status', '--json']) is None
+    assert native._parse_readonly_service_status(['service', 'status', '--unknown']) is None
+    assert native._parse_readonly_service_status(['service', 'status', '--wait', '²']) is None
+    assert native._parse_readonly_service_status(['service', 'status', '--wait=²']) is None
+    assert native._parse_readonly_service_status(['runtime', 'status', '--json']) is None
+    assert native._parse_readonly_service_status(['status', '--json']) is None
+    assert native._parse_readonly_service_status(['service', 'status', '--data-dir', str(t.home)]) is None
+
+    # Tampered active generation (missing pythonw.exe) raises before calling installation_health.status().
+    active = generations.active(t.home)
+    assert active is not None
+    (Path(active['folder']) / 'payload/python/pythonw.exe').unlink()
+    monkeypatch.setattr(installation_health, 'status', forbidden)
+    with pytest.raises((ValueError, FileNotFoundError)):
+        native.main(['--root', str(t.root), '--', 'service', 'status', '--json'])

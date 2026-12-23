@@ -1598,3 +1598,74 @@ async def test_legacy_rollback_intent_without_current_work_does_not_hold_launche
     rig.m.state['pendingRollback'] = {'historical': True}
     await two_passes(rig)
     assert rig.records['request']['status'] == 'open'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('observed_version,expect_confirmed,expect_detail_has_version', [
+    ('2.0.0', True, True),
+    ('1.0.0', False, False),
+    (None, False, False),
+])
+async def test_finish_refreshed_on_settled_bootstrap_publishes_only_observed_launcher_version(
+    rig, monkeypatch, observed_version, expect_confirmed, expect_detail_has_version,
+):
+    req = request(rig)
+    f = rig.m._launcher_follow
+    f.spec = rig.spec
+    f.facts = {}  # Packaged refresh settled at bootstrap -> generations.active() is None.
+    f.request = req
+    rig.m.state['launcherRefresh'] = {
+        'phase': 'restarting',
+        'launcher': {'version': '1.0.0'},
+        'app': {'generation': 'old-gen', 'revision': '1' * 40, 'version': '1.0.0'},
+    }
+    monkeypatch.setattr(
+        follow, '_observed_launcher',
+        lambda m, fl: {'version': observed_version} if observed_version else None,
+    )
+    assert await follow._finish(rig.m, f, 'refreshed')
+    saved = rig.m.state['launcherRefresh']
+    assert saved['phase'] == 'done'
+    assert saved['launcherObserved'] is expect_confirmed
+    if observed_version is not None:
+        assert saved['launcher'] == {'version': observed_version}
+    else:
+        assert saved['launcher'] == {'version': '1.0.0'}
+    if expect_confirmed:
+        assert saved['app']['version'] == '2.0.0'
+    else:
+        assert saved['app']['version'] == '1.0.0'
+    rig.m.state['currentStatus'] = rig.m.health('current')
+    follow.project(rig.m)
+    detail = rig.m.state['currentStatus']['detail']
+    assert ('The program that starts Amplifier now has version' in detail) is expect_detail_has_version
+    # A subsequent _consider() pass must never flip a recorded mismatch/unconfirmed state to confirmed.
+    await follow._consider(rig.m, f)
+    assert rig.m.state['launcherRefresh']['launcherObserved'] is expect_confirmed
+    rig.m.state['currentStatus'] = rig.m.health('current')
+    follow.project(rig.m)
+    assert ('The program that starts Amplifier now has version' in rig.m.state['currentStatus']['detail']) is expect_detail_has_version
+
+
+@pytest.mark.asyncio
+async def test_consider_reconciles_stale_done_launcher_version_once_preserving_phase(rig, monkeypatch):
+    f = rig.m._launcher_follow
+    f.spec = rig.spec
+    f.facts = {}
+    f.phase = None
+    rig.m.state['launcherRefresh'] = {
+        'phase': 'done',
+        'launcher': {'version': '1.0.0'},
+        'app': {'generation': 'g', 'revision': '2' * 40, 'version': '2.0.0'},
+    }
+    calls = []
+    monkeypatch.setattr(follow, '_observed_launcher', lambda m, fl: calls.append(True) or {'version': '2.0.0'})
+    await follow._consider(rig.m, f)
+    saved = rig.m.state['launcherRefresh']
+    assert saved['phase'] == 'done'
+    assert saved['launcher'] == {'version': '2.0.0'}
+    assert saved['launcherObserved'] is True
+    assert len(calls) == 1
+    # Second pass does not re-read once reconciled.
+    await follow._consider(rig.m, f)
+    assert len(calls) == 1
