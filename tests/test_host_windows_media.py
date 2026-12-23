@@ -353,3 +353,24 @@ async def test_media_unavailable_reason_derived_across_lifecycle(tmp_path):
         assert receipt["unavailableReason"] == "media-graph-invalidated"
     finally:
         await session.cleanup()
+
+
+def test_apply_pending_adapters_direct_checks_slot_identity():
+    raw_a, wrapped_a = SimpleNamespace(name="a"), SimpleNamespace(name="a-wrapped")
+    raw_b, other_b, wrapped_b = SimpleNamespace(name="b"), SimpleNamespace(name="b-other"), SimpleNamespace(name="b-wrapped")
+    raw_c, wrapped_c = SimpleNamespace(name="c"), SimpleNamespace(name="c-wrapped")
+    tools = {"a": raw_a, "b": other_b}  # c is absent (e.g. disabled after queueing)
+    pending = [
+        ("tools", "a", raw_a, wrapped_a),
+        ("tools", "b", raw_b, wrapped_b),
+        ("tools", "c", raw_c, wrapped_c),
+    ]
+    coordinator = SimpleNamespace(
+        get=lambda kind: tools if kind == "tools" else {},
+        get_capability=lambda name: pending if name == "web.media.adapters" else None,
+    )
+    media.apply_pending_adapters_direct(coordinator)
+    assert tools["a"] is wrapped_a
+    assert tools["b"] is other_b
+    assert "c" not in tools
+    assert pending == []

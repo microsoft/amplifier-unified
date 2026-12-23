@@ -37,6 +37,14 @@ def _media_graph_usable(state):
     return state.graph.participants_evidence().get("state") == "open"
 
 
+def _media_graph_busy(state):
+    """True when entry failed on a still-healthy graph (active request or transition)."""
+    receipt = state.bridge.graph_receipt
+    if receipt is not None:
+        return state.bridge.validate_receipt(receipt)
+    return state.graph.participants_evidence().get("state") == "open"
+
+
 def _preflight_toggle(configurator, coordinator, section, name, enabled, *, is_module=False):
     """Validate target before entering a media transition. Returns False for idempotent no-op."""
     if not isinstance(name, str) or not name:
@@ -91,6 +99,8 @@ def _preflight_toggle(configurator, coordinator, section, name, enabled, *, is_m
             if name not in configured:
                 raise ValueError(f"Agent {name!r} not found.")
             return True
+        if name in configured:
+            return False
         if name not in disabled:
             raise ValueError(f"Agent {name!r} not in stash. Cannot enable.")
         return True
@@ -102,6 +112,8 @@ def _preflight_toggle(configurator, coordinator, section, name, enabled, *, is_m
             if name not in enabled_items:
                 raise ValueError(f"Context {name!r} not found.")
             return True
+        if name in enabled_items:
+            return False
         if name not in disabled:
             raise ValueError(f"Context {name!r} not in stash. Cannot enable.")
         return True
@@ -1135,9 +1147,6 @@ class RuntimeControls:
             await self.configurator.apply_saved_settings(saved_configurator)
         except BaseException as exc:
             phase.__exit__(type(exc), exc, exc.__traceback__)
-            if isinstance(exc, ValueError):
-                downgrade_media(self.coordinator, "media-seal-refused")
-                return
             raise
         try:
             phase.__exit__(None, None, None)
@@ -1203,7 +1212,7 @@ class RuntimeControls:
         try:
             phase.__enter__()
         except ValueError:
-            if state.bridge.graph_receipt is not None and state.bridge.validate_receipt(state.bridge.graph_receipt):
+            if _media_graph_busy(state):
                 raise ValueError(_MEDIA_BUSY_MSG) from None
             if needs_view:
                 raise ValueError(_MEDIA_RESTART_MSG) from None
@@ -1234,7 +1243,7 @@ class RuntimeControls:
         try:
             phase.__enter__()
         except ValueError:
-            if state.bridge.graph_receipt is not None and state.bridge.validate_receipt(state.bridge.graph_receipt):
+            if _media_graph_busy(state):
                 raise ValueError(_MEDIA_BUSY_MSG) from None
             await self.coordinator.hooks.emit(event, payload)
             session_state["active_mode"] = next_mode

@@ -567,6 +567,42 @@ async def test_live_reenable_flush_failure_never_leaves_unguarded_tool(tmp_path,
         assert mounted is not None
         assert getattr(mounted, "_work_check", None) is not None or getattr(mounted, "_work_delivery_guard", None) is not None
         assert not (c.get_capability("web.media.adapters") or [])
+        # Condition 1: no mid-session downgrade; construction stays registered, tool toggles refuse, agent/mode still work.
+        assert c.get_capability("web.media.construction") is not None
+        with pytest.raises(ValueError, match="restart"):
+            await controls.perform("configuration.toggle", {"section": "tools", "name": "alpha_tool", "enabled": False})
+        await controls.perform("configuration.toggle", {"section": "agents", "name": "helper", "enabled": False})
+        assert "helper" not in c.config.get("agents", {})
+        await controls.perform("mode.set", {"name": "plan"})
+        assert c.session_state["active_mode"] == "plan"
+    finally:
+        await session.cleanup()
+
+
+async def test_partial_module_enable_failure_leaves_restored_tool_guarded(tmp_path, monkeypatch):
+    monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(tmp_path / "app"))
+    session, controls, _, _, sealed = await _configured_media_controls(
+        tmp_path,
+        session_id="partial-module-enable",
+        saved_controls={"configurator": {"disabled": {"tools": ["beta_one", "beta_two"]}}},
+    )
+    c = session.coordinator
+    try:
+        assert sealed is True
+        orig_restore = controls.configurator._state._restore_mount
+
+        async def fail_second(category, name):
+            if name == "beta_two":
+                raise RuntimeError("second tool restore failed")
+            return await orig_restore(category, name)
+
+        monkeypatch.setattr(controls.configurator._state, "_restore_mount", fail_second)
+        with pytest.raises(RuntimeError, match="second tool restore failed"):
+            await controls.perform("configuration.toggle", {"section": "tools", "name": "tool-beta", "enabled": True})
+        mounted_one = c.get("tools").get("beta_one")
+        assert mounted_one is not None
+        assert getattr(mounted_one, "_work_check", None) is not None or getattr(mounted_one, "_work_delivery_guard", None) is not None
+        assert not (c.get_capability("web.media.adapters") or [])
     finally:
         await session.cleanup()
 
@@ -592,6 +628,15 @@ async def test_provider_and_agent_toggles_preserve_media_receipt(tmp_path, monke
         await controls.perform("configuration.toggle", {"section": "agents", "name": "helper", "enabled": True})
         assert "helper" in c.config.get("agents", {})
         assert state.bridge.validate_receipt(state.bridge.graph_receipt) is True
+        # Enabling an already-enabled agent is an idempotent no-op preserving receipt identity.
+        receipt_before = state.bridge.graph_receipt
+        await controls.perform("configuration.toggle", {"section": "agents", "name": "helper", "enabled": True})
+        assert state.bridge.graph_receipt is receipt_before
+        # Genuinely unknown agent still raises without disturbing the receipt.
+        with pytest.raises(ValueError, match="not in stash"):
+            await controls.perform("configuration.toggle", {"section": "agents", "name": "unknown-agent", "enabled": True})
+        assert state.bridge.graph_receipt is receipt_before
+        assert state.bridge.validate_receipt(receipt_before) is True
     finally:
         await session.cleanup()
 
@@ -661,6 +706,16 @@ async def test_busy_and_invalid_graph_controls_behavior(tmp_path, monkeypatch):
                 await controls.perform("mode.set", {"name": "plan"})
         assert state.bridge.validate_receipt(receipt) is True
         assert c.get_capability(media.NAMESPACE).enabled is True
+        # Active configuration transition also rejects overlapping mode/agent edits as busy.
+        with media.hook_configuration(c):
+            with pytest.raises(ValueError, match="active"):
+                await controls.perform("mode.set", {"name": "plan"})
+            with pytest.raises(ValueError, match="active"):
+                await controls.perform("configuration.toggle", {"section": "agents", "name": "helper", "enabled": False})
+        assert c.session_state.get("active_mode") is None
+        assert "helper" in c.config.get("agents", {})
+        assert state.bridge.validate_receipt(state.bridge.graph_receipt) is True
+        assert c.get_capability(media.NAMESPACE).enabled is True
         # After release, toggle succeeds.
         await controls.perform("configuration.toggle", {"section": "tools", "name": "alpha_tool", "enabled": False})
         assert state.bridge.validate_receipt(state.bridge.graph_receipt) is True
@@ -721,5 +776,113 @@ async def test_restore_with_globally_disabled_tool_and_invalid_pre_seal_graph_ra
         controls = RuntimeControls(session, runtime, ExecutionEvents(session.session_id, lambda event: None))
         with pytest.raises(RuntimeError, match="global settings disabled components"):
             await controls._restore_configurator({"disabled": {"tools": ["alpha_tool"]}})
+    finally:
+        await session.cleanup()
+
+
+async def test_restore_configurator_propagates_config_error_and_preserves_saved_controls(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(tmp_path / "app"))
+    from amplifier_foundation import SessionConfigurator
+    from amplifier_web.runtime_controls import RuntimeControls
+    from fixtures.narrow_tool_image_fixture import RecordingProvider
+
+    provider = RecordingProvider()
+    session = AmplifierSession(
+        {"session": {"orchestrator": "loop-live", "context": "context-simple"},
+         "providers": [{"module": "provider-openai", "config": {"default_model": provider.default_model}}]},
+        session_id="restore-config-error",
+    )
+    session.coordinator.loader = ActualConsumerLoader(provider)
+    media.bind_media(session, SessionStore(tmp_path / "sessions"))
+    await session.initialize()
+    c = session.coordinator
+    try:
+        prepared = SimpleNamespace(mount_plan=session.config, bundle=SimpleNamespace(tools=[], providers=session.config["providers"], hooks=[], context={}, agents={}))
+        state = c.get_capability("web.media.construction")
+        configurator = SessionConfigurator(session, prepared, coordinator=state.registration)
+        c.register_capability("web.configurator", configurator)
+        c.register_capability("web.configurator.view_bound", True)
+        c.register_capability("web.prepared", prepared)
+
+        async def bad_settings(settings):
+            raise ValueError("corrupt saved configurator payload")
+
+        monkeypatch.setattr(configurator, "apply_saved_settings", bad_settings)
+        runtime = SimpleNamespace(session_id=session.session_id, generation=None, active=False)
+        controls = RuntimeControls(session, runtime, ExecutionEvents(session.session_id, lambda event: None))
+        original = json.dumps({"configurator": {"disabled": {"tools": ["alpha_tool"]}}, "mode": "plan"})
+        controls.state_path().parent.mkdir(parents=True, exist_ok=True)
+        controls.state_path().write_text(original, encoding="utf-8")
+        with pytest.raises(ValueError, match="corrupt saved configurator payload"):
+            await controls.restore()
+        # Original saved controls file remains untouched on failed restore.
+        assert controls.state_path().read_text(encoding="utf-8") == original
+    finally:
+        await session.cleanup()
+
+
+@pytest.mark.parametrize("globally_disabled", [False, True])
+async def test_restore_with_view_bound_configurator_and_absent_construction(tmp_path, monkeypatch, globally_disabled):
+    monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(tmp_path / "app"))
+    from amplifier_foundation import SessionConfigurator
+    from amplifier_web.app_guidance import install_app_access
+    from amplifier_web.runtime_controls import RuntimeControls
+    from fixtures.narrow_tool_image_fixture import RecordingProvider
+
+    provider = RecordingProvider()
+    loader = ActualConsumerLoader(provider)
+    orig_load = loader.load
+
+    async def load_alpha(module_id, config=None, **options):
+        if module_id == "tool-alpha":
+            async def mount_alpha(coordinator):
+                await coordinator.mount("tools", SimpleNamespace(name="alpha_tool"), name="alpha_tool")
+            return mount_alpha
+        return await orig_load(module_id, config, **options)
+
+    loader.load = load_alpha
+    plan = {
+        "session": {"orchestrator": "loop-live", "context": "context-simple"},
+        "providers": [{"module": "provider-openai", "config": {"default_model": provider.default_model}}],
+        "tools": [{"module": "tool-alpha"}],
+    }
+    session = AmplifierSession(plan, session_id=f"absent-construction-{globally_disabled}")
+    session.coordinator.loader = loader
+    media.bind_media(session, SessionStore(tmp_path / "sessions"))
+    await session.initialize()
+    c = session.coordinator
+    try:
+        prepared = SimpleNamespace(mount_plan=plan, bundle=SimpleNamespace(tools=plan["tools"], providers=plan["providers"], hooks=[], context={}, agents={}))
+        state = c.get_capability("web.media.construction")
+        configurator = SessionConfigurator(session, prepared, coordinator=state.registration)
+        c.register_capability("web.configurator", configurator)
+        c.register_capability("web.configurator.view_bound", True)
+        c.register_capability("web.prepared", prepared)
+        if globally_disabled:
+            with media.hook_configuration(c):
+                await configurator.apply_saved_settings({"disabled": {"tools": ["alpha_tool"]}})
+        # Clear construction while configurator is still view-bound (Condition 4).
+        media.downgrade_media(c, "media-seal-refused")
+        assert c.get_capability("web.media.construction") is None
+        runtime = SimpleNamespace(session_id=session.session_id, generation=None, active=False)
+        controls = RuntimeControls(session, runtime, ExecutionEvents(session.session_id, lambda event: None))
+        if globally_disabled:
+            with pytest.raises(RuntimeError, match="global settings disabled components"):
+                await controls._restore_configurator({"disabled": {"tools": ["alpha_tool"]}})
+        else:
+            await controls._restore_configurator({"disabled": {"tools": ["alpha_tool"]}})
+            assert c.get_capability("web.configurator.view_bound") is False
+            assert "alpha_tool" not in c.get("tools")
+            async def allow(*args, **kwargs):
+                return {"allowed": True}
+            async def bridge(op, args):
+                return {"ok": True}
+            c.register_capability("web.work_effect_check", allow)
+            await install_app_access(c, bridge, execution_role="root")
+            await controls.perform("configuration.toggle", {"section": "tools", "name": "alpha_tool", "enabled": True})
+            mounted = c.get("tools")["alpha_tool"]
+            assert getattr(mounted, "_work_check", None) is not None or getattr(mounted, "_work_delivery_guard", None) is not None
     finally:
         await session.cleanup()
