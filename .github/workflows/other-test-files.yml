@@ -79,6 +79,7 @@ on:
       - tests/test_host_windows_media.py
       - tests/test_installation_health.py
       - tests/test_perf_overhaul.py
+      - tests/test_provider_handoff.py
       - tests/test_provider_selection_lifecycle.py
       - tests/test_release_channels.py
       - tests/test_reset.py

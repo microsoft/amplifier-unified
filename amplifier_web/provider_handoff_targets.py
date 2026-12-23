@@ -4,10 +4,10 @@ Implements LH5 and LH6 of ``contracts/local-app-setup-handoff.v1.md``:
 - Pure Option A one-time static API key copy with zero runtime coupling.
 - Host-registered targets only (Vigil and Agent Instance in v1); never arbitrary paths
   and never agent-chosen secret names.
-- Strict allowlist of exportable static API key provider modules read exclusively from
-  Amplifier's trusted user-home configuration (never workspace-controlled YAML).
-- POSIX-first (0700 dirs, 0600 private files, full ancestor symlink/permission checks,
-  dir_fd + O_NOFOLLOW atomic writes); truthful unavailable on Windows.
+- Strict allowlist of real Amplifier static API-key provider modules read exclusively
+  from Amplifier's trusted user-home configuration (never workspace-controlled YAML).
+- POSIX-first (0700 dirs, 0600 private files, full ancestor symlink/ownership/permission
+  checks, dir_fd + O_NOFOLLOW writes with no-replace race guard); truthful unavailable on Windows.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from typing import Any
 from .errors import AppError
 from .host.config import _read_keys as _read_keys_file, disabled_providers
 from .session_files import amplifier_home
+from .setup import _SERVICE_NAMES
 from .shared_settings import read_yaml
 
 TARGET_KINDS = ('vigil', 'agent-instance')
@@ -38,23 +39,19 @@ TARGET_SECRET_NAMES: dict[str, str] = {
     'agent-instance': 'native-model-key',
 }
 
-# Strict v1 allowlist of exportable static API-key provider modules:
-# module -> (provider_family, default_env_var)
-ELIGIBLE_STATIC_API_KEY_MODULES: dict[str, tuple[str, str]] = {
-    'provider-openai': ('openai', 'OPENAI_API_KEY'),
-    'provider-anthropic': ('anthropic', 'ANTHROPIC_API_KEY'),
-    'provider-gemini': ('gemini', 'GEMINI_API_KEY'),
-    'provider-google': ('gemini', 'GEMINI_API_KEY'),
-    'provider-xai': ('xai', 'XAI_API_KEY'),
-    'provider-azure-openai': ('azure-openai', 'AZURE_OPENAI_API_KEY'),
-    'provider-mistral': ('mistral', 'MISTRAL_API_KEY'),
-    'provider-groq': ('groq', 'GROQ_API_KEY'),
-    'provider-deepseek': ('deepseek', 'DEEPSEEK_API_KEY'),
-    'provider-openrouter': ('openrouter', 'OPENROUTER_API_KEY'),
+# Strict v1 allowlist of real Amplifier static API-key provider modules:
+# module -> (provider_family, default_env_vars_in_priority_order)
+ELIGIBLE_STATIC_API_KEY_MODULES: dict[str, tuple[str, tuple[str, ...]]] = {
+    'provider-openai': ('openai', ('OPENAI_API_KEY',)),
+    'provider-anthropic': ('anthropic', ('ANTHROPIC_API_KEY',)),
+    'provider-gemini': ('gemini', ('GEMINI_API_KEY', 'GOOGLE_API_KEY')),
+    'provider-azure-openai': ('azure-openai', ('AZURE_OPENAI_API_KEY', 'AZURE_OPENAI_KEY')),
+    'provider-jev': ('jev', ('TYPESAFE_API_KEY',)),
 }
 
 # Always-ineligible credential classes with specific owner disclosures (LH5).
 EXPLICIT_INELIGIBLE_MODULES: dict[str, str] = {
+    'provider-openai-chatgpt': 'oauth',
     'provider-chatgpt-oauth': 'oauth',
     'provider-github-copilot': 'copilot',
 }
@@ -164,11 +161,11 @@ def _lstat_no_follow(path: Path) -> os.stat_result:
 
 
 def _verify_ancestors(target_dir: Path, *, strict_private_from: Path) -> None:
-    """Verify every ancestor from '/' through target_dir against symlinks and unsafe permissions.
+    """Verify every ancestor from '/' through target_dir against symlinks, owner, and permissions.
 
     - No component anywhere from '/' to target_dir may be a symlink.
-    - No ancestor may be group- or world-writable (regardless of owner), except standard
-      sticky shared directories (mode & S_ISVTX, such as /tmp) strictly above strict_private_from.
+    - Every ancestor above strict_private_from must be owned by root or euid, and not
+      group/world-writable unless it is a root-owned sticky directory (such as /tmp).
     - strict_private_from and everything below it must be owner-only (uid == euid, mode & 0o077 == 0).
     """
     if not target_dir.is_absolute():
@@ -177,20 +174,18 @@ def _verify_ancestors(target_dir: Path, *, strict_private_from: Path) -> None:
     strict_parts = strict_private_from.parts
     cur = Path(target_dir.anchor)
     for idx, part in enumerate(target_dir.parts):
-        if idx == 0:
-            cur = Path(part)
-        else:
-            cur = cur / part
+        cur = Path(part) if idx == 0 else cur / part
         st = _lstat_no_follow(cur)
+        label = cur.name or str(cur)
         if stat.S_ISLNK(st.st_mode):
             raise AppError(
-                'Refusing credential handoff through a symlinked directory.',
+                f'Refusing credential handoff through symlinked directory {label!r}.',
                 400,
                 code='unsafe_target_permissions',
             )
         if not stat.S_ISDIR(st.st_mode):
             raise AppError(
-                'Expected a directory in the registered target path.',
+                f'Expected a directory in the registered target path at {label!r}.',
                 400,
                 code='unsafe_target_permissions',
             )
@@ -202,21 +197,27 @@ def _verify_ancestors(target_dir: Path, *, strict_private_from: Path) -> None:
         if in_strict_subtree:
             if st.st_uid != euid:
                 raise AppError(
-                    'Refusing credential handoff into a target directory not owned by the current user.',
+                    f'Refusing credential handoff into directory {label!r} not owned by the current user.',
                     400,
                     code='unsafe_target_permissions',
                 )
             if mode & 0o077:
                 raise AppError(
-                    'Refusing credential handoff into a group- or world-accessible target directory (requires 0700).',
+                    f'Refusing credential handoff into group- or world-accessible directory {label!r} (requires 0700).',
                     400,
                     code='unsafe_target_permissions',
                 )
         else:
+            if st.st_uid not in (0, euid):
+                raise AppError(
+                    f'Refusing credential handoff under ancestor directory {label!r} owned by another user.',
+                    400,
+                    code='unsafe_target_permissions',
+                )
             sticky_shared = bool(mode & stat.S_ISVTX) and st.st_uid == 0
             if (mode & 0o022) and not sticky_shared:
                 raise AppError(
-                    'Refusing credential handoff under a group- or world-writable ancestor directory.',
+                    f'Refusing credential handoff under group- or world-writable ancestor directory {label!r}.',
                     400,
                     code='unsafe_target_permissions',
                 )
@@ -251,17 +252,20 @@ def _verify_existing_secret_file(secrets_dir: Path, secret_name: str) -> bool:
 
 
 def _verify_executable(path: Path) -> bool:
-    """Verify a candidate target CLI executable is safe to run (no group/world write)."""
+    """Verify a candidate target CLI executable is safe to run (owned by root/euid, no group/world write)."""
     try:
         resolved = path.resolve(strict=True)
     except OSError:
         return False
+    euid = os.geteuid()
     cur = Path(resolved.anchor)
     for idx, part in enumerate(resolved.parts):
         cur = Path(part) if idx == 0 else cur / part
         try:
             st = os.lstat(cur)
         except OSError:
+            return False
+        if st.st_uid not in (0, euid):
             return False
         mode = stat.S_IMODE(st.st_mode)
         sticky_shared = stat.S_ISDIR(st.st_mode) and bool(mode & stat.S_ISVTX) and st.st_uid == 0
@@ -273,9 +277,7 @@ def _verify_executable(path: Path) -> bool:
         return False
     if not stat.S_ISREG(st.st_mode) or not os.access(resolved, os.X_OK):
         return False
-    if st.st_uid not in (0, os.geteuid()):
-        return False
-    return True
+    return st.st_uid in (0, euid)
 
 
 def _find_vigil_cli(home_dir: Path) -> Path | None:
@@ -356,9 +358,9 @@ def _is_forbidden_env_var(name: str) -> bool:
 
 
 def _mask_secret(secret_value: str) -> str:
-    """Return a minimal last-4 preview (never exposes full key or prefix)."""
+    """Return a minimal last-4 preview for keys >= 16 chars (matches setup.py:104)."""
     stripped = secret_value.strip()
-    if len(stripped) < 8:
+    if len(stripped) < 16:
         return '••••'
     return f'••••{stripped[-4:]}'
 
@@ -390,12 +392,54 @@ def _user_home_config() -> tuple[list[dict[str, Any]], set[str], dict[str, str]]
     return rows, disabled, keys_env
 
 
-def _extract_provider_identity(row: dict[str, Any], index: int) -> tuple[str, str, str, dict[str, Any]]:
-    module = str(row.get('module') or '').strip()
-    config = row.get('config') if isinstance(row.get('config'), dict) else {}
-    option_id = str(row.get('id') or f'{module}-{index}').strip()
-    label = str(row.get('label') or config.get('label') or option_id).strip()
-    return option_id, module, label, config
+def _iter_provider_rows(rows: list[dict[str, Any]]) -> list[tuple[str, str, str, dict[str, Any], dict[str, Any]]]:
+    """Return uniquely-identified (option_id, module, label, config, raw_row) tuples."""
+    raw_ids = [str(row.get('id') or f'{str(row.get("module") or "").strip()}-{idx}').strip() for idx, row in enumerate(rows)]
+    counts: dict[str, int] = {}
+    for rid in raw_ids:
+        counts[rid] = counts.get(rid, 0) + 1
+
+    out: list[tuple[str, str, str, dict[str, Any], dict[str, Any]]] = []
+    for idx, row in enumerate(rows):
+        module = str(row.get('module') or '').strip()
+        config = row.get('config') if isinstance(row.get('config'), dict) else {}
+        base_id = raw_ids[idx]
+        option_id = f'{base_id}#{idx}' if counts[base_id] > 1 else base_id
+        explicit_label = str(row.get('label') or config.get('label') or '').strip()
+        service_name = _SERVICE_NAMES.get(module) or ''
+        label = explicit_label or service_name or base_id
+        out.append((option_id, module, label, config, row))
+    return out
+
+
+def _resolve_env_candidates(
+    env_names: tuple[str, ...],
+    keys_env: dict[str, str],
+    *,
+    include_ambient: bool,
+) -> tuple[str | None, str | None, str | None, str | None]:
+    # 1) Prefer keys.env across all allowed default env names first.
+    for env_name in env_names:
+        if _is_forbidden_env_var(env_name):
+            return None, None, env_name, f'Environment variable {env_name} is not an exportable static API key.'
+        if env_name in keys_env and keys_env[env_name].strip():
+            return keys_env[env_name].strip(), 'keys_env', env_name, None
+    # 2) Check ambient env only if explicitly opted in by owner.
+    ambient_found: str | None = None
+    for env_name in env_names:
+        val = os.environ.get(env_name, '').strip()
+        if val:
+            if include_ambient:
+                return val, 'ambient_env', env_name, None
+            ambient_found = ambient_found or env_name
+    if ambient_found:
+        return (
+            None,
+            None,
+            ambient_found,
+            f'Found only in ambient process environment ({ambient_found}); excluded by default unless owner opts in.',
+        )
+    return None, None, env_names[0] if env_names else None, 'No exportable static API key configured.'
 
 
 def _resolve_static_secret(
@@ -406,7 +450,7 @@ def _resolve_static_secret(
     include_ambient: bool,
 ) -> tuple[str | None, str | None, str | None, str | None]:
     """Return (secret_value, source_kind, env_var, refusal_reason) for an allowlisted static key module."""
-    _, default_env = ELIGIBLE_STATIC_API_KEY_MODULES[module]
+    _, default_envs = ELIGIBLE_STATIC_API_KEY_MODULES[module]
     raw_value = config.get('api_key')
 
     if isinstance(raw_value, str) and raw_value.strip():
@@ -416,36 +460,10 @@ def _resolve_static_secret(
             if not match:
                 return None, None, None, 'Composite or shell-expression secret references are ineligible for handoff.'
             env_name = match.group(1)
-            if _is_forbidden_env_var(env_name):
-                return None, None, env_name, f'Environment variable {env_name} is not an exportable static API key.'
-            return _resolve_env_name(env_name, keys_env, include_ambient=include_ambient)
+            return _resolve_env_candidates((env_name,), keys_env, include_ambient=include_ambient)
         return stripped, 'configuration', None, None
 
-    if _is_forbidden_env_var(default_env):
-        return None, None, default_env, f'Environment variable {default_env} is not an exportable static API key.'
-    return _resolve_env_name(default_env, keys_env, include_ambient=include_ambient)
-
-
-def _resolve_env_name(
-    env_name: str,
-    keys_env: dict[str, str],
-    *,
-    include_ambient: bool,
-) -> tuple[str | None, str | None, str | None, str | None]:
-    if env_name in keys_env and keys_env[env_name].strip():
-        return keys_env[env_name].strip(), 'keys_env', env_name, None
-    if include_ambient:
-        ambient = os.environ.get(env_name, '').strip()
-        if ambient:
-            return ambient, 'ambient_env', env_name, None
-    elif os.environ.get(env_name, '').strip():
-        return (
-            None,
-            None,
-            env_name,
-            f'Found only in ambient process environment ({env_name}); excluded by default unless owner opts in.',
-        )
-    return None, None, env_name, 'No exportable static API key configured.'
+    return _resolve_env_candidates(default_envs, keys_env, include_ambient=include_ambient)
 
 
 def discover_connections(
@@ -461,11 +479,11 @@ def discover_connections(
     eligible: list[dict[str, Any]] = []
     ineligible: list[dict[str, Any]] = []
 
-    for idx, row in enumerate(rows):
-        option_id, module, label, config = _extract_provider_identity(row, idx)
+    for option_id, module, label, config, row in _iter_provider_rows(rows):
         if not module:
             continue
-        if row.get('enabled') is False or option_id in disabled_ids or module in disabled_ids:
+        raw_id = str(row.get('id') or '').strip()
+        if row.get('enabled') is False or option_id in disabled_ids or raw_id in disabled_ids or module in disabled_ids:
             ineligible.append({
                 'optionId': option_id,
                 'providerLabel': label,
@@ -533,11 +551,11 @@ def resolve_secret_for_option(
 ) -> ResolvedCredential:
     """Re-validate and resolve the exact static API key immediately before delivery."""
     rows, disabled_ids, keys_env = _user_home_config()
-    for idx, row in enumerate(rows):
-        cur_id, module, label, config = _extract_provider_identity(row, idx)
+    for cur_id, module, label, config, row in _iter_provider_rows(rows):
         if cur_id != option_id:
             continue
-        if row.get('enabled') is False or cur_id in disabled_ids or module in disabled_ids:
+        raw_id = str(row.get('id') or '').strip()
+        if row.get('enabled') is False or cur_id in disabled_ids or raw_id in disabled_ids or module in disabled_ids:
             raise AppError('Selected provider connection is disabled.', 409, code='credential_ineligible')
         if module in EXPLICIT_INELIGIBLE_MODULES:
             raise AppError(
@@ -602,21 +620,30 @@ def _open_verified_secrets_dir_fd(secrets_dir: Path, *, strict_private_from: Pat
         raise
 
 
-def _deliver_private_file(target: TargetSpec, secret_value: str, *, temp_name: str) -> None:
-    """Atomically write secret_value as 0600 inside target.secrets_dir using dir_fd + O_NOFOLLOW."""
+def _deliver_private_file(target: TargetSpec, secret_value: str, *, temp_name: str, allow_replace: bool) -> None:
+    """Atomically write secret_value as 0600 inside target.secrets_dir using dir_fd + O_NOFOLLOW.
+
+    When allow_replace is False, uses atomic os.link + os.unlink so a file created concurrently
+    between consent and delivery is never silently overwritten.
+    """
     if not _TEMP_NAME_RE.match(temp_name):
         raise AppError('Invalid handoff temporary filename.', 400, code='handoff_delivery_failed')
 
     dir_fd = _open_verified_secrets_dir_fd(target.secrets_dir, strict_private_from=target.home_dir)
     created_temp = False
-    replaced = False
+    committed = False
     try:
-        # Re-verify existing destination under dir_fd before writing.
         try:
             dest_st = os.lstat(target.secret_name, dir_fd=dir_fd)
         except FileNotFoundError:
             dest_st = None
         if dest_st is not None:
+            if not allow_replace:
+                raise AppError(
+                    'Refusing credential handoff: target secret appeared after consent was shown without replacement disclosure.',
+                    409,
+                    code='handoff_state_changed',
+                )
             if stat.S_ISLNK(dest_st.st_mode) or not stat.S_ISREG(dest_st.st_mode):
                 raise AppError(
                     'Refusing credential handoff: destination is a symlink or non-regular file.',
@@ -630,7 +657,6 @@ def _deliver_private_file(target: TargetSpec, secret_value: str, *, temp_name: s
                     code='unsafe_target_permissions',
                 )
 
-        # Clean up any prior stale temp file with this exact name if present.
         try:
             os.unlink(temp_name, dir_fd=dir_fd)
         except FileNotFoundError:
@@ -650,8 +676,23 @@ def _deliver_private_file(target: TargetSpec, secret_value: str, *, temp_name: s
         finally:
             os.close(file_fd)
 
-        os.replace(temp_name, target.secret_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        replaced = True
+        if allow_replace:
+            os.replace(temp_name, target.secret_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            committed = True
+        else:
+            try:
+                os.link(temp_name, target.secret_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                committed = True
+            except FileExistsError as exc:
+                raise AppError(
+                    'Refusing credential handoff: target secret appeared concurrently without replacement disclosure.',
+                    409,
+                    code='handoff_state_changed',
+                ) from exc
+            try:
+                os.unlink(temp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
         try:
             os.fsync(dir_fd)
         except OSError:
@@ -665,7 +706,7 @@ def _deliver_private_file(target: TargetSpec, secret_value: str, *, temp_name: s
             code='handoff_delivery_failed',
         ) from exc
     finally:
-        if created_temp and not replaced:
+        if created_temp and not committed:
             try:
                 os.unlink(temp_name, dir_fd=dir_fd)
             except OSError:
@@ -679,19 +720,26 @@ def cleanup_interrupted_temp_file(
     *,
     data_home: Path | None = None,
 ) -> bool:
-    """Safely unlink an interrupted .handoff-*.tmp file during crash/restart recovery."""
+    """Safely unlink an interrupted .handoff-*.tmp file during crash/restart recovery.
+
+    Returns True when the file was removed OR confirmed absent; returns False on any
+    transient/permission error so startup recovery retains retry metadata.
+    """
     if is_windows_platform() or not isinstance(temp_name, str) or not _TEMP_NAME_RE.match(temp_name):
-        return False
+        return True
     try:
         target = inspect_target(target_id, data_home=data_home)
-    except AppError:
-        return False
+    except AppError as exc:
+        return exc.code == 'handoff_target_not_found'
     try:
         dir_fd = _open_verified_secrets_dir_fd(target.secrets_dir, strict_private_from=target.home_dir)
     except (AppError, OSError):
         return False
     try:
-        st = os.lstat(temp_name, dir_fd=dir_fd)
+        try:
+            st = os.lstat(temp_name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return True
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
             return False
         os.unlink(temp_name, dir_fd=dir_fd)
@@ -734,7 +782,6 @@ def _deliver_vigil_stdin(target: TargetSpec, secret_value: str) -> None:
             reason='cli_timeout',
         ) from exc
     except OSError as exc:
-        # Subprocess failed to start before reaching target — safe to report failed.
         raise AppError(
             'Failed to launch Vigil secret import command.',
             500,
@@ -742,15 +789,19 @@ def _deliver_vigil_stdin(target: TargetSpec, secret_value: str) -> None:
         ) from exc
 
     if proc.returncode != 0:
-        # Non-zero exit after launch is indeterminate: the target CLI may have written
-        # before failing on post-write steps.
         raise HandoffUncertainError(
             f'Vigil secret import exited with status {proc.returncode}; target state is uncertain.',
             reason=f'cli_exit_{proc.returncode}',
         )
 
 
-def deliver_secret(target: TargetSpec, secret_value: str, *, temp_name: str | None = None) -> None:
+def deliver_secret(
+    target: TargetSpec,
+    secret_value: str,
+    *,
+    temp_name: str | None = None,
+    allow_replace: bool = False,
+) -> None:
     """Deliver secret_value through the registered target-owned seam."""
     if is_windows_platform():
         raise AppError(
@@ -763,4 +814,4 @@ def deliver_secret(target: TargetSpec, secret_value: str, *, temp_name: str | No
     else:
         if not temp_name:
             raise AppError('Missing temporary filename for private-file delivery.', 500, code='handoff_delivery_failed')
-        _deliver_private_file(target, secret_value, temp_name=temp_name)
+        _deliver_private_file(target, secret_value, temp_name=temp_name, allow_replace=allow_replace)

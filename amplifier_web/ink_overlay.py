@@ -527,6 +527,8 @@ def setup_routes(app, streams):
             raise AppError('Answer external agent choices in chat.', 409)
         if data['id'].startswith('capability:'):
             raise AppError('Review configuration permission requests in Amplifier.', 409)
+        if data['id'].startswith('provider-handoff:'):
+            raise AppError('Review provider API key handoffs in Amplifier.', 409)
         from .approval_policy import descriptor
         from .device_pairing import command_admission, companion_receipt
         session = service._session(data['sessionId'])

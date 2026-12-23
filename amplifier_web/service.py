@@ -6675,6 +6675,10 @@ class AppService:
                     approval = next((a for a in session['approvals'] if a['id'] == identity), None)
                     if not approval or approval.get('status') != 'pending':
                         return
+                elif identity.startswith('provider-handoff:') or payload.get('kind') == 'provider-handoff':
+                    # The host owns provider-handoff cards exclusively; a worker
+                    # cannot forge or replace one via approval.requested.
+                    return
                 else:
                     approval = next((a for a in session['approvals'] if a['id'] == identity), None)
                     if approval is not None:

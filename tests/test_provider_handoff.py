@@ -13,16 +13,17 @@ from pathlib import Path
 import pytest
 
 from amplifier_web.errors import AppError
-from amplifier_web.provider_handoff import APPROVAL_PREFIX, HANDOFF_RECORD_KIND, HANDOFF_TTL_SECONDS
+from amplifier_web.ink_overlay import setup_routes as setup_ink_routes
+from amplifier_web.provider_handoff import HANDOFF_RECORD_KIND, HANDOFF_TTL_SECONDS
 from amplifier_web.provider_handoff_targets import make_temp_filename
 from amplifier_web.service import AppService
 
 CANARY_OPENAI = 'sk-canary-openai-99887766554433221100'
-CANARY_ANTHROPIC = 'sk-ant-canary-11223344556677889900'
 CANARY_AMBIENT = 'sk-canary-ambient-aabbccddeeff1122'
 CANARY_GITHUB = 'ghp_canary_copilot_secret_001122334455'
 CANARY_GEMINI_KEYFILE = 'AIzaCanaryKeyfile9876543210'
 CANARY_GOOGLE_AMBIENT = 'AIzaCanaryAmbient1111222233'
+RECEIPT_KEYS = {'requestId', 'state', 'providerLabel', 'target', 'deliveryMode'}
 
 
 def _write_private_dir(path: Path) -> None:
@@ -70,7 +71,7 @@ def _make_target(
         elif cli_mode == 'slow':
             body = (
                 f'#!{sys.executable}\n'
-                'import json, os, pathlib, sys, time\n'
+                'import os, pathlib, sys, time\n'
                 'time.sleep(0.35)\n'
                 'val = sys.stdin.read()\n'
                 'home = pathlib.Path(sys.argv[sys.argv.index("--home") + 1])\n'
@@ -99,15 +100,18 @@ def _make_target(
     return home, secrets, cli_log
 
 
+def _card_for(app: AppService, sid: str, approval_id: str) -> dict:
+    return next(a for a in app._session(sid)['approvals'] if a['id'] == approval_id)
+
+
 def _assert_no_canaries(app: AppService, extra_objs: list[object]) -> None:
-    canaries = [CANARY_OPENAI, CANARY_ANTHROPIC, CANARY_AMBIENT, CANARY_GITHUB, CANARY_GEMINI_KEYFILE, CANARY_GOOGLE_AMBIENT]
+    canaries = [CANARY_OPENAI, CANARY_AMBIENT, CANARY_GITHUB, CANARY_GEMINI_KEYFILE, CANARY_GOOGLE_AMBIENT]
     haystacks = [json.dumps(extra_objs, default=str), json.dumps(app.state, default=str)]
-    for table in ('shell_records', 'sessions', 'commands'):
-        try:
-            rows = app.db.execute(f'SELECT * FROM {table}').fetchall()
-            haystacks.append(json.dumps([tuple(r) for r in rows], default=str))
-        except Exception:
-            pass
+    tables = [row[0] for row in app.db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+    assert tables, 'Expected SQLite tables to sweep'
+    for table in tables:
+        rows = app.db.execute(f'SELECT * FROM "{table}"').fetchall()
+        haystacks.append(json.dumps([tuple(r) for r in rows], default=str))
     combined = '\n'.join(haystacks)
     for secret in canaries:
         assert secret not in combined, f'Canary secret leaked into non-target state: {secret}'
@@ -133,7 +137,6 @@ DEFAULT_SETTINGS_YAML = """config:
         api_key: "${OPENAI_API_KEY}"
     - id: anthropic-ambient
       module: provider-anthropic
-      label: Anthropic Ambient
       config:
         api_key: "${ANTHROPIC_API_KEY}"
     - id: gemini-main
@@ -142,7 +145,7 @@ DEFAULT_SETTINGS_YAML = """config:
       config:
         api_key: "${GEMINI_API_KEY}"
     - id: chatgpt-oauth
-      module: provider-chatgpt-oauth
+      module: provider-openai-chatgpt
       label: ChatGPT Plus
       config: {}
     - id: copilot-main
@@ -176,7 +179,6 @@ DEFAULT_KEYS_ENV = (
 @pytest.fixture
 async def handoff_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     if os.name != 'nt':
-        # Ensure tmp_path itself is 0700 so full-ancestor check passes cleanly.
         os.chmod(tmp_path, 0o700)
     xdg_data = tmp_path / 'xdg-data'
     _write_private_dir(xdg_data)
@@ -218,7 +220,7 @@ async def test_vigil_stdin_and_agent_instance_private_file_zero_leakage(handoff_
     (ai_secrets / 'control-token').write_text('admin-token-must-survive\n', encoding='utf-8')
     os.chmod(ai_secrets / 'control-token', 0o600)
 
-    # 1) Vigil stdin-command handoff -> fixed secret name 'model-key'
+    # 1) Vigil stdin-command handoff -> fixed secret name 'model-key'; agent does NOT receive requestHash!
     req = await app.dispatch(
         'providerHandoff.request',
         {'sessionId': sid, 'target': 'vigil:clu', 'requestId': 'req-vigil-1'},
@@ -226,17 +228,19 @@ async def test_vigil_stdin_and_agent_instance_private_file_zero_leakage(handoff_
         caller_session_id=sid,
     )
     assert req['accepted'] is True
+    assert 'requestHash' not in req
+    assert set(req['result'].keys()) == RECEIPT_KEYS
     assert req['result']['state'] == 'pending_approval'
     assert req['result']['deliveryMode'] == 'stdin-command'
 
-    session = app._session(sid)
-    card = next(a for a in session['approvals'] if a['id'] == req['approvalId'])
+    card = _card_for(app, sid, req['approvalId'])
+    req_hash = card['requestHash']
     assert card['requiresHuman'] is True
     assert card['handoff']['secretName'] == 'model-key'
     assert card['handoff']['deliveryMode'] == 'stdin-command'
     assert card['handoff']['replacesExisting'] is False
 
-    # Verify eligible vs ineligible filtering & preview accuracy (no Google ambient mismatch, no workspace injection)
+    # Verify eligible vs ineligible filtering (real provider-openai-chatgpt disclosure, no workspace injection)
     option_ids = [o['optionId'] for o in card['handoff']['options']]
     assert option_ids == ['openai-main', 'gemini-main']
     assert 'ws-injected' not in option_ids
@@ -251,6 +255,15 @@ async def test_vigil_stdin_and_agent_instance_private_file_zero_leakage(handoff_
     assert 'Composite' in ineligible_by_id['sneaky-composite']
     assert 'ambient' in ineligible_by_id['anthropic-ambient'].lower()
 
+    # Always require explicit optionId on allow (even if only 1 option were eligible)
+    with pytest.raises(AppError) as e_opt:
+        await app.dispatch(
+            'approval.respond',
+            {'sessionId': sid, 'id': req['approvalId'], 'decision': 'allow', 'expectedRequestHash': req_hash},
+            origin='ui',
+        )
+    assert e_opt.value.code == 'missing_handoff_option'
+
     # Owner approves via authenticated UI
     decided = await app.dispatch(
         'approval.respond',
@@ -259,7 +272,7 @@ async def test_vigil_stdin_and_agent_instance_private_file_zero_leakage(handoff_
             'id': req['approvalId'],
             'decision': 'allow',
             'optionId': 'openai-main',
-            'expectedRequestHash': req['requestHash'],
+            'expectedRequestHash': req_hash,
         },
         origin='ui',
         command_id='cmd-vigil-allow',
@@ -271,18 +284,22 @@ async def test_vigil_stdin_and_agent_instance_private_file_zero_leakage(handoff_
         'target': 'vigil:clu',
         'deliveryMode': 'stdin-command',
     }
+    assert set(decided['result'].keys()) == RECEIPT_KEYS
+    assert card['status'] == 'allow'
+    assert card['handoffOutcome'] == 'granted'
     assert (vigil_secrets / 'model-key').read_text(encoding='utf-8').strip() == CANARY_OPENAI
     cli_data = json.loads(cli_log.read_text(encoding='utf-8'))
     assert CANARY_OPENAI not in json.dumps(cli_data['argv'])
     assert 'OPENAI_API_KEY' not in cli_data['env_keys']
 
-    # 2) Agent Instance private-file handoff (supports uppercase slug!) -> fixed 'native-model-key'
+    # 2) Agent Instance private-file handoff (uppercase slug!) -> fixed 'native-model-key'
     req2 = await app.dispatch(
         'providerHandoff.request',
         {'sessionId': sid, 'target': 'agent-instance:instance-20260419T120000-1', 'requestId': 'req-ai-1'},
         origin='agent',
         caller_session_id=sid,
     )
+    card2 = _card_for(app, sid, req2['approvalId'])
     decided2 = await app.dispatch(
         'approval.respond',
         {
@@ -290,7 +307,7 @@ async def test_vigil_stdin_and_agent_instance_private_file_zero_leakage(handoff_
             'id': req2['approvalId'],
             'decision': 'allow',
             'optionId': 'gemini-main',
-            'expectedRequestHash': req2['requestHash'],
+            'expectedRequestHash': card2['requestHash'],
         },
         origin='ui',
         command_id='cmd-ai-allow',
@@ -306,11 +323,10 @@ async def test_vigil_stdin_and_agent_instance_private_file_zero_leakage(handoff_
 
 
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX 0600 handoff checks run on POSIX')
-async def test_full_access_sweep_owner_fence_and_drift_binding(handoff_env):
+async def test_full_access_companion_ink_fence_and_drift_binding(handoff_env):
     app, sid, xdg_data, amp_home, clock = handoff_env
     _, ai_secrets, _ = _make_target(xdg_data, 'agent-instance', 'clu')
 
-    # Enable Full access AND install a runtime spy to verify Full-access sweep NEVER touches handoff cards!
     runtime_calls: list[tuple] = []
 
     class FakeRuntime:
@@ -330,25 +346,68 @@ async def test_full_access_sweep_owner_fence_and_drift_binding(handoff_env):
         origin='agent',
         caller_session_id=sid,
     )
+    card = _card_for(app, sid, req['approvalId'])
+    req_hash = card['requestHash']
 
-    # Run the REAL Full-access settlement sweep + ink overlay payload check!
+    # Real Full-access settlement sweep & ink overlay MUST NOT touch handoff card!
     await app.access_mode._settle_once(sid)
     assert runtime_calls == []
-    card = next(a for a in app._session(sid)['approvals'] if a['id'] == req['approvalId'])
     assert card['status'] == 'pending'
     assert card.get('approvedBy') is None
     assert app.ink_overlay.pending_approval_payload(sid) is None
 
-    # Agent cannot decide, missing/wrong hash rejected
+    # Companion ink_overlay respond endpoint MUST refuse provider-handoff: with 409!
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+
+    @web.middleware
+    async def bind_native_client(request, handler):
+        cid = request.headers.get('X-Amplifier-Client')
+        try:
+            with app.clients.bind(cid) if cid else __import__('contextlib').nullcontext():
+                return await handler(request)
+        except AppError as exc:
+            return web.json_response({'error': str(exc)}, status=exc.status)
+
+    app.clients.attach('companion-native-1', kind='native')
+    web_app = web.Application(middlewares=[bind_native_client])
+    web_app['service'] = app
+    setup_ink_routes(web_app, set())
+    async with TestClient(TestServer(web_app)) as client:
+        resp = await client.post(
+            '/api/ink/approval-respond',
+            headers={'X-Amplifier-Client': 'companion-native-1'},
+            json={
+                'sessionId': sid,
+                'id': req['approvalId'],
+                'decision': 'allow',
+                'expectedRequestHash': req_hash,
+            },
+        )
+        assert resp.status == 409
+    assert not (ai_secrets / 'native-model-key').exists()
+
+    # Pending cap: second concurrent request for same (session, target) is refused with 409
+    with pytest.raises(AppError) as e_cap:
+        await app.dispatch(
+            'providerHandoff.request',
+            {'sessionId': sid, 'target': 'agent-instance:clu', 'requestId': 'req-spam-2'},
+            origin='agent',
+            caller_session_id=sid,
+        )
+    assert e_cap.value.code == 'handoff_pending_limit'
+
+    # Agent origin refused BEFORE inspecting record state (no cross-session oracle)
     with pytest.raises(AppError) as e_agent:
         await app.dispatch(
             'approval.respond',
-            {'sessionId': sid, 'id': req['approvalId'], 'decision': 'allow', 'optionId': 'openai-main', 'expectedRequestHash': req['requestHash']},
+            {'sessionId': sid, 'id': 'provider-handoff:nonexistent-id', 'decision': 'allow', 'optionId': 'openai-main', 'expectedRequestHash': req_hash},
             origin='agent',
             caller_session_id=sid,
         )
     assert e_agent.value.status == 403
 
+    # Missing hash refused
     with pytest.raises(AppError) as e_hash:
         await app.dispatch(
             'approval.respond',
@@ -357,25 +416,25 @@ async def test_full_access_sweep_owner_fence_and_drift_binding(handoff_env):
         )
     assert e_hash.value.code == 'missing_request_hash'
 
-    # Drift test 1: repointing openai-main in keys.env before approval MUST fail closed!
-    (amp_home / 'keys.env').write_text(f'OPENAI_API_KEY="sk-swapped-different-key-9999"\nGEMINI_API_KEY="{CANARY_GEMINI_KEYFILE}"\n', encoding='utf-8')
+    # Drift 1: repointing openai-main in keys.env before approval MUST fail closed (digest checked server-side, not in public requestHash)
+    (amp_home / 'keys.env').write_text(f'OPENAI_API_KEY="sk-swapped-different-key-99998888"\nGEMINI_API_KEY="{CANARY_GEMINI_KEYFILE}"\n', encoding='utf-8')
     with pytest.raises(AppError) as e_cred:
         await app.dispatch(
             'approval.respond',
-            {'sessionId': sid, 'id': req['approvalId'], 'decision': 'allow', 'optionId': 'openai-main', 'expectedRequestHash': req['requestHash']},
+            {'sessionId': sid, 'id': req['approvalId'], 'decision': 'allow', 'optionId': 'openai-main', 'expectedRequestHash': req_hash},
             origin='ui',
         )
     assert e_cred.value.code == 'handoff_credential_changed'
     assert not (ai_secrets / 'native-model-key').exists()
 
-    # Restore keys.env, then test Drift test 2: replacesExisting flipped False -> True before approval MUST fail closed!
+    # Drift 2: replacesExisting flipped False -> True before approval MUST fail closed!
     (amp_home / 'keys.env').write_text(DEFAULT_KEYS_ENV, encoding='utf-8')
     (ai_secrets / 'native-model-key').write_text('existing-key\n', encoding='utf-8')
     os.chmod(ai_secrets / 'native-model-key', 0o600)
     with pytest.raises(AppError) as e_state:
         await app.dispatch(
             'approval.respond',
-            {'sessionId': sid, 'id': req['approvalId'], 'decision': 'allow', 'optionId': 'openai-main', 'expectedRequestHash': req['requestHash']},
+            {'sessionId': sid, 'id': req['approvalId'], 'decision': 'allow', 'optionId': 'openai-main', 'expectedRequestHash': req_hash},
             origin='ui',
         )
     assert e_state.value.code == 'handoff_state_changed'
@@ -386,7 +445,7 @@ async def test_full_access_sweep_owner_fence_and_drift_binding(handoff_env):
     with pytest.raises(AppError) as e_exp:
         await app.dispatch(
             'approval.respond',
-            {'sessionId': sid, 'id': req['approvalId'], 'decision': 'allow', 'optionId': 'openai-main', 'expectedRequestHash': req['requestHash']},
+            {'sessionId': sid, 'id': req['approvalId'], 'decision': 'allow', 'optionId': 'openai-main', 'expectedRequestHash': req_hash},
             origin='ui',
         )
     assert e_exp.value.code == 'handoff_expired'
@@ -396,6 +455,16 @@ async def test_full_access_sweep_owner_fence_and_drift_binding(handoff_env):
 async def test_anti_steering_ambient_owner_only_and_posix_ancestor_guards(handoff_env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     app, sid, xdg_data, _, _ = handoff_env
     _make_target(xdg_data, 'agent-instance', 'clu')
+
+    # Agent without caller_session_id refused
+    with pytest.raises(AppError) as e_nocaller:
+        await app.dispatch(
+            'providerHandoff.request',
+            {'sessionId': sid, 'target': 'agent-instance:clu', 'requestId': 'req-no-caller'},
+            origin='agent',
+            caller_session_id=None,
+        )
+    assert e_nocaller.value.status == 403
 
     # Agent CANNOT opt into ambient env!
     with pytest.raises(AppError) as e_amb:
@@ -416,7 +485,7 @@ async def test_anti_steering_ambient_owner_only_and_posix_ancestor_guards(handof
             caller_session_id=sid,
         )
 
-    # requestId > 64 chars rejected so approval.respond id never overflows 100-char cap
+    # requestId > 64 chars rejected
     with pytest.raises(AppError):
         await app.dispatch(
             'providerHandoff.request',
@@ -425,16 +494,27 @@ async def test_anti_steering_ambient_owner_only_and_posix_ancestor_guards(handof
             caller_session_id=sid,
         )
 
-    # Owner UI CAN opt into ambient env with explicit provenance disclosure (Copilot/OAuth stay ineligible!)
+    # Owner UI CAN opt into ambient env with friendly service label ('Anthropic') & provenance disclosure
     req_ui = await app.dispatch(
         'providerHandoff.request',
         {'sessionId': sid, 'target': 'agent-instance:clu', 'providerFamily': 'anthropic', 'includeAmbientEnv': True, 'requestId': 'req-ui-amb'},
         origin='ui',
     )
-    card = next(a for a in app._session(sid)['approvals'] if a['id'] == req_ui['approvalId'])
-    assert card['handoff']['options'][0]['sourceKind'] == 'ambient_env'
-    assert 'explicitly opted in' in card['handoff']['options'][0]['provenance'].lower()
+    card = _card_for(app, sid, req_ui['approvalId'])
+    opt = card['handoff']['options'][0]
+    assert opt['sourceKind'] == 'ambient_env'
+    assert opt['providerLabel'] == 'Anthropic API'
+    assert 'explicitly opted in' in opt['provenance'].lower()
     assert all(o['optionId'] not in {'chatgpt-oauth', 'copilot-main'} for o in card['handoff']['options'])
+
+    # Decline writes nothing and returns settled 'declined' receipt
+    dec = await app.dispatch(
+        'approval.respond',
+        {'sessionId': sid, 'id': req_ui['approvalId'], 'decision': 'deny', 'expectedRequestHash': card['requestHash']},
+        origin='ui',
+    )
+    assert dec['result']['state'] == 'declined'
+    assert card['status'] == 'deny'
 
     # Arbitrary paths, traversal, unregistered targets refused
     for bad in ('/etc/passwd', 'agent-instance:../etc', 'ssh:keys', 'agent-instance:nonexistent'):
@@ -453,7 +533,7 @@ async def test_anti_steering_ambient_owner_only_and_posix_ancestor_guards(handof
             await app.dispatch('providerHandoff.request', {'sessionId': sid, 'target': 'agent-instance:symtest'}, origin='agent', caller_session_id=sid)
         assert e_sym.value.code == 'unsafe_target_permissions'
 
-    # Group-writable ancestor directory refused!
+    # Group-writable ancestor directory refused (with offending dir named)!
     gw_root = tmp_path / 'gw-root'
     gw_root.mkdir()
     os.chmod(gw_root, 0o770)
@@ -463,26 +543,29 @@ async def test_anti_steering_ambient_owner_only_and_posix_ancestor_guards(handof
         with pytest.raises(AppError) as e_gw:
             await app.dispatch('providerHandoff.request', {'sessionId': sid, 'target': 'agent-instance:gwtest'}, origin='agent', caller_session_id=sid)
         assert e_gw.value.code == 'unsafe_target_permissions'
+        assert 'gw-root' in str(e_gw.value)
 
 
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX 0600 handoff checks run on POSIX')
-async def test_two_phase_recovery_temp_cleanup_and_nonblocking_event_loop(handoff_env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+async def test_two_phase_recovery_duplicate_decision_cleanup_retry_and_timeout(handoff_env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     app, sid, xdg_data, _, clock = handoff_env
     _, ai_secrets, _ = _make_target(xdg_data, 'agent-instance', 'clu')
     _make_target(xdg_data, 'vigil', 'slow-v', with_vigil_cli=True, cli_mode='slow')
     _make_target(xdg_data, 'vigil', 'fail-v', with_vigil_cli=True, cli_mode='fail')
+    _make_target(xdg_data, 'vigil', 'timeout-v', with_vigil_cli=True, cli_mode='timeout')
 
-    # 1) Non-blocking event loop: unrelated dispatch completes while Vigil CLI sleeps 0.35s!
+    # 1) Non-blocking event loop: unrelated status dispatch completes while Vigil CLI sleeps 0.35s
     req_slow = await app.dispatch(
         'providerHandoff.request',
         {'sessionId': sid, 'target': 'vigil:slow-v', 'requestId': 'req-slow'},
         origin='agent',
         caller_session_id=sid,
     )
+    card_slow = _card_for(app, sid, req_slow['approvalId'])
     decide_task = asyncio.create_task(
         app.dispatch(
             'approval.respond',
-            {'sessionId': sid, 'id': req_slow['approvalId'], 'decision': 'allow', 'optionId': 'openai-main', 'expectedRequestHash': req_slow['requestHash']},
+            {'sessionId': sid, 'id': req_slow['approvalId'], 'decision': 'allow', 'optionId': 'openai-main', 'expectedRequestHash': card_slow['requestHash']},
             origin='ui',
         )
     )
@@ -495,7 +578,7 @@ async def test_two_phase_recovery_temp_cleanup_and_nonblocking_event_loop(handof
     slow_res = await decide_task
     assert slow_res['result']['state'] == 'granted'
 
-    # 2) Non-zero Vigil CLI exit records truthful 'unknown' (indeterminate)
+    # 2) Non-zero Vigil CLI exit AND CLI timeout BOTH record truthful 'unknown' (strict 5-field receipt!)
     req_fail = await app.dispatch(
         'providerHandoff.request',
         {'sessionId': sid, 'target': 'vigil:fail-v', 'requestId': 'req-cli-fail'},
@@ -504,19 +587,36 @@ async def test_two_phase_recovery_temp_cleanup_and_nonblocking_event_loop(handof
     )
     cli_fail = await app.dispatch(
         'approval.respond',
-        {'sessionId': sid, 'id': req_fail['approvalId'], 'decision': 'allow', 'optionId': 'openai-main', 'expectedRequestHash': req_fail['requestHash']},
+        {'sessionId': sid, 'id': req_fail['approvalId'], 'decision': 'allow', 'optionId': 'openai-main', 'expectedRequestHash': _card_for(app, sid, req_fail['approvalId'])['requestHash']},
         origin='ui',
     )
     assert cli_fail['result']['state'] == 'unknown'
+    assert set(cli_fail['result'].keys()) == RECEIPT_KEYS
 
-    # 3) Post-commit persistence failure: Phase 1 committed 'delivering' -> durable 'unknown' across status,
-    #    duplicate request, duplicate approval, TTL expiry, AND host restart (with temp-file cleanup)!
+    req_to = await app.dispatch(
+        'providerHandoff.request',
+        {'sessionId': sid, 'target': 'vigil:timeout-v', 'requestId': 'req-cli-timeout'},
+        origin='agent',
+        caller_session_id=sid,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr('amplifier_web.provider_handoff_targets._SUBPROCESS_TIMEOUT_SECONDS', 0.15)
+        cli_to = await app.dispatch(
+            'approval.respond',
+            {'sessionId': sid, 'id': req_to['approvalId'], 'decision': 'allow', 'optionId': 'openai-main', 'expectedRequestHash': _card_for(app, sid, req_to['approvalId'])['requestHash']},
+            origin='ui',
+        )
+    assert cli_to['result']['state'] == 'unknown'
+
+    # 3) Post-commit persistence failure: Phase 1 committed 'delivering' -> durable 'unknown' across
+    #    status, duplicate request, duplicate decision WITHOUT command_id, TTL expiry, AND restart!
     req_post = await app.dispatch(
         'providerHandoff.request',
         {'sessionId': sid, 'target': 'agent-instance:clu', 'requestId': 'req-post-fail'},
         origin='agent',
         caller_session_id=sid,
     )
+    post_hash = _card_for(app, sid, req_post['approvalId'])['requestHash']
     orig_store = app.provider_handoff._store_record
     calls = {'n': 0}
 
@@ -530,27 +630,37 @@ async def test_two_phase_recovery_temp_cleanup_and_nonblocking_event_loop(handof
         mp.setattr(app.provider_handoff, '_store_record', fail_after_phase1)
         post_res = await app.dispatch(
             'approval.respond',
-            {'sessionId': sid, 'id': req_post['approvalId'], 'decision': 'allow', 'optionId': 'openai-main', 'expectedRequestHash': req_post['requestHash']},
+            {'sessionId': sid, 'id': req_post['approvalId'], 'decision': 'allow', 'optionId': 'openai-main', 'expectedRequestHash': post_hash},
             origin='ui',
         )
     assert post_res['result']['state'] == 'unknown'
     assert (ai_secrets / 'native-model-key').read_text(encoding='utf-8').strip() == CANARY_OPENAI
 
-    # Subsequent status + duplicate request + TTL advance ALL stay truthful 'unknown' (never 'failed', never re-delivered!)
+    # Duplicate decision WITHOUT command_id returns saved 'unknown' receipt without re-delivering!
+    deliver_calls = {'count': 0}
+    orig_deliver = __import__('amplifier_web.provider_handoff', fromlist=['deliver_secret']).deliver_secret
+
+    def spy_deliver(*a, **k):
+        deliver_calls['count'] += 1
+        return orig_deliver(*a, **k)
+
+    with monkeypatch.context() as mp:
+        mp.setattr('amplifier_web.provider_handoff.deliver_secret', spy_deliver)
+        dup_decide = await app.dispatch(
+            'approval.respond',
+            {'sessionId': sid, 'id': req_post['approvalId'], 'decision': 'allow', 'optionId': 'openai-main', 'expectedRequestHash': post_hash},
+            origin='ui',
+        )
+    assert dup_decide['duplicate'] is True
+    assert dup_decide['result']['state'] == 'unknown'
+    assert deliver_calls['count'] == 0
+
     clock[0] += HANDOFF_TTL_SECONDS + 100
     st_post = await app.dispatch('providerHandoff.status', {'sessionId': sid, 'requestId': 'req-post-fail'}, origin='agent', caller_session_id=sid)
     assert st_post['result']['state'] == 'unknown'
-    dup_post = await app.dispatch(
-        'providerHandoff.request',
-        {'sessionId': sid, 'target': 'agent-instance:clu', 'requestId': 'req-post-fail'},
-        origin='agent',
-        caller_session_id=sid,
-    )
-    assert dup_post['duplicate'] is True
-    assert dup_post['result']['state'] == 'unknown'
 
-    # 4) Plant a leftover .handoff-<hash>.tmp alongside a durable 'delivering' row AND an unanswered 'pending_approval' row,
-    #    then restart AppService and verify BOTH recovery paths!
+    # 4) Plant leftover .handoff-<hash>.tmp + an unanswered pending_approval; simulate transient cleanup failure
+    #    on first restart, then verify cleanup succeeds on second restart (cleanupTempFile retained until removed)!
     req_unanswered = await app.dispatch(
         'providerHandoff.request',
         {'sessionId': sid, 'target': 'agent-instance:clu', 'requestId': 'req-unanswered'},
@@ -562,26 +672,46 @@ async def test_two_phase_recovery_temp_cleanup_and_nonblocking_event_loop(handof
     leftover_tmp = make_temp_filename('req-post-fail')
     (ai_secrets / leftover_tmp).write_text('partial-temp', encoding='utf-8')
     os.chmod(ai_secrets / leftover_tmp, 0o600)
-    # Confirm DB still has 'delivering' for req-post-fail (because Phase 3 failed!)
-    row = app.db.execute(
-        'SELECT value FROM shell_records WHERE kind = ? AND id = ?',
-        (HANDOFF_RECORD_KIND, 'req-post-fail'),
-    ).fetchone()
-    assert json.loads(row[0])['state'] == 'delivering'
-
     await app.close()
-    restarted = AppService(tmp_path / 'app-data', workspace=tmp_path / 'workspace')
-    try:
-        assert not (ai_secrets / leftover_tmp).exists(), 'Startup recovery must remove interrupted temp files'
-        st_interrupted = await restarted.dispatch('providerHandoff.status', {'sessionId': sid, 'requestId': 'req-post-fail'}, origin='ui')
-        assert st_interrupted['result']['state'] == 'unknown'
-        assert st_interrupted['result']['reason'] == 'interrupted_during_delivery'
 
-        st_unanswered = await restarted.dispatch('providerHandoff.status', {'sessionId': sid, 'requestId': 'req-unanswered'}, origin='ui')
-        assert st_unanswered['result']['state'] == 'failed'
-        assert st_unanswered['result']['reason'] == 'host_restarted'
+    # Restart 1: simulate transient cleanup failure -> state becomes 'unknown', cleanupTempFile stays set!
+    with monkeypatch.context() as mp:
+        mp.setattr('amplifier_web.provider_handoff.cleanup_interrupted_temp_file', lambda *a, **k: False)
+        restarted1 = AppService(tmp_path / 'app-data', workspace=tmp_path / 'workspace')
+    try:
+        assert (ai_secrets / leftover_tmp).exists()
+        st1 = await restarted1.dispatch('providerHandoff.status', {'sessionId': sid, 'requestId': 'req-post-fail'}, origin='ui')
+        assert st1['result']['state'] == 'unknown'
+        # Duplicate decision WITHOUT command_id after restart also returns saved 'unknown' without re-delivery
+        dup_after = await restarted1.dispatch(
+            'approval.respond',
+            {'sessionId': sid, 'id': req_post['approvalId'], 'decision': 'allow', 'optionId': 'openai-main', 'expectedRequestHash': post_hash},
+            origin='ui',
+        )
+        assert dup_after['duplicate'] is True
+        assert dup_after['result']['state'] == 'unknown'
+        st_un = await restarted1.dispatch('providerHandoff.status', {'sessionId': sid, 'requestId': 'req-unanswered'}, origin='ui')
+        assert st_un['result']['state'] == 'failed'
+        # Verify cleanupTempFile was preserved in SQLite for next restart retry
+        row = restarted1.db.execute(
+            'SELECT value FROM shell_records WHERE kind = ? AND id = ?',
+            (HANDOFF_RECORD_KIND, 'req-post-fail'),
+        ).fetchone()
+        assert json.loads(row[0])['cleanupTempFile'] == leftover_tmp
     finally:
-        await restarted.close()
+        await restarted1.close()
+
+    # Restart 2: cleanup succeeds -> leftover temp file removed and cleanupTempFile cleared!
+    restarted2 = AppService(tmp_path / 'app-data', workspace=tmp_path / 'workspace')
+    try:
+        assert not (ai_secrets / leftover_tmp).exists(), 'Second restart must retry and remove leftover temp file'
+        row2 = restarted2.db.execute(
+            'SELECT value FROM shell_records WHERE kind = ? AND id = ?',
+            (HANDOFF_RECORD_KIND, 'req-post-fail'),
+        ).fetchone()
+        assert json.loads(row2[0])['cleanupTempFile'] is None
+    finally:
+        await restarted2.close()
 
 
 async def test_windows_handoff_returns_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -601,10 +731,9 @@ async def test_windows_handoff_returns_unavailable(tmp_path: Path, monkeypatch: 
             caller_session_id=sid,
         )
         assert res['accepted'] is True
+        assert set(res['result'].keys()) == RECEIPT_KEYS
         assert res['result']['state'] == 'unavailable'
-        assert res['result']['reason'] == 'windows_acl_not_implemented'
 
-        # Idempotent retry returns saved unavailable receipt; conflicting intent returns 409
         dup = await app.dispatch(
             'providerHandoff.request',
             {'sessionId': sid, 'target': 'agent-instance:clu', 'requestId': 'req-win-native'},

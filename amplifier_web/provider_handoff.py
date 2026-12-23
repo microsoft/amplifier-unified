@@ -4,14 +4,15 @@ Implements LH5, LH6, and LH7 of ``contracts/local-app-setup-handoff.v1.md``:
 - Agents request handoff by registered target ID only (never filesystem paths,
   never secret names, never ambient env opt-in).
 - Owner selects an eligible static API key and approves via Amplifier's existing
-  user-only ``approval.respond`` owner with mandatory ``expectedRequestHash`` and
-  hard Full-access / headless fences (``requiresHuman: True``).
-- Approval binds cryptographically (SHA-256 digest) to the exact credential,
-  source kind, target, secret name, delivery mode, and replacement flag.
+  user-only ``approval.respond`` owner with mandatory ``expectedRequestHash``,
+  explicit ``optionId``, and hard Full-access / headless / companion fences.
+- Approval binds server-side via SHA-256 credential digest to the exact credential,
+  source kind, target, secret name, delivery mode, and replacement flag without
+  exposing the digest in the public request hash.
 - Two-phase durable delivery (``pending_approval`` -> ``delivering`` committed
   before target I/O -> non-blocking ``asyncio.to_thread`` delivery -> terminal
   ``granted`` / ``failed`` / ``unknown``) ensures truthful crash/post-commit
-  recovery and interrupted temp-file cleanup without stalling the event loop.
+  recovery and persistent interrupted temp-file cleanup without stalling the event loop.
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ from .provider_handoff_targets import (
 HANDOFF_RECORD_KIND = 'provider_handoff'
 APPROVAL_PREFIX = 'provider-handoff:'
 HANDOFF_TTL_SECONDS = 15 * 60
+MAX_PENDING_PER_SESSION = 5
 TERMINAL_STATES = frozenset({'granted', 'declined', 'failed', 'unavailable', 'unknown'})
 
 TRUST_BOUNDARY_DISCLOSURE = (
@@ -52,14 +54,6 @@ REVOCATION_DISCLOSURE = (
     'To revoke access authoritatively, rotate or revoke the API key at the provider '
     '(deleting the target file does not invalidate a key already copied).'
 )
-
-
-def _schema(properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
-    return {'type': 'object', 'properties': properties, 'required': required, 'additionalProperties': False}
-
-
-def _string(maximum: int) -> dict[str, Any]:
-    return {'type': 'string', 'maxLength': maximum}
 
 
 def definitions(schema_fn: Any, string_fn: Any) -> dict[str, tuple[str, dict[str, Any]]]:
@@ -93,9 +87,6 @@ def definitions(schema_fn: Any, string_fn: Any) -> dict[str, tuple[str, dict[str
     }
 
 
-PROVIDER_HANDOFF_ACTIONS: dict[str, tuple[str, dict[str, Any]]] = definitions(_schema, _string)
-
-
 def _intent_hash(session_id: str, target: str, provider_family: str | None, include_ambient: bool) -> str:
     payload = json.dumps(
         {
@@ -111,22 +102,19 @@ def _intent_hash(session_id: str, target: str, provider_family: str | None, incl
 
 
 def _receipt(record: dict[str, Any], *, effective_state: str | None = None) -> dict[str, Any]:
-    """Return ONLY non-sensitive LH7 receipt fields (never secret material)."""
+    """Return strictly the five non-sensitive LH7 receipt fields (never secrets or internal reasons)."""
     state = effective_state or record['state']
-    out: dict[str, Any] = {
+    return {
         'requestId': record['requestId'],
         'state': state,
         'providerLabel': record.get('providerLabel'),
         'target': record['target'],
         'deliveryMode': record.get('deliveryMode'),
     }
-    if record.get('reason') and state != 'granted':
-        out['reason'] = record['reason']
-    return out
 
 
 def _public_option(opt: dict[str, Any]) -> dict[str, Any]:
-    """Strip internal digest when exposing option choices on the consent card."""
+    """Strip server-only credentialDigest before rendering options on the consent card."""
     source_kind = opt.get('sourceKind')
     provenance = (
         f'Ambient process environment ({opt.get("envVar")}) — explicitly opted in by owner'
@@ -193,6 +181,17 @@ def _approval_card(record: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _settled_card_status(outcome: str) -> str:
+    """Map handoff outcomes strictly onto approval statuses recognized by update_blockers.py."""
+    if outcome == 'granted':
+        return 'allow'
+    if outcome == 'declined':
+        return 'deny'
+    if outcome == 'expired':
+        return 'expired'
+    return 'retired'
+
+
 class ProviderHandoffs:
     """Durable, once-only owner-consented static API key handoff coordinator."""
 
@@ -209,7 +208,7 @@ class ProviderHandoffs:
         self._expiry_timers.clear()
 
     def request_hash(self, approval_id: str) -> str:
-        """Compute canonical SHA-256 request hash binding the consent card & exact option digests."""
+        """Return canonical SHA-256 request hash over public consent-card fields (never credentialDigest)."""
         rid = approval_id[len(APPROVAL_PREFIX):] if approval_id.startswith(APPROVAL_PREFIX) else approval_id
         record = self._records.get(rid)
         if record is None:
@@ -227,7 +226,7 @@ class ProviderHandoffs:
                 'deliveryMode': record.get('deliveryMode'),
                 'replacesExisting': bool(record.get('replacesExisting')),
                 'includeAmbientEnv': bool(record.get('includeAmbientEnv')),
-                'options': record.get('options', []),
+                'options': [_public_option(o) for o in record.get('options', [])],
                 'expiresAt': record.get('expiresAt'),
             },
             sort_keys=True,
@@ -249,18 +248,18 @@ class ProviderHandoffs:
         self._records[record['requestId']] = record
 
     def _load_and_reconcile_on_startup(self) -> None:
-        """Reconcile in-progress and unanswered handoffs truthfully across host restart (LH7).
+        """Reconcile in-progress, unanswered, and cleanup-pending handoffs on host startup (LH7).
 
-        - ``pending_approval`` (never approved before restart) -> ``failed`` (``host_restarted``).
-        - ``delivering`` (delivery started before crash / post-commit persistence failed) ->
-          clean up any interrupted ``.handoff-*.tmp`` file and record truthful ``unknown``.
+        - ``pending_approval`` -> ``failed`` (``host_restarted``), card settled as ``expired``.
+        - ``delivering`` -> truthful ``unknown`` (``interrupted_during_delivery``), card settled as ``retired``.
+        - Any record (delivering or terminal) with non-null ``cleanupTempFile`` retries safe temp cleanup
+          and clears ``cleanupTempFile`` ONLY after confirmed removal or absence.
         """
         rows = self.service.db.execute(
             'SELECT id, value FROM shell_records WHERE kind = ?',
             (HANDOFF_RECORD_KIND,),
         ).fetchall()
         now = self._now()
-        dirty_sessions: set[str] = set()
         for row in rows:
             try:
                 record = json.loads(row[1])
@@ -269,35 +268,47 @@ class ProviderHandoffs:
             if not isinstance(record, dict) or not record.get('requestId'):
                 continue
             rid = str(record['requestId'])
+            changed = False
             state = record.get('state')
+
+            # Retry interrupted temp-file cleanup on ANY record that still carries cleanupTempFile.
+            temp_name = record.get('cleanupTempFile') or record.get('tempFileName')
+            if temp_name and record.get('deliveryMode') == 'private-file':
+                if cleanup_interrupted_temp_file(record['target'], temp_name):
+                    record['cleanupTempFile'] = None
+                    record['tempFileName'] = None
+                    changed = True
+                else:
+                    record['cleanupTempFile'] = temp_name
+                    changed = True
+
             if state == 'pending_approval':
                 record['state'] = 'failed'
                 record['reason'] = 'host_restarted'
                 record['updatedAt'] = now
-                self._store_record(record)
-                self._update_session_card(record, status='expired', reason='host_restarted', dirty=dirty_sessions)
+                changed = True
+                self._update_session_card(record, status='expired', outcome='failed', reason='host_restarted')
             elif state == 'delivering':
-                temp_name = record.get('tempFileName')
-                if temp_name and record.get('deliveryMode') == 'private-file':
-                    cleanup_interrupted_temp_file(record['target'], temp_name)
                 record['state'] = 'unknown'
                 record['reason'] = 'interrupted_during_delivery'
-                record['tempFileName'] = None
                 record['updatedAt'] = now
+                changed = True
+                self._update_session_card(record, status='retired', outcome='unknown', reason='interrupted_during_delivery')
+
+            if changed:
                 self._store_record(record)
-                self._update_session_card(record, status='unknown', reason='interrupted_during_delivery', dirty=dirty_sessions)
             else:
                 self._records[rid] = record
-        # AppService.__init__ runs _save_full immediately after startup reconcilers,
-        # persisting any updated approval cards cleanly without a premature scoped publish.
+        # AppService.__init__ runs _save_full right after startup reconcilers, persisting
+        # any updated approval cards without a premature scoped publish.
 
     def _update_session_card(
         self,
         record: dict[str, Any],
         *,
         status: str,
+        outcome: str | None = None,
         reason: str | None = None,
-        dirty: set[str] | None = None,
     ) -> None:
         sid = record.get('sessionId')
         if not sid:
@@ -312,10 +323,10 @@ class ProviderHandoffs:
         for approval in session.get('approvals', []):
             if approval.get('id') == aid:
                 approval['status'] = status
+                if outcome:
+                    approval['handoffOutcome'] = outcome
                 if reason:
                     approval['resolutionReason'] = reason
-                if dirty is not None:
-                    dirty.add(sid)
                 break
 
     def _cancel_timer(self, request_id: str) -> None:
@@ -355,21 +366,8 @@ class ProviderHandoffs:
         record['reason'] = 'expired'
         record['updatedAt'] = self._now()
         self._store_record(record)
-        self._update_session_card(record, status='expired', reason='expired')
+        self._update_session_card(record, status='expired', outcome='failed', reason='expired')
         return True
-
-    def prune_expired(self, session_id: str | None = None) -> bool:
-        """Synchronously expire any past-TTL pending handoffs (safe to call under service.lock)."""
-        dirty: set[str] = set()
-        for record in list(self._records.values()):
-            if session_id and record.get('sessionId') != session_id:
-                continue
-            if record.get('state') == 'pending_approval' and self._expire_if_needed(record):
-                dirty.add(record['sessionId'])
-        if dirty:
-            self.service._publish_changes(sessions=dirty)
-            return True
-        return False
 
     def _effective_state(self, record: dict[str, Any]) -> str:
         """Truthful outward state: a non-in-flight 'delivering' row is always 'unknown'."""
@@ -379,11 +377,16 @@ class ProviderHandoffs:
         return state
 
     def _resolve_session_id(self, args: dict[str, Any], origin: str, caller_session_id: str | None) -> str:
-        sid = args.get('sessionId') or caller_session_id or self.service.state.get('selectedSessionId')
+        if origin == 'agent':
+            if not caller_session_id:
+                raise AppError('Agent provider handoff requests require a registered calling session.', 403)
+            sid = args.get('sessionId') or caller_session_id
+            if sid != caller_session_id:
+                raise AppError('Provider handoff requests belong to the calling conversation.', 403)
+        else:
+            sid = args.get('sessionId') or caller_session_id or self.service.state.get('selectedSessionId')
         if not sid:
             raise AppError('Select or specify a session for provider handoff.', 400)
-        if origin == 'agent' and caller_session_id and sid != caller_session_id:
-            raise AppError('Provider handoff requests belong to the calling conversation.', 403)
         self.service._session(sid)
         return sid
 
@@ -410,6 +413,7 @@ class ProviderHandoffs:
         request_id: str,
         intent_hash: str,
         session_id: str,
+        origin: str,
     ) -> dict[str, Any] | None:
         existing = self._records.get(request_id)
         if existing is None:
@@ -430,8 +434,31 @@ class ProviderHandoffs:
         }
         if eff == 'pending_approval':
             out['approvalId'] = f'{APPROVAL_PREFIX}{request_id}'
-            out['requestHash'] = existing.get('requestHash')
+            if origin == 'ui':
+                out['requestHash'] = existing.get('requestHash')
         return out
+
+    def _enforce_pending_limits(self, session_id: str, canonical_target: str) -> None:
+        session_pending = 0
+        for rec in list(self._records.values()):
+            if rec.get('sessionId') != session_id:
+                continue
+            if self._expire_if_needed(rec):
+                self.service._publish_changes(sessions={session_id})
+            if rec.get('state') == 'pending_approval':
+                session_pending += 1
+                if rec.get('target') == canonical_target:
+                    raise AppError(
+                        f'A provider handoff request for {canonical_target} is already awaiting owner consent in this session.',
+                        409,
+                        code='handoff_pending_limit',
+                    )
+        if session_pending >= MAX_PENDING_PER_SESSION:
+            raise AppError(
+                'Too many provider handoff requests are awaiting owner consent in this session.',
+                409,
+                code='handoff_pending_limit',
+            )
 
     def _save_windows_unavailable(
         self,
@@ -487,13 +514,14 @@ class ProviderHandoffs:
         async with self.service.lock:
             sid = self._resolve_session_id(args, origin, caller_session_id)
             intent_hash = _intent_hash(sid, canonical_target, provider_family, include_ambient)
-            dup = self._check_idempotent_existing(request_id, intent_hash, sid)
+            dup = self._check_idempotent_existing(request_id, intent_hash, sid, origin)
             if dup is not None:
                 return dup
 
             if is_windows_platform():
                 return self._save_windows_unavailable(request_id, sid, intent_hash, canonical_target, secret_name)
 
+            self._enforce_pending_limits(sid, canonical_target)
             target = inspect_target(canonical_target)
             eligible, ineligible = discover_connections(
                 target_display_name=target.display_name,
@@ -544,7 +572,7 @@ class ProviderHandoffs:
                 'providerLabel': None,
                 'state': 'pending_approval',
                 'reason': None,
-                'tempFileName': None,
+                'cleanupTempFile': None,
                 'createdAt': now,
                 'updatedAt': now,
                 'expiresAt': now + HANDOFF_TTL_SECONDS,
@@ -559,13 +587,15 @@ class ProviderHandoffs:
             session.setdefault('approvals', []).append(card)
             self.service._publish_changes(sessions={sid})
             self._schedule_expiry(record)
-            return {
+            response: dict[str, Any] = {
                 'accepted': True,
                 'duplicate': False,
                 'approvalId': card['id'],
-                'requestHash': request_hash,
                 'result': _receipt(record),
             }
+            if origin == 'ui':
+                response['requestHash'] = request_hash
+            return response
 
     async def _status(
         self,
@@ -587,16 +617,9 @@ class ProviderHandoffs:
     def _validate_decision_preconditions(
         self,
         args: dict[str, Any],
-        origin: str,
         session: dict[str, Any],
         record: dict[str, Any],
     ) -> None:
-        if origin != 'ui':
-            raise AppError(
-                'Provider handoff consent requires the authenticated owner UI and cannot be decided by an agent or Full access.',
-                403,
-                code='owner_consent_required',
-            )
         expected_hash = args.get('expectedRequestHash')
         if not isinstance(expected_hash, str) or not expected_hash.strip():
             raise AppError(
@@ -663,30 +686,17 @@ class ProviderHandoffs:
             )
         return live_target, resolved
 
-    def _select_option_id(self, record: dict[str, Any], args: dict[str, Any]) -> str:
-        option_id = args.get('optionId')
-        if not option_id:
-            options = record.get('options') or []
-            if len(options) == 1:
-                return options[0]['optionId']
-            raise AppError(
-                'Select which eligible provider connection to hand off (optionId).',
-                400,
-                code='missing_handoff_option',
-            )
-        return str(option_id)
-
     def _commit_terminal_or_unknown(
         self,
         session: dict[str, Any],
         record: dict[str, Any],
-        *,
-        card_status: str,
     ) -> dict[str, Any]:
         """Commit terminal outcome; if persistence fails post-delivery, report truthful unknown."""
+        outcome = record['state']
+        card_status = _settled_card_status(outcome)
         try:
             self._store_record(record)
-            self._update_session_card(record, status=card_status, reason=record.get('reason'))
+            self._update_session_card(record, status=card_status, outcome=outcome, reason=record.get('reason'))
             self.service._publish_changes(sessions={session['id']})
             return _receipt(record)
         except Exception:
@@ -704,7 +714,7 @@ class ProviderHandoffs:
                 self._store_record(record)
             except Exception:
                 pass
-            self._update_session_card(record, status='unknown', reason='post_commit_persistence_failed')
+            self._update_session_card(record, status='retired', outcome='unknown', reason='post_commit_persistence_failed')
             return _receipt(record, effective_state='unknown')
 
     async def decide(
@@ -719,6 +729,12 @@ class ProviderHandoffs:
         """Handle user-only ``approval.respond`` for ``provider-handoff:<requestId>``."""
         if callable(admission_check):
             admission_check()
+        if origin != 'ui':
+            raise AppError(
+                'Provider handoff consent requires the authenticated owner UI and cannot be decided by an agent or Full access.',
+                403,
+                code='owner_consent_required',
+            )
         approval_id = str(args['id'])
         if not approval_id.startswith(APPROVAL_PREFIX):
             raise AppError('Not a provider handoff approval ID.', 400)
@@ -735,23 +751,31 @@ class ProviderHandoffs:
             if record is None or record.get('sessionId') != sid:
                 raise AppError('Provider handoff approval not found.', 404)
 
-            if record['state'] == 'delivering':
-                if request_id in self._in_flight:
-                    raise AppError(
-                        'Provider handoff delivery is already in progress.',
-                        409,
-                        code='handoff_in_progress',
-                    )
-                receipt = _receipt(record, effective_state='unknown')
+            eff_state = self._effective_state(record)
+            if eff_state == 'delivering':
+                raise AppError(
+                    'Provider handoff delivery is already in progress.',
+                    409,
+                    code='handoff_in_progress',
+                )
+            if eff_state == 'unknown':
+                # Always return the saved indeterminate receipt without re-delivering,
+                # regardless of whether command_id was supplied (LH7).
                 return {
                     'accepted': True,
                     'duplicate': True,
-                    'result': receipt,
+                    'result': _receipt(record, effective_state='unknown'),
                     **({'state': self.service.browser_state()} if include_state else {}),
                 }
-
-            if record['state'] in TERMINAL_STATES:
-                if command_id and record.get('decisionCommandId') == command_id:
+            if eff_state in TERMINAL_STATES:
+                same_cmd = bool(command_id and record.get('decisionCommandId') == command_id)
+                same_hash_no_cmd = (
+                    not command_id
+                    and args.get('expectedRequestHash') == record.get('requestHash')
+                    and ((eff_state == 'granted' and decision in {'allow', 'approve'})
+                         or (eff_state == 'declined' and decision in {'deny', 'reject'}))
+                )
+                if same_cmd or same_hash_no_cmd:
                     return {
                         'accepted': True,
                         'duplicate': True,
@@ -759,12 +783,12 @@ class ProviderHandoffs:
                         **({'state': self.service.browser_state()} if include_state else {}),
                     }
                 raise AppError(
-                    f'Provider handoff already resolved ({record["state"]}). Create a new requestId for a new handoff.',
+                    f'Provider handoff already resolved ({eff_state}). Create a new requestId for a new handoff.',
                     409,
                     code='handoff_already_resolved',
                 )
 
-            self._validate_decision_preconditions(args, origin, session, record)
+            self._validate_decision_preconditions(args, session, record)
 
             if decision in {'deny', 'reject'}:
                 self._cancel_timer(request_id)
@@ -773,7 +797,7 @@ class ProviderHandoffs:
                 record['decisionCommandId'] = command_id
                 record['updatedAt'] = self._now()
                 self._store_record(record)
-                self._update_session_card(record, status='deny', reason='owner_declined')
+                self._update_session_card(record, status='deny', outcome='declined', reason='owner_declined')
                 self.service._publish_changes(sessions={sid})
                 return {
                     'accepted': True,
@@ -781,25 +805,45 @@ class ProviderHandoffs:
                     **({'state': self.service.browser_state()} if include_state else {}),
                 }
 
-            option_id = self._select_option_id(record, args)
+            option_id = args.get('optionId')
+            if not isinstance(option_id, str) or not option_id.strip():
+                raise AppError(
+                    'Select an explicit eligible provider connection (optionId) to approve key handoff.',
+                    400,
+                    code='missing_handoff_option',
+                )
+            option_id = option_id.strip()
+
             live_target, resolved = self._verify_live_binding(record, option_id)
             temp_name = make_temp_filename(request_id) if live_target.delivery_mode == 'private-file' else None
+            allow_replace = bool(record.get('replacesExisting'))
 
+            # Copy-before-store so a Phase-1 persistence failure leaves pending_approval intact.
+            delivering_record = {
+                **record,
+                'state': 'delivering',
+                'selectedOptionId': option_id,
+                'providerLabel': resolved.provider_label,
+                'cleanupTempFile': temp_name,
+                'decisionCommandId': command_id,
+                'updatedAt': self._now(),
+            }
+            self._store_record(delivering_record)
             self._cancel_timer(request_id)
-            record['state'] = 'delivering'
-            record['selectedOptionId'] = option_id
-            record['providerLabel'] = resolved.provider_label
-            record['tempFileName'] = temp_name
-            record['decisionCommandId'] = command_id
-            record['updatedAt'] = self._now()
-            self._store_record(record)
+            record = delivering_record
             self._in_flight.add(request_id)
 
         # --- Phase 2: execute target I/O outside service.lock without blocking the event loop ---
         delivery_outcome = 'unknown'
         delivery_reason: str | None = 'delivery_interrupted'
         try:
-            await asyncio.to_thread(deliver_secret, live_target, resolved.secret_value, temp_name=temp_name)
+            await asyncio.to_thread(
+                deliver_secret,
+                live_target,
+                resolved.secret_value,
+                temp_name=temp_name,
+                allow_replace=allow_replace,
+            )
             delivery_outcome = 'granted'
             delivery_reason = None
         except HandoffUncertainError as exc:
@@ -815,10 +859,9 @@ class ProviderHandoffs:
                 record['state'] = delivery_outcome
                 record['reason'] = delivery_reason
                 if delivery_outcome in {'granted', 'failed'}:
-                    record['tempFileName'] = None
+                    record['cleanupTempFile'] = None
                 record['updatedAt'] = self._now()
-                card_status = 'allow' if delivery_outcome == 'granted' else delivery_outcome
-                receipt = self._commit_terminal_or_unknown(session, record, card_status=card_status)
+                receipt = self._commit_terminal_or_unknown(session, record)
 
         return {
             'accepted': True,
