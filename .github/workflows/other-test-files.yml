@@ -86,6 +86,7 @@ on:
       - tests/test_sandbox_guest_reach.py
       - tests/test_sealed_bundle_bytecode.py
       - tests/test_browser_handoff.py
+      - tests/test_question_fields.py
       - tests/test_setup_proxy.py
       - tests/test_stage2a0.py
       - tests/test_stage2b1_streaming.py
@@ -199,6 +200,7 @@ jobs:
           tests/test_sandbox_guest_reach.py
           tests/test_sealed_bundle_bytecode.py
           tests/test_browser_handoff.py
+          tests/test_question_fields.py
           tests/test_setup_proxy.py
           tests/test_stage2a0.py
           tests/test_stage2b1_streaming.py
