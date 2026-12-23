@@ -7,6 +7,7 @@ from contextlib import nullcontext
 from dataclasses import asdict, is_dataclass
 import inspect
 import json
+import logging
 from pathlib import Path
 import re
 import subprocess
@@ -14,9 +15,109 @@ import uuid
 
 from .host.config import app_home, write_private
 
+LOG = logging.getLogger(__name__)
 REDACTED = "[REDACTED]"
 SECTIONS = ("providers", "tools", "hooks")
 PLAN_KEYS = {*SECTIONS, "session", "agents", "spawn", "context", "instruction"}
+_MEDIA_RESTART_MSG = "Session media construction was invalidated; restart this chat before changing tools or providers."
+_MEDIA_BUSY_MSG = "Cannot change session configuration while a media request or configuration transition is active."
+
+
+def _module_tools_map(configurator):
+    """Isolated read of Foundation's module-to-tool mapping for toggle preflight."""
+    mapping = getattr(getattr(configurator, "_state", None), "_module_to_tools", None)
+    return mapping if isinstance(mapping, dict) else None
+
+
+def _media_graph_usable(state):
+    """Classify a mounted media construction state using public Foundation APIs only."""
+    receipt = state.bridge.graph_receipt
+    if receipt is not None:
+        return state.bridge.validate_receipt(receipt)
+    return state.graph.participants_evidence().get("state") == "open"
+
+
+def _media_graph_busy(state):
+    """True when entry failed on a still-healthy graph (active request or transition)."""
+    receipt = state.bridge.graph_receipt
+    if receipt is not None:
+        return state.bridge.validate_receipt(receipt)
+    return state.graph.participants_evidence().get("state") == "open"
+
+
+def _preflight_toggle(configurator, coordinator, section, name, enabled, *, is_module=False):
+    """Validate target before entering a media transition. Returns False for idempotent no-op."""
+    if not isinstance(name, str) or not name:
+        raise ValueError(f"A non-empty {section[:-1] if section.endswith('s') else section} name is required")
+    snapshot_fn = getattr(configurator, "snapshot", None)
+    if not callable(snapshot_fn):
+        return True
+    snapshot = snapshot_fn()
+    if not isinstance(snapshot, dict) or section not in snapshot or not isinstance(snapshot[section], dict):
+        return True
+    disabled = set(snapshot[section].get("disabled") or ())
+    if section == "tools":
+        mounted = coordinator.get("tools") or {}
+        mapping = _module_tools_map(configurator)
+        if is_module or (mapping is not None and name in mapping and name not in mounted and name not in disabled):
+            if mapping is None:
+                return True
+            if name not in mapping:
+                raise ValueError(f"Module {name!r} not found in module-to-tool mapping.")
+            members = mapping[name]
+            if not enabled:
+                missing = [m for m in members if m not in mounted and m not in disabled]
+                if missing:
+                    raise ValueError(f"Tool {missing[0]!r} in module {name!r} is not mounted.")
+                return any(m in mounted for m in members)
+            return any(m in disabled for m in members)
+        if not enabled:
+            if name in disabled:
+                return False
+            if name not in mounted:
+                raise ValueError(f"Tool or module {name!r} not found.")
+            return True
+        if name not in disabled:
+            raise ValueError(f"Tool or module {name!r} not in stash. Cannot enable.")
+        return True
+    if section == "providers":
+        mounted = coordinator.get("providers") or {}
+        if not enabled:
+            if name in disabled:
+                return False
+            if name not in mounted:
+                raise ValueError(f"Provider {name!r} not found.")
+            return True
+        if name not in disabled:
+            raise ValueError(f"Provider {name!r} not in stash. Cannot enable.")
+        return True
+    if section == "agents":
+        configured = coordinator.config.get("agents") or {}
+        if not enabled:
+            if name in disabled:
+                return False
+            if name not in configured:
+                raise ValueError(f"Agent {name!r} not found.")
+            return True
+        if name in configured:
+            return False
+        if name not in disabled:
+            raise ValueError(f"Agent {name!r} not in stash. Cannot enable.")
+        return True
+    if section == "context":
+        enabled_items = set(snapshot["context"].get("enabled") or ())
+        if not enabled:
+            if name in disabled:
+                return False
+            if name not in enabled_items:
+                raise ValueError(f"Context {name!r} not found.")
+            return True
+        if name in enabled_items:
+            return False
+        if name not in disabled:
+            raise ValueError(f"Context {name!r} not in stash. Cannot enable.")
+        return True
+    return True
 
 
 def credential_field(key, *, module=None):
@@ -262,7 +363,7 @@ class RuntimeControls:
         self.selection_binding = saved.get("selectionBinding")
         self._selection_unbound_override = saved.get("selectionBindingPending") is True
         if self.configurator:
-            await self.configurator.apply_saved_settings(saved.get("configurator", {}))
+            await self._restore_configurator(saved.get("configurator", {}))
         self.coordinator.session_state["goal"] = saved.get("goal")
         self.coordinator.session_state["task"] = saved.get("task")
         self.coordinator.session_state["configurationCheckpoint"] = saved.get("configurationCheckpoint")
@@ -686,28 +787,7 @@ class RuntimeControls:
             self.save_configuration(plan)
             return {"requiresRestart": True, "configuration": public_config(plan)}
         if operation == "configuration.toggle":
-            self.require_idle()
-            section, name, enabled = args.get("section"), args.get("name"), args.get("enabled")
-            if section not in {"tools", "providers", "agents", "context"} or not isinstance(enabled, bool):
-                raise ValueError("Live toggles support tools, providers, agents, and context; edit hooks with configuration.apply")
-            if not self.configurator:
-                raise ValueError("Session configurator is unavailable")
-            if section == "providers" and not enabled and len(self.coordinator.get("providers")) <= 1:
-                raise ValueError("At least one provider must remain enabled")
-            singular = {"tools":"tool", "providers":"provider", "agents":"agent", "context":"context"}[section]
-            suffix = "_enable" if enabled else "_disable"
-            if section == "tools" and any(identity(row)==name for row in self.coordinator.config.get("tools",[])):
-                function = getattr(self.configurator,"tool" + suffix + "_module")
-            else:
-                function = getattr(self.configurator, singular + suffix)
-            if section == "agents" and not enabled and name in self.coordinator.config.get("agents", {}):
-                # Retain runtime edits/additions, not only the initial bundle.
-                self.agent_definitions[name] = copy.deepcopy(self.coordinator.config["agents"][name])
-            result = function(name)
-            if inspect.isawaitable(result):
-                await result
-            await self.checkpoint()
-            return self.configuration()
+            return await self._toggle_configuration(args)
         if operation == "catalog.inspect":
             discovery = self.coordinator.get_capability("skills_discovery")
             skills = discovery.list_skills() if discovery else []
@@ -1027,6 +1107,158 @@ class RuntimeControls:
             raise ValueError("Bundle references exceed the 500 file portable export limit")
         return result
 
+    async def _restore_configurator(self, saved_configurator):
+        if not saved_configurator:
+            return
+        from .host.media import downgrade_media, hook_configuration
+        view_bound = self.coordinator.get_capability("web.configurator.view_bound") is True
+        if not view_bound:
+            await self.configurator.apply_saved_settings(saved_configurator)
+            return
+
+        def fallback_native():
+            snapshot_fn = getattr(self.configurator, "snapshot", None)
+            snapshot = snapshot_fn() if callable(snapshot_fn) else {}
+            if isinstance(snapshot, dict) and any(
+                isinstance(row, dict) and row.get("disabled") for row in snapshot.values()
+            ):
+                raise RuntimeError(
+                    "Session media construction was invalidated after global settings disabled components; restart this chat."
+                )
+            downgrade_media(self.coordinator, "media-seal-refused")
+            from amplifier_foundation import SessionConfigurator
+            self.configurator = SessionConfigurator(self.session, self.prepared)
+            self.coordinator.register_capability("web.configurator", self.configurator)
+            self.coordinator.register_capability("web.configurator.view_bound", False)
+
+        state = self.coordinator.get_capability("web.media.construction")
+        if state is None or not _media_graph_usable(state):
+            fallback_native()
+            await self.configurator.apply_saved_settings(saved_configurator)
+            return
+        phase = hook_configuration(self.coordinator)
+        try:
+            phase.__enter__()
+        except ValueError:
+            fallback_native()
+            await self.configurator.apply_saved_settings(saved_configurator)
+            return
+        try:
+            await self.configurator.apply_saved_settings(saved_configurator)
+        except BaseException as exc:
+            phase.__exit__(type(exc), exc, exc.__traceback__)
+            raise
+        try:
+            phase.__exit__(None, None, None)
+        except ValueError:
+            downgrade_media(self.coordinator, "media-seal-refused")
+
+    async def _toggle_configuration(self, args):
+        self.require_idle()
+        section, name, enabled = args.get("section"), args.get("name"), args.get("enabled")
+        if section not in {"tools", "providers", "agents", "context"} or not isinstance(enabled, bool):
+            raise ValueError("Live toggles support tools, providers, agents, and context; edit hooks with configuration.apply")
+        if not self.configurator:
+            raise ValueError("Session configurator is unavailable")
+        if section == "providers" and not enabled and len(self.coordinator.get("providers")) <= 1:
+            raise ValueError("At least one provider must remain enabled")
+        singular = {"tools": "tool", "providers": "provider", "agents": "agent", "context": "context"}[section]
+        suffix = "_enable" if enabled else "_disable"
+        is_module = section == "tools" and any(identity(row) == name for row in self.coordinator.config.get("tools", []))
+        if is_module:
+            function = getattr(self.configurator, "tool" + suffix + "_module")
+        else:
+            function = getattr(self.configurator, singular + suffix)
+        if not _preflight_toggle(self.configurator, self.coordinator, section, name, enabled, is_module=is_module):
+            return self.configuration()
+
+        from .host.media import apply_pending_adapters_direct, flush_adapters, hook_configuration
+
+        async def run_toggle():
+            if section == "agents" and not enabled and name in self.coordinator.config.get("agents", {}):
+                # Retain runtime edits/additions, not only the initial bundle.
+                self.agent_definitions[name] = copy.deepcopy(self.coordinator.config["agents"][name])
+            if section == "tools" and enabled:
+                restore_scope = self.coordinator.get_capability("web.work_guard_restore_scope")
+                guard_tools = self.coordinator.get_capability("web.work_guard_tools")
+                try:
+                    with restore_scope() if callable(restore_scope) else nullcontext():
+                        result = function(name)
+                        if inspect.isawaitable(result):
+                            await result
+                    if callable(guard_tools):
+                        guard_tools()
+                        await flush_adapters(self.coordinator)
+                except BaseException:
+                    if callable(guard_tools):
+                        guard_tools()
+                    apply_pending_adapters_direct(self.coordinator)
+                    raise
+                return
+            result = function(name)
+            if inspect.isawaitable(result):
+                await result
+
+        state = self.coordinator.get_capability("web.media.construction")
+        view_bound = self.coordinator.get_capability("web.configurator.view_bound") is True
+        needs_view = section in {"tools", "providers"} and view_bound
+        if state is None or not _media_graph_usable(state):
+            if needs_view:
+                raise ValueError(_MEDIA_RESTART_MSG)
+            await run_toggle()
+            await self.checkpoint()
+            return self.configuration()
+        phase = hook_configuration(self.coordinator)
+        try:
+            phase.__enter__()
+        except ValueError:
+            if _media_graph_busy(state):
+                raise ValueError(_MEDIA_BUSY_MSG) from None
+            if needs_view:
+                raise ValueError(_MEDIA_RESTART_MSG) from None
+            await run_toggle()
+            await self.checkpoint()
+            return self.configuration()
+        try:
+            await run_toggle()
+        except BaseException as exc:
+            phase.__exit__(type(exc), exc, exc.__traceback__)
+            raise
+        try:
+            phase.__exit__(None, None, None)
+        except ValueError:
+            LOG.warning("Session media reseal failed after configuration toggle (%s)", section)
+        await self.checkpoint()
+        return self.configuration()
+
+    async def _emit_mode_transition(self, event, payload, *, next_mode):
+        from .host.media import hook_configuration
+        session_state = self.coordinator.session_state
+        state = self.coordinator.get_capability("web.media.construction")
+        if state is None or not _media_graph_usable(state):
+            await self.coordinator.hooks.emit(event, payload)
+            session_state["active_mode"] = next_mode
+            return
+        phase = hook_configuration(self.coordinator)
+        try:
+            phase.__enter__()
+        except ValueError:
+            if _media_graph_busy(state):
+                raise ValueError(_MEDIA_BUSY_MSG) from None
+            await self.coordinator.hooks.emit(event, payload)
+            session_state["active_mode"] = next_mode
+            return
+        try:
+            await self.coordinator.hooks.emit(event, payload)
+            session_state["active_mode"] = next_mode
+        except BaseException as exc:
+            phase.__exit__(type(exc), exc, exc.__traceback__)
+            raise
+        try:
+            phase.__exit__(None, None, None)
+        except ValueError:
+            LOG.warning("Session media reseal failed after mode transition (%s)", event)
+
     async def mode(self, operation, args):
         state = self.coordinator.session_state
         discovery = state.get("mode_discovery")
@@ -1040,8 +1272,11 @@ class RuntimeControls:
         previous = state.get("active_mode")
         if operation == "mode.clear":
             if previous:
-                await self.coordinator.hooks.emit("mode:cleared", {"name":previous,"previous_mode":previous})
-            state["active_mode"] = None
+                await self._emit_mode_transition(
+                    "mode:cleared", {"name": previous, "previous_mode": previous}, next_mode=None
+                )
+            else:
+                state["active_mode"] = None
         else:
             definition = discovery.find(args.get("name")) if discovery else None
             if not definition:
@@ -1050,8 +1285,9 @@ class RuntimeControls:
             if name != previous:
                 payload = {key:getattr(definition,key) for key in ("description","default_action","safe_tools","warn_tools","confirm_tools","block_tools") if hasattr(definition,key)}
                 payload.update({"old":previous,"new":name,"from_mode":previous,"to_mode":name} if previous else {"name":name,"mode":name})
-                await self.coordinator.hooks.emit("mode:changed" if previous else "mode:activated",payload)
-                state["active_mode"] = name
+                await self._emit_mode_transition(
+                    "mode:changed" if previous else "mode:activated", payload, next_mode=name
+                )
         hooks = state.get("mode_hooks")
         if hooks and hasattr(hooks, "reset_warnings"):
             hooks.reset_warnings()

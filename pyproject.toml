@@ -1,6 +1,6 @@
 [project]
 name = "amplifier-unified"
-version = "0.145.21"
+version = "0.145.23"
 description = "A local voice-first Amplifier workspace with a shared user and agent interface"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -203,4 +203,4 @@ latest_promotion = {}
 # Track 1.5 packaged runtime refresh: { "X.Y.Z" = "required" } defers automatic
 # workflow_run delivery so this version is delivered only with freshly rebuilt
 # native candidates across every declared target. Ordinary releases reset to {}.
-runtime_refresh = { "0.145.21" = "required" }
+runtime_refresh = { "0.145.23" = "required" }

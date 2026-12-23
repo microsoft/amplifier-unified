@@ -1210,6 +1210,8 @@ class Worker:
                 self.start_config.pop('bundleReplacement', None)
                 self.start_config.pop('_preserveConfiguration', None)
                 self.controls.persist()
+                from amplifier_web.host.media import ensure_pre_seal_media
+                ensure_pre_seal_media(self.session.coordinator)
             if config.get('_executionRuntime') is not None:
                 from amplifier_web.execution_suspension import Suspension
                 held, gate, activation = self.shared_handle, self.activation_gate, self.activation
@@ -1282,6 +1284,8 @@ class Worker:
             with startup_timing.phase('worker.ownership.register'):
                 await self.ownership.register()
             self.capture_manager_failures()
+            from amplifier_web.host.media import ensure_pre_seal_media
+            ensure_pre_seal_media(self.session.coordinator)
             await self.start_execution()
             report["tools"] = list(self.session.coordinator.get("tools"))
             # Keep absolute module sources and full mount plans on disk. The UI

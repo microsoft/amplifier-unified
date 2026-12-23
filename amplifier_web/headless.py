@@ -227,6 +227,8 @@ async def run(args, *, config=None):
                 # A terminal must not race that decision with a prompt or Deny.
                 return
             for approval in pending:
+                if approval.get('requiresHuman') is True:
+                    continue
                 decision='deny'
                 if sys.stdin.isatty():
                     print(approval.get('prompt','Approval required'),file=sys.stderr)
