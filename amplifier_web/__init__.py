@@ -1,2 +1,2 @@
 """Amplifier's local web host."""
-__version__ = "0.145.22"
+__version__ = "0.145.23"
