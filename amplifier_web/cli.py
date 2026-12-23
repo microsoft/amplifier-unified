@@ -24,6 +24,29 @@ _DEFERRED_BIND_DELAYS = (2.0, 5.0, 10.0, 20.0, 30.0, 60.0, 60.0, 60.0)
 _DEFERRED_BIND_SHUTDOWN_TIMEOUT = 15.0
 
 
+def run_service_status(data_dir: Path, *, wait: int = 0, as_json: bool = False, verbose: bool = False) -> None:
+    """Shared read-only `service status` body used by both cli.main and packaged status observation."""
+    import subprocess
+    from . import deployment_service
+    try:
+        if sys.platform == "win32":
+            for stream in (getattr(sys, "stdout", None), getattr(sys, "stderr", None)):
+                if callable(getattr(stream, "reconfigure", None)):
+                    try:
+                        stream.reconfigure(errors="backslashreplace")
+                    except (OSError, ValueError):
+                        pass
+        from .installation_health import status, display
+        result = asyncio.run(status(data_dir, wait=wait, maintenance=True))
+        display(result, as_json=as_json, verbose=verbose)
+        if verbose and not as_json:
+            deployment_service.command("status", data_dir)
+        if not result["ok"]:
+            raise SystemExit(1)
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+        raise SystemExit(f"Service status did not complete: {exc}") from None
+
+
 def _data_dir(value: str | None) -> Path:
     from .host.config import app_home
     if value and browser_entry.is_windows():
@@ -1319,20 +1342,7 @@ def main():
                 if result.get('backup'):
                     print(f"Previous definition saved at: {result['backup']}")
             elif args.service_command == "status":
-                if sys.platform == "win32":
-                    for stream in (getattr(sys, "stdout", None), getattr(sys, "stderr", None)):
-                        if callable(getattr(stream, "reconfigure", None)):
-                            try:
-                                stream.reconfigure(errors="backslashreplace")
-                            except (OSError, ValueError):
-                                pass
-                from .installation_health import status, display
-                result = asyncio.run(status(data_dir, wait=args.wait, maintenance=True))
-                display(result, as_json=args.json, verbose=args.verbose)
-                if args.verbose and not args.json:
-                    deployment_service.command("status", data_dir)
-                if not result['ok']:
-                    raise SystemExit(1)
+                run_service_status(data_dir, wait=args.wait, as_json=args.json, verbose=args.verbose)
             elif args.service_command == "uninstall":
                 deployment_service.uninstall(data_dir)
             else:

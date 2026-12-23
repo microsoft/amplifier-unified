@@ -262,7 +262,7 @@ def test_no_browser_launch_composes_existing_background_owner_without_reinstall(
     from amplifier_web import windows_installation
     calls = []
     monkeypatch.setattr(consumer, "installation", lambda root: (root, {"kind": kind}))
-    monkeypatch.setattr(consumer, "environment", lambda *a: {})
+    monkeypatch.setattr(consumer, "environment", lambda *a, **kw: {})
     async def prepare(root, launcher, env, *, identity, progress):
         assert callable(identity) and callable(env)
         assert progress == steps.append
@@ -285,7 +285,7 @@ def address_launch(tmp_path, monkeypatch, *, answer, kinds=("in-use",)):
     from amplifier_web import windows_installation
     events = []
     monkeypatch.setattr(consumer, "installation", lambda root: (root, {}))
-    monkeypatch.setattr(consumer, "environment", lambda *a: {})
+    monkeypatch.setattr(consumer, "environment", lambda *a, **kw: {})
     pending = list(kinds)
     async def prepare(root, launcher, env, *, identity, progress):
         if progress is not None:
@@ -348,7 +348,7 @@ def test_noninteractive_launch_gets_the_refusal_without_a_dialog_or_change(tmp_p
 def test_pending_certificate_review_does_not_issue_browser_grant(tmp_path, monkeypatch):
     from amplifier_web import windows_installation, deployment, browser_entry, updates
     monkeypatch.setattr(consumer, "installation", lambda root: (root, {}))
-    monkeypatch.setattr(consumer, "environment", lambda *a: {})
+    monkeypatch.setattr(consumer, "environment", lambda *a, **kw: {})
     async def prepared(*args, identity, progress):
         return {"background": True, "created": False, "health": {"ok": True}}
     monkeypatch.setattr(windows_installation, "prepare_background", prepared)
@@ -528,7 +528,7 @@ def test_a_start_that_fails_takes_its_sign_and_its_lock_away_before_the_failure_
     events = []
     recorded_start(monkeypatch, events)
     monkeypatch.setattr(consumer, "installation", lambda root: (root, {}))
-    monkeypatch.setattr(consumer, "environment", lambda *a: {})
+    monkeypatch.setattr(consumer, "environment", lambda *a, **kw: {})
     monkeypatch.setattr(windows_consumer_shell, "listed", lambda root: True)
     folder_state(monkeypatch, tmp_path, "whole")
 
@@ -659,7 +659,7 @@ def test_first_setup_creates_the_identity_in_this_process_and_hands_windows_that
         tmp_path, monkeypatch, first_setup):
     from amplifier_web import windows_installation, deployment, browser_entry, windows_tls
     monkeypatch.setattr(consumer, "installation", lambda root: (root, {}))
-    monkeypatch.setattr(consumer, "environment", lambda *a: {})
+    monkeypatch.setattr(consumer, "environment", lambda *a, **kw: {})
     config = {"saved": "configuration"}
     monkeypatch.setattr(deployment, "load_server_config", lambda home: config)
     created = []
@@ -762,7 +762,7 @@ def test_consumer_maintenance_uses_normal_owner_stop_and_preserves_files(tmp_pat
     from amplifier_web import installation_health, windows_installation, windows_service
     events = []
     monkeypatch.setattr(consumer, "installation", lambda root: (root, {}))
-    monkeypatch.setattr(consumer, "environment", lambda *a: {})
+    monkeypatch.setattr(consumer, "environment", lambda *a, **kw: {})
     monkeypatch.setattr(windows_installation, "owner_notice", lambda text, confirm:
                         events.append(("confirm", confirm)) or confirmed)
     async def working(home):
@@ -789,7 +789,7 @@ def test_failed_maintenance_names_its_cause_and_next_step_not_the_old_generic_te
     from amplifier_web import deployment, installation_health, windows_installation, windows_service
     notices, written = [], []
     monkeypatch.setattr(consumer, "installation", lambda root: (root, {}))
-    monkeypatch.setattr(consumer, "environment", lambda *a: {})
+    monkeypatch.setattr(consumer, "environment", lambda *a, **kw: {})
     monkeypatch.setattr(consumer.sys, "stdout", None)
     monkeypatch.setattr(windows_installation, "owner_notice",
                         lambda text, confirm=False: notices.append((text, confirm)) or True)
@@ -1057,7 +1057,7 @@ def test_stop_and_uninstall_name_an_entry_that_was_not_confirmed_and_a_next_step
     from amplifier_web import deployment, installation_health, windows_installation, windows_service
     notices, written = [], []
     monkeypatch.setattr(consumer, "installation", lambda root: (root, {}))
-    monkeypatch.setattr(consumer, "environment", lambda *a: {})
+    monkeypatch.setattr(consumer, "environment", lambda *a, **kw: {})
     monkeypatch.setattr(consumer.sys, "stdout", None)
     monkeypatch.setattr(windows_installation, "owner_notice",
                         lambda text, confirm=False: notices.append((text, confirm)) or True)
@@ -1112,7 +1112,7 @@ def test_status_window_names_an_entry_that_was_not_confirmed(tmp_path, monkeypat
     async def status(home):
         return result
     monkeypatch.setattr(consumer, "installation", lambda root: (root, {}))
-    monkeypatch.setattr(consumer, "environment", lambda *a: {})
+    monkeypatch.setattr(consumer, "environment", lambda *a, **kw: {})
     monkeypatch.setattr(consumer.sys, "stdout", None)
     monkeypatch.setattr(installation_health, "status", status)
     monkeypatch.setattr(windows_installation, "owner_notice", lambda text, **kw: shown.append(text) or True)

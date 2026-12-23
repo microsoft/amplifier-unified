@@ -293,6 +293,52 @@ async def start_installed(root):
     return await observe_installed(root, verify_files=True)
 
 
+def _parse_wait(raw_wait):
+    if not raw_wait.isdigit():
+        return None
+    wait = int(raw_wait)
+    return wait if 0 <= wait <= 120 else None
+
+
+def _parse_readonly_service_status(arguments):
+    """Parse exact read-only `service status` invocations for the fast path, else return None.
+
+    Mirrors cli.py's argparse grammar: `--data-dir` is accepted only before
+    `service`, and only `--json`, `--verbose`, and `--wait <0..120>` are accepted
+    after `service status`. Any `--workspace`, unknown flag, or other command
+    returns None so it takes the full verification + delegation path.
+    """
+    items = list(arguments)
+    index = 0
+    while index < len(items):
+        if items[index] == "--data-dir":
+            if index + 1 >= len(items):
+                return None
+            index += 2
+        elif items[index].startswith("--data-dir="):
+            index += 1
+        else:
+            break
+    if items[index:index + 2] != ["service", "status"]:
+        return None
+    as_json, verbose, wait = False, False, 0
+    rest = iter(items[index + 2:])
+    for arg in rest:
+        if arg == "--json":
+            as_json = True
+        elif arg == "--verbose":
+            verbose = True
+        elif arg == "--wait" or arg.startswith("--wait="):
+            raw = next(rest, None) if arg == "--wait" else arg.partition("=")[2]
+            parsed = _parse_wait(raw) if raw is not None else None
+            if parsed is None:
+                return None
+            wait = parsed
+        else:
+            return None
+    return {"as_json": as_json, "verbose": verbose, "wait": wait}
+
+
 def main(argv=None):
     """The native command entry delegates to the ordinary app CLI and updater."""
     import argparse
@@ -303,10 +349,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     root, value = installation(args.root)
     home = locations.home(root)
-    record(home)
+    installed_record = record(home)
     arguments = args.arguments[1:] if args.arguments[:1] == ["--"] else args.arguments
+    readonly_service_status = _parse_readonly_service_status(arguments)
+    verify_files = arguments != ["--consumer-setup-observe"] and readonly_service_status is None
     from .windows_consumer import environment
-    os.environ.update(environment(root, value, verify_files=arguments != ["--consumer-setup-observe"]))
+    os.environ.update(environment(root, value, verify_files=verify_files))
     if arguments in (["--consumer-setup-observe"], ["--consumer-setup-service"]):
         operation = observe_installed if arguments == ["--consumer-setup-observe"] else start_installed
         print(json.dumps(asyncio.run(operation(root)), sort_keys=True))
@@ -316,6 +364,19 @@ def main(argv=None):
             raise ValueError("This command belongs to another data folder.")
         if argument.startswith("--data-dir=") and Path(argument.partition("=")[2]) != home:
             raise ValueError("This command belongs to another data folder.")
+    if readonly_service_status is not None:
+        from . import application_generations as generations
+        from .app_updates import version_tuple
+        active = generations.active(home)
+        if (active is not None
+                and active.get("bootstrap") == installed_record["installation"]
+                and version_tuple(value["version"]) <= version_tuple(active["version"])):
+            _observe_active(active)
+        from .host_dependencies import prepare_environment
+        prepare_environment()
+        from .cli import run_service_status
+        run_service_status(home, **readonly_service_status)
+        return
     sys.argv = [str(root / "bin/amplifier-unified.exe"), *arguments]
     from .application_generations import delegate
     delegate()

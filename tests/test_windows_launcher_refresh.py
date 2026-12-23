@@ -1773,33 +1773,40 @@ def test_successful_refresh_notifies_desktop_tray_after_commit(installed, monkey
     from amplifier_web import windows_consumer_desktop as desktop
     notified = []
 
-    def fake_launch(root, *, background=False):
+    def fake_launch(root, *, background=False, recycle_headless=False, created_before=None, stats=None):
         assert refresher.unfinished(installed.home) is None
-        notified.append((Path(root), background))
+        if stats is not None:
+            stats.update({'candidates': 1, 'excluded': 0, 'closed': 1})
+        notified.append((Path(root), background, recycle_headless, created_before))
         return True
 
+    monkeypatch.setattr(desktop, 'current_filetime', lambda: 133700000000000000)
     monkeypatch.setattr(desktop, 'launch', fake_launch)
     service = Service(installed.root)
     result = run(installed, service)
     assert result['ok'] and result['state'] == 'refreshed'
-    assert notified == [(installed.root, True)]
+    assert notified == [(installed.root, True, True, 133700000000000000)]
+    assert result['desktopRecycle'] == {'launched': True, 'candidates': 1, 'excluded': 0, 'closed': 1}
 
 
 def test_slow_first_start_notifies_desktop_once_after_second_ready(installed, monkeypatch):
     from amplifier_web import windows_consumer_desktop as desktop
     notified = []
-    monkeypatch.setattr(desktop, 'launch', lambda root, *, background=False: notified.append((Path(root), background)) or True)
+    monkeypatch.setattr(
+        desktop, 'launch',
+        lambda root, *, background=False, **kw: notified.append((Path(root), background, kw.get('recycle_headless'))) or True,
+    )
     service = Service(installed.root)
     service.results = [False, True]
     result = run(installed, service)
     assert result['ok'] and result['state'] == 'refreshed'
-    assert notified == [(installed.root, True)]
+    assert notified == [(installed.root, True, True)]
 
 
 def test_desktop_notification_error_does_not_fail_or_rollback_committed_refresh(installed, monkeypatch):
     import subprocess
     from amplifier_web import windows_consumer_desktop as desktop
-    monkeypatch.setattr(desktop, 'launch', lambda root, *, background=False: (_ for _ in ()).throw(
+    monkeypatch.setattr(desktop, 'launch', lambda root, *, background=False, **kw: (_ for _ in ()).throw(
         subprocess.CalledProcessError(1, ['Amplifier.exe'])))
     service = Service(installed.root)
     result = run(installed, service)
@@ -1810,7 +1817,7 @@ def test_desktop_notification_error_does_not_fail_or_rollback_committed_refresh(
 def test_backup_retention_failure_still_succeeds_and_notifies_desktop(installed, monkeypatch):
     from amplifier_web import windows_consumer_desktop as desktop
     notified = []
-    monkeypatch.setattr(desktop, 'launch', lambda root, *, background=False: notified.append((Path(root), background)) or True)
+    monkeypatch.setattr(desktop, 'launch', lambda root, *, background=False, **kw: notified.append((Path(root), background)) or True)
     monkeypatch.setattr(refresher, '_retain_for_cleanup', lambda *a, **kw: (_ for _ in ()).throw(OSError('disk full')))
     service = Service(installed.root)
     result = run(installed, service)
@@ -1821,7 +1828,7 @@ def test_backup_retention_failure_still_succeeds_and_notifies_desktop(installed,
 def test_rollback_restart_notifies_desktop_only_when_restarted_and_ready(installed, monkeypatch):
     from amplifier_web import windows_consumer_desktop as desktop
     notified = []
-    monkeypatch.setattr(desktop, 'launch', lambda root, *, background=False: notified.append((Path(root), background)) or True)
+    monkeypatch.setattr(desktop, 'launch', lambda root, *, background=False, **kw: notified.append((Path(root), background)) or True)
     installed.fail['install'] = True
     service = Service(installed.root)
     result = run(installed, service)
@@ -1878,7 +1885,7 @@ def test_rollback_restart_notifies_desktop_only_when_restarted_and_ready(install
 def test_setup_driven_refresh_never_notifies_desktop(installed, monkeypatch):
     from amplifier_web import windows_consumer_desktop as desktop
     notified = []
-    monkeypatch.setattr(desktop, 'launch', lambda root, *, background=False: notified.append((Path(root), background)) or True)
+    monkeypatch.setattr(desktop, 'launch', lambda root, *, background=False, **kw: notified.append((Path(root), background)) or True)
     service = Service(installed.root, up=False)
     selected = refresher.plan(service, installed.home)
     selected['setupBaseline'] = {'manifestSha256': 'a' * 64, 'snapshot': {'ok': True}}
@@ -1893,7 +1900,15 @@ def test_setup_driven_refresh_never_notifies_desktop(installed, monkeypatch):
 def test_settle_automatic_notifies_only_when_restart_confirms_ready(installed, monkeypatch):
     from amplifier_web import windows_consumer_desktop as desktop
     notified = []
-    monkeypatch.setattr(desktop, 'launch', lambda root, *, background=False: notified.append((Path(root), background)) or True)
+
+    def fake_launch(root, *, background=False, recycle_headless=False, created_before=None, stats=None):
+        if stats is not None:
+            stats.update({'candidates': 1, 'excluded': 0, 'closed': 1})
+        notified.append((Path(root), background, recycle_headless, created_before))
+        return True
+
+    monkeypatch.setattr(desktop, 'current_filetime', lambda: 133700000000000001)
+    monkeypatch.setattr(desktop, 'launch', fake_launch)
 
     # Case 1: stoppedApp + service restarted + ready=True -> notifies once; replay does not re-notify.
     service = Service(installed.root, up=False)
@@ -1901,9 +1916,10 @@ def test_settle_automatic_notifies_only_when_restart_confirms_ready(installed, m
     record = refresher._automatic_record(installed.home, request, state='stopped', stoppedApp=True)
     settled = asyncio.run(refresher._settle_automatic(service, installed.home, request, record, 1))
     assert settled['state'] == 'settled'
-    assert notified == [(installed.root, True)]
+    assert settled['desktopRecycle'] == {'launched': True, 'candidates': 1, 'excluded': 0, 'closed': 1}
+    assert notified == [(installed.root, True, True, 133700000000000001)]
     assert auto(installed, service, request)['state'] == 'settled'
-    assert notified == [(installed.root, True)]
+    assert notified == [(installed.root, True, True, 133700000000000001)]
 
     # Case 2: stoppedApp + service restarted + ready=False -> does not notify.
     notified.clear()

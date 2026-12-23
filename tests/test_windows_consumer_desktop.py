@@ -892,3 +892,215 @@ def test_close_running_uses_pinned_handles_and_waits_for_references_to_settle(tm
     assert closed == [201, 202]
     assert terminated == [502]
     assert closed_handles == [501, 502]
+
+
+def test_walk_ancestry_uses_system_times_fallback_for_inaccessible_parent(monkeypatch):
+    # Simulates a non-elevated scheduled task whose parent is SYSTEM svchost.exe (OpenProcess denied).
+    created = {100: 5000}
+    monkeypatch.setattr(desktop, '_pid_created', lambda pid, *, kernel: created.get(pid))
+    parents = {100: 50, 50: 10, 10: 4, 4: 0}
+    sys_times = {100: 5000, 50: 2000, 10: 1000, 4: 500}
+    ancestors, broken_at = desktop._walk_ancestry(100, parents, kernel=object(), system_times=sys_times)
+    assert ancestors == {100, 50, 10, 4}
+    assert broken_at is None
+
+    # Empty fallback table (e.g. self-check failed) preserves fail-closed broken_at.
+    ancestors2, broken_at2 = desktop._walk_ancestry(100, parents, kernel=object(), system_times={})
+    assert ancestors2 == {100}
+    assert broken_at2 == 5000
+
+
+def test_close_running_only_headless_enforces_session_entrypoint_visibility_cutoff_and_toctou(tmp_path, monkeypatch):
+    root = tmp_path / 'Amplifier'
+    desktop_dir = root / desktop.FOLDER
+    desktop_dir.mkdir(parents=True)
+    entrypoint = desktop_dir / 'Amplifier.exe'
+    helper_exe = desktop_dir / 'helper.exe'
+    entrypoint.write_bytes(b'MZ')
+    helper_exe.write_bytes(b'MZ')
+
+    # Candidates:
+    # 201: headless, same session, exact entrypoint, old -> CLOSED
+    # 202: visible window -> PRESERVED
+    # 203: different session -> PRESERVED
+    # 204: helper.exe (not entrypoint) -> PRESERVED
+    # 205: newer than created_before -> PRESERVED
+    # 206: headless at snapshot, opens visible window before TerminateProcess (TOCTOU) -> PRESERVED
+    # 207: _process_created returns None -> PRESERVED (fail closed)
+    pinned = [
+        {'pid': 201, 'handle': 501, 'image': str(entrypoint)},
+        {'pid': 202, 'handle': 502, 'image': str(entrypoint)},
+        {'pid': 203, 'handle': 503, 'image': str(entrypoint)},
+        {'pid': 204, 'handle': 504, 'image': str(helper_exe)},
+        {'pid': 205, 'handle': 505, 'image': str(entrypoint)},
+        {'pid': 206, 'handle': 506, 'image': str(entrypoint)},
+        {'pid': 207, 'handle': 507, 'image': str(entrypoint)},
+    ]
+    state = {item['handle']: 258 for item in pinned}
+    sessions = {201: 1, 202: 1, 203: 2, 204: 1, 205: 1, 206: 1, 207: 1}
+    times = {501: 1000, 502: 1000, 503: 1000, 504: 1000, 505: 6000, 506: 1000, 507: None}
+    terminated, closed_handles = [], []
+
+    class FakeKernel:
+        def WaitForSingleObject(self, handle, _ms):
+            return state[handle]
+
+        def TerminateProcess(self, handle, _code):
+            terminated.append(handle)
+            state[handle] = 0
+            return 1
+
+        def CloseHandle(self, handle):
+            closed_handles.append(handle)
+            return 1
+
+    # Visibility snapshots: initial={202}, before 201={202}, before 206={202, 206} (user opened window!).
+    vis_seq = iter([{202}, {202}, {202, 206}])
+    monkeypatch.setattr(desktop.sys, 'platform', 'win32')
+    monkeypatch.setattr(desktop, '_kernel32', FakeKernel)
+    monkeypatch.setattr(desktop, '_open_verified_desktop_handles', lambda r, *, kernel: list(pinned))
+    monkeypatch.setattr(desktop, '_interactive_session_id', lambda *, kernel=None: 1)
+    monkeypatch.setattr(desktop, '_pid_session_id', lambda pid, *, kernel: sessions.get(pid))
+    monkeypatch.setattr(desktop, '_pids_with_visible_windows', lambda: next(vis_seq))
+    monkeypatch.setattr(desktop, '_process_created', lambda handle, *, kernel: times.get(handle))
+    monkeypatch.setattr(
+        application_retention, 'process_references',
+        lambda paths: pytest.fail('only_headless must skip PowerShell process_references settle loop'),
+    )
+
+    stats = {}
+    closed = desktop.close_running(
+        root, only_headless=True, created_before=5000,
+        require_created_before=True, entrypoint=entrypoint, stats=stats,
+    )
+    assert closed == [201]
+    assert terminated == [501]
+    assert set(closed_handles) == {501, 502, 503, 504, 505, 506, 507}
+    assert stats == {'candidates': 7, 'excluded': 6, 'closed': 1}
+
+
+def test_close_running_only_headless_fails_closed_on_missing_cutoff_non_interactive_or_enum_failure(tmp_path, monkeypatch):
+    root = tmp_path / 'Amplifier'
+    desktop_dir = root / desktop.FOLDER
+    desktop_dir.mkdir(parents=True)
+    entrypoint = desktop_dir / 'Amplifier.exe'
+    entrypoint.write_bytes(b'MZ')
+
+    closed_handles = []
+    terminated = []
+
+    class FakeKernel:
+        def WaitForSingleObject(self, handle, _ms):
+            return 258
+
+        def TerminateProcess(self, handle, _code):
+            terminated.append(handle)
+            return 1
+
+        def CloseHandle(self, handle):
+            closed_handles.append(handle)
+            return 1
+
+    monkeypatch.setattr(desktop.sys, 'platform', 'win32')
+    monkeypatch.setattr(desktop, '_kernel32', FakeKernel)
+    monkeypatch.setattr(desktop, '_open_verified_desktop_handles',
+                        lambda r, *, kernel: [{'pid': 201, 'handle': 501, 'image': str(entrypoint)}])
+
+    # 1. Missing required cutoff -> fails closed before even opening handles.
+    assert desktop.close_running(root, only_headless=True, created_before=None, require_created_before=True) == []
+    assert terminated == []
+
+    # 2. Non-interactive window station / session 0 -> fails closed and closes handles.
+    monkeypatch.setattr(desktop, '_interactive_session_id', lambda *, kernel=None: None)
+    assert desktop.close_running(root, only_headless=True, created_before=5000) == []
+    assert terminated == [] and closed_handles == [501]
+
+    # 3. EnumWindows failure -> fails closed and closes handles.
+    closed_handles.clear()
+    monkeypatch.setattr(desktop, '_interactive_session_id', lambda *, kernel=None: 1)
+    monkeypatch.setattr(desktop, '_pids_with_visible_windows', lambda: None)
+    assert desktop.close_running(root, only_headless=True, created_before=5000) == []
+    assert terminated == [] and closed_handles == [501]
+
+
+def test_launch_verifies_before_recycling_and_retries_foreground_after_headless_close(tmp_path, monkeypatch, private):
+    import subprocess
+    value = request(tmp_path)
+    root = tmp_path / 'install'
+    root.mkdir()
+    monkeypatch.setattr(application_retention, 'process_references', lambda paths: False)
+    desktop.install(root, value)
+    complete(root, value)
+
+    # 1. Background recycle runs verified() BEFORE close_running(), and fails without killing if tampered.
+    events = []
+    monkeypatch.setattr(desktop, 'close_running', lambda *a, **kw: events.append(('close', kw)) or [201])
+    monkeypatch.setattr(desktop.subprocess, 'Popen', lambda cmd, **kw: events.append(('popen', cmd)))
+    assert desktop.launch(root, background=True, recycle_headless=True, created_before=5000)
+    assert [e[0] for e in events] == ['close', 'popen']
+    assert events[0][1]['only_headless'] is True
+    assert events[0][1]['require_created_before'] is True
+    assert events[0][1]['created_before'] == 5000
+    assert events[0][1]['entrypoint'] == root / desktop.FOLDER / 'Amplifier.exe'
+
+    # Tamper payload -> verified() raises before close_running() is ever called.
+    events.clear()
+    original = (root / desktop.FOLDER / 'Amplifier.exe').read_bytes()
+    (root / desktop.FOLDER / 'Amplifier.exe').write_bytes(b'tampered')
+    with pytest.raises(ValueError):
+        desktop.launch(root, background=True, recycle_headless=True, created_before=5000)
+    assert events == []
+    (root / desktop.FOLDER / 'Amplifier.exe').write_bytes(original)
+
+    # 2. Foreground launch retries once after closing a wedged headless tray process.
+    attempts = []
+
+    def flaky_run(cmd, **kw):
+        attempts.append(cmd)
+        if len(attempts) == 1:
+            raise subprocess.CalledProcessError(1, cmd)
+
+    events.clear()
+    monkeypatch.setattr(desktop.subprocess, 'run', flaky_run)
+    assert desktop.launch(root, background=False)
+    assert len(attempts) == 2
+    assert [e[0] for e in events] == ['close', 'popen']
+    assert events[0][1]['only_headless'] is True
+
+    # 3. Foreground launch re-raises if no headless process was closed (e.g. visible window preserved).
+    attempts.clear()
+    events.clear()
+    monkeypatch.setattr(desktop, 'close_running', lambda *a, **kw: [])
+    with pytest.raises(subprocess.CalledProcessError):
+        desktop.launch(root, background=False)
+    assert len(attempts) == 1
+    assert events == []
+
+
+@pytest.mark.skipif(desktop.sys.platform != 'win32', reason='native Win32 window enumeration check')
+def test_pids_with_visible_windows_distinguishes_real_hidden_and_visible_windows():
+    import ctypes
+    from ctypes import wintypes as W
+    user32 = ctypes.WinDLL('user32', use_last_error=True)
+    user32.CreateWindowExW.argtypes = [
+        W.DWORD, W.LPCWSTR, W.LPCWSTR, W.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        W.HWND, W.HMENU, W.HINSTANCE, ctypes.c_void_p,
+    ]
+    user32.CreateWindowExW.restype = W.HWND
+    user32.ShowWindow.argtypes = [W.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = W.BOOL
+    user32.DestroyWindow.argtypes = [W.HWND]
+    user32.DestroyWindow.restype = W.BOOL
+
+    own_pid = os.getpid()
+    hwnd = user32.CreateWindowExW(0, 'STATIC', 'AmplifierTest', 0, 0, 0, 10, 10, None, None, None, None)
+    assert hwnd
+    try:
+        before = desktop._pids_with_visible_windows()
+        assert isinstance(before, set) and own_pid not in before
+        user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
+        after = desktop._pids_with_visible_windows()
+        assert isinstance(after, set) and own_pid in after
+    finally:
+        user32.DestroyWindow(hwnd)

@@ -129,16 +129,19 @@ cover running/stopped results, fresh manifest/source checks, wrong release
 identities, missing interpreters and changes during admission.
 
 An installed Windows `--consumer-setup-observe` (`windows_consumer_payload.main`
-and `observe_installed`) follows the same read-only separation for both the
-baseline payload (`runtime(..., verify_files=False)`) and any selected active
+and `observe_installed`), read-only `service status` (`windows_consumer_payload.main`
+for exact `service status` flags without `--workspace`), and the Start-menu
+`windows_consumer --status` check follow the same read-only separation for both
+the baseline payload (`runtime(..., verify_files=False)`) and any selected active
 application generation (`selected_runtime(..., verify_files=False)` for packaged
 generations, or `bootstrap_identity` plus `Scripts/pythonw.exe` regular-file
-checks for legacy generations): it verifies the private installation record, task
+checks for legacy generations): they verify the private installation record, task
 ownership, qualification bindings, manifest digest/schema/source/version/target,
 and interpreter regular-file presence without hashing every payload member or
-running the 30-second graph probe, and reads current health in a single pass
-(`status(home, wait=0)`) with an active-generation recheck. Explicit service-start
-(`--consumer-setup-service`), launch, and maintenance paths retain complete
+running the 30-second graph probe, and run status observation directly from the
+stable command without delegating execution to an unhashed generation. Explicit
+service-start (`--consumer-setup-service`), `runtime status`, launch, stop,
+uninstall, and setup/maintenance paths (including `--workspace`) retain complete
 payload and graph verification; this status observation is not complete
 executable-integrity evidence and has not yet been timed on native Windows.
 

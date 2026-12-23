@@ -73,6 +73,7 @@ class _Follow:
     remove_tries: int = 0
     remove_after: float = 0
     unsaved: bool = False
+    reconciled: bool = False
 
 
 def _state(manager):
@@ -340,6 +341,36 @@ async def _release(manager):
         await update_drain.finish(manager, 'withdrawn')
 
 
+def _observed_launcher(manager, follow):
+    """Read the installed launcher's actual version off the event loop. Never raises."""
+    if follow.spec is None:
+        return None
+    try:
+        from . import windows_launcher_refresh as refresh
+        from .windows_consumer_payload import bootstrap as task_bootstrap
+        prefix = task_bootstrap(follow.spec.python, manager.home)
+        version = (refresh.launcher_facts(prefix) or {}).get('version')
+        return {'version': version} if isinstance(version, str) and version else None
+    except Exception:
+        return None
+
+
+async def _reconcile_settled(manager, follow):
+    saved = _saved(manager)
+    if follow.reconciled or follow.spec is None or saved.get('phase') != 'done':
+        return
+    follow.reconciled = True
+    observed = await asyncio.to_thread(_observed_launcher, manager, follow)
+    if observed is None:
+        return
+    patch = {**saved, 'launcher': observed}
+    app_version = (saved.get('app') or {}).get('version')
+    if app_version is not None:
+        patch['launcherObserved'] = observed.get('version') == app_version
+    if patch != saved:
+        await manager.publish(launcherRefresh=patch)
+
+
 async def _finish(manager, follow, result, step=None):
     from . import windows_launcher_refresh as refresh
     with refresh.try_lock(manager.home) as locked:
@@ -370,8 +401,17 @@ async def _finish(manager, follow, result, step=None):
             'generation': request['target']['generation'], 'automatic': True}
     attempt = {**attempt, 'result': result, 'step': step}
     follow.phase = _result_phase(result)
-    await _publish(manager, follow, attempt=attempt, **(
-        {'retryAfter': time.time() + 300} if result == 'withdrawn' else {}))
+    extra = {'retryAfter': time.time() + 300} if result == 'withdrawn' else {}
+    if result == 'refreshed' and not follow.facts and follow.spec is not None:
+        observed = await asyncio.to_thread(_observed_launcher, manager, follow)
+        target = request.get('target')
+        confirmed = bool(observed and target and observed.get('version') == target.get('version'))
+        extra['launcherObserved'] = confirmed
+        if observed is not None:
+            extra['launcher'] = observed
+        if confirmed:
+            extra['app'] = target
+    await _publish(manager, follow, attempt=attempt, **extra)
     await _remove(manager, follow)
     return True
 
@@ -584,6 +624,7 @@ async def _consider(manager, follow):
             await asyncio.sleep(1)
         return
     if not follow.facts:
+        await _reconcile_settled(manager, follow)
         return
     facts, saved = follow.facts, _saved(manager)
     generation = facts['app']['generation']
@@ -657,7 +698,7 @@ def project(manager) -> None:
         component_wait = (action == 'install' and base.get('status') == 'waiting'
                           and base.get('action') == 'connect' and not base.get('actionRequired'))
         if phase == 'done':
-            if base.get('status') == 'current':
+            if base.get('status') == 'current' and saved.get('launcherObserved') is not False:
                 row['detail'] = (base.get('detail', '') + ' ' + detail).strip()
         elif follow.request or base.get('status') in {'current', 'unchecked'} or component_wait:
             row = {'status': status, 'title': title, 'detail': detail,
