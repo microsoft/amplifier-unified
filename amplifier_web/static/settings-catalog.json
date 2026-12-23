@@ -1287,13 +1287,15 @@
           ],
           "writeActions": [
             "computers.connect",
-            "computers.select"
+            "computers.select",
+            "computers.setClientDefault"
           ],
           "keywords": [
             "desktop",
             "browser use",
             "computer use",
-            "Reach"
+            "Reach",
+            "browser default"
           ],
           "sections": [
             {
@@ -1310,6 +1312,20 @@
                   ],
                   "writeActions": [
                     "computers.select"
+                  ]
+                },
+                {
+                  "label": "Default for this browser",
+                  "keywords": [
+                    "browser default",
+                    "default computer",
+                    "remote computer"
+                  ],
+                  "readActions": [
+                    "computers.list"
+                  ],
+                  "writeActions": [
+                    "computers.setClientDefault"
                   ]
                 },
                 {
