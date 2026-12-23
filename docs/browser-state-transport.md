@@ -396,7 +396,7 @@ transcript checks and fresh canonical execution admission remain independent of
 cold discovery.
 
 After a completed pass with working notifications, cold reconciliation is due
-again after 15 minutes. Without notifications, or after an unavailable pass, a new
+again after 60 minutes. Without notifications, or after an unavailable pass, a new
 bounded pass is due after 60 seconds; losing a working watch shortens any later
 deadline. Neither failure restores eager whole-library background scans. Manual
 refresh requests a new bounded reconciliation pass. Discovery exposes its actual phase and last

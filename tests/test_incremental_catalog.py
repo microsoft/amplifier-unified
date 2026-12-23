@@ -1208,7 +1208,7 @@ def test_uncached_background_discovery_is_bounded_and_eventually_complete(
         pytest.fail('Incremental startup did not discover the cold library')
     assert len(observed) == delta['sessionCount'] == len(paths)
     assert [(path / 'transcript.jsonl').read_bytes() for path in paths] == originals
-    expected_delay = 900 if watching else 60
+    expected_delay = index.RECONCILE_INTERVAL if watching else index.UNWATCHED_RECONCILE_INTERVAL
     assert expected_delay - 1 < index._reconcile_at - time.monotonic() <= expected_delay
     index.close()
 
@@ -1225,7 +1225,7 @@ def test_lost_watch_shortens_recovery_deadline_and_discovers_unregistered_chat(
     monkeypatch.setattr(index, '_invalidations', lambda: (watching[0], set()))
     token, first = index.scan_changes()
     assert first['reconciliation']['phase'] == 'complete'
-    assert index._reconcile_at == 1900
+    assert index._reconcile_at == 1000.0 + index.RECONCILE_INTERVAL
     other = tmp_path / 'unregistered'
     other.mkdir()
     session(home, other, 'external-root', {'working_dir': str(other), 'bundle': 'anchors'})
