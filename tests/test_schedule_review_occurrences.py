@@ -585,7 +585,8 @@ async def test_env_referenced_relative_denial_rebinds_and_unset_env_fails_closed
         assert (await reader.execute({'file_path': str(source_ws / 'private' / 'parent.txt')})).success is False
         assert (await reader.execute({'file_path': str(target_ws / 'private' / 'child.txt')})).success is False
 
-        # Now verify an unset required env reference fails closed before creating any destination.
+        # Now verify an unset required env reference fails closed as skipped (never unknown)
+        # without creating a session or managed chat folder, and resumes cleanly once fixed.
         app.schedules.store.transition(sid, run['id'], ['accepted'], 'completed', now[0])
         update_settings(owner_settings_path, lambda s: s.update(overrides={
             'tool-filesystem': {'config': {
@@ -593,11 +594,107 @@ async def test_env_referenced_relative_denial_rebinds_and_unset_env_fails_closed
             }},
         }))
         before_sessions = len(app.state['sessions'])
+        chats_dir = app.data_dir / 'chats'
+        before_folders = set(chats_dir.iterdir()) if chats_dir.exists() else set()
         now[0] = app.schedules.store.get(sid, record['id'])['nextDue']
         await app.schedules.tick()
         saved = app.schedules.store.get(sid, record['id'])
         assert saved['status'] == 'needs_review'
         assert 'unset environment variable' in saved['reviewReason']
+        failed_run = app.schedules.store.runs(sid)[0]
+        assert failed_run['phase'] == 'skipped'
         assert len(app.state['sessions']) == before_sessions
+        assert (set(chats_dir.iterdir()) if chats_dir.exists() else set()) == before_folders
+
+        # Fixing the environment variable allows normal reviewed resume without reconciliation.
+        monkeypatch.setenv('SCHEDULE_TEST_UNSET_REQUIRED_DIR', 'env-secret')
+        preview = (await app.dispatch('schedule.preview', {
+            'sessionId': sid,
+            **{key: saved[key] for key in (
+                'prompt', 'spec', 'kind', 'missedRunPolicy', 'notificationPolicy',
+                'destination', 'newTaskTitle', 'newTaskMaxTurns',
+            )},
+        }))['result']
+        resumed = (await app.dispatch('schedule.resume', {
+            'sessionId': sid, 'id': record['id'], 'expectedRevision': saved['revision'],
+            'previewHash': preview['previewHash'],
+        }))['result']['schedule']
+        assert resumed['status'] == 'active'
+        now[0] = resumed['nextDue']
+        await app.schedules.tick()
+        next_run = app.schedules.store.runs(sid)[0]
+        assert next_run['id'] != failed_run['id']
+        assert next_run['phase'] == 'accepted' and next_run['creationConfirmed']
+        resumed_ws = Path(app._session(next_run['destinationSessionId'])['workspace']).resolve()
+        resumed_settings = read_yaml(settings_paths(resumed_ws, session_id=next_run['destinationSessionId'], global_only=True)['session'])
+        assert resumed_settings['overrides']['tool-filesystem']['config']['denied_read_paths'] == [
+            str(source_ws / 'env-secret'), str(resumed_ws / 'env-secret'),
+        ]
+    finally:
+        await app.close()
+
+
+@pytest.mark.parametrize('case', ['global_managed', 'global_workspace', 'project_workspace'])
+async def test_inherited_session_denials_never_shadow_global_or_workspace_denials(tmp_path, monkeypatch, case):
+    from pathlib import Path
+    from amplifier_module_tool_filesystem.read import ReadTool
+    from amplifier_module_tool_filesystem.write import WriteTool
+    from amplifier_web.host.config import read_config
+    from amplifier_web.host.session import _apply_host_policy
+
+    managed = case == 'global_managed'
+    app, runtime, now, sid = await fixture(tmp_path, monkeypatch, managed=managed)
+    try:
+        ws = Path(app._session(sid)['workspace']).resolve()
+        broader_secret = ((tmp_path / 'global-secret') if case.startswith('global_') else (ws / 'ws-secret')).resolve()
+        chat_secret = (ws / 'chat-secret').resolve()
+        for folder in (broader_secret, chat_secret):
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / 'data.txt').write_text('secret')
+
+        paths = settings_paths(ws, session_id=sid, global_only=managed)
+        broader_scope = 'global' if case.startswith('global_') else 'project'
+        update_settings(paths[broader_scope], lambda s: s.update(overrides={
+            'tool-filesystem': {'config': {
+                'denied_write_paths': [str(broader_secret)],
+                'denied_read_paths': [str(broader_secret)],
+            }},
+        }))
+        update_settings(paths['session'], lambda s: s.update(
+            config={'tools': [{
+                'module': 'tool-filesystem',
+                'id': 'custom-fs',
+                'config': {
+                    'denied_write_paths': [str(chat_secret)],
+                    'denied_read_paths': [str(chat_secret)],
+                },
+            }]},
+        ))
+
+        record, _ = await create(app, sid, now[0])
+        now[0] += 61
+        await app.schedules.tick()
+        run, = app.schedules.store.runs(sid)
+        assert run['phase'] == 'accepted' and run['creationConfirmed']
+        target_id = run['destinationSessionId']
+        target_ws = Path(app._session(target_id)['workspace']).resolve()
+
+        # Compose with real scoped read_config so global + workspace + session precedence runs verbatim.
+        cfg = read_config(target_ws, home=app.data_dir, session_id=target_id, global_only=managed)
+        bundle = SimpleNamespace(
+            tools=[{'module': 'tool-filesystem', 'config': {}}],
+            agents={},
+        )
+        _apply_host_policy(bundle, cfg)
+        mounted_fs = bundle.tools[0]['config']
+        coordinator = SimpleNamespace(hooks=SimpleNamespace(emit=AsyncMock()))
+        writer = WriteTool({**mounted_fs, 'working_dir': str(target_ws)}, coordinator)
+        reader = ReadTool({**mounted_fs, 'working_dir': str(target_ws)}, coordinator)
+
+        for folder in (broader_secret, chat_secret):
+            probe = folder / 'write.txt'
+            assert (await writer.execute({'file_path': str(probe), 'content': 'blocked'})).success is False
+            assert not probe.exists()
+            assert (await reader.execute({'file_path': str(folder / 'data.txt')})).success is False
     finally:
         await app.close()

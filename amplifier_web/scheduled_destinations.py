@@ -66,7 +66,10 @@ async def create_destination(schedules, current, run):
         # Creation or task configuration can have committed before a connection
         # failed. Save the reserved identity, never guess that a retry is safe.
         async with app.lock:
-            pre_effect = rejected or getattr(exc, 'code', None) == 'scheduled_workspace_unavailable'
+            pre_effect = rejected or getattr(exc, 'code', None) in {
+                'scheduled_workspace_unavailable',
+                'scheduled_precondition_failed',
+            }
             phase = 'skipped' if pre_effect else 'unknown'
             detail = ('New-task preparation stopped before the next effect: ' if pre_effect else
                       'New-task preparation outcome requires inspection; no automatic retry: ') + str(exc)[:500]

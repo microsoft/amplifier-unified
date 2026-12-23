@@ -5,11 +5,12 @@ from pathlib import Path
 import re
 import uuid
 
+from .errors import AppError
 from .host.config import MissingConfiguredEnvironment, as_dict, expand_environment, merge, write_private
 from .managed_chats import is_managed
 from .runtime_controls import public_config
 from .session_identity import native_id
-from .shared_settings import settings_paths, read_yaml, update_settings, overlay
+from .shared_settings import settings_paths, read_settings, read_yaml, update_settings, overlay
 from amplifier_scheduling.store import fingerprint
 
 
@@ -239,15 +240,15 @@ def _denied_overrides(settings):
     if not isinstance(settings, dict):
         return {}
     result = {}
-    fs_identities = set()
+    fs_identities = []
     configured = merge(as_dict(settings.get('modules')).get('tools') or [],
                        as_dict(settings.get('config')).get('tools') or [])
     for row in configured:
         if not isinstance(row, dict) or row.get('module') not in {'tool-filesystem', 'tool-apply-patch', 'tool-image', 'tool-search'}:
             continue
         identity = row.get('id') or row.get('instance_id') or row['module']
-        if row.get('module') == 'tool-filesystem' and identity != 'tool-filesystem':
-            fs_identities.add(identity)
+        if row.get('module') == 'tool-filesystem' and identity != 'tool-filesystem' and identity not in fs_identities:
+            fs_identities.append(identity)
         denied = _extract_denials(row.get('config'))
         if denied:
             result[identity] = {'config': merge(result.get(identity, {}).get('config', {}), denied)}
@@ -285,10 +286,14 @@ def _rebind_denied_overrides(denied, source_workspace, target_workspace):
         try:
             expanded = expand_environment(item)
         except MissingConfiguredEnvironment as exc:
-            raise ValueError(f'Cannot preserve scheduled file-access denial with unset environment variable: {exc}') from None
-        if not isinstance(expanded, str) or not expanded.strip():
+            raise AppError(
+                f'Cannot preserve scheduled file-access denial with unset environment variable: {exc}',
+                409,
+                code='scheduled_precondition_failed',
+            ) from None
+        if not isinstance(expanded, str):
             return [item]
-        candidate = Path(expanded).expanduser()
+        candidate = Path(expanded or '.').expanduser()
         if candidate.is_absolute():
             resolved = candidate.resolve()
             entries = [expanded]
@@ -336,7 +341,11 @@ def _validate_denied_environment(denied):
             try:
                 expand_environment(value)
             except MissingConfiguredEnvironment as exc:
-                raise ValueError(f'Cannot preserve scheduled file-access denial with unset environment variable: {exc}') from None
+                raise AppError(
+                    f'Cannot preserve scheduled file-access denial with unset environment variable: {exc}',
+                    409,
+                    code='scheduled_precondition_failed',
+                ) from None
         elif isinstance(value, list):
             for item in value:
                 check_value(item)
@@ -366,9 +375,7 @@ def scheduled_controls(service, source, *, selection):
     session_file = settings_paths(source['workspace'], session_id=native_id(source), global_only=is_managed(source))['session']
     denied = _denied_overrides(read_yaml(session_file))
     if denied:
-        target_hint = None if is_managed(source) else (source.get('workingDirectory') or source['workspace'])
-        if target_hint is None or Path(source['workspace']).expanduser().resolve() != Path(target_hint).expanduser().resolve():
-            _validate_denied_environment(denied)
+        _validate_denied_environment(denied)
         result['deniedOverrides'] = denied
         result['sourceWorkspace'] = source['workspace']
     return result
@@ -532,6 +539,13 @@ def apply(service, target, config):
         denied = copy.deepcopy(config['deniedOverrides'])
         if config.get('sourceWorkspace') and target.get('workspace'):
             denied = _rebind_denied_overrides(denied, config['sourceWorkspace'], target['workspace'])
+        # Session-scope overrides replace lower-scope keys; union inherited global/workspace
+        # deny lists so copying per-chat denials can never shadow broader deny rules.
+        inherited_denied = _denied_overrides(read_settings(target['workspace'], global_only=is_managed(target)))
+        for name, entry in denied.items():
+            base = inherited_denied.get(name, {}).get('config')
+            if base:
+                entry['config'] = _union_deny_lists(base, entry['config'])
         path = settings_paths(target['workspace'], session_id=identity, global_only=is_managed(target))['session']
         update_settings(path, lambda current: overlay(current, {'overrides': denied}))
     if 'controls' in config:
