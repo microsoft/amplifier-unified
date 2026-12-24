@@ -148,6 +148,74 @@ class WorkingExecution:
         # Without a matching operation-local binding, the normal read detaches.
         return self._complete(detach_current=True, borrow_stored=True)
 
+    def _native_activity_v3_turns(self):
+        """Read only turns for v3 native-activity selection without materializing nodes."""
+        if self.reference.get('executionProjection') != 3:
+            return None
+        return self._complete(detach_current=True, collections=('turns',), borrow_stored=True)
+
+    def _native_activity_v3_rollup(self):
+        """Return exact llm rollup if no v3 node has nativeHistory, else None."""
+        if self.reference.get('executionProjection') != 3:
+            return None
+        from . import execution_store
+        from .execution import rollup
+
+        if any(row.get('nativeHistory') for row in self.current['nodes']):
+            return None
+        changes = {records.key('nodes', row): row for row in self.current['nodes']}
+        budget = (
+            execution_store.ReadBudget(expected_generation=self._expected_generation)
+            if self._expected_generation is not None
+            else None
+        )
+        import sqlite3
+
+        try:
+            stored_rows = execution_store.read_native_activity_nodes(
+                self.db, self.reference, owner=self.owner, budget=budget,
+            )
+        except sqlite3.Error:
+            return None
+        llm_calls = []
+        seen_changes = set()
+        for identity, nh_value, llm_node in stored_rows:
+            if identity in changes:
+                row = changes[identity]
+                seen_changes.add(identity)
+                if row.get('kind') == 'llm':
+                    llm_calls.append(row)
+            elif identity not in self.admitted['nodes']:
+                if nh_value:
+                    return None
+                if llm_node is not None:
+                    llm_calls.append(llm_node)
+        unmatched_llm = [
+            (identity, row)
+            for identity, row in changes.items()
+            if identity not in seen_changes and row.get('kind') == 'llm'
+        ]
+        if unmatched_llm:
+            unmatched_ids = [identity for identity, _ in unmatched_llm]
+            if any(identity in self.admitted['nodes'] for identity in unmatched_ids) or (
+                execution_store.has_any_identities(
+                    self.db,
+                    self.reference,
+                    'nodes',
+                    unmatched_ids,
+                    owner=self.owner,
+                    budget=budget,
+                )
+            ):
+                # A previously stored non-llm node (admitted or unadmitted) was replaced by an llm node;
+                # preserve exact original fold order via complete node sequence.
+                full_nodes = self._complete(detach_current=True, collections=('nodes',), borrow_stored=True)['nodes']
+                if any(r.get('nativeHistory') for r in full_nodes):
+                    return None
+                return rollup([r for r in full_nodes if r.get('kind') == 'llm'])
+            llm_calls.extend(row for _, row in unmatched_llm)
+        return rollup(llm_calls)
+
     def usage_input(self):
         """Complete ordered accounting inputs, keeping current aliases live."""
         kinds = ('nodes', 'turns')

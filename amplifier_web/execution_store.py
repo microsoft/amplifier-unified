@@ -870,6 +870,76 @@ def read_usage(db, reference, *, owner=None, budget: ReadBudget | None = None) -
     }
 
 
+def read_native_activity_nodes(
+    db, reference, *, owner=None, budget: ReadBudget | None = None,
+) -> list[tuple[str, bool, dict | None]]:
+    """Read only llm/nativeHistory node projections without decoding tool/worker rows."""
+    sid, meta = _verify_header(db, reference, owner=owner, budget=budget)
+    if budget is not None:
+        _read_fields_checked(db, sid, meta[12], budget=budget)
+    rows = db.execute(
+        "SELECT identity, json_extract(value, '$.kind'), json_type(value, '$.phase'), "
+        "json_extract(value, '$.phase'), json_extract(value, '$.status'), "
+        "json_extract(value, '$.endedAt'), "
+        "CASE WHEN json_type(value, '$.usage') = 'object' "
+        "     THEN json_extract(value, '$.usage') ELSE NULL END, "
+        "CASE WHEN (json_type(value, '$.nativeHistory') IS NOT NULL "
+        "           AND json_type(value, '$.nativeHistory') NOT IN ('null', 'false')) "
+        "       OR (json_type(value, '$.usage') IS NOT NULL "
+        "           AND json_type(value, '$.usage') NOT IN ('null', 'object')) "
+        "       OR json_type(value, '$.endedAt') IN ('array', 'object') "
+        "       OR instr(value, 'NaN') > 0 "
+        "     THEN value ELSE NULL END "
+        "FROM execution_rows WHERE session_id=? AND kind='nodes' "
+        "AND (json_extract(value, '$.kind') = 'llm' "
+        "     OR (json_type(value, '$.nativeHistory') IS NOT NULL "
+        "         AND json_type(value, '$.nativeHistory') NOT IN ('null', 'false'))) "
+        "ORDER BY seq ASC",
+        (sid,),
+    ).fetchall()
+    result: list[tuple[str, bool, dict | None]] = []
+    for identity, kind, phase_type, phase, status, ended_at, usage_raw, full_raw in rows:
+        if full_raw is not None:
+            full = json.loads(full_raw)
+            has_nh = bool(full.get('nativeHistory'))
+            llm_node = full if full.get('kind') == 'llm' else None
+        else:
+            has_nh = False
+            llm_node = None
+            if kind == 'llm':
+                llm_node = {'kind': 'llm'}
+                if phase_type is not None:
+                    llm_node['phase'] = phase
+                if status is not None:
+                    llm_node['status'] = status
+                if ended_at is not None:
+                    llm_node['endedAt'] = ended_at
+                if usage_raw is not None:
+                    llm_node['usage'] = json.loads(usage_raw)
+        result.append((identity, has_nh, llm_node))
+    return result
+
+
+def has_any_identities(
+    db, reference, kind: str, identities, *, owner=None, budget: ReadBudget | None = None,
+) -> bool:
+    """Return True if any identity in `identities` exists in stored `kind` rows."""
+    items = tuple(identities)
+    if not items:
+        return False
+    sid, _ = _verify_header(db, reference, owner=owner, budget=budget)
+    for start in range(0, len(items), 500):
+        chunk = items[start : start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        row = db.execute(
+            f"SELECT 1 FROM execution_rows WHERE session_id=? AND kind=? AND identity IN ({placeholders}) LIMIT 1",
+            (sid, kind, *chunk),
+        ).fetchone()
+        if row is not None:
+            return True
+    return False
+
+
 def read_active(db, reference, *, owner=None, budget: ReadBudget | None = None) -> dict:
     sid, meta = _verify_header(db, reference, owner=owner, budget=budget)
     result = _read_fields_checked(db, sid, meta[12], budget=budget)

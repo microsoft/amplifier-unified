@@ -259,26 +259,33 @@ def _build_sqlite_chunk_state(raw_tree: dict, stored_tree: dict, parts: _SqliteD
         return None
     try:
         # Map each stored node identity and per-chunk live receipt keys for 128-row slices.
+        # Require unique string raw node IDs so raw-to-stored chunk attribution is strictly 1-to-1.
         node_chunk_ids: list[tuple[str, ...]] = []
         node_chunk_live_keys: list[frozenset[tuple]] = []
+        seen_raw_ids: set[str] = set()
         stored_idx = 0
         for start in range(0, len(raw_nodes), chunk):
             raw_slice = raw_nodes[start:start + chunk]
             ids_in_chunk: list[str] = []
             live_in_chunk: set[tuple] = set()
             for r in raw_slice:
-                if isinstance(r, dict):
-                    if (
-                        r.get('liveObservation')
-                        and r.get('kind') in ('llm', 'worker')
-                        and not r.get('nativeHistory')
-                    ):
-                        live_in_chunk.add((r.get('sessionId'), r.get('id')))
-                    if stored_idx < len(stored_nodes):
-                        srow = stored_nodes[stored_idx]
-                        if srow.get('id') == r.get('id'):
-                            ids_in_chunk.append(execution_store._key('nodes', srow))
-                            stored_idx += 1
+                if not isinstance(r, dict):
+                    return None
+                rid = r.get('id')
+                if not isinstance(rid, str) or rid in seen_raw_ids:
+                    return None
+                seen_raw_ids.add(rid)
+                if (
+                    r.get('liveObservation')
+                    and r.get('kind') in ('llm', 'worker')
+                    and not r.get('nativeHistory')
+                ):
+                    live_in_chunk.add((r.get('sessionId'), rid))
+                if stored_idx < len(stored_nodes):
+                    srow = stored_nodes[stored_idx]
+                    if srow.get('id') == rid:
+                        ids_in_chunk.append(execution_store._key('nodes', srow))
+                        stored_idx += 1
             node_chunk_ids.append(tuple(ids_in_chunk))
             node_chunk_live_keys.append(frozenset(live_in_chunk))
         if stored_idx != len(stored_nodes):
@@ -715,15 +722,14 @@ class ExecutionPreparation:
         encoded = b'{' + b','.join(fields) + b'}'
         return Prepared(encoded, hashlib.sha256(encoded).hexdigest(), len(encoded)), signature
 
-    def _try_incremental_retired_update(
-        self, db, identity: str, tree: dict, prev: SqliteExecutionEntry,
-        parts: _SqliteDigestParts, fields_arg: dict | None,
-    ) -> tuple[dict, int, _SqliteChunkState, bool] | None:
-        """Apply a localized 1-4 chunk retiredUsageNodes delta via replace_records()."""
+    def _plan_incremental_retired_update(
+        self, tree: dict, cs: _SqliteChunkState, parts: _SqliteDigestParts,
+        *, blocked_live_keys: frozenset[tuple] | set[tuple],
+    ) -> tuple[dict[str, dict | None], tuple[tuple[str, ...], ...], bool, set[tuple]] | None:
+        """Plan a localized 1-4 chunk retiredUsageNodes delta without mutating SQLite."""
         from . import execution_store
         from .session_projection import accounting_projection
 
-        cs = prev.chunk_state
         if not cs.canonical_retired or len(parts.retired_chunk_digests) < len(cs.retired_chunk_digests):
             return None
         old_r, new_r = cs.retired_chunk_digests, parts.retired_chunk_digests
@@ -744,6 +750,7 @@ class ExecutionPreparation:
         while len(new_retired_chunk_ids) < len(new_r):
             new_retired_chunk_ids.append(())
         retired_changes: dict[str, dict | None] = {}
+        retired_live_pairs: set[tuple] = set()
         lossless_dirty = True
         chunk = self.CHUNK
         for idx in dirty_idx:
@@ -758,7 +765,8 @@ class ExecutionPreparation:
                 return None
             if len(set(new_ids)) != len(new_ids) or any(ident in other_ids for ident in new_ids):
                 return None
-            if any((r.get('sessionId'), r.get('id')) in cs.live_node_receipt_keys for r in proj_slice):
+            slice_pairs = {(r.get('sessionId'), r.get('id')) for r in proj_slice}
+            if slice_pairs & blocked_live_keys:
                 return None
             # Reject any retired deletion, reordering, or cross-chunk insertion/shift;
             # only exact in-place edits (new_ids == old_ids) or pure tail appends in the
@@ -782,43 +790,29 @@ class ExecutionPreparation:
                     if new_retired_chunk_ids[prev_last_idx][:len(prev_old)] != prev_old:
                         return None
             other_ids.update(new_ids)
+            retired_live_pairs.update(slice_pairs)
             for ident, row in zip(new_ids, proj_slice):
                 retired_changes[ident] = row
             new_retired_chunk_ids[idx] = new_ids
             if proj_slice != raw_slice:
                 lossless_dirty = False
+        return retired_changes, tuple(new_retired_chunk_ids), lossless_dirty, retired_live_pairs
 
-        ref = execution_store.replace_records(
-            db, prev.reference, {'retiredUsageNodes': retired_changes}, fields=fields_arg, owner=(identity,)
-        )
-        gen = execution_store.current_generation(db, ref, owner=(identity,))
-        new_cs = replace(
-            cs,
-            retired_digest=parts.retired_digest,
-            retired_chunk_digests=parts.retired_chunk_digests,
-            retired_chunk_ids=tuple(new_retired_chunk_ids),
-            fields_digest=parts.fields_digest,
-            canonical_retired=lossless_dirty,
-        )
-        lossless_now = (
-            prev.lossless and lossless_dirty and 'plan' not in tree and frozenset(tree.keys()) == prev.tree_keys
-        )
-        return ref, gen, new_cs, lossless_now
-
-    def _try_incremental_nodes_update(
+    def _plan_incremental_nodes_update(
         self, db, identity: str, tree: dict, prev: SqliteExecutionEntry,
-        parts: _SqliteDigestParts, fields_arg: dict | None,
-    ) -> tuple[dict, int, _SqliteChunkState, bool] | None:
-        """Apply a localized tail 1-4 chunk nodes delta via replace_records()."""
+        parts: _SqliteDigestParts,
+        *, first_dirty: int, staged_retired: dict[str, dict | None] | None = None,
+        retired_live_pairs: set[tuple] | None = None,
+    ) -> tuple[
+        dict[str, dict | None], dict[str, dict], bool,
+        tuple[tuple[str, ...], ...], tuple[frozenset[tuple], ...], bool,
+    ] | None:
+        """Plan a localized tail 1-4 chunk nodes delta without mutating SQLite."""
         from . import execution_store
         from .session_projection import _stored_nodes, accounting_projection
 
         cs = prev.chunk_state
         old_n, new_n = cs.node_chunk_digests, parts.node_chunk_digests
-        first_dirty = 0
-        limit = min(len(old_n), len(new_n))
-        while first_dirty < limit and old_n[first_dirty] == new_n[first_dirty]:
-            first_dirty += 1
         if max(len(old_n), len(new_n)) - first_dirty > 4:
             return None
         raw_nodes = tree.get('nodes')
@@ -829,12 +823,17 @@ class ExecutionPreparation:
         old_tail_ids = [ident for chunk_ids in cs.node_chunk_ids[first_dirty:] for ident in chunk_ids]
         prefix_ids = {ident for chunk_ids in cs.node_chunk_ids[:first_dirty] for ident in chunk_ids}
 
+        prefix_live_keys: set[tuple] = set()
+        for live_set in cs.node_chunk_live_keys[:first_dirty]:
+            prefix_live_keys.update(live_set)
+
         old_dirty_live: set[tuple] = set()
         for live_set in cs.node_chunk_live_keys[first_dirty:]:
             old_dirty_live.update(live_set)
 
         receipts_map: dict[tuple, dict] = {}
         receipt_changes: dict[str, dict] = {}
+        receipt_override = False
         dirty_live_keys: set[tuple] = set()
         for r in dirty_raw:
             if not isinstance(r, dict):
@@ -849,12 +848,17 @@ class ExecutionPreparation:
                 return None
             if r.get('liveObservation') and r.get('kind') in ('llm', 'worker') and r.get('id'):
                 live_key = (r.get('sessionId'), r['id'])
+                if live_key in receipts_map or live_key in prefix_live_keys:
+                    return None
                 dirty_live_keys.add(live_key)
                 rkey = execution_store._key('retiredUsageNodes', r)
-                prior_entry = execution_store.read_entry(
-                    db, prev.reference, 'retiredUsageNodes', rkey, owner=(identity,)
-                )
-                prior = prior_entry['value'] if prior_entry is not None else None
+                if staged_retired is not None and rkey in staged_retired:
+                    prior = staged_retired[rkey]
+                else:
+                    prior_entry = execution_store.read_entry(
+                        db, prev.reference, 'retiredUsageNodes', rkey, owner=(identity,)
+                    )
+                    prior = prior_entry['value'] if prior_entry is not None else None
                 if prior is not None and (r.get('revision', 0), bool(r.get('endedAt'))) < (
                     prior.get('revision', 0), bool(prior.get('endedAt'))
                 ):
@@ -866,8 +870,19 @@ class ExecutionPreparation:
                     return None
                 receipt = projected[0]
                 receipts_map[live_key] = receipt
-                if prior != receipt:
+                if prior is None:
+                    different = True
+                else:
+                    try:
+                        different = (
+                            json.dumps(prior, sort_keys=True, separators=(',', ':'))
+                            != json.dumps(receipt, sort_keys=True, separators=(',', ':'))
+                        )
+                    except TypeError:
+                        return None
+                if different:
                     receipt_changes[rkey] = receipt
+                    receipt_override = True
 
         # If any previously live llm/worker node (including a canonicalHistory row) disappeared
         # or changed flags/id in the dirty tail, fall back so accounting_projection recalculates.
@@ -894,66 +909,56 @@ class ExecutionPreparation:
                 seen_new = True
 
         removed_tail = [ident for ident in old_tail_ids if ident not in new_tail_ids]
-        if removed_tail and cs.live_node_receipt_keys:
+        if removed_tail and (cs.live_node_receipt_keys or retired_live_pairs):
             return None
 
         node_changes: dict[str, dict | None] = {ident: None for ident in removed_tail}
         for ident, row in zip(new_tail_ids, stored_tail):
             node_changes[ident] = row
-        changes: dict[str, dict] = {'nodes': node_changes}
-        if receipt_changes:
-            changes['retiredUsageNodes'] = receipt_changes
-
-        ref = execution_store.replace_records(
-            db, prev.reference, changes, fields=fields_arg, owner=(identity,)
-        )
-        gen = execution_store.current_generation(db, ref, owner=(identity,))
 
         tail_chunk_ids: list[tuple[str, ...]] = []
         tail_chunk_live_keys: list[frozenset[tuple]] = []
+        seen_tail_ids: set[str] = set()
         s_idx = 0
         for start in range(0, len(dirty_raw), chunk):
             slice_ids: list[str] = []
             slice_live: set[tuple] = set()
             for r in dirty_raw[start:start + chunk]:
-                if isinstance(r, dict):
-                    if (
-                        r.get('liveObservation')
-                        and r.get('kind') in ('llm', 'worker')
-                        and not r.get('nativeHistory')
-                    ):
-                        slice_live.add((r.get('sessionId'), r.get('id')))
-                    if s_idx < len(stored_tail) and stored_tail[s_idx].get('id') == r.get('id'):
-                        slice_ids.append(new_tail_ids[s_idx])
-                        s_idx += 1
+                if not isinstance(r, dict):
+                    return None
+                rid = r.get('id')
+                if not isinstance(rid, str) or rid in seen_tail_ids:
+                    return None
+                seen_tail_ids.add(rid)
+                if (
+                    r.get('liveObservation')
+                    and r.get('kind') in ('llm', 'worker')
+                    and not r.get('nativeHistory')
+                ):
+                    slice_live.add((r.get('sessionId'), rid))
+                if s_idx < len(stored_tail) and stored_tail[s_idx].get('id') == rid:
+                    slice_ids.append(new_tail_ids[s_idx])
+                    s_idx += 1
             tail_chunk_ids.append(tuple(slice_ids))
             tail_chunk_live_keys.append(frozenset(slice_live))
         if s_idx != len(stored_tail):
             return None
-        new_node_chunk_live = cs.node_chunk_live_keys[:first_dirty] + tuple(tail_chunk_live_keys)
-        new_cs = replace(
-            cs,
-            node_chunk_digests=parts.node_chunk_digests,
-            node_chunk_ids=cs.node_chunk_ids[:first_dirty] + tuple(tail_chunk_ids),
-            node_chunk_live_keys=new_node_chunk_live,
-            fields_digest=parts.fields_digest,
-            live_node_receipt_keys=frozenset().union(*new_node_chunk_live) if new_node_chunk_live else frozenset(),
-            canonical_retired=cs.canonical_retired and not receipt_changes,
+        lossless_nodes = len(dirty_raw) == len(stored_tail) and dirty_raw == stored_tail
+        return (
+            node_changes,
+            receipt_changes,
+            receipt_override,
+            cs.node_chunk_ids[:first_dirty] + tuple(tail_chunk_ids),
+            cs.node_chunk_live_keys[:first_dirty] + tuple(tail_chunk_live_keys),
+            lossless_nodes,
         )
-        lossless_now = (
-            prev.lossless
-            and not receipt_changes
-            and 'plan' not in tree
-            and frozenset(tree.keys()) == prev.tree_keys
-            and len(dirty_raw) == len(stored_tail)
-            and dirty_raw == stored_tail
-        )
-        return ref, gen, new_cs, lossless_now
 
     def _try_incremental_sqlite_update(
         self, db, identity: str, tree: dict, prev: SqliteExecutionEntry, parts: _SqliteDigestParts
     ) -> tuple[dict, int, _SqliteChunkState, bool] | None:
-        """Apply a localized 1-4 chunk nodes/retired delta via execution_store.replace_records()."""
+        """Apply localized 1-4 chunk nodes and/or retiredUsageNodes deltas via replace_records()."""
+        from . import execution_store
+
         cs = prev.chunk_state
         if cs is None or parts.turns_digest != cs.turns_digest:
             return None
@@ -964,11 +969,102 @@ class ExecutionPreparation:
         )
         nodes_changed = parts.node_chunk_digests != cs.node_chunk_digests
         retired_changed = parts.retired_digest != cs.retired_digest
-        if not nodes_changed and retired_changed:
-            return self._try_incremental_retired_update(db, identity, tree, prev, parts, fields_arg)
-        if nodes_changed and not retired_changed:
-            return self._try_incremental_nodes_update(db, identity, tree, prev, parts, fields_arg)
-        return None
+        if not nodes_changed and not retired_changed:
+            return None
+
+        first_dirty = len(cs.node_chunk_digests)
+        if nodes_changed:
+            old_n, new_n = cs.node_chunk_digests, parts.node_chunk_digests
+            first_dirty = 0
+            limit = min(len(old_n), len(new_n))
+            while first_dirty < limit and old_n[first_dirty] == new_n[first_dirty]:
+                first_dirty += 1
+
+        retired_changes: dict[str, dict | None] | None = None
+        new_retired_chunk_ids = cs.retired_chunk_ids
+        lossless_retired = True
+        retired_live_pairs: set[tuple] | None = None
+        if retired_changed:
+            if nodes_changed:
+                blocked_live = (
+                    frozenset().union(*cs.node_chunk_live_keys[:first_dirty])
+                    if first_dirty > 0
+                    else frozenset()
+                )
+            else:
+                blocked_live = cs.live_node_receipt_keys
+            retired_plan = self._plan_incremental_retired_update(
+                tree, cs, parts, blocked_live_keys=blocked_live,
+            )
+            if retired_plan is None:
+                return None
+            retired_changes, new_retired_chunk_ids, lossless_retired, retired_live_pairs = retired_plan
+
+        node_changes: dict[str, dict | None] | None = None
+        receipt_changes: dict[str, dict] = {}
+        receipt_override = False
+        new_node_chunk_ids = cs.node_chunk_ids
+        new_node_chunk_live = cs.node_chunk_live_keys
+        lossless_nodes = True
+        if nodes_changed:
+            nodes_plan = self._plan_incremental_nodes_update(
+                db, identity, tree, prev, parts,
+                first_dirty=first_dirty,
+                staged_retired=retired_changes,
+                retired_live_pairs=retired_live_pairs,
+            )
+            if nodes_plan is None:
+                return None
+            (
+                node_changes,
+                receipt_changes,
+                receipt_override,
+                new_node_chunk_ids,
+                new_node_chunk_live,
+                lossless_nodes,
+            ) = nodes_plan
+
+        changes: dict[str, dict] = {}
+        if node_changes is not None:
+            changes['nodes'] = node_changes
+        if retired_changes is not None or receipt_changes:
+            merged_retired: dict[str, dict | None] = dict(retired_changes) if retired_changes is not None else {}
+            merged_retired.update(receipt_changes)
+            changes['retiredUsageNodes'] = merged_retired
+
+        ref = execution_store.replace_records(
+            db, prev.reference, changes, fields=fields_arg, owner=(identity,)
+        )
+        gen = execution_store.current_generation(db, ref, owner=(identity,))
+        canonical_retired = (
+            (lossless_retired if retired_changed else cs.canonical_retired)
+            and not receipt_override
+        )
+        new_cs = replace(
+            cs,
+            node_chunk_digests=parts.node_chunk_digests if nodes_changed else cs.node_chunk_digests,
+            node_chunk_ids=new_node_chunk_ids,
+            node_chunk_live_keys=new_node_chunk_live,
+            retired_digest=parts.retired_digest if retired_changed else cs.retired_digest,
+            retired_chunk_digests=parts.retired_chunk_digests if retired_changed else cs.retired_chunk_digests,
+            retired_chunk_ids=new_retired_chunk_ids,
+            fields_digest=parts.fields_digest,
+            live_node_receipt_keys=(
+                (frozenset().union(*new_node_chunk_live) if new_node_chunk_live else frozenset())
+                if nodes_changed
+                else cs.live_node_receipt_keys
+            ),
+            canonical_retired=canonical_retired,
+        )
+        lossless_now = (
+            prev.lossless
+            and lossless_retired
+            and lossless_nodes
+            and not receipt_override
+            and 'plan' not in tree
+            and frozenset(tree.keys()) == prev.tree_keys
+        )
+        return ref, gen, new_cs, lossless_now
 
     def _stored_sqlite(self, db, session, tree, pending):
         """Persist a large or v3-backed plain-dict execution tree into SQLite execution_rows."""

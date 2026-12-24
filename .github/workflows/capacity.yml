@@ -24,10 +24,13 @@ on:
       - 'amplifier_web/management.py'
       - 'amplifier_web/worktrees.py'
       - 'amplifier_web/native_activity.py'
+      - 'amplifier_web/live_clients.py'
+      - 'amplifier_web/session_warmup.py'
       - 'amplifier_web/service.py'
       - 'tests/test_capacity.py'
       - 'tests/test_execution*.py'
       - 'tests/test_native_activity_working_set.py'
+      - 'tests/test_stage9_working_execution_retention.py'
       - 'tests/test_cross_workspace_coordination.py'
       - 'tests/test_collaborative_workspaces.py'
       - 'tests/test_resident_work_pages.py'
@@ -86,6 +89,7 @@ jobs:
             tests/test_execution_working_set.py::test_real_runtime_send_placement_guard_keeps_execution_cold \
             tests/test_execution_metadata_callers.py \
             tests/test_native_activity_working_set.py \
+            tests/test_stage9_working_execution_retention.py \
             tests/test_cross_workspace_coordination.py::test_queued_send_keeps_indexed_owners_and_passes_one_detached_snapshot \
             tests/test_cross_workspace_coordination.py::test_queued_send_waits_for_idle_and_exact_retry_executes_once \
             tests/test_cross_workspace_coordination.py::test_recipient_stop_after_cross_workspace_queue_suppresses_without_replay \

@@ -50,12 +50,12 @@ class SessionWarmup:
 
     async def run(self, identity):
         try:
-            session = self.service._session(identity)
+            session = self.service._session(identity, hydrate=False)
             if not self.allowed(session):
                 return
-            await self.service.history.ensure_loaded(identity)
+            await self.service.history.ensure_loaded(identity, hydrate=False)
             async with self.service.lock:
-                session = self.service._session(identity)
+                session = self.service._session(identity, hydrate=False)
                 if not self.allowed(session):
                     return
                 with measure(self.service, 'warmup.snapshot', synchronous=True, session_id=identity):
@@ -70,7 +70,7 @@ class SessionWarmup:
                     # mount report can arrive after prewarm returns. It cannot erase
                     # the last turn's failure or change its settled status.
                     async with self.service.lock:
-                        current = self.service._session(identity)
+                        current = self.service._session(identity, hydrate=False)
                         current["preparation"] = {"status": "ready"}
                         if payload.get("report"):
                             from .conversation_models import accept_report
@@ -85,23 +85,23 @@ class SessionWarmup:
                 # failed user turn or a repeated attention notification.
                 if kind == "runtime.error" or (kind == "runtime.status" and payload.get("status") in {"starting", "stopped"}):
                     async with self.service.lock:
-                        current = self.service._session(identity)
+                        current = self.service._session(identity, hydrate=False)
                         current["preparation"] = {"status": "unavailable" if kind == "runtime.error" else "preparing" if payload.get("status") == "starting" else "cold",
                                                   "detail": payload.get("error") or payload.get("detail", "")}
                         # A send can be waiting on this already-started warmup.
                         # Show its progress without starting another worker or
                         # treating passive preparation as a new conversation turn.
-                        latest = next((m for m in reversed(current.get('messages', []))
-                                       if m.get('role') == 'user'), {})
                         if (kind == 'runtime.status' and payload.get('status') == 'starting'
-                                and current.get('status') in {'working', 'starting'}
-                                and latest.get('delivery', {}).get('status') == 'sending'
-                                and not latest.get('steering')):
-                            detail = payload.get('detail') or 'Preparing this chat…'
-                            current['status'] = 'starting'
-                            self.service._activity(current, 'runtime-setup', detail)
-                            current['progress'] = {'phase': 'runtime-setup', 'detail': detail,
-                                **({'elapsedSeconds': payload['elapsedSeconds']} if 'elapsedSeconds' in payload else {})}
+                                and current.get('status') in {'working', 'starting'}):
+                            latest = next((m for m in reversed(current.get('messages', []))
+                                           if m.get('role') == 'user'), {})
+                            if (latest.get('delivery', {}).get('status') == 'sending'
+                                    and not latest.get('steering')):
+                                detail = payload.get('detail') or 'Preparing this chat…'
+                                current['status'] = 'starting'
+                                self.service._activity(current, 'runtime-setup', detail)
+                                current['progress'] = {'phase': 'runtime-setup', 'detail': detail,
+                                    **({'elapsedSeconds': payload['elapsedSeconds']} if 'elapsedSeconds' in payload else {})}
                         self.service._publish_progress(session_ids={identity}, record_only=True)
                     return
                 await self.service.on_runtime_event(kind, payload)
@@ -120,7 +120,7 @@ class SessionWarmup:
             from .runtime import RuntimeHostClosingError
             detail = exception_details(exc)
             async with self.service.lock:
-                current = self.service._session(identity)
+                current = self.service._session(identity, hydrate=False)
                 current['preparation'] = {'status': 'cold'} if isinstance(exc, RuntimeHostClosingError) else {'status': 'unavailable',
                     'detail': detail['summary'] + ' ' + detail['guidance'],
                     **diagnostic_reference(exc)}

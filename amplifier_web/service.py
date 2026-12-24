@@ -1102,16 +1102,18 @@ class AppService:
     def session_state(self, session_id):
         """Single-session transport projection, independent of browser navigation."""
         try:
-            row = self._session(session_id, allow_deleting=True)
+            row = self._session(session_id, hydrate=False, allow_deleting=True)
         except AppError as exc:
             if exc.status != 404:
                 raise
             return {'revision': self.state['revision'], 'sessions': []}
         index = self.projections.sessions(self.state)
-        session = copy.deepcopy(row)
+        from .cold_display import ColdRecord, materialize as materialize_cold
+        session = copy.deepcopy(materialize_cold(row, self.db) if isinstance(row, ColdRecord) else row)
         from .browser_detail import PRIVATE_SESSION_FIELDS
-        for field in PRIVATE_SESSION_FIELDS:
-            session.pop(field, None)
+        for field in list(session):
+            if field in PRIVATE_SESSION_FIELDS or field.startswith('_cold'):
+                session.pop(field, None)
         from .shared_conversation import public_output
         session = public_output(session)
         from .input_status import annotate as input_annotation, PREFIX as input_status_prefix
@@ -3012,7 +3014,7 @@ class AppService:
                     raise AppError('The app changed. Refresh its state and retry.', 409)
                 sid = args.get('sessionId') or self.state.get('selectedSessionId')
                 if sid:
-                    self._session(sid)
+                    self._session(sid, hydrate=False)
             verify = args.get('verifyImports') is True
             host = await discover('host', **({'verify': True} if verify else {}))
             worker = {'status': 'unavailable', 'reason': 'No running session runtime.', 'sessionId': sid}
@@ -4021,8 +4023,9 @@ class AppService:
                 if not args["title"].strip():
                     raise AppError("Enter a title.")
                 session=self._session(args['id'], hydrate=False)
+                from .cold_display import raw as raw_record
                 from .naming import persist, set_automatic
-                renamed = {**session, 'title':args['title'].strip(), 'titleSource':'manual','autoName':False}
+                renamed = {**raw_record(session), 'title':args['title'].strip(), 'titleSource':'manual','autoName':False}
                 set_automatic(self.data_dir, renamed, False)
                 persist(self.data_dir,renamed,shared_rename=True)
                 session.update({key:renamed[key] for key in ('title','titleSource','nativeNameSource','nativeNameRevision','nativeNamePolicyRevision','description','autoName') if key in renamed})
@@ -6975,12 +6978,12 @@ class AppService:
             raise
         except Exception:
             async with self.lock:
-                session=self._session(identity)
+                session=self._session(identity, hydrate=False)
                 session['configurationRefresh']={'phase':'error','revision':revision,
                     'error':'Saved settings could not be applied to this idle conversation. Retry its configuration refresh.'}
         finally:
             async with self.lock:
-                try:session=self._session(identity)
+                try:session=self._session(identity, hydrate=False)
                 except AppError:return
                 session['configurationBusy']=False
                 if succeeded and session.get('configurationPendingRevision',0)==revision:
