@@ -5486,13 +5486,20 @@ actual handle identity, type, filesystem and ACLs. Treat the owner and
 narrowly identified Windows system authorities as trusted; reject ordinary
 foreign mutation rights on traversal ancestors and ordinary foreign read
 access to private state. On a traversal ancestor (a folder above
-`owned_root`) the access check accepts a foreign allow entry in two cases. In
+`owned_root`) the access check accepts a foreign allow entry in three cases. In
 the first, the entry holds none of the rights that the check counts as a
 change, except the right to add a subfolder; it can hold other rights, such
 as reading. In the second, the entry is inherit-only; the check then accepts
 it with any right that it knows. By Windows' documented rule an inherit-only
 entry gives no right on the folder that carries it; this work did not measure
-that. Every folder of the path is checked for itself, so an entry that a
+that. In the third, the entry names a canonical Windows AppContainer capability
+SID (`S-1-15-3-<rid>...`), which Windows Store/MSIX packages stamp on per-user
+traversal ancestors such as `Start Menu`. Windows `SeAccessCheck` intersects an
+AppContainer token's capability grant with its normal user/group grant on the
+same object, so a capability ACE on a traversal ancestor cannot grant any
+foreign user mutation rights beyond what normal user/group ACEs already allow.
+Owned private directories and files (`private=True`) still reject capability
+ACEs. Every folder of the path is checked for itself, so an entry that a
 folder of the path inherited is checked there. Do not silently rewrite an
 existing custom root's ACLs.
 

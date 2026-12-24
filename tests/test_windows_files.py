@@ -90,6 +90,41 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             wf._check_ace(0, 8, 0x1F01FF, "foreign", private=True)
 
+    def test_appcontainer_capability_sids_allowed_only_on_traversal_ancestors(self):
+        valid_capability_sids = (
+            "S-1-15-3-1",
+            "S-1-15-3-1024-1065365936-1281604716-3511738428-1654721687-432734479-3232135806-4053264122-3456934681",
+            "S-1-15-3-2968813833-2860661693-3365805941-2945791345",
+        )
+        for sid in valid_capability_sids:
+            with self.subTest(sid=sid):
+                # Allowed on traversal ancestors (private=False), including inherited OI|CI FullControl.
+                wf._check_ace(0, 0x13, 0x1F01FF, sid, private=False)
+                # Still refused on owned private directories and files (private=True).
+                with self.assertRaises(PermissionError):
+                    wf._check_ace(0, 0, 1, sid, private=True)
+                # Unsupported kind, flags, or access masks still fail closed.
+                with self.assertRaises(PermissionError):
+                    wf._check_ace(0, 0x20, 0x1F01FF, sid, private=False)
+                with self.assertRaises(PermissionError):
+                    wf._check_ace(0, 0, 0x2000000, sid, private=False)
+        # Non-capability AppContainer package SIDs (including ALL APPLICATION PACKAGES)
+        # and malformed capability SIDs must still be refused for mutation on ancestors.
+        rejected_sids = (
+            "S-1-15-2-1",
+            "S-1-15-2-2",
+            "S-1-15-2-100-200-300-400-500-600-700",
+            "S-1-15-3",
+            "S-1-15-3-",
+            "S-1-15-3-01",
+            "S-1-15-3-4294967296",
+            "S-1-15-3-abc",
+            "S-1-15-3-" + "-".join(["1"] * 15),
+        )
+        for sid in rejected_sids:
+            with self.subTest(rejected=sid), self.assertRaises(PermissionError):
+                wf._check_ace(0, 0, 0x1F01FF, sid, private=False)
+
     def test_address_does_not_resolve_symlinks(self):
         with patch.object(Path, "resolve", side_effect=AssertionError("resolve")):
             self.assertTrue(wf.address("relative").is_absolute())

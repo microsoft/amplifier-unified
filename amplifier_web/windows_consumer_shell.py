@@ -486,34 +486,70 @@ def _free(folder):
         return False
 
 
+def _absent(path: Path) -> bool:
+    """True only when lstat confirms nothing exists at this path (not even a broken link)."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _recoverable_preparing_receipt(row, root: Path, folder: Path) -> bool:
+    """True only for an unstarted schema-1 preparing receipt with no Start-menu folder."""
+    return (
+        isinstance(row, dict)
+        and set(row) == {"schema", "root", "folder", "status", "links", "registry"}
+        and type(row["schema"]) is int
+        and row["schema"] == 1
+        and row["root"] == str(root)
+        and row["folder"] == str(folder)
+        and row["status"] == "preparing"
+        and row["links"] == {}
+        and isinstance(row["registry"], dict)
+        and _absent(folder)
+    )
+
+
 def install(root, version):
     from .windows_files import address, directory
     from .deployment import write_private
     root = address(root)
     manifest = root / FILE
-    if manifest.exists():
+    folder = None
+    if not _absent(manifest):
         # The entries can be added again over the record of a finished
-        # removal. A record that still says `installed` counts the same when
-        # the entries are gone: the last write of an uninstall can be refused
-        # after every entry is removed. "Gone" means the folder that this
-        # record names, so that a record of entries in another place is not
-        # replaced. That holds for the record that this step reads here. The
-        # step writes the record later and compares nothing between the two:
-        # a private file that another program of this account puts there
-        # meanwhile is written over. The check below also refuses when the
+        # removal, over a record that still says `installed` when its recorded
+        # folder is gone (the last write of an uninstall can be refused after
+        # every entry is removed), or over an unstarted `preparing` record
+        # whose Start-menu folder was never created (no shortcuts recorded and
+        # nothing at that path). The check below also refuses when the
         # Apps-list entry exists, and in every case in which `_free` answers
         # False for today's Start-menu folder. Every other record is refused.
         try:
             row = _receipt(root)
             status = row.get("status") if isinstance(row, dict) else None
-            again = status == "removed" or (
-                status == "installed" and isinstance(row.get("folder"), str)
-                and not Path(row["folder"]).exists())
+            if status == "removed":
+                again = True
+            elif (
+                status == "installed"
+                and isinstance(row.get("folder"), str)
+                and not Path(row["folder"]).exists()
+            ):
+                again = True
+            elif status == "preparing":
+                folder = programs() / ("Amplifier - " + identity(root))
+                again = _recoverable_preparing_receipt(row, root, folder)
+            else:
+                again = False
         except (OSError, ValueError):
             again = False
         if not again:
             raise ValueError("Windows shell integration already has a receipt; inspect it before retrying.")
-    folder = programs() / ("Amplifier - " + identity(root))
+    if folder is None:
+        folder = programs() / ("Amplifier - " + identity(root))
     # Before the first write: a refusal here leaves the record as it was.
     if registry(root) is not None or not _free(folder):
         raise ValueError("The Windows app entries already exist; nothing was overwritten.")
@@ -521,8 +557,8 @@ def install(root, version):
     values = registration_values(root, version)
     row = {"schema": 1, "root": str(root), "folder": str(folder), "status": "preparing",
            "links": {}, "registry": values}
-    write_private(manifest, json.dumps(row), owned_root=root)
     with directory(folder, owned_root=folder, create=True) as owned:
+        write_private(manifest, json.dumps(row), owned_root=root)
         for name, args in links.items():
             path = folder / name
             # The private directory is pinned, no pre-existing file is adopted:
@@ -552,11 +588,45 @@ def install(root, version):
     return {"startMenu": str(folder), "installedAppEntry": True, "shortcuts": len(links)}
 
 
+def _can_recover_initial_entries(root: Path, home: Path) -> bool:
+    """True only when no Start-menu folder/registry entry exists and no shortcuts were started."""
+    from .windows_files import directory
+    if _absent(root):
+        return False
+    folder = programs() / ("Amplifier - " + identity(root))
+    manifest = root / FILE
+    if _absent(manifest):
+        unstarted = _absent(folder)
+    else:
+        try:
+            raw_row = _receipt(root)
+        except (OSError, ValueError):
+            return False
+        unstarted = _recoverable_preparing_receipt(raw_row, root, folder)
+    if not unstarted or registry(root) is not None:
+        return False
+    services_dir = home / "config/services"
+    if not _absent(services_dir):
+        with directory(services_dir, owned_root=home) as services:
+            try:
+                services.read_private(NOTE, limit=65536)
+            except FileNotFoundError:
+                pass
+            else:
+                raise ValueError("An earlier Apps-list version change needs its saved result checked.")
+    return True
+
+
 def preserve(root, version, *, home):
     """Keep current entries and update DisplayVersion; legacy branded entries still rename."""
     from .windows_files import address, directory
     root, home = address(root), address(home)
-    row = _entry_record(root)
+    try:
+        row = _entry_record(root)
+    except (FileNotFoundError, ValueError):
+        if _can_recover_initial_entries(root, home):
+            return {**install(root, version), "recovered": True, "version": version}
+        raise
     if row['status'] != 'installed':
         raise ValueError('The Windows app entries are not a completed installation.')
     with directory(home / 'config/services', owned_root=home) as services:
