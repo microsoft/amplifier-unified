@@ -888,6 +888,7 @@ def read_native_activity_nodes(
         "       OR (json_type(value, '$.usage') IS NOT NULL "
         "           AND json_type(value, '$.usage') NOT IN ('null', 'object')) "
         "       OR json_type(value, '$.endedAt') IN ('array', 'object') "
+        "       OR instr(value, 'NaN') > 0 "
         "     THEN value ELSE NULL END "
         "FROM execution_rows WHERE session_id=? AND kind='nodes' "
         "AND (json_extract(value, '$.kind') = 'llm' "

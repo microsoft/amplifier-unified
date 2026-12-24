@@ -24,6 +24,8 @@ on:
       - 'amplifier_web/management.py'
       - 'amplifier_web/worktrees.py'
       - 'amplifier_web/native_activity.py'
+      - 'amplifier_web/live_clients.py'
+      - 'amplifier_web/session_warmup.py'
       - 'amplifier_web/service.py'
       - 'tests/test_capacity.py'
       - 'tests/test_execution*.py'

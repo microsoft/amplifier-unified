@@ -827,3 +827,94 @@ def test_incremental_sqlite_update_falls_back_on_prefix_live_key_collision_and_m
             db2.close()
     finally:
         db.close()
+
+
+def test_incremental_sqlite_update_rejects_ambiguous_raw_id_across_chunk_boundary():
+    """Filtered nativeHistory row sharing an id with a later ordinary node must never hide deletion."""
+    sid = 'sess-dup-raw-id'
+    db = sqlite3.connect(':memory:')
+    execution_store.initialize(db)
+    prep = execution_preparation.ExecutionPreparation()
+    session = {'id': sid}
+    tree = {
+        'turns': [{'id': 'turn-0', 'phase': 'completed'}],
+        'nodes': [
+            *[{'id': f't-{i}', 'kind': 'tool', 'turnId': 'turn-0', 'phase': 'completed'} for i in range(127)],
+            {'id': 'same', 'kind': 'tool', 'turnId': 'turn-0', 'nativeHistory': True},
+            {'id': 'same', 'kind': 'tool', 'turnId': 'turn-0', 'phase': 'completed'},
+        ],
+        'retiredUsageNodes': [
+            {
+                'id': 'ret-0',
+                'sessionId': sid,
+                'kind': 'llm',
+                'phase': 'completed',
+                'revision': 1,
+                'usage': {'inputTokens': 10},
+            },
+        ],
+        'currentTurnId': None,
+    }
+    try:
+        p1 = {}
+        prep.stored(db, session, tree, p1, use_sqlite=True)
+        db.commit()
+        prep.references[sid] = p1[sid].sqlite_entry
+
+        tree['nodes'].pop()
+        tree['retiredUsageNodes'][0]['revision'] = 2
+
+        expected_db = sqlite3.connect(':memory:')
+        execution_store.initialize(expected_db)
+        expected_ref = execution_store.sync_tree(
+            expected_db, (sid,), session_projection.stored_execution(copy.deepcopy(tree)),
+        )
+        expected_mat = execution_store.materialize(expected_db, expected_ref)
+        expected_db.close()
+
+        p2 = {}
+        _, ref = prep.stored(db, session, tree, p2, use_sqlite=True)
+        db.commit()
+        actual_mat = execution_store.materialize(db, ref)
+        assert len(actual_mat['nodes']) == 127
+        assert actual_mat == expected_mat
+    finally:
+        db.close()
+
+
+def test_native_activity_v3_nan_parity():
+    """NaN in usage or endedAt must preserve exact Python rollup semantics via full JSON decode."""
+    sid = 'sess-nan'
+    db = sqlite3.connect(':memory:')
+    execution_store.initialize(db)
+    tree = {
+        'nodes': [
+            {
+                'id': 'n0',
+                'kind': 'llm',
+                'turnId': 't0',
+                'phase': 'completed',
+                'usage': {'inputTokens': 5, 'outputTokens': 2, 'cacheWriteTokens': float('nan')},
+            },
+            {
+                'id': 'n1',
+                'kind': 'llm',
+                'turnId': 't0',
+                'status': 'running',
+                'endedAt': float('nan'),
+            },
+        ],
+        'turns': [{'id': 't0', 'phase': 'completed', 'anchorMessageId': None}],
+        'retiredUsageNodes': [],
+        'currentTurnId': None,
+    }
+    ref = execution_store.import_tree(db, (sid,), tree)
+    db.commit()
+
+    session = ColdRecord({'id': sid, 'messages': [], MARKER: {'execution': copy.deepcopy(ref)}}, db=db)
+    expected = {'id': sid, 'execution': execution_working_set.snapshot(session), 'messages': []}
+    native_activity.apply_activity(expected, {'nodes': [], 'turns': []})
+    native_activity.apply_activity(session, {'nodes': [], 'turns': []})
+    assert not dict.__contains__(session, 'execution')
+    assert execution_working_set.snapshot(session)['aggregateUsage'] == expected['execution']['aggregateUsage']
+    db.close()

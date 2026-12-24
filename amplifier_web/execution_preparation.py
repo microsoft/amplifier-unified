@@ -259,26 +259,33 @@ def _build_sqlite_chunk_state(raw_tree: dict, stored_tree: dict, parts: _SqliteD
         return None
     try:
         # Map each stored node identity and per-chunk live receipt keys for 128-row slices.
+        # Require unique string raw node IDs so raw-to-stored chunk attribution is strictly 1-to-1.
         node_chunk_ids: list[tuple[str, ...]] = []
         node_chunk_live_keys: list[frozenset[tuple]] = []
+        seen_raw_ids: set[str] = set()
         stored_idx = 0
         for start in range(0, len(raw_nodes), chunk):
             raw_slice = raw_nodes[start:start + chunk]
             ids_in_chunk: list[str] = []
             live_in_chunk: set[tuple] = set()
             for r in raw_slice:
-                if isinstance(r, dict):
-                    if (
-                        r.get('liveObservation')
-                        and r.get('kind') in ('llm', 'worker')
-                        and not r.get('nativeHistory')
-                    ):
-                        live_in_chunk.add((r.get('sessionId'), r.get('id')))
-                    if stored_idx < len(stored_nodes):
-                        srow = stored_nodes[stored_idx]
-                        if srow.get('id') == r.get('id'):
-                            ids_in_chunk.append(execution_store._key('nodes', srow))
-                            stored_idx += 1
+                if not isinstance(r, dict):
+                    return None
+                rid = r.get('id')
+                if not isinstance(rid, str) or rid in seen_raw_ids:
+                    return None
+                seen_raw_ids.add(rid)
+                if (
+                    r.get('liveObservation')
+                    and r.get('kind') in ('llm', 'worker')
+                    and not r.get('nativeHistory')
+                ):
+                    live_in_chunk.add((r.get('sessionId'), rid))
+                if stored_idx < len(stored_nodes):
+                    srow = stored_nodes[stored_idx]
+                    if srow.get('id') == rid:
+                        ids_in_chunk.append(execution_store._key('nodes', srow))
+                        stored_idx += 1
             node_chunk_ids.append(tuple(ids_in_chunk))
             node_chunk_live_keys.append(frozenset(live_in_chunk))
         if stored_idx != len(stored_nodes):
@@ -911,21 +918,27 @@ class ExecutionPreparation:
 
         tail_chunk_ids: list[tuple[str, ...]] = []
         tail_chunk_live_keys: list[frozenset[tuple]] = []
+        seen_tail_ids: set[str] = set()
         s_idx = 0
         for start in range(0, len(dirty_raw), chunk):
             slice_ids: list[str] = []
             slice_live: set[tuple] = set()
             for r in dirty_raw[start:start + chunk]:
-                if isinstance(r, dict):
-                    if (
-                        r.get('liveObservation')
-                        and r.get('kind') in ('llm', 'worker')
-                        and not r.get('nativeHistory')
-                    ):
-                        slice_live.add((r.get('sessionId'), r.get('id')))
-                    if s_idx < len(stored_tail) and stored_tail[s_idx].get('id') == r.get('id'):
-                        slice_ids.append(new_tail_ids[s_idx])
-                        s_idx += 1
+                if not isinstance(r, dict):
+                    return None
+                rid = r.get('id')
+                if not isinstance(rid, str) or rid in seen_tail_ids:
+                    return None
+                seen_tail_ids.add(rid)
+                if (
+                    r.get('liveObservation')
+                    and r.get('kind') in ('llm', 'worker')
+                    and not r.get('nativeHistory')
+                ):
+                    slice_live.add((r.get('sessionId'), rid))
+                if s_idx < len(stored_tail) and stored_tail[s_idx].get('id') == rid:
+                    slice_ids.append(new_tail_ids[s_idx])
+                    s_idx += 1
             tail_chunk_ids.append(tuple(slice_ids))
             tail_chunk_live_keys.append(frozenset(slice_live))
         if s_idx != len(stored_tail):
