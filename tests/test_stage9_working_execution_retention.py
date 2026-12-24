@@ -727,6 +727,17 @@ def test_native_activity_v3_structured_ended_at_and_tool_to_llm_order_and_read_b
     assert expected['execution']['aggregateUsage']['costUsd'] == pytest.approx(0.6)
     assert execution_working_set.snapshot(session)['aggregateUsage']['costUsd'] == (0.1 + 0.2 + 0.3)
 
+    # Direct overlay replacement of an unadmitted stored tool node into an llm node must also preserve fold order.
+    unadmitted_session = ColdRecord({'id': sid, 'messages': [], MARKER: {'execution': copy.deepcopy(ref)}}, db=db)
+    unadmitted_owner = execution_working_set.working(unadmitted_session)
+    unadmitted_owner.current['nodes'].append(dict(tree['nodes'][0], kind='llm'))
+    unadmitted_expected = {'id': sid, 'execution': execution_working_set.snapshot(unadmitted_session), 'messages': []}
+    native_activity.apply_activity(unadmitted_expected, {'nodes': [], 'turns': []})
+    native_activity.apply_activity(unadmitted_session, {'nodes': [], 'turns': []})
+    assert not dict.__contains__(unadmitted_session, 'execution')
+    assert execution_working_set.snapshot(unadmitted_session)['aggregateUsage'] == unadmitted_expected['execution']['aggregateUsage']
+    assert execution_working_set.snapshot(unadmitted_session)['aggregateUsage']['costUsd'] == (0.1 + 0.2 + 0.3)
+
     # Oversized top-level field with generation fence must still enforce ReadBudget.
     big_tree = {**tree, 'oversizedField': 'x' * (4 * 1024 * 1024)}
     big_ref = execution_store.import_tree(db, ('sess-big',), big_tree)

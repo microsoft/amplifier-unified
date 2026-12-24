@@ -919,6 +919,26 @@ def read_native_activity_nodes(
     return result
 
 
+def has_any_identities(
+    db, reference, kind: str, identities, *, owner=None, budget: ReadBudget | None = None,
+) -> bool:
+    """Return True if any identity in `identities` exists in stored `kind` rows."""
+    items = tuple(identities)
+    if not items:
+        return False
+    sid, _ = _verify_header(db, reference, owner=owner, budget=budget)
+    for start in range(0, len(items), 500):
+        chunk = items[start : start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        row = db.execute(
+            f"SELECT 1 FROM execution_rows WHERE session_id=? AND kind=? AND identity IN ({placeholders}) LIMIT 1",
+            (sid, kind, *chunk),
+        ).fetchone()
+        if row is not None:
+            return True
+    return False
+
+
 def read_active(db, reference, *, owner=None, budget: ReadBudget | None = None) -> dict:
     sid, meta = _verify_header(db, reference, owner=owner, budget=budget)
     result = _read_fields_checked(db, sid, meta[12], budget=budget)

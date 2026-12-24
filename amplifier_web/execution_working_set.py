@@ -185,16 +185,30 @@ class WorkingExecution:
                     return None
                 if llm_node is not None:
                     llm_calls.append(llm_node)
-        for identity, row in changes.items():
-            if identity not in seen_changes and row.get('kind') == 'llm':
-                if identity in self.admitted['nodes']:
-                    # A previously stored non-llm node was edited into an llm node;
-                    # preserve exact original fold order via complete node sequence.
-                    full_nodes = self._complete(detach_current=True, collections=('nodes',), borrow_stored=True)['nodes']
-                    if any(r.get('nativeHistory') for r in full_nodes):
-                        return None
-                    return rollup([r for r in full_nodes if r.get('kind') == 'llm'])
-                llm_calls.append(row)
+        unmatched_llm = [
+            (identity, row)
+            for identity, row in changes.items()
+            if identity not in seen_changes and row.get('kind') == 'llm'
+        ]
+        if unmatched_llm:
+            unmatched_ids = [identity for identity, _ in unmatched_llm]
+            if any(identity in self.admitted['nodes'] for identity in unmatched_ids) or (
+                execution_store.has_any_identities(
+                    self.db,
+                    self.reference,
+                    'nodes',
+                    unmatched_ids,
+                    owner=self.owner,
+                    budget=budget,
+                )
+            ):
+                # A previously stored non-llm node (admitted or unadmitted) was replaced by an llm node;
+                # preserve exact original fold order via complete node sequence.
+                full_nodes = self._complete(detach_current=True, collections=('nodes',), borrow_stored=True)['nodes']
+                if any(r.get('nativeHistory') for r in full_nodes):
+                    return None
+                return rollup([r for r in full_nodes if r.get('kind') == 'llm'])
+            llm_calls.extend(row for _, row in unmatched_llm)
         return rollup(llm_calls)
 
     def usage_input(self):

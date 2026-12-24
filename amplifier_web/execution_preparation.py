@@ -859,11 +859,17 @@ class ExecutionPreparation:
                     return None
                 receipt = projected[0]
                 receipts_map[live_key] = receipt
-                if (
-                    prior is None
-                    or json.dumps(prior, sort_keys=True, separators=(',', ':'))
-                    != json.dumps(receipt, sort_keys=True, separators=(',', ':'))
-                ):
+                if prior is None:
+                    different = True
+                else:
+                    try:
+                        different = (
+                            json.dumps(prior, sort_keys=True, separators=(',', ':'))
+                            != json.dumps(receipt, sort_keys=True, separators=(',', ':'))
+                        )
+                    except TypeError:
+                        return None
+                if different:
                     receipt_changes[rkey] = receipt
                     receipt_override = True
 
