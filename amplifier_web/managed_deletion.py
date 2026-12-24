@@ -1329,9 +1329,26 @@ def _hold(plan):
 
 def _win_long_path(path):
     text = os.path.normpath(str(path))
-    if len(text) >= 248 and not text.startswith('\\\\'):
-        return '\\\\?\\' + text
-    return text
+    if len(text.encode('utf-16-le')) // 2 < 248 or text.startswith(('\\\\?\\', '\\\\.\\')):
+        return text
+    if text.startswith('\\\\'):
+        return '\\\\?\\UNC\\' + text[2:]
+    return '\\\\?\\' + text
+
+
+def _windows_handle_identity(api, handle, file_info):
+    """Return (st_dev, st_ino) on an open Windows handle matching CPython 3.13 os.lstat()."""
+    import ctypes as C
+
+    class _FileIdInfo(C.Structure):
+        _fields_ = [('volume', C.c_uint64), ('file_id', C.c_ubyte * 16)]
+
+    id_info = _FileIdInfo()
+    # FileIdInfo (18) matches CPython 3.13 Python/fileutils.c (64-bit VolumeSerialNumber +
+    # 128-bit FileId). Fall back to BY_HANDLE_FILE_INFORMATION only when FileIdInfo fails.
+    if api.basic(handle, 18, C.byref(id_info), C.sizeof(id_info)):
+        return id_info.volume, int.from_bytes(bytes(id_info.file_id), 'little')
+    return file_info.volume, (file_info.index_high << 32) | file_info.index_low
 
 
 def _windows_remove_tree(target, *, expected_dev, expected_ino):
@@ -1352,26 +1369,24 @@ def _windows_remove_tree(target, *, expected_dev, expected_ino):
     parent_handle = api.CreateFileW(_win_long_path(target.parent), 0x100081, 3, None, 3, 0x2200000, None)
     if parent_handle == _INVALID:
         raise C.WinError(C.get_last_error())
-    target_handle = None
     try:
         if api.kind(parent_handle) != 'folder':
             raise ValueError('A chat folder parent changed into a link; remaining files were preserved.')
         target_handle = api.open(parent_handle, target.name, enter=True, delete=True)
-        info = FILE_INFO()
-        api.ok(api.GetFileInformationByHandle(target_handle, C.byref(info)))
-        if info.attributes & _LINK or not (info.attributes & _DIRECTORY):
-            raise ValueError('A chat folder changed during deletion; remaining files were preserved.')
-        actual_dev = info.volume
-        actual_ino = (info.index_high << 32) | info.index_low
-        if (actual_dev, actual_ino) != (expected_dev, expected_ino):
-            raise ValueError('A chat folder changed during deletion; remaining files were preserved.')
-        tally = _Tally()
-        if not _empty(api, target_handle, [target.name], tally):
-            raise OSError(f'Could not remove {tally.count} item(s) in {target.name}: {", ".join(tally.left)}')
-        api.delete(target_handle)
-    finally:
-        if target_handle is not None:
+        try:
+            info = FILE_INFO()
+            api.ok(api.GetFileInformationByHandle(target_handle, C.byref(info)))
+            if info.attributes & _LINK or not (info.attributes & _DIRECTORY):
+                raise ValueError('A chat folder changed during deletion; remaining files were preserved.')
+            if _windows_handle_identity(api, target_handle, info) != (expected_dev, expected_ino):
+                raise ValueError('A chat folder changed during deletion; remaining files were preserved.')
+            tally = _Tally()
+            if not _empty(api, target_handle, [target.name], tally):
+                raise OSError(f'Could not remove {tally.count} item(s) in {target.name}: {", ".join(tally.left)}')
+            api.delete(target_handle)
+        finally:
             api.close(target_handle)
+    finally:
         api.close(parent_handle)
 
 
@@ -1483,8 +1498,13 @@ def _recovery_hold(plan):
     # workspace just to acquire its lock would reintroduce resume/import paths.
     held = []
     try:
-        for path in [*plan['coordinationLocks'], *plan.get('metadataLocks', [])]:
+        for path in plan['coordinationLocks']:
             held.append(_RecoveryLock(path))
+        for path in plan.get('metadataLocks', []):
+            # On Windows, filelock unlinks sibling metadata locks on release; recreate
+            # only if the existing native sessions parent directory is still present.
+            recreate = os.name == 'nt' and Path(path).parent.is_dir()
+            held.append(_RecoveryLock(path, create=recreate))
         return held
     except BaseException as exc:
         _release_all(held, cause=exc)

@@ -176,22 +176,34 @@ def test_recovery_lock_exclusive_contention_create_and_filelock_interop(tmp_path
         with pytest.raises(BlockingIOError):
             managed_deletion._RecoveryLock(lock_path, create=False)
 
-    # Re-acquiring after filelock release succeeds cleanly.
-    lock2 = managed_deletion._RecoveryLock(lock_path, create=False)
+    # Re-acquiring after filelock release succeeds cleanly (filelock on Windows unlinks on release).
+    lock2 = managed_deletion._RecoveryLock(lock_path, create=True)
     lock2.release()
 
 
 def test_windows_remove_tree_portable_guards_and_handle_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify _windows_remove_tree enforces parent-folder check, (dev, ino) match, partial-failure error, and closes handles."""
+    """Verify _windows_remove_tree enforces parent-folder check, FileIdInfo (dev, ino) match, fallback, and handle cleanup."""
     from amplifier_web import windows_removal
 
     target = tmp_path / '.unified-delete-tok-chat'
     target.mkdir()
     closed: list[int] = []
     deleted: list[int] = []
-    state = {'parent_kind': 'folder', 'attrs': 0x10, 'vol': 11, 'hi': 0, 'lo': 22, 'empty': True}
+    big_vol = (0xABCD << 32) | 11
+    big_ino = (0x99 << 64) | 22
+    state = {
+        'parent_kind': 'folder',
+        'attrs': 0x10,
+        'vol': 11,
+        'hi': 0,
+        'lo': 22,
+        'file_id_ok': True,
+        'id_vol': big_vol,
+        'id_ino': big_ino,
+        'empty': True,
+    }
 
     class _FakeNative:
         def CreateFileW(self, *_a):
@@ -213,6 +225,17 @@ def test_windows_remove_tree_portable_guards_and_handle_cleanup(
             info.index_low = state['lo']
             return 1
 
+        def basic(self, handle, info_class, buf_ptr, _size):
+            assert handle == 202 and info_class == 18
+            if not state['file_id_ok']:
+                return 0
+            buf = buf_ptr._obj
+            buf.volume = state['id_vol']
+            raw = state['id_ino'].to_bytes(16, 'little')
+            for i, b in enumerate(raw):
+                buf.file_id[i] = b
+            return 1
+
         def ok(self, value):
             assert value
 
@@ -231,31 +254,40 @@ def test_windows_remove_tree_portable_guards_and_handle_cleanup(
     monkeypatch.setattr(windows_removal, '_Native', _FakeNative)
     monkeypatch.setattr(windows_removal, '_empty', _fake_empty)
 
-    # Happy path deletes handle 202 and closes both handles.
+    # Happy path uses 64-bit FileIdInfo volume + 128-bit FileId (matching Python 3.13 os.lstat).
+    managed_deletion._windows_remove_tree(target, expected_dev=big_vol, expected_ino=big_ino)
+    assert deleted == [202]
+    assert closed == [202, 101]
+
+    # When FileIdInfo fails, falls back to BY_HANDLE_FILE_INFORMATION (volume, index_high/low).
+    closed.clear()
+    deleted.clear()
+    state['file_id_ok'] = False
     managed_deletion._windows_remove_tree(target, expected_dev=11, expected_ino=22)
     assert deleted == [202]
     assert closed == [202, 101]
+    state['file_id_ok'] = True
 
     # Non-folder parent is refused and parent handle is closed.
     closed.clear()
     deleted.clear()
     state['parent_kind'] = 'link'
     with pytest.raises(ValueError, match='parent changed'):
-        managed_deletion._windows_remove_tree(target, expected_dev=11, expected_ino=22)
+        managed_deletion._windows_remove_tree(target, expected_dev=big_vol, expected_ino=big_ino)
     assert deleted == [] and closed == [101]
     state['parent_kind'] = 'folder'
 
     # Identity mismatch refuses before deleting and closes both handles.
     closed.clear()
     with pytest.raises(ValueError, match='changed during deletion'):
-        managed_deletion._windows_remove_tree(target, expected_dev=11, expected_ino=999)
+        managed_deletion._windows_remove_tree(target, expected_dev=big_vol, expected_ino=999)
     assert deleted == [] and closed == [202, 101]
 
     # Partial failure raises OSError instead of deleting target handle.
     closed.clear()
     state['empty'] = False
     with pytest.raises(OSError, match='locked.txt'):
-        managed_deletion._windows_remove_tree(target, expected_dev=11, expected_ino=22)
+        managed_deletion._windows_remove_tree(target, expected_dev=big_vol, expected_ino=big_ino)
     assert deleted == [] and closed == [202, 101]
 
 
