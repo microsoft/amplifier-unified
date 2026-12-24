@@ -1359,7 +1359,10 @@ async def test_sandbox_setup_reach_dtu_preset_requires_reach_preview_network_pro
 
 def test_sandbox_snapshot_advertises_presets_on_posix_only(sandbox_app, monkeypatch):
     monkeypatch.setattr(setup.sys, 'platform', 'darwin')
-    assert setup.sandbox_snapshot(sandbox_app)['presets'] == ['ubuntu-command', 'ubuntu-reach-dtu']
+    darwin_snap = setup.sandbox_snapshot(sandbox_app)
+    assert darwin_snap['presets'] == ['ubuntu-command', 'ubuntu-reach-dtu']
+    assert 'one-time setup VM' in darwin_snap['reason']
+    assert 'Ubuntu command starts no guest' in darwin_snap['reason']
 
     monkeypatch.setattr(setup.sys, 'platform', 'linux')
     assert setup.sandbox_snapshot(sandbox_app)['presets'] == ['ubuntu-command', 'ubuntu-reach-dtu']
@@ -1448,7 +1451,8 @@ async def test_sandbox_setup_reach_dtu_progress_copy_is_truthful_while_ubuntu_co
     assert completed_cmd['operation']['detail'] == 'Starting image prepared and selected for future work. Existing environments keep their original connections. No guest was started.'
 
 
-def test_sandbox_check_setup_surfaces_structured_bake_error_detail(monkeypatch, tmp_path):
+def test_sandbox_check_setup_maps_known_error_codes_and_falls_back_for_unknown(monkeypatch, tmp_path):
+    from amplifier_web import sandbox_environment_worker as worker
     from amplifier_web import sandbox_environments as sandbox
     monkeypatch.setattr(sandbox, '_included', lambda value: value)
     monkeypatch.setattr(sandbox, 'engine_environment', lambda **kwargs: {})
@@ -1460,10 +1464,33 @@ def test_sandbox_check_setup_surfaces_structured_bake_error_detail(monkeypatch, 
                 return json.dumps(payload).encode(), b''
         monkeypatch.setattr(sandbox.subprocess, 'Popen', lambda *a, **k: FakeProcess())
 
-    respond({'ok': False, 'status': 'unknown', 'code': 'bake-cleanup-unresolved',
-             'message': 'Could not confirm teardown of bake-123.'})
-    with pytest.raises(RuntimeError, match=r'Sandbox setup failed \(bake-cleanup-unresolved\): Could not confirm teardown of bake-123\.'):
+    # Known setup errorCode raises the controlled host message even if raw stderr/ANSI appeared in payload['error'].
+    respond({'ok': False, 'errorCode': 'bake-cleanup-unresolved',
+             'error': '\x1b[31mRAW_STDERR /private/secret\x1b[0m'})
+    with pytest.raises(RuntimeError) as exc_info:
         sandbox.check_setup(str(tmp_path), action='setup-recover')
+    assert str(exc_info.value) == (
+        f"Sandbox setup failed (bake-cleanup-unresolved): {worker._SETUP_ERROR_MESSAGES['bake-cleanup-unresolved']}"
+    )
+    assert 'RAW_STDERR' not in str(exc_info.value)
+    assert '/private/secret' not in str(exc_info.value)
+
+    respond({'ok': False, 'errorCode': 'reach-dtu-bake-failed', 'error': 'ignored'})
+    with pytest.raises(RuntimeError) as prep_exc:
+        sandbox.check_setup(str(tmp_path), action='setup-prepare')
+    assert str(prep_exc.value) == (
+        f"Sandbox setup failed (reach-dtu-bake-failed): {worker._SETUP_ERROR_MESSAGES['reach-dtu-bake-failed']}"
+    )
+
+    # Unrecognized errorCode, setup-check action, and opaque sandbox_result_unconfirmed all fall back cleanly.
+    respond({'ok': False, 'errorCode': 'unrecognized-internal', 'error': 'secret leak'})
+    with pytest.raises(RuntimeError, match='Continue the original setup to inspect it') as unknown_exc:
+        sandbox.check_setup(str(tmp_path), action='setup-recover')
+    assert 'secret leak' not in str(unknown_exc.value)
+
+    respond({'ok': False, 'errorCode': 'bake-cleanup-unresolved', 'error': 'ignored'})
+    with pytest.raises(RuntimeError, match='Continue the original setup to inspect it'):
+        sandbox.check_setup(str(tmp_path), action='setup-check')
 
     respond({'ok': False, 'status': 'unknown', 'code': 'sandbox_result_unconfirmed',
              'message': 'Ignored generic'})

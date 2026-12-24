@@ -131,7 +131,7 @@ def sandbox_snapshot(app, operation_id=None):
             'stateRoot': _configured_sandbox_state_root(config, coexisting_sandbox),
             'operation': operation,
             'inspection': record.get('inspection') if record and record['state'] == 'completed' else None,
-            'reason': ('Sandbox software is included. Set up prepares Ubuntu on a supported Mac or Linux computer, or checks the Windows desktop capability. No guest starts until you request one.'
+            'reason': ('Sandbox software is included. Set up prepares Ubuntu on a supported Mac or Linux computer, or checks the Windows desktop capability. Ubuntu command starts no guest until you request one; the browser and container preset temporarily runs a one-time setup VM to install tools, then removes it.'
                        if package['compatible'] else 'Repair Amplifier to restore its included Sandbox software.')}
 
 

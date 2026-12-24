@@ -600,7 +600,25 @@ def test_setup_recovery_reconciles_baking_and_retries_apply_on_abandoned(
     assert result['source']['preset'] == 'ubuntu-reach-dtu'
 
 
-def test_setup_recovery_surfaces_structured_bake_errors_and_never_reapplies_unresolved_cleanup(
+def test_setup_recovery_never_reapplies_when_reconcile_remains_baking(tmp_path):
+    lib, request, _, imported = source_library(tmp_path)
+    imported['preset'] = 'ubuntu-reach-dtu'
+    reach_request = {**request, 'action': 'setup-recover', 'preset': 'ubuntu-reach-dtu'}
+
+    def onboard(**kwargs):
+        action = kwargs['action']
+        lib.calls.append(('source', (), kwargs))
+        if action in {'status', 'reconcile'}:
+            return {**imported, 'stage': 'baking'}
+        pytest.fail(f'Unexpected {action} when reconcile remained baking')
+
+    lib.source_onboard = onboard
+    with pytest.raises(RuntimeError, match='not confirmed'):
+        worker.execute_call(reach_request, lib)
+    assert [call[2]['action'] for call in lib.calls] == ['status', 'reconcile']
+
+
+def test_setup_recovery_maps_known_error_codes_to_controlled_messages_and_hides_raw_text(
     tmp_path, monkeypatch, capsys,
 ):
     import io
@@ -612,15 +630,15 @@ def test_setup_recovery_surfaces_structured_bake_errors_and_never_reapplies_unre
     lib, request, _, imported = source_library(tmp_path)
     imported['preset'] = 'ubuntu-reach-dtu'
 
-    # 1. bake-cleanup-unresolved during reconcile stops without calling apply and surfaces code+message in main().
+    # 1. bake-cleanup-unresolved during reconcile stops without calling apply and emits only controlled errorCode+error.
     def unresolved_reconcile(**kwargs):
         lib.calls.append(('source', (), kwargs))
         if kwargs['action'] == 'status':
             return {**imported, 'stage': 'baking'}
         raise SandboxComputerError(
             'bake-cleanup-unresolved',
-            'Could not confirm teardown of interrupted preparation bake bake-123.',
-            'Inspect retained staging and retry reconcile.',
+            '\x1b[31mRAW_STDERR /private/secret-bake-123\x1b[0m',
+            'RAW_REMEDY_LEAK',
         )
 
     lib.source_onboard = unresolved_reconcile
@@ -635,21 +653,25 @@ def test_setup_recovery_surfaces_structured_bake_errors_and_never_reapplies_unre
     monkeypatch.setattr('sandbox_computer.lib.source_onboard', unresolved_reconcile)
     worker.main()
     parsed = json.loads(capsys.readouterr().out)
-    assert parsed['ok'] is False
-    assert parsed['status'] == 'unknown'
-    assert parsed['code'] == 'bake-cleanup-unresolved'
-    assert 'bake-123' in parsed['message']
-    assert 'Inspect retained staging' in parsed['message']
+    assert parsed == {
+        'ok': False,
+        'errorCode': 'bake-cleanup-unresolved',
+        'error': worker._SETUP_ERROR_MESSAGES['bake-cleanup-unresolved'],
+    }
+    assert 'RAW_STDERR' not in parsed['error']
+    assert 'RAW_REMEDY_LEAK' not in parsed['error']
+    assert '/private/secret-bake-123' not in parsed['error']
+    assert '\x1b' not in parsed['error']
 
-    # 2. reach-dtu-bake-failed during setup-prepare surfaces structured code+message in main().
+    # 2. reach-dtu-bake-failed during setup-prepare emits only controlled errorCode+error without raw stderr/secrets.
     def failed_bake(**kwargs):
         if kwargs['action'] == 'plan':
             return {'action': 'plan', 'eligible_declarations': True,
                     'preset': {'preset': 'ubuntu-reach-dtu', 'missing_prerequisites': []}}
         raise SandboxComputerError(
             'reach-dtu-bake-failed',
-            'Playwright Chromium provisioning failed (exit 100).',
-            'Check outbound HTTPS connectivity and retry.',
+            '\x1b[31mPlaywright stderr TOKEN=supersecret\x1b[0m',
+            'Inspect /tmp/private-guest.log',
         )
 
     prepare_req = {**request, 'action': 'setup-prepare', 'preset': 'ubuntu-reach-dtu'}
@@ -657,20 +679,46 @@ def test_setup_recovery_surfaces_structured_bake_errors_and_never_reapplies_unre
     monkeypatch.setattr('sandbox_computer.lib.source_onboard', failed_bake)
     worker.main()
     parsed_prepare = json.loads(capsys.readouterr().out)
-    assert parsed_prepare['ok'] is False
-    assert parsed_prepare['code'] == 'reach-dtu-bake-failed'
-    assert 'Playwright Chromium provisioning failed' in parsed_prepare['message']
+    assert parsed_prepare == {
+        'ok': False,
+        'errorCode': 'reach-dtu-bake-failed',
+        'error': worker._SETUP_ERROR_MESSAGES['reach-dtu-bake-failed'],
+    }
+    assert 'supersecret' not in parsed_prepare['error']
+    assert '/tmp/private-guest.log' not in parsed_prepare['error']
+    assert '\x1b' not in parsed_prepare['error']
 
-    # 3. Non-setup actions keep fixed opaque sandbox_result_unconfirmed message even on SandboxComputerError.
+    # 3. Unrecognized SandboxComputerError codes during setup fall back to opaque sandbox_result_unconfirmed.
+    def unknown_code_failure(**kwargs):
+        raise SandboxComputerError(
+            'unrecognized-internal-code',
+            'secret guest stderr /private/leak',
+            'secret remedy',
+        )
+
+    for setup_req in (prepare_req, recover_req):
+        monkeypatch.setattr(worker.sys, 'stdin', SimpleNamespace(buffer=io.BytesIO(json.dumps(setup_req).encode())))
+        monkeypatch.setattr('sandbox_computer.lib.source_onboard', unknown_code_failure)
+        worker.main()
+        parsed_unknown = json.loads(capsys.readouterr().out)
+        assert parsed_unknown['ok'] is False
+        assert parsed_unknown['status'] == 'unknown'
+        assert parsed_unknown['code'] == 'sandbox_result_unconfirmed'
+        assert 'errorCode' not in parsed_unknown
+        assert 'secret guest stderr' not in parsed_unknown['message']
+        assert '/private/leak' not in parsed_unknown['message']
+
+    # 4. Non-setup actions keep fixed opaque sandbox_result_unconfirmed even for a known setup code.
     monkeypatch.setattr(worker.sys, 'stdin', SimpleNamespace(buffer=io.BytesIO(json.dumps(payload('start')).encode())))
     monkeypatch.setattr(
         'sandbox_computer.lib.acquire',
-        lambda *a, **kw: (_ for _ in ()).throw(SandboxComputerError('secret-internal', '/private/path leak', 'remedy')),
+        lambda *a, **kw: (_ for _ in ()).throw(SandboxComputerError('bake-cleanup-unresolved', '/private/path leak', 'remedy')),
     )
     monkeypatch.setattr('sandbox_computer.lib.version', lambda: '0.21.0')
     worker.main()
     parsed_other = json.loads(capsys.readouterr().out)
     assert parsed_other['code'] == 'sandbox_result_unconfirmed'
+    assert 'errorCode' not in parsed_other
     assert '/private/path' not in parsed_other['message']
 
 
