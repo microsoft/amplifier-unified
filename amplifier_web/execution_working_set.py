@@ -169,9 +169,14 @@ class WorkingExecution:
             if self._expected_generation is not None
             else None
         )
-        stored_rows = execution_store.read_native_activity_nodes(
-            self.db, self.reference, owner=self.owner, budget=budget,
-        )
+        import sqlite3
+
+        try:
+            stored_rows = execution_store.read_native_activity_nodes(
+                self.db, self.reference, owner=self.owner, budget=budget,
+            )
+        except sqlite3.Error:
+            return None
         llm_calls = []
         seen_changes = set()
         for identity, nh_value, llm_node in stored_rows:

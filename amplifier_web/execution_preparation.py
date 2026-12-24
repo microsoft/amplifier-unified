@@ -816,6 +816,10 @@ class ExecutionPreparation:
         old_tail_ids = [ident for chunk_ids in cs.node_chunk_ids[first_dirty:] for ident in chunk_ids]
         prefix_ids = {ident for chunk_ids in cs.node_chunk_ids[:first_dirty] for ident in chunk_ids}
 
+        prefix_live_keys: set[tuple] = set()
+        for live_set in cs.node_chunk_live_keys[:first_dirty]:
+            prefix_live_keys.update(live_set)
+
         old_dirty_live: set[tuple] = set()
         for live_set in cs.node_chunk_live_keys[first_dirty:]:
             old_dirty_live.update(live_set)
@@ -837,7 +841,7 @@ class ExecutionPreparation:
                 return None
             if r.get('liveObservation') and r.get('kind') in ('llm', 'worker') and r.get('id'):
                 live_key = (r.get('sessionId'), r['id'])
-                if live_key in receipts_map:
+                if live_key in receipts_map or live_key in prefix_live_keys:
                     return None
                 dirty_live_keys.add(live_key)
                 rkey = execution_store._key('retiredUsageNodes', r)

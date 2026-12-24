@@ -750,3 +750,80 @@ def test_native_activity_v3_structured_ended_at_and_tool_to_llm_order_and_read_b
     with pytest.raises(ValueError, match='byte budget'):
         native_activity.apply_activity(big_session, {'nodes': [], 'turns': []})
     db.close()
+
+
+def test_incremental_sqlite_update_falls_back_on_prefix_live_key_collision_and_mixed_key_receipt():
+    """Prefix live-key collisions and mixed-key receipt dicts must fall back cleanly to full sync."""
+    sid = 'sess-prefix-collide'
+    db, session, tree, prep, _ = _init_plain_prep_db(sid)
+    try:
+        base_live = {
+            'id': 'x',
+            'sessionId': sid,
+            'rootSessionId': sid,
+            'turnId': 'turn-0',
+            'kind': 'llm',
+            'producerId': 'p',
+            'revision': 1,
+            'liveObservation': True,
+            'phase': 'completed',
+            'usage': {'inputTokens': 1},
+        }
+        tree['nodes'][0] = copy.deepcopy(base_live)
+        tree['retiredUsageNodes'].append(
+            session_projection.accounting_projection({'nodes': [base_live]})[0],
+        )
+        pending = {}
+        prep.stored(db, session, tree, pending, use_sqlite=True)
+        db.commit()
+        prep.references[sid] = pending[sid].sqlite_entry
+
+        # Simultaneous retired update + tail liveObservation sharing prefix live key (sid, 'x').
+        tree['retiredUsageNodes'][0]['revision'] = 2
+        tree['nodes'].append({**base_live, 'revision': 2, 'observation': True, 'usage': {'inputTokens': 99}})
+
+        expected_db = sqlite3.connect(':memory:')
+        execution_store.initialize(expected_db)
+        expected_ref = execution_store.sync_tree(
+            expected_db, (sid,), session_projection.stored_execution(copy.deepcopy(tree)),
+        )
+        expected_mat = execution_store.materialize(expected_db, expected_ref)
+        expected_db.close()
+
+        pending2 = {}
+        _, ref = prep.stored(db, session, tree, pending2, use_sqlite=True)
+        db.commit()
+        actual_mat = execution_store.materialize(db, ref)
+        assert actual_mat == expected_mat
+        assert actual_mat['nodes'][0]['usage']['inputTokens'] == 99
+
+        # Mixed-key receipt dict (int + str keys) must not raise TypeError during receipt comparison.
+        db2, session2, tree2, prep2, _ = _init_plain_prep_db('sess-mixed-keys')
+        try:
+            mixed = {
+                'id': 'mx',
+                'sessionId': 'sess-mixed-keys',
+                'rootSessionId': 'sess-mixed-keys',
+                'turnId': 'turn-0',
+                'kind': 'llm',
+                'revision': 1,
+                'liveObservation': True,
+                'phase': 'failed',
+                'failure': {1: 'a', 'b': 2},
+            }
+            tree2['nodes'].append(copy.deepcopy(mixed))
+            p1 = {}
+            prep2.stored(db2, session2, tree2, p1, use_sqlite=True)
+            db2.commit()
+            prep2.references['sess-mixed-keys'] = p1['sess-mixed-keys'].sqlite_entry
+
+            tree2['nodes'][-1]['revision'] = 2
+            p2 = {}
+            _, ref2 = prep2.stored(db2, session2, tree2, p2, use_sqlite=True)
+            db2.commit()
+            mat2 = execution_store.materialize(db2, ref2)
+            assert any(r.get('id') == 'mx' and r.get('revision') == 2 for r in mat2['retiredUsageNodes'])
+        finally:
+            db2.close()
+    finally:
+        db.close()
