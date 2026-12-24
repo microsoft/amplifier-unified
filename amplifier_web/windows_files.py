@@ -170,6 +170,22 @@ def address(value: str | os.PathLike) -> Path:
     return Path(raw)
 
 
+def _is_appcontainer_capability_sid(sid: str) -> bool:
+    """True for canonical Windows AppContainer capability SIDs (S-1-15-3-<rid>...)."""
+    parts = sid.split("-")
+    return (
+        5 <= len(parts) <= 18
+        and parts[:4] == ["S", "1", "15", "3"]
+        and all(
+            part.isascii()
+            and part.isdigit()
+            and (part == "0" or not part.startswith("0"))
+            and int(part) <= 0xFFFFFFFF
+            for part in parts[4:]
+        )
+    )
+
+
 def _check_ace(kind: int, flags: int, mask: int, sid: str, *, private: bool,
                anchored_root: bool = False) -> None:
     if anchored_root and private:
@@ -183,6 +199,16 @@ def _check_ace(kind: int, flags: int, mask: int, sid: str, *, private: bool,
     if flags & 8 and not private:
         # Traversal ancestors can carry creator/inherit-only grants. Existing
         # children are checked separately; newly owned children are protected.
+        return
+    if not private and _is_appcontainer_capability_sid(sid):
+        # Windows Store/MSIX apps stamp AppContainer capability ACEs (S-1-15-3-...)
+        # on per-user traversal ancestors such as Start Menu. Windows SeAccessCheck
+        # intersects AppContainer capability grants with normal user/group grants:
+        # a foreign user's AppContainer gains no mutation rights beyond normal
+        # user/group ACEs, while a same-user AppContainer holding that capability
+        # stays within the same-TokenUser trust boundary documented at the top of
+        # this module. Owned private directories and files (private=True) still
+        # reject capability ACEs.
         return
     # Above owned_root, FILE_ADD_SUBDIRECTORY (4) alone is safe; FILE_ADD_FILE
     # (2) and FILE_WRITE_ATTRIBUTES (0x100) can permit reparse conversion.

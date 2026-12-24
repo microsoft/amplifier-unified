@@ -42,7 +42,7 @@ def model(tmp_path, monkeypatch):
             raise PermissionError("The private-folder check refused this path")
         if kwargs.get("create"):
             path.mkdir(parents=True, exist_ok=True)
-        elif not path.is_dir():
+        elif not path.is_dir() and not kwargs.get("allow_missing"):
             raise FileNotFoundError(path)
         def read(name, limit):
             raw = (path / name).read_bytes()
@@ -847,6 +847,128 @@ def test_only_a_removed_receipt_allows_installing_entries_again(model, raw):
         shell.install(root, "1.0.0")
     assert str(refused.value) == "Windows shell integration already has a receipt; inspect it before retrying."
     assert state["registry"] is None and not state["links"]
+
+
+def test_folder_check_failure_does_not_strand_preparing_receipt(model):
+    root, programs, state = model
+    folder = programs / ("Amplifier - " + shell.identity(root))
+    state["refuse_folder"] = lambda path: path == folder
+    with pytest.raises(PermissionError, match="refused"):
+        shell.install(root, "1.0.0")
+    assert not (root / shell.FILE).exists()
+    assert not folder.exists() and state["registry"] is None and not state["links"]
+    # Clearing the folder refusal lets a direct retry or Repair succeed cleanly.
+    state["refuse_folder"] = None
+    result = shell.preserve(root, "1.0.0", home=root / "app")
+    assert result["recovered"] is True and result["shortcuts"] == 4 and shell.listed(root)
+    assert json.loads((root / shell.FILE).read_text())["status"] == "installed"
+
+
+def test_initial_receipt_write_failure_creates_no_folder_and_allows_retry_and_repair(model):
+    root, programs, state = model
+    folder = programs / ("Amplifier - " + shell.identity(root))
+    state["refuse_write"] = lambda path: path == root / shell.FILE
+    with pytest.raises(PermissionError, match="refused"):
+        shell.install(root, "1.0.0")
+    assert not (root / shell.FILE).exists()
+    assert not folder.exists() and state["registry"] is None and not state["links"]
+    # Clearing the write refusal lets Repair (`preserve()`) recover cleanly.
+    state["refuse_write"] = None
+    repaired = shell.preserve(root, "1.0.0", home=root / "app")
+    assert repaired["recovered"] is True and repaired["shortcuts"] == 4 and shell.listed(root)
+
+    # Also verify direct retry after an uninstall + failed initial manifest write.
+    assert shell.remove(root)["installedAppEntryRemoved"]
+    state["refuse_write"] = lambda path: path == root / shell.FILE
+    with pytest.raises(PermissionError, match="refused"):
+        shell.install(root, "1.0.0")
+    assert not folder.exists() and json.loads((root / shell.FILE).read_text())["status"] == "removed"
+    state["refuse_write"] = None
+    retried = shell.install(root, "1.0.0")
+    assert retried["shortcuts"] == 4 and shell.listed(root)
+
+
+def test_unstarted_preparing_receipt_recovers_on_retry_and_repair(model):
+    root, programs, state = model
+    folder = programs / ("Amplifier - " + shell.identity(root))
+    wedged = {
+        "schema": 1, "root": str(root), "folder": str(folder), "status": "preparing",
+        "links": {}, "registry": shell.registration_values(root, "1.0.0"),
+    }
+    (root / shell.FILE).write_text(json.dumps(wedged))
+    result = shell.install(root, "1.0.0")
+    assert result["shortcuts"] == 4 and shell.listed(root)
+    assert json.loads((root / shell.FILE).read_text())["status"] == "installed"
+
+    # Also recover through preserve() (Repair path) when an earlier setup stranded preparing
+    # (including when upgrading to a newer version).
+    assert shell.remove(root)["installedAppEntryRemoved"]
+    (root / shell.FILE).write_text(json.dumps(wedged))
+    repaired = shell.preserve(root, "2.0.0", home=root / "app")
+    assert repaired["recovered"] is True and repaired["version"] == "2.0.0"
+    assert state["registry"]["DisplayVersion"] == "2.0.0" and shell.listed(root)
+
+
+@pytest.mark.parametrize("bad_registry", ["empty", "display-name", "bad-version", "bool-flag", "extra-key"])
+def test_preparing_receipt_with_malformed_registry_refuses_recovery(model, bad_registry):
+    root, programs, state = model
+    folder = programs / ("Amplifier - " + shell.identity(root))
+    reg = shell.registration_values(root, "1.0.0")
+    if bad_registry == "empty":
+        reg = {}
+    elif bad_registry == "display-name":
+        reg["DisplayName"] = "Other app"
+    elif bad_registry == "bad-version":
+        reg["DisplayVersion"] = "not-a-version"
+    elif bad_registry == "bool-flag":
+        reg["NoModify"] = True
+    elif bad_registry == "extra-key":
+        reg["Extra"] = "unexpected"
+    row = {
+        "schema": 1, "root": str(root), "folder": str(folder), "status": "preparing",
+        "links": {}, "registry": reg,
+    }
+    raw = json.dumps(row)
+    (root / shell.FILE).write_text(raw)
+    with pytest.raises(ValueError, match="already has a receipt"):
+        shell.install(root, "1.0.0")
+    with pytest.raises(ValueError):
+        shell.preserve(root, "1.0.0", home=root / "app")
+    assert (root / shell.FILE).read_text() == raw
+    assert state["registry"] is None and not state["links"] and not folder.exists()
+
+
+@pytest.mark.parametrize("obstacle", ["folder-exists", "recorded-link", "other-folder", "registry-exists", "pending-note"])
+def test_preparing_receipt_with_partial_effects_still_refuses_recovery(model, tmp_path, obstacle):
+    root, programs, state = model
+    folder = programs / ("Amplifier - " + shell.identity(root))
+    row = {
+        "schema": 1, "root": str(root), "folder": str(folder), "status": "preparing",
+        "links": {}, "registry": shell.registration_values(root, "1.0.0"),
+    }
+    if obstacle == "folder-exists":
+        folder.mkdir()
+    elif obstacle == "recorded-link":
+        row["links"] = {"Amplifier.lnk": "a" * 64}
+    elif obstacle == "other-folder":
+        row["folder"] = str(tmp_path / "Other Programs" / ("Amplifier - " + shell.identity(root)))
+    elif obstacle == "registry-exists":
+        state["registry"] = shell.registration_values(root, "1.0.0")
+    elif obstacle == "pending-note":
+        note_dir = root / "app/config/services"
+        note_dir.mkdir(parents=True)
+        (note_dir / shell.NOTE).write_text("{}")
+    raw = json.dumps(row)
+    (root / shell.FILE).write_text(raw)
+    before_registry = dict(state["registry"]) if state["registry"] is not None else None
+    if obstacle != "pending-note":
+        with pytest.raises(ValueError):
+            shell.install(root, "1.0.0")
+    with pytest.raises(ValueError):
+        shell.preserve(root, "1.0.0", home=root / "app")
+    assert (root / shell.FILE).read_text() == raw
+    assert state["registry"] == before_registry
+    assert not state["links"]
 
 
 def test_unreadable_receipt_refuses_install_and_is_not_listed(model, monkeypatch):

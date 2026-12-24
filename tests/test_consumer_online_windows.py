@@ -1235,7 +1235,7 @@ async def test_existing_consumer_finish_succeeds_with_drifted_shortcut_bytes(
                         lambda path, raw, **kw: (path.parent.mkdir(parents=True, exist_ok=True), path.write_text(raw)))
 
     @contextmanager
-    def fake_dir(path, *, owned_root, create=False):
+    def fake_dir(path, *, owned_root, create=False, allow_missing=False):
         path = Path(path)
         if create:
             path.mkdir(parents=True, exist_ok=True)

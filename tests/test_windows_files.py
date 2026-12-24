@@ -90,6 +90,41 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             wf._check_ace(0, 8, 0x1F01FF, "foreign", private=True)
 
+    def test_appcontainer_capability_sids_allowed_only_on_traversal_ancestors(self):
+        valid_capability_sids = (
+            "S-1-15-3-1",
+            "S-1-15-3-1024-1065365936-1281604716-3511738428-1654721687-432734479-3232135806-4053264122-3456934681",
+            "S-1-15-3-100-200-300-400",
+        )
+        for sid in valid_capability_sids:
+            with self.subTest(sid=sid):
+                # Allowed on traversal ancestors (private=False), including inherited OI|CI FullControl.
+                wf._check_ace(0, 0x13, 0x1F01FF, sid, private=False)
+                # Still refused on owned private directories and files (private=True).
+                with self.assertRaises(PermissionError):
+                    wf._check_ace(0, 0, 1, sid, private=True)
+                # Unsupported kind, flags, or access masks still fail closed.
+                with self.assertRaises(PermissionError):
+                    wf._check_ace(0, 0x20, 0x1F01FF, sid, private=False)
+                with self.assertRaises(PermissionError):
+                    wf._check_ace(0, 0, 0x2000000, sid, private=False)
+        # Non-capability AppContainer package SIDs (including ALL APPLICATION PACKAGES)
+        # and malformed capability SIDs must still be refused for mutation on ancestors.
+        rejected_sids = (
+            "S-1-15-2-1",
+            "S-1-15-2-2",
+            "S-1-15-2-100-200-300-400-500-600-700",
+            "S-1-15-3",
+            "S-1-15-3-",
+            "S-1-15-3-01",
+            "S-1-15-3-4294967296",
+            "S-1-15-3-abc",
+            "S-1-15-3-" + "-".join(["1"] * 15),
+        )
+        for sid in rejected_sids:
+            with self.subTest(rejected=sid), self.assertRaises(PermissionError):
+                wf._check_ace(0, 0, 0x1F01FF, sid, private=False)
+
     def test_address_does_not_resolve_symlinks(self):
         with patch.object(Path, "resolve", side_effect=AssertionError("resolve")):
             self.assertTrue(wf.address("relative").is_absolute())
@@ -1391,6 +1426,40 @@ class NativeTests(unittest.TestCase):
                 self.assertTrue(child[1] & 0x1000)
                 self.assertEqual(pinned.identity()[:-1], original[:-1])
             self.assertEqual(api.validate_acl(handle, private=False), before)
+        finally:
+            api.close(handle)
+
+    def test_traversal_parent_with_appcontainer_capability_ace_allows_protected_child(self):
+        parent = self.root / "capability-parent"
+        child = parent / "Amplifier"
+        cap_sid = "S-1-15-3-100-200-300-400"
+        api, descriptor = wf._API(), wf.PVOID()
+        api.ok(api.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            f"O:{api.sid}D:P(A;OICI;FA;;;{api.sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;{cap_sid})",
+            1, C.byref(descriptor), None))
+        try:
+            security = wf.SECURITY_ATTRIBUTES(C.sizeof(wf.SECURITY_ATTRIBUTES), descriptor, False)
+            api.ok(api.CreateDirectoryW(str(parent), C.byref(security)))
+        finally:
+            api.LocalFree(descriptor)
+        handle = api.open(parent, directory=True)
+        try:
+            parent_acl = api.validate_acl(handle, private=False)
+            self.assertIn(cap_sid, {entry[3] for entry in parent_acl[2]})
+            # Owned private directories still reject AppContainer capability ACEs.
+            with self.assertRaises(PermissionError):
+                api.validate_acl(handle, private=True)
+            with self.assertRaises(PermissionError):
+                with wf.directory(parent, owned_root=parent):
+                    pass
+            with wf.directory(child, owned_root=child, allow_missing=True) as pinned:
+                self.assertEqual(pinned.identity()[-1], (str(child), None, None))
+                self.assertFalse(child.exists())
+            with wf.directory(child, owned_root=child, create=True) as pinned:
+                child_acl = api.validate_acl(pinned._pins[-1][1], private=True)
+                self.assertEqual(child_acl[0], api.sid)
+                self.assertTrue(child_acl[1] & 0x1000)  # SE_DACL_PROTECTED
+                self.assertNotIn(cap_sid, {entry[3] for entry in child_acl[2]})
         finally:
             api.close(handle)
 
