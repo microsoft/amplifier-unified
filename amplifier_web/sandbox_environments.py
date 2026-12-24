@@ -170,6 +170,10 @@ def check_setup(state_root=None, *, action='setup-check', source_operation=None,
         raise RuntimeError('Sandbox did not confirm its setup result. Its existing records were kept.')
     result = json.loads(output)
     if not isinstance(result, dict) or result.get('ok') is not True:
+        from .sandbox_environment_worker import _SETUP_ERROR_MESSAGES
+        code = result.get('errorCode') if isinstance(result, dict) else None
+        if action in {'setup-prepare', 'setup-recover'} and isinstance(code, str) and code in _SETUP_ERROR_MESSAGES:
+            raise RuntimeError(f'Sandbox setup failed ({code}): {_SETUP_ERROR_MESSAGES[code]}')
         raise RuntimeError('Sandbox did not confirm its setup result. Continue the original setup to inspect it; nothing was replayed.')
     return result
 

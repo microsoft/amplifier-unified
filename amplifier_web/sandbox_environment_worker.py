@@ -103,13 +103,15 @@ def setup_check(payload, lib):
         if candidate.get('license_eligible') is not True or candidate.get('no_charge') is not True:
             reasons.append('Review this image’s existing licensing and cost approval in Sandbox before using it.')
         spec = baseline.get('spec') if isinstance(baseline.get('spec'), dict) else {}
+        provenance = baseline.get('provenance') if isinstance(baseline.get('provenance'), dict) else {}
         choices.append({'id': candidate['id'], 'baselineId': identity['id'], 'baselineRevision': identity['revision'],
             'token': hashlib.sha256(json.dumps(baseline, sort_keys=True).encode()).hexdigest(),
             'label': ' '.join(str(candidate.get(key) or '') for key in ('guest_os', 'guest_release', 'guest_architecture')).strip(),
             'available': not reasons, 'reasons': reasons[:16],
             'reachChannel': bool(spec.get('reach_channel')),
             'previewChannel': bool(spec.get('preview_channel')),
-            'networkProxy': bool(spec.get('network_proxy'))})
+            'networkProxy': bool(spec.get('network_proxy')),
+            'provisioned': bool(not spec.get('answer_iso') and provenance.get('provisioned_stack') == 'reach-chromium-docker-dtu')})
     identity = setup_identity(state, expected) if payload.get('captureIdentity') or expected is not None else None
     return {'ok': True, 'stateRoot': str(state), 'guestReady': False,
             **({'stateIdentity': identity} if payload.get('captureIdentity') else {}),
@@ -151,10 +153,15 @@ def setup_source(payload, lib):
             # exact operation and commits its receipt before any image import.
             # Cached seed/media reuse is the source owner's existing behavior.
             prepare = True
-        if not prepare and value.get('stage') == 'importing':
-            # The public owner rechecks the exact original fingerprint and only
-            # finalizes a uniquely committed import. It never repeats a download.
+        if not prepare and value.get('stage') in {'importing', 'baking'}:
+            # The public owner rechecks the exact original fingerprint and
+            # finalizes a uniquely committed import or tears down an interrupted
+            # preparation bake without repeating downloads.
             value = onboard('reconcile')
+        if not prepare and value.get('stage') == 'abandoned':
+            # Only a cleanly abandoned preparation bake retries apply under the
+            # same operation_id without replacing its saved identity.
+            value = onboard('apply')
     if prepare:
         plan = onboard('plan')
         if plan.get('action') == 'plan':
@@ -360,16 +367,56 @@ def execute_call(payload, lib):
     return result(changed, payload, advancing=True)
 
 
+_SETUP_ERROR_MESSAGES: dict[str, str] = {
+    'reach-dtu-bake-failed': 'Preparing the Ubuntu browser and container image failed during one-time setup. Check outbound internet access and free disk space, then continue setup.',
+    'bake-cleanup-unresolved': 'Could not confirm cleanup of an interrupted Ubuntu setup VM. Existing records were kept; check for any remaining setup VM process before continuing setup.',
+    'resource-release-unverified': 'Could not confirm that the temporary Ubuntu setup VM exited cleanly. Existing records were kept; check for any remaining setup VM process before continuing setup.',
+    'insufficient-storage': 'Not enough free disk space is available to prepare this Ubuntu image. Free disk space and try setup again.',
+    'missing-prerequisite': 'A required Sandbox prerequisite is missing on this computer. Check prerequisites and try setup again.',
+    'operation-busy': 'Another Sandbox setup operation is already in progress. Wait for it to finish before continuing.',
+    'operation-conflict': 'A conflicting Sandbox setup operation already exists. Continue or inspect the original setup instead of starting a new one.',
+    'invalid-preset': 'Choose a supported Ubuntu setup preset.',
+    'network-unavailable': 'Outbound network access is unavailable for Ubuntu image preparation. Check your internet connection and continue setup.',
+    'download-failed': 'Downloading the verified Ubuntu setup files failed. Check your internet connection and continue setup.',
+    'source-download-failed': 'Downloading the verified Ubuntu setup files failed. Check your internet connection and continue setup.',
+    'source-fetch-failed': 'Fetching the verified Ubuntu setup files failed. Check your internet connection and continue setup.',
+    'source-unavailable': 'The Ubuntu setup source is currently unavailable. Check your internet connection and try setup again.',
+    'checksum-mismatch': 'Downloaded Ubuntu setup files failed integrity verification. Retry setup to download a verified copy.',
+    'source-hash-mismatch': 'Downloaded Ubuntu setup files failed integrity verification. Retry setup to download a verified copy.',
+    'onboarding-recovery-required': 'An earlier Ubuntu setup needs recovery before continuing. Continue the original setup to inspect it.',
+    'download-recovery-required': 'An earlier Ubuntu download was interrupted. Continue the original setup to inspect it.',
+    'invalid-source': 'The Ubuntu setup source metadata could not be verified.',
+}
+
+
+def _setup_error_response(error):
+    code = getattr(error, 'code', None)
+    if not isinstance(code, str) or code not in _SETUP_ERROR_MESSAGES:
+        return None
+    return {'ok': False, 'errorCode': code, 'error': _SETUP_ERROR_MESSAGES[code]}
+
+
 def main():
     # Library exceptions may include paths/guest content. Keep only a fixed
-    # message; after dispatch a missing receipt is uncertainty, never no-effect.
+    # message for general calls; known SandboxComputerError setup codes map to
+    # fixed host-authored guidance without forwarding raw exception strings.
+    payload = None
     try:
         payload = json.loads(sys.stdin.buffer.read(128 * 1024))
         from sandbox_computer import lib
         value = execute_call(payload, lib)
-    except Exception:
-        value = {'ok': False, 'status': 'unknown', 'code': 'sandbox_result_unconfirmed',
-                 'message': 'Sandbox did not confirm the operation. Inspect its retained owner and original result; nothing was replayed.'}
+    except Exception as exc:
+        value = None
+        if isinstance(payload, dict) and payload.get('action') in {'setup-prepare', 'setup-recover'}:
+            try:
+                from sandbox_computer.schemas import SandboxComputerError
+            except ImportError:
+                SandboxComputerError = ()
+            if isinstance(exc, SandboxComputerError):
+                value = _setup_error_response(exc)
+        if value is None:
+            value = {'ok': False, 'status': 'unknown', 'code': 'sandbox_result_unconfirmed',
+                     'message': 'Sandbox did not confirm the operation. Inspect its retained owner and original result; nothing was replayed.'}
     print(json.dumps(value))
 
 

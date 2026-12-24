@@ -506,19 +506,53 @@ def test_missing_or_failing_baselines_defaults_reach_channel_false_and_accelerat
     assert empty_spec['sandbox']['accelerator'] is None
 
 
-def test_setup_check_projects_reach_preview_and_network_proxy_capabilities(tmp_path):
+def test_setup_check_projects_reach_preview_network_proxy_and_provisioned_capabilities(tmp_path):
     lib, candidate, baseline = setup_library(tmp_path)
-    reach_dtu_baseline = {
-        'id': 'ubuntu-reach-dtu', 'revision': 1,
-        'spec': {'fidelity': 'prepared', 'reach_channel': True, 'preview_channel': True, 'network_proxy': True},
+    seed_only_baseline = {
+        'id': 'ubuntu-reach-dtu-seed', 'revision': 1,
+        'spec': {
+            'fidelity': 'prepared', 'reach_channel': True, 'preview_channel': True,
+            'network_proxy': True, 'answer_iso': '/private/seed.iso',
+        },
+        'provenance': {'preset': 'ubuntu-reach-dtu'},
         'retired': False, 'purged': False, 'quarantine': None,
     }
-    reach_dtu_candidate = {
+    seed_with_stack_baseline = {
+        'id': 'ubuntu-reach-dtu-seed-stack', 'revision': 1,
+        'spec': {
+            'fidelity': 'prepared', 'reach_channel': True, 'preview_channel': True,
+            'network_proxy': True, 'answer_iso': '/private/seed.iso',
+        },
+        'provenance': {'provisioned_stack': 'reach-chromium-docker-dtu'},
+        'retired': False, 'purged': False, 'quarantine': None,
+    }
+    provisioned_baseline = {
+        'id': 'ubuntu-reach-dtu', 'revision': 1,
+        'spec': {
+            'fidelity': 'prepared', 'reach_channel': True, 'preview_channel': True,
+            'network_proxy': True, 'answer_iso': None,
+        },
+        'provenance': {'provisioned_stack': 'reach-chromium-docker-dtu'},
+        'retired': False, 'purged': False, 'quarantine': None,
+    }
+    seed_only_candidate = {
+        **candidate, 'id': 'ubuntu-reach-dtu-seed-r1',
+        'baseline': {'id': 'ubuntu-reach-dtu-seed', 'revision': 1, 'fidelity': 'prepared'},
+    }
+    seed_with_stack_candidate = {
+        **candidate, 'id': 'ubuntu-reach-dtu-seed-stack-r1',
+        'baseline': {'id': 'ubuntu-reach-dtu-seed-stack', 'revision': 1, 'fidelity': 'prepared'},
+    }
+    provisioned_candidate = {
         **candidate, 'id': 'ubuntu-reach-dtu-r1',
         'baseline': {'id': 'ubuntu-reach-dtu', 'revision': 1, 'fidelity': 'prepared'},
     }
-    lib.inventory = lambda **kwargs: {'candidates': [candidate, reach_dtu_candidate]}
-    lib.baselines = lambda **kwargs: [baseline, reach_dtu_baseline]
+    lib.inventory = lambda **kwargs: {
+        'candidates': [candidate, seed_only_candidate, seed_with_stack_candidate, provisioned_candidate],
+    }
+    lib.baselines = lambda **kwargs: [
+        baseline, seed_only_baseline, seed_with_stack_baseline, provisioned_baseline,
+    ]
 
     result = worker.execute_call({'action': 'setup-check', 'sandboxPackage': worker.included_contract()}, lib)
     assert result['ok'] is True
@@ -526,9 +560,166 @@ def test_setup_check_projects_reach_preview_and_network_proxy_capabilities(tmp_p
     assert by_id['ubuntu-r2']['reachChannel'] is False
     assert by_id['ubuntu-r2']['previewChannel'] is False
     assert by_id['ubuntu-r2']['networkProxy'] is False
+    assert by_id['ubuntu-r2']['provisioned'] is False
+    assert by_id['ubuntu-reach-dtu-seed-r1']['reachChannel'] is True
+    assert by_id['ubuntu-reach-dtu-seed-r1']['previewChannel'] is True
+    assert by_id['ubuntu-reach-dtu-seed-r1']['networkProxy'] is True
+    assert by_id['ubuntu-reach-dtu-seed-r1']['provisioned'] is False
+    assert by_id['ubuntu-reach-dtu-seed-stack-r1']['provisioned'] is False
     assert by_id['ubuntu-reach-dtu-r1']['reachChannel'] is True
     assert by_id['ubuntu-reach-dtu-r1']['previewChannel'] is True
     assert by_id['ubuntu-reach-dtu-r1']['networkProxy'] is True
+    assert by_id['ubuntu-reach-dtu-r1']['provisioned'] is True
+
+
+@pytest.mark.parametrize('initial_stage,expected_actions', [
+    ('baking', ['status', 'reconcile', 'apply']),
+    ('abandoned', ['status', 'apply']),
+])
+def test_setup_recovery_reconciles_baking_and_retries_apply_on_abandoned(
+    tmp_path, initial_stage, expected_actions,
+):
+    lib, request, _, imported = source_library(tmp_path)
+    imported['preset'] = 'ubuntu-reach-dtu'
+    reach_request = {**request, 'action': 'setup-recover', 'preset': 'ubuntu-reach-dtu'}
+
+    def onboard(**kwargs):
+        action = kwargs['action']
+        lib.calls.append(('source', (), kwargs))
+        if action == 'status':
+            return {**imported, 'stage': initial_stage}
+        if action == 'reconcile':
+            return {**imported, 'stage': 'abandoned'}
+        assert action == 'apply'
+        return deepcopy(imported)
+
+    lib.source_onboard = onboard
+    result = worker.execute_call(reach_request, lib)
+    assert [call[2]['action'] for call in lib.calls] == expected_actions
+    assert result['source']['stage'] == 'imported-unobserved'
+    assert result['source']['preset'] == 'ubuntu-reach-dtu'
+
+
+def test_setup_recovery_never_reapplies_when_reconcile_remains_baking(tmp_path):
+    lib, request, _, imported = source_library(tmp_path)
+    imported['preset'] = 'ubuntu-reach-dtu'
+    reach_request = {**request, 'action': 'setup-recover', 'preset': 'ubuntu-reach-dtu'}
+
+    def onboard(**kwargs):
+        action = kwargs['action']
+        lib.calls.append(('source', (), kwargs))
+        if action in {'status', 'reconcile'}:
+            return {**imported, 'stage': 'baking'}
+        pytest.fail(f'Unexpected {action} when reconcile remained baking')
+
+    lib.source_onboard = onboard
+    with pytest.raises(RuntimeError, match='not confirmed'):
+        worker.execute_call(reach_request, lib)
+    assert [call[2]['action'] for call in lib.calls] == ['status', 'reconcile']
+
+
+def test_setup_recovery_maps_known_error_codes_to_controlled_messages_and_hides_raw_text(
+    tmp_path, monkeypatch, capsys,
+):
+    import io
+    import json
+    from types import SimpleNamespace
+
+    from sandbox_computer.schemas import SandboxComputerError
+
+    lib, request, _, imported = source_library(tmp_path)
+    imported['preset'] = 'ubuntu-reach-dtu'
+
+    # 1. bake-cleanup-unresolved during reconcile stops without calling apply and emits only controlled errorCode+error.
+    def unresolved_reconcile(**kwargs):
+        lib.calls.append(('source', (), kwargs))
+        if kwargs['action'] == 'status':
+            return {**imported, 'stage': 'baking'}
+        raise SandboxComputerError(
+            'bake-cleanup-unresolved',
+            '\x1b[31mRAW_STDERR /private/secret-bake-123\x1b[0m',
+            'RAW_REMEDY_LEAK',
+        )
+
+    lib.source_onboard = unresolved_reconcile
+    recover_req = {**request, 'action': 'setup-recover', 'preset': 'ubuntu-reach-dtu'}
+    with pytest.raises(SandboxComputerError) as exc_info:
+        worker.execute_call(recover_req, lib)
+    assert exc_info.value.code == 'bake-cleanup-unresolved'
+    assert [call[2]['action'] for call in lib.calls] == ['status', 'reconcile']
+
+    lib.calls.clear()
+    monkeypatch.setattr(worker.sys, 'stdin', SimpleNamespace(buffer=io.BytesIO(json.dumps(recover_req).encode())))
+    monkeypatch.setattr('sandbox_computer.lib.source_onboard', unresolved_reconcile)
+    worker.main()
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed == {
+        'ok': False,
+        'errorCode': 'bake-cleanup-unresolved',
+        'error': worker._SETUP_ERROR_MESSAGES['bake-cleanup-unresolved'],
+    }
+    assert 'RAW_STDERR' not in parsed['error']
+    assert 'RAW_REMEDY_LEAK' not in parsed['error']
+    assert '/private/secret-bake-123' not in parsed['error']
+    assert '\x1b' not in parsed['error']
+
+    # 2. reach-dtu-bake-failed during setup-prepare emits only controlled errorCode+error without raw stderr/secrets.
+    def failed_bake(**kwargs):
+        if kwargs['action'] == 'plan':
+            return {'action': 'plan', 'eligible_declarations': True,
+                    'preset': {'preset': 'ubuntu-reach-dtu', 'missing_prerequisites': []}}
+        raise SandboxComputerError(
+            'reach-dtu-bake-failed',
+            '\x1b[31mPlaywright stderr TOKEN=supersecret\x1b[0m',
+            'Inspect /tmp/private-guest.log',
+        )
+
+    prepare_req = {**request, 'action': 'setup-prepare', 'preset': 'ubuntu-reach-dtu'}
+    monkeypatch.setattr(worker.sys, 'stdin', SimpleNamespace(buffer=io.BytesIO(json.dumps(prepare_req).encode())))
+    monkeypatch.setattr('sandbox_computer.lib.source_onboard', failed_bake)
+    worker.main()
+    parsed_prepare = json.loads(capsys.readouterr().out)
+    assert parsed_prepare == {
+        'ok': False,
+        'errorCode': 'reach-dtu-bake-failed',
+        'error': worker._SETUP_ERROR_MESSAGES['reach-dtu-bake-failed'],
+    }
+    assert 'supersecret' not in parsed_prepare['error']
+    assert '/tmp/private-guest.log' not in parsed_prepare['error']
+    assert '\x1b' not in parsed_prepare['error']
+
+    # 3. Unrecognized SandboxComputerError codes during setup fall back to opaque sandbox_result_unconfirmed.
+    def unknown_code_failure(**kwargs):
+        raise SandboxComputerError(
+            'unrecognized-internal-code',
+            'secret guest stderr /private/leak',
+            'secret remedy',
+        )
+
+    for setup_req in (prepare_req, recover_req):
+        monkeypatch.setattr(worker.sys, 'stdin', SimpleNamespace(buffer=io.BytesIO(json.dumps(setup_req).encode())))
+        monkeypatch.setattr('sandbox_computer.lib.source_onboard', unknown_code_failure)
+        worker.main()
+        parsed_unknown = json.loads(capsys.readouterr().out)
+        assert parsed_unknown['ok'] is False
+        assert parsed_unknown['status'] == 'unknown'
+        assert parsed_unknown['code'] == 'sandbox_result_unconfirmed'
+        assert 'errorCode' not in parsed_unknown
+        assert 'secret guest stderr' not in parsed_unknown['message']
+        assert '/private/leak' not in parsed_unknown['message']
+
+    # 4. Non-setup actions keep fixed opaque sandbox_result_unconfirmed even for a known setup code.
+    monkeypatch.setattr(worker.sys, 'stdin', SimpleNamespace(buffer=io.BytesIO(json.dumps(payload('start')).encode())))
+    monkeypatch.setattr(
+        'sandbox_computer.lib.acquire',
+        lambda *a, **kw: (_ for _ in ()).throw(SandboxComputerError('bake-cleanup-unresolved', '/private/path leak', 'remedy')),
+    )
+    monkeypatch.setattr('sandbox_computer.lib.version', lambda: '0.21.0')
+    worker.main()
+    parsed_other = json.loads(capsys.readouterr().out)
+    assert parsed_other['code'] == 'sandbox_result_unconfirmed'
+    assert 'errorCode' not in parsed_other
+    assert '/private/path' not in parsed_other['message']
 
 
 def test_setup_prepare_and_recover_support_ubuntu_reach_dtu_preset_and_reject_unknown(tmp_path):
