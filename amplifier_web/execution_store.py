@@ -874,7 +874,9 @@ def read_native_activity_nodes(
     db, reference, *, owner=None, budget: ReadBudget | None = None,
 ) -> list[tuple[str, bool, dict | None]]:
     """Read only llm/nativeHistory node projections without decoding tool/worker rows."""
-    sid, _ = _verify_header(db, reference, owner=owner, budget=budget)
+    sid, meta = _verify_header(db, reference, owner=owner, budget=budget)
+    if budget is not None:
+        _read_fields_checked(db, sid, meta[12], budget=budget)
     rows = db.execute(
         "SELECT identity, json_extract(value, '$.kind'), json_type(value, '$.phase'), "
         "json_extract(value, '$.phase'), json_extract(value, '$.status'), "
@@ -885,6 +887,7 @@ def read_native_activity_nodes(
         "           AND json_type(value, '$.nativeHistory') NOT IN ('null', 'false')) "
         "       OR (json_type(value, '$.usage') IS NOT NULL "
         "           AND json_type(value, '$.usage') NOT IN ('null', 'object')) "
+        "       OR json_type(value, '$.endedAt') IN ('array', 'object') "
         "     THEN value ELSE NULL END "
         "FROM execution_rows WHERE session_id=? AND kind='nodes' "
         "AND (json_extract(value, '$.kind') = 'llm' "

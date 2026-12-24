@@ -600,3 +600,142 @@ def test_native_activity_v3_falls_back_on_truthy_nonboolean_native_history():
     assert dict.__contains__(session, 'execution')
     assert session['execution'] == expected['execution']
     db.close()
+
+
+async def test_live_clients_events_corrupt_cold_body_does_not_leak_subscriber(tmp_path, monkeypatch):
+    """A corrupt cold body on GET /api/sessions/{id}/events must fail cleanly without leaking queues."""
+    from aiohttp.test_utils import TestClient, TestServer
+    from amplifier_web.auth import control_token
+    from amplifier_web.server import create_app
+
+    app, sid, _ = await _seed_cold_v3_service(tmp_path, monkeypatch)
+    home, workspace = app.data_dir, tmp_path / 'work'
+    await app.close()
+
+    web_app = await create_app(
+        home, preload_providers=False, workspace=workspace, voice=False, background_updates=False,
+    )
+    service = web_app['service']
+    session = service._session(sid, hydrate=False)
+    dict.setdefault(session, MARKER, {})['configuration'] = {'$resource': '0' * 64}
+
+    auth = {'Authorization': f'Bearer {control_token(home)}'}
+    async with TestClient(TestServer(web_app)) as client:
+        attach = await client.post(
+            '/api/clients/attach',
+            headers=auth,
+            json={'clientId': 'stage9-corrupt-client', 'includeState': False},
+        )
+        assert attach.status == 200
+        headers = {**auth, 'X-Amplifier-Client': (await attach.json())['clientId']}
+
+        for _ in range(3):
+            resp = await client.get(f'/api/sessions/{sid}/events', headers=headers)
+            assert resp.status >= 400
+        assert len(service.queues) == 0
+
+
+def test_incremental_sqlite_update_distinguishes_int_and_float_receipt_types(monkeypatch):
+    """Simultaneous retired (int 1) + live node (float 1.0) must override staged receipt and mark non-canonical."""
+    import json
+
+    sid = 'sess-num-type'
+    db, session, tree, prep, _ = _init_plain_prep_db(sid)
+    try:
+        retired_int = {
+            'id': 'llm-type',
+            'sessionId': sid,
+            'kind': 'llm',
+            'phase': 'completed',
+            'revision': 1,
+            'usage': {'inputTokens': 1},
+        }
+        live_float = {
+            'id': 'llm-type',
+            'kind': 'llm',
+            'turnId': 'turn-0',
+            'sessionId': sid,
+            'rootSessionId': sid,
+            'liveObservation': True,
+            'phase': 'completed',
+            'revision': 1,
+            'usage': {'inputTokens': 1.0},
+        }
+        expected_tree = copy.deepcopy(tree)
+        expected_tree['nodes'].append(copy.deepcopy(live_float))
+        expected_tree['retiredUsageNodes'].append(copy.deepcopy(retired_int))
+        expected_db = sqlite3.connect(':memory:')
+        execution_store.initialize(expected_db)
+        expected_ref = execution_store.sync_tree(
+            expected_db, (sid,), session_projection.stored_execution(expected_tree),
+        )
+        expected_json = json.dumps(
+            execution_store.materialize(expected_db, expected_ref), sort_keys=True, separators=(',', ':'),
+        )
+
+        tree['nodes'].append(copy.deepcopy(live_float))
+        tree['retiredUsageNodes'].append(copy.deepcopy(retired_int))
+        with monkeypatch.context() as guard:
+            guard.setattr(
+                execution_store,
+                'sync_tree',
+                lambda *_a, **_kw: pytest.fail('Expected incremental replace_records'),
+            )
+            pending = {}
+            _, ref = prep.stored(db, session, tree, pending, use_sqlite=True)
+        db.commit()
+        actual_json = json.dumps(
+            execution_store.materialize(db, ref), sort_keys=True, separators=(',', ':'),
+        )
+        assert actual_json == expected_json
+        assert pending[sid].sqlite_entry.chunk_state.canonical_retired is False
+    finally:
+        db.close()
+
+
+def test_native_activity_v3_structured_ended_at_and_tool_to_llm_order_and_read_budget():
+    """Verify structured endedAt ({}/[]), tool->llm fold order, and ReadBudget parity on v3 native_activity."""
+    sid = 'sess-na-edge'
+    db = sqlite3.connect(':memory:')
+    execution_store.initialize(db)
+    tree = {
+        'nodes': [
+            {'id': 'n0', 'kind': 'tool', 'turnId': 't0', 'phase': 'completed', 'usage': {'costUsd': 0.1}},
+            {'id': 'n1', 'kind': 'llm', 'turnId': 't0', 'phase': 'completed', 'usage': {'costUsd': 0.2}},
+            {'id': 'n2', 'kind': 'llm', 'turnId': 't0', 'phase': 'completed', 'usage': {'costUsd': 0.3}},
+            {'id': 'n3', 'kind': 'llm', 'turnId': 't0', 'status': 'running', 'endedAt': {}},
+            {'id': 'n4', 'kind': 'llm', 'turnId': 't0', 'status': 'running', 'endedAt': []},
+        ],
+        'turns': [{'id': 't0', 'phase': 'completed', 'anchorMessageId': None}],
+        'retiredUsageNodes': [],
+        'currentTurnId': None,
+    }
+    ref = execution_store.import_tree(db, (sid,), tree)
+    db.commit()
+
+    session = ColdRecord({'id': sid, 'messages': [], MARKER: {'execution': copy.deepcopy(ref)}}, db=db)
+    owner = execution_working_set.working(session)
+    # Mutate stored tool 'n0' into an llm node to verify IEEE-754 fold order (0.1 + 0.2 + 0.3 = 0.6000000000000001).
+    owner.record('nodes', '["n0"]')['kind'] = 'llm'
+    expected = {'id': sid, 'execution': execution_working_set.snapshot(session), 'messages': []}
+    native_activity.apply_activity(expected, {'nodes': [], 'turns': []})
+    native_activity.apply_activity(session, {'nodes': [], 'turns': []})
+    assert not dict.__contains__(session, 'execution')
+    assert execution_working_set.snapshot(session)['aggregateUsage'] == expected['execution']['aggregateUsage']
+    assert expected['execution']['aggregateUsage']['tokenPendingCalls'] == 2
+    assert expected['execution']['aggregateUsage']['costPendingCalls'] == 2
+    assert expected['execution']['aggregateUsage']['costUsd'] == pytest.approx(0.6)
+    assert execution_working_set.snapshot(session)['aggregateUsage']['costUsd'] == (0.1 + 0.2 + 0.3)
+
+    # Oversized top-level field with generation fence must still enforce ReadBudget.
+    big_tree = {**tree, 'oversizedField': 'x' * (4 * 1024 * 1024)}
+    big_ref = execution_store.import_tree(db, ('sess-big',), big_tree)
+    big_gen = execution_store.current_generation(db, big_ref, owner=('sess-big',))
+    db.commit()
+    big_session = ColdRecord(
+        {'id': 'sess-big', 'messages': [], MARKER: {'execution': copy.deepcopy(big_ref)}}, db=db,
+    )
+    big_session._sqlite_generation = big_gen
+    with pytest.raises(ValueError, match='byte budget'):
+        native_activity.apply_activity(big_session, {'nodes': [], 'turns': []})
+    db.close()

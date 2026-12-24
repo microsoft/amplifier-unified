@@ -187,6 +187,13 @@ class WorkingExecution:
                     llm_calls.append(llm_node)
         for identity, row in changes.items():
             if identity not in seen_changes and row.get('kind') == 'llm':
+                if identity in self.admitted['nodes']:
+                    # A previously stored non-llm node was edited into an llm node;
+                    # preserve exact original fold order via complete node sequence.
+                    full_nodes = self._complete(detach_current=True, collections=('nodes',), borrow_stored=True)['nodes']
+                    if any(r.get('nativeHistory') for r in full_nodes):
+                        return None
+                    return rollup([r for r in full_nodes if r.get('kind') == 'llm'])
                 llm_calls.append(row)
         return rollup(llm_calls)
 

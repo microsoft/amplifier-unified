@@ -214,13 +214,13 @@ def setup_routes(app, streams):
         service._session(identity, hydrate=False)
         await service.history.ensure_loaded(identity, hydrate=False)
         await service._flush_pending_progress()
-        response = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
-        await response.prepare(request)
         task = asyncio.current_task()
-        streams.add(task)
         queue = service.subscribe(session_id=identity)
-        snapshot = service.session_state(identity)
+        streams.add(task)
         try:
+            snapshot = service.session_state(identity)
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+            await response.prepare(request)
             while True:
                 clean = ({k: v for k, v in snapshot.items() if k not in {"_streamSeq", "_ephemeralStream"}}
                          if isinstance(snapshot, dict) and ("_streamSeq" in snapshot or "_ephemeralStream" in snapshot)
