@@ -725,3 +725,105 @@ async def test_stop_during_parallel_batch_classifies_completed_image_and_clears_
         assert checks == [] and host.sealed
     finally:
         await resumed.cleanup()
+
+
+async def test_resumed_session_after_prior_image_unavailable_delivers_staged_image_without_contradictory_text(
+    tmp_path, monkeypatch,
+):
+    """A resumed session with a prior ImageUnavailable error delivers fresh read_file
+    pixels cleanly without 'pixels have not been sent' text alongside the ImageBlock.
+
+    Scope: ScriptedReadProvider declares tool-position image support directly; this
+    exercises the tool-filesystem -> loop -> host media join, not provider-openai's
+    separate apply_patch/computer/compaction hydration gate.
+    """
+    import json
+
+    monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(tmp_path / "app"))
+    path, original = picture(tmp_path, "PNG")
+    store = SessionStore(tmp_path / "sessions")
+    prior_error = "Image unavailable: session media delivery is not enabled; no pixels were sent."
+    prior_messages = [
+        {"role": "user", "content": "Inspect the earlier screenshot"},
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_call", "id": "call-prior-unavailable",
+                         "name": "read_file", "input": {"file_path": str(path)}}],
+            "tool_calls": [{"id": "call-prior-unavailable", "tool": "read_file",
+                            "arguments": {"file_path": str(path)}}],
+        },
+        {
+            "role": "tool",
+            "name": "read_file",
+            "tool_call_id": "call-prior-unavailable",
+            "content": json.dumps({
+                "success": False,
+                "output": {"file_path": str(path), "is_image": True, "content": prior_error},
+                "error": {"message": prior_error, "type": "ImageUnavailable"},
+            }),
+        },
+        {"role": "assistant", "content": "I could not view the screenshot earlier."},
+    ]
+    store.save("root-consumer-join", prior_messages, {"status": "completed"})
+
+    class ResumedReadProvider(ScriptedReadProvider):
+        def __init__(self, target):
+            super().__init__(target)
+            self.observed_tool_snapshots = []
+
+        async def complete(self, request, **kwargs):
+            if self.calls == 1:
+                self.observed_tool_snapshots = [
+                    (
+                        m.tool_call_id,
+                        [b.text for b in m.content if b.type == "text"]
+                        if isinstance(m.content, list) else [m.content],
+                        [base64.b64decode(b.source["data"]) for b in m.content if b.type == "image"]
+                        if isinstance(m.content, list) else [],
+                    )
+                    for m in request.messages if m.role == "tool"
+                ]
+            response = await super().complete(request, **kwargs)
+            if self.calls == 1:
+                return ChatResponse(content=[ToolCallBlock(
+                    id="call-resumed-image", name="read_file",
+                    input={"file_path": str(self.paths[0])},
+                )])
+            return response
+
+    provider = ResumedReadProvider(path)
+    resumed, _, checkpoint, _, checks, host = await actual_root(tmp_path, provider, store=store)
+    try:
+        loaded, _ = store.load("root-consumer-join")
+        await resumed.coordinator.get("context").set_messages(loaded)
+        await checkpoint()
+        assert await resumed.execute("Try reading the screenshot again") == "offline completion"
+        assert host.sealed
+        assert checks == [("read_file", {"file_path": str(path)})]
+        assert provider.observed[-1] == [("tool", "call-resumed-image", original)]
+
+        canonical = await checkpoint()
+        prior_row = next(r for r in canonical if r.get("tool_call_id") == "call-prior-unavailable")
+        assert "ImageUnavailable" in prior_row["content"]
+        assert "no pixels were sent" in prior_row["content"]
+
+        new_row = next(r for r in canonical if r.get("tool_call_id") == "call-resumed-image")
+        expected_text = (
+            "Image staged. Its pixels accompany this tool result when the "
+            "session delivers them; if no image is attached, treat it as not seen."
+        )
+        assert expected_text in new_row["content"]
+        assert "not been sent" not in new_row["content"].lower()
+        assert "no pixels" not in new_row["content"].lower()
+
+        _, text_blocks, image_payloads = next(
+            row for row in provider.observed_tool_snapshots if row[0] == "call-resumed-image"
+        )
+        assert image_payloads == [original]
+        joined_text = "\n".join(text_blocks)
+        assert expected_text in joined_text
+        assert "not been sent" not in joined_text.lower()
+        assert "no pixels" not in joined_text.lower()
+        assert "[Image unavailable" not in joined_text
+    finally:
+        await resumed.cleanup()
