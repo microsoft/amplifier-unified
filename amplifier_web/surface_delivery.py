@@ -373,20 +373,24 @@ class SurfaceProvider:
                 preparation.entry = entry
             if refit_binding is not None:
                 from .request_refit import RequestFitChanged
-                self.delivery.check_execution_scope(refit_binding['executionScope'])
                 current = entry[3]
-                same_scope = current and current.get('executionScope') == refit_binding.get('executionScope')
-                same_required = current and current.get('required') == refit_binding.get('required')
-                if (not same_scope or (not same_required
-                        and not self.delivery.current_full(refit_binding['executionScope']))):
-                    self.delivery.discard_work(current)
+                try:
+                    self.delivery.check_execution_scope(refit_binding['executionScope'])
+                    same_scope = current and current.get('executionScope') == refit_binding.get('executionScope')
+                    same_required = current and current.get('required') == refit_binding.get('required')
+                    if (not same_scope or (not same_required
+                            and not self.delivery.current_full(refit_binding['executionScope']))):
+                        unavailable = not current or current.get('required', {}).get('status') != 'available'
+                        raise RequestFitChanged('authority_unavailable' if unavailable else 'authority_changed')
+                    if not same_required:
+                        # Retain the Full reliance across awaited budget work, even
+                        # when the new observation itself is unavailable.
+                        current['assuranceUnavailable'] = True
+                except BaseException:
                     self._release_media(request)
-                    unavailable = not current or current.get('required', {}).get('status') != 'available'
-                    raise RequestFitChanged('authority_unavailable' if unavailable else 'authority_changed')
-                if not same_required:
-                    # Retain the Full reliance across awaited budget work, even
-                    # when the new observation itself is unavailable.
-                    current['assuranceUnavailable'] = True
+                    if hasattr(self.delivery, "discard_work"):
+                        self.delivery.discard_work(current)
+                    raise
             evicted = (self.prepared + [entry])[:-4]
             self.prepared = (self.prepared + [entry])[-4:]
             for old in evicted:
@@ -396,6 +400,7 @@ class SurfaceProvider:
         if projection_out is not None:
             projection_out[:] = [fitted, entry[4] if len(entry) > 4 else None]
         if commit:
+            from .request_refit import RequestFitChanged, changed_components
             def revalidated_candidate(value):
                 if not self.has_prepared_media_request(request):
                     return value
@@ -403,7 +408,13 @@ class SurfaceProvider:
                 # and send must retain the *same* private media candidate;
                 # changed contents require a new fit, never silent replacement.
                 if value != cached:
-                    raise ValueError("Fitted media contents changed during host revalidation")
+                    raise RequestFitChanged(
+                        'content_changed',
+                        components=changed_components(
+                            fitted if fitted is not None else cached.model_dump_json(),
+                            value.model_dump_json(),
+                        ),
+                    )
                 return cached
             try:
                 if hasattr(self.delivery, "revalidate"):
@@ -414,28 +425,29 @@ class SurfaceProvider:
             except Exception as error:
                 # Only the pretransport checks are covered. A sent/unknown
                 # provider request never enters this refit path.
-                from .request_refit import RequestFitChanged
                 if isinstance(error, RequestFitChanged):
                     error.local_refusal = True
                 if candidate is not None:
                     # An ordinary projection has no counted refit to retain.
                     # Its scope releases only its own row and provisional Work.
                     raise
+                had_media = self.has_prepared_media_request(request)
                 self.prepared = [row for row in self.prepared if row[0] is not request]
                 self._release_media(request)
                 # Revalidation can remove unavailable optional observations.
                 # Refit that reduced request rather than reintroducing the
                 # same pixels/memory and racing their checks a second time.
                 # Only reuse this adapter's unchanged fitted input and exact
-                # binding; arbitrary provider/budget mutations still rebuild.
-                reduced = (cached if isinstance(error, RequestFitChanged)
+                # binding; arbitrary provider/budget mutations and released
+                # media projections still rebuild.
+                reduced = (cached if not had_media and isinstance(error, RequestFitChanged)
                            and error.reason == 'content_changed' and binding
                            and self.delivery.work_request(cached) is binding
                            and entry[1].model_dump_json() == fitted else None)
                 if reduced is None and hasattr(self.delivery, "discard_work"):
                     self.delivery.discard_work(binding)
                 self.refused.append((request, error, binding, reduced,
-                                     entry[4] if len(entry) > 4 else None))
+                                     None if had_media else (entry[4] if len(entry) > 4 else None)))
                 if len(self.refused) > 16:
                     self.refused.pop(0)
                     self.refusal_overflow = True
@@ -451,6 +463,12 @@ class SurfaceProvider:
                 candidate.consume()
             self.prepared = [row for row in self.prepared if row[0] is not request]
         return cached
+
+    @staticmethod
+    def _request_options(request_options, kwargs):
+        return {**(request_options or {}),
+                **{key: value for key, value in kwargs.items()
+                   if key not in {'context_estimate', 'require_measurement'}}}
 
     @staticmethod
     async def _budget(method, request, *, request_options=None, **kwargs):
@@ -494,7 +512,9 @@ class SurfaceProvider:
                                                   row[4] if len(row) > 4 else None)])[-4:]
                 self.refused = [item for item in self.refused if item[0] is not request]
             else:
-                cached = await self._prepare(request, explicit_budget=True, refit_binding=binding)
+                cached = await self._prepare(
+                    request, explicit_budget=True, refit_binding=binding,
+                    request_options=self._request_options(request_options, kwargs))
         except RequestFitChanged as error:
             error.local_refusal = True
             raise
@@ -505,6 +525,11 @@ class SurfaceProvider:
             capture.finish_fit(ticket, decision)
             return decision
         except BaseException:
+            replacement = next((item[3] for item in self.prepared if item[0] is request), None)
+            self._release_media(request)
+            self.prepared = [item for item in self.prepared if item[0] is not request]
+            if replacement is not None and hasattr(self.delivery, "discard_work"):
+                self.delivery.discard_work(replacement)
             if ticket is not None:ticket.close()
             raise
 
@@ -599,9 +624,9 @@ class SurfaceProvider:
                         kwargs['require_measurement'] = True
                     return await self._budget(method, request, request_options=request_options, **kwargs)
                 original_request = request
-                request = await self._prepare(request, explicit_budget=True,
-                    request_options={**(request_options or {}),
-                                     **{key: value for key, value in kwargs.items() if key != 'context_estimate'}})
+                request = await self._prepare(
+                    request, explicit_budget=True,
+                    request_options=self._request_options(request_options, kwargs))
                 ticket = capture.observe(capture.begin_fit, self, original_request, request, request_options, kwargs)
                 actual = self._budget
                 if self.timing_coordinator is not None:
