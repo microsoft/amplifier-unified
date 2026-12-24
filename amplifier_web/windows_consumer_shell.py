@@ -282,6 +282,27 @@ def _receipt(root):
         return json.loads(owned.read_private(FILE, limit=65536))
 
 
+def _valid_registry_record(root, values, *, legacy=False) -> bool:
+    """True only when `values` matches setup's exact schema-1 Apps-list registry shape and types."""
+    if not isinstance(values, dict):
+        return False
+    try:
+        expected = registration_values(root, values.get("DisplayVersion"))
+    except ValueError:
+        return False
+    if legacy:
+        expected["DisplayName"] = "Amplifier Unified (unsigned preview)"
+    # Earlier schema-1 receipts have exactly the same values without an icon.
+    # Keep their exact shape for version updates/removal; never rewrite entries
+    # to add branding, and never accept a different icon in a newer receipt.
+    if "DisplayIcon" not in values:
+        expected.pop("DisplayIcon")
+    return (
+        values == expected
+        and all(type(values[name]) is type(value) for name, value in expected.items())
+    )
+
+
 def _entry_record(root):
     row = _receipt(root)
     menu = programs()
@@ -296,18 +317,7 @@ def _entry_record(root):
             or set(row["links"]) != set(links)
             or any(not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
                    for digest in row["links"].values())
-            or not isinstance(row["registry"], dict)):
-        raise ValueError("The Windows app entry receipt is incomplete; inspect before removal.")
-    expected = registration_values(root, row["registry"].get("DisplayVersion"))
-    if legacy:
-        expected["DisplayName"] = "Amplifier Unified (unsigned preview)"
-    # Earlier schema-1 receipts have exactly the same values without an icon.
-    # Keep their exact shape for version updates/removal; never rewrite entries
-    # to add branding, and never accept a different icon in a newer receipt.
-    if "DisplayIcon" not in row["registry"]:
-        expected.pop("DisplayIcon")
-    if (row["registry"] != expected
-            or any(type(row["registry"][name]) is not type(value) for name, value in expected.items())):
+            or not _valid_registry_record(root, row["registry"], legacy=legacy)):
         raise ValueError("The Windows app entry receipt is incomplete; inspect before removal.")
     return row
 
@@ -508,7 +518,7 @@ def _recoverable_preparing_receipt(row, root: Path, folder: Path) -> bool:
         and row["folder"] == str(folder)
         and row["status"] == "preparing"
         and row["links"] == {}
-        and isinstance(row["registry"], dict)
+        and _valid_registry_record(root, row["registry"])
         and _absent(folder)
     )
 
@@ -523,11 +533,19 @@ def install(root, version):
         # The entries can be added again over the record of a finished
         # removal, over a record that still says `installed` when its recorded
         # folder is gone (the last write of an uninstall can be refused after
-        # every entry is removed), or over an unstarted `preparing` record
-        # whose Start-menu folder was never created (no shortcuts recorded and
-        # nothing at that path). The check below also refuses when the
-        # Apps-list entry exists, and in every case in which `_free` answers
-        # False for today's Start-menu folder. Every other record is refused.
+        # every entry is removed), or over an exact unstarted `preparing`
+        # record whose Start-menu folder was never created (`links == {}`,
+        # valid schema-1 registry values, and nothing at that folder path).
+        # "Gone" means the folder that this record names, so that a record of
+        # entries in another place is not replaced. That holds for the record
+        # that this step reads here. The step writes the record later and
+        # compares nothing between the two: a private file that another program
+        # of this account puts there meanwhile is written over. The check below
+        # also refuses when the Apps-list entry exists, and in every case in
+        # which `_free` answers False for today's Start-menu folder. Callers
+        # with `home` (such as `preserve()`) own checking for an unsettled
+        # Apps-list version note; `install()` itself has no `home` parameter.
+        # Every other record is refused.
         try:
             row = _receipt(root)
             status = row.get("status") if isinstance(row, dict) else None
@@ -553,12 +571,18 @@ def install(root, version):
     # Before the first write: a refusal here leaves the record as it was.
     if registry(root) is not None or not _free(folder):
         raise ValueError("The Windows app entries already exist; nothing was overwritten.")
+    # Validate traversal ancestors (and any existing empty private folder)
+    # without creating anything so an ancestor ACL refusal never strands a
+    # `preparing` receipt, and a subsequent manifest-write failure never leaves
+    # behind a newly created Start-menu folder.
+    with directory(folder, owned_root=folder, allow_missing=True):
+        pass
     python, links = entries(root)
     values = registration_values(root, version)
     row = {"schema": 1, "root": str(root), "folder": str(folder), "status": "preparing",
            "links": {}, "registry": values}
+    write_private(manifest, json.dumps(row), owned_root=root)
     with directory(folder, owned_root=folder, create=True) as owned:
-        write_private(manifest, json.dumps(row), owned_root=root)
         for name, args in links.items():
             path = folder / name
             # The private directory is pinned, no pre-existing file is adopted:

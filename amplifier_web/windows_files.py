@@ -203,9 +203,12 @@ def _check_ace(kind: int, flags: int, mask: int, sid: str, *, private: bool,
     if not private and _is_appcontainer_capability_sid(sid):
         # Windows Store/MSIX apps stamp AppContainer capability ACEs (S-1-15-3-...)
         # on per-user traversal ancestors such as Start Menu. Windows SeAccessCheck
-        # intersects AppContainer capability grants with normal user/group grants,
-        # so a capability ACE on a traversal ancestor cannot grant any foreign user
-        # mutation rights beyond what normal user/group ACEs already allow.
+        # intersects AppContainer capability grants with normal user/group grants:
+        # a foreign user's AppContainer gains no mutation rights beyond normal
+        # user/group ACEs, while a same-user AppContainer holding that capability
+        # stays within the same-TokenUser trust boundary documented at the top of
+        # this module. Owned private directories and files (private=True) still
+        # reject capability ACEs.
         return
     # Above owned_root, FILE_ADD_SUBDIRECTORY (4) alone is safe; FILE_ADD_FILE
     # (2) and FILE_WRITE_ATTRIBUTES (0x100) can permit reparse conversion.

@@ -94,7 +94,7 @@ class PolicyTests(unittest.TestCase):
         valid_capability_sids = (
             "S-1-15-3-1",
             "S-1-15-3-1024-1065365936-1281604716-3511738428-1654721687-432734479-3232135806-4053264122-3456934681",
-            "S-1-15-3-2968813833-2860661693-3365805941-2945791345",
+            "S-1-15-3-100-200-300-400",
         )
         for sid in valid_capability_sids:
             with self.subTest(sid=sid):
@@ -1426,6 +1426,40 @@ class NativeTests(unittest.TestCase):
                 self.assertTrue(child[1] & 0x1000)
                 self.assertEqual(pinned.identity()[:-1], original[:-1])
             self.assertEqual(api.validate_acl(handle, private=False), before)
+        finally:
+            api.close(handle)
+
+    def test_traversal_parent_with_appcontainer_capability_ace_allows_protected_child(self):
+        parent = self.root / "capability-parent"
+        child = parent / "Amplifier"
+        cap_sid = "S-1-15-3-100-200-300-400"
+        api, descriptor = wf._API(), wf.PVOID()
+        api.ok(api.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            f"O:{api.sid}D:P(A;OICI;FA;;;{api.sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;{cap_sid})",
+            1, C.byref(descriptor), None))
+        try:
+            security = wf.SECURITY_ATTRIBUTES(C.sizeof(wf.SECURITY_ATTRIBUTES), descriptor, False)
+            api.ok(api.CreateDirectoryW(str(parent), C.byref(security)))
+        finally:
+            api.LocalFree(descriptor)
+        handle = api.open(parent, directory=True)
+        try:
+            parent_acl = api.validate_acl(handle, private=False)
+            self.assertIn(cap_sid, {entry[3] for entry in parent_acl[2]})
+            # Owned private directories still reject AppContainer capability ACEs.
+            with self.assertRaises(PermissionError):
+                api.validate_acl(handle, private=True)
+            with self.assertRaises(PermissionError):
+                with wf.directory(parent, owned_root=parent):
+                    pass
+            with wf.directory(child, owned_root=child, allow_missing=True) as pinned:
+                self.assertEqual(pinned.identity()[-1], (str(child), None, None))
+                self.assertFalse(child.exists())
+            with wf.directory(child, owned_root=child, create=True) as pinned:
+                child_acl = api.validate_acl(pinned._pins[-1][1], private=True)
+                self.assertEqual(child_acl[0], api.sid)
+                self.assertTrue(child_acl[1] & 0x1000)  # SE_DACL_PROTECTED
+                self.assertNotIn(cap_sid, {entry[3] for entry in child_acl[2]})
         finally:
             api.close(handle)
 

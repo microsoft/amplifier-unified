@@ -926,6 +926,10 @@ This does not rewrite existing shortcuts or add a taskbar window. Non-destructiv
 `preserve()` pins each private shortcut read-only (`pin_private`) and verifies its
 exact target and arguments before updating `DisplayVersion`, without refusing
 shortcuts whose non-binding `.lnk` metadata bytes drifted after installation.
+When a prior fresh setup failed before creating any Start-menu folder or
+Apps-list entry (leaving `consumer-shell.json` absent or in an exact unstarted
+`preparing` record with `links: {}` and no unsettled Apps-list version note),
+`preserve()` recovers by running `install()` once rather than stranding Repair.
 Destructive removal (`removal()`) and registry updates retain the existing
 exact-byte and exact-value refusal protections.
 
@@ -2426,15 +2430,25 @@ does not let the step look at. A partly damaged set whose record still says
 the look, as before. Setup then says that it could not add the entries, and
 starts the app.
 
-A failure after the first write is different, as it was before this rule.
-Examples are a shortcut's name or an Apps-list entry that appeared after the
-look, a folder that fails the check when the step opens it for its writes,
-and an error of the Windows shell. The record then says `preparing`, the
-shortcuts that this run already wrote stay, and that record refuses a later
-run. The step's last write is the exception. It says `installed`, and the
-writer can report an error after it published the file (its check of the
-published file failed, or the close of one of its handles). The step then
-ends with an error, and the record says `installed`.
+Before writing `preparing` to `consumer-shell.json`, `install()` validates the
+Start-menu folder's traversal ancestors (and any existing empty private folder)
+without creating anything (`directory(..., allow_missing=True)`). An ancestor
+ACL refusal therefore writes neither a receipt nor a Start-menu folder, and a
+failure of the initial receipt write leaves no newly created folder behind.
+
+A failure after the first write is different. Examples are a shortcut's name or
+an Apps-list entry that appeared after the look, a folder that fails the check
+when the step opens it for its writes, and an error of the Windows shell. The
+record then says `preparing`. If the folder was created or any shortcut was
+written, the shortcuts that this run already wrote stay and that `preparing`
+record refuses a later run. Only an exact unstarted schema-1 `preparing` record
+with `links: {}`, valid registration values, no Start-menu folder (`lstat`
+absent), and no Apps-list entry can be recovered by a later `install()` or
+Repair (`preserve()`, which also verifies there is no unsettled Apps-list
+version note). The step's last write is the other exception: it says
+`installed`, and the writer can report an error after it published the file
+(its check of the published file failed, or the close of one of its handles).
+The step then ends with an error, and the record says `installed`.
 
 This rule replaced an earlier one, under which the entries were added again
 only when the Start-menu folder was gone too. A folder that stayed then kept
@@ -5494,14 +5508,17 @@ it with any right that it knows. By Windows' documented rule an inherit-only
 entry gives no right on the folder that carries it; this work did not measure
 that. In the third, the entry names a canonical Windows AppContainer capability
 SID (`S-1-15-3-<rid>...`), which Windows Store/MSIX packages stamp on per-user
-traversal ancestors such as `Start Menu`. Windows `SeAccessCheck` intersects an
-AppContainer token's capability grant with its normal user/group grant on the
-same object, so a capability ACE on a traversal ancestor cannot grant any
-foreign user mutation rights beyond what normal user/group ACEs already allow.
-Owned private directories and files (`private=True`) still reject capability
-ACEs. Every folder of the path is checked for itself, so an entry that a
-folder of the path inherited is checked there. Do not silently rewrite an
-existing custom root's ACLs.
+traversal ancestors such as `Start Menu`. This applies to any traversal
+ancestor (`private=False`) of a pinned root. Windows `SeAccessCheck` intersects
+an AppContainer token's capability grant with its normal user/group grant on
+the same object: a foreign user's AppContainer cannot gain mutation rights
+beyond what normal user/group ACEs already allow, while a same-user
+AppContainer holding that capability receives the granted rights on that
+ancestor (which remains inside `windows_files.py`'s same-`TokenUser` trust
+boundary). Owned private directories and files (`private=True`) still reject
+capability ACEs. Every folder of the path is checked for itself, so an entry
+that a folder of the path inherited is checked there. Do not silently rewrite
+an existing custom root's ACLs.
 
 A volume root is different from a replaceable traversal folder. When its
 ordinary access check refuses only file creation, write-EA, write-attributes
