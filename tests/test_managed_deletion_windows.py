@@ -142,3 +142,188 @@ def test_real_nested_subdirs_and_windows_ntfs_junction(tmp_path: Path) -> None:
             assert stat_after['fileStamp'] == stat_with_junc['fileStamp']
         finally:
             os.rmdir(junction)
+
+
+def test_recovery_lock_exclusive_contention_create_and_filelock_interop(tmp_path: Path) -> None:
+    """_RecoveryLock acquires a real OS lock compatible with filelock on both POSIX and Windows."""
+    import filelock
+
+    missing = tmp_path / 'missing.lock'
+    with pytest.raises(FileNotFoundError):
+        managed_deletion._RecoveryLock(missing, create=False)
+
+    folder = tmp_path / 'a-dir'
+    folder.mkdir()
+    with pytest.raises((ValueError, OSError)):
+        managed_deletion._RecoveryLock(folder, create=False)
+
+    lock_path = tmp_path / '.meta.lock'
+    lock1 = managed_deletion._RecoveryLock(lock_path, create=True)
+    try:
+        # Second _RecoveryLock on the same file must contend immediately.
+        with pytest.raises(BlockingIOError):
+            managed_deletion._RecoveryLock(lock_path, create=False)
+        # Cooperating filelock.FileLock must also see contention.
+        fl = filelock.FileLock(str(lock_path), timeout=0)
+        with pytest.raises(filelock.Timeout):
+            fl.acquire()
+    finally:
+        lock1.release()
+
+    # After release, filelock acquires and blocks _RecoveryLock in the reverse direction.
+    fl = filelock.FileLock(str(lock_path), timeout=0)
+    with fl:
+        with pytest.raises(BlockingIOError):
+            managed_deletion._RecoveryLock(lock_path, create=False)
+
+    # Re-acquiring after filelock release succeeds cleanly.
+    lock2 = managed_deletion._RecoveryLock(lock_path, create=False)
+    lock2.release()
+
+
+def test_windows_remove_tree_portable_guards_and_handle_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify _windows_remove_tree enforces parent-folder check, (dev, ino) match, partial-failure error, and closes handles."""
+    from amplifier_web import windows_removal
+
+    target = tmp_path / '.unified-delete-tok-chat'
+    target.mkdir()
+    closed: list[int] = []
+    deleted: list[int] = []
+    state = {'parent_kind': 'folder', 'attrs': 0x10, 'vol': 11, 'hi': 0, 'lo': 22, 'empty': True}
+
+    class _FakeNative:
+        def CreateFileW(self, *_a):
+            return 101
+
+        def kind(self, _h):
+            return state['parent_kind']
+
+        def open(self, parent, name, *, enter, delete=True):
+            assert parent == 101 and name == target.name and enter is True and delete is True
+            return 202
+
+        def GetFileInformationByHandle(self, handle, info_ptr):
+            assert handle == 202
+            info = info_ptr._obj
+            info.attributes = state['attrs']
+            info.volume = state['vol']
+            info.index_high = state['hi']
+            info.index_low = state['lo']
+            return 1
+
+        def ok(self, value):
+            assert value
+
+        def delete(self, handle):
+            deleted.append(handle)
+
+        def close(self, handle):
+            closed.append(handle)
+
+    def _fake_empty(_api, _handle, _trail, tally):
+        if not state['empty']:
+            tally.keep(['locked.txt'])
+            return False
+        return True
+
+    monkeypatch.setattr(windows_removal, '_Native', _FakeNative)
+    monkeypatch.setattr(windows_removal, '_empty', _fake_empty)
+
+    # Happy path deletes handle 202 and closes both handles.
+    managed_deletion._windows_remove_tree(target, expected_dev=11, expected_ino=22)
+    assert deleted == [202]
+    assert closed == [202, 101]
+
+    # Non-folder parent is refused and parent handle is closed.
+    closed.clear()
+    deleted.clear()
+    state['parent_kind'] = 'link'
+    with pytest.raises(ValueError, match='parent changed'):
+        managed_deletion._windows_remove_tree(target, expected_dev=11, expected_ino=22)
+    assert deleted == [] and closed == [101]
+    state['parent_kind'] = 'folder'
+
+    # Identity mismatch refuses before deleting and closes both handles.
+    closed.clear()
+    with pytest.raises(ValueError, match='changed during deletion'):
+        managed_deletion._windows_remove_tree(target, expected_dev=11, expected_ino=999)
+    assert deleted == [] and closed == [202, 101]
+
+    # Partial failure raises OSError instead of deleting target handle.
+    closed.clear()
+    state['empty'] = False
+    with pytest.raises(OSError, match='locked.txt'):
+        managed_deletion._windows_remove_tree(target, expected_dev=11, expected_ino=22)
+    assert deleted == [] and closed == [202, 101]
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Native Windows NTFS removal test')
+def test_windows_remove_tree_real_readonly_and_junction(tmp_path: Path) -> None:
+    """Real Windows _windows_remove_tree removes nested read-only files and unlinks junctions without touching targets."""
+    import _winapi
+    import stat as stat_mod
+
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    outside_file = outside / 'keep.txt'
+    outside_file.write_text('must-survive', encoding='utf-8')
+
+    target = tmp_path / '.unified-delete-tok-chat'
+    nested = target / 'sub' / 'deep'
+    nested.mkdir(parents=True)
+    ro_file = nested / 'readonly.txt'
+    ro_file.write_text('ro', encoding='utf-8')
+    os.chmod(ro_file, stat_mod.S_IREAD)
+    junction = target / 'sub' / 'junc'
+    _winapi.CreateJunction(str(outside), str(junction))
+
+    info = target.lstat()
+    # Wrong inode must refuse and leave target untouched.
+    with pytest.raises(ValueError, match='changed during deletion'):
+        managed_deletion._windows_remove_tree(target, expected_dev=info.st_dev, expected_ino=info.st_ino + 1)
+    assert target.exists() and ro_file.exists()
+
+    # Exact identity removes the entire tree (including read-only file and junction) while preserving outside target.
+    managed_deletion._windows_remove_tree(target, expected_dev=info.st_dev, expected_ino=info.st_ino)
+    assert not target.exists()
+    assert outside_file.read_text(encoding='utf-8') == 'must-survive'
+
+
+async def test_managed_chat_full_session_delete_completes_cleanup(tmp_path: Path) -> None:
+    """End-to-end managed chat session.delete succeeds with cleanupPending=False on both POSIX and Windows."""
+    import stat as stat_mod
+    from amplifier_web.service import AppService
+    from test_service import Runtime
+
+    outside = tmp_path / 'external-target'
+    outside.mkdir()
+    outside_file = outside / 'safe.txt'
+    outside_file.write_text('external-intact', encoding='utf-8')
+
+    state_dir = tmp_path / 'state'
+    app = AppService(state_dir, workspace=tmp_path / 'ws', runtime=Runtime())
+    try:
+        created = await app.dispatch('session.create', {'title': 'Managed Cleanup Test', 'location': {'kind': 'managed'}})
+        sid = created['state']['selectedSessionId']
+        row = app._session(sid)
+        chat_files = Path(row['workspace'])
+        nested = chat_files / 'sub' / 'deep'
+        nested.mkdir(parents=True, exist_ok=True)
+        ro_file = nested / 'note.txt'
+        ro_file.write_text('hello', encoding='utf-8')
+        if sys.platform == 'win32':
+            import _winapi
+            os.chmod(ro_file, stat_mod.S_IREAD)
+            _winapi.CreateJunction(str(outside), str(chat_files / 'ext-junc'))
+        else:
+            (chat_files / 'ext-link').symlink_to(outside, target_is_directory=True)
+
+        deleted = await app.dispatch('session.delete', {'id': sid}, origin='ui')
+        assert deleted['result']['deleted'] is True
+        assert deleted['result']['cleanupPending'] is False
+        assert not chat_files.parent.exists()
+        assert outside_file.read_text(encoding='utf-8') == 'external-intact'
+    finally:
+        await app.close()

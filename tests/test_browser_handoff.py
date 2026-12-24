@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -277,13 +276,9 @@ async def test_auto_resolution_link_eligibility_fences_receipts_and_restart_unkn
         )
         assert restarted.browser_handoff.active_for_session(sid) is not None
 
-        if sys.platform == 'win32':
-            # Separate pre-existing Windows blocker: managed_deletion._RecoveryLock uses POSIX fcntl/O_NOFOLLOW.
-            async def _stub_del(*_a, **_kw):
-                return {'accepted': True, 'result': {'deleted': True}}
-            monkeypatch.setattr('amplifier_web.managed_deletion.dispatch', _stub_del)
         deleted = await restarted.dispatch('session.delete', {'id': sid}, origin='ui')
         assert deleted['result']['deleted'] is True
+        assert deleted['result']['cleanupPending'] is False
         assert restarted.browser_handoff.active_for_session(sid) is None
     finally:
         await restarted.close()

@@ -1327,11 +1327,64 @@ def _hold(plan):
         raise ValueError('Another application owns this conversation. Close it there before deleting this chat.') from exc
 
 
+def _win_long_path(path):
+    text = os.path.normpath(str(path))
+    if len(text) >= 248 and not text.startswith('\\\\'):
+        return '\\\\?\\' + text
+    return text
+
+
+def _windows_remove_tree(target, *, expected_dev, expected_ino):
+    """Remove one staged directory tree on native Windows using handle-relative Win32 APIs.
+
+    Opens target.parent without following reparse points and without FILE_SHARE_DELETE,
+    opens target relative to that parent handle, verifies (st_dev, st_ino) on the open
+    handle itself, and deletes every descendant handle-by-handle via windows_removal
+    (unlinking symlinks/junctions as links without ever opening their targets).
+    """
+    import ctypes as C
+    from .windows_files import _INVALID, FILE_INFO
+    from .windows_removal import _DIRECTORY, _LINK, _Native, _Tally, _empty
+
+    api = _Native()
+    # SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY; share read+write, never delete;
+    # OPEN_EXISTING; FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
+    parent_handle = api.CreateFileW(_win_long_path(target.parent), 0x100081, 3, None, 3, 0x2200000, None)
+    if parent_handle == _INVALID:
+        raise C.WinError(C.get_last_error())
+    target_handle = None
+    try:
+        if api.kind(parent_handle) != 'folder':
+            raise ValueError('A chat folder parent changed into a link; remaining files were preserved.')
+        target_handle = api.open(parent_handle, target.name, enter=True, delete=True)
+        info = FILE_INFO()
+        api.ok(api.GetFileInformationByHandle(target_handle, C.byref(info)))
+        if info.attributes & _LINK or not (info.attributes & _DIRECTORY):
+            raise ValueError('A chat folder changed during deletion; remaining files were preserved.')
+        actual_dev = info.volume
+        actual_ino = (info.index_high << 32) | info.index_low
+        if (actual_dev, actual_ino) != (expected_dev, expected_ino):
+            raise ValueError('A chat folder changed during deletion; remaining files were preserved.')
+        tally = _Tally()
+        if not _empty(api, target_handle, [target.name], tally):
+            raise OSError(f'Could not remove {tally.count} item(s) in {target.name}: {", ".join(tally.left)}')
+        api.delete(target_handle)
+    finally:
+        if target_handle is not None:
+            api.close(target_handle)
+        api.close(parent_handle)
+
+
 class _RecoveryLock:
     """Thread-neutral metadata flock, or an existing confirmed-recovery lock."""
     def __init__(self, path, *, create=False):
+        safe_path = _safe(path)
+        self._win_handle = None
+        if os.name == 'nt':
+            self._init_windows(safe_path, create=create)
+            return
         import fcntl
-        self.fd = os.open(_safe(path), os.O_RDWR | os.O_NOFOLLOW | (os.O_CREAT if create else 0), 0o600)
+        self.fd = os.open(safe_path, os.O_RDWR | os.O_NOFOLLOW | (os.O_CREAT if create else 0), 0o600)
         try:
             if not stat.S_ISREG(os.fstat(self.fd).st_mode):
                 raise ValueError('The saved lock is not a regular file.')
@@ -1340,7 +1393,84 @@ class _RecoveryLock:
             os.close(self.fd)
             raise
 
+    def _init_windows(self, safe_path, *, create):
+        import ctypes as C
+        from .windows_files import _INVALID, BOOL, DWORD, FILE_INFO, HANDLE, PVOID
+
+        class _Overlapped(C.Structure):
+            _fields_ = [
+                ('Internal', C.c_size_t),
+                ('InternalHigh', C.c_size_t),
+                ('Offset', C.c_uint32),
+                ('OffsetHigh', C.c_uint32),
+                ('hEvent', C.c_void_p),
+            ]
+
+        kernel32 = C.WinDLL('kernel32', use_last_error=True)
+        kernel32.CreateFileW.argtypes = [C.c_wchar_p, DWORD, DWORD, PVOID, DWORD, DWORD, HANDLE]
+        kernel32.CreateFileW.restype = HANDLE
+        kernel32.GetFileType.argtypes = [HANDLE]
+        kernel32.GetFileType.restype = DWORD
+        kernel32.GetFileInformationByHandle.argtypes = [HANDLE, C.POINTER(FILE_INFO)]
+        kernel32.GetFileInformationByHandle.restype = BOOL
+        kernel32.LockFileEx.argtypes = [HANDLE, DWORD, DWORD, DWORD, DWORD, C.POINTER(_Overlapped)]
+        kernel32.LockFileEx.restype = BOOL
+        kernel32.UnlockFileEx.argtypes = [HANDLE, DWORD, DWORD, DWORD, C.POINTER(_Overlapped)]
+        kernel32.UnlockFileEx.restype = BOOL
+        kernel32.CloseHandle.argtypes = [HANDLE]
+        kernel32.CloseHandle.restype = BOOL
+
+        # FILE_SHARE_READ | FILE_SHARE_WRITE (no FILE_SHARE_DELETE) matches both
+        # filelock.WindowsFileLock and SharedSessionStore (Ownership), preventing
+        # lock-file rename/deletion while held and coordinating on byte 0 via LockFileEx.
+        # FILE_FLAG_OPEN_REPARSE_POINT (0x200000) prevents following symlinks/reparse points.
+        disposition = 4 if create else 3  # OPEN_ALWAYS / OPEN_EXISTING
+        handle = kernel32.CreateFileW(
+            _win_long_path(safe_path),
+            0xC0000000,  # GENERIC_READ | GENERIC_WRITE
+            0x00000003,  # FILE_SHARE_READ | FILE_SHARE_WRITE
+            None,
+            disposition,
+            0x00200080,  # FILE_FLAG_OPEN_REPARSE_POINT | FILE_ATTRIBUTE_NORMAL
+            None,
+        )
+        if handle == _INVALID:
+            raise C.WinError(C.get_last_error())
+        try:
+            if kernel32.GetFileType(handle) != 1:  # FILE_TYPE_DISK
+                raise ValueError('The saved lock is not a regular file.')
+            info = FILE_INFO()
+            if not kernel32.GetFileInformationByHandle(handle, C.byref(info)):
+                raise C.WinError(C.get_last_error())
+            if info.attributes & (0x00000400 | 0x00000010):  # REPARSE_POINT | DIRECTORY
+                raise ValueError('The saved lock is not a regular file.')
+            overlapped = _Overlapped()
+            # LOCKFILE_FAIL_IMMEDIATELY (1) | LOCKFILE_EXCLUSIVE_LOCK (2) on byte 0, length 1.
+            if not kernel32.LockFileEx(handle, 3, 0, 1, 0, C.byref(overlapped)):
+                error = C.get_last_error()
+                if error == 33:  # ERROR_LOCK_VIOLATION
+                    raise BlockingIOError(error, 'The lock is already held.')
+                raise C.WinError(error)
+        except BaseException:
+            kernel32.CloseHandle(handle)
+            raise
+        self._win_kernel32 = kernel32
+        self._win_handle = handle
+        self._win_overlapped = overlapped
+        self.fd = None
+
     def release(self):
+        if os.name == 'nt':
+            if self._win_handle is None:
+                return
+            import ctypes as C
+            handle, self._win_handle = self._win_handle, None
+            try:
+                if not self._win_kernel32.UnlockFileEx(handle, 0, 1, 0, C.byref(self._win_overlapped)):
+                    raise C.WinError(C.get_last_error())
+            finally:
+                self._win_kernel32.CloseHandle(handle)
+            return
         import fcntl
         try:
             fcntl.flock(self.fd, fcntl.LOCK_UN)
@@ -1417,10 +1547,13 @@ def _purge(home, plan):
         if (info.st_dev, info.st_ino) != (item['device'], item['inode']):
             raise ValueError('A chat folder changed during deletion; remaining files were preserved.')
         if stat.S_ISDIR(info.st_mode):
-            if not shutil.rmtree.avoids_symlink_attacks:
-                raise ValueError('This host cannot safely remove chat folders.')
             _check_no_mounts(target, info.st_dev)
-            shutil.rmtree(target)
+            if os.name == 'nt':
+                _windows_remove_tree(target, expected_dev=item['device'], expected_ino=item['inode'])
+            elif shutil.rmtree.avoids_symlink_attacks:
+                shutil.rmtree(target)
+            else:
+                raise ValueError('This host cannot safely remove chat folders.')
         else:
             target.unlink()
     _cleanup_aux(home, plan)
