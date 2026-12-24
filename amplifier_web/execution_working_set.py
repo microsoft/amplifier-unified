@@ -148,6 +148,48 @@ class WorkingExecution:
         # Without a matching operation-local binding, the normal read detaches.
         return self._complete(detach_current=True, borrow_stored=True)
 
+    def _native_activity_v3_turns(self):
+        """Read only turns for v3 native-activity selection without materializing nodes."""
+        if self.reference.get('executionProjection') != 3:
+            return None
+        return self._complete(detach_current=True, collections=('turns',), borrow_stored=True)
+
+    def _native_activity_v3_rollup(self):
+        """Return exact llm rollup if no v3 node has nativeHistory, else None."""
+        if self.reference.get('executionProjection') != 3:
+            return None
+        from . import execution_store
+        from .execution import rollup
+
+        if any(row.get('nativeHistory') for row in self.current['nodes']):
+            return None
+        changes = {records.key('nodes', row): row for row in self.current['nodes']}
+        budget = (
+            execution_store.ReadBudget(expected_generation=self._expected_generation)
+            if self._expected_generation is not None
+            else None
+        )
+        stored_rows = execution_store.read_native_activity_nodes(
+            self.db, self.reference, owner=self.owner, budget=budget,
+        )
+        llm_calls = []
+        seen_changes = set()
+        for identity, nh_value, llm_node in stored_rows:
+            if identity in changes:
+                row = changes[identity]
+                seen_changes.add(identity)
+                if row.get('kind') == 'llm':
+                    llm_calls.append(row)
+            elif identity not in self.admitted['nodes']:
+                if nh_value:
+                    return None
+                if llm_node is not None:
+                    llm_calls.append(llm_node)
+        for identity, row in changes.items():
+            if identity not in seen_changes and row.get('kind') == 'llm':
+                llm_calls.append(row)
+        return rollup(llm_calls)
+
     def usage_input(self):
         """Complete ordered accounting inputs, keeping current aliases live."""
         kinds = ('nodes', 'turns')

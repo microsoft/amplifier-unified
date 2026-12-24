@@ -99,12 +99,24 @@ def apply_activity(session, activity, *, append=False):
         # A changed native revision often contains only activity already shown
         # by the web owner. The exact merge policy then admits no nodes/turns;
         # only its final aggregation and diagnostics need to be applied.
-        original = owner._native_activity_input()
-        selected, allowed = _selection(session, original, activity)
-        if not allowed and not any(row.get('nativeHistory') for kind in ('nodes', 'turns') for row in original[kind]):
-            _finish_activity(session, original, selected)
-            owner.current['aggregateUsage'] = original['aggregateUsage']
-            return
+        turns_only = owner._native_activity_v3_turns()
+        if turns_only is not None:
+            selected, allowed = _selection(session, turns_only, activity)
+            if not allowed and not any(row.get('nativeHistory') for row in turns_only['turns']):
+                aggregate = owner._native_activity_v3_rollup()
+                if aggregate is not None:
+                    owner.current['aggregateUsage'] = aggregate
+                    session['historyActivity'] = {
+                        key: value for key, value in selected.items() if key not in {'nodes', 'turns'}
+                    }
+                    return
+        else:
+            original = owner._native_activity_input()
+            selected, allowed = _selection(session, original, activity)
+            if not allowed and not any(row.get('nativeHistory') for kind in ('nodes', 'turns') for row in original[kind]):
+                _finish_activity(session, original, selected)
+                owner.current['aggregateUsage'] = original['aggregateUsage']
+                return
         # Real native display additions or topology repairs retain the existing
         # complete mutable contract, including current borrowed aliases/order.
     _apply_activity(session, activity, append=append)

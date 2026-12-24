@@ -152,15 +152,15 @@ def setup_routes(app, streams):
     async def state(request):
         require_client()
         identity = request.match_info["session_id"]
-        service._session(identity)
-        await service.history.ensure_loaded(identity)
+        service._session(identity, hydrate=False)
+        await service.history.ensure_loaded(identity, hydrate=False)
         await service._flush_pending_progress()
         return web.json_response(session_snapshot(identity))
 
     async def commands(request):
         require_client()
         identity = request.match_info["session_id"]
-        service._session(identity)
+        service._session(identity, hydrate=False)
         payload = await request.json()
         if not isinstance(payload, dict) or set(payload) - {"id", "action", "args", "expectedRevision"}:
             raise AppError("Invalid session command.")
@@ -211,8 +211,8 @@ def setup_routes(app, streams):
     async def events(request):
         require_client()
         identity = request.match_info["session_id"]
-        service._session(identity)
-        await service.history.ensure_loaded(identity)
+        service._session(identity, hydrate=False)
+        await service.history.ensure_loaded(identity, hydrate=False)
         await service._flush_pending_progress()
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
         await response.prepare(request)

@@ -1,0 +1,602 @@
+"""Stage 9 regression tests: WorkingExecution retention, simultaneous v3 incremental sync, and v3 native_activity."""
+import copy
+import sqlite3
+
+import pytest
+from amplifier_web import (
+    execution,
+    execution_preparation,
+    execution_store,
+    execution_working_set,
+    native_activity,
+    session_projection,
+)
+from amplifier_web.cold_display import MARKER, ColdRecord
+from amplifier_web.service import AppService
+from amplifier_web.session_warmup import SessionWarmup
+
+
+def _make_v3_tree(sid: str, *, num_nodes: int = 150, num_retired: int = 150) -> dict:
+    turns = [{'id': 'turn-0', 'phase': 'completed', 'anchorMessageId': 'web-msg-0'}]
+    nodes = [
+        {
+            'id': f'tool-{i}',
+            'kind': 'tool',
+            'turnId': 'turn-0',
+            'phase': 'completed',
+            'detail': {'values': [i]},
+        }
+        for i in range(num_nodes)
+    ]
+    nodes.append(
+        {
+            'id': 'llm-seed',
+            'kind': 'llm',
+            'turnId': 'turn-0',
+            'sessionId': sid,
+            'rootSessionId': sid,
+            'phase': 'completed',
+            'endedAt': 10.0,
+            'revision': 1,
+            'usage': {'inputTokens': 12, 'outputTokens': 8, 'totalTokens': 20},
+        }
+    )
+    retired = [
+        {
+            'id': f'ret-{i}',
+            'sessionId': sid,
+            'kind': 'llm',
+            'phase': 'completed',
+            'revision': 1,
+            'endedAt': float(i + 1),
+            'usage': {'inputTokens': 1, 'outputTokens': 1, 'totalTokens': 2},
+        }
+        for i in range(num_retired)
+    ]
+    tree = {
+        'nodes': nodes,
+        'turns': turns,
+        'retiredUsageNodes': retired,
+        'currentTurnId': None,
+    }
+    execution.refresh_usage(tree)
+    return tree
+
+
+async def _seed_cold_v3_service(tmp_path, monkeypatch, *, num_nodes: int = 150):
+    monkeypatch.setenv('AMPLIFIER_HOME', str(tmp_path / 'native'))
+    home = tmp_path / 'app'
+    monkeypatch.setenv('AMPLIFIER_WEB_HOME', str(home))
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    seed = AppService(home, workspace=workspace)
+    try:
+        await seed.dispatch('session.create', {'title': 'Stage 9 cold v3'})
+        session = seed._session()
+        sid = session['id']
+        session['messages'] = [
+            {'id': 'web-msg-0', 'nativeIndex': 0, 'role': 'user', 'text': 'hello ' * 4000}
+        ]
+        session['execution'] = _make_v3_tree(sid, num_nodes=num_nodes)
+        seed._publish_changes(sessions={sid})
+    finally:
+        await seed.close()
+
+    app = AppService(home, workspace=workspace)
+    await app.dispatch('session.create', {'title': 'Other foreground chat'})
+    session = app._session(sid, hydrate=False)
+    with monkeypatch.context() as retire_ctx:
+        retire_ctx.setattr(app.cold_display, 'RECENT_LIMIT', 0)
+        app.cold_display.retire(force=True)
+    assert isinstance(session, ColdRecord)
+    assert not dict.__contains__(session, 'execution')
+    assert not dict.__contains__(session, 'messages')
+    assert dict.get(session, MARKER, {}).get('execution', {}).get('executionProjection') == 3
+    return app, sid, session
+
+
+async def test_session_warmup_preserves_working_execution_and_cold_messages(tmp_path, monkeypatch):
+    """SessionWarmup must not hydrate cold execution or idle messages during prewarm lifecycle."""
+    app, sid, session = await _seed_cold_v3_service(tmp_path, monkeypatch)
+    try:
+        owner = execution_working_set.working(session)
+        assert owner is not None
+        assert not dict.__contains__(session, 'execution')
+        assert not dict.__contains__(session, 'messages')
+
+        class _FakeRuntime:
+            async def prewarm(self, source, emit):
+                await emit('runtime.status', {'status': 'starting', 'detail': 'warming'})
+                await emit('runtime.status', {'status': 'stopped', 'detail': 'idle'})
+                await emit('runtime.status', {'status': 'ready', 'runtimeSessionId': 'rt-1'})
+
+            async def close(self):
+                pass
+
+        app.runtime = _FakeRuntime()
+        warmup = SessionWarmup(app)
+
+        real_getitem = ColdRecord.__getitem__
+
+        def guard_getitem(row, key):
+            if row is session and key in {'execution', 'messages'}:
+                pytest.fail(f'SessionWarmup unexpectedly hydrated cold field {key!r}')
+            return real_getitem(row, key)
+
+        with monkeypatch.context() as guard:
+            guard.setattr(ColdRecord, '__getitem__', guard_getitem)
+            await warmup.run(sid)
+
+        assert not dict.__contains__(session, 'execution')
+        assert not dict.__contains__(session, 'messages')
+        assert getattr(session, '_working_execution', None) is owner
+        assert session.get('preparation', {}).get('status') == 'ready'
+        assert session.get('runtimeSessionId') == 'rt-1'
+    finally:
+        await app.close()
+
+
+async def test_session_state_and_runtime_dependencies_and_config_refresh_keep_working_execution(
+    tmp_path, monkeypatch,
+):
+    """session_state(), runtime.dependencies, and _refresh_claimed_configuration must not hydrate resident records."""
+    app, sid, session = await _seed_cold_v3_service(tmp_path, monkeypatch)
+    try:
+        owner = execution_working_set.working(session)
+        assert owner is not None
+
+        # 1. session_state() returns full materialized snapshot without mutating/hydrating resident row.
+        state_payload = app.session_state(sid)
+        assert len(state_payload['sessions']) == 1
+        snap = state_payload['sessions'][0]
+        assert len(snap['execution']['nodes']) == 151
+        assert len(snap['messages']) == 1
+        assert not any(k.startswith('_cold') for k in snap)
+        assert not dict.__contains__(session, 'execution')
+        assert not dict.__contains__(session, 'messages')
+        assert getattr(session, '_working_execution', None) is owner
+
+        # 2. runtime.dependencies action checks session without hydrating.
+        from amplifier_web import artifact_runtime
+
+        async def fake_discover(*_a, **_kw):
+            return {'ok': True}
+
+        monkeypatch.setattr(artifact_runtime, 'discover', fake_discover)
+        dep_result = await app.dispatch('runtime.dependencies', {'sessionId': sid})
+        assert dep_result['accepted'] is True
+        assert not dict.__contains__(session, 'execution')
+        assert getattr(session, '_working_execution', None) is owner
+
+        # 3. _refresh_claimed_configuration keeps execution cold on both normal and error paths.
+        class _StopRuntime:
+            def __init__(self, fail=False):
+                self.fail = fail
+
+            async def stop(self, identity, reason=None):
+                if self.fail:
+                    raise RuntimeError('stop failed')
+
+            async def close(self):
+                pass
+
+        app.runtime = _StopRuntime(fail=False)
+        session['configurationPending'] = True
+        session['configurationPendingRevision'] = 3
+        await app._refresh_claimed_configuration(sid, 3)
+        assert session['configurationPending'] is False
+        assert not dict.__contains__(session, 'execution')
+        assert getattr(session, '_working_execution', None) is owner
+
+        app.runtime = _StopRuntime(fail=True)
+        await app._refresh_claimed_configuration(sid, 4)
+        assert session['configurationRefresh']['phase'] == 'error'
+        assert not dict.__contains__(session, 'execution')
+        assert getattr(session, '_working_execution', None) is owner
+    finally:
+        await app.close()
+
+
+async def test_live_clients_session_endpoints_keep_working_execution_cold(tmp_path, monkeypatch):
+    """GET /api/sessions/{id}, POST /api/sessions/{id}/commands, and SSE /events must not hydrate execution."""
+    from aiohttp.test_utils import TestClient, TestServer
+    from amplifier_web.auth import control_token
+    from amplifier_web.server import create_app
+
+    app, sid, _ = await _seed_cold_v3_service(tmp_path, monkeypatch)
+    home, workspace = app.data_dir, tmp_path / 'work'
+    await app.close()
+
+    web_app = await create_app(
+        home, preload_providers=False, workspace=workspace, voice=False, background_updates=False,
+    )
+    service = web_app['service']
+    session = service._session(sid, hydrate=False)
+    with monkeypatch.context() as retire_ctx:
+        retire_ctx.setattr(service.cold_display, 'RECENT_LIMIT', 0)
+        service.cold_display.retire(force=True)
+    owner = execution_working_set.working(session)
+    assert owner is not None
+    assert not dict.__contains__(session, 'execution')
+
+    auth = {'Authorization': f'Bearer {control_token(home)}'}
+    async with TestClient(TestServer(web_app)) as client:
+        attach = await client.post(
+            '/api/clients/attach',
+            headers=auth,
+            json={'clientId': 'stage9-client', 'includeState': False},
+        )
+        assert attach.status == 200, await attach.text()
+        cid = (await attach.json())['clientId']
+        headers = {**auth, 'X-Amplifier-Client': cid}
+
+        resp = await client.get(f'/api/sessions/{sid}', headers=headers)
+        assert resp.status == 200
+        body = await resp.json()
+        assert len(body['session']['execution']['nodes']) == 151
+        assert not dict.__contains__(session, 'execution')
+        assert getattr(session, '_working_execution', None) is owner
+
+        cmd = await client.post(
+            f'/api/sessions/{sid}/commands',
+            headers=headers,
+            json={'id': 'cmd-rename-1', 'action': 'session.rename', 'args': {'title': 'Renamed Cold'}},
+        )
+        assert cmd.status == 200
+        assert not dict.__contains__(session, 'execution')
+        assert getattr(session, '_working_execution', None) is owner
+
+        async with client.get(f'/api/sessions/{sid}/events', headers=headers) as sse:
+            assert sse.status == 200
+            chunk = await sse.content.readline()
+            assert chunk.startswith(b'event: snapshot')
+        assert not dict.__contains__(session, 'execution')
+        assert getattr(session, '_working_execution', None) is owner
+
+
+def _init_plain_prep_db(sid: str):
+    db = sqlite3.connect(':memory:')
+    execution_store.initialize(db)
+    tree = _make_v3_tree(sid, num_nodes=140, num_retired=140)
+    session = ColdRecord({'id': sid, 'runtimeSessionId': 'rt', 'workspace': '/w'}, db=db)
+    session['execution'] = tree
+    prep = execution_preparation.ExecutionPreparation()
+    pending = {}
+    prep.stored(db, session, tree, pending, use_sqlite=True)
+    entry = pending[sid].sqlite_entry
+    prep.references[sid] = entry
+    db.commit()
+    assert entry.chunk_state is not None
+    assert entry.chunk_state.canonical_retired is True
+    return db, session, tree, prep, entry
+
+
+def test_incremental_sqlite_update_handles_simultaneous_nodes_and_retired_changes(monkeypatch):
+    """Simultaneous tail node + retiredUsageNodes appends use replace_records() and match full sync_tree()."""
+    sid = 'sess-both'
+    db, session, tree, prep, _ = _init_plain_prep_db(sid)
+    try:
+        new_node = {
+            'id': 'llm-new-1',
+            'kind': 'llm',
+            'turnId': 'turn-0',
+            'sessionId': sid,
+            'rootSessionId': sid,
+            'liveObservation': True,
+            'phase': 'completed',
+            'revision': 1,
+            'endedAt': 500.0,
+            'usage': {'inputTokens': 50, 'outputTokens': 25, 'totalTokens': 75},
+        }
+        new_ret = {
+            'id': 'ret-extra-1',
+            'sessionId': sid,
+            'kind': 'llm',
+            'phase': 'completed',
+            'revision': 1,
+            'endedAt': 499.0,
+            'usage': {'inputTokens': 5, 'outputTokens': 5, 'totalTokens': 10},
+        }
+        expected_tree = copy.deepcopy(tree)
+        expected_tree['nodes'].append(copy.deepcopy(new_node))
+        expected_tree['retiredUsageNodes'].append(copy.deepcopy(new_ret))
+        expected_db = sqlite3.connect(':memory:')
+        execution_store.initialize(expected_db)
+        expected_ref = execution_store.sync_tree(
+            expected_db, (sid,), session_projection.stored_execution(expected_tree),
+        )
+        expected_mat = execution_store.materialize(expected_db, expected_ref)
+
+        tree['nodes'].append(copy.deepcopy(new_node))
+        tree['retiredUsageNodes'].append(copy.deepcopy(new_ret))
+        with monkeypatch.context() as guard:
+            def forbid_sync_tree(*_a, **_kw):
+                pytest.fail('Simultaneous tail delta unexpectedly fell back to full sync_tree()')
+
+            guard.setattr(execution_store, 'sync_tree', forbid_sync_tree)
+            pending = {}
+            _, ref = prep.stored(db, session, tree, pending, use_sqlite=True)
+        db.commit()
+        actual_mat = execution_store.materialize(db, ref)
+        assert actual_mat == expected_mat
+        # New live node added an extra receipt beyond tree['retiredUsageNodes'], so canonical_retired drops to False.
+        assert pending[sid].sqlite_entry.chunk_state.canonical_retired is False
+    finally:
+        db.close()
+
+
+def test_incremental_sqlite_update_simultaneous_matching_live_and_retired_key(monkeypatch):
+    """When a new retired row and new live node share (sessionId, id), staged_retired serves as prior."""
+    sid = 'sess-match'
+    db, session, tree, prep, _ = _init_plain_prep_db(sid)
+    try:
+        # Case A: live node's canonical receipt matches the newly appended retired row identically.
+        live_row = {
+            'id': 'llm-shared',
+            'kind': 'llm',
+            'turnId': 'turn-0',
+            'sessionId': sid,
+            'rootSessionId': sid,
+            'liveObservation': True,
+            'phase': 'completed',
+            'revision': 2,
+            'endedAt': 600.0,
+            'usage': {'inputTokens': 30, 'outputTokens': 10, 'totalTokens': 40},
+        }
+        canonical_receipt = session_projection.accounting_projection(
+            {'retiredUsageNodes': [], 'nodes': [live_row]}
+        )[0]
+        expected_tree = copy.deepcopy(tree)
+        expected_tree['nodes'].append(copy.deepcopy(live_row))
+        expected_tree['retiredUsageNodes'].append(copy.deepcopy(canonical_receipt))
+        expected_db = sqlite3.connect(':memory:')
+        execution_store.initialize(expected_db)
+        expected_ref = execution_store.sync_tree(
+            expected_db, (sid,), session_projection.stored_execution(expected_tree),
+        )
+        expected_mat = execution_store.materialize(expected_db, expected_ref)
+
+        tree['nodes'].append(copy.deepcopy(live_row))
+        tree['retiredUsageNodes'].append(copy.deepcopy(canonical_receipt))
+        with monkeypatch.context() as guard:
+            guard.setattr(
+                execution_store,
+                'sync_tree',
+                lambda *_a, **_kw: pytest.fail('Expected incremental replace_records'),
+            )
+            pending = {}
+            _, ref = prep.stored(db, session, tree, pending, use_sqlite=True)
+        db.commit()
+        assert execution_store.materialize(db, ref) == expected_mat
+        # Receipt matched staged_retired identically, so canonical_retired remains True!
+        assert pending[sid].sqlite_entry.chunk_state.canonical_retired is True
+
+        # Case B: live node supersedes a newly appended older retired row with the same (sessionId, id).
+        older_retired = {
+            'id': 'llm-superseded',
+            'sessionId': sid,
+            'kind': 'llm',
+            'phase': 'running',
+            'revision': 1,
+            'usage': {'inputTokens': 5, 'outputTokens': 1, 'totalTokens': 6},
+        }
+        newer_live = {
+            'id': 'llm-superseded',
+            'kind': 'llm',
+            'turnId': 'turn-0',
+            'sessionId': sid,
+            'rootSessionId': sid,
+            'liveObservation': True,
+            'phase': 'completed',
+            'revision': 2,
+            'endedAt': 700.0,
+            'usage': {'inputTokens': 50, 'outputTokens': 20, 'totalTokens': 70},
+        }
+        prep.references[sid] = pending[sid].sqlite_entry
+        expected_tree2 = copy.deepcopy(tree)
+        expected_tree2['nodes'].append(copy.deepcopy(newer_live))
+        expected_tree2['retiredUsageNodes'].append(copy.deepcopy(older_retired))
+        expected_db2 = sqlite3.connect(':memory:')
+        execution_store.initialize(expected_db2)
+        expected_ref2 = execution_store.sync_tree(
+            expected_db2, (sid,), session_projection.stored_execution(expected_tree2),
+        )
+        expected_mat2 = execution_store.materialize(expected_db2, expected_ref2)
+
+        tree['nodes'].append(copy.deepcopy(newer_live))
+        tree['retiredUsageNodes'].append(copy.deepcopy(older_retired))
+        with monkeypatch.context() as guard:
+            guard.setattr(
+                execution_store,
+                'sync_tree',
+                lambda *_a, **_kw: pytest.fail('Expected incremental replace_records for Case B'),
+            )
+            pending2 = {}
+            _, ref2 = prep.stored(db, session, tree, pending2, use_sqlite=True)
+        db.commit()
+        assert execution_store.materialize(db, ref2) == expected_mat2
+        # Live node overwrote staged_retired with newer receipt, so canonical_retired drops to False.
+        assert pending2[sid].sqlite_entry.chunk_state.canonical_retired is False
+    finally:
+        db.close()
+
+
+def test_incremental_sqlite_update_falls_back_on_prefix_collision_or_duplicate_live_key():
+    """Prefix live-node collision or duplicate live keys in dirty tail must fall back cleanly to full sync."""
+    sid = 'sess-fallback'
+    db, session, tree, prep, _ = _init_plain_prep_db(sid)
+    try:
+        # Add a live llm node in chunk 0 (unchanged prefix), then save to establish chunk_state.
+        prefix_live = {
+            'id': 'prefix-llm',
+            'kind': 'llm',
+            'turnId': 'turn-0',
+            'sessionId': sid,
+            'rootSessionId': sid,
+            'liveObservation': True,
+            'phase': 'completed',
+            'revision': 2,
+            'endedAt': 100.0,
+            'usage': {'inputTokens': 10, 'outputTokens': 5, 'totalTokens': 15},
+        }
+        prefix_receipt = session_projection.accounting_projection(
+            {'retiredUsageNodes': [], 'nodes': [prefix_live]}
+        )[0]
+        tree['nodes'][0] = prefix_live
+        tree['retiredUsageNodes'].append(copy.deepcopy(prefix_receipt))
+        pending0 = {}
+        prep.stored(db, session, tree, pending0, use_sqlite=True)
+        prep.references[sid] = pending0[sid].sqlite_entry
+        db.commit()
+
+        # Mutate BOTH tail node AND the prefix-colliding retired row: must fall back safely and match canonical.
+        tree['nodes'].append({'id': 'tail-tool', 'kind': 'tool', 'turnId': 'turn-0', 'phase': 'completed'})
+        tree['retiredUsageNodes'][-1]['revision'] = 3
+        expected_db = sqlite3.connect(':memory:')
+        execution_store.initialize(expected_db)
+        expected_ref = execution_store.sync_tree(
+            expected_db, (sid,), session_projection.stored_execution(tree),
+        )
+        expected_mat = execution_store.materialize(expected_db, expected_ref)
+
+        pending1 = {}
+        _, ref1 = prep.stored(db, session, tree, pending1, use_sqlite=True)
+        db.commit()
+        assert execution_store.materialize(db, ref1) == expected_mat
+    finally:
+        db.close()
+
+
+def test_native_activity_v3_avoids_full_materialize_and_preserves_exact_edge_cases(monkeypatch):
+    """v3 native_activity fast path skips full materialize and matches plain dict on edge cases."""
+    sid = 'sess-na-v3'
+    db = sqlite3.connect(':memory:')
+    execution_store.initialize(db)
+    tree = _make_v3_tree(sid, num_nodes=140, num_retired=140)
+    # Include tricky node shapes: explicit phase=None with status='running', falsy nativeHistory values,
+    # and a non-object usage field on a tool node.
+    tree['nodes'].append(
+        {
+            'id': 'llm-null-phase',
+            'kind': 'llm',
+            'turnId': 'turn-0',
+            'phase': None,
+            'status': 'running',
+            'usage': {'inputTokens': 7, 'outputTokens': 3, 'totalTokens': 10},
+        }
+    )
+    tree['nodes'].append(
+        {
+            'id': 'tool-falsy-nh-list',
+            'kind': 'tool',
+            'turnId': 'turn-0',
+            'phase': 'completed',
+            'nativeHistory': [],
+            'usage': 'not-an-object',
+        }
+    )
+    tree['nodes'].append(
+        {
+            'id': 'tool-falsy-nh-zero',
+            'kind': 'tool',
+            'turnId': 'turn-0',
+            'phase': 'completed',
+            'nativeHistory': 0,
+        }
+    )
+    ref = execution_store.import_tree(db, (sid,), tree)
+    db.commit()
+
+    session = ColdRecord(
+        {
+            'id': sid,
+            'messages': [{'id': 'web-msg-0', 'nativeIndex': 0, 'role': 'user', 'text': 'hi'}],
+            MARKER: {'execution': copy.deepcopy(ref)},
+        },
+        db=db,
+    )
+    # Shadowed native activity (anchorMessageId maps to web-msg-0 already owned by turn-0).
+    activity = {
+        'nodes': [{'id': 'native-tool', 'kind': 'tool', 'turnId': 'native-turn', 'phase': 'completed'}],
+        'turns': [
+            {
+                'id': 'native-turn',
+                'nativeHistory': True,
+                'nativeIndex': 0,
+                'anchorMessageId': 'native-only',
+                'phase': 'completed',
+            }
+        ],
+        'diagnostics': ['shadowed-v3'],
+    }
+    expected = {
+        'id': sid,
+        'execution': execution_working_set.snapshot(session),
+        'messages': copy.deepcopy(session['messages']),
+    }
+    native_activity.apply_activity(expected, activity)
+
+    owner = execution_working_set.working(session)
+    with monkeypatch.context() as guard:
+        guard.setattr(
+            execution_store,
+            'materialize',
+            lambda *_a, **_kw: pytest.fail('v3 native_activity unexpectedly materialized full execution'),
+        )
+        native_activity.apply_activity(session, activity)
+
+    assert not dict.__contains__(session, 'execution')
+    assert getattr(session, '_working_execution', None) is owner
+    assert execution_working_set.snapshot(session) == expected['execution']
+    assert session['historyActivity'] == expected['historyActivity']
+    db.close()
+
+
+def test_native_activity_v3_falls_back_on_truthy_nonboolean_native_history():
+    """Truthy non-boolean nativeHistory values (e.g. [1]) in SQLite v3 must trigger full _apply_activity fallback."""
+    sid = 'sess-na-v3-truthy'
+    db = sqlite3.connect(':memory:')
+    execution_store.initialize(db)
+    tree = _make_v3_tree(sid, num_nodes=140, num_retired=140)
+    tree['nodes'].append(
+        {
+            'id': 'tool-truthy-nh-list',
+            'kind': 'tool',
+            'turnId': 'turn-0',
+            'phase': 'completed',
+            'nativeHistory': [1],
+        }
+    )
+    ref = execution_store.import_tree(db, (sid,), tree)
+    db.commit()
+    activity = {
+        'nodes': [{'id': 'native-tool', 'kind': 'tool', 'turnId': 'native-turn', 'phase': 'completed'}],
+        'turns': [
+            {
+                'id': 'native-turn',
+                'nativeHistory': True,
+                'nativeIndex': 0,
+                'anchorMessageId': 'native-only',
+                'phase': 'completed',
+            }
+        ],
+        'diagnostics': ['truthy-v3'],
+    }
+    session = ColdRecord(
+        {
+            'id': sid,
+            'messages': [{'id': 'web-msg-0', 'nativeIndex': 0, 'role': 'user', 'text': 'hi'}],
+            MARKER: {'execution': copy.deepcopy(ref)},
+        },
+        db=db,
+    )
+    expected = {
+        'id': sid,
+        'execution': execution_working_set.snapshot(session),
+        'messages': copy.deepcopy(session['messages']),
+    }
+    native_activity.apply_activity(expected, activity)
+    native_activity.apply_activity(session, activity)
+    assert dict.__contains__(session, 'execution')
+    assert session['execution'] == expected['execution']
+    db.close()
