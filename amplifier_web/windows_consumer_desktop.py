@@ -683,7 +683,47 @@ def _interactive_session_id(*, kernel=None):
         return None
 
 
-def _pids_with_visible_windows():
+_GWL_EXSTYLE = -20
+_WS_EX_TOOLWINDOW = 0x00000080
+_WS_EX_APPWINDOW = 0x00040000
+_WS_EX_NOACTIVATE = 0x08000000
+
+
+def _is_passive_overlay_style(ex_style):
+    """Identify passive non-activating tool overlays (Native.Passive: TempoWindow/NoticeWindow).
+
+    Interactive windows (WorkspaceWindow, ComposerWindow, LocalRecoveryDialog, Settings dialogs,
+    MessageBox) never carry WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW. Minimized and DWM-cloaked
+    workspace windows are intentionally never skipped. WPF popups (e.g. Tempo's context menu or
+    tooltip) also use this style; under an open workspace they remain protected by their owner.
+    """
+    return (
+        (ex_style & _WS_EX_TOOLWINDOW) != 0
+        and (ex_style & _WS_EX_NOACTIVATE) != 0
+        and (ex_style & _WS_EX_APPWINDOW) == 0
+    )
+
+
+def _visit_visible_window(hwnd, *, user32, visible, ignore_passive_overlays=False):
+    """Inspect one top-level HWND; return True to continue enumeration, False to fail closed."""
+    from ctypes import wintypes as W
+    if not user32.IsWindowVisible(hwnd):
+        return True
+    pid = W.DWORD(0)
+    tid = user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if not tid or not pid.value:
+        # Tolerate a transient window that closed mid-enumeration; fail closed if still live.
+        return not user32.IsWindow(hwnd)
+    if ignore_passive_overlays:
+        # GWL_EXSTYLE is 32-bit on both 32-bit and 64-bit Windows; failure returns 0 (fail closed).
+        ex_style = int(user32.GetWindowLongW(hwnd, _GWL_EXSTYLE)) & 0xFFFFFFFF
+        if _is_passive_overlay_style(ex_style):
+            return True
+    visible.add(int(pid.value))
+    return True
+
+
+def _pids_with_visible_windows(*, ignore_passive_overlays=False):
     """Return PIDs owning any visible top-level window on the caller's desktop, or None on error."""
     if sys.platform != 'win32':
         return set()
@@ -693,10 +733,14 @@ def _pids_with_visible_windows():
         WNDENUMPROC = ctypes.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
         user32.EnumWindows.argtypes = [WNDENUMPROC, W.LPARAM]
         user32.EnumWindows.restype = W.BOOL
+        user32.IsWindow.argtypes = [W.HWND]
+        user32.IsWindow.restype = W.BOOL
         user32.IsWindowVisible.argtypes = [W.HWND]
         user32.IsWindowVisible.restype = W.BOOL
         user32.GetWindowThreadProcessId.argtypes = [W.HWND, ctypes.POINTER(W.DWORD)]
         user32.GetWindowThreadProcessId.restype = W.DWORD
+        user32.GetWindowLongW.argtypes = [W.HWND, ctypes.c_int]
+        user32.GetWindowLongW.restype = W.LONG
 
         visible = set()
         failed = False
@@ -704,13 +748,12 @@ def _pids_with_visible_windows():
         def callback(hwnd, _lparam):
             nonlocal failed
             try:
-                if user32.IsWindowVisible(hwnd):
-                    pid = W.DWORD(0)
-                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-                    if not pid.value:
-                        failed = True
-                        return False
-                    visible.add(int(pid.value))
+                if not _visit_visible_window(
+                    hwnd, user32=user32, visible=visible,
+                    ignore_passive_overlays=ignore_passive_overlays,
+                ):
+                    failed = True
+                    return False
                 return True
             except Exception:
                 failed = True
@@ -732,10 +775,20 @@ def _same_entrypoint(image, entrypoint):
 
 
 def close_running(root, *, timeout=10.0, only_headless=False, created_before=None,
-                  require_created_before=False, entrypoint=None, stats=None):
+                  require_created_before=False, entrypoint=None,
+                  ignore_passive_overlays=False, stats=None):
     """Close only this installation's own verified non-ancestor desktop processes via pinned handles."""
     if stats is not None:
+        stats.pop('reasons', None)
         stats.update({'candidates': 0, 'excluded': 0, 'closed': 0})
+
+    def record_excluded(reason, count=1):
+        if stats is None or count <= 0:
+            return
+        stats['excluded'] = stats.get('excluded', 0) + count
+        reasons = stats.setdefault('reasons', {})
+        reasons[reason] = reasons.get(reason, 0) + count
+
     if sys.platform != 'win32':
         return []
     if only_headless and require_created_before and created_before is None:
@@ -752,29 +805,39 @@ def close_running(root, *, timeout=10.0, only_headless=False, created_before=Non
         remaining = list(pinned)
         try:
             own_session = _interactive_session_id(kernel=kernel)
-            visible = _pids_with_visible_windows() if own_session is not None else None
-            if own_session is None or visible is None:
-                if stats is not None:
-                    stats['excluded'] = len(pinned)
+            if own_session is None:
+                record_excluded('nonInteractive', len(pinned))
+                return []
+            visible = _pids_with_visible_windows(ignore_passive_overlays=ignore_passive_overlays)
+            if visible is None:
+                record_excluded('enumFailed', len(pinned))
                 return []
             targets, excluded = [], []
             for item in pinned:
-                if (
-                    _pid_session_id(item['pid'], kernel=kernel) != own_session
-                    or item['pid'] in visible
-                    or (entrypoint is not None and not _same_entrypoint(item['image'], entrypoint))
-                ):
+                if _pid_session_id(item['pid'], kernel=kernel) != own_session:
                     excluded.append(item)
+                    record_excluded('otherSession')
+                    continue
+                if item['pid'] in visible:
+                    excluded.append(item)
+                    record_excluded('visibleWindow')
+                    continue
+                if entrypoint is not None and not _same_entrypoint(item['image'], entrypoint):
+                    excluded.append(item)
+                    record_excluded('otherEntrypoint')
                     continue
                 if created_before is not None:
                     created = _process_created(item['handle'], kernel=kernel)
-                    if created is None or created >= created_before:
+                    if created is None:
                         excluded.append(item)
+                        record_excluded('missingCreated')
+                        continue
+                    if created >= created_before:
+                        excluded.append(item)
+                        record_excluded('newerThanCutoff')
                         continue
                 targets.append(item)
             remaining = excluded
-            if stats is not None:
-                stats['excluded'] = len(excluded)
             if not targets:
                 return []
         finally:
@@ -787,10 +850,14 @@ def close_running(root, *, timeout=10.0, only_headless=False, created_before=Non
         for item in targets:
             if kernel.WaitForSingleObject(item['handle'], 0) == 258:
                 if only_headless:
-                    current_visible = _pids_with_visible_windows()
-                    if current_visible is None or item['pid'] in current_visible:
-                        if stats is not None:
-                            stats['excluded'] = stats.get('excluded', 0) + 1
+                    current_visible = _pids_with_visible_windows(
+                        ignore_passive_overlays=ignore_passive_overlays,
+                    )
+                    if current_visible is None:
+                        record_excluded('toctouEnumFailed')
+                        continue
+                    if item['pid'] in current_visible:
+                        record_excluded('toctouVisible')
                         continue
                 remaining_ms = max(200, int((total_deadline - time.monotonic()) * 1000))
                 if kernel.TerminateProcess(item['handle'], 0):
@@ -1045,7 +1112,8 @@ def launch(root, *, background=False, recycle_headless=False, created_before=Non
                 try:
                     close_running(
                         root, only_headless=True, created_before=created_before,
-                        require_created_before=True, entrypoint=executable, stats=stats,
+                        require_created_before=True, entrypoint=executable,
+                        ignore_passive_overlays=True, stats=stats,
                     )
                 except Exception:
                     pass
