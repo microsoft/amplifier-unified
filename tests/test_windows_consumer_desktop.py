@@ -956,12 +956,18 @@ def test_close_running_only_headless_enforces_session_entrypoint_visibility_cuto
 
     # Visibility snapshots: initial={202}, before 201={202}, before 206={202, 206} (user opened window!).
     vis_seq = iter([{202}, {202}, {202, 206}])
+    vis_flags = []
+
+    def fake_visible(*, ignore_passive_overlays=False):
+        vis_flags.append(ignore_passive_overlays)
+        return next(vis_seq)
+
     monkeypatch.setattr(desktop.sys, 'platform', 'win32')
     monkeypatch.setattr(desktop, '_kernel32', FakeKernel)
     monkeypatch.setattr(desktop, '_open_verified_desktop_handles', lambda r, *, kernel: list(pinned))
     monkeypatch.setattr(desktop, '_interactive_session_id', lambda *, kernel=None: 1)
     monkeypatch.setattr(desktop, '_pid_session_id', lambda pid, *, kernel: sessions.get(pid))
-    monkeypatch.setattr(desktop, '_pids_with_visible_windows', lambda: next(vis_seq))
+    monkeypatch.setattr(desktop, '_pids_with_visible_windows', fake_visible)
     monkeypatch.setattr(desktop, '_process_created', lambda handle, *, kernel: times.get(handle))
     monkeypatch.setattr(
         application_retention, 'process_references',
@@ -971,12 +977,161 @@ def test_close_running_only_headless_enforces_session_entrypoint_visibility_cuto
     stats = {}
     closed = desktop.close_running(
         root, only_headless=True, created_before=5000,
-        require_created_before=True, entrypoint=entrypoint, stats=stats,
+        require_created_before=True, entrypoint=entrypoint,
+        ignore_passive_overlays=True, stats=stats,
     )
     assert closed == [201]
     assert terminated == [501]
     assert set(closed_handles) == {501, 502, 503, 504, 505, 506, 507}
-    assert stats == {'candidates': 7, 'excluded': 6, 'closed': 1}
+    assert vis_flags == [True, True, True]
+    assert stats == {
+        'candidates': 7,
+        'excluded': 6,
+        'closed': 1,
+        'reasons': {
+            'visibleWindow': 1,
+            'otherSession': 1,
+            'otherEntrypoint': 1,
+            'newerThanCutoff': 1,
+            'missingCreated': 1,
+            'toctouVisible': 1,
+        },
+    }
+    assert sum(stats['reasons'].values()) == stats['excluded']
+
+
+def test_close_running_only_headless_forwards_default_flag_omits_empty_reasons_and_records_failures(tmp_path, monkeypatch):
+    root = tmp_path / 'Amplifier'
+    desktop_dir = root / desktop.FOLDER
+    desktop_dir.mkdir(parents=True)
+    entrypoint = desktop_dir / 'Amplifier.exe'
+    entrypoint.write_bytes(b'MZ')
+
+    state = {}
+    terminated = []
+
+    class FakeKernel:
+        def WaitForSingleObject(self, handle, _ms):
+            return state[handle]
+
+        def TerminateProcess(self, handle, _code):
+            terminated.append(handle)
+            state[handle] = 0
+            return 1
+
+        def CloseHandle(self, handle):
+            return 1
+
+    monkeypatch.setattr(desktop.sys, 'platform', 'win32')
+    monkeypatch.setattr(desktop, '_kernel32', FakeKernel)
+    monkeypatch.setattr(desktop, '_interactive_session_id', lambda *, kernel=None: 1)
+    monkeypatch.setattr(desktop, '_pid_session_id', lambda pid, *, kernel: 1)
+    monkeypatch.setattr(desktop, '_process_created', lambda handle, *, kernel: 1000)
+    monkeypatch.setattr(
+        desktop, '_open_verified_desktop_handles',
+        lambda r, *, kernel: [{'pid': 201, 'handle': 501, 'image': str(entrypoint)}],
+    )
+
+    # 1. Default ignore_passive_overlays=False forwarded to both visibility checks;
+    #    reused stats dict drops stale 'reasons' when excluded == 0.
+    flags = []
+    monkeypatch.setattr(
+        desktop, '_pids_with_visible_windows',
+        lambda *, ignore_passive_overlays=False: flags.append(ignore_passive_overlays) or set(),
+    )
+    state[501] = 258
+    stats = {'reasons': {'stale': 9}}
+    assert desktop.close_running(root, only_headless=True, created_before=5000, stats=stats) == [201]
+    assert flags == [False, False]
+    assert stats == {'candidates': 1, 'excluded': 0, 'closed': 1}
+    assert 'reasons' not in stats
+
+    # 2. TOCTOU enumeration failure records toctouEnumFailed and preserves the process.
+    state[501] = 258
+    terminated.clear()
+    toctou_seq = iter([set(), None])
+    monkeypatch.setattr(
+        desktop, '_pids_with_visible_windows',
+        lambda *, ignore_passive_overlays=False: next(toctou_seq),
+    )
+    stats = {}
+    assert desktop.close_running(root, only_headless=True, created_before=5000, stats=stats) == []
+    assert terminated == []
+    assert stats == {'candidates': 1, 'excluded': 1, 'closed': 0, 'reasons': {'toctouEnumFailed': 1}}
+
+
+def test_visit_visible_window_passive_overlay_mixed_windows_and_transient_close():
+    passive = desktop._WS_EX_TOOLWINDOW | desktop._WS_EX_NOACTIVATE
+
+    class FakeUser32:
+        def __init__(self, windows):
+            self._windows = windows
+
+        def IsWindowVisible(self, hwnd):
+            return self._windows[hwnd]['visible']
+
+        def GetWindowThreadProcessId(self, hwnd, pid_ptr):
+            info = self._windows[hwnd]
+            pid_ptr._obj.value = info['pid']
+            return info['tid']
+
+        def IsWindow(self, hwnd):
+            return self._windows[hwnd].get('exists', True)
+
+        def GetWindowLongW(self, hwnd, index):
+            assert index == desktop._GWL_EXSTYLE
+            return self._windows[hwnd].get('ex_style', 0)
+
+    def scan(windows, *, ignore_passive_overlays):
+        user32 = FakeUser32(windows)
+        visible = set()
+        for hwnd in windows:
+            if not desktop._visit_visible_window(
+                hwnd, user32=user32, visible=visible,
+                ignore_passive_overlays=ignore_passive_overlays,
+            ):
+                return None
+        return visible
+
+    # Passive overlay only: skipped only when ignore_passive_overlays=True.
+    only_passive = {1: {'visible': True, 'tid': 10, 'pid': 500, 'ex_style': passive}}
+    assert scan(only_passive, ignore_passive_overlays=True) == set()
+    assert scan(only_passive, ignore_passive_overlays=False) == {500}
+
+    # Mixed windows in BOTH orders: ordinary visible window always protects the PID.
+    passive_then_ordinary = {
+        1: {'visible': True, 'tid': 10, 'pid': 500, 'ex_style': passive},
+        2: {'visible': True, 'tid': 11, 'pid': 500, 'ex_style': 0},
+    }
+    ordinary_then_passive = {
+        2: {'visible': True, 'tid': 11, 'pid': 500, 'ex_style': 0},
+        1: {'visible': True, 'tid': 10, 'pid': 500, 'ex_style': passive},
+    }
+    assert scan(passive_then_ordinary, ignore_passive_overlays=True) == {500}
+    assert scan(ordinary_then_passive, ignore_passive_overlays=True) == {500}
+
+    # Non-passive extended style variants remain protected (fail closed on 0/error too).
+    for ex_style in (
+        0,
+        desktop._WS_EX_TOOLWINDOW,
+        desktop._WS_EX_NOACTIVATE,
+        passive | desktop._WS_EX_APPWINDOW,
+    ):
+        assert scan({1: {'visible': True, 'tid': 10, 'pid': 501, 'ex_style': ex_style}},
+                    ignore_passive_overlays=True) == {501}
+
+    # Transient closed window (tid=0/pid=0, IsWindow=False) is tolerated; other windows still scanned.
+    transient = {
+        1: {'visible': True, 'tid': 0, 'pid': 0, 'exists': False},
+        2: {'visible': True, 'tid': 12, 'pid': 600, 'ex_style': 0},
+    }
+    assert scan(transient, ignore_passive_overlays=True) == {600}
+
+    # Live window with tid=0 or pid=0 (IsWindow=True) still fails closed.
+    live_zero_pid = {1: {'visible': True, 'tid': 12, 'pid': 0, 'exists': True}}
+    live_zero_tid = {1: {'visible': True, 'tid': 0, 'pid': 600, 'exists': True}}
+    assert scan(live_zero_pid, ignore_passive_overlays=True) is None
+    assert scan(live_zero_tid, ignore_passive_overlays=True) is None
 
 
 def test_close_running_only_headless_fails_closed_on_missing_cutoff_non_interactive_or_enum_failure(tmp_path, monkeypatch):
@@ -1007,20 +1162,26 @@ def test_close_running_only_headless_fails_closed_on_missing_cutoff_non_interact
                         lambda r, *, kernel: [{'pid': 201, 'handle': 501, 'image': str(entrypoint)}])
 
     # 1. Missing required cutoff -> fails closed before even opening handles.
-    assert desktop.close_running(root, only_headless=True, created_before=None, require_created_before=True) == []
+    stats = {}
+    assert desktop.close_running(root, only_headless=True, created_before=None, require_created_before=True, stats=stats) == []
     assert terminated == []
+    assert stats == {'candidates': 0, 'excluded': 0, 'closed': 0}
 
-    # 2. Non-interactive window station / session 0 -> fails closed and closes handles.
+    # 2. Non-interactive window station / session 0 -> fails closed, records nonInteractive, closes handles.
+    stats = {}
     monkeypatch.setattr(desktop, '_interactive_session_id', lambda *, kernel=None: None)
-    assert desktop.close_running(root, only_headless=True, created_before=5000) == []
+    assert desktop.close_running(root, only_headless=True, created_before=5000, stats=stats) == []
     assert terminated == [] and closed_handles == [501]
+    assert stats == {'candidates': 1, 'excluded': 1, 'closed': 0, 'reasons': {'nonInteractive': 1}}
 
-    # 3. EnumWindows failure -> fails closed and closes handles.
+    # 3. EnumWindows failure -> fails closed, records enumFailed, closes handles.
     closed_handles.clear()
+    stats = {}
     monkeypatch.setattr(desktop, '_interactive_session_id', lambda *, kernel=None: 1)
-    monkeypatch.setattr(desktop, '_pids_with_visible_windows', lambda: None)
-    assert desktop.close_running(root, only_headless=True, created_before=5000) == []
+    monkeypatch.setattr(desktop, '_pids_with_visible_windows', lambda *, ignore_passive_overlays=False: None)
+    assert desktop.close_running(root, only_headless=True, created_before=5000, stats=stats) == []
     assert terminated == [] and closed_handles == [501]
+    assert stats == {'candidates': 1, 'excluded': 1, 'closed': 0, 'reasons': {'enumFailed': 1}}
 
 
 def test_launch_verifies_before_recycling_and_retries_foreground_after_headless_close(tmp_path, monkeypatch, private):
@@ -1032,7 +1193,8 @@ def test_launch_verifies_before_recycling_and_retries_foreground_after_headless_
     desktop.install(root, value)
     complete(root, value)
 
-    # 1. Background recycle runs verified() BEFORE close_running(), and fails without killing if tampered.
+    # 1. Background recycle runs verified() BEFORE close_running(), passes ignore_passive_overlays=True,
+    #    and fails without killing if tampered.
     events = []
     monkeypatch.setattr(desktop, 'close_running', lambda *a, **kw: events.append(('close', kw)) or [201])
     monkeypatch.setattr(desktop.subprocess, 'Popen', lambda cmd, **kw: events.append(('popen', cmd)))
@@ -1042,6 +1204,7 @@ def test_launch_verifies_before_recycling_and_retries_foreground_after_headless_
     assert events[0][1]['require_created_before'] is True
     assert events[0][1]['created_before'] == 5000
     assert events[0][1]['entrypoint'] == root / desktop.FOLDER / 'Amplifier.exe'
+    assert events[0][1]['ignore_passive_overlays'] is True
 
     # Tamper payload -> verified() raises before close_running() is ever called.
     events.clear()
@@ -1052,7 +1215,8 @@ def test_launch_verifies_before_recycling_and_retries_foreground_after_headless_
     assert events == []
     (root / desktop.FOLDER / 'Amplifier.exe').write_bytes(original)
 
-    # 2. Foreground launch retries once after closing a wedged headless tray process.
+    # 2. Foreground launch retries once after closing a wedged headless tray process,
+    #    keeping ignore_passive_overlays disabled.
     attempts = []
 
     def flaky_run(cmd, **kw):
@@ -1066,6 +1230,7 @@ def test_launch_verifies_before_recycling_and_retries_foreground_after_headless_
     assert len(attempts) == 2
     assert [e[0] for e in events] == ['close', 'popen']
     assert events[0][1]['only_headless'] is True
+    assert events[0][1].get('ignore_passive_overlays', False) is False
 
     # 3. Foreground launch re-raises if no headless process was closed (e.g. visible window preserved).
     attempts.clear()
@@ -1107,16 +1272,31 @@ def test_pids_with_visible_windows_distinguishes_real_hidden_and_visible_windows
     user32.DestroyWindow.restype = W.BOOL
 
     own_pid = os.getpid()
-    hwnd = user32.CreateWindowExW(0, 'STATIC', 'AmplifierTest', 0, 0, 0, 10, 10, None, None, None, None)
-    assert hwnd
+    passive_style = desktop._WS_EX_TOOLWINDOW | desktop._WS_EX_NOACTIVATE
+    ordinary = user32.CreateWindowExW(0, 'STATIC', 'AmplifierTest', 0, 0, 0, 10, 10, None, None, None, None)
+    passive = user32.CreateWindowExW(passive_style, 'STATIC', 'AmplifierTempoTest', 0, 0, 0, 10, 10, None, None, None, None)
+    assert ordinary and passive
     try:
         before = desktop._pids_with_visible_windows()
         assert isinstance(before, set) and own_pid not in before
-        user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
-        after = desktop._pids_with_visible_windows()
-        assert isinstance(after, set) and own_pid in after
+
+        # Passive overlay alone: visible by default, ignored when ignore_passive_overlays=True.
+        user32.ShowWindow(passive, 4)  # SW_SHOWNOACTIVATE
+        assert own_pid in desktop._pids_with_visible_windows(ignore_passive_overlays=False)
+        assert own_pid not in desktop._pids_with_visible_windows(ignore_passive_overlays=True)
+
+        # Ordinary visible window alongside passive overlay: PID stays protected under both.
+        user32.ShowWindow(ordinary, 4)  # SW_SHOWNOACTIVATE
+        assert own_pid in desktop._pids_with_visible_windows(ignore_passive_overlays=False)
+        assert own_pid in desktop._pids_with_visible_windows(ignore_passive_overlays=True)
+
+        # Hiding the ordinary window while passive remains visible restores eligibility.
+        user32.ShowWindow(ordinary, 0)  # SW_HIDE
+        assert own_pid in desktop._pids_with_visible_windows(ignore_passive_overlays=False)
+        assert own_pid not in desktop._pids_with_visible_windows(ignore_passive_overlays=True)
     finally:
-        user32.DestroyWindow(hwnd)
+        user32.DestroyWindow(passive)
+        user32.DestroyWindow(ordinary)
 
 
 @pytest.mark.skipif(desktop.sys.platform != 'win32', reason='native Win32 process-time and session check')

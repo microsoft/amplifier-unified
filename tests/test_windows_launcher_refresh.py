@@ -1949,3 +1949,23 @@ def test_settle_automatic_notifies_only_when_restart_confirms_ready(installed, m
     settled4 = asyncio.run(refresher._settle_automatic(broken, installed.home, request4, record4, 1))
     assert settled4['state'] == 'settled'
     assert notified == []
+
+
+def test_settle_automatic_preserves_nested_desktop_recycle_reasons(installed, monkeypatch):
+    from amplifier_web import windows_consumer_desktop as desktop
+
+    def fake_launch(root, *, background=False, recycle_headless=False, created_before=None, stats=None):
+        if stats is not None:
+            stats.update({'candidates': 1, 'excluded': 1, 'closed': 0, 'reasons': {'visibleWindow': 1}})
+        return True
+
+    monkeypatch.setattr(desktop, 'current_filetime', lambda: 133700000000000002)
+    monkeypatch.setattr(desktop, 'launch', fake_launch)
+    service = Service(installed.root, up=False)
+    request = request_for(installed, service)
+    record = refresher._automatic_record(installed.home, request, state='stopped', stoppedApp=True)
+    settled = asyncio.run(refresher._settle_automatic(service, installed.home, request, record, 1))
+    assert settled['state'] == 'settled'
+    assert settled['desktopRecycle'] == {
+        'launched': True, 'candidates': 1, 'excluded': 1, 'closed': 0, 'reasons': {'visibleWindow': 1},
+    }
