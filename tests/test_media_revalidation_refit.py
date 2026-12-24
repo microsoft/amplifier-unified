@@ -307,42 +307,63 @@ async def test_media_repeated_revalidation_change_fails_closed_after_one_refit(
         await rig.current.session.cleanup()
 
 
-async def test_media_refit_scope_change_releases_media_and_discards_provisional_work(tmp_path):
+@pytest.mark.parametrize("projection", ["host_media", "warning"])
+async def test_media_refit_scope_change_releases_media_and_discards_provisional_work(
+    tmp_path, projection
+):
     rig = await _build_media_refit_rig(
         tmp_path,
-        projection="host_media",
+        projection=projection,
         mode="changed_once",
         mutate_scope_on_second_prepare=True,
     )
     try:
-        await rig.selected.request_budget(
-            rig.request, context_estimate=20, request_options={"temperature": 0.3}
-        )
+        options = {"temperature": 0.3}
+        await rig.surface.request_budget(rig.request, context_estimate=20, request_options=options)
+        with pytest.raises(RequestFitChanged) as refused:
+            await rig.surface.complete(rig.request, **options)
+        assert refused.value.reason == "content_changed"
+        row = next(item for item in rig.surface.refused if item[0] is rig.request)
+        assert row[3] is None and row[4] is None
         with pytest.raises(RequestFitChanged) as exc_info:
-            await _dispatch(rig.loop_provider, rig.request, stream=False)
+            await rig.surface.refit_request(
+                rig.request, error=refused.value, context_estimate=20, request_options=options
+            )
         assert exc_info.value.reason == "native_scope_changed"
         assert exc_info.value.local_refusal is True
         assert len(rig.provider.measured) == 1
         assert not rig.provider.transported
+        assert not rig.surface.prepared
         assert not rig.delivery.requests
+        registry = rig.current.coordinator.get_capability("web.media.request_only")
+        assert not registry.requests
         _assert_media_scope_clean(rig)
     finally:
         await rig.current.session.cleanup()
 
 
-async def test_media_refit_budget_failure_releases_media_and_prepared_entry(tmp_path):
-    rig = await _build_media_refit_rig(tmp_path, projection="host_media", mode="changed_once")
+@pytest.mark.parametrize("projection", ["host_media", "warning"])
+async def test_media_refit_budget_failure_releases_media_and_prepared_entry(
+    tmp_path, projection
+):
+    rig = await _build_media_refit_rig(tmp_path, projection=projection, mode="changed_once")
     try:
         rig.provider.fail_on_count = 2
-        await rig.selected.request_budget(
-            rig.request, context_estimate=20, request_options={"temperature": 0.3}
-        )
+        options = {"temperature": 0.3}
+        await rig.surface.request_budget(rig.request, context_estimate=20, request_options=options)
+        with pytest.raises(RequestFitChanged) as refused:
+            await rig.surface.complete(rig.request, **options)
+        assert refused.value.reason == "content_changed"
         with pytest.raises(ValueError, match="offline count failed"):
-            await _dispatch(rig.loop_provider, rig.request, stream=False)
+            await rig.surface.refit_request(
+                rig.request, error=refused.value, context_estimate=20, request_options=options
+            )
         assert len(rig.provider.measured) == 2
         assert not rig.provider.transported
         assert not rig.surface.prepared
-        assert not rig.selected._selected_requests and not rig.selected._refused_requests
+        assert not rig.delivery.requests
+        registry = rig.current.coordinator.get_capability("web.media.request_only")
+        assert not registry.requests
         _assert_media_scope_clean(rig)
     finally:
         await rig.current.session.cleanup()

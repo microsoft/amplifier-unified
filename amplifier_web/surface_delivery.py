@@ -525,8 +525,11 @@ class SurfaceProvider:
             capture.finish_fit(ticket, decision)
             return decision
         except BaseException:
+            replacement = next((item[3] for item in self.prepared if item[0] is request), None)
             self._release_media(request)
             self.prepared = [item for item in self.prepared if item[0] is not request]
+            if replacement is not None and hasattr(self.delivery, "discard_work"):
+                self.delivery.discard_work(replacement)
             if ticket is not None:ticket.close()
             raise
 

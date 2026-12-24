@@ -729,12 +729,16 @@ async def prepare_media(coordinator, provider, request, *, request_options=None)
     if (cap is None or state is None or cap.enabled is not True
             or not state.bridge.validate_receipt(state.bridge.graph_receipt)):
         if cap is not None:
-            if cap.enabled is True and state is not None:
-                reason = media_unavailable_reason(coordinator)
+            was_enabled = cap.enabled is True
+            cap.enabled = False
+            if was_enabled and state is not None:
+                try:
+                    reason = media_unavailable_reason(coordinator)
+                except Exception:
+                    reason = None
                 if reason not in ("media-graph-invalidated", "media-seal-refused"):
                     reason = "media-receipt-invalid"
                 LOG.warning("Session media disabled during preparation: %s", reason)
-            cap.enabled = False
         return WarningProjection(request, request_options, coordinator=coordinator)
     options = effective_options(request, request_options)
     if (request.metadata or {}).get("purpose") == "context-compaction":
