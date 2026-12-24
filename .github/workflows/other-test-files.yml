@@ -326,6 +326,7 @@ jobs:
               "Requires Windows TokenUser/NTFS/private DACL": not windows,
               "Real Windows SQLite sharing and private-file authority": not windows,
               "Native Windows workspace placement": not windows,
+              "Native Windows NTFS removal test": not windows,
               # These cases need what Windows does not have.
               "could not import 'pwd': No module named 'pwd'": windows,
               "getifaddrs enumeration is qualified only on Linux/macOS": windows,
