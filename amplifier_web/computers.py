@@ -1274,23 +1274,25 @@ class Computers:
             if any(record['deviceId'] == identity for running in self.running.values() for record in running.values()):
                 return False
         self.readiness.pop(identity, None)
-        updated_key = None
+        expected_updated_key = configuration_key({**latest, 'command': prepared})
         try:
             await self.manager.configure(updated_args)
-            updated_key = configuration_key(self.manager._server(identity))
             await asyncio.wait_for(
-                self.manager.connect(identity, expected_configuration=updated_key),
+                self.manager.connect(identity, expected_configuration=expected_updated_key),
                 15,
             )
         except Exception as exc:
             logger.warning('Local Reach caller migration connect failed for %s: %s', identity, type(exc).__name__)
-            # Roll back cleanly only if our migrated configuration is still the active one.
+            # Roll back cleanly only if our migrated configuration (or untouched original) is still active.
             self.readiness.pop(identity, None)
             try:
                 current_after = self.manager._server(identity)
-                if updated_key is None or configuration_key(current_after) == updated_key:
-                    await self.manager.configure(previous_args)
-                    if was_connected:
+                current_key = configuration_key(current_after)
+                if current_after.get('userDisconnected') is not True:
+                    if current_key == expected_updated_key:
+                        await self.manager.configure(previous_args)
+                        current_key = initial_key
+                    if was_connected and current_key == initial_key:
                         await asyncio.wait_for(
                             self.manager.connect(identity, expected_configuration=initial_key),
                             15,
@@ -1388,8 +1390,11 @@ class Computers:
                     logger.warning('Local Reach browser-only helper ensure failed: %s', type(exc).__name__)
                     return
                 if not isinstance(ensured, dict) or ensured.get('ready') is not True:
-                    logger.info('Local Reach browser-only helper not ready after ensure (status=%s)',
-                                _safe_reach_status(ensured.get('status')) if isinstance(ensured, dict) else 'unknown')
+                    status = _safe_reach_status(ensured.get('status')) if isinstance(ensured, dict) else 'unknown'
+                    if status == 'not_installed':
+                        logger.warning('Local Reach browser-only helper ensure skipped: no Reach caller executable available')
+                    else:
+                        logger.info('Local Reach browser-only helper not ready after ensure (status=%s)', status)
                     return
                 local = ensured
                 started_for_browser_only = True

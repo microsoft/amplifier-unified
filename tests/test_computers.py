@@ -1975,7 +1975,34 @@ async def test_reconnect_running_local_sanitizes_diagnostics_and_guards_migratio
     assert service.smart_tools._server('fixture')['args'] == ['--device', 'user-edited', 'mcp']
     assert service.smart_tools._server('fixture')['command'] == str(stale_bin)
 
+    # 2b) Concurrent edit during configure() that raises -> rollback must NOT overwrite user edit or reconnect it.
+    row = service.smart_tools._server('fixture')
+    row['command'] = str(stale_bin)
+    row['args'] = ['--device', 'default', 'mcp']
+    row['connectionState'] = 'ready'
+    rollback_configure_calls = []
+    rollback_connect_calls = []
+
+    async def configure_races_then_fails(args):
+        rollback_configure_calls.append(args)
+        if len(rollback_configure_calls) == 1:
+            service.smart_tools._server('fixture')['args'] = ['--device', 'concurrent-user-edit', 'mcp']
+            raise RuntimeError('configure raced')
+        return await service.smart_tools.configure(args)
+
+    async def spy_connect_fail_path(identity, **kw):
+        rollback_connect_calls.append((identity, kw))
+
+    monkeypatch.setattr(service.smart_tools, 'disconnect', orig_disconnect)
+    monkeypatch.setattr(service.smart_tools, 'configure', configure_races_then_fails)
+    monkeypatch.setattr(service.smart_tools, 'connect', spy_connect_fail_path)
+    await service.computers.reconnect_running_local()
+    assert len(rollback_configure_calls) == 1
+    assert rollback_connect_calls == []
+    assert service.smart_tools._server('fixture')['args'] == ['--device', 'concurrent-user-edit', 'mcp']
+
     # 3) Browser-only row removed during async inspect -> installation ensure must NOT be called.
+    monkeypatch.setattr(service.computers, '_is_headless_linux', lambda: False)
     cred_path = service.computers._browser_only_credential_path()
     assert cred_path is not None
     cred_path.parent.mkdir(parents=True, exist_ok=True)
