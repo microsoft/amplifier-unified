@@ -46,7 +46,7 @@ def summary(tool):
 
 
 class Lifecycle:
-    async def configure(self, args):
+    async def configure(self, args, *, expected_configuration=None):
         from .smart_tools import ENV_NAME, configuration_key
         identity = args.get("id") or uuid.uuid4().hex
         transport = args.get("transport", "stdio")
@@ -107,6 +107,10 @@ class Lifecycle:
             return row
         if row["installationId"] and not any(p["id"] == row["installationId"] for p in self.state["installations"]):
             raise ValueError("The selected installation no longer exists.")
+        if expected_configuration is not None and (
+            previous is None or configuration_key(previous) != expected_configuration
+        ):
+            raise ValueError("This server configuration changed before saving. The saved view was not overwritten.")
         if previous:
             for field in ("accountBinding", "accountRevision", "lastAccountDecision"):
                 if field in previous:
@@ -125,7 +129,12 @@ class Lifecycle:
             if row["installationId"] and not any(p["id"] == row["installationId"] for p in self.state["installations"]):
                 raise ValueError("The selected installation no longer exists.")
             async with self.connection_locks.setdefault(identity, asyncio.Lock()):
-                if any(item["id"] == identity for item in self.state["servers"]):
+                current = next((item for item in self.state["servers"] if item["id"] == identity), None)
+                if expected_configuration is not None and (
+                    current is None or configuration_key(current) != expected_configuration
+                ):
+                    raise ValueError("This server configuration changed before saving. The saved view was not overwritten.")
+                if current is not None:
                     await self._disconnect(identity)
                 self.schemas.pop(identity, None)
                 return await self._change(save)
