@@ -52,7 +52,7 @@ for line in sys.stdin:
         print(json.dumps({'type': 'runtime.ready'}), flush=True)
     elif data['op'] in ('send', 'retry'):
         print(json.dumps({'op': 'reply', 'id': data['id'], 'result': {'accepted': True}}), flush=True)
-        print(json.dumps({'type': 'runtime.status', 'status': 'idle'}), flush=True)
+        print(json.dumps({'type': 'session.idle'}), flush=True)
     elif data['op'] == 'stop':
         print(json.dumps({'type': 'session.closed'}), flush=True)
         break
@@ -281,6 +281,8 @@ async def test_pre_spawn_stop_writes_no_diagnostic_and_settles_stopped(tmp_path,
         assert isinstance(error.value.__cause__, RuntimePreparationStopped)
 
         await _wait_until(lambda: session.get('status') == 'stopped')
+        assert session['activity']['phase'] == 'stopped'
+        assert session['activity']['label'] == 'Stopped'
         assert session['messages'][0]['delivery']['status'] == 'failed'
         assert not diagnostic_calls
         assert not any(ev.get('type') == 'runtime.error' for ev in session.get('runtimeEvents', []))
@@ -292,10 +294,79 @@ async def test_pre_spawn_stop_writes_no_diagnostic_and_settles_stopped(tmp_path,
         await service.close()
 
 
-async def test_prewarm_stopped_during_bundle_preparation_returns_to_cold(tmp_path):
-    """Stopping a prewarming session leaves preparation.status == 'cold', not 'unavailable'."""
+async def test_pre_spawn_stop_does_not_overwrite_follow_up_message_with_next_message_config(tmp_path, monkeypatch):
+    """Pre-spawn Stop unwinding must not emit an unfenced 'stopped' status that fails a newer M2."""
+    from amplifier_web import draft_defaults
+    from amplifier_web.next_message_configuration import bind
+
+    manager = RuntimeManager(command=[sys.executable, '-c', READY_AND_REPLY_WORKER], startup_timeout=15)
+    service = AppService(tmp_path, runtime=manager, workspace=tmp_path)
+    bind(service, manager)
+    entered, release = asyncio.Event(), asyncio.Event()
+    original_exec = asyncio.create_subprocess_exec
+    call_count = 0
+
+    async def paused_first_exec(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            entered.set()
+            await release.wait()
+        return await original_exec(*args, **kwargs)
+
+    async def fast_resolve(*args, **kwargs):
+        return {'bundle': 'work', 'fingerprint': 'fp', 'selection': None, 'modelCompatible': True}
+
+    m1_task = None
+    try:
+        await service.dispatch('session.create', {})
+        session = service._session()
+        sid = session['id']
+        monkeypatch.setattr(asyncio, 'create_subprocess_exec', paused_first_exec)
+        monkeypatch.setattr(draft_defaults, 'resolve_defaults', fast_resolve)
+
+        m1_task = asyncio.create_task(service.dispatch(
+            'conversation.send', {'sessionId': sid, 'text': 'M1 pre-spawn'}, command_id='m1-prespawn',
+        ))
+        await asyncio.wait_for(entered.wait(), 5)
+        await service.dispatch('conversation.stop', {'sessionId': sid}, command_id='stop-m1-prespawn')
+
+        # Send M2 with nextMessageRevision BEFORE M1's pre-spawn step finishes unwinding.
+        session['nextMessageRevision'] = 1
+        session['pendingBundleSelection'] = {
+            'bundle': 'work',
+            'target': {'workspace': session['workspace'], 'workingDirectory': session.get('workingDirectory')},
+        }
+        m2_task = asyncio.create_task(service.dispatch(
+            'conversation.send', {'sessionId': sid, 'text': 'M2 after stop'}, command_id='m2-prespawn',
+        ))
+        await _wait_until(lambda: len(session.get('messages', [])) == 2)
+        release.set()
+
+        with pytest.raises(AppError) as error:
+            await asyncio.wait_for(m1_task, 5)
+        assert error.value.receipt['delivery'] == 'failed'
+        assert isinstance(error.value.__cause__, RuntimePreparationStopped)
+
+        m2_receipt = await asyncio.wait_for(m2_task, 5)
+        assert m2_receipt['delivery'] == 'accepted'
+        assert session['messages'][0]['delivery']['status'] == 'failed'
+        assert session['messages'][1]['delivery']['status'] == 'accepted'
+        assert session['status'] != 'stopped'
+        assert session['activity']['phase'] != 'runtime-setup'
+    finally:
+        release.set()
+        if m1_task and not m1_task.done():
+            m1_task.cancel()
+            await asyncio.gather(m1_task, return_exceptions=True)
+        await service.close()
+
+
+async def test_prewarm_with_concurrent_send_stopped_returns_to_cold_and_fails_delivery(tmp_path):
+    """Stopping a prewarming session with a concurrent send leaves preparation='cold' and delivery='failed'."""
     manager = RuntimeManager(command=[sys.executable, '-c', HANGING_PREPARATION_WORKER], startup_timeout=30)
     service = AppService(tmp_path, runtime=manager, workspace=tmp_path)
+    sending = None
     try:
         await service.dispatch('session.create', {})
         session = service._session()
@@ -303,10 +374,64 @@ async def test_prewarm_stopped_during_bundle_preparation_returns_to_cold(tmp_pat
         await service.warmup.schedule(sid)
         await _wait_until(lambda: sid in manager.workers and (session.get('preparation') or {}).get('status') == 'preparing')
 
+        sending = asyncio.create_task(service.dispatch(
+            'conversation.send', {'sessionId': sid, 'text': 'During prewarm'}, command_id='prewarm-send',
+        ))
+        await _wait_until(lambda: bool(session.get('messages')))
+        assert session['messages'][0]['delivery']['status'] == 'sending'
+
         await service.dispatch('conversation.stop', {'sessionId': sid}, command_id='stop-prewarm')
-        await _wait_until(lambda: sid not in service.warmup.pending)
+        with pytest.raises(AppError) as error:
+            await asyncio.wait_for(sending, 5)
+        assert error.value.status == 503
+        assert error.value.receipt['delivery'] == 'failed'
+        assert isinstance(error.value.__cause__, RuntimePreparationStopped)
+
+        await _wait_until(lambda: sid not in service.warmup.pending and session.get('status') == 'stopped')
         assert session['preparation']['status'] == 'cold'
+        assert session['messages'][0]['delivery']['status'] == 'failed'
+        assert sending_input(session) is False
     finally:
+        if sending and not sending.done():
+            sending.cancel()
+            await asyncio.gather(sending, return_exceptions=True)
+        await service.close()
+
+
+async def test_question_answer_stopped_during_preparation_settles_failed_and_rejected(tmp_path):
+    """question.answer stopped during hung preparation settles message='failed' and question='rejected'."""
+    manager = RuntimeManager(command=[sys.executable, '-c', HANGING_PREPARATION_WORKER], startup_timeout=30)
+    service = AppService(tmp_path, runtime=manager, workspace=tmp_path)
+    answering = None
+    try:
+        await service.dispatch('session.create', {})
+        session = service._session()
+        sid = session['id']
+        record = (await service.dispatch('question.create', {
+            'sessionId': sid, 'prompt': 'Proceed?', 'required': True, 'dependency': 'Continue work',
+        }))['result']
+        qid = record['id']
+
+        answering = asyncio.create_task(service.dispatch(
+            'question.answer',
+            {'sessionId': sid, 'id': qid, 'expectedRevision': 1, 'text': 'Yes'},
+            command_id='answer-cmd',
+        ))
+        await _wait_until(lambda: sid in manager.workers and bool(session.get('messages')))
+
+        await service.dispatch('conversation.stop', {'sessionId': sid}, command_id='stop-question')
+        answered = await asyncio.wait_for(answering, 5)
+        assert answered['result']['delivery']['status'] == 'rejected'
+
+        await _wait_until(lambda: session.get('status') == 'stopped')
+        assert session['messages'][0]['delivery']['status'] == 'failed'
+        updated = service.questions.store.get(sid, qid)
+        assert updated['delivery']['status'] == 'rejected'
+        assert not any(ev.get('type') == 'runtime.error' for ev in session.get('runtimeEvents', []))
+    finally:
+        if answering and not answering.done():
+            answering.cancel()
+            await asyncio.gather(answering, return_exceptions=True)
         await service.close()
 
 
@@ -437,8 +562,10 @@ async def test_stop_during_hung_start_with_handoff_fence_still_settles_failed(tm
         ))
         await _wait_until(lambda: sid in manager.workers)
 
-        # Simulate an active handoff fence so _check_execution would raise ValueError.
-        session['executionFence'] = {'id': 'fence-1', 'reason': 'handoff'}
+        # Establish a real pending worktree handoff fence and verify _check_execution rejects it.
+        session['worktreeHandoffs'] = [{'phase': 'pending', 'id': 'h1'}]
+        with pytest.raises(ValueError, match='handoff'):
+            manager._check_execution(sid, session)
         await service.dispatch('conversation.stop', {'sessionId': sid}, command_id='stop-fenced')
 
         with pytest.raises(AppError) as error:
@@ -500,7 +627,8 @@ async def test_stopped_m1_settling_after_m2_starts_does_not_clobber_m2(tmp_path,
 
         assert session['messages'][0]['delivery']['status'] == 'failed'
         assert session['messages'][1]['delivery']['status'] == 'accepted'
-        assert session['status'] != 'error'
+        await _wait_until(lambda: session.get('status') == 'idle')
+        assert session['activity']['phase'] == 'idle'
         assert 'error' not in session and 'failure' not in session
     finally:
         release_m1.set()
