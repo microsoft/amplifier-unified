@@ -1276,13 +1276,13 @@ class Computers:
         self.readiness.pop(identity, None)
         expected_updated_key = configuration_key({**latest, 'command': prepared})
         try:
-            await self.manager.configure(updated_args)
+            await self.manager.configure(updated_args, expected_configuration=initial_key)
             await asyncio.wait_for(
                 self.manager.connect(identity, expected_configuration=expected_updated_key),
                 15,
             )
         except Exception as exc:
-            logger.warning('Local Reach caller migration connect failed for %s: %s', identity, type(exc).__name__)
+            logger.warning('Local Reach caller migration failed for %s: %s', identity, type(exc).__name__)
             # Roll back cleanly only if our migrated configuration (or untouched original) is still active.
             self.readiness.pop(identity, None)
             try:
@@ -1290,7 +1290,7 @@ class Computers:
                 current_key = configuration_key(current_after)
                 if current_after.get('userDisconnected') is not True:
                     if current_key == expected_updated_key:
-                        await self.manager.configure(previous_args)
+                        await self.manager.configure(previous_args, expected_configuration=expected_updated_key)
                         current_key = initial_key
                     if was_connected and current_key == initial_key:
                         await asyncio.wait_for(

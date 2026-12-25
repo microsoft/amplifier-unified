@@ -1980,15 +1980,16 @@ async def test_reconnect_running_local_sanitizes_diagnostics_and_guards_migratio
     row['command'] = str(stale_bin)
     row['args'] = ['--device', 'default', 'mcp']
     row['connectionState'] = 'ready'
+    orig_configure = service.smart_tools.configure
     rollback_configure_calls = []
     rollback_connect_calls = []
 
-    async def configure_races_then_fails(args):
+    async def configure_races_then_fails(args, **kw):
         rollback_configure_calls.append(args)
         if len(rollback_configure_calls) == 1:
             service.smart_tools._server('fixture')['args'] = ['--device', 'concurrent-user-edit', 'mcp']
             raise RuntimeError('configure raced')
-        return await service.smart_tools.configure(args)
+        return await orig_configure(args, **kw)
 
     async def spy_connect_fail_path(identity, **kw):
         rollback_connect_calls.append((identity, kw))
@@ -2000,6 +2001,27 @@ async def test_reconnect_running_local_sanitizes_diagnostics_and_guards_migratio
     assert len(rollback_configure_calls) == 1
     assert rollback_connect_calls == []
     assert service.smart_tools._server('fixture')['args'] == ['--device', 'concurrent-user-edit', 'mcp']
+
+    # 2c) Concurrent edit during real configure() async await before its locks -> expected_configuration
+    #     rejects the write under the lock so the user's edit survives and is never overwritten or reconnected.
+    row = service.smart_tools._server('fixture')
+    row['command'] = str(stale_bin)
+    row['args'] = ['--device', 'default', 'mcp']
+    row['connectionState'] = 'ready'
+    rollback_connect_calls.clear()
+    orig_oauth_forget = service.smart_tools.oauth.forget
+
+    async def oauth_forget_with_concurrent_edit(identity):
+        await orig_oauth_forget(identity)
+        service.smart_tools._server(identity)['args'] = ['--device', 'mid-configure-edit', 'mcp']
+
+    monkeypatch.setattr(service.smart_tools, 'configure', orig_configure)
+    monkeypatch.setattr(service.smart_tools.oauth, 'forget', oauth_forget_with_concurrent_edit)
+    await service.computers.reconnect_running_local()
+    assert rollback_connect_calls == []
+    assert service.smart_tools._server('fixture')['args'] == ['--device', 'mid-configure-edit', 'mcp']
+    assert service.smart_tools._server('fixture')['command'] == str(stale_bin)
+    monkeypatch.setattr(service.smart_tools.oauth, 'forget', orig_oauth_forget)
 
     # 3) Browser-only row removed during async inspect -> installation ensure must NOT be called.
     monkeypatch.setattr(service.computers, '_is_headless_linux', lambda: False)
