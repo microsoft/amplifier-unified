@@ -111,17 +111,26 @@ class SessionWarmup:
             finally:
                 preparing = False
         except asyncio.CancelledError:
+            if not asyncio.current_task().cancelling():
+                async with self.service.lock:
+                    try:
+                        current = self.service._session(identity, hydrate=False)
+                    except Exception:
+                        return
+                    current['preparation'] = {'status': 'cold'}
+                    self.service._publish_progress(session_ids={identity}, record_only=True)
+                return
             raise
         except Exception as exc:
             # A later explicit interaction reports its actual startup error.
             # Merely visiting a saved chat must leave its history readable.
             from .session_health import exception_details
             from .worker_diagnostics import diagnostic_reference
-            from .runtime import RuntimeHostClosingError
+            from .runtime import RuntimeHostClosingError, RuntimePreparationStopped
             detail = exception_details(exc)
             async with self.service.lock:
                 current = self.service._session(identity, hydrate=False)
-                current['preparation'] = {'status': 'cold'} if isinstance(exc, RuntimeHostClosingError) else {'status': 'unavailable',
+                current['preparation'] = {'status': 'cold'} if isinstance(exc, (RuntimeHostClosingError, RuntimePreparationStopped)) else {'status': 'unavailable',
                     'detail': detail['summary'] + ' ' + detail['guidance'],
                     **diagnostic_reference(exc)}
                 self.service._publish_progress(session_ids={identity}, record_only=True)

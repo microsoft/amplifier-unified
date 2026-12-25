@@ -97,19 +97,33 @@ async def test_guard_refusal_records_admission_without_write_or_ack(clock):
         'input.runtime.admit': {'count': 1, 'totalMs': 2000, 'maxMs': 2000}}
 
 
-@pytest.mark.parametrize('cancelled', [False, True])
-async def test_failed_preparation_preserves_exception_and_does_not_admit(clock, cancelled):
+@pytest.mark.parametrize('outcome', ['error', 'inner_cancelled', 'task_cancelled'])
+async def test_failed_preparation_preserves_exception_and_does_not_admit(clock, outcome):
     diagnostics = PerformanceDiagnostics()
     manager = RuntimeManager(performance_diagnostics=diagnostics)
     manager._request = AsyncMock()
+    entered = asyncio.Event()
 
     async def start(*args, **kwargs):
         clock[0] += 4
-        raise asyncio.CancelledError() if cancelled else ValueError('private preparation error')
+        if outcome == 'task_cancelled':
+            entered.set()
+            await asyncio.Future()
+        raise asyncio.CancelledError() if outcome == 'inner_cancelled' else ValueError('private preparation error')
 
     manager.start = start
-    with pytest.raises(asyncio.CancelledError if cancelled else RuntimeStartupError):
-        await manager.send({'id': 'chat'}, 'body', 'one', AsyncMock())
+    if outcome == 'task_cancelled':
+        task = asyncio.create_task(manager.send({'id': 'chat'}, 'body', 'one', AsyncMock()))
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    elif outcome == 'inner_cancelled':
+        with pytest.raises(RuntimeStartupError, match='cancelled before input admission'):
+            await manager.send({'id': 'chat'}, 'body', 'one', AsyncMock())
+    else:
+        with pytest.raises(RuntimeStartupError):
+            await manager.send({'id': 'chat'}, 'body', 'one', AsyncMock())
     manager._request.assert_not_called()
     assert phases(diagnostics) == {
         'input.runtime.prepare': {'count': 1, 'totalMs': 4000, 'maxMs': 4000}}

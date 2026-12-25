@@ -141,6 +141,22 @@ class RuntimeStartupError(RuntimeError):
     """This attempt failed preparation before the worker submitted its input."""
 
 
+class RuntimePreparationStopped(RuntimeStartupError):
+    """Explicit user Stop interrupted preparation before native input admission.
+
+    Distinct from ``RuntimePreparationCancelled(asyncio.CancelledError)``, which
+    represents an external cancellation of the caller task itself.
+    """
+
+
+def _preparation_stop_error(preparation, default_message):
+    if preparation.get('shutdown'):
+        return RuntimeHostClosingError()
+    if preparation.get('stop_reason') == 'stopped':
+        return RuntimePreparationStopped('Preparation was stopped before your message was sent.')
+    return RuntimeStartupError(default_message)
+
+
 _PREVIOUS_SETTINGS_IN_USE = "This chat's worker is still using its previous settings. Retry your message when the worker is free."
 
 
@@ -954,7 +970,7 @@ class RuntimeManager:
                     from .consumer_runtime import PrebuiltRuntimeUnavailable
                     raise RuntimeStartupError(str(PrebuiltRuntimeUnavailable()))
                 if preparation["stopped"]:
-                    raise RuntimeStartupError("Runtime preparation was stopped before worker spawn.")
+                    raise _preparation_stop_error(preparation, "Runtime preparation was stopped before worker spawn.")
                 source_reservation = acquire(home, source_generation, os.getpid())
                 if execution_runtime is None and not self.command:
                     execution_runtime = (packaged_binding(home, packaged_runtime) if packaged_runtime is not None
@@ -993,9 +1009,12 @@ class RuntimeManager:
                     try:
                         await preparation["task"]
                     except asyncio.CancelledError:
-                        if not preparation["stopped"]:
+                        if asyncio.current_task().cancelling() or not preparation["stopped"]:
                             raise
-                        raise RuntimeStartupError("Runtime preparation was stopped before worker identity verification.") from None
+                        raise _preparation_stop_error(
+                            preparation,
+                            "Runtime preparation was stopped before worker identity verification.",
+                        ) from None
                     finally:
                         preparation["task"] = None
                 else:
@@ -1003,7 +1022,7 @@ class RuntimeManager:
                         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, limit=MAX_MESSAGE_BYTES,
                         start_new_session=True, env=environment)
                 if preparation["stopped"]:
-                    raise RuntimeStartupError("Runtime preparation was stopped before input admission.")
+                    raise _preparation_stop_error(preparation, "Runtime preparation was stopped before input admission.")
                 lease = acquire(home, source_generation, proc.pid)
                 if windows_owner is None:
                     for candidate in (reservation, source_reservation):
@@ -1017,7 +1036,7 @@ class RuntimeManager:
             if preparation.get('shutdown'):
                 raise RuntimeHostClosingError()
             if preparation['stopped']:
-                raise RuntimeStartupError('Runtime preparation was stopped before input admission.')
+                raise _preparation_stop_error(preparation, 'Runtime preparation was stopped before input admission.')
         except BaseException as exc:
             try:
                 if proc is not None and proc.returncode is None:
@@ -1058,6 +1077,8 @@ class RuntimeManager:
                 raise
             if isinstance(exc, UpdateDeferred):
                 raise  # The saved input belongs to the updater. No worker failed.
+            if isinstance(exc, RuntimePreparationStopped):
+                raise
             # Qualification and spawn failures happen before a worker/readers
             # exist. Settle every caller (input, controls and background warmup)
             # here, not just send(), and retain the sanitized probe facts.
@@ -1151,7 +1172,7 @@ class RuntimeManager:
             config['messages'] = session.get('messages', [])
         try:
             if preparation["stopped"]:
-                raise RuntimeStartupError("Runtime preparation was stopped before input admission.")
+                raise _preparation_stop_error(preparation, "Runtime preparation was stopped before input admission.")
             try:
                 if guard is not None: guard()
                 self._check_mcp_attachment(sid, row)
@@ -1190,8 +1211,10 @@ class RuntimeManager:
                 await self._emit_progress(sid, row)
 
     async def _preparation_progress(self, sid, preparation, emit):
-        while True:
+        while not preparation["stopped"]:
             await asyncio.sleep(self.progress_interval)
+            if preparation["stopped"]:
+                return
             await emit("runtime.status", {"sessionId": sid, "status": "starting",
                 "phase": "runtime-qualification", "preparationProgress": True,
                 "detail": preparation.get("detail", "Qualifying the inherited runtime; no task input has been sent."),
@@ -1898,7 +1921,7 @@ class RuntimeManager:
         # lock. Only successful delivery suppresses the stop-path retry.
         row["executionEnded"] = True
 
-    async def _request(self, sid, op, *, guard=None, **args):
+    async def _request(self, sid, op, *, guard=None, pre_admission_session=None, **args):
         row = self.workers.get(sid)
         if op == 'approval' and row and not row['ready'].done():
             # A module can ask for approval during initialization. start() owns
@@ -1908,29 +1931,65 @@ class RuntimeManager:
         # The admission portion holds the same lock as retirement. Waiting for
         # replies does not: a tool control may itself await an approval/bridge.
         with measure(self, 'input.runtime.admit', session_id=sid) if op in {'send', 'retry'} else nullcontext():
-            async with self._admission(sid):
-                if guard is not None: guard()
-                if sid not in self.workers and sid in self._retired and op in {"send", "retry", "control", "resume"} and not (op == "control" and (args.get("operation", "").startswith(("operations.", "kernels.")))):
-                    session, emit = self._retired[sid]
-                    # Retirement can occur after preservation-aware preparation but
-                    # before this control. Keep its original host guard and startup
-                    # preservation; the native attempt still checks the old PID.
-                    placement = op == 'control' and args.get('operation') == 'configuration.patchPlacement.bind'
-                    await self._start_locked(session, emit, **({'guard': guard} if guard is not None else {}),
-                        **({'preserve_configuration': True} if placement else {}))
-                # No suspension between this authority check and _admit's transport
-                # write. The callback is host-only and is never serialized.
-                if guard is not None: guard()
-                pending = await self._admit(sid, op, args)
+            admitting = False
+            try:
+                async with self._admission(sid):
+                    if guard is not None: guard()
+                    if sid not in self.workers and sid in self._retired and op in {"send", "retry", "control", "resume"} and not (op == "control" and (args.get("operation", "").startswith(("operations.", "kernels.")))):
+                        session, emit = self._retired[sid]
+                        # Retirement can occur after preservation-aware preparation but
+                        # before this control. Keep its original host guard and startup
+                        # preservation; the native attempt still checks the old PID.
+                        placement = op == 'control' and args.get('operation') == 'configuration.patchPlacement.bind'
+                        await self._start_locked(session, emit, **({'guard': guard} if guard is not None else {}),
+                            **({'preserve_configuration': True} if placement else {}))
+                    # No suspension between this authority check and _admit's transport
+                    # write. The callback is host-only and is never serialized.
+                    if guard is not None: guard()
+                    admitting = True
+                    pending = await self._admit(sid, op, args)
+            except asyncio.CancelledError:
+                if (not admitting and pre_admission_session is not None
+                        and not self._closed and not asyncio.current_task().cancelling()):
+                    raise self._stopped_before_admission(pre_admission_session) from None
+                raise
         with measure(self, 'input.runtime.ack', session_id=sid) if op in {'send', 'retry'} else nullcontext():
             return await self._reply(*pending, op=op, args=args)
 
+    def _stopped_before_admission(self, session):
+        """Classify a pre-admission cancellation without raising on fenced placement."""
+        sid = session['id']
+        if self._execution_state is not None:
+            try:
+                current = self._execution_state(sid)
+            except Exception:
+                current = None
+            if (isinstance(current, dict)
+                    and current.get('interruptionRevision', 0) != session.get('interruptionRevision', 0)):
+                return RuntimePreparationStopped('Preparation was stopped before your message was sent.')
+        row = self.workers.get(sid)
+        preparation = self._preparations.get(sid)
+        if ((row and row.get('stop_reason') == 'stopped')
+                or (preparation and preparation.get('stop_reason') == 'stopped')):
+            return RuntimePreparationStopped('Preparation was stopped before your message was sent.')
+        return RuntimeStartupError('Runtime preparation was cancelled before input admission.')
+
+    def _check_input_interruption(self, session):
+        current = self._check_execution(session['id'], session)
+        if current is not None and current.get('interruptionRevision', 0) != session.get('interruptionRevision', 0):
+            raise RuntimePreparationStopped('This input was stopped before admission. Nothing was sent.')
+
     async def _start_and_request_input(self, session, emit, op, *, start_guard, extra_guard=None, fork_choice=None, **arguments):
         sid = session['id']
-        prepared_guard = await self._start_for_input(
-            session, emit, admission_check=start_guard,
-            **({'fork_choice': fork_choice} if fork_choice else {}),
-        )
+        try:
+            prepared_guard = await self._start_for_input(
+                session, emit, admission_check=start_guard,
+                **({'fork_choice': fork_choice} if fork_choice else {}),
+            )
+        except asyncio.CancelledError:
+            if not self._closed and not asyncio.current_task().cancelling():
+                raise self._stopped_before_admission(session) from None
+            raise
         if fork_choice and fork_choice.get('connection'):
             arguments['applied_fork_choice'] = fork_choice
         def request_guard():
@@ -1939,7 +1998,7 @@ class RuntimeManager:
                 prepared_guard()
             if extra_guard:
                 extra_guard()
-        return await self._request(sid, op, guard=request_guard, **arguments)
+        return await self._request(sid, op, guard=request_guard, pre_admission_session=session, **arguments)
 
     async def _request_unlocked(self, sid, op, **args):
         return await self._reply(*await self._admit(sid, op, args), op=op, args=args)
@@ -2063,9 +2122,7 @@ class RuntimeManager:
     async def send(self, session, text, input_id, emit, *, admission_check=None):
         update_gate = getattr(self, 'update_input_gate', lambda *args, **kwargs: None)
         def current_input():
-            current = self._check_execution(session['id'], session)
-            if current is not None and current.get('interruptionRevision', 0) != session.get('interruptionRevision', 0):
-                raise RuntimeStartupError('This input was stopped before admission. Nothing was sent.')
+            self._check_input_interruption(session)
             if admission_check:
                 admission_check()
             update_gate(session['id'], input_id)
@@ -2109,14 +2166,21 @@ class RuntimeManager:
                 # apply the latest settings. Recovery allowances still need that
                 # preparation path even when a worker exists.
                 pending = None
-                async with self._admission(session['id'], pre_input_start=True):
-                    current_input()
-                    message_guard()
-                    row = self.workers.get(session['id'])
-                    if (row and row['process'].returncode is None and not row.get('closing')
-                            and row['ready'].done() and not row['ready'].cancelled() and not row['ready'].exception()):
-                        pending = await self._admit(session['id'], 'send',
-                            {**arguments, 'configuration_if_idle': True})
+                entered = False
+                try:
+                    async with self._admission(session['id'], pre_input_start=True):
+                        entered = True
+                        current_input()
+                        message_guard()
+                        row = self.workers.get(session['id'])
+                        if (row and row['process'].returncode is None and not row.get('closing')
+                                and row['ready'].done() and not row['ready'].cancelled() and not row['ready'].exception()):
+                            pending = await self._admit(session['id'], 'send',
+                                {**arguments, 'configuration_if_idle': True})
+                except asyncio.CancelledError:
+                    if not entered and not self._closed and not asyncio.current_task().cancelling():
+                        raise self._stopped_before_admission(session) from None
+                    raise
                 if pending is not None:
                     result = await self._reply(*pending, op='send', args=arguments)
                     if not (isinstance(result, dict) and result.get('accepted') is False
@@ -2268,13 +2332,13 @@ class RuntimeManager:
                 try:
                     session, guard = await preparation['task']
                     if preparation['stopped']:
-                        raise RuntimeStartupError('This preparation was stopped. No input was sent.')
+                        raise _preparation_stop_error(preparation, 'This preparation was stopped. No input was sent.')
                 except asyncio.CancelledError:
-                    if not preparation['stopped']:
+                    if asyncio.current_task().cancelling() or not preparation['stopped']:
                         raise
-                    if preparation.get('shutdown'):
-                        raise RuntimeHostClosingError() from None
-                    raise RuntimeStartupError('This preparation was stopped. No input was sent.') from None
+                    raise _preparation_stop_error(
+                        preparation, 'This preparation was stopped. No input was sent.'
+                    ) from None
                 except Exception as exc:
                     from .worker_diagnostics import _startup_exception_facts
                     # Capture the original preparation error, not its public
@@ -2363,6 +2427,7 @@ class RuntimeManager:
 
     async def retry(self, session, text, input_id, emit, *, admission_check=None):
         def retry_admission():
+            self._check_input_interruption(session)
             if admission_check:
                 admission_check()
             if update_gate := getattr(self, 'update_input_gate', None):
