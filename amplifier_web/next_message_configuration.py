@@ -208,7 +208,7 @@ def _startup_inputs(session):
 
 
 def guard_for(service, captured, *, frozen=False):
-    from .runtime import RuntimeStartupError
+    from .runtime import RuntimePreparationStopped, RuntimeStartupError
     sid = captured['id']
     revision = captured.get('nextMessageRevision', 0)
     interruption = captured.get('interruptionRevision', 0)
@@ -218,7 +218,7 @@ def guard_for(service, captured, *, frozen=False):
     def check():
         current = service._session(sid, hydrate=False)
         if current.get('interruptionRevision', 0) != interruption or current.get('status') in {'stopping', 'stopped'}:
-            raise RuntimeStartupError('This preparation was stopped. No input was sent.')
+            raise RuntimePreparationStopped('Preparation was stopped before your message was sent.')
         if target(current) != placement or (not frozen and current.get('nextMessageRevision', 0) != revision):
             raise RuntimeStartupError('Next message settings or execution placement changed. No input was sent.')
         if service.state.get('configurationRevision', 0) != configuration_revision:
@@ -251,7 +251,7 @@ async def prepare(service, captured, *, frozen=False):
     after all waits and immediately before native input admission.
     """
     from .draft_defaults import resolve_defaults
-    from .runtime import RuntimeStartupError
+    from .runtime import RuntimePreparationStopped, RuntimeStartupError
     session = copy.deepcopy(captured)
     # Runtime input already captured its choice before awaiting preparation.
     # Later edits are for a later message; Stop, placement, account/configuration
@@ -325,6 +325,8 @@ async def prepare(service, captured, *, frozen=False):
                 await service.runtime.stop(session['id'], reason='configuration')
                 check()
         return session, check
+    except RuntimePreparationStopped:
+        raise
     except Exception as exc:
         async with service.lock:
             current = service._session(session['id'], hydrate=False)

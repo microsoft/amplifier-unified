@@ -5251,11 +5251,14 @@ class AppService:
         try:
             await fn(*args, **(kwargs or {}))
         except Exception as exc:
-            from .runtime import RuntimeOperationPending, RuntimeHostClosingError
+            from .runtime import RuntimeOperationPending, RuntimeHostClosingError, RuntimePreparationStopped
             if isinstance(exc, RuntimeOperationPending) and exc.operation == 'send' and fn == self._send:
                 # _send already published this input's uncertain delivery. A
                 # missing acknowledgement does not terminate its live turn.
                 return
+            if isinstance(exc, RuntimePreparationStopped) or (
+                    isinstance(exc, AppError) and isinstance(exc.__cause__, RuntimePreparationStopped)):
+                return  # Deliberate user Stop is not an application failure.
             if (kwargs or {}).get('defer_publish'):
                 # A failure outside the manager's effect/result handler must not
                 # leave an accepted interactive call polling a queued receipt.
@@ -5606,7 +5609,7 @@ class AppService:
             from .conversation_steering import send
             return await send(self, session, text, input_id, preserve_draft)
         previous_error_at = session.get('errorAt')
-        from .runtime import RuntimeManager, RuntimeOperationPending, RuntimeStartupError, SessionInUseError, RuntimeHostClosingError
+        from .runtime import RuntimeManager, RuntimeOperationPending, RuntimePreparationStopped, RuntimeStartupError, SessionInUseError, RuntimeHostClosingError
         from .message_delivery import execution_boundary
         # Dispatch passes a snapshot; retain the existing resident delivery
         # object as this attempt's token. A retry replaces it, even when its
@@ -5783,15 +5786,16 @@ class AppService:
                         saved.update(handoffOrigin=original['handoffOrigin'], actor=original['inputActor'])
                     self.db.execute('UPDATE commands SET receipt=? WHERE id=?', (json.dumps(saved), input_id))
                 self._publish_changes(sessions={session['id']}, globals={'view'})
-            from .worker_diagnostics import diagnostic_reference
-            from .session_health import startup_failure_details
-            await self.on_runtime_event('runtime.error', {
-                'sessionId': session['id'], 'error': message, 'errorType': 'RuntimeStartupError',
-                'phase': 'worker_startup', 'inputId': input_id,
-                **startup_failure_details(vars(exc)),
-                **({'moduleFailures': exc.failures} if getattr(exc, 'failures', None) else {}),
-                **diagnostic_reference(exc),
-            })
+            if not isinstance(exc, RuntimePreparationStopped):
+                from .worker_diagnostics import diagnostic_reference
+                from .session_health import startup_failure_details
+                await self.on_runtime_event('runtime.error', {
+                    'sessionId': session['id'], 'error': message, 'errorType': 'RuntimeStartupError',
+                    'phase': 'worker_startup', 'inputId': input_id,
+                    **startup_failure_details(vars(exc)),
+                    **({'moduleFailures': exc.failures} if getattr(exc, 'failures', None) else {}),
+                    **diagnostic_reference(exc),
+                })
             raise AppError(message, 503, code='worker_startup_failed', receipt=receipt) from exc
         except SessionInUseError as exc:
             if retry:
