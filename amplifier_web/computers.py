@@ -25,6 +25,14 @@ from .errors import AppError
 logger = logging.getLogger(__name__)
 
 _LOCAL_INSPECT_TIMEOUT = 15 if os.name == 'nt' else 5
+_KNOWN_REACH_STATUSES = frozenset({
+    'ready', 'not_installed', 'not_running', 'needs_setup',
+    'needs_update', 'unavailable', 'startup_unconfirmed', 'revoked',
+})
+
+
+def _safe_reach_status(value) -> str:
+    return value if isinstance(value, str) and value in _KNOWN_REACH_STATUSES else 'unknown'
 
 CALL = 'amplifier_reach_call'
 INTERRUPT = 'amplifier_reach_interrupt'
@@ -1195,8 +1203,10 @@ class Computers:
 
     async def _refresh_stale_local_caller(self, row):
         """Safely migrate a standard managed local Reach row to the current prepared caller with preflight and rollback."""
+        from .smart_tools import configuration_key
         identity = row['id']
         if (os.environ.get('AMPLIFIER_REACH_EXECUTABLE')
+                or row.get('userDisconnected') is True
                 or row.get('reachLocal') is not True
                 or row.get('integration') != 'amplifier-reach'
                 or row.get('transport', 'stdio') != 'stdio'
@@ -1218,26 +1228,32 @@ class Computers:
                 return False
         except OSError:
             return False
+        initial_key = configuration_key(row)
         # Preflight the replacement caller BEFORE disrupting a working connection.
         if await self._preflight_caller(prepared) is None:
             logger.warning('Local Reach caller migration preflight failed for %s', identity)
             return False
         # Revalidate after async preflight so concurrent edits or newly started work are never disrupted.
+        def _still_matches(candidate):
+            return (
+                bool(candidate)
+                and candidate.get('userDisconnected') is not True
+                and candidate.get('reachLocal') is True
+                and candidate.get('integration') == 'amplifier-reach'
+                and candidate.get('transport', 'stdio') == 'stdio'
+                and not (candidate.get('cwd') or candidate.get('env') or candidate.get('headers') or candidate.get('url'))
+                and not (candidate.get('installationId') or candidate.get('ephemeral') or candidate.get('autoConnect'))
+                and str(candidate.get('command') or '').strip() == current
+                and list(candidate.get('args') or []) == argv
+                and configuration_key(candidate) == initial_key
+            )
         try:
             latest = self.manager._server(identity)
         except ValueError:
             return False
-        if not latest:
+        if not _still_matches(latest):
             return False
         if any(record['deviceId'] == identity for running in self.running.values() for record in running.values()):
-            return False
-        if (latest.get('reachLocal') is not True
-                or latest.get('integration') != 'amplifier-reach'
-                or latest.get('transport', 'stdio') != 'stdio'
-                or latest.get('cwd') or latest.get('env') or latest.get('headers') or latest.get('url')
-                or latest.get('installationId') or latest.get('ephemeral') or latest.get('autoConnect')
-                or str(latest.get('command') or '').strip() != current
-                or list(latest.get('args') or []) != argv):
             return False
         previous_args = self._configure_args_from_row(latest)
         updated_args = self._configure_args_from_row(latest, command=prepared)
@@ -1249,20 +1265,38 @@ class Computers:
             except Exception as exc:
                 logger.warning('Local Reach caller migration disconnect failed for %s: %s', identity, type(exc).__name__)
                 return False
+            try:
+                post_disconnect = self.manager._server(identity)
+            except ValueError:
+                return False
+            if not _still_matches(post_disconnect):
+                return False
+            if any(record['deviceId'] == identity for running in self.running.values() for record in running.values()):
+                return False
         self.readiness.pop(identity, None)
+        updated_key = None
         try:
             await self.manager.configure(updated_args)
-            await asyncio.wait_for(self.manager.connect(identity), 15)
+            updated_key = configuration_key(self.manager._server(identity))
+            await asyncio.wait_for(
+                self.manager.connect(identity, expected_configuration=updated_key),
+                15,
+            )
         except Exception as exc:
             logger.warning('Local Reach caller migration connect failed for %s: %s', identity, type(exc).__name__)
-            # Roll back cleanly to the prior caller configuration and connection state.
+            # Roll back cleanly only if our migrated configuration is still the active one.
             self.readiness.pop(identity, None)
             try:
-                await self.manager.configure(previous_args)
-                if was_connected:
-                    await asyncio.wait_for(self.manager.connect(identity), 15)
-                    if previous_readiness is not None:
-                        self.readiness[identity] = previous_readiness
+                current_after = self.manager._server(identity)
+                if updated_key is None or configuration_key(current_after) == updated_key:
+                    await self.manager.configure(previous_args)
+                    if was_connected:
+                        await asyncio.wait_for(
+                            self.manager.connect(identity, expected_configuration=initial_key),
+                            15,
+                        )
+                        if previous_readiness is not None:
+                            self.readiness[identity] = previous_readiness
             except Exception as rollback_exc:
                 logger.warning('Local Reach caller migration rollback failed for %s: %s', identity, type(rollback_exc).__name__)
             return False
@@ -1321,11 +1355,8 @@ class Computers:
             except Exception as exc:
                 logger.warning('Local Reach packaged caller extraction failed: %s', type(exc).__name__)
                 extracted = None
-            if extracted is None:
-                if self.executable():
-                    logger.debug('Local Reach packaged caller not used; using existing executable')
-                else:
-                    logger.warning('Local Reach packaged caller unavailable and no Reach executable found')
+            if extracted is None and self.executable():
+                logger.debug('Local Reach packaged caller not used; using existing executable')
         try:
             local = await asyncio.wait_for(self.cli('installation', 'inspect'), _LOCAL_INSPECT_TIMEOUT)
         except Exception as exc:
@@ -1334,7 +1365,19 @@ class Computers:
         started_for_browser_only = False
         if not isinstance(local, dict) or local.get('ready') is not True:
             cred = self._browser_only_credential_path()
-            if (managed_browser_only_disconnected
+            live_browser_only_disconnected = []
+            for row in managed_browser_only_disconnected:
+                identity = row['id']
+                try:
+                    latest = self.manager._server(identity)
+                except ValueError:
+                    continue
+                if (latest and latest.get('userDisconnected') is not True
+                        and latest.get('connectionState') == 'disconnected'
+                        and self._is_managed_browser_only_row(latest)
+                        and configuration_key(latest) == initial_keys.get(identity)):
+                    live_browser_only_disconnected.append(latest)
+            if (live_browser_only_disconnected
                     and cred is not None and cred.is_file()
                     and not self._is_headless_linux()
                     and not os.environ.get('AMPLIFIER_REACH_EXECUTABLE')
@@ -1346,7 +1389,7 @@ class Computers:
                     return
                 if not isinstance(ensured, dict) or ensured.get('ready') is not True:
                     logger.info('Local Reach browser-only helper not ready after ensure (status=%s)',
-                                ensured.get('status') if isinstance(ensured, dict) else 'unknown')
+                                _safe_reach_status(ensured.get('status')) if isinstance(ensured, dict) else 'unknown')
                     return
                 local = ensured
                 started_for_browser_only = True
@@ -1355,7 +1398,7 @@ class Computers:
                     logger.warning('Local Reach startup reconnect skipped: no Reach caller executable available')
                 elif isinstance(local, dict):
                     logger.info('Local Reach helper not ready at startup (status=%s); skipping reconnect',
-                                local.get('status') or 'unknown')
+                                _safe_reach_status(local.get('status')))
                 return
         migrated_ids = set()
         refresh_targets = managed_browser_only_disconnected if started_for_browser_only else eligible_local_rows

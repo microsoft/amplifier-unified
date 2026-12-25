@@ -1862,13 +1862,13 @@ async def test_reconnect_running_local_packaged_extraction_failure_and_guards(
     monkeypatch.setattr(reach_delivery, 'prepared_caller', lambda: None)
     monkeypatch.setattr(reach_delivery, 'ensure_packaged_caller', failing_ensure_packaged_caller)
 
-    # 1) Packaged extraction returns None with no executable -> stays disconnected, logs warning, no adoption.
+    # 1) Packaged extraction returns None with no executable -> stays disconnected, logs single warning, no adoption.
     with caplog.at_level(logging.WARNING, logger='amplifier_web.computers'):
         await service.computers.reconnect_running_local()
     assert len(ensure_calls) == 1
     assert service.smart_tools._server('fixture')['connectionState'] == 'disconnected'
     assert service.computers.project('chat-a')['devices'][0]['state'] == 'offline'
-    assert any('no Reach' in rec.message for rec in caplog.records)
+    assert sum(1 for rec in caplog.records if 'no Reach caller executable available' in rec.message) == 1
 
     # 2) Explicit AMPLIFIER_REACH_EXECUTABLE override (even invalid) -> never calls ensure_packaged_caller.
     ensure_calls.clear()
@@ -1877,16 +1877,128 @@ async def test_reconnect_running_local_packaged_extraction_failure_and_guards(
     assert ensure_calls == []
     assert service.smart_tools._server('fixture')['connectionState'] == 'disconnected'
 
-    # 3) Zero local rows on packaged runtime -> never calls ensure_packaged_caller and never adopts full-computer.
+    # 3) Zero local rows on packaged runtime with an available executable -> consults has_packaged_caller,
+    #    never calls ensure_packaged_caller or cli, and never adopts full-computer.
     monkeypatch.delenv('AMPLIFIER_REACH_EXECUTABLE', raising=False)
     await service.smart_tools.execute('smartTools.remove', {'id': 'fixture'})
     marker = service.computers._local_adoption_marker()
     if marker is not None and marker.exists():
         marker.unlink()
-    monkeypatch.setattr(reach_delivery, 'has_packaged_caller', AsyncMock(return_value=True))
+    avail_bin = tmp_path / 'amplifier-reach'
+    avail_bin.write_text('#!/bin/sh\n', encoding='utf-8')
+    avail_bin.chmod(0o755)
+    has_packaged = AsyncMock(return_value=True)
+    cli_spy = AsyncMock(return_value={'ready': True})
+    monkeypatch.setattr(reach_delivery, 'prepared_caller', lambda: str(avail_bin))
+    monkeypatch.setattr(reach_delivery, 'has_packaged_caller', has_packaged)
+    monkeypatch.setattr(service.computers, 'cli', cli_spy)
     await service.computers.reconnect_running_local()
+    assert has_packaged.await_count == 1
     assert ensure_calls == []
+    assert cli_spy.await_count == 0
     assert service.computers.rows() == []
+
+
+async def test_reconnect_running_local_sanitizes_diagnostics_and_guards_migration_races(
+    service, tmp_path, monkeypatch, caplog
+):
+    import logging
+    from unittest.mock import AsyncMock
+    from amplifier_web import reach_bootstrap, reach_delivery
+
+    await service.smart_tools.disconnect('fixture')
+    row = service.smart_tools._server('fixture')
+    row['reachLocal'] = True
+    row['reachDevice'] = 'default'
+    service.computers.readiness.clear()
+
+    monkeypatch.delenv('AMPLIFIER_REACH_EXECUTABLE', raising=False)
+    monkeypatch.setattr(reach_delivery, 'ensure_packaged_caller', AsyncMock(return_value=None))
+
+    # 1) Untrusted CLI status value and secret-bearing exception messages never enter logs;
+    #    ordinary not_running logs at INFO.
+    caplog.clear()
+    monkeypatch.setattr(
+        service.computers,
+        'cli',
+        AsyncMock(return_value={'ready': False, 'status': 'evil-status\nSECRET_TOKEN_123'}),
+    )
+    with caplog.at_level(logging.INFO, logger='amplifier_web.computers'):
+        await service.computers.reconnect_running_local()
+    assert any(rec.levelno == logging.INFO and 'status=unknown' in rec.message for rec in caplog.records)
+    assert all('SECRET_TOKEN_123' not in rec.message and 'evil-status' not in rec.message for rec in caplog.records)
+
+    caplog.clear()
+    monkeypatch.setattr(service.computers, 'cli', AsyncMock(return_value={'ready': False, 'status': 'not_running'}))
+    with caplog.at_level(logging.INFO, logger='amplifier_web.computers'):
+        await service.computers.reconnect_running_local()
+    assert any(rec.levelno == logging.INFO and 'status=not_running' in rec.message for rec in caplog.records)
+
+    caplog.clear()
+    monkeypatch.setattr(service.computers, 'cli', AsyncMock(side_effect=RuntimeError('SECRET_PATH=/home/secret')))
+    with caplog.at_level(logging.WARNING, logger='amplifier_web.computers'):
+        await service.computers.reconnect_running_local()
+    assert any('RuntimeError' in rec.message for rec in caplog.records)
+    assert all('SECRET_PATH' not in rec.message for rec in caplog.records)
+
+    # 2) Concurrent edit between disconnect and configure during migration aborts without overwriting user edit.
+    cache_root = tmp_path / 'Amplifier Reach' / 'callers'
+    stale_bin = cache_root / '0.6.8' / 'amplifier-reach' / 'amplifier-reach'
+    new_bin = cache_root / '0.6.12' / 'amplifier-reach' / 'amplifier-reach'
+    fixture_script = Path(__file__).parent / 'fixtures' / 'reach_mcp_server.py'
+    device_dir = tmp_path / 'device'
+    for binary in (stale_bin, new_bin):
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fixture_script}" "{device_dir}"\n', encoding='utf-8')
+        binary.chmod(0o755)
+
+    row = service.smart_tools._server('fixture')
+    row['command'] = str(stale_bin)
+    row['args'] = ['--device', 'default', 'mcp']
+    row['connectionState'] = 'ready'
+    orig_disconnect = service.smart_tools.disconnect
+    configure_spy = AsyncMock(wraps=service.smart_tools.configure)
+
+    async def disconnect_then_user_edits(identity):
+        await orig_disconnect(identity)
+        service.smart_tools._server(identity)['args'] = ['--device', 'user-edited', 'mcp']
+
+    monkeypatch.setattr(reach_bootstrap, 'cache_directory', lambda: cache_root)
+    monkeypatch.setattr(reach_delivery, 'prepared_caller', lambda: str(new_bin))
+    monkeypatch.setattr(service.computers, 'cli', AsyncMock(return_value={'ready': True, 'status': 'ready'}))
+    monkeypatch.setattr(service.computers, '_preflight_caller', AsyncMock(return_value={'ready': True}))
+    monkeypatch.setattr(service.smart_tools, 'disconnect', disconnect_then_user_edits)
+    monkeypatch.setattr(service.smart_tools, 'configure', configure_spy)
+
+    await service.computers.reconnect_running_local()
+    assert configure_spy.await_count == 0
+    assert service.smart_tools._server('fixture')['args'] == ['--device', 'user-edited', 'mcp']
+    assert service.smart_tools._server('fixture')['command'] == str(stale_bin)
+
+    # 3) Browser-only row removed during async inspect -> installation ensure must NOT be called.
+    cred_path = service.computers._browser_only_credential_path()
+    assert cred_path is not None
+    cred_path.parent.mkdir(parents=True, exist_ok=True)
+    cred_path.write_text('{}', encoding='utf-8')
+    row = service.smart_tools._server('fixture')
+    row['reachLocal'] = True
+    row['reachDevice'] = ''
+    row['managedBrowserOnly'] = True
+    row['args'] = ['--connection-file', str(cred_path), 'mcp']
+    row['connectionState'] = 'disconnected'
+
+    cli_calls = []
+
+    async def inspect_removes_row(*args):
+        cli_calls.append(args)
+        if args == ('installation', 'inspect'):
+            await service.smart_tools.execute('smartTools.remove', {'id': 'fixture'})
+            return {'ready': False, 'status': 'not_running'}
+        return {'ready': True, 'status': 'ready'}
+
+    monkeypatch.setattr(service.computers, 'cli', inspect_removes_row)
+    await service.computers.reconnect_running_local()
+    assert cli_calls == [('installation', 'inspect')]
 
 
 async def test_reconnect_running_local_respects_user_disconnected_concurrent_edit_and_probe_failure(
@@ -1993,6 +2105,12 @@ def test_is_managed_local_caller_command_platform_cache_roots(tmp_path, monkeypa
     # Sibling directory prefix attack must NOT match
     sibling = tmp_path / 'Amplifier Reach Evil' / 'callers' / '0.6.8' / 'amplifier-reach' / 'amplifier-reach.exe'
     assert Computers._is_managed_local_caller_command(str(sibling), ['--device', 'default', 'mcp'], str(win_new)) is False
+
+    # XDG_CACHE_HOME / amplifier-reach is recognized, while empty XDG_CACHE_HOME falls back safely.
+    xdg_cache = tmp_path / 'xdg-cache'
+    monkeypatch.setenv('XDG_CACHE_HOME', str(xdg_cache))
+    xdg_old = xdg_cache / 'amplifier-reach' / 'callers' / '0.6.8' / 'amplifier-reach' / 'amplifier-reach'
+    assert Computers._is_managed_local_caller_command(str(xdg_old), ['--device', 'default', 'mcp'], str(win_new)) is True
 
     # Custom wrapper outside managed roots must NOT match
     custom = tmp_path / 'custom' / 'amplifier-reach.exe'
