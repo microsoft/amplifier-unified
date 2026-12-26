@@ -453,6 +453,7 @@ class Schedules:
                 run, session, task = prepared
             async with self.app.lock:
                 target = session['id']
+                session = self.app._session(target, hydrate=True)
                 # This is the durable handoff boundary. A crash from this point
                 # leaves an uncertain input; retries never send it again.
                 run = self.store.transition(sid, run['id'], ['claimed', 'creating'], 'submitting', self.clock(), interruptionRevision=current['interruptionRevision'], executionRevision=current.get('executionRevision', 0), destinationInterruptionRevision=run.get('destinationInterruptionRevision', session.get('interruptionRevision', 0)), destinationExecutionRevision=run.get('destinationExecutionRevision', session.get('executionRevision', 0)), taskId=task['id'], taskRevision=task['revision'])

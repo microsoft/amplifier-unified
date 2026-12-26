@@ -1275,7 +1275,7 @@ class Collaboration:
         if (target.get("status") in BUSY or sid in ext.turns or ext.closing
                 or target.get("queuedMessages", {}).get("items")):
             return "break", None
-        hydrated = self.service._session(sid)
+        hydrated = self.service._session(sid, hydrate=True)
         message = next(
             (row for row in reversed(hydrated.get("messages", []))
              if row.get("inputId") == identity and row.get("role") == "user"),

@@ -1106,3 +1106,137 @@ async def test_corrupt_cold_body_fails_before_mutating_takeover_or_voice_delegat
         assert 'duplicate' not in reply and len(scheduled) == 1
     finally:
         await app.close()
+
+
+async def test_corrupt_cold_body_fails_before_mutating_bundle_worktree_question_or_external_drain(tmp_path, monkeypatch):
+    """Unreadable cold bodies must fail before mutating bundle.switch, worktree.handoff, question.answer, or external drain."""
+    from amplifier_web.bundle_actions import perform as bundle_perform
+    from amplifier_web.management import Management
+    from amplifier_web.resource_files import root
+    from amplifier_web.service import AppService
+
+    class _FakeRuntime:
+        workers, _preparations = {}, {}
+
+        def __init__(self):
+            self.sent = []
+
+        async def send(self, session, text, input_id, emit):
+            self.sent.append(input_id)
+
+        async def close(self):
+            pass
+
+    runtime = _FakeRuntime()
+    app = AppService(tmp_path / 'app', runtime=runtime, workspace=tmp_path)
+    app.management = Management(app)
+    try:
+        for name in ('other', 'sw', 'wt', 'qa', 'ext'):
+            row = app._new_session({})
+            row.update(
+                id=name,
+                runtimeSessionId=name,
+                status='idle',
+                approvals=[],
+                workers=[],
+                messages=[{'id': f'{name}-{n}', 'role': 'user', 'text': 'x' * 1000, 'createdAt': n,
+                           'inputOrigin': 'ui'} for n in range(80)],
+                execution={'nodes': [{'id': f'{name}-n-{i}', 'kind': 'tool', 'summary': 'z' * 500} for i in range(80)],
+                           'turns': []},
+                configuration={'plan': {'tools': [f'{name}-' + 't' * 20000]}},
+            )
+            app.state['sessions'].append(row)
+        app.state['selectedSessionId'] = 'other'
+        app._publish()
+        with monkeypatch.context() as ctx:
+            ctx.setattr(app.cold_display, 'RECENT_LIMIT', 0)
+            app.cold_display.retire(force=True)
+
+        def _damage(row, field):
+            meta = dict.get(row, MARKER)[field]
+            path = root(app.db) / (meta['$resource'] + '.json')
+            saved = path.read_bytes()
+            path.write_text('[{"id":"tampered","text":"bad"}]')
+            return path, saved
+
+        # 1. bundle.switch must leave no configurationBusy / bundleChange on corrupt messages.
+        sw_row = app._session('sw')
+        assert not dict.__contains__(sw_row, 'messages')
+        sw_path, sw_saved = _damage(sw_row, 'messages')
+        with pytest.raises(ValueError, match='display payload changed'):
+            await bundle_perform(app.management, 'bundle.switch', {'sessionId': 'sw', 'bundle': 'work'})
+        assert dict.get(sw_row, 'configurationBusy') is None
+        assert dict.get(sw_row, 'bundleChange') is None
+        sw_path.write_bytes(sw_saved)
+        assert app.management.configuration_idle(sw_row)
+
+        # 2. worktree.handoff must leave no pending receipt / configurationBusy on corrupt configuration.
+        wt_row = app._session('wt')
+        assert not dict.__contains__(wt_row, 'configuration')
+        wt_path, wt_saved = _damage(wt_row, 'configuration')
+        launched = []
+        monkeypatch.setattr(app.worktrees, 'launch', lambda record, session: launched.append(record['id']))
+        with pytest.raises(ValueError, match='display payload changed'):
+            await app.worktrees.handoff('worktree.handoff', {'sessionId': 'wt', 'expectedExecutionRevision': 0},
+                                        'ui', 'cmd-wt-stage10')
+        assert not dict.get(wt_row, 'configurationBusy')
+        assert not app.worktrees.receipts('wt')
+        assert not launched
+        wt_path.write_bytes(wt_saved)
+
+        # 3. question.answer must leave question pending at revision 1 on corrupt configuration.
+        question = (await app.dispatch('question.create', {
+            'sessionId': 'qa', 'prompt': 'Which report?', 'required': True,
+            'dependency': 'Generate the chosen report',
+            'options': [{'id': 'short', 'label': 'Summary'}, {'id': 'full', 'label': 'Full report'}],
+        }))['result']
+        with monkeypatch.context() as ctx:
+            ctx.setattr(app.cold_display, 'RECENT_LIMIT', 0)
+            app.cold_display.retire(force=True)
+        qa_row = app._session('qa')
+        qa_path, qa_saved = _damage(qa_row, 'configuration')
+        qa_args = {'sessionId': 'qa', 'id': question['id'], 'expectedRevision': 1, 'optionId': 'short'}
+        with pytest.raises(ValueError, match='display payload changed'):
+            await app.dispatch('question.answer', qa_args, command_id='answer-stage10')
+        stored_q = app.questions.store.get('qa', question['id'])
+        assert stored_q['status'] == 'pending' and stored_q['revision'] == 1
+        assert dict.get(qa_row, 'status') == 'idle'
+        assert app.db.execute("SELECT 1 FROM commands WHERE id='answer-stage10'").fetchone() is None
+        assert not runtime.sent
+        qa_path.write_bytes(qa_saved)
+        answered = (await app.dispatch('question.answer', qa_args, command_id='answer-stage10'))['result']
+        assert answered['status'] == 'answered'
+
+        # 4. collaboration._prepare_external_drain must leave receipt queued when execution is missing.
+        ext_row = app._session('ext')
+        ext_row['messages'].append({'id': 'm-ext-1', 'role': 'user', 'text': 'hello ext', 'inputId': 'peer-ext-1'})
+        ext_row['externalAgent'] = {'participation': 'single', 'status': 'idle', 'activeAgentId': 'agent-1'}
+        app._publish_changes(sessions={'ext'})
+        with monkeypatch.context() as ctx:
+            ctx.setattr(app.cold_display, 'RECENT_LIMIT', 0)
+            app.cold_display.retire(force=True)
+        ext_meta = dict.get(ext_row, MARKER)['execution']
+        if ext_meta.get('executionProjection') == 3:
+            from amplifier_web import execution_store
+            execution_store.delete_session(app.db, 'ext')
+            app.db.commit()
+        else:
+            (root(app.db) / (ext_meta['$resource'] + '.json')).unlink()
+        receipt = {
+            'commandAction': 'coordination.send',
+            'requestId': 'peer-ext-1',
+            'inputId': 'peer-ext-1',
+            'delivery': 'queued',
+            'target': {'sessionId': 'ext'},
+        }
+        app.collaboration.insert('peer-ext-1', 'fp-peer-ext-1', receipt)
+        app.db.commit()
+        monkeypatch.setattr(app.external_conversations, 'selected', lambda s, r=None: ({'id': 'agent-1'}, None, None))
+        monkeypatch.setattr(app.external_conversations, 'guard', lambda *a, **kw: None)
+        with pytest.raises((ValueError, FileNotFoundError)):
+            app.collaboration._prepare_external_drain('ext', 'peer-ext-1', ext_row, receipt)
+        saved_receipt = app.collaboration.receipt('peer-ext-1')
+        assert saved_receipt['delivery'] == 'queued'
+        assert 'admissionOrder' not in saved_receipt
+    finally:
+        await app.close()

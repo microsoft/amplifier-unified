@@ -671,7 +671,7 @@ class Worktrees:
         return result
 
     async def handoff(self, action, args, origin, command_id, manager=None):
-        sid = args['sessionId']; session = self.app._session(sid)
+        sid = args['sessionId']; session = self.app._session(sid, hydrate=True)
         signature = digest([action, args, origin] + ([manager['sourceSessionId']] if manager else []))
         identity = str(uuid.uuid5(uuid.NAMESPACE_URL, 'worktree-handoff:' + command_id))
         path = self.receipt_dir / (identity + '.json')

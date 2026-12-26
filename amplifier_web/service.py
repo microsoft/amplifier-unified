@@ -1040,8 +1040,8 @@ class AppService:
 
     @measured('browser.snapshot')
     def browser_state(self, session_id=None):
-        # Full/session and non-web reads may hydrate an existing owner in place
-        # midway through projection. Only the bound web display is read-only.
+        # Full/session and non-web reads bypass the bound-web read frame; cold
+        # session rows are materialized into detached copies by browser_state.
         client = self.clients.current_record()
         if session_id is not None or client is None or client['kind'] != 'web':
             return self._browser_state(session_id)

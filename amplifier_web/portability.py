@@ -299,7 +299,7 @@ class Portability:
             raise ValueError('Unknown portability action')
 
     async def export(self, args, command_id):
-        session = self.app._session(args['sessionId'])
+        session = self.app._session(args['sessionId'], hydrate=True)
         native_store(session)  # Capability preflight before changing admission.
         if session.get('executionRevision', 0) != args['expectedExecutionRevision']:
             raise ValueError('The execution association changed; inspect it again')
