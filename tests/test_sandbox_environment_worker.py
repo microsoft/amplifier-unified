@@ -847,8 +847,7 @@ def test_pending_stop_fails_closed_when_recover_raises_or_remains_unsettled(mode
     else:
         assert res['effectAdmitted'] is False
         assert res['code'] == 'sandbox_operation_unsettled'
-    expected_calls = ['inspect', 'recover'] if mode == 'raises' else ['inspect', 'recover', 'inspect']
-    assert [call[0] for call in lib.calls] == expected_calls
+    assert [call[0] for call in lib.calls] == ['inspect', 'recover']
 
 
 @pytest.mark.parametrize('pending', ['start', 'destroy', 'suspend', 'resume', 'capture'])
@@ -894,3 +893,40 @@ def test_post_recover_identity_change_fails_closed_without_lifecycle():
     assert res['ok'] is False and res['effectAdmitted'] is False
     assert res['code'] == 'sandbox_identity_changed'
     assert [call[0] for call in lib.calls] == ['inspect', 'recover', 'inspect']
+
+
+@pytest.mark.parametrize('action,intervening_state', [
+    ('stop', 'running'),
+    ('remove', 'stopped'),
+])
+def test_post_recover_generation_advance_fails_closed_without_lifecycle(action, intervening_state):
+    lib = _pending_stop_library('stopped')
+    original_recover = lib.recover
+
+    def racing_recover(*args, **kwargs):
+        out = original_recover(*args, **kwargs)
+        assert out['instance']['generation'] == 3
+        lib.value.update(generation=4, state=intervening_state, pending_action=None)
+        return out
+
+    lib.recover = racing_recover
+    res = worker.execute_call(owned(lib, action), lib)
+    assert res['ok'] is False and res['effectAdmitted'] is False
+    assert res['code'] == 'sandbox_identity_changed'
+    assert [call[0] for call in lib.calls] == ['inspect', 'recover', 'inspect']
+
+
+@pytest.mark.parametrize('bad_report', [None, {}, {'instance': 'not-a-dict'}])
+def test_malformed_recover_report_fails_closed_without_lifecycle(bad_report):
+    lib = _pending_stop_library('stopped')
+    original_recover = lib.recover
+
+    def broken_recover(*args, **kwargs):
+        original_recover(*args, **kwargs)
+        return bad_report
+
+    lib.recover = broken_recover
+    res = worker.execute_call(owned(lib, 'remove'), lib)
+    assert res['ok'] is False and res['effectAdmitted'] is False
+    assert res['code'] == 'sandbox_identity_changed'
+    assert [call[0] for call in lib.calls] == ['inspect', 'recover']

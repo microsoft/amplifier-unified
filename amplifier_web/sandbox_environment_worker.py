@@ -282,12 +282,16 @@ def _maybe_reconcile_stopped(lib, value, bound, owner, state, payload):
     if value.get('pending_action') != 'stop' or not callable(recover_fn):
         return value, bound, False
     try:
-        recover_fn(bound['id'], owner, generation=bound['generation'],
-                   resolution='reconcile', state_root=state)
+        report = plain(recover_fn(bound['id'], owner, generation=bound['generation'],
+                                  resolution='reconcile', state_root=state))
     except Exception:
         return value, bound, False
+    recovered = plain(report.get('instance')) if isinstance(report, dict) else None
+    recovered_bound = bind(recovered, {**payload, 'sandboxBinding': bound}, advancing=True)
+    if recovered.get('pending_action') is not None:
+        return value, bound, False
     observed = plain(lib.inspect(bound['id'], state_root=state))
-    rebound = bind(observed, payload, advancing=True)
+    rebound = bind(observed, {**payload, 'sandboxBinding': recovered_bound})
     return observed, rebound, observed.get('pending_action') is None
 
 
