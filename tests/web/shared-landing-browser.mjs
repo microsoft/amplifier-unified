@@ -55,7 +55,7 @@ try{
  };
  const home=async()=>{await acceptedDestination('home',()=>homeButton.click());await expect(landing).toHaveAttribute('data-landing','home');await settled()};
  const allChats=async()=>{await openSidebar();await acceptedDestination('chats',()=>sidebar.getByRole('button',{name:'Search chats',exact:true}).click());await expect(landing.getByRole('heading',{level:1})).toHaveText('All chats');await settled()};
- const allWorkspaces=async()=>{await openSidebar();await sidebar.getByRole('button',{name:'Browse',exact:true}).click();await acceptedDestination('workspaces',()=>sidebar.getByRole('button',{name:'All workspaces',exact:true}).click());await expect(landing).toHaveAttribute('data-landing','workspaces');await settled()};
+ const allWorkspaces=async()=>{await openSidebar();const back=sidebar.getByRole('button',{name:'Back to Browse',exact:true});if(await back.count())await back.click();await acceptedDestination('workspaces',()=>sidebar.getByRole('button',{name:'All workspaces',exact:true}).click());await expect(landing).toHaveAttribute('data-landing','workspaces');await settled()};
  const focusRow=()=>landing.locator('.a-landing-chat[data-session-id]');
  const pickUpAgain=()=>landing.getByRole('group',{name:'Filter work'}).getByRole('button',{name:/^Pick up again/});
  const checkIdle=async(section,filter='')=>{
@@ -176,18 +176,19 @@ try{
  await landing.getByRole('button',{name:'Recent',exact:true}).click();await settled();
  await landing.getByRole('button',{name:'Open chats in '+initial.paths.one,exact:true}).click();await settled();
  await expect(landing).toHaveAttribute('data-landing','workspace');
- await expect(landing.getByRole('group',{name:'Workspace view'})).toBeVisible();
+ await expect(landing.getByRole('tablist',{name:'Workspace sections',exact:true})).toBeVisible();
  const workspaceId=(await state()).view.workWorkspaceId;
  const workspaceCards=()=>landing.locator('.a-work-card[data-session-id]');
- const workspaceTabs=landing.getByRole('group',{name:'Workspace view',exact:true});
+ const workspaceTabs=landing.getByRole('tablist',{name:'Workspace sections',exact:true});
  const workspaceReady=async(query='',id=workspaceId)=>{
   await expect.poll(async()=>{const snapshot=await shell();return snapshot?.navigationResources?.includes('workHome')===true&&snapshot.workHome?.scope===id&&snapshot.workHome?.requestedScope===id&&snapshot.workHome?.query===query&&!snapshot.navigationResourcePending?.workHome},{timeout:15000}).toBe(true);
   await settled();
  };
  await workspaceReady();
- await choose('Brief');
- await expect(landing.locator('.a-home-toolbar')).toHaveCount(1);
- assert.ok((await landing.locator('.a-home-toolbar').boundingBox()).y>=(await workspaceTabs.boundingBox()).y+(await workspaceTabs.boundingBox()).height,'Chats toolbar is below workspace tabs');
+ await expect(landing).toHaveAttribute('data-view','brief');
+ await expect(landing.locator('.a-home-toolbar')).toHaveCount(0);
+ await expect(landing.getByRole('group',{name:'Work view',exact:true})).toHaveCount(0);
+ assert.ok((await landing.locator('.a-home-query').boundingBox()).y>=(await workspaceTabs.boundingBox()).y+(await workspaceTabs.boundingBox()).height,'Chats search row is below workspace tabs');
  await expect(landing.locator('.a-home-intro')).toHaveCount(1);
  await expect(landing.locator('.a-adaptive-home,.a-home-project')).toHaveCount(0);
  await expect(landing.getByLabel('Work scope',{exact:true})).toHaveCount(0);
@@ -195,32 +196,30 @@ try{
  await expect(landing.locator('[data-group="attention"] .a-work-card')).not.toHaveCount(0);
  await expect(landing.locator('[data-group="unread"] .a-work-card')).not.toHaveCount(0);
  assert.ok((await workspaceCards().evaluateAll(rows=>rows.map(row=>row.dataset.sessionId))).every(id=>!id.startsWith('beta-')),'Workspace cards are not global Home results');
- for(const tab of ['Files','Work','Details']){
-  await workspaceTabs.getByRole('button',{name:tab,exact:true}).click();
+ for(const tab of ['Files','Settings']){
+  await workspaceTabs.getByRole('tab',{name:tab,exact:true}).click();
   await expect(landing.locator('.a-home-toolbar')).toHaveCount(0);
   await expect(landing.getByRole('group',{name:'Work view',exact:true})).toHaveCount(0);
   await expect(landing.getByRole('button',{name:'View appearance',exact:true})).toHaveCount(0);
   await expect.poll(async()=>{const snapshot=await shell();return Array.isArray(snapshot?.navigationResources)&&!snapshot.navigationResources.includes('workHome')},{timeout:15000}).toBe(true);
   if(tab==='Files')await expect(landing.getByRole('region',{name:'Workspace files'})).toBeVisible();
-  if(tab==='Details'){
+  if(tab==='Settings'){
    await expect(landing.getByRole('button',{name:'Rename workspace',exact:true})).toBeVisible();
    await expect(landing.locator('.a-workspace-work-entry')).toBeVisible();
   }
  }
- await workspaceTabs.getByRole('button',{name:'Chats',exact:true}).click();await workspaceReady();
+ await workspaceTabs.getByRole('tab',{name:'Chats',exact:true}).click();await workspaceReady();
  await expect(landing.locator('.a-workspace-work-entry')).toHaveCount(0);
- await choose('Overview');await expect(landing).toHaveAttribute('data-view','brief');
- await choose('Focus');await expect(workspaceCards()).toHaveCount(1);
- await landing.getByRole('button',{name:'Next Focus item',exact:true}).click();
- const workspaceChat=await workspaceCards().getAttribute('data-session-id');
- await workspaceCards().locator('.a-work-card-open').click();
+ await expect(landing).toHaveAttribute('data-view','brief');
+ const workspaceChat=await workspaceCards().first().getAttribute('data-session-id');
+ await workspaceCards().first().locator('.a-work-card-open').click();
  await expect(page.getByRole('textbox',{name:'Message Amplifier'})).toBeVisible();
  // The chat header has no workspace shortcut any more (the client removed its
  // Breadcrumb as redundant with the sidebar). Return the way the later steps do.
  await act('view.update',{patch:{workSurface:'workspace',workWorkspaceId:workspaceId}});await workspaceReady();
- await expect(landing).toHaveAttribute('data-view','focus');await expect(workspaceCards()).toHaveAttribute('data-session-id',workspaceChat);
- await page.screenshot({path:join(output,'workspace-focus.png')});
- report.checks.push('Workspace Chats uses Home grouped cards and all three views, with one toolbar below tabs and no nested Home identity; Work/Files/Details retain their separate content and have no chat toolbar or demand; workspace Focus survives chat visits');
+ await expect(landing).toHaveAttribute('data-view','brief');await expect(landing.locator(`.a-work-card[data-session-id="${workspaceChat}"]`)).toBeVisible();
+ await page.screenshot({path:join(output,'workspace-chats.png')});
+ report.checks.push('Workspace Chats uses unified Home grouped cards with search below workspace tabs and no redundant toolbar/Work view switcher; Work/Files/Settings retain their separate content and have no chat demand; workspace Chats survives chat visits');
 
  // Home and the workspace tab share presentation, not query or reading state.
  const otherWorkspace=(await act('workspace.list',{query:initial.paths.two})).result.items.find(row=>row.path===initial.paths.two);
@@ -228,12 +227,13 @@ try{
  await landing.getByRole('searchbox',{name:'Search your work',exact:true}).fill('Beta');
  await landing.getByRole('searchbox',{name:'Search your work',exact:true}).press('Tab');
  await expect.poll(async()=>(await shell())?.workHome?.query).toBe('Beta');
- await pickUpAgain().click();await choose('Focus');await expect(workspaceCards()).toHaveCount(1);
+ await expect(landing.getByRole('group',{name:'Filter work'})).toHaveCount(0);
+ await choose('Focus');await expect(workspaceCards()).toHaveCount(1);
  await landing.getByRole('button',{name:'Next Focus item',exact:true}).click();
  const homeChat=await workspaceCards().getAttribute('data-session-id');
  await act('view.update',{patch:{workSurface:'workspace',workWorkspaceId:workspaceId,workWorkspaceTab:'chats'}});
- await workspaceReady();await expect(workspaceCards()).toHaveAttribute('data-session-id',workspaceChat);
- await choose('Brief');await pickUpAgain().click();
+ await workspaceReady();await expect(landing.locator(`.a-work-card[data-session-id="${workspaceChat}"]`)).toBeVisible();
+ await pickUpAgain().click();
  await landing.getByRole('searchbox',{name:'Search your work',exact:true}).fill('Alpha');
  await landing.getByRole('searchbox',{name:'Search your work',exact:true}).press('Tab');await workspaceReady('Alpha');
  const idle=(await shell()).workHome.groups.idle;
@@ -241,36 +241,27 @@ try{
  assert.deepEqual(await workspaceCards().evaluateAll(rows=>rows.map(row=>row.dataset.sessionId)),idle.items.map(row=>row.id));
  await landing.getByRole('button',{name:'Next',exact:true}).click();await workspaceReady('Alpha');
  await expect.poll(async()=>(await shell())?.workHome?.groups?.idle?.index).toBe(1);
- // A's later-page Focus and B's Studio/search choices are independent destinations.
- await choose('Focus');await landing.getByRole('button',{name:'Next Focus item',exact:true}).click();
- const alphaCursor=await workspaceCards().getAttribute('data-session-id');
+ // A's later-page search/filter state and B's search/filter state are independent destinations.
  await act('view.update',{patch:{workSurface:'workspace',workWorkspaceId:otherWorkspace.id,workWorkspaceTab:'chats'}});
  await workspaceReady('',otherWorkspace.id);
  await landing.getByRole('searchbox',{name:'Search your work',exact:true}).fill('Beta');
  await landing.getByRole('searchbox',{name:'Search your work',exact:true}).press('Tab');await workspaceReady('Beta',otherWorkspace.id);
- await pickUpAgain().click();await choose('Focus');
- await landing.getByRole('button',{name:'Next Focus item',exact:true}).click();
- const betaCursor=await workspaceCards().getAttribute('data-session-id');
- await choose('Studio');await landing.getByRole('button',{name:'Clear status filter'}).click();
+ await expect(landing.getByRole('group',{name:'Filter work'})).toHaveCount(0);
  await act('view.update',{patch:{workSurface:'workspace',workWorkspaceId:workspaceId}});
- await workspaceReady('Alpha');await expect(landing).toHaveAttribute('data-view','focus');
+ await workspaceReady('Alpha');await expect(landing).toHaveAttribute('data-view','brief');
  await expect(pickUpAgain()).toHaveAttribute('aria-pressed','true');
  assert.equal((await shell()).workHome.groups.idle.index,1);
- await expect(workspaceCards()).toHaveAttribute('data-session-id',alphaCursor);
- await page.reload();await workspaceReady('Alpha');await expect(landing).toHaveAttribute('data-view','focus');
- await expect(workspaceCards()).toHaveAttribute('data-session-id',alphaCursor);
+ await page.reload();await workspaceReady('Alpha');await expect(landing).toHaveAttribute('data-view','brief');
+ await expect(pickUpAgain()).toHaveAttribute('aria-pressed','true');
+ assert.equal((await shell()).workHome.groups.idle.index,1);
  await act('view.update',{patch:{workSurface:'workspace',workWorkspaceId:otherWorkspace.id}});
  await workspaceReady('Beta',otherWorkspace.id);await expect(landing).toHaveAttribute('data-view','brief');
- await expect(landing.getByRole('group',{name:'Filter work'}).getByRole('button',{name:'All',exact:true})).toHaveAttribute('aria-pressed','true');
+ await expect(landing.getByRole('group',{name:'Filter work'})).toHaveCount(0);
  assert.equal((await shell()).workHome.groups.idle.index,0);
- await pickUpAgain().click();await choose('Focus');
- await expect(workspaceCards()).toHaveAttribute('data-session-id',betaCursor);
- await choose('Studio');await landing.getByRole('button',{name:'Clear status filter'}).click();
  await page.reload();await workspaceReady('Beta',otherWorkspace.id);await expect(landing).toHaveAttribute('data-view','brief');
  await act('view.update',{patch:{workSurface:'workspace',workWorkspaceId:workspaceId}});
- await workspaceReady('Alpha');await expect(landing).toHaveAttribute('data-view','focus');
- await expect(workspaceCards()).toHaveAttribute('data-session-id',alphaCursor);
- report.checks.push('A Focus/Alpha/idle/page 1 and B Studio/Beta/Overview/page 0 survive A→B→A and reload, with independent Focus cursors');
+ await workspaceReady('Alpha');await expect(landing).toHaveAttribute('data-view','brief');
+ report.checks.push('A Alpha/idle/page 1 and B Beta/All/page 0 survive A→B→A and reload independently');
  // Observe the existing exact scroll assertion across reload without changing
  // its target, waiting for a convenient position, or editing application CSS.
  const readingStorageKey='amplifier.work-reading.v1:workspace:'+workspaceId+':chats';
@@ -321,14 +312,14 @@ try{
  const traceArgs={storageKey:readingStorageKey,workspaceId};
  await page.evaluate(installReadingTrace,traceArgs);
  await page.addInitScript(installReadingTrace,traceArgs);
- await choose('Studio');await landing.evaluate(node=>{node.scrollTop=420});
+ await landing.evaluate(node=>{node.scrollTop=420});
  await expect.poll(()=>landing.evaluate(node=>node.scrollTop)).toBeGreaterThan(300);
  const workspaceTop=await landing.evaluate(node=>node.scrollTop);
  await page.evaluate(()=>window.__workReadingTrace.snapshot('initial-reading-position'));
  await home();await expect(landing).toHaveAttribute('data-view','focus');
  await expect(landing.getByLabel('Work scope',{exact:true})).toHaveValue(otherWorkspace.id);
  await expect(landing.getByRole('searchbox',{name:'Search your work',exact:true})).toHaveValue('Beta');
- await expect(pickUpAgain()).toHaveAttribute('aria-pressed','true');
+ await expect(landing.getByRole('group',{name:'Filter work'})).toHaveCount(0);
  await expect(workspaceCards()).toHaveAttribute('data-session-id',homeChat);
  await act('view.update',{patch:{workSurface:'workspace',workWorkspaceId:workspaceId}});
  await workspaceReady('Alpha');await expect(landing).toHaveAttribute('data-view','brief');

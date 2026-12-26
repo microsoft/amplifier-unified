@@ -4,17 +4,20 @@ import {observeCoordinationDisclosures} from './coordination-disclosure-diagnost
 import {startCoordinationFixture} from './coordination-fixture.mjs';
 import {createHash} from 'node:crypto';
 import {mkdir,mkdtemp,writeFile,unlink} from 'node:fs/promises';
-import {join,resolve} from 'node:path';
+import {tmpdir} from 'node:os';
+import {join,relative,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {chromium,expect} from '@playwright/test';
 import assert from 'node:assert/strict';
 
 const root=process.env.AMPLIFIER_TEST_ROOT||fileURLToPath(new URL('../../',import.meta.url));
 const python=process.env.AMPLIFIER_TEST_PYTHON||root+'/.venv/bin/python';
-const outputBase=resolve(process.env.AMPLIFIER_TEST_OUTPUT_DIR||join(root,'working-files'));
+const outputBase=resolve(process.env.AMPLIFIER_TEST_OUTPUT_DIR||tmpdir());
 await mkdir(outputBase,{recursive:true});
 const outputDir=await mkdtemp(join(outputBase,'coordination-browser-'));
-const fixture=await startCoordinationFixture({root,python,output:outputDir});
+const insideRepo=dir=>{const rel=relative(resolve(root),resolve(dir));return rel===''||(!rel.startsWith('..')&&!rel.startsWith('/'));};
+const fixtureOutput=insideRepo(outputDir)?tmpdir():outputDir;
+const fixture=await startCoordinationFixture({root,python,output:fixtureOutput});
 let browser,page,disclosureFacts,failure,result;
 try{
  const url=fixture.base;

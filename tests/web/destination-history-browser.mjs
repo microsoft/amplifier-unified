@@ -3,6 +3,7 @@ import './composer-test-helpers.mjs';
 import {settledAppearance,updateAppearance} from './settings-fixture.mjs';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
+import {existsSync} from 'node:fs';
 import {mkdir,writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import assert from 'node:assert/strict';
@@ -13,7 +14,10 @@ const out=process.env.AMPLIFIER_TEST_OUTPUT;
 if(!out)throw Error('Set AMPLIFIER_TEST_OUTPUT to an owned evidence directory.');
 const launch={headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH}:{}),
  ...(process.env.DTU_CHROMIUM_SINGLE_PROCESS==='1'?{args:['--no-zygote','--single-process','--disable-gpu']}:{})};
-const fixture=spawn(process.env.AMPLIFIER_TEST_PYTHON||fileURLToPath(new URL('../../.venv/bin/python',import.meta.url)),[fileURLToPath(new URL('../../tests/fixtures/empty_host_ui_server.py',import.meta.url)),'--chat-controls','--navigation-history'],{stdio:['ignore','pipe','inherit']});
+const webModules=fileURLToPath(new URL('./node_modules',import.meta.url));
+const clientModules=fileURLToPath(new URL('../../.build/web-client/node_modules',import.meta.url));
+const fixtureEnv={...process.env,...(process.env.AMPLIFIER_SHELL_NODE_MODULES?{}:!existsSync(path.join(clientModules,'playwright'))&&existsSync(path.join(webModules,'playwright'))?{AMPLIFIER_SHELL_NODE_MODULES:webModules}:{})};
+const fixture=spawn(process.env.AMPLIFIER_TEST_PYTHON||fileURLToPath(new URL('../../.venv/bin/python',import.meta.url)),[fileURLToPath(new URL('../../tests/fixtures/empty_host_ui_server.py',import.meta.url)),'--chat-controls','--navigation-history'],{stdio:['ignore','pipe','inherit'],env:fixtureEnv});
 let browser,page,scenarioFailure,settingsDiagnostic,providerDiagnostic;
 // Observation only: no dispatch replacement, state mutation, retry or changed assertion.
 function observeSettingsClose(page){
