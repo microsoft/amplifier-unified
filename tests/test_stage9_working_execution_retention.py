@@ -1209,7 +1209,10 @@ async def test_corrupt_cold_body_fails_before_mutating_bundle_worktree_question_
 
         # 4. collaboration._prepare_external_drain must leave receipt queued when execution is missing.
         ext_row = app._session('ext')
-        ext_row['messages'].append({'id': 'm-ext-1', 'role': 'user', 'text': 'hello ext', 'inputId': 'peer-ext-1'})
+        ext_row['messages'].append({
+            'id': 'm-ext-1', 'role': 'user', 'text': 'hello ext',
+            'inputId': 'peer-ext-1', 'recipientAgentId': 'agent-1',
+        })
         ext_row['externalAgent'] = {'participation': 'single', 'status': 'idle', 'activeAgentId': 'agent-1'}
         app._publish_changes(sessions={'ext'})
         with monkeypatch.context() as ctx:
@@ -1238,5 +1241,49 @@ async def test_corrupt_cold_body_fails_before_mutating_bundle_worktree_question_
         saved_receipt = app.collaboration.receipt('peer-ext-1')
         assert saved_receipt['delivery'] == 'queued'
         assert 'admissionOrder' not in saved_receipt
+    finally:
+        await app.close()
+
+
+async def test_corrupt_cold_body_fails_before_claiming_scheduled_run(tmp_path, monkeypatch):
+    """Unreadable cold bodies on an existing-task schedule must fail before store.claim() advances nextDue."""
+    from amplifier_web.resource_files import root
+    from test_schedules import fixture, schedule
+
+    app, runtime, now, sid = await fixture(tmp_path, monkeypatch)
+    try:
+        other = app._new_session({'title': 'Other'})
+        app.state['sessions'].append(other)
+        row = app._session(sid, hydrate=True)
+        row['messages'] = [{'id': f's-{i}', 'role': 'user', 'text': 'x' * 1000, 'createdAt': i,
+                            'inputOrigin': 'ui'} for i in range(80)]
+        row['configuration'] = {'plan': {'tools': ['sched-' + 't' * 20000]}}
+        app.state['selectedSessionId'] = other['id']
+        app._publish()
+
+        created = await schedule(app, sid, now[0])
+        due_before = app.schedules.store.get(sid, created['id'])['nextDue']
+        with monkeypatch.context() as ctx:
+            ctx.setattr(app.cold_display, 'RECENT_LIMIT', 0)
+            app.cold_display.retire(force=True)
+        cold_row = app._session(sid)
+        assert not dict.__contains__(cold_row, 'messages')
+        path = root(app.db) / (dict.get(cold_row, MARKER)['messages']['$resource'] + '.json')
+        saved = path.read_bytes()
+        path.write_text('[{"id":"tampered","text":"bad"}]')
+
+        now[0] = due_before + 1
+        with pytest.raises(ValueError, match='display payload changed'):
+            await app.schedules.tick()
+        assert app.schedules.store.runs(sid, created['id']) == []
+        assert app.schedules.store.get(sid, created['id'])['nextDue'] == due_before
+        assert not runtime.inputs
+
+        # Repairing the cold body lets the next tick claim and admit normally.
+        path.write_bytes(saved)
+        await app.schedules.tick()
+        assert len(runtime.inputs) == 1
+        runs = app.schedules.store.runs(sid, created['id'])
+        assert len(runs) == 1 and runs[0]['phase'] == 'accepted'
     finally:
         await app.close()

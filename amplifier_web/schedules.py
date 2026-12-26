@@ -435,7 +435,7 @@ class Schedules:
                 # Refresh authoritative schedule after asynchronous runtime reads.
                 current = self.store.get(sid, schedule['id'])
                 if current['revision'] != schedule['revision'] or current['status'] != 'active': continue
-                owner = self.app._session(sid)
+                owner = self.app._session(sid, hydrate=current.get('destination') != 'new_task')
                 reason = self.dependency_reason(owner, task, current)
                 if reason:
                     self.store.review(sid, current['id'], reason, self.clock()); self.changed(); continue
