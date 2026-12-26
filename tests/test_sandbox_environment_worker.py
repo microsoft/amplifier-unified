@@ -755,3 +755,178 @@ def test_setup_prepare_and_recover_support_ubuntu_reach_dtu_preset_and_reject_un
             with pytest.raises(ValueError, match='supported Ubuntu setup preset'):
                 worker.execute_call({**request, 'action': action, 'preset': bad_preset}, lib)
             assert not lib.calls
+
+
+def _pending_stop_library(settled_state='stopped', *, recover_error=None, keep_pending=False):
+    lib = Library()
+    lib.value.update(state='stopped', pending_action='stop')
+
+    def recover(identity, owner, generation=None, resolution='observe', state_root=None):
+        lib.calls.append(('recover', (identity, owner), {
+            'generation': generation, 'resolution': resolution, 'state_root': state_root,
+        }))
+        if recover_error is not None:
+            raise recover_error
+        if not keep_pending:
+            lib.value.update(
+                generation=lib.value['generation'] + 1,
+                state=settled_state,
+                pending_action=None,
+            )
+        return {'instance': deepcopy(lib.value)}
+
+    lib.recover = recover
+    return lib
+
+
+def test_reconcile_auto_reconciles_pending_stop_when_vm_has_exited():
+    lib = _pending_stop_library('stopped')
+    result = worker.execute_call(owned(lib, 'reconcile'), lib)
+    assert result['ok'] is True
+    assert result['status'] == 'stopped'
+    assert result['sandbox']['generation'] == 3
+    assert result['sandbox']['pending_action'] is None
+    assert [call[0] for call in lib.calls] == ['inspect', 'recover', 'inspect']
+    assert lib.calls[1] == ('recover', ('sb-original', 'owner-one'), {
+        'generation': 2, 'resolution': 'reconcile', 'state_root': worker.Path('/private/sandbox'),
+    })
+
+
+def test_stop_auto_reconciles_pending_stop_to_idempotent_stopped_or_retries_when_running():
+    stopped_lib = _pending_stop_library('stopped')
+    stopped = worker.execute_call(owned(stopped_lib, 'stop'), stopped_lib)
+    assert stopped['ok'] is True
+    assert stopped['status'] == 'stopped'
+    assert stopped['sandbox']['generation'] == 3
+    assert stopped['sandbox']['pending_action'] is None
+    assert [call[0] for call in stopped_lib.calls] == ['inspect', 'recover', 'inspect']
+
+    running_lib = _pending_stop_library('running')
+    running_lib.value['state'] = 'running'
+    retried = worker.execute_call(owned(running_lib, 'stop'), running_lib)
+    assert retried['ok'] is True
+    assert retried['status'] == 'stopped'
+    assert retried['sandbox']['generation'] == 4
+    assert [call[0] for call in running_lib.calls] == ['inspect', 'recover', 'inspect', 'lifecycle']
+    assert running_lib.calls[-1] == ('lifecycle', ('sb-original', 'stop', 'owner-one'), {
+        'generation': 3, 'force': False, 'state_root': worker.Path('/private/sandbox'),
+    })
+
+
+def test_remove_auto_reconciles_pending_stop_and_destroys_only_when_stopped():
+    stopped_lib = _pending_stop_library('stopped')
+    removed = worker.execute_call(owned(stopped_lib, 'remove'), stopped_lib)
+    assert removed['ok'] is True
+    assert removed['status'] == 'removed'
+    assert removed['sandbox']['generation'] == 4
+    assert [call[0] for call in stopped_lib.calls] == ['inspect', 'recover', 'inspect', 'lifecycle']
+    assert stopped_lib.calls[-1] == ('lifecycle', ('sb-original', 'destroy', 'owner-one'), {
+        'generation': 3, 'force': False, 'state_root': worker.Path('/private/sandbox'),
+    })
+
+    running_lib = _pending_stop_library('running')
+    running_lib.value['state'] = 'running'
+    refused = worker.execute_call(owned(running_lib, 'remove'), running_lib)
+    assert refused['ok'] is False and refused['effectAdmitted'] is False
+    assert refused['code'] == 'sandbox_not_stopped'
+    assert [call[0] for call in running_lib.calls] == ['inspect', 'recover', 'inspect']
+
+
+@pytest.mark.parametrize('mode', ['raises', 'still-pending'])
+@pytest.mark.parametrize('action', ['reconcile', 'stop', 'remove'])
+def test_pending_stop_fails_closed_when_recover_raises_or_remains_unsettled(mode, action):
+    from sandbox_computer.schemas import SandboxComputerError
+
+    err = SandboxComputerError('recovery-not-settled', 'Still running.', 'Wait.') if mode == 'raises' else None
+    lib = _pending_stop_library('running', recover_error=err, keep_pending=mode == 'still-pending')
+    lib.value['state'] = 'running'
+    res = worker.execute_call(owned(lib, action), lib)
+    assert res['ok'] is False
+    if action == 'reconcile':
+        assert res['sandbox']['pending_action'] == 'stop'
+    else:
+        assert res['effectAdmitted'] is False
+        assert res['code'] == 'sandbox_operation_unsettled'
+    assert [call[0] for call in lib.calls] == ['inspect', 'recover']
+
+
+@pytest.mark.parametrize('pending', ['start', 'destroy', 'suspend', 'resume', 'capture'])
+@pytest.mark.parametrize('action', ['reconcile', 'stop', 'remove'])
+def test_non_stop_pending_actions_never_call_recover(pending, action):
+    lib = _pending_stop_library('stopped')
+    lib.value.update(state='stopped', pending_action=pending)
+    res = worker.execute_call(owned(lib, action), lib)
+    assert res['ok'] is False
+    if action != 'reconcile':
+        assert res['code'] == 'sandbox_operation_unsettled'
+        assert res['effectAdmitted'] is False
+    assert [call[0] for call in lib.calls] == ['inspect']
+
+
+@pytest.mark.parametrize('action', ['read', 'execute'])
+def test_read_and_execute_never_call_recover_on_pending_stop(action):
+    lib = _pending_stop_library('stopped')
+    req = owned(lib, action)
+    if action == 'execute':
+        req['argv'] = ['/bin/echo', 'ok']
+    res = worker.execute_call(req, lib)
+    assert res['ok'] is False
+    if action == 'execute':
+        assert res['code'] == 'sandbox_operation_unsettled'
+        assert res['effectAdmitted'] is False
+    else:
+        assert res['sandbox']['pending_action'] == 'stop'
+    assert [call[0] for call in lib.calls] == ['inspect']
+
+
+def test_post_recover_identity_change_fails_closed_without_lifecycle():
+    lib = _pending_stop_library('stopped')
+    original_recover = lib.recover
+
+    def tampered_recover(*args, **kwargs):
+        out = original_recover(*args, **kwargs)
+        lib.value['owner'] = 'different-owner'
+        return out
+
+    lib.recover = tampered_recover
+    res = worker.execute_call(owned(lib, 'remove'), lib)
+    assert res['ok'] is False and res['effectAdmitted'] is False
+    assert res['code'] == 'sandbox_identity_changed'
+    assert [call[0] for call in lib.calls] == ['inspect', 'recover', 'inspect']
+
+
+@pytest.mark.parametrize('action,intervening_state', [
+    ('stop', 'running'),
+    ('remove', 'stopped'),
+])
+def test_post_recover_generation_advance_fails_closed_without_lifecycle(action, intervening_state):
+    lib = _pending_stop_library('stopped')
+    original_recover = lib.recover
+
+    def racing_recover(*args, **kwargs):
+        out = original_recover(*args, **kwargs)
+        assert out['instance']['generation'] == 3
+        lib.value.update(generation=4, state=intervening_state, pending_action=None)
+        return out
+
+    lib.recover = racing_recover
+    res = worker.execute_call(owned(lib, action), lib)
+    assert res['ok'] is False and res['effectAdmitted'] is False
+    assert res['code'] == 'sandbox_identity_changed'
+    assert [call[0] for call in lib.calls] == ['inspect', 'recover', 'inspect']
+
+
+@pytest.mark.parametrize('bad_report', [None, {}, {'instance': 'not-a-dict'}])
+def test_malformed_recover_report_fails_closed_without_lifecycle(bad_report):
+    lib = _pending_stop_library('stopped')
+    original_recover = lib.recover
+
+    def broken_recover(*args, **kwargs):
+        original_recover(*args, **kwargs)
+        return bad_report
+
+    lib.recover = broken_recover
+    res = worker.execute_call(owned(lib, 'remove'), lib)
+    assert res['ok'] is False and res['effectAdmitted'] is False
+    assert res['code'] == 'sandbox_identity_changed'
+    assert [call[0] for call in lib.calls] == ['inspect', 'recover']
