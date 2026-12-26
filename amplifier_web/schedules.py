@@ -419,7 +419,7 @@ class Schedules:
                 session = self.app._session(sid, hydrate=True)
             try:
                 if handoff := schedule.get('authorization', {}).get('handoff'):
-                    await self.app.history.ensure_loaded(handoff['senderSessionId'])
+                    await self.app.history.ensure_loaded(handoff['senderSessionId'], hydrate=True)
                 task = await self.task(sid, schedule)
             except Exception as exc:
                 async with self.app.lock:

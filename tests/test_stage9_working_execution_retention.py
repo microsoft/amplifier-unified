@@ -1297,3 +1297,58 @@ async def test_corrupt_cold_body_fails_before_claiming_scheduled_run(tmp_path, m
         assert len(runs) == 1 and runs[0]['phase'] == 'accepted'
     finally:
         await app.close()
+
+
+async def test_corrupt_handoff_sender_cold_body_fails_one_schedule_without_stalling_others(tmp_path, monkeypatch):
+    """Corrupt cold body on a schedule handoff sender must mark that schedule needs_review without aborting the tick."""
+    from amplifier_web.resource_files import root
+    from test_schedules import config, fixture, schedule
+
+    app, runtime, now, sid = await fixture(tmp_path, monkeypatch)
+    try:
+        sender = app._new_session({'title': 'Handoff sender'})
+        sender['messages'] = [{'id': f'hs-{i}', 'role': 'user', 'text': 'x' * 1000, 'createdAt': i,
+                               'inputOrigin': 'ui'} for i in range(80)]
+        sender['configuration'] = {'plan': {'tools': ['sender-' + 't' * 20000]}}
+        app.state['sessions'].append(sender)
+
+        await app.dispatch('session.create', {'title': 'Healthy target'})
+        healthy_sid = app._session()['id']
+        await app.dispatch('task.create', {'sessionId': healthy_sid, 'expectedRevision': 0,
+                                           'objective': 'Healthy scheduled task'}, command_id='task-healthy')
+        app.state['selectedSessionId'] = healthy_sid
+        app._publish()
+
+        handoff_sched = await schedule(app, sid, now[0])
+        stored = app.schedules.store.get(sid, handoff_sched['id'])
+        stored['authorization'] = {'handoff': {'senderSessionId': sender['id'], 'requestId': 'req-1'}}
+        app.schedules.store.put(stored)
+        healthy_args = {'sessionId': healthy_sid, **config(now[0])}
+        healthy_preview = (await app.dispatch('schedule.preview', healthy_args))['result']
+        healthy_sched = (await app.dispatch(
+            'schedule.create',
+            {**healthy_args, 'expectedRevision': 0, 'previewHash': healthy_preview['previewHash']},
+            command_id='create-healthy',
+        ))['result']['schedule']
+
+        with monkeypatch.context() as ctx:
+            ctx.setattr(app.cold_display, 'RECENT_LIMIT', 0)
+            app.cold_display.retire(force=True)
+        cold_sender = app._session(sender['id'])
+        assert not dict.__contains__(cold_sender, 'messages')
+        path = root(app.db) / (dict.get(cold_sender, MARKER)['messages']['$resource'] + '.json')
+        path.write_text('[{"id":"tampered","text":"bad"}]')
+
+        now[0] = max(stored['nextDue'], app.schedules.store.get(healthy_sid, healthy_sched['id'])['nextDue']) + 1
+        await app.schedules.tick()
+
+        handoff_after = app.schedules.store.get(sid, handoff_sched['id'])
+        assert handoff_after['status'] == 'needs_review'
+        handoff_runs = app.schedules.store.runs(sid, handoff_sched['id'])
+        assert len(handoff_runs) == 1 and handoff_runs[0]['phase'] == 'failed'
+
+        healthy_runs = app.schedules.store.runs(healthy_sid, healthy_sched['id'])
+        assert len(healthy_runs) == 1 and healthy_runs[0]['phase'] == 'accepted'
+        assert any(s == healthy_sid for s, _ in runtime.inputs)
+    finally:
+        await app.close()
