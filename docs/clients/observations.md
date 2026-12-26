@@ -88,8 +88,9 @@ Sessions additionally accept `workspace=<exact-host-path>` (up to 512 UTF-8 byte
 `pinned=all|true|false`, and `activity=all|execution|preparing|loading|idle|active|active-or-pinned`.
 Filters intersect. `active` is execution or preparation; `active-or-pinned`
 includes pinned idle chats too. Returned fields are ID, bounded title, status,
-role, pinned flag, `agentCreated` (true for commissioned roots and autonomous
-Full-access handoffs; false for user-directed handoffs and human roots), and the
+role, pinned flag, `agentCreated` (true for commissioned roots, autonomous
+Full-access handoffs, scheduled `new_task` roots, and explicitly tagged
+automation roots; false for user-directed handoffs and human roots), and the
 three independent activity flags. No transcript or workspace paths are returned
 in this view.
 

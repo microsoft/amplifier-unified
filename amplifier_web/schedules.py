@@ -443,7 +443,8 @@ class Schedules:
                 if run is None: continue
                 if run['phase'] == 'skipped': self.changed(); continue
                 if current.get('destination') == 'new_task':
-                    destination = str(uuid.uuid5(uuid.NAMESPACE_URL, 'unified-scheduled-task:' + run['id']))
+                    from .scheduled_destinations import destination_session_id
+                    destination = destination_session_id(run['id'])
                     run = self.store.transition(sid, run['id'], ['claimed'], 'creating', self.clock(), destinationSessionId=destination, interruptionRevision=current['interruptionRevision'], executionRevision=current.get('executionRevision', 0))
                     self.changed()
             if current.get('destination') == 'new_task':

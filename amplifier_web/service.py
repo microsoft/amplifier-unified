@@ -3884,6 +3884,8 @@ class AppService:
                         # prepare qualified this exact source/run/destination under
                         # the app lock. Persist its lineage before the first mount.
                         session['scheduledOrigin'] = {'sessionId': source['id'], 'scheduleId': run['scheduleId'], 'runId': run['id']}
+                        if session.get('sessionKind', 'root') == 'root':
+                            session['agentCreated'] = True
                         if self.assignments.current(source):
                             session['assignmentId'] = self.assignments.reserve_member(source, session['id'], command_id)
                             assignment = self.assignments.load(session['assignmentId'])
