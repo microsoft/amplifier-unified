@@ -54,10 +54,10 @@ try{
   await reach(page.getByRole('group',{name:'App options',exact:true}).getByRole('button',{name:/^Settings(?: \d+ unread items)?$/}),'Settings');
   await page.keyboard.press('Enter');
   const panel=page.locator('.a-settings-experience');await expect(panel).toBeVisible();
-  // Settings groups its pages into six destinations. A page that is not the first
+  // Settings groups its pages into seven destinations. A page that is not the first
   // of its destination is reached from there: by its tab on a wide panel, by the
   // "Settings page" picker on a compact one. Each step is a real key press.
-  for(const [section,destination] of [['ai'],['ai','smart-tools'],['appearance'],['general','workspaces'],['general','voice'],['appearance','notifications'],['privacy'],['updates']]){
+  for(const [section,destination] of [['ai'],['connected-apps'],['appearance'],['general','workspaces'],['general','voice'],['appearance','notifications'],['privacy'],['updates']]){
    const id=destination||section;
    if(await panel.getAttribute('data-compact')==='true'&&await panel.getAttribute('data-settings-index')!=='true'){
     await reach('.a-settings-mobile-head button[aria-label^="Back to "]','Back to Settings');await page.keyboard.press('Enter');await expect(panel).toHaveAttribute('data-settings-index','true');
@@ -75,7 +75,7 @@ try{
    }else if(destination){
     await reach('.a-settings-subnav [data-settings-destination="'+destination+'"]',destination+' page');await page.keyboard.press('Enter');
    }
-   await expect(panel).toHaveAttribute('data-settings-page',id==='ai'?'ai-connections':id);
+   await expect(panel).toHaveAttribute('data-settings-page',id==='ai'?'ai-connections':id==='connected-apps'?'smart-tools':id);
    await expect(panel.locator('.a-settings-page-content:not([hidden])')).toBeVisible();
    const overflow=await panel.evaluate(el=>({scroll:el.scrollWidth,width:el.clientWidth}));assert.ok(overflow.scroll<=overflow.width+1,id+' panel has no horizontal overflow');
    await page.screenshot({path:output+'/'+zoom+'x-'+id+'.png'});

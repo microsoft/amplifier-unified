@@ -34,10 +34,10 @@ try{
  };
  await storage.getByRole('button',{name:/^Session data /}).click();
  await storage.getByRole('searchbox',{name:'Filter storage'}).fill('Shared CLI');
- await storage.getByRole('button',{name:'Shared CLI and Unified history',exact:true}).click();
+ await storage.getByRole('button',{name:'Shared CLI and Amplifier history',exact:true}).click();
  await storage.getByRole('button',{name:info.project,exact:true}).click();
  await expect(storage.getByRole('button',{name:'Review deletion of all project sessions',exact:true})).toBeVisible();
- const before=await reads();await nav.getByRole('button',{name:'Shared CLI and Unified history',exact:true}).click();
+ const before=await reads();await nav.getByRole('button',{name:'Shared CLI and Amplifier history',exact:true}).click();
  await expect(storage.getByRole('button',{name:info.project,exact:true})).toBeVisible();
  await storage.getByRole('button',{name:info.project,exact:true}).click();
  await expect(storage.getByRole('button',{name:'Review deletion of all project sessions',exact:true})).toBeVisible();

@@ -84,7 +84,7 @@ await runJourney({name:'protect-your-data',fixture:'portability_ui_server.py'},a
   await banner.getByRole('button',{name:'Settings',exact:true}).click();
   await sections.getByRole('searchbox',{name:'Find a setting',exact:true}).fill('backup');
   await expect(sections.getByRole('status')).toHaveText('1 setting found');
-  await sections.getByRole('button',{name:'Backup & repair Updates & repair',exact:true}).click();
+  await sections.getByRole('button',{name:/^Backup & repair\b.*Updates & repair/}).click();
   await expect(saved).toHaveText(earlier);
   await backup.click();
   await expect(saved).not.toHaveText(earlier);

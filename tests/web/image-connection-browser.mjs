@@ -30,6 +30,10 @@ try{
  const before=configs(await state());
  await noImageSettings();
  await openSettingsPage(page,'advanced');
+ const aiConfigGroup=page.locator('.a-advanced-group').filter({hasText:'AI configuration'});
+ if(await page.locator('[data-settings-destination="routing"]').isHidden()){
+  await aiConfigGroup.locator(':scope > summary').click();
+ }
  await expect(page.locator('[data-settings-destination="routing"]')).toBeVisible();
  await expect(page.locator('[data-settings-destination="providers"]')).toBeVisible();
  await noImageSettings();

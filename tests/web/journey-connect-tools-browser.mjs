@@ -35,13 +35,13 @@ await runJourney({name:'connect-tools',fixture:'standard_tool_lifecycle_ui_serve
  const field=name=>content.getByRole('textbox',{name,exact:true});
  // What a page says about the last thing the person did.
  const says=text=>content.getByRole('status').filter({hasText:text});
- // Settings opens on the section "AI & tools"; its pages are tabs above the content.
+ // Settings opens on "AI connections"; Smart Tools lives under "Connected apps".
  const openSettings=async()=>{
   await banner.getByRole('button',{name:'Settings',exact:true}).click();
-  await settings.getByRole('navigation',{name:'Settings sections',exact:true}).getByRole('button',{name:'AI & tools',exact:true}).click();
+  await settings.getByRole('navigation',{name:'Settings sections',exact:true}).getByRole('button',{name:'AI connections',exact:true}).click();
   await expect(heading('AI connections')).toBeVisible();
  };
- const tab=async name=>{await content.getByRole('navigation',{name:'AI & tools pages',exact:true}).getByRole('button',{name,exact:true}).click();await expect(heading(name)).toBeVisible()};
+ const section=async(name,pageHeading=name)=>{await settings.getByRole('navigation',{name:'Settings sections',exact:true}).getByRole('button',{name,exact:true}).click();await expect(heading(pageHeading)).toBeVisible()};
  const backInTheChat=async()=>{await expect(settings).toBeHidden();await expect(title('Settings test')).toBeVisible();await expect(box).toHaveText('Find the notes from Monday')};
  // The tool in the list of installed tools, before it has a connection.
  const installed=content.getByRole('region',{name:'Installed tools',exact:true});
@@ -63,7 +63,7 @@ await runJourney({name:'connect-tools',fixture:'standard_tool_lifecycle_ui_serve
  });
  await step('Open Settings and go to the tools: one is installed and not set up, and the catalog offers one more',async()=>{
   await openSettings();
-  await tab('Smart Tools');
+  await section('Connected apps','Smart Tools');
   await expect(notSetUp).toBeVisible();
   await button('Tool catalog').click();
   await expect(content.getByRole('checkbox',{name:'Select Fixture catalog tool',exact:true})).toBeVisible();
@@ -87,7 +87,7 @@ await runJourney({name:'connect-tools',fixture:'standard_tool_lifecycle_ui_serve
  });
  await step('The connection is in the list, not connected yet; connect it: it is ready and offers its tool',async()=>{
   await button('View connections').click();
-  await installed.getByRole('button',{name:'Team notes disconnected',exact:true}).click();
+  await installed.getByRole('button',{name:'Owned local proof Not connected',exact:true}).click();
   await expect(heading('Team notes')).toBeVisible();
   await expect(state('disconnected · 0 tools')).toBeVisible();
   await button('Connect').click();
@@ -124,7 +124,7 @@ await runJourney({name:'connect-tools',fixture:'standard_tool_lifecycle_ui_serve
   await expect(button('Team notes ready · 1 tools')).toBeVisible();
  });
  await step('Go to the AI connections and connect one more service with its key: it is checked, gets a model and joins the list',async()=>{
-  await tab('AI connections');
+  await section('AI connections');
   await expect(content.getByRole('button',{name:/^OpenAI API \(one\) fixture-model · Credentials available/})).toBeVisible();
   await expect(content.getByRole('button',{name:/^Anthropic API/})).toHaveCount(0);
   await button('Connect another service').click();

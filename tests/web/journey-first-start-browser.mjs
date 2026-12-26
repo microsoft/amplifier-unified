@@ -57,9 +57,8 @@ await runJourney({name:'first-start',fixture:'empty_host_ui_server.py',args:['--
   await beside.getByRole('button',{name:'General ›',exact:true}).click();
   await expect(beside.getByRole('heading',{name:'Chat & input',exact:true})).toBeVisible();
  });
- await step('Close the settings and the side panel: the setup chat stays',async()=>{
+ await step('Close the settings tab: closing the last canvas tab collapses the side panel and the setup chat stays',async()=>{
   await beside.getByRole('button',{name:'Close settings',exact:true}).click();
-  await banner.getByRole('button',{name:'Hide canvas',exact:true}).click();
   await expect(beside).toBeHidden();
   await expect(title('Getting started with Amplifier')).toBeVisible();
   await expect(answers).toHaveCount(1);
@@ -77,8 +76,7 @@ await runJourney({name:'first-start',fixture:'empty_host_ui_server.py',args:['--
  });
  await step('Open the AI connections in Settings: the connection is there and nothing is left to set up',async()=>{
   await banner.getByRole('button',{name:'Settings',exact:true}).click();
-  await settings.getByRole('navigation',{name:'Settings sections',exact:true}).getByRole('button',{name:'AI & tools',exact:true}).click();
-  await settings.getByRole('navigation',{name:'AI & tools pages',exact:true}).getByRole('button',{name:'AI connections',exact:true}).click();
+  await settings.getByRole('navigation',{name:'Settings sections',exact:true}).getByRole('button',{name:'AI connections',exact:true}).click();
   await expect(connection(settings)).toBeVisible();
   await expect(getStarted).toHaveCount(0);
   await settings.getByRole('button',{name:'Close panel',exact:true}).click();

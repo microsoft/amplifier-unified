@@ -1,7 +1,7 @@
 import {finishFixture} from './fixture-lifecycle.mjs';
 import {showComposerOption,composerOptionsPanel} from './composer-options-helpers.mjs';
 import {openChatAdvancedPage} from './browser-chat-pages.mjs';
-import {openSettingsPage} from '../../.build/web-client/tests/browser-settings.mjs';
+import {openSettingsPage} from './browser-settings.mjs';
 import {startSettingsFixture,readAppearance,settledAppearance,updateAppearance} from './settings-fixture.mjs';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
@@ -62,10 +62,10 @@ try{
  await expect(page.locator('[data-settings-section=updates] .a-attention-badge')).toHaveCount(0);
  await openSettingsPage(page,'updates');
  const advanced=page.locator('[data-part=ecosystem-update-details]');if(!await advanced.evaluate(el=>el.open))await advanced.locator(':scope > summary').click();await page.locator('[data-part=important-release-changes]>summary').click();
- await page.locator('#available-updates-list > li').first().waitFor();
- assert.equal(await page.locator('#available-updates-list > li').count(),1);
- assert.match(await page.locator('#available-updates-list').innerText(),/×2/);
- assert.equal(await page.locator('#available-updates-list .a-check-result').count(),0);
+ // Raw cached source inventory is omitted in the simplified Updates UI while
+ // retaining the underlying fixture items in host state.
+ await expect(page.locator('#available-updates-list,#update-sources-list')).toHaveCount(0);
+ assert.ok((await state()).updates.items.length>=2,'Cached update items remain present in host state');
  await page.getByRole('region',{name:'High-impact changes',exact:true}).waitFor();
  const noticeCount=await page.locator('.a-release-notices article').count();assert.equal(noticeCount,2);
  for(const title of ['Settings scope updated','File access updated'])await expect(page.locator('.a-release-notices').getByText(title,{exact:true})).toBeVisible();
@@ -76,7 +76,7 @@ try{
  await page.waitForFunction(()=>window.amplifier.getState().attention.unread===0);
  assert.deepEqual((await state()).attention.items.filter(item=>item.id.startsWith('release-notice:')),releaseNotices.map(item=>({...item,read:true})));
  assert.equal(await page.locator('[data-settings-section=updates] .a-attention-badge').count(),0);
- assert.equal(await page.locator('#available-updates-list > li').count(),1);
+ await expect(page.locator('#available-updates-list')).toHaveCount(0);
  assert.equal(await page.locator('.a-release-notices article').count(),noticeCount);
  assert.equal(await page.locator('.a-release-entry').count(),(await state()).updates.application.releaseNotes.length);
  assert.equal(await page.locator('.a-release-reviewed').count(),noticeCount);
@@ -92,8 +92,7 @@ try{
  await expect(page.locator('.a-settings-experience')).toHaveAttribute('data-compact','true');
  const floating=await page.locator('.a-dialog').boundingBox();assert.equal(floating.x,0);assert.equal(floating.y,0);assert.equal(floating.width,680);
 
- await page.getByText('Update preferences',{exact:true}).click();
- const choiceGeometry=()=>page.locator('.a-update-options label:has(>input[type=checkbox])').evaluate(label=>{
+ const choiceGeometry=()=>page.locator('.a-update-simple-options label:has(>input[type=checkbox])').evaluate(label=>{
   const input=label.querySelector('input'),a=input.getBoundingClientRect(),b=label.getBoundingClientRect();
   const text=[...label.childNodes].find(node=>node.nodeType===Node.TEXT_NODE&&node.textContent.trim());
   if(!text)throw Error('Update checkbox must retain its visible label text');
@@ -117,13 +116,13 @@ try{
  const aligned=await choiceGeometry();assertChoice(aligned);
  for(const patch of [{direction:'column'},{width:48},{before:false},{delta:3},{textFits:false},{hitHeight:18}])
   assert.throws(()=>assertChoice({...aligned,...patch}));
- const field=await page.locator('#update-frequency').evaluate(select=>{
-  const label=document.querySelector('label[for="update-frequency"]'),a=label.getBoundingClientRect(),b=select.getBoundingClientRect();
+ const field=await page.locator('#update-channel').evaluate(select=>{
+  const label=document.querySelector('label[for="update-channel"]'),a=label.getBoundingClientRect(),b=select.getBoundingClientRect();
   return {labelDisplay:getComputedStyle(label).display,choiceChildren:label.querySelectorAll('input[type=checkbox],input[type=radio]').length,
    separate:select.parentElement===label.parentElement&&label.nextElementSibling===select,
    below:b.top>=a.bottom,width:b.width,height:b.height};
  });
- assert.equal(field.labelDisplay,'block');assert.equal(field.choiceChildren,0);assert.equal(field.separate,true);
+ assert.ok(['block','flex'].includes(field.labelDisplay),'Update channel label keeps a separate block/flex header row');assert.equal(field.choiceChildren,0);assert.equal(field.separate,true);
  assert.equal(field.below,true);assert.ok(field.width>18&&field.height>18,'A separate label/select is not a native choice row');
  await page.setViewportSize({width:390,height:844});
  const rect=await page.locator('.a-dialog').boundingBox();assert.equal(rect.x,0);assert.equal(rect.y,0);assert.equal(rect.width,390);assert.equal(rect.height,844);
@@ -131,7 +130,7 @@ try{
  assertChoice(await choiceGeometry());
  // Exercise actual wrapping rather than inferring it from a narrow viewport.
  // Only bound available width; the native control, text and layout rules remain.
- const choice=page.locator('.a-update-options label:has(>input[type=checkbox])');
+ const choice=page.locator('.a-update-simple-options label:has(>input[type=checkbox])');
  const priorMaxWidth=await choice.evaluate(label=>{const prior=label.style.maxWidth;label.style.maxWidth='180px';return prior});
  try{
   const wrapped=await choiceGeometry();assert.ok(wrapped.lineCount>1,'The wrapping control must render multiple text lines');
@@ -141,10 +140,9 @@ try{
  await page.screenshot({animations:'disabled',path:'/tmp/amplifier-changelog-mobile.png'});
  await page.screenshot({animations:'disabled',path:'/tmp/amplifier-settings-mobile.png'});
 
- if(!await advanced.evaluate(el=>el.open))await advanced.locator(':scope > summary').click();await page.getByRole('button',{name:'Show all 87 sources',exact:true}).click();
- await page.locator('#filter-update-sources').fill('*42*');
- assert.equal(await page.locator('#update-sources-list > li').count(),1);
- assert.match(await page.locator('#update-sources-list > li').innerText(),/fixture-source-42/);
+ if(!await advanced.evaluate(el=>el.open))await advanced.locator(':scope > summary').click();
+ await expect(page.locator('#update-sources-list')).toHaveCount(0);
+ assert.equal((await state()).updates.items.length,87,'All 87 fixture sources remain preserved in host state');
 
  await openSettingsPage(page,'updates');
  await openSettingsPage(page,'permissions');

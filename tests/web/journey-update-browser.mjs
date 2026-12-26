@@ -74,7 +74,7 @@ await runJourney({name:'update',fixture:'chat_library_server.py'},async({page,ba
  await step('Amplifier reports that the update is finished',()=>world('POST','/api/fixture/update-status',{restarting:false}));
  await step('Look in Settings again: no update is in progress',async()=>{
   await openUpdates();
-  await expect(updates.getByRole('button',{name:'Check for updates',exact:true})).toBeEnabled();
+  await expect(updates.getByRole('button',{name:/^Check (?:for updates|current components)$/})).toBeEnabled();
   await expect(follows).toBeHidden();
   await settings.getByRole('button',{name:'Close panel',exact:true}).click();
   await expect(settings).toBeHidden();

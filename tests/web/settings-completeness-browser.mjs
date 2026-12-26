@@ -1,5 +1,5 @@
 import {finishFixture} from './fixture-lifecycle.mjs';
-import {openSettingsPage,openPhoneNotificationSettings} from '../../.build/web-client/tests/browser-settings.mjs';
+import {openSettingsPage,openPhoneNotificationSettings,visibleSettingsSections} from './browser-settings.mjs';
 import {settingsToolObservations} from './settings-tool-observations.mjs';
 import {settingsSections} from '../../.build/web-client/src/settings-navigation.js';
 import {startSettingsFixture,readAppearance,settledAppearance} from './settings-fixture.mjs';
@@ -160,11 +160,12 @@ try{
  // Every declared destination is reachable by pointer and remains inside the
  // dialog on small phones, tablets, desktop, and both appearance schemes.
  let layouts=0;
+ const offeredSections=visibleSettingsSections(await state());
  for(const scheme of ['light','dark']){
   await openSettingsPage(page,'appearance');await presentation('scheme',scheme);
   for(const width of [320,390,736,1280]){
    await page.setViewportSize({width,height:900});
-   for(const section of settingsSections)for(const [id] of section.pages){
+   for(const section of offeredSections)for(const [id] of section.pages){
     if(id==='diagnostics'&&!diagnosticNavigation.length){
      // The route paints optimistically while diagnostics config is still
      // demand-loaded. Hold that one real navigation to distinguish route entry

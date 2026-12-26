@@ -1,4 +1,4 @@
-import {openSettingsPage} from '../../.build/web-client/tests/browser-settings.mjs';
+import {openSettingsPage} from './browser-settings.mjs';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {fileURLToPath} from 'node:url';
@@ -23,19 +23,29 @@ try{
  await page.waitForFunction(()=>window.amplifier.getState().view?.setupJourney==='connect');
  await openSettingsPage(page,'updates');
  const details=page.locator('[data-part=ecosystem-update-details]');
- if(!await details.evaluate(el=>el.open))await details.locator(':scope > summary').click();
- await expect(page.getByRole('heading',{name:'Other cached sources',exact:true})).toBeVisible();
- await expect(page.locator('#update-issues-list li')).toHaveCount(1);
- await expect(page.locator('#update-issues-list')).toContainText('Configured bundle');
- await expect(page.locator('#unknown-source-issues-list li')).toHaveCount(2);
- await expect(page.locator('#unknown-source-issues-list')).toContainText('Historical branch');
- await expect(page.locator('#unknown-source-issues-list')).toContainText('Tracked source changes are preserved.');
- await expect(page.locator('#available-updates-list')).toContainText('Indirect dependency');
+ // Raw cached source inventory is intentionally omitted from the simplified
+ // Updates UI while preserving the underlying source items in host state.
+ await expect(details).toBeVisible();
+ await expect(details).not.toHaveAttribute('open','');
+ await expect(page.locator('#update-issues-list,#unknown-source-issues-list,#available-updates-list,#update-sources-list')).toHaveCount(0);
+ await expect.poll(()=>page.evaluate(()=>(window.amplifier.getState().updates?.items||[]).length)).toBe(5);
+ const initialItems=await page.evaluate(()=>window.amplifier.getState().updates?.items||[]);
+ assert.equal(initialItems.length,5,'All five cached source items remain preserved in host state');
+ assert.ok(initialItems.some(item=>item.label==='Configured bundle'&&item.status==='check_failed'));
+ assert.ok(initialItems.some(item=>item.label==='Historical branch'&&item.usage==='unknown'));
+ assert.ok(initialItems.some(item=>item.label==='Edited dependency'&&item.usage==='unknown'));
+ assert.ok(initialItems.some(item=>item.label==='Indirect dependency'&&item.status==='update'));
+ assert.ok(initialItems.some(item=>item.label==='Pinned dependency'&&item.status==='pinned'));
  await expect(page.getByRole('button',{name:'Update Amplifier',exact:true})).toBeEnabled();
- await expect(page.getByRole('button',{name:'Show all 5 sources',exact:true})).toHaveAttribute('aria-expanded','false');
- await page.getByRole('heading',{name:'Other cached sources',exact:true}).locator('..').scrollIntoViewIfNeeded();
+ await details.locator(':scope > summary').click();
+ await expect(details).toHaveAttribute('open','');
+ await expect(details.getByRole('button',{name:'Copy diagnostics',exact:true})).toBeVisible();
+ await expect(page.locator('#update-issues-list,#unknown-source-issues-list,#available-updates-list,#update-sources-list')).toHaveCount(0);
+ await details.scrollIntoViewIfNeeded();
  await page.screenshot({animations:'disabled',path:'/tmp/amplifier-cache-usage-desktop.png'});
- await page.getByRole('button',{name:'Check for updates',exact:true}).click();
+ const check=page.locator('button[data-action="updates.check"]');
+ await expect(check).toBeEnabled();
+ await check.click();
  await expect.poll(async()=>await (await page.request.get(url+'/fixture')).json()).toEqual(['check']);
  // The check publishes authoritative health for the deliberately failed source
  // rows. The same install action is then labeled "Try update again"; wait for
@@ -47,14 +57,14 @@ try{
  await install.click();
  await expect.poll(async()=>await (await page.request.get(url+'/fixture')).json()).toEqual(['check','install']);
  await page.setViewportSize({width:390,height:844});
- await page.getByRole('heading',{name:'Other cached sources',exact:true}).locator('..').scrollIntoViewIfNeeded();
+ await details.scrollIntoViewIfNeeded();
  assert.ok(await page.locator('.a-dialog').evaluate(el=>el.scrollWidth<=el.clientWidth));
  await page.screenshot({animations:'disabled',path:'/tmp/amplifier-cache-usage-mobile.png'});
- await page.getByRole('button',{name:'Show all 5 sources',exact:true}).click();
- await expect(page.locator('#update-sources-list li')).toHaveCount(5);
- await expect(page.locator('#update-sources-list')).toContainText('Pinned dependency');
+ const finalItems=await page.evaluate(()=>window.amplifier.getState().updates?.items||[]);
+ assert.equal(finalItems.length,5,'Pinned and unknown source rows remain intact after check/install');
+ assert.ok(finalItems.some(item=>item.label==='Pinned dependency'&&item.status==='pinned'));
  assert.deepEqual(errors,[]);
- console.log('Cache usage UI passed: configured/unknown grouping, visible failures with inventory collapsed, indirect updates installable, synthetic check/install controls, preserved pins, desktop and mobile layout.');
+ console.log('Cache usage UI passed: raw source inventory omitted while preserving host items, indirect updates installable, synthetic check/install controls, preserved pins, desktop and mobile layout.');
 }catch(error){failure=error;throw error}
 finally{
  const cleanupErrors=[];

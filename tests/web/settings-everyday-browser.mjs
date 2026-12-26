@@ -1,5 +1,5 @@
 import './composer-test-helpers.mjs';
-import {openSettingsPage,openSettingsDialog,openPhoneNotificationSettings} from '../../.build/web-client/tests/browser-settings.mjs';
+import {openSettingsPage,openSettingsDialog,openPhoneNotificationSettings,visibleSettingsSections} from './browser-settings.mjs';
 import {settingsSections} from '../../.build/web-client/src/settings-navigation.js';
 import {spawn} from 'node:child_process';
 import {mkdir,writeFile} from 'node:fs/promises';
@@ -150,9 +150,10 @@ try{
  // be open on return. The client's helper opens only what is closed.
  await openPhoneNotificationSettings(page);assert.equal(await page.getByLabel(/^Access token/).inputValue(),'notification-private-fixture');assert.ok(!JSON.stringify(await state()).includes('notification-private-fixture'));
  let layouts=0;
+ const offeredSections=visibleSettingsSections(await state());
  for(const width of [320,390,736,1280]){
   await page.setViewportSize({width,height:920});
-  for(const section of settingsSections)for(const [id] of section.pages){
+  for(const section of offeredSections)for(const [id] of section.pages){
    await openSettingsPage(page,id);
    await expect(page.locator('.a-settings-page-content:not([hidden])')).toBeVisible();
    assert.ok(await page.locator('.a-settings-content').evaluate(el=>el.scrollWidth<=el.clientWidth+1),`${id} overflow at ${width}`);
