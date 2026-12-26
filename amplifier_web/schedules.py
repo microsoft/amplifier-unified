@@ -415,9 +415,11 @@ class Schedules:
             sid = schedule['sessionId']
             session = self.app._session(sid)
             if session.get('configurationBusy') or session.get('fileAccessPending') or session.get('status') in {'working', 'starting', 'running', 'busy', 'stopping'}: continue
+            if schedule.get('destination') != 'new_task':
+                session = self.app._session(sid, hydrate=True)
             try:
                 if handoff := schedule.get('authorization', {}).get('handoff'):
-                    await self.app.history.ensure_loaded(handoff['senderSessionId'])
+                    await self.app.history.ensure_loaded(handoff['senderSessionId'], hydrate=True)
                 task = await self.task(sid, schedule)
             except Exception as exc:
                 async with self.app.lock:
@@ -435,7 +437,7 @@ class Schedules:
                 # Refresh authoritative schedule after asynchronous runtime reads.
                 current = self.store.get(sid, schedule['id'])
                 if current['revision'] != schedule['revision'] or current['status'] != 'active': continue
-                owner = self.app._session(sid)
+                owner = self.app._session(sid, hydrate=current.get('destination') != 'new_task')
                 reason = self.dependency_reason(owner, task, current)
                 if reason:
                     self.store.review(sid, current['id'], reason, self.clock()); self.changed(); continue
@@ -454,6 +456,7 @@ class Schedules:
                 run, session, task = prepared
             async with self.app.lock:
                 target = session['id']
+                session = self.app._session(target, hydrate=True)
                 # This is the durable handoff boundary. A crash from this point
                 # leaves an uncertain input; retries never send it again.
                 run = self.store.transition(sid, run['id'], ['claimed', 'creating'], 'submitting', self.clock(), interruptionRevision=current['interruptionRevision'], executionRevision=current.get('executionRevision', 0), destinationInterruptionRevision=run.get('destinationInterruptionRevision', session.get('interruptionRevision', 0)), destinationExecutionRevision=run.get('destinationExecutionRevision', session.get('executionRevision', 0)), taskId=task['id'], taskRevision=task['revision'])

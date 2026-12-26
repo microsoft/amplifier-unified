@@ -1040,8 +1040,8 @@ class AppService:
 
     @measured('browser.snapshot')
     def browser_state(self, session_id=None):
-        # Full/session and non-web reads may hydrate an existing owner in place
-        # midway through projection. Only the bound web display is read-only.
+        # Full/session and non-web reads bypass the bound-web read frame; cold
+        # session rows are materialized into detached copies by browser_state.
         client = self.clients.current_record()
         if session_id is not None or client is None or client['kind'] != 'web':
             return self._browser_state(session_id)
@@ -2062,7 +2062,7 @@ class AppService:
                  'executionRevision': session.get('executionRevision', 0)}
         return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
-    def _session(self, sid=None, *, hydrate=True, allow_deleting=False):
+    def _session(self, sid=None, *, hydrate=False, allow_deleting=False):
         sid = sid or self.state["selectedSessionId"]
         from .session_identity import resolve
         try:
@@ -4037,11 +4037,13 @@ class AppService:
                     raise AppError('The Amplifier runtime is unavailable.')
                 if session.get('ownership', {}).get('status') in {'taking-over', 'yielding', 'yield-failed'}:
                     raise AppError('An ownership change is already in progress.', 409)
+                snapshot = copy.deepcopy(session)
                 session['ownership'] = {'status': 'taking-over'}
-                session.pop('error', None)
-                session.pop('failure', None)
-                session.pop('health', None)
-                pending.append((self._takeover, (copy.deepcopy(session),)))
+                snapshot['ownership'] = {'status': 'taking-over'}
+                for field in ('error', 'failure', 'health'):
+                    session.pop(field, None)
+                    snapshot.pop(field, None)
+                pending.append((self._takeover, (snapshot,)))
             elif action in MESSAGE_INTERACTIONS:
                 if reveal_message:
                     session = self._session(args["sessionId"])
@@ -7545,7 +7547,7 @@ class AppService:
         async with self.lock:
             if work_paused(self.state):
                 raise AppError("An ecosystem update is activating. Please retry in a moment.",409)
-            session = self._session(session_id)
+            session = self._session(session_id, hydrate=True)
             self._check_voice_owner(session['id'], transfer_id)
             if self.assignments.blocked(session):
                 raise AppError('This assignment is stopped.', 409, code='assignment_stopped')

@@ -105,7 +105,7 @@ async def drain(service, sid, explicit_resume=False):
     reconsider = False
     try:
         async with service.lock:
-            session = service._session(sid)
+            session = service._session(sid, hydrate=True)
             queue = _queue(session)
             if not ready(service, session, explicit_resume):
                 return

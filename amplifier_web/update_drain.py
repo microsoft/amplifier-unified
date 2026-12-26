@@ -569,7 +569,7 @@ async def finish(manager, reason):
         from .external_conversation import is_shared
         for sid, identity in drain['messages']:
             async with service.lock:
-                session = service._session(sid)
+                session = service._session(sid, hydrate=True)
                 message = find_message(session, identity)
                 if not message or message.get('delivery', {}).get('status') != 'queued_for_update':
                     continue
@@ -614,7 +614,7 @@ async def finish(manager, reason):
 async def defer_send(service, sid, identity, preserve_draft=False):
     from .message_delivery import find_message
     async with service.lock:
-        session = service._session(sid)
+        session = service._session(sid, hydrate=True)
         message = find_message(session, identity)
         if held(service):
             # Adopt the currently owning attempt only while its gate is active.

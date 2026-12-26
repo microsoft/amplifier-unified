@@ -447,7 +447,7 @@ class Questions:
     def dispatch(self, action, args, origin, client_id, pending):
         from .errors import AppError
         app = self.app
-        session = app._session(args["sessionId"])
+        session = app._session(args["sessionId"], hydrate=action == "question.answer")
         if action.startswith('question.attachment.'):
             return self.attachment_command(action, args, origin)
         if action == "question.create":

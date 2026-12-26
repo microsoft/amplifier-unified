@@ -1266,7 +1266,7 @@ class AutomaticHistory:
                         session.update(historyLoading=False, historyError='Could not read the saved chat. Its original files are unchanged. Try Refresh.')
                         self.service._publish_changes(sessions={session_id}, detail_only=True)
 
-    async def ensure_loaded(self, session_id, *, hydrate=True):
+    async def ensure_loaded(self, session_id, *, hydrate=False):
         # Passive append owners still verify the canonical native revision, but
         # may resolve individual cold fields when used instead of loading every
         # saved execution/configuration/catalog payload up front.

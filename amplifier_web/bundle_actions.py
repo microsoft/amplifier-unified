@@ -62,7 +62,7 @@ async def perform(management, action, args):
     app = management.service
     sid = args['sessionId']
     async with app.lock:
-        current = app._session(sid)
+        current = app._session(sid, hydrate=True)
         if current.get('pendingConfiguration', {}).get('phase') in {'queued', 'applying'}:
             raise ValueError('Cancel or finish the queued module changes before changing bundles.')
         if not management.configuration_idle(current):

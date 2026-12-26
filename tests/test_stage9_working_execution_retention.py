@@ -918,3 +918,437 @@ def test_native_activity_v3_nan_parity():
     assert not dict.__contains__(session, 'execution')
     assert execution_working_set.snapshot(session)['aggregateUsage'] == expected['execution']['aggregateUsage']
     db.close()
+
+
+async def test_execution_ingest_detaches_nested_payload_so_promotion_succeeds(tmp_path, monkeypatch):
+    """execution.ingest must detach nested dicts/lists from payload so exclusively_owned() promotes on runtime saves."""
+    from amplifier_web import cold_display, execution
+
+    app, sid, _ = await _seed_cold_v3_service(tmp_path, monkeypatch)
+    try:
+        session = app._session(sid, hydrate=True)
+        assert dict.__contains__(session, 'execution')
+        assert getattr(session, '_working_execution', None) is None
+
+        # Simulate on_runtime_event keeping `payload` alive on the stack during save/committed().
+        payload = {
+            'id': 'stage10-llm-1',
+            'kind': 'llm',
+            'turnId': 'turn-0',
+            'sessionId': sid,
+            'rootSessionId': sid,
+            'producerId': 'prod-stage10',
+            'phase': 'running',
+            'liveObservation': True,
+            'revision': 1,
+            'usage': {'inputTokens': 42, 'outputTokens': 10},
+            'failure': {'code': 'none', 'tags': ['a', 'b']},
+            'assignmentReservation': {'slots': 1},
+        }
+        assert execution.ingest(session, payload) is True
+        assert cold_display.exclusively_owned(session, 'execution') is True
+        # Mutating the caller's payload after ingest must never alter stored execution state.
+        payload['usage']['inputTokens'] = 999999
+        assert session['execution']['nodes'][-1]['usage']['inputTokens'] == 42
+
+        # End-to-end via on_runtime_event: must promote hydrated execution back to cold v3 + WorkingExecution!
+        live_payload = {
+            'id': 'stage10-llm-2',
+            'kind': 'llm',
+            'turnId': 'turn-0',
+            'sessionId': sid,
+            'rootSessionId': sid,
+            'producerId': 'prod-stage10',
+            'phase': 'running',
+            'liveObservation': True,
+            'revision': 1,
+            'usage': {'inputTokens': 100, 'outputTokens': 25},
+        }
+        await app.on_runtime_event('execution.event', live_payload)
+        await app._flush_pending_progress()
+        assert not dict.__contains__(session, 'execution'), (
+            'on_runtime_event save must promote hydrated execution into cold v3 / WorkingExecution'
+        )
+        assert getattr(session, '_working_execution', None) is not None
+    finally:
+        await app.close()
+
+
+async def test_default_session_operations_coordination_and_browser_state_preserve_working_execution(
+    tmp_path, monkeypatch,
+):
+    """Default _session(), ensure_loaded(), operations.sources(), coordination.snapshot(), and browser_state(session_id=) stay cold."""
+    app, sid, _ = await _seed_cold_v3_service(tmp_path, monkeypatch)
+    try:
+        session = app._session(sid)
+        assert not dict.__contains__(session, 'execution')
+        assert not dict.__contains__(session, 'messages')
+        owner = execution_working_set.working(session)
+        assert owner is not None
+
+        await app.history.ensure_loaded(sid)
+        assert not dict.__contains__(session, 'execution')
+        assert getattr(session, '_working_execution', None) is owner
+
+        _ = app.operations.sources(sid)
+        assert not dict.__contains__(session, 'execution')
+        assert getattr(session, '_working_execution', None) is owner
+
+        _ = app.coordination.snapshot({'sessionId': sid}, include_results=False)
+        assert not dict.__contains__(session, 'execution')
+        assert getattr(session, '_working_execution', None) is owner
+
+        src = app.collaboration.source({'sessionId': sid}, 'agent', sid)
+        assert src is session
+        assert not dict.__contains__(session, 'execution')
+        assert getattr(session, '_working_execution', None) is owner
+
+        auth_target = app.collaboration.authorize(session, {'sessionId': sid})
+        assert auth_target is session
+        assert not dict.__contains__(session, 'execution')
+        assert getattr(session, '_working_execution', None) is owner
+
+        # browser_state(session_id=sid) must keep WorkingExecution intact AND match hydrated output!
+        cold_snap = app.browser_state(session_id=sid)
+        assert not dict.__contains__(session, 'execution')
+        assert getattr(session, '_working_execution', None) is owner
+        cold_row = next(r for r in cold_snap['sessions'] if r['id'] == sid)
+        assert not any(k.startswith('_cold') for k in cold_row)
+        assert len(cold_row['execution']['nodes']) >= 128
+
+        # Hydrate explicitly and compare browser_state(session_id=sid) output for exact parity.
+        app._session(sid, hydrate=True)
+        assert dict.__contains__(session, 'execution')
+        hot_snap = app.browser_state(session_id=sid)
+        hot_row = next(r for r in hot_snap['sessions'] if r['id'] == sid)
+        assert cold_row == hot_row
+    finally:
+        await app.close()
+
+
+def test_execution_ingest_detaches_immutable_tuples_for_exclusively_owned():
+    """Nested tuples of immutables in event payloads must be detached so exclusively_owned() succeeds."""
+    from amplifier_web import cold_display, execution
+
+    session = {'id': 's-tuple'}
+    event = {'id': 'n-tuple', 'kind': 'tool', 'input': {'tags': ('a', 'b')}}
+    assert execution.ingest(session, event) is True
+    assert session['execution']['nodes'][0]['input']['tags'] == ('a', 'b')
+    assert session['execution']['nodes'][0]['input']['tags'] is not event['input']['tags']
+    assert cold_display.exclusively_owned(session, 'execution') is True
+
+
+async def test_corrupt_cold_body_fails_before_mutating_takeover_or_voice_delegate(tmp_path, monkeypatch):
+    """Unreadable cold bodies must fail before mutating session.takeover or voice_delegate state/receipts."""
+    from amplifier_web.resource_files import root
+    from amplifier_web.service import AppService
+
+    app = AppService(tmp_path / 'app', workspace=tmp_path)
+    try:
+        for name in ('other', 'take', 'voice'):
+            row = app._new_session({})
+            row.update(
+                id=name,
+                runtimeSessionId=name,
+                status='idle',
+                approvals=[],
+                workers=[],
+                messages=[{'id': f'{name}-{n}', 'role': 'user', 'text': 'x' * 1000, 'createdAt': n} for n in range(80)],
+                execution={'nodes': [], 'turns': []},
+                configuration={'plan': {'tools': ['t' * 20000]}},
+            )
+            app.state['sessions'].append(row)
+        app.state['selectedSessionId'] = 'other'
+        app._publish()
+        with monkeypatch.context() as ctx:
+            ctx.setattr(app.cold_display, 'RECENT_LIMIT', 0)
+            app.cold_display.retire(force=True)
+
+        take_row = app._session('take')
+        take_row['ownership'] = {'status': 'blocked', 'reason': 'busy'}
+        take_row['error'] = 'original error'
+        take_path = root(app.db) / (dict.get(take_row, MARKER)['messages']['$resource'] + '.json')
+        take_saved = take_path.read_bytes()
+        take_path.write_text('[{"id":"tampered","text":"bad"}]')
+
+        class _FakeRuntime:
+            workers, _preparations = {}, {}
+            async def takeover(self, *args, **kwargs):
+                pass
+            async def close(self):
+                pass
+
+        app.runtime = _FakeRuntime()
+        scheduled = []
+        monkeypatch.setattr(app, '_task', lambda coro: (scheduled.append(coro), coro.close())[0])
+        with pytest.raises(ValueError, match='display payload changed'):
+            await app.dispatch('session.takeover', {'id': 'take'})
+        assert take_row['ownership'] == {'status': 'blocked', 'reason': 'busy'}
+        assert take_row['error'] == 'original error'
+        assert not scheduled
+        take_path.write_bytes(take_saved)
+        res = await app.dispatch('session.takeover', {'id': 'take'})
+        assert res['accepted'] is True
+        assert not dict.__contains__(take_row, 'messages')
+
+        voice_row = app._session('voice')
+        voice_path = root(app.db) / (dict.get(voice_row, MARKER)['configuration']['$resource'] + '.json')
+        voice_saved = voice_path.read_bytes()
+        voice_path.unlink()
+        scheduled.clear()
+        with pytest.raises(FileNotFoundError):
+            await app.voice_delegate('do it', 'cmd-v-stage10', session_id='voice')
+        assert app.db.execute("SELECT 1 FROM commands WHERE id='cmd-v-stage10'").fetchone() is None
+        assert dict.get(voice_row, 'status') == 'idle'
+        assert not scheduled
+        voice_path.write_bytes(voice_saved)
+        reply = await app.voice_delegate('do it', 'cmd-v-stage10', session_id='voice')
+        assert 'duplicate' not in reply and len(scheduled) == 1
+    finally:
+        await app.close()
+
+
+async def test_corrupt_cold_body_fails_before_mutating_bundle_worktree_question_or_external_drain(tmp_path, monkeypatch):
+    """Unreadable cold bodies must fail before mutating bundle.switch, worktree.handoff, question.answer, or external drain."""
+    from amplifier_web.bundle_actions import perform as bundle_perform
+    from amplifier_web.management import Management
+    from amplifier_web.resource_files import root
+    from amplifier_web.service import AppService
+
+    class _FakeRuntime:
+        workers, _preparations = {}, {}
+
+        def __init__(self):
+            self.sent = []
+
+        async def send(self, session, text, input_id, emit):
+            self.sent.append(input_id)
+
+        async def close(self):
+            pass
+
+    runtime = _FakeRuntime()
+    app = AppService(tmp_path / 'app', runtime=runtime, workspace=tmp_path)
+    app.management = Management(app)
+    try:
+        for name in ('other', 'sw', 'wt', 'qa', 'ext'):
+            row = app._new_session({})
+            row.update(
+                id=name,
+                runtimeSessionId=name,
+                status='idle',
+                approvals=[],
+                workers=[],
+                messages=[{'id': f'{name}-{n}', 'role': 'user', 'text': 'x' * 1000, 'createdAt': n,
+                           'inputOrigin': 'ui'} for n in range(80)],
+                execution={'nodes': [{'id': f'{name}-n-{i}', 'kind': 'tool', 'summary': 'z' * 500} for i in range(80)],
+                           'turns': []},
+                configuration={'plan': {'tools': [f'{name}-' + 't' * 20000]}},
+            )
+            app.state['sessions'].append(row)
+        app.state['selectedSessionId'] = 'other'
+        app._publish()
+        with monkeypatch.context() as ctx:
+            ctx.setattr(app.cold_display, 'RECENT_LIMIT', 0)
+            app.cold_display.retire(force=True)
+
+        def _damage(row, field):
+            meta = dict.get(row, MARKER)[field]
+            path = root(app.db) / (meta['$resource'] + '.json')
+            saved = path.read_bytes()
+            path.write_text('[{"id":"tampered","text":"bad"}]')
+            return path, saved
+
+        # 1. bundle.switch must leave no configurationBusy / bundleChange on corrupt messages.
+        sw_row = app._session('sw')
+        assert not dict.__contains__(sw_row, 'messages')
+        sw_path, sw_saved = _damage(sw_row, 'messages')
+        with pytest.raises(ValueError, match='display payload changed'):
+            await bundle_perform(app.management, 'bundle.switch', {'sessionId': 'sw', 'bundle': 'work'})
+        assert dict.get(sw_row, 'configurationBusy') is None
+        assert dict.get(sw_row, 'bundleChange') is None
+        sw_path.write_bytes(sw_saved)
+        assert app.management.configuration_idle(sw_row)
+
+        # 2. worktree.handoff must leave no pending receipt / configurationBusy on corrupt configuration.
+        wt_row = app._session('wt')
+        assert not dict.__contains__(wt_row, 'configuration')
+        wt_path, wt_saved = _damage(wt_row, 'configuration')
+        launched = []
+        monkeypatch.setattr(app.worktrees, 'launch', lambda record, session: launched.append(record['id']))
+        with pytest.raises(ValueError, match='display payload changed'):
+            await app.worktrees.handoff('worktree.handoff', {'sessionId': 'wt', 'expectedExecutionRevision': 0},
+                                        'ui', 'cmd-wt-stage10')
+        assert not dict.get(wt_row, 'configurationBusy')
+        assert not app.worktrees.receipts('wt')
+        assert not launched
+        wt_path.write_bytes(wt_saved)
+
+        # 3. question.answer must leave question pending at revision 1 on corrupt configuration.
+        question = (await app.dispatch('question.create', {
+            'sessionId': 'qa', 'prompt': 'Which report?', 'required': True,
+            'dependency': 'Generate the chosen report',
+            'options': [{'id': 'short', 'label': 'Summary'}, {'id': 'full', 'label': 'Full report'}],
+        }))['result']
+        with monkeypatch.context() as ctx:
+            ctx.setattr(app.cold_display, 'RECENT_LIMIT', 0)
+            app.cold_display.retire(force=True)
+        qa_row = app._session('qa')
+        qa_path, qa_saved = _damage(qa_row, 'configuration')
+        qa_args = {'sessionId': 'qa', 'id': question['id'], 'expectedRevision': 1, 'optionId': 'short'}
+        with pytest.raises(ValueError, match='display payload changed'):
+            await app.dispatch('question.answer', qa_args, command_id='answer-stage10')
+        stored_q = app.questions.store.get('qa', question['id'])
+        assert stored_q['status'] == 'pending' and stored_q['revision'] == 1
+        assert dict.get(qa_row, 'status') == 'idle'
+        assert app.db.execute("SELECT 1 FROM commands WHERE id='answer-stage10'").fetchone() is None
+        assert not runtime.sent
+        qa_path.write_bytes(qa_saved)
+        answered = (await app.dispatch('question.answer', qa_args, command_id='answer-stage10'))['result']
+        assert answered['status'] == 'answered'
+
+        # 4. collaboration._prepare_external_drain must leave receipt queued when execution is missing.
+        ext_row = app._session('ext')
+        ext_row['messages'].append({
+            'id': 'm-ext-1', 'role': 'user', 'text': 'hello ext',
+            'inputId': 'peer-ext-1', 'recipientAgentId': 'agent-1',
+        })
+        ext_row['externalAgent'] = {'participation': 'single', 'status': 'idle', 'activeAgentId': 'agent-1'}
+        app._publish_changes(sessions={'ext'})
+        with monkeypatch.context() as ctx:
+            ctx.setattr(app.cold_display, 'RECENT_LIMIT', 0)
+            app.cold_display.retire(force=True)
+        ext_meta = dict.get(ext_row, MARKER)['execution']
+        if ext_meta.get('executionProjection') == 3:
+            from amplifier_web import execution_store
+            execution_store.delete_session(app.db, 'ext')
+            app.db.commit()
+        else:
+            (root(app.db) / (ext_meta['$resource'] + '.json')).unlink()
+        receipt = {
+            'commandAction': 'coordination.send',
+            'requestId': 'peer-ext-1',
+            'inputId': 'peer-ext-1',
+            'delivery': 'queued',
+            'target': {'sessionId': 'ext'},
+        }
+        app.collaboration.insert('peer-ext-1', 'fp-peer-ext-1', receipt)
+        app.db.commit()
+        monkeypatch.setattr(app.external_conversations, 'selected', lambda s, r=None: ({'id': 'agent-1'}, None, None))
+        monkeypatch.setattr(app.external_conversations, 'guard', lambda *a, **kw: None)
+        with pytest.raises((ValueError, FileNotFoundError)):
+            app.collaboration._prepare_external_drain('ext', 'peer-ext-1', ext_row, receipt)
+        saved_receipt = app.collaboration.receipt('peer-ext-1')
+        assert saved_receipt['delivery'] == 'queued'
+        assert 'admissionOrder' not in saved_receipt
+    finally:
+        await app.close()
+
+
+async def test_corrupt_cold_body_fails_before_claiming_scheduled_run(tmp_path, monkeypatch):
+    """Unreadable cold bodies on an existing-task schedule must fail before store.claim() advances nextDue."""
+    from amplifier_web.resource_files import root
+    from test_schedules import fixture, schedule
+
+    app, runtime, now, sid = await fixture(tmp_path, monkeypatch)
+    try:
+        other = app._new_session({'title': 'Other'})
+        app.state['sessions'].append(other)
+        row = app._session(sid, hydrate=True)
+        row['messages'] = [{'id': f's-{i}', 'role': 'user', 'text': 'x' * 1000, 'createdAt': i,
+                            'inputOrigin': 'ui'} for i in range(80)]
+        row['configuration'] = {'plan': {'tools': ['sched-' + 't' * 20000]}}
+        app.state['selectedSessionId'] = other['id']
+        app._publish()
+
+        created = await schedule(app, sid, now[0])
+        due_before = app.schedules.store.get(sid, created['id'])['nextDue']
+        with monkeypatch.context() as ctx:
+            ctx.setattr(app.cold_display, 'RECENT_LIMIT', 0)
+            app.cold_display.retire(force=True)
+        cold_row = app._session(sid)
+        assert not dict.__contains__(cold_row, 'messages')
+        path = root(app.db) / (dict.get(cold_row, MARKER)['messages']['$resource'] + '.json')
+        saved = path.read_bytes()
+        path.write_text('[{"id":"tampered","text":"bad"}]')
+
+        now[0] = due_before + 1
+        with pytest.raises(ValueError, match='display payload changed'):
+            await app.schedules.tick()
+        assert app.schedules.store.runs(sid, created['id']) == []
+        assert app.schedules.store.get(sid, created['id'])['nextDue'] == due_before
+        assert not runtime.inputs
+
+        # Also verify with real Management.ensure_runtime (which deepcopies inside _run_due's try block).
+        from amplifier_web.management import Management
+        real_management = Management(app)
+        app.management.ensure_runtime = real_management.ensure_runtime
+        with pytest.raises(ValueError, match='display payload changed'):
+            await app.schedules.tick()
+        assert app.schedules.store.runs(sid, created['id']) == []
+        assert app.schedules.store.get(sid, created['id'])['nextDue'] == due_before
+        assert not runtime.inputs
+
+        # Repairing the cold body lets the next tick claim and admit normally.
+        path.write_bytes(saved)
+        await app.schedules.tick()
+        assert len(runtime.inputs) == 1
+        runs = app.schedules.store.runs(sid, created['id'])
+        assert len(runs) == 1 and runs[0]['phase'] == 'accepted'
+    finally:
+        await app.close()
+
+
+async def test_corrupt_handoff_sender_cold_body_fails_one_schedule_without_stalling_others(tmp_path, monkeypatch):
+    """Corrupt cold body on a schedule handoff sender must mark that schedule needs_review without aborting the tick."""
+    from amplifier_web.resource_files import root
+    from test_schedules import config, fixture, schedule
+
+    app, runtime, now, sid = await fixture(tmp_path, monkeypatch)
+    try:
+        sender = app._new_session({'title': 'Handoff sender'})
+        sender['messages'] = [{'id': f'hs-{i}', 'role': 'user', 'text': 'x' * 1000, 'createdAt': i,
+                               'inputOrigin': 'ui'} for i in range(80)]
+        sender['configuration'] = {'plan': {'tools': ['sender-' + 't' * 20000]}}
+        app.state['sessions'].append(sender)
+
+        await app.dispatch('session.create', {'title': 'Healthy target'})
+        healthy_sid = app._session()['id']
+        await app.dispatch('task.create', {'sessionId': healthy_sid, 'expectedRevision': 0,
+                                           'objective': 'Healthy scheduled task'}, command_id='task-healthy')
+        app.state['selectedSessionId'] = healthy_sid
+        app._publish()
+
+        handoff_sched = await schedule(app, sid, now[0])
+        stored = app.schedules.store.get(sid, handoff_sched['id'])
+        stored['authorization'] = {'handoff': {'senderSessionId': sender['id'], 'requestId': 'req-1'}}
+        app.schedules.store.put(stored)
+        healthy_args = {'sessionId': healthy_sid, **config(now[0])}
+        healthy_preview = (await app.dispatch('schedule.preview', healthy_args))['result']
+        healthy_sched = (await app.dispatch(
+            'schedule.create',
+            {**healthy_args, 'expectedRevision': 0, 'previewHash': healthy_preview['previewHash']},
+            command_id='create-healthy',
+        ))['result']['schedule']
+
+        with monkeypatch.context() as ctx:
+            ctx.setattr(app.cold_display, 'RECENT_LIMIT', 0)
+            app.cold_display.retire(force=True)
+        cold_sender = app._session(sender['id'])
+        assert not dict.__contains__(cold_sender, 'messages')
+        path = root(app.db) / (dict.get(cold_sender, MARKER)['messages']['$resource'] + '.json')
+        path.write_text('[{"id":"tampered","text":"bad"}]')
+
+        now[0] = max(stored['nextDue'], app.schedules.store.get(healthy_sid, healthy_sched['id'])['nextDue']) + 1
+        await app.schedules.tick()
+
+        handoff_after = app.schedules.store.get(sid, handoff_sched['id'])
+        assert handoff_after['status'] == 'needs_review'
+        handoff_runs = app.schedules.store.runs(sid, handoff_sched['id'])
+        assert len(handoff_runs) == 1 and handoff_runs[0]['phase'] == 'failed'
+
+        healthy_runs = app.schedules.store.runs(healthy_sid, healthy_sched['id'])
+        assert len(healthy_runs) == 1 and healthy_runs[0]['phase'] == 'accepted'
+        assert any(s == healthy_sid for s, _ in runtime.inputs)
+    finally:
+        await app.close()
