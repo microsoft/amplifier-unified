@@ -201,7 +201,7 @@ def _valid_scheduled_run(run_id, schedule_id, source_id, phase, record):
     from .scheduled_destinations import destination_session_id
     from .session_navigation import valid_token
     dest_id = record.get('destinationSessionId')
-    if not (
+    return (
         valid_token(run_id)
         and valid_token(schedule_id)
         and valid_token(source_id)
@@ -213,12 +213,8 @@ def _valid_scheduled_run(run_id, schedule_id, source_id, phase, record):
         and record.get('phase') == phase
         and dest_id != source_id
         and record.get('creationConfirmed') is True
-    ):
-        return False
-    try:
-        return dest_id == destination_session_id(run_id)
-    except UnicodeEncodeError:
-        return False
+        and dest_id == destination_session_id(run_id)
+    )
 
 
 def _iter_schedule_runs(schedules_path):

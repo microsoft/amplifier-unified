@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -13,8 +16,118 @@ from amplifier_web.scheduled_destinations import destination_session_id
 from amplifier_web.service import AppService
 from amplifier_web.session_navigation import is_agent_created, valid_scheduled_origin
 from amplifier_web.session_projection import _backfill_scheduled_agent_created
-from test_schedule_new_tasks import ConfiguredRuntime, create, fixture
-from test_schedules import finish, schedule
+from test_task_continuity import controls
+
+
+class ConfiguredRuntime:
+    def __init__(self):
+        self.workers, self.inputs = {}, []
+
+    async def start(self, *args, guard=None):
+        if guard is not None:
+            guard()
+
+    async def control(self, sid, operation, args, *, guard=None):
+        if sid not in self.workers:
+            control = self.workers[sid] = controls(sid)
+            path = control.state_path().with_name('configuration.json')
+            if path.exists():
+                control.coordinator.config = json.loads(path.read_text())
+            original = control.coordinator.get
+            control.coordinator.get = lambda name: {'synthetic': SimpleNamespace()} if name == 'providers' else original(name)
+            await control.restore()
+        if guard is not None:
+            guard()
+        return await self.workers[sid].perform(operation, args)
+
+    async def scheduled_input(self, sid, args, guard):
+        reason = guard()
+        if reason:
+            return {'accepted': False, 'reason': reason}
+        task = self.workers[sid].tasks.record()
+        if task['id'] != args['taskId'] or task['revision'] != args['taskRevision'] or task['status'] != 'active':
+            return {'accepted': False, 'reason': 'Task changed before worker admission'}
+        self.inputs.append((sid, args))
+        return {'accepted': True, 'inputId': args['inputId']}
+
+    async def stop(self, sid, *, reason='stopped'):
+        worker = self.workers.pop(sid, None)
+        if worker is not None:
+            await worker.close()
+
+    async def close(self):
+        for worker in self.workers.values():
+            await worker.close()
+
+
+def _schedule_config(now, kind='monitor'):
+    return {
+        'prompt': 'Check the report and compare its state.',
+        'spec': {
+            'kind': 'interval',
+            'timezone': 'UTC',
+            'startAt': datetime.fromtimestamp(now + 60, timezone.utc).isoformat(),
+            'intervalSeconds': 60,
+        },
+        'kind': kind,
+        'missedRunPolicy': 'latest',
+        'notificationPolicy': 'changes',
+    }
+
+
+async def fixture(tmp_path, monkeypatch, *, managed=False):
+    data = tmp_path / 'app'
+    monkeypatch.setenv('AMPLIFIER_WEB_HOME', str(data))
+    monkeypatch.setenv('AMPLIFIER_HOME', str(tmp_path / 'native'))
+    runtime, now = ConfiguredRuntime(), [1800000000.0]
+    app = AppService(data, runtime, workspace=tmp_path)
+    app.management = SimpleNamespace(
+        ensure_runtime=AsyncMock(),
+        notifications=SimpleNamespace(send=AsyncMock()),
+        setup_manager=None,
+        global_setup_manager=None,
+        workspace_setup_managers={},
+        provider_catalog=SimpleNamespace(close=AsyncMock()),
+    )
+    app.schedules.clock = lambda: now[0]
+    app.runtime = runtime
+    await app.dispatch('session.create', {'title': 'Schedule owner', **({'location': {'kind': 'managed'}} if managed else {})})
+    sid = app._session()['id']
+    directory = data / 'sessions' / sid
+    directory.mkdir(exist_ok=True, parents=True)
+    plan = {
+        'session': {'context': {'module': 'context-simple'}},
+        'providers': [{'module': 'synthetic', 'config': {'api_key': 'synthetic-private-value', 'default_model': 'test-model'}}],
+    }
+    (directory / 'effective-configuration.json').write_text(json.dumps(plan))
+    control = controls(sid)
+    control.coordinator.config = plan
+    control.selection = {'instance': 'synthetic', 'model': 'test-model', 'effort': 'high'}
+    control.persist()
+    await control.close()
+    app._session(sid)['selection'] = dict(control.selection)
+    return app, runtime, now, sid
+
+
+async def create(app, sid, now, **extra):
+    args = {'sessionId': sid, **_schedule_config(now, 'task'), 'destination': 'new_task', 'newTaskTitle': 'Scheduled review', 'newTaskMaxTurns': 1, **extra}
+    preview = (await app.dispatch('schedule.preview', args))['result']
+    created = (await app.dispatch('schedule.create', {**args, 'expectedRevision': 0, 'previewHash': preview['previewHash']}, command_id='create-new-task'))['result']['schedule']
+    return created, preview
+
+
+async def schedule(app, sid, now, **extra):
+    args = {'sessionId': sid, **_schedule_config(now), **extra}
+    preview = (await app.dispatch('schedule.preview', args))['result']
+    result = await app.dispatch('schedule.create', {**args, 'expectedRevision': 0, 'previewHash': preview['previewHash']}, command_id='create')
+    return result['result']['schedule']
+
+
+async def finish(app, sid, run, *, outcome='unchanged'):
+    args = {'sessionId': sid, 'runId': run['id'], 'expectedRevision': run['revision'], 'outcome': outcome, 'detail': 'The reported comparison is unchanged.'}
+    await app.app_bridge('dispatch', {'action': 'schedule.report', 'id': 'report-' + run['id'], 'args': args}, sid)
+    await app.on_runtime_event('runtime.generation', {'sessionId': sid, 'event': 'generation.finished', 'generation_id': 'generation-' + run['id'], 'input_ids': [run['inputId']], 'text': 'Compared the current report.', 'active_job_ids': []})
+    await app.on_runtime_event('runtime.status', {'sessionId': sid, 'status': 'idle'})
 
 
 def test_scheduled_origin_validation_and_is_agent_created_bounds():
@@ -42,7 +155,7 @@ def test_scheduled_origin_validation_and_is_agent_created_bounds():
     _backfill_scheduled_agent_created(self_session)
     assert self_session.get('agentCreated') is not True
 
-    # Unpaired Unicode surrogates in ANY identifier (runId, sessionId, scheduleId) must be rejected without raising
+    # Unpaired Unicode surrogates in ANY identifier (runId, sessionId, scheduleId, dest_id) must be rejected without raising
     for field, bad_val in (
         ('runId', 'run-\ud800'),
         ('sessionId', 'owner-\ud800'),
@@ -61,6 +174,13 @@ def test_scheduled_origin_validation_and_is_agent_created_bounds():
             'id': run_id_val, 'scheduleId': sched_id_val, 'sessionId': source_id_val,
             'phase': 'completed', 'creationConfirmed': True, 'destinationSessionId': dest_id,
         }) is False
+    surrogate_dest = 'dest-\ud800'
+    assert valid_scheduled_origin(valid, surrogate_dest) is False
+    assert is_agent_created({'id': surrogate_dest, 'sessionKind': 'root', 'scheduledOrigin': valid}) is False
+    assert hd._valid_scheduled_run('run-1', 'sched-1', 'owner-1', 'completed', {
+        'id': 'run-1', 'scheduleId': 'sched-1', 'sessionId': 'owner-1',
+        'phase': 'completed', 'creationConfirmed': True, 'destinationSessionId': surrogate_dest,
+    }) is False
 
     for bad_session in (
         {'sessionKind': 'root', 'scheduledOrigin': valid},
