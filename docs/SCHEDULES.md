@@ -9,7 +9,8 @@ saved objective. The explicit `new_task` option creates a fresh user-owned task
 for each occurrence, with a reviewed title and `newTaskMaxTurns` (default 1);
 each scheduled `new_task` root is tagged `agentCreated` so Recent, shortcuts,
 and sidebar search hide recurring runs by default while **Hide agent-created
-chats** is enabled (without changing permissions or hiding `same_task` owners).
+chats** is enabled (except when explicitly selected; permissions and
+`same_task` owners are unchanged).
 Neither mode independently completes the original objective.
 
 Preview shows future local/UTC occurrences and the exact saved instructions. Its

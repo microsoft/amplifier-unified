@@ -50,10 +50,14 @@ def is_autonomous_handoff(session):
 
 def valid_scheduled_origin(origin, *, session_id=None):
     """Validate bounded host-retained scheduled origin without raising on bad shapes."""
+    from .scheduled_destinations import destination_session_id
     return bool(
         isinstance(origin, dict)
         and all(valid_token(origin.get(key)) for key in ('sessionId', 'scheduleId', 'runId'))
-        and (session_id is None or origin['sessionId'] != session_id)
+        and (session_id is None or (
+            origin['sessionId'] != session_id
+            and session_id == destination_session_id(origin['runId'])
+        ))
     )
 
 

@@ -196,16 +196,8 @@ def _schedules_db_path(db, data_dir=None):
     return None
 
 
-_KNOWN_SCHEDULED_RUN_PHASES = frozenset({
-    'creating', 'claimed', 'submitting', 'accepted', 'running', 'unknown',
-    'completed', 'failed', 'skipped', 'abandoned',
-})
-_CONFIRMED_SCHEDULED_RUN_PHASES = frozenset({
-    'submitting', 'accepted', 'running', 'completed', 'failed', 'abandoned',
-})
-
-
 def _valid_scheduled_run(run_id, schedule_id, source_id, phase, record):
+    from amplifier_scheduling.store import ACTIVE_RUNS, TERMINAL_RUNS
     from .scheduled_destinations import destination_session_id
     from .session_navigation import valid_token
     dest_id = record.get('destinationSessionId')
@@ -214,14 +206,14 @@ def _valid_scheduled_run(run_id, schedule_id, source_id, phase, record):
         and valid_token(schedule_id)
         and valid_token(source_id)
         and valid_token(dest_id)
-        and phase in _KNOWN_SCHEDULED_RUN_PHASES
+        and (phase in ACTIVE_RUNS or phase in TERMINAL_RUNS)
         and record.get('id') == run_id
         and record.get('scheduleId') == schedule_id
         and record.get('sessionId') == source_id
         and record.get('phase') == phase
         and dest_id != source_id
         and dest_id == destination_session_id(run_id)
-        and (record.get('creationConfirmed') is True or phase in _CONFIRMED_SCHEDULED_RUN_PHASES)
+        and record.get('creationConfirmed') is True
     )
 
 
