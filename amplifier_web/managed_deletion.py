@@ -2124,6 +2124,14 @@ def _preview_scope_changed(saved_preview, current, *, history=None):
     return False
 
 
+def _retained_root_refs(state, clients, plan_result):
+    """Collect $resource root IDs referenced only by retained (non-deleting) state and clients."""
+    from .resource_files import references as collect_refs
+    retained = _retained_view(state, plan_result)
+    retained_clients = [_scrub_local(c, set(plan_result['ids']), set(plan_result['artifactIds'])) for c in clients.values()]
+    return frozenset(collect_refs([retained, retained_clients]))
+
+
 async def reviewed_plan(app, sid, history=None, *, include_file_stats=False, include_file_stamp=False, strip_deleting=False, _witness_out=None):
     async with app.lock:
         if history is None:
@@ -2131,10 +2139,10 @@ async def reviewed_plan(app, sid, history=None, *, include_file_stats=False, inc
             _idle(app, sessions, ids, ignore_deleting=strip_deleting)
         state, clients = _snapshot_for_plan(app, strip_deleting=strip_deleting)
         if _witness_out is not None:
-            from .resource_files import references
             _witness_out['db_witness'] = _db_witness(app.db)
-            _witness_out['root_refs'] = frozenset(references([app._state, *app.clients.records.values()]))
     result = await asyncio.to_thread(_read_plan, app.data_dir, state, clients, sid, history, include_file_stats=include_file_stats, include_file_stamp=include_file_stamp)
+    if _witness_out is not None:
+        _witness_out['retained_root_refs'] = await asyncio.to_thread(_retained_root_refs, state, clients, result)
     if history is not None:
         async with app.lock:
             ids = set(result['ids'])
@@ -2410,13 +2418,14 @@ async def dispatch(app, action, args, origin, include_state, history=None):
                             _drop_adopted(app.data_dir, value, set(), ram_adopted_att)
                     if value['resourceIds'] or value['attachmentIds']:
                         now_db_witness = _db_witness(app.db)
-                        now_root_refs = frozenset(collect_refs([app._state, *app.clients.records.values()]))
-                        roots_grew = not (now_root_refs <= plan_witness.get('root_refs', frozenset()))
+                        now_retained_refs = frozenset(collect_refs([retained, retained_clients]))
+                        direct_adopted_res = bool(set(value['resourceIds']) & now_retained_refs)
+                        retained_roots_grew = not (now_retained_refs <= plan_witness.get('retained_root_refs', frozenset()))
                         db_changed = now_db_witness != plan_witness.get('db_witness')
-                        if roots_grew or db_changed:
+                        if direct_adopted_res or retained_roots_grew or db_changed:
                             if attempt < 2:
                                 snap_state, snap_clients = _snapshot_for_plan(app, strip_deleting=True)
-                                need_off_lock_recheck = (snap_state, snap_clients, now_db_witness, now_root_refs)
+                                need_off_lock_recheck = (snap_state, snap_clients, now_db_witness, now_retained_refs)
                             else:
                                 # Bounded fallback: preserve uncertain candidates for background GC.
                                 _drop_adopted(app.data_dir, value, set(value['resourceIds']), set(value['attachmentIds']))
@@ -2456,11 +2465,11 @@ async def dispatch(app, action, args, origin, include_state, history=None):
                     break
 
             if need_off_lock_recheck is not None:
-                snap_state, snap_clients, next_db_witness, next_root_refs = need_off_lock_recheck
+                snap_state, snap_clients, next_db_witness, next_retained_refs = need_off_lock_recheck
                 adopted_res, adopted_att = await asyncio.to_thread(_reverify_adoption_off_lock, app.data_dir, snap_state, snap_clients, value)
                 _drop_adopted(app.data_dir, value, adopted_res, adopted_att)
                 plan_witness['db_witness'] = next_db_witness
-                plan_witness['root_refs'] = next_root_refs
+                plan_witness['retained_root_refs'] = next_retained_refs
 
         # Deferred single-chat cleanup (backup_in_progress / _viewRecoveryPending) or
         # synchronous history cleanup (storage.historyDelete): run off app.lock.

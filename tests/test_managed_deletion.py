@@ -1822,3 +1822,124 @@ async def test_background_purge_cancellation_defers_lock_release_until_thread_ex
             assert time.monotonic() < deadline, 'Locks were not released after background purge thread exited'
             await asyncio.sleep(0.02)
 
+
+async def test_concurrent_resource_and_container_adoption_during_reviewed_plan_preserves_state(app, tmp_path, monkeypatch):
+    from amplifier_web.attachments import save as save_att
+    from amplifier_web.resource_files import marked_references, put as put_res
+    from amplifier_web.state_storage import resource as read_resource
+
+    # Case 1: Direct content-addressed $resource adopted into surviving chat s2 via
+    # INSERT OR IGNORE (0 SQLite total_changes) + in-memory mutation during off-thread reviewed_plan().
+    s1 = await create(app, 'deleting-direct-res')
+    s2 = await create(app, 'surviving-direct-res')
+    payload = {'kind': 'direct', 'body': 'shared content-addressed resource'}
+    body_ref = put_res(app.db, payload)
+    rid = body_ref['$resource']
+    app.state['canvasArtifacts'] = [{'id': 'art-s1', 'sessionId': s1['id'], 'body': body_ref}]
+    app._save()
+
+    # Case 2: Container $resource referencing both a nested $resource and an attachment,
+    # adopted into surviving chat s4 during off-thread reviewed_plan() of s3.
+    s3 = await create(app, 'deleting-container-res')
+    s4 = await create(app, 'surviving-container-res')
+    nested_payload = {'nested': 'must survive via container'}
+    nested_ref = put_res(app.db, nested_payload)
+    nested_rid = nested_ref['$resource']
+    att = save_att(app.data_dir, 'nested-att.txt', 'bmVzdGVkLWF0dGFjaG1lbnQ=')
+    container_payload = {'child': nested_ref, 'attachments': [att]}
+    container_ref = put_res(app.db, container_payload)
+    container_rid = container_ref['$resource']
+    app.state['canvasArtifacts'].append({'id': 'art-s3', 'sessionId': s3['id'], 'body': container_ref})
+    app._save()
+
+    resources_locked = []
+    reconcile_locked = []
+    stage_locked = []
+    orig_reviewed = managed_deletion.reviewed_plan
+    orig_resources = managed_deletion._resources
+    orig_reconcile = managed_deletion._reconcile_resources
+    orig_stage = managed_deletion._stage
+
+    def tracked_resources(*args, **kwargs):
+        resources_locked.append(app.lock.locked())
+        return orig_resources(*args, **kwargs)
+
+    async def tracked_reconcile(*args, **kwargs):
+        reconcile_locked.append(app.lock.locked())
+        return await orig_reconcile(*args, **kwargs)
+
+    def tracked_stage(*args, **kwargs):
+        stage_locked.append(app.lock.locked())
+        return orig_stage(*args, **kwargs)
+
+    adopted_direct = {'done': False}
+    adopted_container = {'done': False}
+
+    async def reviewed_plan_with_concurrent_resource_adoption(*args, **kwargs):
+        result = await orig_reviewed(*args, **kwargs)
+        target_sid = args[1]
+        if target_sid == s1['id'] and not adopted_direct['done']:
+            adopted_direct['done'] = True
+            # Simulate surviving chat s2 adopting the same content-addressed $resource
+            # on the event loop while reviewed_plan() was off-lock: INSERT OR IGNORE
+            # produces 0 SQLite total_changes and mutates app._state before deferred _save().
+            before_changes = app.db.total_changes
+            same_ref = put_res(app.db, payload)
+            assert app.db.total_changes == before_changes
+            app._state['canvasArtifacts'].append({'id': 'art-s2-adopted', 'sessionId': s2['id'], 'body': same_ref})
+        elif target_sid == s3['id'] and not adopted_container['done']:
+            adopted_container['done'] = True
+            before_changes = app.db.total_changes
+            same_container = put_res(app.db, container_payload)
+            assert app.db.total_changes == before_changes
+            app._state['canvasArtifacts'].append({'id': 'art-s4-adopted', 'sessionId': s4['id'], 'body': same_container})
+        return result
+
+    monkeypatch.setattr(managed_deletion, 'reviewed_plan', reviewed_plan_with_concurrent_resource_adoption)
+    monkeypatch.setattr(managed_deletion, '_resources', tracked_resources)
+    monkeypatch.setattr(managed_deletion, '_reconcile_resources', tracked_reconcile)
+    monkeypatch.setattr(managed_deletion, '_stage', tracked_stage)
+
+    r1 = await command(app, 'web', 'session.delete', {'id': s1['id']})
+    assert r1['result'] == {'id': s1['id'], 'deleted': True, 'cleanupPending': False}
+    await managed_deletion.wait_pending_purges(app)
+
+    r3 = await command(app, 'web', 'session.delete', {'id': s3['id']})
+    assert r3['result'] == {'id': s3['id'], 'deleted': True, 'cleanupPending': False}
+    await managed_deletion.wait_pending_purges(app)
+
+    assert adopted_direct['done'] is True
+    assert adopted_container['done'] is True
+    assert resources_locked and all(locked is False for locked in resources_locked)
+    assert reconcile_locked and all(locked is False for locked in reconcile_locked)
+    assert stage_locked and all(locked is False for locked in stage_locked)
+
+    # All adopted resources, nested resources, and container-referenced attachments survived cleanly.
+    assert app.db.execute('SELECT 1 FROM state_resources WHERE id=?', (rid,)).fetchone() is not None
+    assert read_resource(app.db, rid) == payload
+    assert app.db.execute('SELECT 1 FROM state_resources WHERE id=?', (container_rid,)).fetchone() is not None
+    assert read_resource(app.db, container_rid) == container_payload
+    assert app.db.execute('SELECT 1 FROM state_resources WHERE id=?', (nested_rid,)).fetchone() is not None
+    assert read_resource(app.db, nested_rid) == nested_payload
+    assert (app.data_dir / 'attachments' / att['id'] / 'content').is_file()
+    assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (s1['id'],)).fetchone()[0] == 'done'
+    assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (s3['id'],)).fetchone()[0] == 'done'
+    assert not app.pending_deletion_cleanups()
+
+    # Restart recovery must stay completely healthy with marked_references intact.
+    await app.close()
+    restored = AppService(app.data_dir, Runtime(), workspace=tmp_path)
+    try:
+        assert restored.db.execute('SELECT 1 FROM state_resources WHERE id=?', (rid,)).fetchone() is not None
+        assert read_resource(restored.db, rid) == payload
+        assert restored.db.execute('SELECT 1 FROM state_resources WHERE id=?', (container_rid,)).fetchone() is not None
+        assert restored.db.execute('SELECT 1 FROM state_resources WHERE id=?', (nested_rid,)).fetchone() is not None
+        assert (restored.data_dir / 'attachments' / att['id'] / 'content').is_file()
+        assert restored.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (s1['id'],)).fetchone()[0] == 'done'
+        assert restored.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (s3['id'],)).fetchone()[0] == 'done'
+        assert not restored.pending_deletion_cleanups()
+        assert marked_references(restored.db, restored._state) is not None
+    finally:
+        await restored.close()
+
+
