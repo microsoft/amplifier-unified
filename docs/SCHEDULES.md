@@ -6,7 +6,11 @@ current task identity/revision, execution-folder revision, and the user stop rev
 share schedule.preview/create/list/read/update/pause/resume/cancel, plus report
 and reconcile. `destination` defaults to `same_task`, which requires an active
 saved objective. The explicit `new_task` option creates a fresh user-owned task
-for each occurrence, with a reviewed title and `newTaskMaxTurns` (default 1).
+for each occurrence, with a reviewed title and `newTaskMaxTurns` (default 1);
+each scheduled `new_task` root is tagged `agentCreated` so Recent, shortcuts,
+and sidebar search hide recurring runs by default while **Hide agent-created
+chats** is enabled (except when explicitly selected; permissions and
+`same_task` owners are unchanged).
 Neither mode independently completes the original objective.
 
 Preview shows future local/UTC occurrences and the exact saved instructions. Its

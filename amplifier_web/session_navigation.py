@@ -48,6 +48,20 @@ def is_autonomous_handoff(session):
     )
 
 
+def valid_scheduled_origin(origin, session_id):
+    """Validate bounded host-retained scheduled origin without raising on bad shapes."""
+    from .scheduled_destinations import destination_session_id
+    if not (isinstance(origin, dict)
+            and valid_token(session_id)
+            and all(valid_token(origin.get(key)) for key in ('sessionId', 'scheduleId', 'runId'))
+            and origin['sessionId'] != session_id):
+        return False
+    try:
+        return session_id == destination_session_id(origin['runId'])
+    except UnicodeEncodeError:
+        return False
+
+
 def is_agent_created(session):
     """Positive host-retained creation evidence, not ancestry or selection."""
     if not is_top_level(session):
@@ -58,5 +72,7 @@ def is_agent_created(session):
     if (isinstance(collaboration, dict)
             and all(isinstance(collaboration.get(key), str) and collaboration[key].strip()
                     for key in ('creatorSessionId', 'requestId'))):
+        return True
+    if valid_scheduled_origin(session.get('scheduledOrigin'), session.get('id')):
         return True
     return is_autonomous_handoff(session)

@@ -50,7 +50,7 @@ def _membership(values):
     return tuple(values[COLUMNS.index(key)] for key in MEMBERSHIP_COLUMNS)
 
 
-def initialize(db):
+def initialize(db, *, data_dir=None):
     from .client_presentation import initialize as presentation_initialize
     presentation_initialize(db)
     from .state_records import initialize as initialize_records
@@ -88,6 +88,7 @@ def initialize(db):
     from .navigation_waiting import refresh_directory
     refresh_directory(db)
     refresh_handoff_provenance(db)
+    refresh_scheduled_agent_created(db, data_dir=data_dir)
 
 
 def _collect_full_handoff_provenance(db):
@@ -183,6 +184,158 @@ def refresh_handoff_provenance(db):
     except BaseException:
         db.execute('ROLLBACK TO handoff_provenance_refresh')
         db.execute('RELEASE handoff_provenance_refresh')
+        raise
+
+
+def _schedules_db_path(db, data_dir=None):
+    if data_dir is not None:
+        return Path(data_dir) / 'schedules.sqlite3'
+    for _, name, filename in db.execute('PRAGMA database_list').fetchall():
+        if name == 'main' and isinstance(filename, str) and filename:
+            return Path(filename).parent / 'schedules.sqlite3'
+    return None
+
+
+def _valid_scheduled_run(run_id, schedule_id, source_id, phase, record):
+    from amplifier_scheduling.store import ACTIVE_RUNS, TERMINAL_RUNS
+    from .scheduled_destinations import destination_session_id
+    from .session_navigation import valid_token
+    dest_id = record.get('destinationSessionId')
+    if not (
+        valid_token(run_id)
+        and valid_token(schedule_id)
+        and valid_token(source_id)
+        and valid_token(dest_id)
+        and (phase in ACTIVE_RUNS or phase in TERMINAL_RUNS)
+        and record.get('id') == run_id
+        and record.get('scheduleId') == schedule_id
+        and record.get('sessionId') == source_id
+        and record.get('phase') == phase
+        and dest_id != source_id
+        and record.get('creationConfirmed') is True
+    ):
+        return False
+    try:
+        return dest_id == destination_session_id(run_id)
+    except UnicodeEncodeError:
+        return False
+
+
+def _iter_schedule_runs(schedules_path):
+    """Yield raw schedule_runs rows in bounded pages from a read-only snapshot."""
+    if schedules_path is None or not schedules_path.is_file():
+        return
+    try:
+        sched_db = sqlite3.connect(f'{schedules_path.resolve().as_uri()}?mode=ro', uri=True, timeout=5.0)
+    except sqlite3.OperationalError:
+        if not schedules_path.is_file():
+            return
+        raise
+    try:
+        sched_db.execute('PRAGMA query_only=ON')
+        sched_db.execute('BEGIN')
+        if not sched_db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schedule_runs'"
+        ).fetchone():
+            return
+        after = ''
+        while True:
+            rows = sched_db.execute(
+                'SELECT id, schedule_id, session_id, phase, value '
+                'FROM schedule_runs WHERE id>? ORDER BY id LIMIT 128',
+                (after,)).fetchall()
+            if not rows:
+                break
+            yield from rows
+            after = rows[-1][0]
+    finally:
+        sched_db.close()
+
+
+def _collect_scheduled_destination_ids(db, schedules_path):
+    """Page through schedule_runs; reject corrupt, unconfirmed, self-targeting, or ambiguous mappings."""
+    from contextlib import closing
+    from .session_navigation import valid_token
+    candidates = {}
+    with closing(_iter_schedule_runs(schedules_path)) as runs:
+        for run_id, schedule_id, source_id, phase, raw in runs:
+            try:
+                record = json.loads(raw)
+            except (TypeError, ValueError, RecursionError):
+                continue
+            if not isinstance(record, dict):
+                continue
+            dest_id = record.get('destinationSessionId')
+            if not valid_token(dest_id):
+                continue
+            valid = _valid_scheduled_run(run_id, schedule_id, source_id, phase, record)
+            if dest_id in candidates or not valid:
+                candidates[dest_id] = None  # Ambiguous or contradictory; never guess.
+            elif db.execute(
+                "SELECT 1 FROM history_local_rows WHERE id=? AND session_kind='root'",
+                (dest_id,)).fetchone():
+                candidates[dest_id] = run_id
+    return {target_id for target_id, run_id in candidates.items() if run_id is not None}
+
+
+def _apply_scheduled_agent_created(db, target_id):
+    from .session_navigation import is_agent_created
+    from .history_directory_observations import parts as observation_parts
+    row = db.execute(
+        'SELECT session_kind, agent_created, base_activity_kind, base_activity_label, summary '
+        'FROM history_local_rows WHERE id=?', (target_id,)).fetchone()
+    if not row:
+        return False
+    session_kind, current_flag, base_kind, base_label, raw_summary = row
+    if session_kind != 'root':
+        return False
+    try:
+        decoded = json.loads(raw_summary) if isinstance(raw_summary, str) else {}
+    except ValueError:
+        return False
+    if not isinstance(decoded, dict):
+        return False
+    if current_flag == 1 and decoded.get('agentCreated') is True:
+        return False
+    decoded['agentCreated'] = True
+    decoded.setdefault('id', target_id)
+    decoded.setdefault('sessionKind', session_kind)
+    agent_flag = int(is_agent_created(decoded))
+    db.execute(
+        "UPDATE history_local_rows SET agent_created=?, "
+        "summary=json_set(summary,'$.agentCreated',json('true')) WHERE id=?",
+        (agent_flag, target_id))
+    fact = {'kind': base_kind or 'idle', 'label': base_label or 'Idle'}
+    if decoded.get('_navigationWaiting'):
+        fact['waiting'] = decoded['_navigationWaiting']
+    current = observation_parts(decoded, activity_fact=fact)
+    db.execute(
+        'INSERT OR REPLACE INTO history_observation_rows '
+        '(id,sessions,attention,activity,navigation,workspace,root_navigation) VALUES(?,?,?,?,?,?,?)',
+        (target_id, *current))
+    return True
+
+
+def refresh_scheduled_agent_created(db, *, data_dir=None):
+    """One-time atomic migration backfilling agent_created for legacy scheduled new_task roots."""
+    db.execute('CREATE TABLE IF NOT EXISTS navigation_fact_versions(version INTEGER PRIMARY KEY)')
+    if db.execute('SELECT 1 FROM navigation_fact_versions WHERE version=5').fetchone():
+        return
+    db.execute('SAVEPOINT scheduled_agent_created_refresh')
+    try:
+        changed = False
+        schedules_path = _schedules_db_path(db, data_dir)
+        for target_id in sorted(_collect_scheduled_destination_ids(db, schedules_path)):
+            changed |= _apply_scheduled_agent_created(db, target_id)
+        if changed:
+            db.execute('UPDATE history_directory_layout SET revision=revision+1 WHERE version=1')
+            db.execute("UPDATE history_observation_revisions SET revision=revision+1 "
+                       "WHERE collection IN ('sessions','attention','navigation','workspace','root_navigation')")
+        db.execute('INSERT INTO navigation_fact_versions VALUES(5)')
+        db.execute('RELEASE scheduled_agent_created_refresh')
+    except BaseException:
+        db.execute('ROLLBACK TO scheduled_agent_created_refresh')
+        db.execute('RELEASE scheduled_agent_created_refresh')
         raise
 
 
@@ -354,7 +507,7 @@ class HistoryDirectory:
         self._closed = False
         self._frozen_state = None
         if not snapshot:
-            initialize(self.db)
+            initialize(self.db, data_dir=getattr(service, 'data_dir', None))
         self._live_values = {}
         self._live_notices = []
         self._live_revision = 0
