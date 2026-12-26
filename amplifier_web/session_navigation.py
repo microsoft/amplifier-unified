@@ -7,7 +7,13 @@ HANDOFF_INTENTS = frozenset({'autonomous', 'user_directed'})
 
 
 def valid_token(value, *, max_length=200):
-    return isinstance(value, str) and bool(value.strip()) and len(value) <= max_length
+    if not (isinstance(value, str) and bool(value.strip()) and len(value) <= max_length):
+        return False
+    try:
+        value.encode('utf-8')
+        return True
+    except UnicodeEncodeError:
+        return False
 
 
 def valid_handoff_provenance(provenance):
@@ -50,16 +56,13 @@ def is_autonomous_handoff(session):
 
 def valid_scheduled_origin(origin, session_id):
     """Validate bounded host-retained scheduled origin without raising on bad shapes."""
-    from .scheduled_destinations import destination_session_id
     if not (isinstance(origin, dict)
             and valid_token(session_id)
             and all(valid_token(origin.get(key)) for key in ('sessionId', 'scheduleId', 'runId'))
             and origin['sessionId'] != session_id):
         return False
-    try:
-        return session_id == destination_session_id(origin['runId'])
-    except UnicodeEncodeError:
-        return False
+    from .scheduled_destinations import destination_session_id
+    return session_id == destination_session_id(origin['runId'])
 
 
 def is_agent_created(session):

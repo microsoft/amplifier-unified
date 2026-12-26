@@ -226,7 +226,8 @@ def _iter_schedule_runs(schedules_path):
     if schedules_path is None or not schedules_path.is_file():
         return
     try:
-        sched_db = sqlite3.connect(f'{schedules_path.resolve().as_uri()}?mode=ro', uri=True, timeout=5.0)
+        uri = schedules_path.absolute().as_uri() + '?mode=ro'
+        sched_db = sqlite3.connect(uri, uri=True, timeout=5.0)
     except sqlite3.OperationalError:
         if not schedules_path.is_file():
             return

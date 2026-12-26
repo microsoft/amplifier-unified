@@ -34,17 +34,33 @@ def test_scheduled_origin_validation_and_is_agent_created_bounds():
     assert is_agent_created({'id': dest_id, 'sessionKind': 'worker', 'scheduledOrigin': valid}) is False
     assert is_agent_created({'id': dest_id, 'sessionKind': 'internal', 'scheduledOrigin': valid}) is False
 
-    # Unpaired Unicode surrogate in runId must be rejected without raising UnicodeEncodeError
-    surrogate_origin = {'sessionId': 'owner-1', 'scheduleId': 'sched-1', 'runId': 'run-\ud800'}
-    assert valid_scheduled_origin(surrogate_origin, dest_id) is False
-    assert is_agent_created({'id': dest_id, 'sessionKind': 'root', 'scheduledOrigin': surrogate_origin}) is False
-    surrogate_session = {'id': dest_id, 'sessionKind': 'root', 'scheduledOrigin': surrogate_origin}
-    _backfill_scheduled_agent_created(surrogate_session)
-    assert surrogate_session.get('agentCreated') is not True
-    assert hd._valid_scheduled_run('run-\ud800', 'sched-1', 'owner-1', 'completed', {
-        'id': 'run-\ud800', 'scheduleId': 'sched-1', 'sessionId': 'owner-1',
-        'phase': 'completed', 'creationConfirmed': True, 'destinationSessionId': dest_id,
-    }) is False
+    # Isolated self-target where origin['sessionId'] equals the correctly derived destination UUID
+    self_origin = {'sessionId': dest_id, 'scheduleId': 'sched-1', 'runId': 'run-1'}
+    assert valid_scheduled_origin(self_origin, dest_id) is False
+    assert is_agent_created({'id': dest_id, 'sessionKind': 'root', 'scheduledOrigin': self_origin}) is False
+    self_session = {'id': dest_id, 'sessionKind': 'root', 'scheduledOrigin': self_origin}
+    _backfill_scheduled_agent_created(self_session)
+    assert self_session.get('agentCreated') is not True
+
+    # Unpaired Unicode surrogates in ANY identifier (runId, sessionId, scheduleId) must be rejected without raising
+    for field, bad_val in (
+        ('runId', 'run-\ud800'),
+        ('sessionId', 'owner-\ud800'),
+        ('scheduleId', 'sched-\ud800'),
+    ):
+        surrogate_origin = {'sessionId': 'owner-1', 'scheduleId': 'sched-1', 'runId': 'run-1', field: bad_val}
+        assert valid_scheduled_origin(surrogate_origin, dest_id) is False
+        assert is_agent_created({'id': dest_id, 'sessionKind': 'root', 'scheduledOrigin': surrogate_origin}) is False
+        surrogate_session = {'id': dest_id, 'sessionKind': 'root', 'scheduledOrigin': surrogate_origin}
+        _backfill_scheduled_agent_created(surrogate_session)
+        assert surrogate_session.get('agentCreated') is not True
+        run_id_val = surrogate_origin['runId']
+        sched_id_val = surrogate_origin['scheduleId']
+        source_id_val = surrogate_origin['sessionId']
+        assert hd._valid_scheduled_run(run_id_val, sched_id_val, source_id_val, 'completed', {
+            'id': run_id_val, 'scheduleId': sched_id_val, 'sessionId': source_id_val,
+            'phase': 'completed', 'creationConfirmed': True, 'destinationSessionId': dest_id,
+        }) is False
 
     for bad_session in (
         {'sessionKind': 'root', 'scheduledOrigin': valid},
@@ -351,12 +367,14 @@ async def test_legacy_scheduled_backfill_migration_atomicity_and_unmigrated_hydr
 
         obs_before = dict(db.execute('SELECT collection, revision FROM history_observation_revisions').fetchall())
         layout_before = db.execute('SELECT revision FROM history_directory_layout WHERE version=1').fetchone()[0]
-        obs_rows_before = dict(
-            db.execute(
-                'SELECT id, sessions FROM history_observation_rows WHERE id IN (?,?,?)',
+        obs_rows_before = {
+            row[0]: row[1:]
+            for row in db.execute(
+                'SELECT id, sessions, attention, activity, navigation, workspace, root_navigation '
+                'FROM history_observation_rows WHERE id IN (?,?,?)',
                 (dest1, dest2, synthetic['confirmed_unknown']),
             ).fetchall()
-        )
+        }
         summaries_before = dict(
             db.execute(
                 'SELECT id, summary FROM history_local_rows WHERE id IN (?,?,?)',
@@ -388,12 +406,14 @@ async def test_legacy_scheduled_backfill_migration_atomicity_and_unmigrated_hydr
                 (dest1, dest2, synthetic['confirmed_unknown']),
             ).fetchall()
         ) == summaries_before
-        assert dict(
-            db.execute(
-                'SELECT id, sessions FROM history_observation_rows WHERE id IN (?,?,?)',
+        assert {
+            row[0]: row[1:]
+            for row in db.execute(
+                'SELECT id, sessions, attention, activity, navigation, workspace, root_navigation '
+                'FROM history_observation_rows WHERE id IN (?,?,?)',
                 (dest1, dest2, synthetic['confirmed_unknown']),
             ).fetchall()
-        ) == obs_rows_before
+        } == obs_rows_before
 
         # Late failure after revision updates (at marker insert) also rolls back completely
         db.execute(
@@ -412,12 +432,14 @@ async def test_legacy_scheduled_backfill_migration_atomicity_and_unmigrated_hydr
                 (dest1, dest2, synthetic['confirmed_unknown']),
             ).fetchall()
         ) == summaries_before
-        assert dict(
-            db.execute(
-                'SELECT id, sessions FROM history_observation_rows WHERE id IN (?,?,?)',
+        assert {
+            row[0]: row[1:]
+            for row in db.execute(
+                'SELECT id, sessions, attention, activity, navigation, workspace, root_navigation '
+                'FROM history_observation_rows WHERE id IN (?,?,?)',
                 (dest1, dest2, synthetic['confirmed_unknown']),
             ).fetchall()
-        ) == obs_rows_before
+        } == obs_rows_before
         assert all(
             r[0] == 0
             for r in db.execute(
@@ -456,7 +478,7 @@ async def test_legacy_scheduled_backfill_migration_atomicity_and_unmigrated_hydr
         )
         assert flags == expected_flags
 
-        for sid in (dest1, dest2):
+        for sid in (dest1, dest2, synthetic['confirmed_unknown']):
             summary = json.loads(
                 db.execute('SELECT summary FROM history_local_rows WHERE id=?', (sid,)).fetchone()[0]
             )
