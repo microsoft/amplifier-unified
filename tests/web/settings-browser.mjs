@@ -204,8 +204,11 @@ try{
  const previousChat=await page.evaluate(()=>window.amplifier.getState().selectedSessionId);
  let draftRequested;const requested=new Promise(resolve=>{draftRequested=resolve}),held=new Promise(resolve=>{releaseDraft=resolve});
  const mutations=[];
- const holdDraft=async route=>{const request=route.request().postDataJSON();if(request.action==='session.draft'){draftRequested();await held}else if(['conversation.configure','view.update'].includes(request.action))mutations.push(request);await route.continue()};
- await page.route('**/api/actions',holdDraft);
+ // Keep one action route mounted across both draft-fence checks and flip it
+ // passive on release instead of calling page.unroute mid-transition: CDP
+ // Fetch.disable can orphan an overlapping computers.list fetch on commandQueue.
+ let activeHold=async request=>{if(request.action==='session.draft'){draftRequested();await held}else if(['conversation.configure','view.update'].includes(request.action))mutations.push(request)};
+ await page.route('**/api/actions',async route=>{const hold=activeHold;if(hold)await hold(route.request().postDataJSON());await route.continue()});
  // New chat is in the navigation, which is closed at this width. Settings
  // opens from the header and no longer leaves the navigation open.
  const openNavigation=page.getByRole('button',{name:'Open navigation',exact:true});if(await openNavigation.isVisible())await openNavigation.click();
@@ -220,22 +223,20 @@ try{
  assert.equal(await composer.innerText(),previousText);
  await expect(composerOptionsPanel(page)).toHaveCount(0);
  assert.equal(mutations.some(row=>row.action==='conversation.configure'||Object.hasOwn(row.args?.patch||{},'draft')),false);
- releaseDraft();await page.waitForFunction(()=>window.amplifier.getState().selectedSessionId===null&&!window.amplifier.getState().draftNavigationPending);
- await page.unroute('**/api/actions',holdDraft);
+ activeHold=null;releaseDraft();await page.waitForFunction(()=>window.amplifier.getState().selectedSessionId===null&&!window.amplifier.getState().draftNavigationPending);
  await expect(composer).toHaveAttribute('aria-readonly','false');
  const draftSaved=page.waitForResponse(response=>{if(response.request().method()!=='POST'||new URL(response.url()).pathname!=='/api/actions')return false;const request=response.request().postDataJSON();return request?.action==='view.update'&&request.args?.patch?.draft==='Keep the new chat draft'&&response.ok()});
  await composer.fill('Keep the new chat draft');await draftSaved;
  // The same fence also protects an already editable, unsent draft. Its text
  // remains intact while reopening it; no keystroke is accepted and discarded.
  let returning;const returnRequested=new Promise(resolve=>{returning=resolve}),returnHeld=new Promise(resolve=>{releaseDraft=resolve});
- const holdReturn=async route=>{if(route.request().postDataJSON().action==='session.draft'){returning();await returnHeld}await route.continue()};
- await page.route('**/api/actions',holdReturn);
+ activeHold=async request=>{if(request.action==='session.draft'){returning();await returnHeld}};
  if(await openNavigation.isVisible())await openNavigation.click();
  await page.getByRole('button',{name:'New chat',exact:true}).click();await returnRequested;
  await expect(options).toBeDisabled();await expect(composer).toHaveAttribute('aria-readonly','true');await composer.press('x');
  assert.equal(await composer.innerText(),'Keep the new chat draft');
  assert.equal(await page.evaluate(()=>window.amplifier.getState().view.draft),'Keep the new chat draft');
- releaseDraft();await page.waitForFunction(()=>!window.amplifier.getState().draftNavigationPending);await page.unroute('**/api/actions',holdReturn);
+ activeHold=null;releaseDraft();await page.waitForFunction(()=>!window.amplifier.getState().draftNavigationPending);
  await expect(composer).toHaveAttribute('aria-readonly','false');assert.equal(await composer.innerText(),'Keep the new chat draft');
  await page.locator('.a-composer').getByRole('button',{name:'Model and reasoning settings',exact:true}).click();
  await showComposerOption(page,'bundle');
@@ -293,4 +294,4 @@ print(base64.b64encode(out.getvalue()).decode())
  try{await page.screenshot({animations:'disabled',path:'/tmp/amplifier-settings-failure.png'})}catch(captureError){console.error('Failure screenshot unavailable:',captureError.message)}
  try{const view=await page.evaluate(()=>window.amplifier?.getState?.());console.error(JSON.stringify({pageErrors:errors,locationListing:view?.locationListing,locationPicker:view?.view?.locationPicker}))}catch(diagnosticError){console.error('Settings diagnostics unavailable:',diagnosticError.message)}
  throw error;
-}finally{releaseDraft?.();await finishFixture({label:"Settings fixture",close:[["Settings browser",()=>browser?.close()]],stop,originalError:failure})}
+}finally{releaseDraft?.();await finishFixture({label:"Settings fixture",close:[["Settings routes",()=>page?.unrouteAll({behavior:'ignoreErrors'})],["Settings browser",()=>browser?.close()]],stop,originalError:failure})}

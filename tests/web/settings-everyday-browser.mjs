@@ -186,6 +186,12 @@ try{
    }
    if(destination==='providers'&&!await page.locator('#advanced-preferred-chat-connection').isVisible()){
     await page.getByRole('button',{name:'one fixture-model · credentials ready',exact:true}).click();
+    // Wait for the server-backed detail route to settle before the next compact
+    // width iteration clicks Back; local Collection state reveals the control
+    // before view.update advances data-settings-route to providers/detail.
+    if(await page.locator('.a-settings-experience').getAttribute('data-compact')==='true'){
+     await expect(page.locator('.a-settings-experience')).toHaveAttribute('data-settings-route','providers/detail');
+    }
    }
    await checkPreferenceLayout(destination);
   }
