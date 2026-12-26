@@ -918,3 +918,109 @@ def test_native_activity_v3_nan_parity():
     assert not dict.__contains__(session, 'execution')
     assert execution_working_set.snapshot(session)['aggregateUsage'] == expected['execution']['aggregateUsage']
     db.close()
+
+
+async def test_execution_ingest_detaches_nested_payload_so_promotion_succeeds(tmp_path, monkeypatch):
+    """execution.ingest must detach nested dicts/lists from payload so exclusively_owned() promotes on runtime saves."""
+    from amplifier_web import cold_display, execution
+
+    app, sid, _ = await _seed_cold_v3_service(tmp_path, monkeypatch)
+    try:
+        session = app._session(sid, hydrate=True)
+        assert dict.__contains__(session, 'execution')
+        assert getattr(session, '_working_execution', None) is None
+
+        # Simulate on_runtime_event keeping `payload` alive on the stack during save/committed().
+        payload = {
+            'id': 'stage10-llm-1',
+            'kind': 'llm',
+            'turnId': 'turn-0',
+            'sessionId': sid,
+            'rootSessionId': sid,
+            'producerId': 'prod-stage10',
+            'phase': 'running',
+            'liveObservation': True,
+            'revision': 1,
+            'usage': {'inputTokens': 42, 'outputTokens': 10},
+            'failure': {'code': 'none', 'tags': ['a', 'b']},
+            'assignmentReservation': {'slots': 1},
+        }
+        assert execution.ingest(session, payload) is True
+        assert cold_display.exclusively_owned(session, 'execution') is True
+        # Mutating the caller's payload after ingest must never alter stored execution state.
+        payload['usage']['inputTokens'] = 999999
+        assert session['execution']['nodes'][-1]['usage']['inputTokens'] == 42
+
+        # End-to-end via on_runtime_event: must promote hydrated execution back to cold v3 + WorkingExecution!
+        live_payload = {
+            'id': 'stage10-llm-2',
+            'kind': 'llm',
+            'turnId': 'turn-0',
+            'sessionId': sid,
+            'rootSessionId': sid,
+            'producerId': 'prod-stage10',
+            'phase': 'running',
+            'liveObservation': True,
+            'revision': 1,
+            'usage': {'inputTokens': 100, 'outputTokens': 25},
+        }
+        await app.on_runtime_event('execution.event', live_payload)
+        await app._flush_pending_progress()
+        assert not dict.__contains__(session, 'execution'), (
+            'on_runtime_event save must promote hydrated execution into cold v3 / WorkingExecution'
+        )
+        assert getattr(session, '_working_execution', None) is not None
+    finally:
+        await app.close()
+
+
+async def test_default_session_operations_coordination_and_browser_state_preserve_working_execution(
+    tmp_path, monkeypatch,
+):
+    """Default _session(), ensure_loaded(), operations.sources(), coordination.snapshot(), and browser_state(session_id=) stay cold."""
+    app, sid, _ = await _seed_cold_v3_service(tmp_path, monkeypatch)
+    try:
+        session = app._session(sid)
+        assert not dict.__contains__(session, 'execution')
+        assert not dict.__contains__(session, 'messages')
+        owner = execution_working_set.working(session)
+        assert owner is not None
+
+        await app.history.ensure_loaded(sid)
+        assert not dict.__contains__(session, 'execution')
+        assert getattr(session, '_working_execution', None) is owner
+
+        _ = app.operations.sources(sid)
+        assert not dict.__contains__(session, 'execution')
+        assert getattr(session, '_working_execution', None) is owner
+
+        _ = app.coordination.snapshot({'sessionId': sid}, include_results=False)
+        assert not dict.__contains__(session, 'execution')
+        assert getattr(session, '_working_execution', None) is owner
+
+        src = app.collaboration.source({'sessionId': sid}, 'agent', sid)
+        assert src is session
+        assert not dict.__contains__(session, 'execution')
+        assert getattr(session, '_working_execution', None) is owner
+
+        auth_target = app.collaboration.authorize(session, {'sessionId': sid})
+        assert auth_target is session
+        assert not dict.__contains__(session, 'execution')
+        assert getattr(session, '_working_execution', None) is owner
+
+        # browser_state(session_id=sid) must keep WorkingExecution intact AND match hydrated output!
+        cold_snap = app.browser_state(session_id=sid)
+        assert not dict.__contains__(session, 'execution')
+        assert getattr(session, '_working_execution', None) is owner
+        cold_row = next(r for r in cold_snap['sessions'] if r['id'] == sid)
+        assert not any(k.startswith('_cold') for k in cold_row)
+        assert len(cold_row['execution']['nodes']) >= 128
+
+        # Hydrate explicitly and compare browser_state(session_id=sid) output for exact parity.
+        app._session(sid, hydrate=True)
+        assert dict.__contains__(session, 'execution')
+        hot_snap = app.browser_state(session_id=sid)
+        hot_row = next(r for r in hot_snap['sessions'] if r['id'] == sid)
+        assert cold_row == hot_row
+    finally:
+        await app.close()

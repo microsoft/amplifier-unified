@@ -256,7 +256,14 @@ def snapshot(state, derived, *, session_id=None, index=None, copies=None, client
         if directory is not None and missing_visible else {}
     )
     visible_keys = (visible & index.by_id.keys()) | (extra_rows.keys() & visible)
-    result['sessions'] = [{**((row if row['id']==session_id else detail_project(row)) if row['id'] in full and row['id'] in index.by_id else summary(row)),
+    from .cold_display import ColdRecord, materialize as materialize_cold
+    def _full_session(row):
+        if row['id'] == session_id:
+            if isinstance(row, ColdRecord):
+                return {k: v for k, v in materialize_cold(row, row.db).items() if not k.startswith('_cold')}
+            return row
+        return detail_project(row)
+    result['sessions'] = [{**(_full_session(row) if row['id'] in full and row['id'] in index.by_id else summary(row)),
                            **({'subagentCount': selected_children} if row['id'] == selected and count_requested else {})}
                           for row in (index.by_id[key] if key in index.by_id else extra_rows[key]
                                       for key in sorted(visible_keys, key=lambda key: (index.positions.get(key, len(index.positions)), key)))]

@@ -388,7 +388,7 @@ class Collaboration:
         from .errors import AppError
         raise AppError(text, status)
 
-    def source(self, args, origin, caller, *, hydrate=True, allow_descendant=False):
+    def source(self, args, origin, caller, *, hydrate=False, allow_descendant=False):
         sid = caller if origin not in {"ui", "user"} else args.get("senderSessionId") or args.get("sessionId")
         if not sid:
             self.error("A user must explicitly authorize a calling conversation.")
@@ -415,7 +415,7 @@ class Collaboration:
             self.error("The collaboration grant's workspace changed.")
         return value
 
-    def authorize(self, source, args, *, hydrate=True, cross_workspace=False):
+    def authorize(self, source, args, *, hydrate=False, cross_workspace=False):
         # _session resolves only this installation's registered identities. Keep
         # the default narrow for adoption, watches and other non-message callers.
         target = self.service._session(args["sessionId"], hydrate=hydrate)
@@ -425,7 +425,7 @@ class Collaboration:
             self.error("Peer worker admission is unsupported; target its authorized root instead.", 409)
         return target
 
-    def request_target(self, source, receipt, *, hydrate=True):
+    def request_target(self, source, receipt, *, hydrate=False):
         """Revalidate both frozen locations; never widen historical receipts."""
         if not valid_binding(receipt) or source.get('id') != receipt.get('senderSessionId'):
             self.error('The exact request location binding is invalid.', 409)

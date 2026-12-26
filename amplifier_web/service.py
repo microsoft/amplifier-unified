@@ -2062,7 +2062,7 @@ class AppService:
                  'executionRevision': session.get('executionRevision', 0)}
         return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
-    def _session(self, sid=None, *, hydrate=True, allow_deleting=False):
+    def _session(self, sid=None, *, hydrate=False, allow_deleting=False):
         sid = sid or self.state["selectedSessionId"]
         from .session_identity import resolve
         try:
