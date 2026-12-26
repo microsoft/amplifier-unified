@@ -201,7 +201,7 @@ def _valid_scheduled_run(run_id, schedule_id, source_id, phase, record):
     from .scheduled_destinations import destination_session_id
     from .session_navigation import valid_token
     dest_id = record.get('destinationSessionId')
-    return (
+    if not (
         valid_token(run_id)
         and valid_token(schedule_id)
         and valid_token(source_id)
@@ -212,9 +212,13 @@ def _valid_scheduled_run(run_id, schedule_id, source_id, phase, record):
         and record.get('sessionId') == source_id
         and record.get('phase') == phase
         and dest_id != source_id
-        and dest_id == destination_session_id(run_id)
         and record.get('creationConfirmed') is True
-    )
+    ):
+        return False
+    try:
+        return dest_id == destination_session_id(run_id)
+    except UnicodeEncodeError:
+        return False
 
 
 def _iter_schedule_runs(schedules_path):
@@ -250,25 +254,27 @@ def _iter_schedule_runs(schedules_path):
 
 def _collect_scheduled_destination_ids(db, schedules_path):
     """Page through schedule_runs; reject corrupt, unconfirmed, self-targeting, or ambiguous mappings."""
+    from contextlib import closing
     from .session_navigation import valid_token
     candidates = {}
-    for run_id, schedule_id, source_id, phase, raw in _iter_schedule_runs(schedules_path):
-        try:
-            record = json.loads(raw)
-        except (TypeError, ValueError, RecursionError):
-            continue
-        if not isinstance(record, dict):
-            continue
-        dest_id = record.get('destinationSessionId')
-        if not valid_token(dest_id):
-            continue
-        valid = _valid_scheduled_run(run_id, schedule_id, source_id, phase, record)
-        if dest_id in candidates or not valid:
-            candidates[dest_id] = None  # Ambiguous or contradictory; never guess.
-        elif db.execute(
-            "SELECT 1 FROM history_local_rows WHERE id=? AND session_kind='root'",
-            (dest_id,)).fetchone():
-            candidates[dest_id] = run_id
+    with closing(_iter_schedule_runs(schedules_path)) as runs:
+        for run_id, schedule_id, source_id, phase, raw in runs:
+            try:
+                record = json.loads(raw)
+            except (TypeError, ValueError, RecursionError):
+                continue
+            if not isinstance(record, dict):
+                continue
+            dest_id = record.get('destinationSessionId')
+            if not valid_token(dest_id):
+                continue
+            valid = _valid_scheduled_run(run_id, schedule_id, source_id, phase, record)
+            if dest_id in candidates or not valid:
+                candidates[dest_id] = None  # Ambiguous or contradictory; never guess.
+            elif db.execute(
+                "SELECT 1 FROM history_local_rows WHERE id=? AND session_kind='root'",
+                (dest_id,)).fetchone():
+                candidates[dest_id] = run_id
     return {target_id for target_id, run_id in candidates.items() if run_id is not None}
 
 

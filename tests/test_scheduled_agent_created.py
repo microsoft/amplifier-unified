@@ -20,20 +20,40 @@ from test_schedules import finish, schedule
 def test_scheduled_origin_validation_and_is_agent_created_bounds():
     dest_id = destination_session_id('run-1')
     valid = {'sessionId': 'owner-1', 'scheduleId': 'sched-1', 'runId': 'run-1'}
-    assert valid_scheduled_origin(valid, session_id=dest_id) is True
-    assert valid_scheduled_origin(valid, session_id='owner-1') is False
-    assert valid_scheduled_origin(valid, session_id='unrelated-human-root') is False
+    assert valid_scheduled_origin(valid, dest_id) is True
+    assert valid_scheduled_origin(valid, None) is False
+    assert valid_scheduled_origin(valid, '') is False
+    assert valid_scheduled_origin(valid, 'owner-1') is False
+    assert valid_scheduled_origin(valid, 'unrelated-human-root') is False
     assert is_agent_created({'id': dest_id, 'sessionKind': 'root', 'scheduledOrigin': valid}) is True
     assert is_agent_created({'id': dest_id, 'sessionKind': 'root', 'agentCreated': False, 'scheduledOrigin': valid}) is True
+    assert is_agent_created({'sessionKind': 'root', 'scheduledOrigin': valid}) is False
+    assert is_agent_created({'id': None, 'sessionKind': 'root', 'scheduledOrigin': valid}) is False
     assert is_agent_created({'id': 'owner-1', 'sessionKind': 'root', 'scheduledOrigin': valid}) is False
     assert is_agent_created({'id': 'unrelated-human-root', 'sessionKind': 'root', 'scheduledOrigin': valid}) is False
     assert is_agent_created({'id': dest_id, 'sessionKind': 'worker', 'scheduledOrigin': valid}) is False
     assert is_agent_created({'id': dest_id, 'sessionKind': 'internal', 'scheduledOrigin': valid}) is False
 
-    for bad_target in ('owner-1', 'unrelated-human-root'):
-        session = {'id': bad_target, 'sessionKind': 'root', 'scheduledOrigin': valid}
-        _backfill_scheduled_agent_created(session)
-        assert session.get('agentCreated') is not True
+    # Unpaired Unicode surrogate in runId must be rejected without raising UnicodeEncodeError
+    surrogate_origin = {'sessionId': 'owner-1', 'scheduleId': 'sched-1', 'runId': 'run-\ud800'}
+    assert valid_scheduled_origin(surrogate_origin, dest_id) is False
+    assert is_agent_created({'id': dest_id, 'sessionKind': 'root', 'scheduledOrigin': surrogate_origin}) is False
+    surrogate_session = {'id': dest_id, 'sessionKind': 'root', 'scheduledOrigin': surrogate_origin}
+    _backfill_scheduled_agent_created(surrogate_session)
+    assert surrogate_session.get('agentCreated') is not True
+    assert hd._valid_scheduled_run('run-\ud800', 'sched-1', 'owner-1', 'completed', {
+        'id': 'run-\ud800', 'scheduleId': 'sched-1', 'sessionId': 'owner-1',
+        'phase': 'completed', 'creationConfirmed': True, 'destinationSessionId': dest_id,
+    }) is False
+
+    for bad_session in (
+        {'sessionKind': 'root', 'scheduledOrigin': valid},
+        {'id': None, 'sessionKind': 'root', 'scheduledOrigin': valid},
+        {'id': 'owner-1', 'sessionKind': 'root', 'scheduledOrigin': valid},
+        {'id': 'unrelated-human-root', 'sessionKind': 'root', 'scheduledOrigin': valid},
+    ):
+        _backfill_scheduled_agent_created(bad_session)
+        assert bad_session.get('agentCreated') is not True
 
     matching_session = {'id': dest_id, 'sessionKind': 'root', 'scheduledOrigin': valid}
     _backfill_scheduled_agent_created(matching_session)
@@ -49,7 +69,7 @@ def test_scheduled_origin_validation_and_is_agent_created_bounds():
         {'sessionId': 'o', 'scheduleId': 's', 'runId': 'r' * 201},
         {'sessionId': 'o', 'scheduleId': 123, 'runId': 'r'},
     ):
-        assert valid_scheduled_origin(bad, session_id=dest_id) is False
+        assert valid_scheduled_origin(bad, dest_id) is False
         assert is_agent_created({'id': dest_id, 'sessionKind': 'root', 'scheduledOrigin': bad}) is False
 
 
@@ -135,7 +155,7 @@ async def test_same_task_schedule_does_not_mark_owner_agent_created(tmp_path, mo
 def _strip_persisted_agent_created(app, dest_ids):
     for dest_id in dest_ids:
         sess = app._session(dest_id)
-        assert valid_scheduled_origin(sess.get('scheduledOrigin'), session_id=dest_id)
+        assert valid_scheduled_origin(sess.get('scheduledOrigin'), dest_id)
         sess.pop('agentCreated', None)
     app._save(session_ids=set(dest_ids))
 
@@ -177,8 +197,8 @@ def _seed_corrupt_and_edge_runs(schedules_path, app_db_path, owner_id, extras):
         for name in (
             'confirmed_unknown', 'unconfirmed_unknown', 'unconfirmed_abandoned',
             'unconfirmed_completed', 'unconfirmed_creating', 'unconfirmed_skipped',
-            'unconfirmed_claimed', 'unknown_phase', 'phase_mismatch',
-            'schedule_mismatch', 'ambiguous', 'worker_dest',
+            'unconfirmed_claimed', 'truthy_confirmed', 'unknown_phase', 'phase_mismatch',
+            'schedule_mismatch', 'self_match', 'ambiguous', 'ambiguous_rev', 'worker_dest',
         )
     }
 
@@ -191,10 +211,10 @@ def _seed_corrupt_and_edge_runs(schedules_path, app_db_path, owner_id, extras):
             )
         app_db.commit()
 
-        # Self-targeting (must never mark owner_id)
-        insert_run('bad-self', 's-bad', owner_id, 'completed', {
-            'id': 'bad-self', 'scheduleId': 's-bad', 'sessionId': owner_id,
-            'phase': 'completed', 'creationConfirmed': True, 'destinationSessionId': owner_id,
+        # Isolated self-targeting where source == destination_session_id(run_id) -> MUST stay 0
+        insert_run('run-self_match', 's-bad', synthetic['self_match'], 'completed', {
+            'id': 'run-self_match', 'scheduleId': 's-bad', 'sessionId': synthetic['self_match'],
+            'phase': 'completed', 'creationConfirmed': True, 'destinationSessionId': synthetic['self_match'],
         })
         # Ordinary human chat targeted by wrong UUID even with creationConfirmed=True -> MUST stay 0
         insert_run('bad-human-wrong-uuid', 's-bad', owner_id, 'completed', {
@@ -215,6 +235,11 @@ def _seed_corrupt_and_edge_runs(schedules_path, app_db_path, owner_id, extras):
                 'id': run_id, 'scheduleId': 's-bad', 'sessionId': owner_id,
                 'phase': phase, 'destinationSessionId': synthetic[name],
             })
+        # Non-bool truthy creationConfirmed -> MUST stay 0
+        insert_run('run-truthy_confirmed', 's-bad', owner_id, 'completed', {
+            'id': 'run-truthy_confirmed', 'scheduleId': 's-bad', 'sessionId': owner_id,
+            'phase': 'completed', 'creationConfirmed': 1, 'destinationSessionId': synthetic['truthy_confirmed'],
+        })
         # Isolated unknown phase string, column/JSON phase mismatch, scheduleId mismatch, worker row -> ALL MUST stay 0
         insert_run('run-unknown_phase', 's-bad', owner_id, 'bogus_phase', {
             'id': 'run-unknown_phase', 'scheduleId': 's-bad', 'sessionId': owner_id,
@@ -232,14 +257,22 @@ def _seed_corrupt_and_edge_runs(schedules_path, app_db_path, owner_id, extras):
             'id': 'run-worker_dest', 'scheduleId': 's-bad', 'sessionId': owner_id,
             'phase': 'completed', 'creationConfirmed': True, 'destinationSessionId': synthetic['worker_dest'],
         })
-        # Ambiguity poisoning: one completely valid confirmed run + one conflicting run targeting same deterministic UUID
+        # Ambiguity poisoning in BOTH sort orders (valid-before-invalid and invalid-before-valid)
         insert_run('run-ambiguous', 's-bad', owner_id, 'completed', {
             'id': 'run-ambiguous', 'scheduleId': 's-bad', 'sessionId': owner_id,
             'phase': 'completed', 'creationConfirmed': True, 'destinationSessionId': synthetic['ambiguous'],
         })
-        insert_run('run-ambiguous-conflict', 's-bad', owner_id, 'completed', {
-            'id': 'run-ambiguous-conflict', 'scheduleId': 's-bad', 'sessionId': owner_id,
+        insert_run('run-ambiguous-z-conflict', 's-bad', owner_id, 'completed', {
+            'id': 'run-ambiguous-z-conflict', 'scheduleId': 's-bad', 'sessionId': owner_id,
             'phase': 'completed', 'creationConfirmed': True, 'destinationSessionId': synthetic['ambiguous'],
+        })
+        insert_run('aaa-ambiguous_rev-conflict', 's-bad', owner_id, 'completed', {
+            'id': 'aaa-ambiguous_rev-conflict', 'scheduleId': 's-bad', 'sessionId': owner_id,
+            'phase': 'completed', 'creationConfirmed': True, 'destinationSessionId': synthetic['ambiguous_rev'],
+        })
+        insert_run('run-ambiguous_rev', 's-bad', owner_id, 'completed', {
+            'id': 'run-ambiguous_rev', 'scheduleId': 's-bad', 'sessionId': owner_id,
+            'phase': 'completed', 'creationConfirmed': True, 'destinationSessionId': synthetic['ambiguous_rev'],
         })
         # Corrupt JSON & non-object JSON
         insert_run('bad-json', 's-bad', owner_id, 'completed', '{not valid')
@@ -318,8 +351,20 @@ async def test_legacy_scheduled_backfill_migration_atomicity_and_unmigrated_hydr
 
         obs_before = dict(db.execute('SELECT collection, revision FROM history_observation_revisions').fetchall())
         layout_before = db.execute('SELECT revision FROM history_directory_layout WHERE version=1').fetchone()[0]
+        obs_rows_before = dict(
+            db.execute(
+                'SELECT id, sessions FROM history_observation_rows WHERE id IN (?,?,?)',
+                (dest1, dest2, synthetic['confirmed_unknown']),
+            ).fetchall()
+        )
+        summaries_before = dict(
+            db.execute(
+                'SELECT id, summary FROM history_local_rows WHERE id IN (?,?,?)',
+                (dest1, dest2, synthetic['confirmed_unknown']),
+            ).fetchall()
+        )
 
-        # Mid-migration failure rolls back flags, revisions, and marker atomically
+        # Mid-migration failure rolls back flags, summaries, observation rows, revisions, and marker atomically
         real_apply = hd._apply_scheduled_agent_created
         calls = [0]
 
@@ -337,6 +382,18 @@ async def test_legacy_scheduled_backfill_migration_atomicity_and_unmigrated_hydr
         assert not db.execute('SELECT 1 FROM navigation_fact_versions WHERE version=5').fetchone()
         assert dict(db.execute('SELECT collection, revision FROM history_observation_revisions').fetchall()) == obs_before
         assert db.execute('SELECT revision FROM history_directory_layout WHERE version=1').fetchone()[0] == layout_before
+        assert dict(
+            db.execute(
+                'SELECT id, summary FROM history_local_rows WHERE id IN (?,?,?)',
+                (dest1, dest2, synthetic['confirmed_unknown']),
+            ).fetchall()
+        ) == summaries_before
+        assert dict(
+            db.execute(
+                'SELECT id, sessions FROM history_observation_rows WHERE id IN (?,?,?)',
+                (dest1, dest2, synthetic['confirmed_unknown']),
+            ).fetchall()
+        ) == obs_rows_before
 
         # Late failure after revision updates (at marker insert) also rolls back completely
         db.execute(
@@ -349,6 +406,18 @@ async def test_legacy_scheduled_backfill_migration_atomicity_and_unmigrated_hydr
         assert not db.execute('SELECT 1 FROM navigation_fact_versions WHERE version=5').fetchone()
         assert dict(db.execute('SELECT collection, revision FROM history_observation_revisions').fetchall()) == obs_before
         assert db.execute('SELECT revision FROM history_directory_layout WHERE version=1').fetchone()[0] == layout_before
+        assert dict(
+            db.execute(
+                'SELECT id, summary FROM history_local_rows WHERE id IN (?,?,?)',
+                (dest1, dest2, synthetic['confirmed_unknown']),
+            ).fetchall()
+        ) == summaries_before
+        assert dict(
+            db.execute(
+                'SELECT id, sessions FROM history_observation_rows WHERE id IN (?,?,?)',
+                (dest1, dest2, synthetic['confirmed_unknown']),
+            ).fetchall()
+        ) == obs_rows_before
         assert all(
             r[0] == 0
             for r in db.execute(
