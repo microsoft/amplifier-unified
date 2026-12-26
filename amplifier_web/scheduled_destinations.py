@@ -43,6 +43,7 @@ async def create_destination(schedules, current, run):
         create_args = {
             'id': identity, 'select': False, 'title': current['newTaskTitle'],
             **location, 'bundle': config['bundle'],
+            'agentCreated': True,
             'scheduledRun': {'sessionId': sid, 'runId': run['id']},
         }
         if selection:

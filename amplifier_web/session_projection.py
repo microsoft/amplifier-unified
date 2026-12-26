@@ -104,6 +104,14 @@ def _backfill_handoff_provenance(session, db):
         session['handoffProvenance'] = provenance
 
 
+def _backfill_scheduled_agent_created(session):
+    """Mark pre-upgrade scheduled roots agentCreated on hydration without mutating blobs."""
+    from .session_navigation import is_top_level, valid_scheduled_origin
+    if (isinstance(session, dict) and session.get('agentCreated') is not True
+            and is_top_level(session) and valid_scheduled_origin(session.get('scheduledOrigin'))):
+        session['agentCreated'] = True
+
+
 def hydrate(home, state, db, *, file_reader=None):
     from .cold_display import ColdRecord, MARKER
     canvas = state.get('canvas', {})
@@ -120,10 +128,12 @@ def hydrate(home, state, db, *, file_reader=None):
             if 'messages' not in session.get(MARKER, {}):
                 session['messages'] = []
             _backfill_handoff_provenance(session, db)
+            _backfill_scheduled_agent_created(session)
             state['sessions'][index] = ColdRecord(session, db)
             continue
         if not session.get('$view'):
             _backfill_handoff_provenance(session, db)
+            _backfill_scheduled_agent_created(session)
             state['sessions'][index] = ColdRecord(session, db)
             continue
         path = view_path(home, session)
@@ -141,6 +151,7 @@ def hydrate(home, state, db, *, file_reader=None):
             # even when the canonical transcript has not changed since restart.
             value['historyLoaded'] = False
         _backfill_handoff_provenance(value, db)
+        _backfill_scheduled_agent_created(value)
         state['sessions'][index] = ColdRecord(value, db)
     state['runtimeControl'] = {identity: ColdRecord(value, db)
                                for identity, value in state.get('runtimeControl', {}).items()}
