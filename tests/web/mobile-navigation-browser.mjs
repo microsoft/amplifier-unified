@@ -87,13 +87,13 @@ const workReady=()=>page.waitForFunction(()=>{
    assert.ok(metrics.actions.every((row,i)=>metrics.actions.slice(i+1).every(other=>separate(row,other))));
    assert.notEqual(metrics.home.display,'none');assert.ok(metrics.home.width>=44&&metrics.home.height>=44);
    assert.deepEqual(metrics.actions.map(row=>row.label),['Amplifier Home',width<=640?'Open navigation':'Close navigation','Home','Back in navigation history','Forward in navigation history','Recent places','Settings','Chat','Open canvas']);
-   // The header no longer offers computer control. The chat's computer chooser
-   // sits beside the message box and keeps the same phone target rule.
-   const computer=page.locator('.a-composer').getByRole('button',{name:'Computer',exact:true});
-   await expect(computer).toBeInViewport();
-   const target=await computer.boundingBox();
+   // The header no longer offers computer control. Computer access lives inside
+   // the composer's Add attachments menu, which keeps the same phone target rule.
+   const addTrigger=page.locator('.a-composer').getByRole('button',{name:'Add attachments',exact:true});
+   await expect(addTrigger).toBeInViewport();
+   const target=await addTrigger.boundingBox();
    assert.ok(target.width>=44&&target.height>=44&&target.x>=0&&target.x+target.width<=width,
-    `Computer chooser must be contained and at least 44x44: ${JSON.stringify(target)}`);
+    `Composer Add menu trigger must be contained and at least 44x44: ${JSON.stringify(target)}`);
    for(const row of metrics.actions)assert.ok(contained(row)&&row.width>=44&&row.height>=44&&row.x>=0&&row.x+row.width<=width,
     `Visible header target ${row.label} must be contained and at least 44x44: ${JSON.stringify(row)}`);
   }
@@ -131,7 +131,7 @@ const workReady=()=>page.waitForFunction(()=>{
   drawerHidden:document.querySelector('.a-nav-slot').hidden,
   chatInert:document.querySelector('.a-conversation').inert,
   detailsCount:document.querySelectorAll('.a-navigation-flyout').length}));
- const firstDrawerControl=drawer.getByRole('group',{name:'Sidebar view',exact:true}).getByRole('button',{name:'Browse',exact:true});
+ const firstDrawerControl=drawer.getByRole('button',{name:'Search chats',exact:true});
  await expect(firstDrawerControl).toBeFocused();
  await page.keyboard.press('Shift+Tab');await expect(toggle).toBeFocused();
  await page.keyboard.press('Shift+Tab');assert.ok(await drawer.evaluate(el=>el.contains(document.activeElement)));

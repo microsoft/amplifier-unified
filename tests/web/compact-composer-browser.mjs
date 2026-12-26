@@ -148,7 +148,7 @@ try{
   assert.equal(drafted.accepted,true);
   await expect.poll(()=>target.evaluate(()=>window.amplifier.getState().selectedSessionId)).toBeNull();
   await expect(target.getByRole('button',{name:'Choose workspace',exact:true})).toBeVisible();
-  await expect(target.getByRole('combobox',{name:'Agent for new chat',exact:true})).toBeEnabled();
+  await expect(target.getByRole('combobox',{name:'Agent for new chat',exact:true})).toHaveCount(0);
   const clipped=[];
   for(const height of [844,700]){
    await target.setViewportSize({width:390,height});await responsiveReady(target);

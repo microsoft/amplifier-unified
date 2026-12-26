@@ -62,7 +62,7 @@ try{
   await expect(page.locator('.a-work-card h3')).toHaveText('Home launch notes');
  await page.getByLabel('Search your work',{exact:true}).fill('launch');
  await page.getByRole('button',{name:'Open workspace',exact:true}).click();
- await expect(page.getByRole('group',{name:'Workspace view',exact:true})).toBeVisible();
+ await expect(page.getByRole('tablist',{name:'Workspace sections',exact:true})).toBeVisible();
  await home();await expect(page.getByLabel('Search your work',{exact:true})).toHaveValue('launch');
  check('Immediate search blur keeps Open workspace usable and preserves the pending search on return');
  await page.getByLabel('Search your work',{exact:true}).fill('');
@@ -99,7 +99,7 @@ try{
    if(destination==='New chat'){
     await expect(composer).toBeVisible();assert.equal(draftRequests.at(-1).workspaceId,projects[0].id);
     assert.equal((await state()).view.newSessionDraft.workspace,projects[0].path);
-   }else await expect(page.getByRole('group',{name:'Workspace view',exact:true})).toBeVisible();
+   }else await expect(page.getByRole('tablist',{name:'Workspace sections',exact:true})).toBeVisible();
   }finally{await queryControl('release')}
   await home();
  }
@@ -134,6 +134,7 @@ try{
  check('A held draft command rejects a changed registration path and preserves the existing draft without starting work');
 
  await page.locator('.a-work-card-open').click();await expect(composer).toBeVisible();
+ await expect(composer).toHaveDraft('Keep my draft if the project changes');
  await composer.fill('Keep this Home draft');
  await act('canvas.show',{kind:'markdown',title:'Home saved result',content:'# Home saved result\n\nRetain this exact output.'});
  const canvas=(await state()).canvas.id;
@@ -142,7 +143,7 @@ try{
  assert.equal((await state()).selectedSessionId,chats[0]);assert.equal((await state()).canvas.id,canvas);
  assert.equal((await state()).view.workSurface,'chat');
  const freshContext=await browser.newContext({extraHTTPHeaders:{Authorization:'Bearer fixture-browser-control-token'}});
- try{const fresh=await freshContext.newPage();await fresh.goto(url);await expect(fresh.locator('.a-home-filters')).toBeVisible();await expect(fresh.getByLabel('Search your work',{exact:true})).toHaveValue('')}finally{await freshContext.close()}
+ try{const fresh=await freshContext.newPage();await fresh.goto(url);await expect(fresh.locator('.a-adaptive-home')).toBeVisible();await expect(fresh.getByRole('group',{name:'Work view',exact:true})).toBeVisible();await expect(fresh.getByLabel('Search your work',{exact:true})).toHaveValue('')}finally{await freshContext.close()}
  check('Reload resumes the chat with its draft and saved Canvas; another client still starts at Home');
 
  await home();await page.getByLabel('Work scope',{exact:true}).selectOption('all');await ready();

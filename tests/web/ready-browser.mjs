@@ -257,7 +257,12 @@ try{
   ...(ring.inward<=ring.width?[]:[`${ring.inward}px inside, farther than its ${ring.width}px width`]),
   ...ring.cut.map(by=>'cut by '+by),...ring.covered.map(by=>'covered by '+by)];
  const focus=async(locator,label)=>{
-  await locator.focus();await page.keyboard.press('Tab');await page.keyboard.press('Shift+Tab');
+  await locator.focus();await page.keyboard.press('Tab');
+  if(await page.evaluate(()=>!document.activeElement||document.activeElement===document.body)){
+   await locator.focus();await page.keyboard.press('Shift+Tab');await page.keyboard.press('Tab');
+  }else{
+   await page.keyboard.press('Shift+Tab');
+  }
   await expect(locator).toBeFocused();await expect(locator).toBeInViewport();
   const bounds=await locator.boundingBox();
   assert.ok(bounds&&bounds.width>0&&bounds.height>0,label+': focused control has painted dimensions');
@@ -570,8 +575,7 @@ try{
   else{assert.notEqual(geometry.outline,'none');assert.ok(rgb(geometry.outlineColor)[3]>0,'Forced colors retains selected outline')}
   await textLeaves(row.locator('.a-nav-chat-title > span'),'Selected navigation title');
   await textLeaves(workspaceRow.locator('.a-workspace-label > [data-scroll-title]:first-child > span'),'Workspace navigation title');
-  await textLeaves(rail.getByRole('group',{name:'Sidebar view',exact:true}).getByRole('button',{name:'Browse',exact:true}),'Sidebar selected view');
-  await textLeaves(rail.getByRole('group',{name:'Sidebar view',exact:true}).getByRole('button',{name:'Status',exact:true}),'Sidebar unselected view');
+  await textLeaves(rail.locator('.a-sidebar-modes .a-nav-search-launch'),'Sidebar search launch');
   await noOverflow(rail,'Visible sidebar rail');
   if(rename){
    await details.click();
@@ -595,8 +599,11 @@ try{
   await action('view.update',{patch:{workSurface:surface,workWorkspaceId:workspace.id,workWorkspaceTab:'chats',
    workHomeScope:'all',workHomeFilter:'all',workHomeQuery:'',navExpanded:false,navPinned:false}});
   await expect(work).toHaveAttribute('data-landing',surface);
-  const brief=work.getByRole('group',{name:'Work view',exact:true}).getByRole('button',{name:'Overview',exact:true});
-  await brief.click();await expect(work).toHaveAttribute('data-view','brief');
+  if(surface==='home'){
+   const brief=work.getByRole('group',{name:'Work view',exact:true}).getByRole('button',{name:'Overview',exact:true});
+   await brief.click();
+  }
+  await expect(work).toHaveAttribute('data-view','brief');
   await expect.poll(()=>work.locator('.a-work-card,.a-landing-chat').count()).toBeGreaterThan(0);
  };
  for(const scheme of ['light','dark'])for(const width of [1600,390]){
@@ -606,8 +613,10 @@ try{
   for(const surface of ['home','workspace']){
    phase('landing',{scheme,width,surface});await enter(surface);
    await textLeaves(work.getByRole('heading',{level:1}),'Native '+surface+' heading');
-   const brief=work.getByRole('group',{name:'Work view',exact:true}).getByRole('button',{name:'Overview',exact:true});
-   await contrast(brief,surface+' selected view');await focus(brief,surface+' view');
+   const activeControl=surface==='home'
+    ?work.getByRole('group',{name:'Work view',exact:true}).getByRole('button',{name:'Overview',exact:true})
+    :work.getByRole('tablist',{name:'Workspace sections',exact:true}).getByRole('tab',{name:'Chats',exact:true});
+   await contrast(activeControl,surface+' selected view');await focus(activeControl,surface+' view');
    await noOverflow(work,surface);await staticArt(surface);
    if(width===1600&&((surface==='home'&&scheme==='light')||(surface==='workspace'&&scheme==='dark')))
     await shot(`ready-${surface}-${scheme}-${width}`);

@@ -29,7 +29,7 @@ await runJourney({name:'answer-a-question',fixture:'standard_decisions_ui_server
  });
  await step('The sidebar lists the chat under "Needs you" too',async()=>{
   await banner.getByRole('button',{name:'Open navigation',exact:true}).click();
-  await sidebar.getByRole('button',{name:'Status',exact:true}).click();
+  await sidebar.getByRole('button',{name:'Activity view',exact:true}).click();
   await expect(sidebar.getByRole('region',{name:'Needs you',exact:true}).getByRole('button',{name:'Decision audit',exact:true})).toBeVisible();
  });
  await step('Open the chat: three requests and three questions are waiting',async()=>{

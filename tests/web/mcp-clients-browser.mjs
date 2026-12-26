@@ -94,7 +94,7 @@ try{
   assert.ok(response.ok());const row=await response.json();return {id:row.id,status:row.status};
  },{timeout:15000}).toEqual({id:launch.operationId,status:'completed'});
  await operation('smartTools.open',{id:'recovery',tool:'counter_add',operationId:launch.operationId});
- const frame=page.frameLocator('.a-mcp-app-viewer iframe');
+ const frame=page.frameLocator('.a-mcp-app-viewer iframe').frameLocator('iframe');
  await expect(frame.locator('body')).toHaveAttribute('data-booted','true');
  await expect(frame.locator('#count')).toHaveText('7');
  const snapshot=()=>page.evaluate(()=>{const state=window.amplifier.getState(),row=state.canvasArtifacts.find(row=>row.id===state.canvas.id);return {id:row.id,body:row.body,messageId:row.messageId,artifacts:state.canvasArtifacts.length,session:state.selectedSessionId,launch:state.canvas.mcp.operationId,arguments:state.canvas.mcp.toolArguments,grants:state.canvas.mcp.allowedTools}});
@@ -108,7 +108,7 @@ try{
  await mobileAction('session.select',{id:before.session});
  await mobileAction('canvas.select',{id:before.id});
  await dismissFixtureSetup(mobile);
- const phoneFrame=mobile.frameLocator('.a-mcp-app-viewer iframe');
+ const phoneFrame=mobile.frameLocator('.a-mcp-app-viewer iframe').frameLocator('iframe');
  await expect(phoneFrame.locator('body')).toHaveAttribute('data-booted','true');
  await expect(phoneFrame.locator('#count')).toHaveText('7');
  await expect(mobile.locator('.a-mcp-status')).toHaveAttribute('data-phase','ready');
@@ -207,7 +207,7 @@ try{
  await third.waitForTimeout(30);
  await third.evaluate(()=>{Object.defineProperty(document,'visibilityState',{configurable:true,value:'visible'});document.dispatchEvent(new Event('visibilitychange'))});
  await freshInitial;releaseInitial();
- await expect(third.frameLocator('.a-mcp-app-viewer iframe').locator('body')).toHaveAttribute('data-booted','true');
+ await expect(third.frameLocator('.a-mcp-app-viewer iframe').frameLocator('iframe').locator('body')).toHaveAttribute('data-booted','true');
  await expect(third.locator('.a-mcp-status')).toHaveAttribute('data-phase','ready');
  assert.equal(await mutations(),4);
  await thirdContext.close();

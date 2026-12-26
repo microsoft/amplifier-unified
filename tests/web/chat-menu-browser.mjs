@@ -57,13 +57,15 @@ try{
  await mkdir(output,{recursive:true});
  const port=await Promise.race([fixtureReady,new Promise((_,reject)=>setTimeout(()=>reject(new Error('Scroll fixture did not start')),15000).unref())]);
  const target=`http://127.0.0.1:${port}`;
- vite=await createServer({configFile:false,root,server:{host:'127.0.0.1',port:0,hmr:false,proxy:{'/api':{target,changeOrigin:true,ws:true,configure(proxy){for(const event of ['proxyReq','proxyReqWs'])proxy.on(event,request=>request.setHeader('Origin',target))}},'/branding':target}},optimizeDeps:{include:['react','react-dom/client','react/jsx-dev-runtime']}});
- await vite.listen();
+ if(process.env.AMPLIFIER_TEST_DEV){
+  vite=await createServer({configFile:false,root,server:{host:'127.0.0.1',port:0,hmr:false,proxy:{'/api':{target,changeOrigin:true,ws:true,configure(proxy){for(const event of ['proxyReq','proxyReqWs'])proxy.on(event,request=>request.setHeader('Origin',target))}},'/branding':target}},optimizeDeps:{include:['react','react-dom/client','react/jsx-dev-runtime']}});
+  await vite.listen();
+ }
  browser=await chromium.launch({headless:true,args:process.env.DTU_CHROMIUM_SINGLE_PROCESS?['--no-zygote','--single-process','--disable-gpu']:[]});
  page=await browser.newPage({viewport:{width:1280,height:900},extraHTTPHeaders:{Authorization:'Bearer fixture-browser-control-token'}});const errors=[];
  page.on('pageerror',error=>errors.push(error.message));
  const requests=[];page.on('request',request=>requests.push(new URL(request.url()).pathname));
- await page.goto(vite.resolvedUrls.local[0]);await showFixtureConversation(page,{navPinned:true});await page.waitForSelector('#amp-one');
+ await page.goto(vite?vite.resolvedUrls.local[0]:target);await showFixtureConversation(page,{navPinned:true});await page.waitForSelector('#amp-one');
 
  const action=(name,args={})=>page.evaluate(([name,args])=>window.amplifier.dispatch(name,args),[name,args]);
  const calls=[];page.on('request',request=>{if(request.url().includes('/api/actions')){try{calls.push(request.postDataJSON())}catch{}}});
@@ -85,7 +87,7 @@ try{
  await expect(page.getByRole('button',{name:'Chat controls',exact:true})).toHaveCount(0);
  await expect(page.getByRole('button',{name:'Chat actions',exact:true})).toHaveCount(0);
  await page.getByRole('button',{name:'Chat',exact:true}).click();
- await expect(page.getByRole('group',{name:'Chat',exact:true}).getByRole('button')).toHaveText(['Copy session ID','Rename','Pin','Share or save','Chat info','Help & diagnostics','Advanced','Archive']);
+ await expect(page.getByRole('group',{name:'Chat',exact:true}).getByRole('button')).toHaveText(['Copy session ID','Rename','Pin','Share or save','Chat info','Help & diagnostics','Advanced','Archive','Delete']);
  await page.keyboard.press('Escape');await expect(page.getByRole('button',{name:'Chat',exact:true})).toBeFocused();
  await openChat('Chat info');
  const info=page.locator('.a-chat-info');
