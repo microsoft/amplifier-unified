@@ -223,7 +223,8 @@ def test_unreadable_cold_body_refuses_without_empty_replacement(app,monkeypatch)
     original=path.read_bytes()
     path.unlink()
     try:
-        with pytest.raises(FileNotFoundError):app._session('missing-body')
+        with pytest.raises(FileNotFoundError):app._session('missing-body',hydrate=True)
+        with pytest.raises(FileNotFoundError):app._session('missing-body')['messages']
         assert ref==dict.get(row,'_coldFields')['messages']['$resource']
         assert not dict.__contains__(row,'messages')
     finally:path.write_bytes(original)
@@ -289,7 +290,8 @@ def test_valid_json_corruption_is_refused_without_adopting_wrong_history(app,mon
     original=path.read_bytes()
     path.write_text('[{"id":"wrong","text":"changed"}]')
     try:
-        with pytest.raises(ValueError,match='display payload changed'):app._session('corrupt-body')
+        with pytest.raises(ValueError,match='display payload changed'):app._session('corrupt-body',hydrate=True)
+        with pytest.raises(ValueError,match='display payload changed'):app._session('corrupt-body')['messages']
         assert ref==dict.get(row,'_coldFields')['messages']['$resource']
         assert not dict.__contains__(row,'messages')
     finally:path.write_bytes(original)

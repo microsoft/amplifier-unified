@@ -454,6 +454,12 @@ def ingest(session,event):
         safe['routing'] = public_routing(safe['routing'])
     if safe.get('kind') != 'tool':
         for key in ('input','output','error'):safe.pop(key,None)
+    # Detach mutable nested containers from the caller's event payload so a live
+    # stack-frame reference (e.g. on_runtime_event's payload) never fails
+    # exclusively_owned() during post-save WorkingExecution promotion.
+    for key, value in list(safe.items()):
+        if isinstance(value, (dict, list, tuple, set, frozenset)):
+            safe[key] = copy.deepcopy(value)
     node=execution_record(session, 'nodes', {'id': identity})
     prior_topology = tuple(node.get(key) for key in ('kind', 'parentId', 'turnId')) if node else None
     if node:
