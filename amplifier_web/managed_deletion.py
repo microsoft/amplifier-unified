@@ -1555,9 +1555,15 @@ def _purge(home, plan):
     home = Path(home)
     if _verify_workspace_resources_ledger(home, plan.get('ids', ())):
         raise ValueError('Stop or remove this chat\u2019s active test environment before deleting it.')
-    with sqlite3.connect(home / 'app.sqlite3') as db:
-        db.execute('BEGIN IMMEDIATE')
-        _stage(plan, db=db)  # recovery rechecks hashes before staging original paths
+    needs_staging = any(
+        Path(item['path']).exists()
+        and not Path(item['path']).with_name('.unified-delete-' + plan['token'] + '-' + Path(item['path']).name).exists()
+        for item in plan['paths']
+    )
+    if needs_staging:
+        with sqlite3.connect(home / 'app.sqlite3') as db:
+            db.execute('BEGIN IMMEDIATE')
+            _stage(plan, db=db)  # recovery rechecks hashes before staging original paths
     for item in plan['paths']:
         path = Path(item['path'])
         target = _safe(path.with_name('.unified-delete-' + plan['token'] + '-' + path.name))
@@ -1841,6 +1847,70 @@ async def reviewed_plan(app, sid, history=None, *, include_file_stats=False, inc
     return result
 
 
+def _invalidate_history_project(app, project):
+    history_owner = getattr(app, 'history', None)
+    index = getattr(history_owner, 'index', None)
+    if index is not None and hasattr(index, 'invalidate_project'):
+        index.invalidate_project(project)
+
+
+async def _run_background_purge(app, sid, value, held):
+    """Purge staged files and auxiliary stores off the request path, releasing locks only after completion."""
+    purge_task = asyncio.create_task(asyncio.to_thread(_purge, app.data_dir, value))
+    error = None
+    release_deferred = False
+    try:
+        await asyncio.shield(purge_task)
+        _invalidate_history_project(app, value.get('project'))
+        async with app.lock:
+            app.db.execute("UPDATE managed_deletions SET phase='done', value=? WHERE id=?", (_done_value(value), sid))
+            app.db.commit()
+    except asyncio.CancelledError as cancelled:
+        release_deferred = True
+        def _release_after_thread(finished, locks=held, cause=cancelled):
+            if not finished.cancelled():
+                finished.exception()
+            try:
+                _release_all(locks, cause=cause)
+            except BaseException:
+                LOG.exception('Background deletion lock release failed after cancellation for %s', sid)
+        purge_task.add_done_callback(_release_after_thread)
+        raise
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        error = exc
+        LOG.warning('Background deletion cleanup remains pending for %s: %s', sid, exc)
+    except Exception as exc:
+        error = exc
+        LOG.exception('Unexpected error in background deletion cleanup for %s; cleanup remains pending', sid)
+    finally:
+        if not release_deferred:
+            try:
+                _release_all(held, cause=error or sys.exception())
+            except BaseException:
+                LOG.exception('Background deletion lock release failed for %s', sid)
+
+
+async def wait_pending_purges(app):
+    """Wait for any in-flight background deletion purges tracked by ``app`` to settle."""
+    tasks = getattr(app, 'deletion_purge_tasks', None)
+    if tasks:
+        await asyncio.gather(*list(tasks.values()), return_exceptions=True)
+
+
+def _schedule_background_purge(app, sid, value, held):
+    tasks = getattr(app, 'deletion_purge_tasks', None)
+    if tasks is None:
+        tasks = {}
+        app.deletion_purge_tasks = tasks
+    task = asyncio.create_task(_run_background_purge(app, sid, value, held))
+    tasks[sid] = task
+    def _cleanup_entry(finished, registry=tasks, key=sid):
+        if registry.get(key) is finished:
+            registry.pop(key, None)
+    task.add_done_callback(_cleanup_entry)
+    return task
+
+
 async def dispatch(app, action, args, origin, include_state, history=None):
     from .errors import AppError
     sid = args['id']
@@ -1898,7 +1968,9 @@ async def dispatch(app, action, args, origin, include_state, history=None):
             if saved and saved[1] in {'confirmed', 'done'}:
                 if token and saved[0] != token:
                     raise ValueError('Review this chat with session.deletePreview before confirming deletion.')
-                return {'accepted': True, 'result': {'id': sid, 'deleted': True, 'cleanupPending': saved[1] == 'confirmed'}, **({'state': app.browser_state()} if include_state else {})}
+                purge_tasks = getattr(app, 'deletion_purge_tasks', None)
+                in_flight = isinstance(purge_tasks, dict) and sid in purge_tasks and not purge_tasks[sid].done()
+                return {'accepted': True, 'result': {'id': sid, 'deleted': True, 'cleanupPending': saved[1] == 'confirmed' and not in_flight}, **({'state': app.browser_state()} if include_state else {})}
             if not token and (history is not None or origin not in {'ui', 'user'}):
                 raise ValueError('Review this session history before confirming deletion.' if history is not None else 'Review this chat with session.deletePreview before confirming deletion.')
             if token:
@@ -2066,14 +2138,17 @@ async def dispatch(app, action, args, origin, include_state, history=None):
                 staging_error = str(exc)
             app._publish_changes()
 
+            if not staging_error and history is None:
+                _invalidate_history_project(app, value.get('project'))
+                _schedule_background_purge(app, sid, value, held)
+                held = []
+                return {'accepted': True, 'result': {'id': sid, 'deleted': True, 'cleanupPending': False}, **({'state': app.browser_state()} if include_state else {})}
+
         error = staging_error
         try:
             if not error:
                 await asyncio.to_thread(_purge, app.data_dir, value)
-                history_owner = getattr(app, 'history', None)
-                index = getattr(history_owner, 'index', None)
-                if index is not None and hasattr(index, 'invalidate_project'):
-                    index.invalidate_project(value.get('project'))
+                _invalidate_history_project(app, value.get('project'))
         except (OSError, ValueError, sqlite3.Error) as exc:
             error = str(exc)
         async with app.lock:

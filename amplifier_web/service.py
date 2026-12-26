@@ -644,6 +644,7 @@ class AppService:
         self.instance_id = str(uuid.uuid4())
         self.tasks = set()
         self.workspace_setup_tasks = set()
+        self.deletion_purge_tasks = {}
         self.smart_tool_tasks = set()
         self.smart_tool_requests = {}
         self.lock = TimedLock(self, 'state.lock.wait')
@@ -7728,6 +7729,8 @@ class AppService:
             if self.runtime:
                 await self.runtime.close()
         await self.warmup.close()
+        if self.deletion_purge_tasks:
+            await asyncio.gather(*list(self.deletion_purge_tasks.values()), return_exceptions=True)
         await self.history.close()
         await self.event_log_view.close()
         if self.update_manager:

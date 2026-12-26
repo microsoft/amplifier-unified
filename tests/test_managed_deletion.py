@@ -224,6 +224,7 @@ async def test_restart_reaps_only_expired_unconfirmed_preview(app, tmp_path, his
     await preview(app, fresh['id'])
     completed_review = await preview(app, completed['id'])
     await delete(app, completed_review)
+    await managed_deletion.wait_pending_purges(app)
     retained = app.db.execute('SELECT * FROM managed_deletions WHERE id != ? ORDER BY id', (expired_key,)).fetchall()
     await app.close()
     restored = AppService(app.data_dir, Runtime(), workspace=tmp_path)
@@ -692,7 +693,10 @@ async def test_native_worker_cleanup_recovers_with_stable_lock_inodes(app, tmp_p
     value = await preview(app, row['id'])
     original = managed_deletion._purge
     monkeypatch.setattr(managed_deletion, '_purge', lambda *args: (_ for _ in ()).throw(OSError('Synthetic cleanup interruption')))
-    assert (await delete(app, value))['result']['cleanupPending']
+    assert (await delete(app, value))['result'] == {'id': row['id'], 'deleted': True, 'cleanupPending': False}
+    await managed_deletion.wait_pending_purges(app)
+    assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (row['id'],)).fetchone()[0] == 'confirmed'
+    assert (await delete(app, value))['result']['cleanupPending'] is True
     saved = json.loads(app.db.execute('SELECT value FROM managed_deletions WHERE id=?', (row['id'],)).fetchone()[0])
     locks = {Path(path): Path(path).stat().st_ino for path in [*saved['coordinationLocks'], *saved['metadataLocks']]}
     assert not files.exists()
@@ -744,7 +748,10 @@ async def test_confirmed_cleanup_recovers_before_view_hydration(app,tmp_path,mon
     value=await preview(app,sid)
     original=managed_deletion._purge
     monkeypatch.setattr(managed_deletion,'_purge',lambda *a: (_ for _ in ()).throw(OSError('simulated disk interruption')))
-    result=await delete(app,value);assert result['result']['cleanupPending']
+    result=await delete(app,value);assert result['result']=={'id':sid,'deleted':True,'cleanupPending':False}
+    await managed_deletion.wait_pending_purges(app)
+    assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?',(sid,)).fetchone()[0]=='confirmed'
+    assert (await delete(app,value))['result']['cleanupPending'] is True
     assert not app.state['sessions'] and not files.exists()
     assert list((app.data_dir/'chats').glob('.unified-delete-*'))
     await app.close();monkeypatch.setattr(managed_deletion,'_purge',original)
@@ -1003,6 +1010,7 @@ async def test_active_test_environment_refuses_delete_while_retired_and_passive_
     # Once the test-environment is retired, passive ready scratch-directory allocations do not block deletion and are cleaned up.
     result = await command(app, 'web', 'session.delete', {'id': sid})
     assert result['result']['deleted'] is True
+    await managed_deletion.wait_pending_purges(app)
     with task_resources.connect(app.data_dir) as rdb:
         assert rdb.execute('SELECT count(*) FROM allocations WHERE root=?', (sid,)).fetchone()[0] == 0
 
@@ -1267,8 +1275,10 @@ async def test_delete_fails_closed_when_workspace_resources_ledger_unreadable_or
 
     monkeypatch.setattr(md, '_purge', corrupt_before_purge)
     result = await command(app, 'web', 'session.delete', {'id': sid})
-    assert result['result']['deleted'] is True and result['result']['cleanupPending'] is True
+    assert result['result']['deleted'] is True and result['result']['cleanupPending'] is False
+    await managed_deletion.wait_pending_purges(app)
     assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (sid,)).fetchone()[0] == 'confirmed'
+    assert (await command(app, 'web', 'session.delete', {'id': sid}))['result']['cleanupPending'] is True
     # Staged resource directory must still exist (was not deleted by _purge).
     token = app.db.execute('SELECT token FROM managed_deletions WHERE id=?', (sid,)).fetchone()[0]
     staged_owned = owned_res.with_name('.unified-delete-' + token + '-' + owned_res.name)
@@ -1406,3 +1416,183 @@ async def test_scrub_voice_handles_command_ownership_and_unrelated_active_voice(
     result = await command(app, 'web', 'session.delete', {'id': sid_d})
     assert result['result']['deleted'] is True
     assert app.state['voice'] is live_b
+
+
+async def test_session_delete_returns_without_waiting_for_background_purge_and_retains_locks(app, monkeypatch):
+    import threading
+    from filelock import FileLock, Timeout
+
+    row = await create(app, 'async-purge')
+    sid = row['id']
+    files = Path(row['workspace'])
+    (files / 'big.txt').write_text('payload')
+    native = native_session(files, sid)
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_purge = managed_deletion._purge
+
+    def blocking_purge(home, plan):
+        entered.set()
+        assert release.wait(timeout=10), 'test timed out waiting to unblock background purge'
+        return real_purge(home, plan)
+
+    monkeypatch.setattr(managed_deletion, '_purge', blocking_purge)
+
+    try:
+        result = await asyncio.wait_for(command(app, 'web', 'session.delete', {'id': sid}), timeout=5.0)
+        assert result['result'] == {'id': sid, 'deleted': True, 'cleanupPending': False}
+
+        # State scrubbing and atomic staging are complete immediately upon return.
+        assert not any(s['id'] == sid for s in app.state['sessions'])
+        assert not files.parent.exists()
+        assert not native.exists()
+        assert list((app.data_dir / 'chats').glob('.unified-delete-*'))
+        assert sid in app.deletion_purge_tasks and not app.deletion_purge_tasks[sid].done()
+        assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (sid,)).fetchone()[0] == 'confirmed'
+
+        # Background purge has started and is blocked; locks remain held until it finishes.
+        assert await asyncio.to_thread(entered.wait, 5.0)
+        saved = json.loads(app.db.execute('SELECT value FROM managed_deletions WHERE id=?', (sid,)).fetchone()[0])
+        lock_paths = [*saved['coordinationLocks'], *saved['metadataLocks']]
+        assert lock_paths
+        for lock_path in lock_paths:
+            with pytest.raises(Timeout):
+                FileLock(lock_path).acquire(timeout=0)
+
+        # Idempotent repeat while background purge is actively running reports cleanupPending=False.
+        repeat = await command(app, 'web', 'session.delete', {'id': sid})
+        assert repeat['result'] == {'id': sid, 'deleted': True, 'cleanupPending': False}
+    finally:
+        release.set()
+
+    await managed_deletion.wait_pending_purges(app)
+    assert sid not in app.deletion_purge_tasks
+    assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (sid,)).fetchone()[0] == 'done'
+    assert not list((app.data_dir / 'chats').glob('.unified-delete-*'))
+
+    # Locks are cleanly released once background purge settles.
+    for lock_path in lock_paths:
+        probe = FileLock(lock_path)
+        probe.acquire(timeout=0)
+        probe.release()
+
+
+async def test_app_close_waits_for_in_flight_background_purge_before_closing_db(app, monkeypatch):
+    import threading
+
+    row = await create(app, 'close-settles-purge')
+    sid = row['id']
+    files = Path(row['workspace'])
+    (files / 'item.txt').write_text('data')
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_purge = managed_deletion._purge
+
+    def slow_purge(home, plan):
+        entered.set()
+        assert release.wait(timeout=10), 'test timed out waiting to unblock purge during close'
+        return real_purge(home, plan)
+
+    monkeypatch.setattr(managed_deletion, '_purge', slow_purge)
+
+    try:
+        result = await command(app, 'web', 'session.delete', {'id': sid})
+        assert result['result'] == {'id': sid, 'deleted': True, 'cleanupPending': False}
+        assert await asyncio.to_thread(entered.wait, 5.0)
+
+        close_task = asyncio.create_task(app.close())
+        await asyncio.sleep(0.05)
+        assert not close_task.done(), 'AppService.close() must wait for in-flight background purge before closing DBs'
+        release.set()
+        await asyncio.wait_for(close_task, timeout=5.0)
+    finally:
+        release.set()
+
+    with sqlite3.connect(app.data_dir / 'app.sqlite3') as db:
+        assert db.execute('SELECT phase FROM managed_deletions WHERE id=?', (sid,)).fetchone()[0] == 'done'
+    assert not list((app.data_dir / 'chats').glob('.unified-delete-*'))
+
+
+async def test_staging_failure_reports_cleanup_pending_synchronously_and_recovers_on_restart(app, tmp_path, monkeypatch):
+    row = await create(app, 'staging-fail')
+    sid = row['id']
+    files = Path(row['workspace'])
+    (files / 'keep.txt').write_text('survives staging error')
+
+    original_stage = managed_deletion._stage
+    monkeypatch.setattr(managed_deletion, '_stage', lambda *a, **k: (_ for _ in ()).throw(OSError('simulated staging failure')))
+
+    result = await command(app, 'web', 'session.delete', {'id': sid})
+    assert result['result']['deleted'] is True
+    assert result['result']['cleanupPending'] is True
+    assert 'warning' in result['result']
+    assert sid not in app.deletion_purge_tasks
+    assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (sid,)).fetchone()[0] == 'confirmed'
+    assert (files / 'keep.txt').is_file()
+
+    await app.close()
+    monkeypatch.setattr(managed_deletion, '_stage', original_stage)
+    restored = AppService(app.data_dir, Runtime(), workspace=tmp_path)
+    try:
+        assert restored.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (sid,)).fetchone()[0] == 'done'
+        assert not files.parent.exists()
+    finally:
+        await restored.close()
+
+
+async def test_background_purge_cancellation_defers_lock_release_until_thread_exits(app, monkeypatch):
+    import threading
+    import time
+    from filelock import FileLock, Timeout
+
+    row = await create(app, 'cancel-defers-locks')
+    sid = row['id']
+    files = Path(row['workspace'])
+    (files / 'item.txt').write_text('data')
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_purge = managed_deletion._purge
+
+    def slow_purge(home, plan):
+        entered.set()
+        assert release.wait(timeout=10)
+        return real_purge(home, plan)
+
+    monkeypatch.setattr(managed_deletion, '_purge', slow_purge)
+
+    try:
+        await command(app, 'web', 'session.delete', {'id': sid})
+        assert await asyncio.to_thread(entered.wait, 5.0)
+        saved = json.loads(app.db.execute('SELECT value FROM managed_deletions WHERE id=?', (sid,)).fetchone()[0])
+        lock_paths = [*saved['coordinationLocks'], *saved['metadataLocks']]
+        assert lock_paths
+
+        bg_task = app.deletion_purge_tasks[sid]
+        bg_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await bg_task
+
+        # Even after the asyncio task is cancelled, locks stay held while the purge thread is still running.
+        for lock_path in lock_paths:
+            with pytest.raises(Timeout):
+                FileLock(lock_path).acquire(timeout=0)
+        assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (sid,)).fetchone()[0] == 'confirmed'
+    finally:
+        release.set()
+
+    # Wait briefly for the worker thread to finish and trigger the done callback that releases locks.
+    deadline = time.monotonic() + 5.0
+    while True:
+        try:
+            for lock_path in lock_paths:
+                probe = FileLock(lock_path)
+                probe.acquire(timeout=0)
+                probe.release()
+            break
+        except Timeout:
+            assert time.monotonic() < deadline, 'Locks were not released after background purge thread exited'
+            await asyncio.sleep(0.02)
+
