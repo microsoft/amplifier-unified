@@ -1024,3 +1024,85 @@ async def test_default_session_operations_coordination_and_browser_state_preserv
         assert cold_row == hot_row
     finally:
         await app.close()
+
+
+def test_execution_ingest_detaches_immutable_tuples_for_exclusively_owned():
+    """Nested tuples of immutables in event payloads must be detached so exclusively_owned() succeeds."""
+    from amplifier_web import cold_display, execution
+
+    session = {'id': 's-tuple'}
+    event = {'id': 'n-tuple', 'kind': 'tool', 'input': {'tags': ('a', 'b')}}
+    assert execution.ingest(session, event) is True
+    assert session['execution']['nodes'][0]['input']['tags'] == ('a', 'b')
+    assert session['execution']['nodes'][0]['input']['tags'] is not event['input']['tags']
+    assert cold_display.exclusively_owned(session, 'execution') is True
+
+
+async def test_corrupt_cold_body_fails_before_mutating_takeover_or_voice_delegate(tmp_path, monkeypatch):
+    """Unreadable cold bodies must fail before mutating session.takeover or voice_delegate state/receipts."""
+    from amplifier_web.resource_files import root
+    from amplifier_web.service import AppService
+
+    app = AppService(tmp_path / 'app', workspace=tmp_path)
+    try:
+        for name in ('other', 'take', 'voice'):
+            row = app._new_session({})
+            row.update(
+                id=name,
+                runtimeSessionId=name,
+                status='idle',
+                approvals=[],
+                workers=[],
+                messages=[{'id': f'{name}-{n}', 'role': 'user', 'text': 'x' * 1000, 'createdAt': n} for n in range(80)],
+                execution={'nodes': [], 'turns': []},
+                configuration={'plan': {'tools': ['t' * 20000]}},
+            )
+            app.state['sessions'].append(row)
+        app.state['selectedSessionId'] = 'other'
+        app._publish()
+        with monkeypatch.context() as ctx:
+            ctx.setattr(app.cold_display, 'RECENT_LIMIT', 0)
+            app.cold_display.retire(force=True)
+
+        take_row = app._session('take')
+        take_row['ownership'] = {'status': 'blocked', 'reason': 'busy'}
+        take_row['error'] = 'original error'
+        take_path = root(app.db) / (dict.get(take_row, MARKER)['messages']['$resource'] + '.json')
+        take_saved = take_path.read_bytes()
+        take_path.write_text('[{"id":"tampered","text":"bad"}]')
+
+        class _FakeRuntime:
+            workers, _preparations = {}, {}
+            async def takeover(self, *args, **kwargs):
+                pass
+            async def close(self):
+                pass
+
+        app.runtime = _FakeRuntime()
+        scheduled = []
+        monkeypatch.setattr(app, '_task', lambda coro: (scheduled.append(coro), coro.close())[0])
+        with pytest.raises(ValueError, match='display payload changed'):
+            await app.dispatch('session.takeover', {'id': 'take'})
+        assert take_row['ownership'] == {'status': 'blocked', 'reason': 'busy'}
+        assert take_row['error'] == 'original error'
+        assert not scheduled
+        take_path.write_bytes(take_saved)
+        res = await app.dispatch('session.takeover', {'id': 'take'})
+        assert res['accepted'] is True
+        assert not dict.__contains__(take_row, 'messages')
+
+        voice_row = app._session('voice')
+        voice_path = root(app.db) / (dict.get(voice_row, MARKER)['configuration']['$resource'] + '.json')
+        voice_saved = voice_path.read_bytes()
+        voice_path.unlink()
+        scheduled.clear()
+        with pytest.raises(FileNotFoundError):
+            await app.voice_delegate('do it', 'cmd-v-stage10', session_id='voice')
+        assert app.db.execute("SELECT 1 FROM commands WHERE id='cmd-v-stage10'").fetchone() is None
+        assert dict.get(voice_row, 'status') == 'idle'
+        assert not scheduled
+        voice_path.write_bytes(voice_saved)
+        reply = await app.voice_delegate('do it', 'cmd-v-stage10', session_id='voice')
+        assert 'duplicate' not in reply and len(scheduled) == 1
+    finally:
+        await app.close()

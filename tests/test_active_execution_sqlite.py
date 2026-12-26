@@ -356,8 +356,8 @@ async def test_idle_retirement_after_inplace_v3_sync_commits_fresh_pending_flags
         assert not dict.__contains__(row, 'execution')
         assert dict.get(row, MARKER)['execution']['pendingWork'] is True
 
-        # Default _session() hydrates row['execution'] and captures _exposed_v3_ref with pendingWork=True.
-        hydrated = app._session(sid)
+        # Explicit hydrate=True hydrates row['execution'] and captures _exposed_v3_ref with pendingWork=True.
+        hydrated = app._session(sid, hydrate=True)
         assert dict.__contains__(hydrated, 'execution')
         # Keep a borrowed alias so the save stays resident and tests ColdDisplay.retire().
         alias = hydrated['execution']['turns'][-1]
@@ -375,7 +375,7 @@ async def test_idle_retirement_after_inplace_v3_sync_commits_fresh_pending_flags
         assert saved[MARKER]['execution']['pendingWork'] is False
 
         # Direction B: stale False (hydrated while idle -> gains running turn -> retired -> pendingWork must be True).
-        hydrated2 = app._session(sid)
+        hydrated2 = app._session(sid, hydrate=True)
         assert dict.__contains__(hydrated2, 'execution')
         alias2 = hydrated2['execution']['turns'][-1]
         alias2['phase'] = 'running'

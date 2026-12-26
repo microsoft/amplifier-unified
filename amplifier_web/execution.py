@@ -429,6 +429,24 @@ def _append_rollup(prefix, calls):
     return result
 
 
+def _detach_event_value(value):
+    """Detach containers from an incoming event payload so stack aliases never block exclusively_owned()."""
+    kind = type(value)
+    if kind is dict:
+        return {k: _detach_event_value(v) for k, v in value.items()}
+    if kind is list:
+        return [_detach_event_value(v) for v in value]
+    if kind is tuple:
+        return tuple([_detach_event_value(v) for v in value]) if value else ()
+    if kind is set:
+        return {_detach_event_value(v) for v in value}
+    if kind is frozenset:
+        return frozenset([_detach_event_value(v) for v in value]) if value else frozenset()
+    if isinstance(value, (dict, list, tuple, set, frozenset)):
+        return copy.deepcopy(value)
+    return value
+
+
 def ingest(session,event):
     """Ingest an execution event into the session tree; return True if accepted, False if ignored/stale."""
     tree=ensure_turn(session,None)
@@ -454,12 +472,12 @@ def ingest(session,event):
         safe['routing'] = public_routing(safe['routing'])
     if safe.get('kind') != 'tool':
         for key in ('input','output','error'):safe.pop(key,None)
-    # Detach mutable nested containers from the caller's event payload so a live
+    # Detach nested containers from the caller's event payload so a live
     # stack-frame reference (e.g. on_runtime_event's payload) never fails
     # exclusively_owned() during post-save WorkingExecution promotion.
     for key, value in list(safe.items()):
         if isinstance(value, (dict, list, tuple, set, frozenset)):
-            safe[key] = copy.deepcopy(value)
+            safe[key] = _detach_event_value(value)
     node=execution_record(session, 'nodes', {'id': identity})
     prior_topology = tuple(node.get(key) for key in ('kind', 'parentId', 'turnId')) if node else None
     if node:

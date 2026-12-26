@@ -226,8 +226,10 @@ async def test_real_cold_explicit_projection_matches_unscoped_owner(app, monkeyp
         return original(owner)
     monkeypatch.setattr(app.cold_display, 'hydrate', hydrate)
     actual = app.browser_state('cold-explicit')
-    assert hydrated and set(hydrated) == {'cold-explicit'}
-    assert row['messages'] == original_messages
+    assert not hydrated
+    assert app.cold_display.is_cold(row)
+    actual_row = next(s for s in actual['sessions'] if s['id'] == 'cold-explicit')
+    assert actual_row['messages'] == original_messages
     expected = app._browser_state('cold-explicit')
     for key in ('sessions', 'attention', 'selectedSessionId'):
         assert actual[key] == expected[key]
