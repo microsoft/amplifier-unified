@@ -182,6 +182,8 @@ async def test_refused_and_successful_preview_do_not_sweep_files(app_factory):
     preview=(await command(app,'web','session.deletePreview',{'id':sid}))['result']
     assert path.exists(), 'A read-only preview must not remove orphan files'
     deleted=await command(app,'web','session.delete',{'id':sid,'confirmationToken':preview['confirmationToken']})
+    from amplifier_web import managed_deletion
+    await managed_deletion.wait_pending_purges(app)
     assert not deleted['result']['cleanupPending'] and not path.exists()
 
 
@@ -257,20 +259,30 @@ async def test_deletion_lock_interruption_leaves_cleanup_pending(app_factory,mon
     app._last_storage_sweep=time.monotonic()
     for i in range(260):
         files.put(app.db,{'unindexed':i});app.db.rollback()
-    real_sleep=managed_deletion.asyncio.sleep
-    async def break_lock(delay):
-        app.db.rollback()
-        await real_sleep(0)
+    original_sweep = files.sweep_unindexed_locked
+    calls = {'n': 0}
+
+    def interrupted_sweep(db, cursor=None):
+        calls['n'] += 1
+        if calls['n'] == 2:
+            db.rollback()
+        return original_sweep(db, cursor)
+
     with monkeypatch.context() as patch:
-        patch.setattr(managed_deletion.asyncio,'sleep',break_lock)
-        result=await command(app,'web','session.delete',{'id':sid,'confirmationToken':preview['confirmationToken']})
-    assert result['result']['deleted'] and result['result']['cleanupPending']
-    assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?',(sid,)).fetchone()[0]=='confirmed'
+        patch.setattr(files, 'sweep_unindexed_locked', interrupted_sweep)
+        result = await command(app, 'web', 'session.delete', {'id': sid, 'confirmationToken': preview['confirmationToken']})
+        assert result['result']['deleted'] is True
+        await managed_deletion.wait_pending_purges(app)
+    repeat = await command(app, 'web', 'session.delete', {'id': sid, 'confirmationToken': preview['confirmationToken']})
+    assert repeat['result']['deleted'] and repeat['result']['cleanupPending']
+    assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (sid,)).fetchone()[0] == 'confirmed'
+    assert app.pending_deletion_cleanups() and app.pending_deletion_cleanups()[0]['id'] == sid
     from amplifier_web import state_records
-    saved=state_records.load(app.db)
-    managed_deletion.recover(app.data_dir,app.db,saved)
-    assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?',(sid,)).fetchone()[0]=='done'
-    indexed={identity+'.json' for identity, in app.db.execute('SELECT id FROM state_resources')}
+    saved = state_records.load(app.db)
+    managed_deletion.recover(app.data_dir, app.db, saved)
+    assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (sid,)).fetchone()[0] == 'done'
+    assert not saved.get('pendingDeletionCleanups')
+    indexed = {identity + '.json' for identity, in app.db.execute('SELECT id FROM state_resources')}
     assert {path.name for path in files.root(app.db).glob('*.json')} <= indexed
 
 
@@ -293,14 +305,25 @@ async def test_confirmed_deletion_defers_all_cleanup_then_recovers(app_factory, 
             patch.setattr(files, 'marked_references', lambda *args: None)
         result = await command(app, 'web', 'session.delete',
                                {'id': sid, 'confirmationToken': preview['confirmationToken']})
-        assert result['result']['deleted'] and result['result']['cleanupPending']
-        assert result['result']['warning']
+        assert result['result']['deleted'] is True
+        if blocker == 'backup':
+            assert result['result']['cleanupPending'] is True
+            assert result['result']['warning']
+        else:
+            await managed_deletion.wait_pending_purges(app)
+            repeat = await command(app, 'web', 'session.delete',
+                                   {'id': sid, 'confirmationToken': preview['confirmationToken']})
+            assert repeat['result']['cleanupPending'] is True
+            assert repeat['result']['warning']
         assert (folder/'owned.txt').read_text() == 'retained until cleanup is safe'
         assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (sid,)).fetchone()[0] == 'confirmed'
+        assert any(item['id'] == sid for item in app.pending_deletion_cleanups())
     assert all(row['id'] != sid for row in state_records.load(app.db)['sessions'])
-    managed_deletion.recover(app.data_dir, app.db, state_records.load(app.db))
+    recovered_state = state_records.load(app.db)
+    managed_deletion.recover(app.data_dir, app.db, recovered_state)
     assert not folder.exists()
     assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (sid,)).fetchone()[0] == 'done'
+    assert not recovered_state.get('pendingDeletionCleanups')
 
 
 @pytest.mark.parametrize('point',['renamed','temporary'])

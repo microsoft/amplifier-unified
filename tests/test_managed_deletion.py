@@ -57,9 +57,10 @@ async def test_delete_owned_files_history_and_creation_receipt_without_replay(ap
     assert files.is_dir() and app._session(sid)
     result = await delete(app, value, client)
     assert result['result']=={'id':sid,'deleted':True,'cleanupPending':False}
+    assert not app.state['sessions']
+    await managed_deletion.wait_pending_purges(app)
     assert not files.parent.exists() and not runtime.exists()
     assert not (amplifier_home()/'projects'/project_slug(files)/'sessions'/sid).exists()
-    assert not app.state['sessions']
     assert not app.runtime.sent and not app.runtime.started
     again=await delete(app,value,client);assert again['result']['deleted']
     retry=await command(app,'web','session.create',{'location':{'kind':'managed'}},command_id='first-send')
@@ -89,6 +90,7 @@ async def test_workspace_chat_deletes_history_while_preserving_workspace_files(a
     result = await command(app, 'web', 'session.delete', {'id': sid})
     assert result['result']['deleted'] is True and not result['result']['cleanupPending']
     assert not any(row['id'] == sid for row in app.state['sessions'])
+    await managed_deletion.wait_pending_purges(app)
     assert not native.exists() and not child_native.exists()
     # Workspace files and sibling chats are untouched.
     assert project_file.read_text() == 'print("keep me")\n'
@@ -116,6 +118,7 @@ async def test_confirmation_expiry_and_active_work_refuse(app):
     (files / 'new.txt').write_text('Added before direct delete')
     result = await command(app, 'web', 'session.delete', {'id': sid})
     assert result['result']['deleted'] is True
+    await managed_deletion.wait_pending_purges(app)
     assert not files.parent.exists()
 
 
@@ -173,6 +176,7 @@ async def test_idle_view_cannot_delete_retained_execution_before_owner_cancels(a
     value = await preview(app, sid)
     result = await delete(app, value)
     assert result['result'] == {'id': sid, 'deleted': True, 'cleanupPending': False}
+    await managed_deletion.wait_pending_purges(app)
     assert not private.exists()
 
 
@@ -248,6 +252,7 @@ async def test_in_tree_symlinks_unlink_safely_while_root_symlink_and_unowned_mar
     (first_files / 'link').symlink_to(outside, target_is_directory=True)
     result = await command(app, 'web', 'session.delete', {'id': first['id']})
     assert result['result']['deleted'] is True
+    await managed_deletion.wait_pending_purges(app)
     assert not first_files.parent.exists()
     assert (outside / 'keep').read_text() == 'keep'
 
@@ -284,6 +289,7 @@ async def test_children_are_owned_and_unrelated_history_refuses(app):
     import shutil
     shutil.rmtree(amplifier_home()/'projects'/project_slug(files)/'sessions'/foreign)
     value=await preview(app,row['id']);await delete(app,value)
+    await managed_deletion.wait_pending_purges(app)
     assert not (amplifier_home()/'projects'/project_slug(files)/'sessions'/child).exists()
 
 
@@ -341,6 +347,7 @@ async def test_native_workers_preview_and_confirm_keep_complete_scope(app, tmp_p
     expected_paths = {*owned.values(), *(captures/identity for identity in owned), *(app.data_dir/'sessions'/identity for identity in owned), store.checkpoint_path}
     assert expected_paths <= {Path(entry['path']) for entry in plan['paths']}
     assert (await delete(app, value, client))['result'] == {'id': sid, 'deleted': True, 'cleanupPending': False}
+    await managed_deletion.wait_pending_purges(app)
     assert not files.parent.exists() and not store.checkpoint_path.exists()
     assert all(not path.exists() for path in expected_paths)
     assert (Path(other['workspace'])/'keep.txt').read_text() == 'Unrelated chat'
@@ -699,7 +706,7 @@ async def test_native_worker_cleanup_recovers_with_stable_lock_inodes(app, tmp_p
     assert (await delete(app, value))['result']['cleanupPending'] is True
     saved = json.loads(app.db.execute('SELECT value FROM managed_deletions WHERE id=?', (row['id'],)).fetchone()[0])
     locks = {Path(path): Path(path).stat().st_ino for path in [*saved['coordinationLocks'], *saved['metadataLocks']]}
-    assert not files.exists()
+    assert files.exists()
     await app.close()
     monkeypatch.setattr(managed_deletion, '_purge', original)
     restored = AppService(app.data_dir, Runtime(), workspace=tmp_path)
@@ -735,6 +742,7 @@ async def test_preserves_shared_attachments_and_artifact_bodies_revokes_share(ap
     app._save()
     value=await preview(app,row['id']);assert value['summary']['attachmentCount']==1 and value['summary']['shareCount']==1
     await delete(app,value)
+    await managed_deletion.wait_pending_purges(app)
     assert not (app.data_dir/'attachments'/unique['id']).exists()
     assert (app.data_dir/'attachments'/shared['id']/'content').exists()
     assert (app.data_dir/'artifacts'/(body['$resource']+'.json')).exists()
@@ -752,8 +760,7 @@ async def test_confirmed_cleanup_recovers_before_view_hydration(app,tmp_path,mon
     await managed_deletion.wait_pending_purges(app)
     assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?',(sid,)).fetchone()[0]=='confirmed'
     assert (await delete(app,value))['result']['cleanupPending'] is True
-    assert not app.state['sessions'] and not files.exists()
-    assert list((app.data_dir/'chats').glob('.unified-delete-*'))
+    assert not app.state['sessions'] and files.exists()
     await app.close();monkeypatch.setattr(managed_deletion,'_purge',original)
     restored=AppService(app.data_dir,Runtime(),workspace=tmp_path)
     try:
@@ -834,6 +841,7 @@ async def test_shared_checkpoint_is_deleted_but_other_host_lock_refuses(app):
     finally:
         held.release()
     await delete(app, await preview(app, row['id']))
+    await managed_deletion.wait_pending_purges(app)
     assert not store.checkpoint_path.exists()
 
 
@@ -887,6 +895,7 @@ async def test_delete_cleans_all_auxiliary_orphans_and_empty_dirs(app, tmp_path)
     app.db.commit()
     result = await command(app, 'web', 'session.delete', {'id': sid})
     assert result['result']['deleted'] is True and not result['result']['cleanupPending']
+    await managed_deletion.wait_pending_purges(app)
     assert not reports_dir.exists()
     assert not owned_res.exists()
     assert not native.exists()
@@ -902,27 +911,33 @@ async def test_delete_cleans_all_auxiliary_orphans_and_empty_dirs(app, tmp_path)
 
 async def test_new_identical_resource_after_staging_is_preserved(app, monkeypatch):
     from amplifier_web.resource_files import put
-    row = await create(app);other = await create(app)
-    content = {'text':'identical new resource'}
-    body = put(app.db,content)
-    app.state['canvasArtifacts'] = [{'id':'owned','sessionId':row['id'],'body':body}]
-    app._save();value = await preview(app,row['id'])
+    row = await create(app); other = await create(app)
+    content = {'text': 'identical new resource'}
+    body = put(app.db, content)
+    app.state['canvasArtifacts'] = [{'id': 'owned', 'sessionId': row['id'], 'body': body}]
+    app._save(); value = await preview(app, row['id'])
     original_stage = managed_deletion._stage
+    published = {'done': False}
+
     def stage(plan, **kwargs):
         original_stage(plan, **kwargs)
-        if kwargs.get('db') is not app.db:
+        db = kwargs.get('db')
+        if db is None or published['done']:
             return
-        app.db.rollback()  # Release the staging-only lock before a new publication.
+        published['done'] = True
+        db.rollback()  # Release the staging-only lock before a new publication.
         # Simulate another publication after the atomic staging boundary.
-        if not any(r.get('id')=='new' for r in app.state['canvasArtifacts']):
-            fresh = put(app.db,content)
-            app.state['canvasArtifacts'].append({'id':'new','sessionId':other['id'],'body':fresh})
-            app._save()
-    monkeypatch.setattr(managed_deletion,'_stage',stage)
-    result = await delete(app,value)
+        fresh = put(db, content)
+        db.commit()
+        app.state['canvasArtifacts'].append({'id': 'new', 'sessionId': other['id'], 'body': fresh})
+
+    monkeypatch.setattr(managed_deletion, '_stage', stage)
+    result = await delete(app, value)
     assert not result['result']['cleanupPending']
-    assert (app.data_dir/'artifacts'/(body['$resource']+'.json')).is_file()
-    assert app.db.execute('SELECT id FROM state_resources WHERE id=?',(body['$resource'],)).fetchone()
+    await managed_deletion.wait_pending_purges(app)
+    assert published['done'] is True
+    assert (app.data_dir / 'artifacts' / (body['$resource'] + '.json')).is_file()
+    assert app.db.execute('SELECT id FROM state_resources WHERE id=?', (body['$resource'],)).fetchone()
 
 
 async def test_workspace_chat_delete_preserves_independent_forks(app, tmp_path):
@@ -938,6 +953,7 @@ async def test_workspace_chat_delete_preserves_independent_forks(app, tmp_path):
     worker_dir = native_session(tmp_path, worker_id, metadata={'parent_id': sid})
     result = await command(app, 'web', 'session.delete', {'id': sid})
     assert result['result']['deleted'] is True and not result['result']['cleanupPending']
+    await managed_deletion.wait_pending_purges(app)
     assert not native.exists()
     assert not worker_dir.exists()
     # Independent fork must remain completely untouched and not tombstoned.
@@ -957,14 +973,16 @@ async def test_concurrent_attachment_adoption_during_final_plan_preserves_attach
     def read_plan_with_concurrent_adoption(*args, **kwargs):
         result = original_read_plan(*args, **kwargs)
         calls['n'] += 1
-        if calls['n'] == 2:
-            # Another chat adopts the attachment after the final off-thread snapshot was taken.
+        if calls['n'] == 1:
+            # Another chat adopts the attachment after the single off-thread plan snapshot was taken.
             other['messages'] = [{'id': 'm2', 'role': 'user', 'text': 'adopted', 'attachments': [shared]}]
         return result
 
     monkeypatch.setattr(managed_deletion, '_read_plan', read_plan_with_concurrent_adoption)
     result = await command(app, 'web', 'session.delete', {'id': row['id']})
     assert result['result']['deleted'] is True
+    assert calls['n'] == 1
+    await managed_deletion.wait_pending_purges(app)
     assert (app.data_dir / 'attachments' / shared['id'] / 'content').is_file()
     assert not any(item['id'] == row['id'] for item in app.state['sessions'])
 
@@ -1418,15 +1436,19 @@ async def test_scrub_voice_handles_command_ownership_and_unrelated_active_voice(
     assert app.state['voice'] is live_b
 
 
-async def test_session_delete_returns_without_waiting_for_background_purge_and_retains_locks(app, monkeypatch):
+@pytest.mark.parametrize('client', ['web', 'agent'])
+async def test_session_delete_returns_without_waiting_for_background_purge_and_retains_locks(app, monkeypatch, client):
     import threading
     from filelock import FileLock, Timeout
 
-    row = await create(app, 'async-purge')
+    row = await create(app, f'async-purge-{client}')
     sid = row['id']
     files = Path(row['workspace'])
     (files / 'big.txt').write_text('payload')
     native = native_session(files, sid)
+    await app.history.refresh()
+
+    value = await preview(app, sid, client) if client == 'agent' else None
 
     entered = threading.Event()
     release = threading.Event()
@@ -1440,14 +1462,22 @@ async def test_session_delete_returns_without_waiting_for_background_purge_and_r
     monkeypatch.setattr(managed_deletion, '_purge', blocking_purge)
 
     try:
-        result = await asyncio.wait_for(command(app, 'web', 'session.delete', {'id': sid}), timeout=5.0)
+        if client == 'agent':
+            result = await asyncio.wait_for(delete(app, value, client), timeout=5.0)
+        else:
+            result = await asyncio.wait_for(command(app, 'web', 'session.delete', {'id': sid}), timeout=5.0)
         assert result['result'] == {'id': sid, 'deleted': True, 'cleanupPending': False}
 
-        # State scrubbing and atomic staging are complete immediately upon return.
+        # Chat is hidden immediately in active state, directory listing, browser_state, and history refresh.
         assert not any(s['id'] == sid for s in app.state['sessions'])
-        assert not files.parent.exists()
-        assert not native.exists()
-        assert list((app.data_dir / 'chats').glob('.unified-delete-*'))
+        assert not any(s['id'] == sid for s in app.directory.select(limit=-1))
+        bstate = app.browser_state()
+        assert not any(s['id'] == sid for s in bstate['sessions'])
+        assert 'pendingDeletionCleanups' not in bstate
+        await app.history.refresh()
+        assert not any(s['id'] == sid for s in app.state['sessions'])
+        assert not any(s['id'] == sid for s in app.directory.select(limit=-1))
+
         assert sid in app.deletion_purge_tasks and not app.deletion_purge_tasks[sid].done()
         assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (sid,)).fetchone()[0] == 'confirmed'
 
@@ -1461,7 +1491,10 @@ async def test_session_delete_returns_without_waiting_for_background_purge_and_r
                 FileLock(lock_path).acquire(timeout=0)
 
         # Idempotent repeat while background purge is actively running reports cleanupPending=False.
-        repeat = await command(app, 'web', 'session.delete', {'id': sid})
+        if client == 'agent':
+            repeat = await delete(app, value, client)
+        else:
+            repeat = await command(app, 'web', 'session.delete', {'id': sid})
         assert repeat['result'] == {'id': sid, 'deleted': True, 'cleanupPending': False}
     finally:
         release.set()
@@ -1469,13 +1502,78 @@ async def test_session_delete_returns_without_waiting_for_background_purge_and_r
     await managed_deletion.wait_pending_purges(app)
     assert sid not in app.deletion_purge_tasks
     assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (sid,)).fetchone()[0] == 'done'
+    assert not files.parent.exists()
+    assert not native.exists()
     assert not list((app.data_dir / 'chats').glob('.unified-delete-*'))
+    assert not app.pending_deletion_cleanups()
 
     # Locks are cleanly released once background purge settles.
     for lock_path in lock_paths:
         probe = FileLock(lock_path)
         probe.acquire(timeout=0)
         probe.release()
+
+
+@pytest.mark.parametrize('client', ['web', 'agent'])
+async def test_session_delete_runs_single_reviewed_plan_and_no_lock_held_scans(app, monkeypatch, client):
+    from amplifier_web.attachments import save
+    from amplifier_web.resource_files import put
+
+    row = await create(app, f'single-pass-{client}')
+    sid = row['id']
+    files = Path(row['workspace'])
+    (files / 'doc.txt').write_text('hello')
+    att = save(app.data_dir, 'file.txt', 'aGVsbG8=')
+    art = put(app.db, {'text': 'private artifact'})
+    row['messages'] = [{'id': 'm1', 'role': 'user', 'text': 'hi', 'attachments': [att]}]
+    app.state['canvasArtifacts'] = [{'id': 'a1', 'sessionId': sid, 'body': art}]
+    app._save()
+
+    value = await preview(app, sid, client) if client == 'agent' else None
+
+    reviewed_calls = []
+    resources_locked = []
+    reconcile_locked = []
+    stage_locked = []
+
+    orig_reviewed = managed_deletion.reviewed_plan
+    orig_resources = managed_deletion._resources
+    orig_reconcile = managed_deletion._reconcile_resources
+    orig_stage = managed_deletion._stage
+
+    async def counted_reviewed(*args, **kwargs):
+        reviewed_calls.append((args[1], kwargs))
+        return await orig_reviewed(*args, **kwargs)
+
+    def tracked_resources(*args, **kwargs):
+        resources_locked.append(app.lock.locked())
+        return orig_resources(*args, **kwargs)
+
+    async def tracked_reconcile(*args, **kwargs):
+        reconcile_locked.append(app.lock.locked())
+        return await orig_reconcile(*args, **kwargs)
+
+    def tracked_stage(*args, **kwargs):
+        stage_locked.append(app.lock.locked())
+        return orig_stage(*args, **kwargs)
+
+    monkeypatch.setattr(managed_deletion, 'reviewed_plan', counted_reviewed)
+    monkeypatch.setattr(managed_deletion, '_resources', tracked_resources)
+    monkeypatch.setattr(managed_deletion, '_reconcile_resources', tracked_reconcile)
+    monkeypatch.setattr(managed_deletion, '_stage', tracked_stage)
+
+    if client == 'agent':
+        result = await delete(app, value, client)
+    else:
+        result = await command(app, 'web', 'session.delete', {'id': sid})
+    assert result['result'] == {'id': sid, 'deleted': True, 'cleanupPending': False}
+    await managed_deletion.wait_pending_purges(app)
+
+    assert len(reviewed_calls) == 1, f'Expected 1 reviewed_plan() call, got {len(reviewed_calls)}: {reviewed_calls}'
+    assert resources_locked and all(locked is False for locked in resources_locked), f'_resources held app.lock: {resources_locked}'
+    assert reconcile_locked and all(locked is False for locked in reconcile_locked), f'_reconcile_resources held app.lock: {reconcile_locked}'
+    assert stage_locked and all(locked is False for locked in stage_locked), f'_stage held app.lock: {stage_locked}'
+    assert not files.parent.exists()
 
 
 async def test_app_close_waits_for_in_flight_background_purge_before_closing_db(app, monkeypatch):
@@ -1515,31 +1613,159 @@ async def test_app_close_waits_for_in_flight_background_purge_before_closing_db(
     assert not list((app.data_dir / 'chats').glob('.unified-delete-*'))
 
 
-async def test_staging_failure_reports_cleanup_pending_synchronously_and_recovers_on_restart(app, tmp_path, monkeypatch):
-    row = await create(app, 'staging-fail')
+async def test_background_purge_failure_records_structured_observability_and_clears_on_recovery(app, tmp_path, monkeypatch):
+    row = await create(app, 'bg-fail-obs')
     sid = row['id']
     files = Path(row['workspace'])
-    (files / 'keep.txt').write_text('survives staging error')
+    (files / 'keep.txt').write_text('survives background purge error')
 
     original_stage = managed_deletion._stage
-    monkeypatch.setattr(managed_deletion, '_stage', lambda *a, **k: (_ for _ in ()).throw(OSError('simulated staging failure')))
+    recorded_events = []
+    orig_record = app.diagnostics.record
+
+    def capture_diag(stream, payload, **kwargs):
+        recorded_events.append((stream, payload))
+        return orig_record(stream, payload, **kwargs)
+
+    monkeypatch.setattr(app.diagnostics, 'record', capture_diag)
+    monkeypatch.setattr(managed_deletion, '_stage', lambda *a, **k: (_ for _ in ()).throw(OSError('simulated disk full')))
 
     result = await command(app, 'web', 'session.delete', {'id': sid})
-    assert result['result']['deleted'] is True
-    assert result['result']['cleanupPending'] is True
-    assert 'warning' in result['result']
+    assert result['result'] == {'id': sid, 'deleted': True, 'cleanupPending': False}
+    await managed_deletion.wait_pending_purges(app)
+
     assert sid not in app.deletion_purge_tasks
-    assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (sid,)).fetchone()[0] == 'confirmed'
+    phase, raw_value = app.db.execute('SELECT phase, value FROM managed_deletions WHERE id=?', (sid,)).fetchone()
+    assert phase == 'confirmed'
+    saved = json.loads(raw_value)
+    assert saved['cleanupStatus']['state'] == 'pending_retry'
+    assert 'simulated disk full' in saved['cleanupStatus']['error']
+    assert saved['cleanupStatus']['errorType'] == 'OSError'
+    assert saved['cleanupStatus']['attempts'] == 1
     assert (files / 'keep.txt').is_file()
 
+    # Structured observability on service helper, browser_state, repeat delete, and diagnostics.
+    pending = app.pending_deletion_cleanups()
+    assert len(pending) == 1 and pending[0]['id'] == sid and 'simulated disk full' in pending[0]['error']
+    bstate = app.browser_state()
+    assert len(bstate.get('pendingDeletionCleanups', [])) == 1
+    assert bstate['pendingDeletionCleanups'][0]['id'] == sid
+    repeat = await command(app, 'web', 'session.delete', {'id': sid})
+    assert repeat['result']['deleted'] is True and repeat['result']['cleanupPending'] is True
+    assert 'simulated disk full' in repeat['result'].get('warning', '')
+    assert any(stream == 'app' and payload.get('event') == 'session:deleteCleanupFailed' for stream, payload in recorded_events)
+
+    # Restart recovery completes purge and clears pendingDeletionCleanups (CX6).
     await app.close()
     monkeypatch.setattr(managed_deletion, '_stage', original_stage)
     restored = AppService(app.data_dir, Runtime(), workspace=tmp_path)
     try:
         assert restored.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (sid,)).fetchone()[0] == 'done'
         assert not files.parent.exists()
+        assert not restored.pending_deletion_cleanups()
+        assert 'pendingDeletionCleanups' not in restored.browser_state()
     finally:
         await restored.close()
+
+
+async def test_recovery_refuses_broken_symlink_replacement_on_unstaged_confirmed_plan(app, tmp_path, monkeypatch):
+    row = await create(app, 'broken-symlink-guard')
+    sid = row['id']
+    files = Path(row['workspace'])
+    (files / 'secret.txt').write_text('original')
+    native = native_session(files, sid)
+
+    original_purge = managed_deletion._purge
+    monkeypatch.setattr(managed_deletion, '_purge', lambda *a, **k: (_ for _ in ()).throw(OSError('interrupted before staging')))
+    await command(app, 'web', 'session.delete', {'id': sid})
+    await managed_deletion.wait_pending_purges(app)
+    assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (sid,)).fetchone()[0] == 'confirmed'
+
+    saved = json.loads(app.db.execute('SELECT value FROM managed_deletions WHERE id=?', (sid,)).fetchone()[0])
+    await app.close()
+    monkeypatch.setattr(managed_deletion, '_purge', original_purge)
+
+    # Replace every unstaged plan path with a broken symlink pointing outside.
+    broken_target = tmp_path / 'nonexistent-outside-target'
+    replaced = []
+    for item in saved['paths']:
+        p = Path(item['path'])
+        if p.exists():
+            import shutil
+            if p.is_dir():
+                shutil.rmtree(p)
+            else:
+                p.unlink()
+            p.symlink_to(broken_target)
+            replaced.append(p)
+    assert replaced, 'Expected at least one unstaged path to replace with broken symlink'
+
+    restored = AppService(app.data_dir, Runtime(), workspace=tmp_path)
+    try:
+        phase, raw_after = restored.db.execute('SELECT phase, value FROM managed_deletions WHERE id=?', (sid,)).fetchone()
+        assert phase == 'confirmed', 'recover() must fail closed on broken symlinks and never mark done'
+        after = json.loads(raw_after)
+        assert 'symbolic link' in after['cleanupStatus']['error'].lower()
+        assert any(item['id'] == sid for item in restored.pending_deletion_cleanups())
+        assert all(p.is_symlink() for p in replaced)
+    finally:
+        await restored.close()
+
+
+async def test_refusals_fail_closed_synchronously_before_hiding_committing_or_scheduling_purge(app, tmp_path):
+    outside = tmp_path / 'outside-protected'
+    outside.mkdir()
+    (outside / 'intact.txt').write_text('must remain untouched')
+
+    # 1) Active work refusal (working status & pending approval): chat stays visible, no confirmed row, no purge task.
+    active = await create(app, 'active-work')
+    active_sid = active['id']
+    active_files = Path(active['workspace'])
+    (active_files / 'work.txt').write_text('active')
+    active['status'] = 'working'
+    with pytest.raises(AppError, match='active work'):
+        await command(app, 'web', 'session.delete', {'id': active_sid})
+    assert any(s['id'] == active_sid for s in app.state['sessions'])
+    assert any(s['id'] == active_sid for s in app.directory.select(limit=-1))
+    assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (active_sid,)).fetchone() is None
+    assert active_sid not in app.deletion_purge_tasks
+    assert (active_files / 'work.txt').read_text() == 'active'
+
+    active['status'] = 'idle'
+    active['approvals'] = [{'id': 'apr-1', 'status': 'pending'}]
+    with pytest.raises(AppError, match='active work'):
+        await command(app, 'web', 'session.delete', {'id': active_sid})
+    assert any(s['id'] == active_sid for s in app.state['sessions'])
+    assert active_sid not in app.deletion_purge_tasks
+    active['approvals'] = []
+
+    # 2) Unsafe path refusal (root-level symlink replacement) on both direct UI delete and agent token delete.
+    unsafe_ui = await create(app, 'unsafe-symlink-ui')
+    ui_sid = unsafe_ui['id']
+    ui_files = Path(unsafe_ui['workspace'])
+    ui_files.rename(ui_files.with_name('real-files'))
+    ui_files.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(AppError, match='symbolic link'):
+        await command(app, 'web', 'session.delete', {'id': ui_sid})
+    assert any(s['id'] == ui_sid for s in app.state['sessions'])
+    assert any(s['id'] == ui_sid for s in app.directory.select(limit=-1))
+    assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (ui_sid,)).fetchone() is None
+    assert ui_sid not in app.deletion_purge_tasks
+    assert (outside / 'intact.txt').read_text() == 'must remain untouched'
+
+    unsafe_agent = await create(app, 'unsafe-symlink-agent')
+    agent_sid = unsafe_agent['id']
+    agent_files = Path(unsafe_agent['workspace'])
+    agent_preview = await preview(app, agent_sid, 'agent')
+    agent_files.rename(agent_files.with_name('real-files'))
+    agent_files.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(AppError, match='symbolic link'):
+        await delete(app, agent_preview, 'agent')
+    assert any(s['id'] == agent_sid for s in app.state['sessions'])
+    assert any(s['id'] == agent_sid for s in app.directory.select(limit=-1))
+    assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (agent_sid,)).fetchone()[0] == 'preview'
+    assert agent_sid not in app.deletion_purge_tasks
+    assert (outside / 'intact.txt').read_text() == 'must remain untouched'
 
 
 async def test_background_purge_cancellation_defers_lock_release_until_thread_exits(app, monkeypatch):

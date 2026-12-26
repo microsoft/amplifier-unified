@@ -389,6 +389,8 @@ async def test_managed_deletion_plan_owns_cold_payload_blobs(app,monkeypatch):
     body_path=root(app.db)/(ref+'.json')
     preview=(await app.dispatch('session.deletePreview',{'id':sid}))['result']
     await app.dispatch('session.delete',{'id':sid,'confirmationToken':preview['confirmationToken']})
+    from amplifier_web import managed_deletion
+    await managed_deletion.wait_pending_purges(app)
     assert not body_path.exists()
     assert not app.db.execute('SELECT 1 FROM state_resources WHERE id=?',(ref,)).fetchone()
     assert sid not in {row['id'] for row in app._state['sessions']}

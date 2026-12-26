@@ -512,6 +512,8 @@ async def test_managed_deletion_removes_unique_large_body_and_retains_shared(app
     preview = (await command(app, 'web', 'session.deletePreview', {'id':ids[0]}))['result']
     result = await command(app, 'web', 'session.delete', {'id':ids[0], 'confirmationToken':preview['confirmationToken']})
     assert result['result']['deleted'] and not result['result']['cleanupPending']
+    from amplifier_web import managed_deletion
+    await managed_deletion.wait_pending_purges(app)
     root = resource_files.root(app.db)
     assert not (root/(unique+'.json')).exists()
     assert (root/(shared+'.json')).exists()

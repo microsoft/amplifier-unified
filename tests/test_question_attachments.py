@@ -170,6 +170,8 @@ async def test_permanent_delete_scrubs_abandoned_question_drafts_even_off_chat(t
         review = await preview(app, session['id'])
         assert review['summary']['attachmentCount'] == 1
         await delete(app, review)
+        from amplifier_web import managed_deletion
+        await managed_deletion.wait_pending_purges(app)
         assert not (app.data_dir / 'attachments' / row['id']).exists()
         assert q['id'] not in app.clients.records['web'].get('questionAttachments', {})
     finally:
@@ -222,6 +224,8 @@ async def test_subset_answer_keeps_abandoned_upload_in_normal_deletion_custody(t
         review = await preview(app, session['id'])
         assert review['summary']['attachmentCount'] == 2
         await delete(app, review)
+        from amplifier_web import managed_deletion
+        await managed_deletion.wait_pending_purges(app)
         assert not (app.data_dir / 'attachments' / unselected['id']).exists()
         assert not (app.data_dir / 'attachments' / selected['id']).exists()
     finally:
@@ -273,6 +277,8 @@ async def test_removed_upload_retains_only_cleanup_custody_until_chat_deleted(tm
         review = await preview(app, session['id'])
         assert review['summary']['attachmentCount'] == (2 if closed_by == 'question.answer' else 1)
         await delete(app, review)
+        from amplifier_web import managed_deletion
+        await managed_deletion.wait_pending_purges(app)
         assert not (app.data_dir / 'attachments' / removed['id']).exists()
         if closed_by == 'question.answer':
             assert not (app.data_dir / 'attachments' / selected['id']).exists()
