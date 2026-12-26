@@ -415,6 +415,8 @@ class Schedules:
             sid = schedule['sessionId']
             session = self.app._session(sid)
             if session.get('configurationBusy') or session.get('fileAccessPending') or session.get('status') in {'working', 'starting', 'running', 'busy', 'stopping'}: continue
+            if schedule.get('destination') != 'new_task':
+                session = self.app._session(sid, hydrate=True)
             try:
                 if handoff := schedule.get('authorization', {}).get('handoff'):
                     await self.app.history.ensure_loaded(handoff['senderSessionId'])

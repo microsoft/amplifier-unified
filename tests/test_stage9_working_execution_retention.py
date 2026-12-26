@@ -1279,6 +1279,16 @@ async def test_corrupt_cold_body_fails_before_claiming_scheduled_run(tmp_path, m
         assert app.schedules.store.get(sid, created['id'])['nextDue'] == due_before
         assert not runtime.inputs
 
+        # Also verify with real Management.ensure_runtime (which deepcopies inside _run_due's try block).
+        from amplifier_web.management import Management
+        real_management = Management(app)
+        app.management.ensure_runtime = real_management.ensure_runtime
+        with pytest.raises(ValueError, match='display payload changed'):
+            await app.schedules.tick()
+        assert app.schedules.store.runs(sid, created['id']) == []
+        assert app.schedules.store.get(sid, created['id'])['nextDue'] == due_before
+        assert not runtime.inputs
+
         # Repairing the cold body lets the next tick claim and admit normally.
         path.write_bytes(saved)
         await app.schedules.tick()
