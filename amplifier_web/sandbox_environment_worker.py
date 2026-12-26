@@ -1,6 +1,7 @@
 """Private JSON worker using only Sandbox Computer's public 0.21 library.
 
-No engine imports, host shell, model credentials or automatic recovery.
+No engine imports, host shell or model credentials; only explicit timed-out stop
+reconciliation uses public lib.recover.
 The host resource owner supplies the installed interpreter and retained identity.
 """
 from __future__ import annotations
@@ -275,6 +276,21 @@ def result(value, payload, *, advancing=False, inspected=False, baseline_capabil
                           'osReady': False, 'applicationReady': False, 'sourceCopied': False}}
 
 
+def _maybe_reconcile_stopped(lib, value, bound, owner, state, payload):
+    """Reconcile a timed-out stop via public lib.recover once the VM has exited."""
+    recover_fn = getattr(lib, 'recover', None)
+    if value.get('pending_action') != 'stop' or not callable(recover_fn):
+        return value, bound, False
+    try:
+        recover_fn(bound['id'], owner, generation=bound['generation'],
+                   resolution='reconcile', state_root=state)
+    except Exception:
+        return value, bound, False
+    observed = plain(lib.inspect(bound['id'], state_root=state))
+    rebound = bind(observed, payload, advancing=True)
+    return observed, rebound, observed.get('pending_action') is None
+
+
 def execute_call(payload, lib):
     included = payload.get('sandboxPackage')
     if included is not None and included != included_contract():
@@ -322,6 +338,9 @@ def execute_call(payload, lib):
     value = plain(lib.inspect(prior['id'], state_root=state))
     try:
         bound = bind(value, payload, advancing=action == 'reconcile')
+        reconciled_stop = False
+        if action in {'reconcile', 'stop', 'remove'} and value.get('pending_action') == 'stop':
+            value, bound, reconciled_stop = _maybe_reconcile_stopped(lib, value, bound, owner, state, payload)
     except ValueError as exc:
         return refusal('sandbox_identity_changed', str(exc))
     if action in {'read', 'reconcile'}:
@@ -353,6 +372,8 @@ def execute_call(payload, lib):
                 'result': {**output, 'exit_code': executed['exit_code'], 'timedOut': timed_out},
                 **({'message': 'The guest command timed out and may still be running. It was not cancelled or replayed.'} if timed_out else {})}
     if action == 'stop':
+        if reconciled_stop and value['state'] == 'stopped':
+            return result(value, payload, advancing=True, inspected=True)
         if value['state'] != 'running':
             return refusal('sandbox_not_running', 'Normal stop requires the exact running Sandbox.')
         operation = 'stop'
