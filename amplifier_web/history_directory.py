@@ -196,7 +196,17 @@ def _schedules_db_path(db, data_dir=None):
     return None
 
 
+_KNOWN_SCHEDULED_RUN_PHASES = frozenset({
+    'creating', 'claimed', 'submitting', 'accepted', 'running', 'unknown',
+    'completed', 'failed', 'skipped', 'abandoned',
+})
+_CONFIRMED_SCHEDULED_RUN_PHASES = frozenset({
+    'submitting', 'accepted', 'running', 'completed', 'failed', 'abandoned',
+})
+
+
 def _valid_scheduled_run(run_id, schedule_id, source_id, phase, record):
+    from .scheduled_destinations import destination_session_id
     from .session_navigation import valid_token
     dest_id = record.get('destinationSessionId')
     return (
@@ -204,22 +214,30 @@ def _valid_scheduled_run(run_id, schedule_id, source_id, phase, record):
         and valid_token(schedule_id)
         and valid_token(source_id)
         and valid_token(dest_id)
+        and phase in _KNOWN_SCHEDULED_RUN_PHASES
         and record.get('id') == run_id
         and record.get('scheduleId') == schedule_id
         and record.get('sessionId') == source_id
         and record.get('phase') == phase
         and dest_id != source_id
-        and (record.get('creationConfirmed') is True or phase not in {'skipped', 'claimed'})
+        and dest_id == destination_session_id(run_id)
+        and (record.get('creationConfirmed') is True or phase in _CONFIRMED_SCHEDULED_RUN_PHASES)
     )
 
 
 def _iter_schedule_runs(schedules_path):
-    """Yield raw schedule_runs rows in bounded pages without writing to schedules.sqlite3."""
+    """Yield raw schedule_runs rows in bounded pages from a read-only snapshot."""
     if schedules_path is None or not schedules_path.is_file():
         return
-    sched_db = sqlite3.connect(str(schedules_path), timeout=5.0)
+    try:
+        sched_db = sqlite3.connect(f'{schedules_path.resolve().as_uri()}?mode=ro', uri=True, timeout=5.0)
+    except sqlite3.OperationalError:
+        if not schedules_path.is_file():
+            return
+        raise
     try:
         sched_db.execute('PRAGMA query_only=ON')
+        sched_db.execute('BEGIN')
         if not sched_db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schedule_runs'"
         ).fetchone():
@@ -239,13 +257,13 @@ def _iter_schedule_runs(schedules_path):
 
 
 def _collect_scheduled_destination_ids(db, schedules_path):
-    """Page through schedule_runs; reject corrupt, self-targeting, or ambiguous mappings."""
+    """Page through schedule_runs; reject corrupt, unconfirmed, self-targeting, or ambiguous mappings."""
     from .session_navigation import valid_token
     candidates = {}
     for run_id, schedule_id, source_id, phase, raw in _iter_schedule_runs(schedules_path):
         try:
             record = json.loads(raw)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             continue
         if not isinstance(record, dict):
             continue

@@ -189,14 +189,18 @@ chat-list instance; reload retains that instance's choice. Positive host-retaine
 evidence establishes this origin: `collaboration.creatorSessionId` and
 `requestId` (`coordination.create`), autonomous Full-access
 `session.handoff.start` provenance (`handoffProvenance` with `mode='full'`,
-`origin` in `agent`/`system`, and `intent='autonomous'`), or an explicit
-`session.create` call with `agentCreated=true`. User-directed handoffs —
-human-confirmed proposals (`review`), Ask-mode starts (`direct`), human UI starts,
-and Full-mode root starts explicitly marked `intent='user_directed'` with an
-admitted human request — remain visible. Pre-upgrade Full-mode agent/system
-handoff records default to `autonomous` on migration. Navigation exposes an
-`agentCreated` boolean, never the creation brief, grant, or raw
-`handoffProvenance`. Missing/corrupt evidence and human
+`origin` in `agent`/`system`, and `intent='autonomous'`), scheduled `new_task`
+roots (`scheduledOrigin` with non-self `sessionId`, `scheduleId`, and `runId`),
+or an explicit `session.create` call with `agentCreated=true`. User-directed
+handoffs — human-confirmed proposals (`review`), Ask-mode starts (`direct`),
+human UI starts, `same_task` schedule owners, and Full-mode root starts
+explicitly marked `intent='user_directed'` with an admitted human request —
+remain visible. Pre-upgrade Full-mode agent/system handoff records default to
+`autonomous` on migration, and pre-upgrade scheduled `new_task` roots with
+confirmed retained `schedule_runs` evidence are backfilled on migration (older
+pruned or owner-deleted runs classify upon hydration from their retained
+`scheduledOrigin`). Navigation exposes an `agentCreated` boolean, never the
+creation brief, grant, raw `handoffProvenance`, or `scheduledOrigin`. Missing/corrupt evidence and human
 fork lineage remain visible; workers and internal sessions retain their existing
 classification and exclusion. All chats, full history and direct access remain
 available regardless of this toggle. Pins stay in Pinned without duplicates.

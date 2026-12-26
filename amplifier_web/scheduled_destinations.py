@@ -1,7 +1,13 @@
 """One fresh conversation per occurrence, with no automatic creation/input replay."""
 import asyncio
+import uuid
 
 from .managed_chats import is_managed
+
+
+def destination_session_id(run_id: str) -> str:
+    """Deterministic conversation UUID reserved for one scheduled new_task occurrence."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, 'unified-scheduled-task:' + run_id))
 
 
 def creation_guard(schedules, source, identity, destination, *, stage='conversation creation'):

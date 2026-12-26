@@ -108,7 +108,8 @@ def _backfill_scheduled_agent_created(session):
     """Mark pre-upgrade scheduled roots agentCreated on hydration without mutating blobs."""
     from .session_navigation import is_top_level, valid_scheduled_origin
     if (isinstance(session, dict) and session.get('agentCreated') is not True
-            and is_top_level(session) and valid_scheduled_origin(session.get('scheduledOrigin'))):
+            and is_top_level(session)
+            and valid_scheduled_origin(session.get('scheduledOrigin'), session_id=session.get('id'))):
         session['agentCreated'] = True
 
 

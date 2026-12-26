@@ -9,19 +9,28 @@ import pytest
 import amplifier_web.history_directory as hd
 from amplifier_web import chat_navigation
 from amplifier_web.history_directory_query import chats as directory_chats
+from amplifier_web.scheduled_destinations import destination_session_id
 from amplifier_web.service import AppService
 from amplifier_web.session_navigation import is_agent_created, valid_scheduled_origin
+from amplifier_web.session_projection import _backfill_scheduled_agent_created
 from test_schedule_new_tasks import ConfiguredRuntime, create, fixture
 from test_schedules import finish, schedule
 
 
 def test_scheduled_origin_validation_and_is_agent_created_bounds():
     valid = {'sessionId': 'owner-1', 'scheduleId': 'sched-1', 'runId': 'run-1'}
-    assert valid_scheduled_origin(valid) is True
+    assert valid_scheduled_origin(valid, session_id='s1') is True
+    assert valid_scheduled_origin(valid, session_id='owner-1') is False
     assert is_agent_created({'id': 's1', 'sessionKind': 'root', 'scheduledOrigin': valid}) is True
     assert is_agent_created({'id': 's1', 'sessionKind': 'root', 'agentCreated': False, 'scheduledOrigin': valid}) is True
+    assert is_agent_created({'id': 'owner-1', 'sessionKind': 'root', 'scheduledOrigin': valid}) is False
     assert is_agent_created({'id': 'w1', 'sessionKind': 'worker', 'scheduledOrigin': valid}) is False
     assert is_agent_created({'id': 'i1', 'sessionKind': 'internal', 'scheduledOrigin': valid}) is False
+
+    self_session = {'id': 'owner-1', 'sessionKind': 'root', 'scheduledOrigin': valid}
+    _backfill_scheduled_agent_created(self_session)
+    assert self_session.get('agentCreated') is not True
+
     for bad in (
         None,
         'not-a-dict',
@@ -32,7 +41,7 @@ def test_scheduled_origin_validation_and_is_agent_created_bounds():
         {'sessionId': 'o', 'scheduleId': 's', 'runId': 'r' * 201},
         {'sessionId': 'o', 'scheduleId': 123, 'runId': 'r'},
     ):
-        assert valid_scheduled_origin(bad) is False
+        assert valid_scheduled_origin(bad, session_id='s-bad') is False
         assert is_agent_created({'id': 's-bad', 'sessionKind': 'root', 'scheduledOrigin': bad}) is False
 
 
@@ -45,6 +54,7 @@ async def test_scheduled_new_task_tagged_agent_created_and_hidden_by_default(tmp
         await app.schedules.tick()
         run, = app.schedules.store.runs(owner_id)
         dest_id = run['destinationSessionId']
+        assert dest_id == destination_session_id(run['id'])
         await finish(app, dest_id, run)
 
         dest = app._session(dest_id)
@@ -117,104 +127,164 @@ async def test_same_task_schedule_does_not_mark_owner_agent_created(tmp_path, mo
 def _strip_persisted_agent_created(app, dest_ids):
     for dest_id in dest_ids:
         sess = app._session(dest_id)
-        assert valid_scheduled_origin(sess.get('scheduledOrigin'))
+        assert valid_scheduled_origin(sess.get('scheduledOrigin'), session_id=dest_id)
         sess.pop('agentCreated', None)
     app._save(session_ids=set(dest_ids))
 
 
-def _seed_corrupt_and_edge_runs(schedules_path, owner_id, extras, internal_id):
+def _insert_directory_row(db, sid, *, session_kind='root', title='Synthetic'):
+    summary = json.dumps({
+        'id': sid, 'title': title, 'sessionKind': session_kind, 'status': 'idle',
+        'location': {'kind': 'managed'}, 'workspace': f'/managed/{sid}',
+    }, separators=(',', ':'))
+    db.execute(
+        "INSERT INTO history_local_rows "
+        "(id, native_id, native_project, parent_id, native_parent_id, session_kind, purpose, "
+        "workspace, workspace_id, managed, available, title, description, created, recent, ordinal, "
+        "status, agent_created, activity_kind, activity_label, unread, execution, preparing, loading, "
+        "summary, source, alias_id, hidden_id, notice_count, base_activity_kind, base_activity_label, "
+        "history_managed, title_source, name_source, auto_name, name_revision, name_policy_revision, startup) "
+        "VALUES (?,?,NULL,NULL,NULL,?,NULL,?,NULL,1,1,?,'',1800000100.0,1800000100.0,'00000000000000000999',"
+        "'idle',0,'idle','Idle',0,0,0,0,?,'local',?,?,0,'idle','Idle',0,'manual','manual',0,0,1,0)",
+        (sid, sid, session_kind, f'/managed/{sid}', title, summary, f'alias-{sid}', f'hidden-{sid}'),
+    )
+
+
+def _seed_corrupt_and_edge_runs(schedules_path, app_db_path, owner_id, extras):
     sched_db = sqlite3.connect(str(schedules_path))
+    app_db = sqlite3.connect(str(app_db_path))
+    due = [1800000100.0]
+
+    def insert_run(run_id, sched_id, sid, phase, payload):
+        due[0] += 1.0
+        encoded = payload if isinstance(payload, str) else json.dumps(payload)
+        sched_db.execute(
+            'INSERT INTO schedule_runs(id, schedule_id, session_id, due, phase, value) VALUES(?,?,?,?,?,?)',
+            (run_id, sched_id, sid, due[0], phase, encoded),
+        )
+
+    confirmed_unknown_id = destination_session_id('run-confirmed-unknown')
+    unconfirmed_creating_id = destination_session_id('run-unconfirmed-creating')
+    unknown_phase_id = destination_session_id('run-unknown-phase')
+    worker_dest_id = destination_session_id('run-worker-dest')
+
     try:
-        due = [1800000100.0]
+        _insert_directory_row(app_db, confirmed_unknown_id, session_kind='root', title='Confirmed unknown')
+        _insert_directory_row(app_db, unconfirmed_creating_id, session_kind='root', title='Unconfirmed creating')
+        _insert_directory_row(app_db, unknown_phase_id, session_kind='root', title='Unknown phase')
+        _insert_directory_row(app_db, worker_dest_id, session_kind='worker', title='Worker dest')
+        app_db.commit()
 
-        def insert_run(run_id, sched_id, sid, phase, payload):
-            due[0] += 1.0
-            encoded = payload if isinstance(payload, str) else json.dumps(payload)
-            sched_db.execute(
-                'INSERT INTO schedule_runs(id, schedule_id, session_id, due, phase, value) VALUES(?,?,?,?,?,?)',
-                (run_id, sched_id, sid, due[0], phase, encoded),
-            )
-
+        # Self-targeting (must never mark owner_id)
         insert_run('bad-self', 's-bad', owner_id, 'completed', {
             'id': 'bad-self', 'scheduleId': 's-bad', 'sessionId': owner_id,
             'phase': 'completed', 'creationConfirmed': True, 'destinationSessionId': owner_id,
         })
-        insert_run('bad-skipped', 's-bad', owner_id, 'skipped', {
-            'id': 'bad-skipped', 'scheduleId': 's-bad', 'sessionId': owner_id,
-            'phase': 'skipped', 'destinationSessionId': extras['skipped'],
+        # Ordinary human-created chat targeted by unconfirmed unknown run or non-matching UUID -> MUST stay 0
+        insert_run('bad-human-unknown', 's-bad', owner_id, 'unknown', {
+            'id': 'bad-human-unknown', 'scheduleId': 's-bad', 'sessionId': owner_id,
+            'phase': 'unknown', 'destinationSessionId': extras['human_unknown'],
         })
-        insert_run('bad-claimed', 's-bad', owner_id, 'claimed', {
-            'id': 'bad-claimed', 'scheduleId': 's-bad', 'sessionId': owner_id,
-            'phase': 'claimed', 'destinationSessionId': extras['claimed'],
+        insert_run('bad-human-wrong-uuid', 's-bad', owner_id, 'completed', {
+            'id': 'bad-human-wrong-uuid', 'scheduleId': 's-bad', 'sessionId': owner_id,
+            'phase': 'completed', 'creationConfirmed': True, 'destinationSessionId': extras['human_wrong_uuid'],
         })
+        # Matching deterministic UUIDs that must still be rejected:
+        insert_run('run-unconfirmed-creating', 's-bad', owner_id, 'creating', {
+            'id': 'run-unconfirmed-creating', 'scheduleId': 's-bad', 'sessionId': owner_id,
+            'phase': 'creating', 'destinationSessionId': unconfirmed_creating_id,
+        })
+        insert_run('run-unknown-phase', 's-bad', owner_id, 'bogus_phase', {
+            'id': 'run-unknown-phase', 'scheduleId': 's-bad', 'sessionId': owner_id,
+            'phase': 'bogus_phase', 'creationConfirmed': True, 'destinationSessionId': unknown_phase_id,
+        })
+        insert_run('run-worker-dest', 's-bad', owner_id, 'completed', {
+            'id': 'run-worker-dest', 'scheduleId': 's-bad', 'sessionId': owner_id,
+            'phase': 'completed', 'creationConfirmed': True, 'destinationSessionId': worker_dest_id,
+        })
+        # Ambiguous destination claimed by two runs
         for idx in (1, 2):
             insert_run(f'bad-ambig-{idx}', 's-bad', owner_id, 'completed', {
                 'id': f'bad-ambig-{idx}', 'scheduleId': 's-bad', 'sessionId': owner_id,
                 'phase': 'completed', 'creationConfirmed': True, 'destinationSessionId': extras['ambiguous'],
             })
+        # Mismatched column vs JSON phase, corrupt JSON, non-object JSON
         insert_run('bad-mismatch', 's-bad', owner_id, 'completed', {
             'id': 'bad-mismatch', 'scheduleId': 's-bad', 'sessionId': owner_id,
             'phase': 'skipped', 'creationConfirmed': True, 'destinationSessionId': extras['mismatch'],
         })
-        insert_run('bad-internal', 's-bad', owner_id, 'completed', {
-            'id': 'bad-internal', 'scheduleId': 's-bad', 'sessionId': owner_id,
-            'phase': 'completed', 'creationConfirmed': True, 'destinationSessionId': internal_id,
-        })
         insert_run('bad-json', 's-bad', owner_id, 'completed', '{not valid')
         insert_run('bad-array', 's-bad', owner_id, 'completed', '[]')
-        insert_run('valid-unknown', 's-ok', owner_id, 'unknown', {
-            'id': 'valid-unknown', 'scheduleId': 's-ok', 'sessionId': owner_id,
-            'phase': 'unknown', 'destinationSessionId': extras['unknown_dest'],
+        # Valid post-creation unknown run (deterministic UUID + creationConfirmed=True) -> MUST backfill
+        insert_run('run-confirmed-unknown', 's-ok', owner_id, 'unknown', {
+            'id': 'run-confirmed-unknown', 'scheduleId': 's-ok', 'sessionId': owner_id,
+            'phase': 'unknown', 'creationConfirmed': True, 'destinationSessionId': confirmed_unknown_id,
         })
         sched_db.commit()
     finally:
         sched_db.close()
+        app_db.close()
+
+    return {
+        'confirmed_unknown': confirmed_unknown_id,
+        'unconfirmed_creating': unconfirmed_creating_id,
+        'unknown_phase': unknown_phase_id,
+        'worker_dest': worker_dest_id,
+    }
 
 
 async def _setup_preupgrade_scheduled_db(tmp_path, monkeypatch):
     app, runtime, now, owner_id = await fixture(tmp_path, monkeypatch, managed=True)
     try:
         await create(app, owner_id, now[0])
-        now[0] += 61
-        await app.schedules.tick()
-        run1, = app.schedules.store.runs(owner_id)
-        dest1 = run1['destinationSessionId']
-        await finish(app, dest1, run1)
+        dests = []
+        seen_runs = set()
+        for _ in range(3):
+            now[0] += 61
+            await app.schedules.tick()
+            run = next(r for r in app.schedules.store.runs(owner_id) if r['id'] not in seen_runs)
+            seen_runs.add(run['id'])
+            dest_id = run['destinationSessionId']
+            await finish(app, dest_id, run)
+            dests.append((dest_id, run['id']))
 
-        now[0] += 61
-        await app.schedules.tick()
-        run2 = next(r for r in app.schedules.store.runs(owner_id) if r['id'] != run1['id'])
-        dest2 = run2['destinationSessionId']
-        await finish(app, dest2, run2)
+        access_before = {d: app.access_mode.snapshot(app._session(d)) for d, _ in dests}
 
         extras = {}
-        for label in ('human', 'skipped', 'claimed', 'ambiguous', 'mismatch', 'unknown_dest'):
+        for label in ('human', 'human_unknown', 'human_wrong_uuid', 'ambiguous', 'mismatch'):
             created = await app.dispatch(
                 'session.create',
                 {'title': f'Chat {label}', 'location': {'kind': 'managed'}, 'select': False},
             )
             extras[label] = created['sessionId']
-        internal_id = (await app.dispatch(
-            'session.create',
-            {'title': 'Internal chat', 'purpose': 'terminal-tool', 'select': False},
-        ))['sessionId']
 
         assert app.state['selectedSessionId'] == owner_id
         app._save()
-        _strip_persisted_agent_created(app, (dest1, dest2))
+        _strip_persisted_agent_created(app, [d for d, _ in dests])
     finally:
         await app.close()
 
-    _seed_corrupt_and_edge_runs(tmp_path / 'app' / 'schedules.sqlite3', owner_id, extras, internal_id)
-    return owner_id, dest1, dest2, extras, internal_id
+    synthetic = _seed_corrupt_and_edge_runs(
+        tmp_path / 'app' / 'schedules.sqlite3', tmp_path / 'app' / 'app.sqlite3', owner_id, extras
+    )
+    return owner_id, dests, extras, synthetic, access_before
 
 
-async def test_legacy_scheduled_backfill_migration_atomicity_and_hydration(tmp_path, monkeypatch):
-    owner_id, dest1, dest2, extras, internal_id = await _setup_preupgrade_scheduled_db(tmp_path, monkeypatch)
+async def test_legacy_scheduled_backfill_migration_atomicity_and_unmigrated_hydration(tmp_path, monkeypatch):
+    owner_id, dests, extras, synthetic, access_before = await _setup_preupgrade_scheduled_db(tmp_path, monkeypatch)
+    (dest1, _), (dest2, _), (dest_orphaned, orphaned_run_id) = dests
+
+    # Delete dest_orphaned's schedule_runs row BEFORE v5 runs to test true unmigrated hydration fallback!
+    sched_db = sqlite3.connect(str(tmp_path / 'app' / 'schedules.sqlite3'))
+    try:
+        sched_db.execute('DELETE FROM schedule_runs WHERE id=?', (orphaned_run_id,))
+        sched_db.commit()
+    finally:
+        sched_db.close()
 
     db = sqlite3.connect(str(tmp_path / 'app' / 'app.sqlite3'))
     try:
-        for sid in (dest1, dest2, extras['unknown_dest']):
+        for sid in (dest1, dest2, dest_orphaned, synthetic['confirmed_unknown']):
             db.execute(
                 "UPDATE history_local_rows SET agent_created=0, summary=json_remove(summary,'$.agentCreated') WHERE id=?",
                 (sid,),
@@ -243,11 +313,23 @@ async def test_legacy_scheduled_backfill_migration_atomicity_and_hydration(tmp_p
         assert not db.execute('SELECT 1 FROM navigation_fact_versions WHERE version=5').fetchone()
         assert dict(db.execute('SELECT collection, revision FROM history_observation_revisions').fetchall()) == obs_before
         assert db.execute('SELECT revision FROM history_directory_layout WHERE version=1').fetchone()[0] == layout_before
+
+        # Late failure after revision updates (at marker insert) also rolls back completely
+        db.execute(
+            "CREATE TEMP TRIGGER fail_v5_marker BEFORE INSERT ON navigation_fact_versions "
+            "WHEN NEW.version=5 BEGIN SELECT RAISE(ABORT, 'injected late v5 failure'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match='injected late v5 failure'):
+            hd.refresh_scheduled_agent_created(db)
+        db.execute('DROP TRIGGER fail_v5_marker')
+        assert not db.execute('SELECT 1 FROM navigation_fact_versions WHERE version=5').fetchone()
+        assert dict(db.execute('SELECT collection, revision FROM history_observation_revisions').fetchall()) == obs_before
+        assert db.execute('SELECT revision FROM history_directory_layout WHERE version=1').fetchone()[0] == layout_before
         assert all(
             r[0] == 0
             for r in db.execute(
                 'SELECT agent_created FROM history_local_rows WHERE id IN (?,?,?)',
-                (dest1, dest2, extras['unknown_dest']),
+                (dest1, dest2, synthetic['confirmed_unknown']),
             ).fetchall()
         )
 
@@ -260,22 +342,31 @@ async def test_legacy_scheduled_backfill_migration_atomicity_and_hydration(tmp_p
         assert not any('state_records' in sql or 'FROM commands' in sql for sql in reads)
         assert db.execute('SELECT 1 FROM navigation_fact_versions WHERE version=5').fetchone()
 
+        checked_ids = (
+            dest1, dest2, synthetic['confirmed_unknown'], dest_orphaned, owner_id,
+            extras['human'], extras['human_unknown'], extras['human_wrong_uuid'],
+            extras['ambiguous'], extras['mismatch'],
+            synthetic['unconfirmed_creating'], synthetic['unknown_phase'], synthetic['worker_dest'],
+        )
+        marks = ','.join('?' for _ in checked_ids)
         flags = dict(
-            db.execute(
-                'SELECT id, agent_created FROM history_local_rows WHERE id IN (?,?,?,?,?,?,?,?,?)',
-                (
-                    dest1, dest2, extras['unknown_dest'], owner_id, extras['human'],
-                    extras['skipped'], extras['claimed'], extras['ambiguous'], extras['mismatch'],
-                ),
-            ).fetchall()
+            db.execute(f'SELECT id, agent_created FROM history_local_rows WHERE id IN ({marks})', checked_ids).fetchall()
         )
         assert flags == {
-            dest1: 1, dest2: 1, extras['unknown_dest']: 1, owner_id: 0, extras['human']: 0,
-            extras['skipped']: 0, extras['claimed']: 0, extras['ambiguous']: 0, extras['mismatch']: 0,
+            dest1: 1,
+            dest2: 1,
+            synthetic['confirmed_unknown']: 1,
+            dest_orphaned: 0,
+            owner_id: 0,
+            extras['human']: 0,
+            extras['human_unknown']: 0,
+            extras['human_wrong_uuid']: 0,
+            extras['ambiguous']: 0,
+            extras['mismatch']: 0,
+            synthetic['unconfirmed_creating']: 0,
+            synthetic['unknown_phase']: 0,
+            synthetic['worker_dest']: 0,
         }
-        assert db.execute(
-            'SELECT agent_created FROM history_local_rows WHERE id=?', (internal_id,)
-        ).fetchone()[0] == 0
 
         for sid in (dest1, dest2):
             summary = json.loads(
@@ -316,41 +407,94 @@ async def test_legacy_scheduled_backfill_migration_atomicity_and_hydration(tmp_p
         assert reopened.db.execute(
             'SELECT agent_created FROM history_local_rows WHERE id=?', (dest2,)
         ).fetchone()[0] == 1
+        # Orphaned destination (whose run row was deleted BEFORE v5) stayed dormant and unmigrated at startup
+        assert reopened.db.execute(
+            'SELECT agent_created FROM history_local_rows WHERE id=?', (dest_orphaned,)
+        ).fetchone()[0] == 0
+        assert all(s['id'] != dest_orphaned for s in reopened.state['sessions'])
 
         reopened.state['view']['navChatScope'] = 'all'
         reopened.state['view']['navShowAgentCreated'] = False
         recent_ids = {item['id'] for item in directory_chats(reopened.directory, reopened.state, section='recent')['items']}
-        assert {owner_id, extras['human'], extras['skipped'], extras['claimed'], extras['ambiguous'], extras['mismatch']} <= recent_ids
-        assert dest1 not in recent_ids and dest2 not in recent_ids and extras['unknown_dest'] not in recent_ids
+        assert {
+            owner_id, extras['human'], extras['human_unknown'], extras['human_wrong_uuid'],
+            extras['ambiguous'], extras['mismatch'], dest_orphaned,
+        } <= recent_ids
+        assert dest1 not in recent_ids and dest2 not in recent_ids and synthetic['confirmed_unknown'] not in recent_ids
 
-        # Delete schedule_runs and admit dormant dest1: hydration still preserves agentCreated via scheduledOrigin
-        reopened.schedules.store.db.execute('DELETE FROM schedule_runs')
-        reopened.schedules.store.db.commit()
-        admitted = reopened._session(dest1)
-        assert admitted.get('agentCreated') is True
-        assert is_agent_created(admitted) is True
-        reopened._save(session_ids={dest1})
+        # Admitting unmigrated dormant dest_orphaned exercises _backfill_scheduled_agent_created directly!
+        admitted_orphaned = reopened._session(dest_orphaned)
+        assert admitted_orphaned.get('agentCreated') is True
+        assert is_agent_created(admitted_orphaned) is True
+        reopened._save(session_ids={dest_orphaned})
         assert reopened.db.execute(
-            'SELECT agent_created FROM history_local_rows WHERE id=?', (dest1,)
+            'SELECT agent_created FROM history_local_rows WHERE id=?', (dest_orphaned,)
         ).fetchone()[0] == 1
+        # Access mode & inherited scheduled authority remain completely unchanged
+        for sid in (dest1, dest2, dest_orphaned):
+            assert reopened.access_mode.snapshot(reopened._session(sid)) == access_before[sid]
     finally:
         await reopened.close()
 
 
-def test_refresh_scheduled_agent_created_without_schedules_db_creates_no_file(tmp_path):
-    db_path = tmp_path / 'app.sqlite3'
-    schedules_path = tmp_path / 'schedules.sqlite3'
-    db = sqlite3.connect(str(db_path))
+def test_refresh_scheduled_agent_created_pagination_wal_and_missing_db(tmp_path):
+    # Missing schedules.sqlite3 creates no file and marks v5 cleanly
+    missing_dir = tmp_path / 'missing'
+    missing_dir.mkdir()
+    db_missing = sqlite3.connect(str(missing_dir / 'app.sqlite3'))
     try:
-        hd.initialize(db, data_dir=tmp_path)
-        assert db.execute('SELECT 1 FROM navigation_fact_versions WHERE version=5').fetchone()
-        assert not schedules_path.exists()
+        hd.initialize(db_missing, data_dir=missing_dir)
+        assert db_missing.execute('SELECT 1 FROM navigation_fact_versions WHERE version=5').fetchone()
+        assert not (missing_dir / 'schedules.sqlite3').exists()
     finally:
-        db.close()
+        db_missing.close()
 
+    # In-memory DB works cleanly
     mem = sqlite3.connect(':memory:')
     try:
         hd.initialize(mem)
         assert mem.execute('SELECT 1 FROM navigation_fact_versions WHERE version=5').fetchone()
     finally:
         mem.close()
+
+    # >128 runs in a live WAL-mode schedules.sqlite3 paginate cleanly without modifying schedules.sqlite3
+    paged_dir = tmp_path / 'paged'
+    paged_dir.mkdir()
+    sched_path = paged_dir / 'schedules.sqlite3'
+    sched_db = sqlite3.connect(str(sched_path))
+    app_db = sqlite3.connect(str(paged_dir / 'app.sqlite3'))
+    try:
+        hd.initialize(app_db, data_dir=paged_dir)
+        app_db.execute('DELETE FROM navigation_fact_versions WHERE version=5')
+        sched_db.execute('PRAGMA journal_mode=WAL')
+        sched_db.execute(
+            'CREATE TABLE schedule_runs(id TEXT PRIMARY KEY, schedule_id TEXT NOT NULL, '
+            'session_id TEXT NOT NULL, due REAL NOT NULL, phase TEXT NOT NULL, value TEXT NOT NULL)'
+        )
+        expected_ids = []
+        for idx in range(135):
+            run_id = f'schedule:s1:run:{idx:04d}'
+            dest_id = destination_session_id(run_id)
+            if idx in (0, 127, 128, 134):
+                _insert_directory_row(app_db, dest_id, session_kind='root', title=f'Run {idx}')
+                expected_ids.append(dest_id)
+            sched_db.execute(
+                'INSERT INTO schedule_runs VALUES(?,?,?,?,?,?)',
+                (run_id, 's1', 'owner-root', 1800000000.0 + idx, 'completed', json.dumps({
+                    'id': run_id, 'scheduleId': 's1', 'sessionId': 'owner-root',
+                    'phase': 'completed', 'creationConfirmed': True, 'destinationSessionId': dest_id,
+                })),
+            )
+        sched_db.commit()
+        app_db.commit()
+
+        # Keep sched_db open in WAL mode while read-only migration runs
+        hd.refresh_scheduled_agent_created(app_db, data_dir=paged_dir)
+        app_db.commit()
+        for sid in expected_ids:
+            assert app_db.execute(
+                'SELECT agent_created FROM history_local_rows WHERE id=?', (sid,)
+            ).fetchone()[0] == 1
+    finally:
+        sched_db.close()
+        app_db.close()
