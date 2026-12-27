@@ -207,10 +207,29 @@ async def test_timeout_category_is_preserved_without_private_exception_text(mana
     assert "PRIVATE-VALUE" not in str(error.value) and "secret=ABC" not in str(error.value)
     if sent:
         assert "outcome is unconfirmed" in str(error.value) and "not replayed" in str(error.value)
+        active.connection.close.assert_awaited_once()
     else:
         assert "not sent" in str(error.value)
         assert error.value.receipt["requestState"] == "not_sent"
+        active.connection.close.assert_not_awaited()
     active.connection.invoke.assert_awaited_once()
+    assert "one" not in manager.interactions.active
+
+
+async def test_dispatched_timeout_close_error_does_not_mask_sanitized_timeout(manager):
+    active = await scope(manager)
+    async def timeout(*args, dispatch_status, **kwargs):
+        dispatch_status.started = True
+        raise TimeoutError("PRIVATE-TIMEOUT-TEXT")
+    active.connection.invoke = AsyncMock(side_effect=timeout)
+    active.connection.close = AsyncMock(side_effect=RuntimeError("PRIVATE-CLOSE-TEXT"))
+    manager.service.clients = None
+    with pytest.raises(AppError, match="timed out") as error:
+        await manager.interactions.invoke("one", active.connection, "echo", {}, timeout=.01)
+    assert "PRIVATE-TIMEOUT-TEXT" not in str(error.value)
+    assert "PRIVATE-CLOSE-TEXT" not in str(error.value)
+    assert "outcome is unconfirmed" in str(error.value) and "not replayed" in str(error.value)
+    active.connection.close.assert_awaited_once()
     assert "one" not in manager.interactions.active
 
 

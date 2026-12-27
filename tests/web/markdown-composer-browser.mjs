@@ -75,8 +75,9 @@ try{
   // beside them on that line when the toolbar can hold both, and on the next
   // line inside the toolbar when it cannot; it never takes the next line while
   // it would fit.
+  const expectedButtons=label==='block ordered_list'||label==='block bullet_list'?7:5;
   const firstAction=evidence.buttons[0],lastAction=evidence.buttons.at(-1);
-  assert.equal(evidence.buttons.length,5);
+  assert.equal(evidence.buttons.length,expectedButtons);
   for(const button of evidence.buttons){
    assert.ok(Math.abs(box.height-button.height)<=4,'Control heights stay visually coherent '+JSON.stringify({label,box,button,paint:evidence.paint}));
    assert.ok(button.width>=36&&button.height>=36,'Formatting buttons keep their targets');
@@ -145,7 +146,7 @@ try{
  await clear();await paste('Hello **from paste**\n\n- A\n- B');await expect(input.locator('strong')).toHaveText('from paste');await expect(input.locator('li')).toHaveCount(2);
  await clear();await paste('<script>alert(1)</script>');await expect(input.locator('script')).toHaveCount(0);await expect(input).toHaveText('<script>alert(1)</script>');
  await clear();await input.evaluate(el=>{const dataTransfer=new DataTransfer();dataTransfer.setData('text/html','<a href="javascript:alert(1)">unsafe</a>');el.dispatchEvent(new DragEvent('drop',{dataTransfer,bubbles:true,cancelable:true}));});
- await expect(input.locator('a')).toHaveCount(0);await expect(input).toHaveText('<a href="javascript:alert(1)">unsafe</a>');
+ await expect(input.locator('a')).toHaveCount(0);await expect(input).toHaveText('unsafe');await expect.poll(draft).toBe('unsafe');
  const gfm='~~Before~~\n\n- [x] Done\n  - [ ] Nested\n\n| A | B |\n| :--- | ---: |\n| **bold** | `code` |';
  await clear();await paste(gfm);
  await expect(input.locator('s')).toHaveText('Before');await expect(input.locator('li[data-task]')).toHaveCount(2);await expect(input.locator('table th')).toHaveCount(2);

@@ -4,12 +4,12 @@ import './composer-test-helpers.mjs';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {once} from 'node:events';
-import {readFile} from 'node:fs/promises';
+import {readFile,realpath} from 'node:fs/promises';
 import {createServer} from 'vite';
 import {chromium,expect} from '@playwright/test';
 import assert from 'node:assert/strict';
 
-const root=fileURLToPath(new URL('../../.build/web-client/',import.meta.url));
+const root=await realpath(fileURLToPath(new URL('../../.build/web-client/',import.meta.url)));
 const localOnly=process.argv.includes('--local-report');
 const pyLocal=localOnly?'True':'False';
 const fixture=spawn(process.env.AMPLIFIER_TEST_PYTHON||fileURLToPath(new URL('../../.venv/bin/python',import.meta.url)),['-u','-c',`
@@ -29,6 +29,10 @@ async def github_api(endpoint, payload):
  return {'sha':'c'*40 if endpoint.endswith('/git/commits') else 'a'*40}
 feedback.github_api=github_api
 feedback.shutil.which=lambda name:None if ${pyLocal} else '/fixture/gh'
+async def github_readiness():
+ reason='gh-missing' if ${pyLocal} else 'ready'
+ return {'available':not ${pyLocal},'reason':reason,'message':'Direct submission is unavailable on this computer.' if ${pyLocal} else 'Direct GitHub submission is available.','checkedAt':0,'repository':feedback.REPOSITORY,'newIssueBaseUrl':feedback.ISSUES_URL+'/new','browserHandoff':feedback.build_browser_issue_url('','',requires_clipboard_paste=True)}
+feedback.github_readiness=github_readiness
 async def create_issue(title, body):
  if ${pyLocal}:raise AssertionError('Local report must not submit')
  calls.append({'title':title,'body':body})
@@ -176,7 +180,7 @@ try{
  if(!await page.getByRole('button',{name:/^App options/}).isVisible())await page.getByRole('button',{name:'Open navigation',exact:true}).click();
  await page.getByRole('button',{name:/^App options/}).click();
  await page.getByRole('button',{name:'Send feedback',exact:true}).click();
- await page.getByText('Feedback sent. Thank you.',{exact:true}).waitFor();
+ await page.locator('.a-feedback-result').getByText('Feedback sent. Thank you.',{exact:true}).waitFor();
  const calls=await page.evaluate(()=>fetch('/api/fixture/feedback').then(response=>response.json()));
  assert.equal(calls.calls.length,1);assert.equal(calls.calls[0].title,'Canvas feedback fixture');assert.doesNotMatch(calls.calls[0].body,/App version:|fixture-private-key/);
  assert.equal(calls.uploads.filter(call=>call.endpoint.endsWith('/git/blobs')).length,3);
@@ -191,7 +195,7 @@ try{
  assert.ok(await page.locator('.a-dialog').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
  await page.evaluate(payload=>window.amplifier.dispatch('feedback.submit',payload),saved);
  assert.equal((await page.evaluate(()=>fetch('/api/fixture/feedback').then(response=>response.json()))).calls.length,1);
- await page.reload();await page.getByText('Feedback sent. Thank you.',{exact:true}).waitFor();
+ await page.reload();await page.locator('.a-feedback-recent').getByText('Feedback sent. Thank you.',{exact:true}).waitFor();
  assert.equal(await page.getByLabel('Title',{exact:true}).inputValue(),'');
  assert.equal(await page.getByLabel('Details',{exact:true}).inputValue(),'');
  await page.getByText('Submitted diagnostics',{exact:true}).click();

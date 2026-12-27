@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {fileURLToPath} from 'node:url';
+import {realpathSync} from 'node:fs';
 import {writeFile} from 'node:fs/promises';
 import {createServer} from 'vite';
 import {chromium,expect} from '@playwright/test';
@@ -20,7 +21,8 @@ try{
  });
  const headers={Authorization:'Bearer fixture-browser-control-token','Content-Type':'application/json'};
  const change=async data=>{const response=await fetch(url+'/fixture/render',{method:'POST',headers,body:JSON.stringify(data)});assert.equal(response.status,200);return response.json()};
- vite=await createServer({root:root+'.build/web-client',configFile:root+'.build/web-client/vite.config.js',server:{host:'127.0.0.1',port:0,hmr:false,
+ const webClientRoot=realpathSync(root+'.build/web-client');
+ vite=await createServer({root:webClientRoot,configFile:webClientRoot+'/vite.config.js',server:{host:'127.0.0.1',port:0,hmr:false,
   proxy:{'/api':{target:url,changeOrigin:true,ws:true,configure(proxy){for(const event of ['proxyReq','proxyReqWs'])proxy.on(event,req=>req.setHeader('Origin',url))}},'/branding':url}},
   plugins:[{name:'render-test-counts',enforce:'pre',transform(code,id){
    if(id.endsWith('/src/main.jsx')){
@@ -29,8 +31,8 @@ try{
      code.replace(needle,needle+' globalThis.renderProbe.apps++;');
    }
    if(id.endsWith('/src/markdown.js')){
-    const needle='remarkPlugins:[remarkGfm,';assert.equal(code.split(needle).length,2);
-    return code.replace(needle,'remarkPlugins:[()=>()=>{globalThis.renderProbe.parses.push(original)},remarkGfm,');
+    const needle='remarkPlugins:[[remarkGfm,GFM_OPTIONS],';assert.equal(code.split(needle).length,2);
+    return code.replace(needle,'remarkPlugins:[()=>()=>{globalThis.renderProbe.parses.push(original)},[remarkGfm,GFM_OPTIONS],');
    }
   }}]});
  await vite.listen();
@@ -40,7 +42,9 @@ try{
  await page.addInitScript(()=>{
   window.renderProbe={apps:0,parses:[]};
   const intervals=new Map(),nativeSet=setInterval,nativeClear=clearInterval;let id=-1,offset=0;
-  const nativeNow=Date.now;Date.now=()=>nativeNow()+offset;
+  const nativeNow=Date.now,nativePerfNow=performance.now.bind(performance);
+  Date.now=()=>nativeNow()+offset;
+  performance.now=()=>nativePerfNow()+offset;
   window.setInterval=(fn,ms,...args)=>{if(ms!==1000)return nativeSet(fn,ms,...args);const key=id--;intervals.set(key,()=>fn(...args));return key};
   window.clearInterval=key=>intervals.has(key)?intervals.delete(key):nativeClear(key);
   window.tickActivity=()=>{offset+=1000;for(const fn of intervals.values())fn()};

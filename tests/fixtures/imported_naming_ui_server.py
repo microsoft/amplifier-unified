@@ -38,7 +38,7 @@ async def main(home):
     original_probe = fixture.SetupManager.probe
 
     async def probe(manager, action, args, workspace):
-        if action != 'naming.complete':
+        if action not in {'helper.complete', 'naming.complete'}:
             return await original_probe(manager, action, args, workspace)
         calls.append(args['prompt'])
         await release.wait()

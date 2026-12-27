@@ -39,7 +39,8 @@ await runJourney({name:'connection-lost',fixture:'empty_host_ui_server.py'},asyn
   await expect(waiting).toHaveCount(1);
   await expect(waiting.getByText('Delivery not confirmed')).toBeVisible();
   await expect(waiting.getByText('The connection to Amplifier was interrupted.')).toBeVisible();
-  await expect(notice).toBeVisible();
+  await expect(waiting.getByRole('button',{name:'Check delivery',exact:true})).toBeVisible();
+  await expect(notice).toHaveCount(0);
   await expect(answers).toHaveCount(1);
   await expect(box).toHaveText('');
  });
@@ -65,10 +66,6 @@ await runJourney({name:'connection-lost',fixture:'empty_host_ui_server.py'},asyn
   await expect(mine).toHaveCount(2);
   await expect(waiting.getByText('Delivery not confirmed')).toBeHidden();
   await expect(box).toHaveText('Also ask about dessert');
- });
- await step('Dismiss the notice about the interrupted connection',async()=>{
-  await notice.getByRole('button',{name:'Dismiss connection notice',exact:true}).click();
-  await expect(notice).toBeHidden();
  });
  await step('Reload the page: the message is there once with its answer, and the next message is still in the box',async()=>{
   await page.reload();

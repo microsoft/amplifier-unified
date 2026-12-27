@@ -44,13 +44,13 @@ async def main(home):
         async def get_messages(self):
             return messages
     class Provider:
-        name = 'fixture'
+        name = 'one'
         priority = 1
         def get_info(self):
-            return SimpleNamespace(id='fixture', defaults={'model': 'synthetic'})
+            return SimpleNamespace(id='one', defaults={'model': 'synthetic'})
         async def complete(self, request, **kwargs):
             naming_calls.append({'model': request.model, 'prompt': str(request.messages[0].content)})
-            assert request.max_output_tokens == 256 and request.metadata['stream'] is False
+            assert request.max_output_tokens == 1024 and request.metadata['stream'] is False
             assert 'Plan a neighborhood garden' in naming_calls[-1]['prompt']
             assert 'Thanks!' in naming_calls[-1]['prompt']
             if len(naming_calls) == 2:
@@ -63,7 +63,7 @@ async def main(home):
     coordinator = SimpleNamespace(
         session_id=source['id'], config={'hooks': [], 'project_dir': source['workspace']},
         hooks=HookRegistry(), mount_points={'context': context},
-        get=lambda key: {'context': context, 'providers': {'fixture': provider}}.get(key),
+        get=lambda key: {'context': context, 'providers': {'one': provider}}.get(key),
         get_capability=lambda key: None, register_cleanup=lambda callback: None)
     namer = LiveSessionNaming(coordinator, home, lambda _: None)
     original_control = service.runtime.control

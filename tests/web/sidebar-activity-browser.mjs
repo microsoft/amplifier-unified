@@ -96,17 +96,19 @@ async function humanPostRecency(){
   const key=await page.evaluate(()=>window.amplifier.getState().shellDataKey);
   // This fixture emits progress while send admission is held, not a canonical
   // generation/turn receipt. Its read-only activity owner supplies the timer.
-  const activity=page.locator('[data-part="activity"][data-view-source="activity"][role="status"]');
-  const timer=activity.getByRole('timer',{name:/^Elapsed /});
+  const activity=page.locator('[data-part="activity"][data-view-source="activity"]');
+  const status=activity.getByRole('status');
+  const timer=activity.getByRole('timer',{name:/^Working for /});
   const elapsedSeconds=async()=>{
-   const text=await timer.innerText(),match=/^(?:(\d+)m )?(\d+)s$/.exec(text);
+   const text=await timer.innerText(),match=/^working · (?:(\d+):)?(\d+):(\d{2})$/.exec(text);
    assert.ok(match,'Visible activity has a numeric elapsed duration: '+text);
-   return Number(match[1]||0)*60+Number(match[2]);
+   return Number(match[1]||0)*3600+Number(match[2])*60+Number(match[3]);
   };
   await expect(page.locator('[data-part="overlay"]')).toHaveCount(0);
   await expect(activity).toHaveCount(1);await expect(activity).toBeVisible();
-  await expect(activity).toContainText('Waiting for the model response…');
-  await expect(activity).toContainText('Last tool: read_file');
+  await expect(status).toHaveCount(1);await expect(status).toBeVisible();
+  await expect(status).toContainText('Waiting for the model response…');
+  await expect(status).toContainText('Last tool: read_file');
   await expect(timer).toHaveCount(1);await expect(timer).toBeVisible();
   traffic.length=0;measuring=true;
   const elapsedBefore=await elapsedSeconds(),ticksBefore=(await metrics()).ticks;

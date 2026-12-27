@@ -84,16 +84,20 @@ try{
  await expect.poll(()=>page.locator(`[data-message-id="${boundaryId}"]`).evaluate(el=>el.getBoundingClientRect().top-el.closest('.a-messages').getBoundingClientRect().top)).toBeCloseTo(boundaryOffset,0);
  await page.locator(`[data-message-id="${readingId}"]`).evaluate(el=>el.scrollIntoView({block:'start'}));
  await pane.evaluate(el=>{el.dispatchEvent(new WheelEvent('wheel',{deltaY:-1}));el.dispatchEvent(new Event('scroll'))});
- await expect.poll(offset).toBeCloseTo(before,0);
+ await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+ // With scroll-padding-block: 16px and fractional message heights, two independent
+ // scrollIntoView({block:'start'}) calls snap to integer scrollTop within 1px.
+ await expect.poll(async()=>Math.abs((await offset())-before)).toBeLessThanOrEqual(1);
+ const restoredTarget=await offset();
  await expectRange(rows,8880,1120);
  await expectRange(other.locator('[data-message-id]'),9880,120);
  await other.close();
  await select(initial.home);await expect(rows).toHaveCount(0);await select(id);
  await expect(page.locator(`[data-message-id="${readingId}"]`)).toHaveCount(1);
- await expect.poll(offset).toBeCloseTo(before,0);
+ await expect.poll(async()=>Math.abs((await offset())-restoredTarget)).toBeLessThanOrEqual(1);
  assert.ok(await rows.count()<=100,'Return restores a bounded reading window');
  await page.reload();await expect(page.locator(`[data-message-id="${readingId}"]`)).toHaveCount(1);
- await expect.poll(offset).toBeCloseTo(before,0);
+ await expect.poll(async()=>Math.abs((await offset())-restoredTarget)).toBeLessThanOrEqual(1);
  assert.ok(await rows.count()<=100,'Reload restores a bounded reading window');
  assert.equal(navigationReads.filter(url=>url.searchParams.has('messageId')).length,0,'Native reading restoration uses its saved bounded cursor, not another navigation window');
  const final=await metrics();assert.equal(final.unchanged,true);assert.deepEqual(final.runtimeCalls,[]);assert.deepEqual(errors,[]);

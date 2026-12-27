@@ -473,8 +473,10 @@ async function responseFirst(page,owner){
   assert.equal(gate.identity.clientId,(await state(page)).client.id);
   assert.equal(gate.identity.hostInstanceId,receipt.hostInstanceId);
   assert.ok(['state','state-delta'].includes(gate.identity.frameKind),'Gate is an actual app-state frame');
-  assert.equal(gate.identity.frameRevision,receipt.revision,'Admission frame has the exact command revision');
-  assert.equal(receipt.revision,gate.admission,'Durable command retains its admission revision');
+  assert.equal(gate.identity.frameRevision,gate.admission,'Gated frame revision matches observed browser admission state');
+  // Latest-only SubscriberSlot may coalesce the sending admission revision with
+  // the immediate runtime.status=working revision before input.delivered consumes attachments.
+  assert.ok(gate.identity.frameRevision>=receipt.revision,'Admission frame is at or after the durable command revision');
   assert.ok(receipt.stateRevision>gate.admission,'Accepted response observes later attachment consumption');
   assert.ok(gate.browserRevision<receipt.stateRevision,'HTTP response precedes browser consumption state');
   // Exercise the real recovery fetch too; do not let it silently satisfy this

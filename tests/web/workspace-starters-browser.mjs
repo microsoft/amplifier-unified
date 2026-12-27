@@ -248,7 +248,7 @@ try{
  assert.equal(createdSnapshot.setup.starter.id,customBefore.id);
  assert.equal(createdSnapshot.setup.starter.scratch,true,'Provisioning uses the captured saved starter, not a fallback');
  await expect.poll(async()=>readFile(folder+'/AGENTS.md','utf8').catch(()=>'')).toBe('Use the team conventions. Preserve source files.\n');
- assert.equal(await readFile(folder+'/.amplifier/AGENTS.md','utf8'),'@../AGENTS.md\n@../SCRATCH.md\n');
+ assert.equal(await readFile(folder+'/.amplifier/AGENTS.md','utf8'),'@../AGENTS.md\n');
  await expect.poll(async()=>(await readdir(folder)).sort()).toEqual(['.amplifier','.git','.gitignore','AGENTS.md','SCRATCH.md']);
  assert.match(await readFile(folder+'/.git/info/exclude','utf8'),/\/\*\/[\s\S]*keys\.env/);
  await action('view.update',{patch:{panel:'settings',settingsExpanded:['workspaces']}});
