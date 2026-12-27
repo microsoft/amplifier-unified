@@ -2043,4 +2043,47 @@ async def test_reconcile_resources_waits_for_concurrent_app_lock_holder(app):
     assert entered_after_unlock is True
 
 
+async def test_delete_with_unshared_attachment_succeeds_and_completes_purge_under_concurrent_committer(app):
+    """Liveness regression (Fable B1/B2): continuous unrelated app.db commits every 20ms
+    must not trigger false 409s on unshared attachments or leave background purge stuck."""
+    from amplifier_web import managed_deletion
+    from amplifier_web.attachments import save as save_att
+    import base64
+
+    victim = await create(app, 'Chat with upload')
+    other = await create(app, 'Active streaming chat')
+    att = save_att(app.data_dir, 'report.txt', base64.b64encode(b'unshared upload content').decode())
+    victim['messages'].append({'id': 'm-att-1', 'role': 'user', 'text': 'attached', 'attachments': [att]})
+    app._save_full(reason='seed victim attachment')
+    att_file = app.data_dir / 'attachments' / att['id'] / 'content'
+    assert att_file.is_file()
+
+    stop = asyncio.Event()
+    commits = {'count': 0}
+
+    async def concurrent_committer():
+        while not stop.is_set():
+            async with app.lock:
+                other['title'] = f"Active streaming chat {commits['count']}"
+                app._publish_changes(sessions=(other['id'],))
+                commits['count'] += 1
+            await asyncio.sleep(0.02)
+
+    committer = asyncio.create_task(concurrent_committer())
+    try:
+        await asyncio.sleep(0.05)
+        res = await command(app, 'web', 'session.delete', {'id': victim['id']})
+        assert res['accepted'] is True
+        assert res['result'] == {'id': victim['id'], 'deleted': True, 'cleanupPending': False}
+        await managed_deletion.wait_pending_purges(app)
+        assert app.db.execute("SELECT phase FROM managed_deletions WHERE id=?", (victim['id'],)).fetchone()[0] == 'done'
+        assert not att_file.exists(), 'unshared attachment must be purged on disk even under concurrent commits'
+        assert not app.pending_deletion_cleanups()
+        assert commits['count'] >= 3
+    finally:
+        stop.set()
+        await committer
+
+
+
 

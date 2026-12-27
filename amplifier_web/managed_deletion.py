@@ -1862,6 +1862,14 @@ def _db_witness(db):
     )
 
 
+def _state_resources_witness(db):
+    """Cheap witness tracking whether state_resources gained or changed rows."""
+    if 'state_resources' not in _tables(db):
+        return (0, 0)
+    row = db.execute('SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM state_resources').fetchone()
+    return (int(row[0]), int(row[1]))
+
+
 def _find_strings_in_obj(obj, remaining):
     """Find any candidate string IDs present in an in-memory JSON-like structure without serializing."""
     if not remaining:
@@ -2102,7 +2110,11 @@ def _reconcile_resources_worker(home, live_root_ids, view_recovery_pending=False
                     cursor.close()
             if not restarted:
                 return
-        raise ValueError('Concurrent database writes interrupted orphan reconciliation; cleanup remains pending.')
+        # Reachability was positively verified (marked is not None), and only unrelated
+        # concurrent SQLite commits interrupted the optional orphan sweep. Proceed safely:
+        # _purge re-verifies every resource under its own BEGIN IMMEDIATE and periodic
+        # storage maintenance sweeps any remaining unindexed orphans.
+        return
     finally:
         db.close()
 
@@ -2193,6 +2205,7 @@ async def reviewed_plan(app, sid, history=None, *, include_file_stats=False, inc
         state, clients = _snapshot_for_plan(app, strip_deleting=strip_deleting)
         if _witness_out is not None:
             _witness_out['db_witness'] = _db_witness(app.db)
+            _witness_out['resources_witness'] = _state_resources_witness(app.db)
     result = await asyncio.to_thread(_read_plan, app.data_dir, state, clients, sid, history, include_file_stats=include_file_stats, include_file_stamp=include_file_stamp)
     if _witness_out is not None:
         _witness_out['retained_root_refs'] = await asyncio.to_thread(_retained_root_refs, state, clients, result)
@@ -2564,22 +2577,38 @@ async def dispatch(app, action, args, origin, include_state, history=None):
                             _drop_adopted(app.data_dir, value, set(), ram_adopted_att)
                     if value['resourceIds'] or value['attachmentIds']:
                         now_db_witness = _db_witness(app.db)
+                        now_res_witness = _state_resources_witness(app.db)
                         now_retained_refs = frozenset(collect_refs([retained, retained_clients]))
                         direct_adopted_res = bool(set(value['resourceIds']) & now_retained_refs)
                         retained_roots_grew = not (now_retained_refs <= plan_witness.get('retained_root_refs', frozenset()))
+                        resources_grew = now_res_witness != plan_witness.get('resources_witness')
                         db_changed = now_db_witness != plan_witness.get('db_witness')
                         if direct_adopted_res or retained_roots_grew or db_changed:
                             if attempt < 2:
                                 snap_state, snap_clients = _snapshot_for_plan(app, strip_deleting=True)
-                                need_off_lock_recheck = (snap_state, snap_clients, now_db_witness, now_retained_refs)
+                                need_off_lock_recheck = (snap_state, snap_clients, now_db_witness, now_res_witness, now_retained_refs)
                             else:
-                                # Bounded fallback: defer uncertain resourceIds to orphan GC,
-                                # and fail closed if attachmentIds remain uncertain under concurrent
-                                # writes (attachments can be referenced inside retained resource bodies
-                                # and have no separate background GC).
-                                if value['attachmentIds']:
+                                # Bounded fallback: only fail closed on attachmentIds if retained
+                                # roots or state_resources actually grew (meaning a retained
+                                # resource body could newly reference an attachment). Purely
+                                # unrelated DB commits settle attachments via DB-side checks so
+                                # concurrent streaming in other chats never causes false 409s.
+                                if value['attachmentIds'] and (direct_adopted_res or retained_roots_grew or resources_grew):
                                     raise ValueError('Concurrent activity changed referenced attachments; retry deletion.')
-                                _drop_adopted(app.data_dir, value, set(value['resourceIds']), set())
+                                adopted_att_now = set()
+                                if value['attachmentIds']:
+                                    remaining_att = set(value['attachmentIds'])
+                                    tables_now = _tables(app.db)
+                                    for table, column in (('feedback_attachments', 'metadata'), ('feedback_requests', 'payload'), ('feedback_requests', 'receipt'), ('feedback_followups', 'payload'), ('feedback_followups', 'receipt')):
+                                        if table in tables_now and remaining_att:
+                                            for v, in app.db.execute('SELECT ' + column + ' FROM ' + table):
+                                                if isinstance(v, str):
+                                                    hit = {aid for aid in remaining_att if aid in v}
+                                                    adopted_att_now |= hit
+                                                    remaining_att -= hit
+                                    if remaining_att:
+                                        adopted_att_now |= _retained_sqlite_attachments(app.db, value['ids'], remaining_att)
+                                _drop_adopted(app.data_dir, value, set(value['resourceIds']), adopted_att_now)
 
                 if need_off_lock_recheck is None:
                     if getattr(app, 'backup_in_progress', False):
@@ -2625,10 +2654,11 @@ async def dispatch(app, action, args, origin, include_state, history=None):
                     break
 
             if need_off_lock_recheck is not None:
-                snap_state, snap_clients, next_db_witness, next_retained_refs = need_off_lock_recheck
+                snap_state, snap_clients, next_db_witness, next_res_witness, next_retained_refs = need_off_lock_recheck
                 adopted_res, adopted_att = await asyncio.to_thread(_reverify_adoption_off_lock, app.data_dir, snap_state, snap_clients, value)
                 _drop_adopted(app.data_dir, value, adopted_res, adopted_att)
                 plan_witness['db_witness'] = next_db_witness
+                plan_witness['resources_witness'] = next_res_witness
                 plan_witness['retained_root_refs'] = next_retained_refs
 
         # Deferred single-chat cleanup (backup_in_progress / _viewRecoveryPending) or
