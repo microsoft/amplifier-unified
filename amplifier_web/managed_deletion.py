@@ -2090,7 +2090,7 @@ def _reconcile_resources_worker(home, live_root_ids, view_recovery_pending=False
                         if _db_witness(db) != witness_before:
                             restarted = True
                             break
-                        cursor, progress = sweep_unindexed_locked(db, cursor, limit=128)
+                        cursor, progress = sweep_unindexed_locked(db, cursor)
                     finally:
                         db.rollback()
                     if progress['complete']:
@@ -2230,9 +2230,12 @@ def _get_purge_lock(app):
 
 
 def has_pending_purges(app):
-    """Return True if any background deletion task or worker thread is still active."""
+    """Return True if any background or synchronous deletion cleanup or worker thread is active."""
     tasks = getattr(app, 'deletion_purge_tasks', None)
     if isinstance(tasks, dict) and any(not t.done() for t in tasks.values()):
+        return True
+    sync_in_flight = getattr(app, '_deletion_sync_in_flight', None)
+    if isinstance(sync_in_flight, set) and bool(sync_in_flight):
         return True
     futures = getattr(app, '_deletion_worker_futures', None)
     if isinstance(futures, set) and any(not f.done() for f in futures):
@@ -2240,43 +2243,62 @@ def has_pending_purges(app):
     return False
 
 
-async def _run_background_purge(app, sid, value, held):
-    """Serialize background purges off the request path; release locks only after thread settlement."""
-    error = None
-    release_deferred = False
+async def _run_serialized_cleanup(app, sid, value, held, *, deferred_out=None):
+    """Run reconcile + backup re-check + purge serially under _get_purge_lock,
+    keeping both _get_purge_lock and ``held`` locks intact until any in-flight worker thread settles."""
+    purge_lock = _get_purge_lock(app)
+    await purge_lock.acquire()
+    lock_deferred = False
     active_worker = {'worker': None}
     try:
-        async with _get_purge_lock(app):
-            await _reconcile_resources(app, _active_worker_out=active_worker)
-            active_worker['worker'] = None
-            async with app.lock:
-                if getattr(app, 'backup_in_progress', False):
-                    raise ValueError('Resource backup is active; file cleanup remains pending.')
-            purge_worker = _track_worker_future(app, _purge, app.data_dir, value)
-            active_worker['worker'] = purge_worker
-            await asyncio.shield(purge_worker)
-            active_worker['worker'] = None
-            _invalidate_history_project(app, value.get('project'))
-            async with app.lock:
-                app.db.execute("UPDATE managed_deletions SET phase='done', value=? WHERE id=?", (_done_value(value), sid))
-                app.db.commit()
-                had_pending = bool(app._state.get('pendingDeletionCleanups'))
-                _sync_pending_cleanup_state(app)
-                if had_pending:
-                    app._publish_changes(globals=('pendingDeletionCleanups',))
-            _record_cleanup_diagnostic(app, 'session:deleteCleanupCompleted', status='completed')
+        await _reconcile_resources(app, _active_worker_out=active_worker)
+        active_worker['worker'] = None
+        async with app.lock:
+            if getattr(app, 'backup_in_progress', False):
+                raise ValueError('Resource backup is active; file cleanup remains pending.')
+        purge_worker = _track_worker_future(app, _purge, app.data_dir, value)
+        active_worker['worker'] = purge_worker
+        await asyncio.shield(purge_worker)
+        active_worker['worker'] = None
+        _invalidate_history_project(app, value.get('project'))
     except asyncio.CancelledError as cancelled:
         worker = active_worker.get('worker')
         if worker is not None and not worker.done():
-            release_deferred = True
-            def _release_after_thread(finished, locks=held, cause=cancelled):
+            lock_deferred = True
+            if deferred_out is not None:
+                deferred_out['locks'] = True
+            def _release_after_thread(finished, locks=held, lock_obj=purge_lock, cause=cancelled):
                 if not finished.cancelled():
                     finished.exception()
                 try:
                     _release_all(locks, cause=cause)
                 except Exception:
-                    LOG.exception('Background deletion lock release failed after cancellation for %s', sid)
+                    LOG.exception('Deletion lock release failed after cancellation for %s', sid)
+                finally:
+                    if lock_obj.locked():
+                        lock_obj.release()
             worker.add_done_callback(_release_after_thread)
+        raise
+    finally:
+        if not lock_deferred and purge_lock.locked():
+            purge_lock.release()
+
+
+async def _run_background_purge(app, sid, value, held):
+    """Serialize background purges off the request path; release locks only after thread settlement."""
+    error = None
+    deferred = {'locks': False}
+    try:
+        await _run_serialized_cleanup(app, sid, value, held, deferred_out=deferred)
+        async with app.lock:
+            app.db.execute("UPDATE managed_deletions SET phase='done', value=? WHERE id=?", (_done_value(value), sid))
+            app.db.commit()
+            had_pending = bool(app._state.get('pendingDeletionCleanups'))
+            _sync_pending_cleanup_state(app)
+            if had_pending:
+                app._publish_changes(globals=('pendingDeletionCleanups',))
+        _record_cleanup_diagnostic(app, 'session:deleteCleanupCompleted', status='completed')
+    except asyncio.CancelledError:
         raise
     except (OSError, ValueError, sqlite3.Error) as exc:
         error = exc
@@ -2302,7 +2324,7 @@ async def _run_background_purge(app, sid, value, held):
                 _record_cleanup_diagnostic(app, 'session:deleteCleanupFailed', status='pending', error_type=type(error).__name__)
             except Exception:
                 LOG.exception('Failed to record background deletion cleanup status for %s', sid)
-        if not release_deferred:
+        if not deferred['locks']:
             try:
                 _release_all(held, cause=error or sys.exception())
             except Exception:
@@ -2310,27 +2332,32 @@ async def _run_background_purge(app, sid, value, held):
 
 
 async def wait_pending_purges(app, *, timeout=None):
-    """Wait for all in-flight background deletion tasks AND underlying worker threads to settle."""
-    async def _drain():
-        while True:
-            pending = []
-            tasks = getattr(app, 'deletion_purge_tasks', None)
-            if isinstance(tasks, dict):
-                pending.extend(t for t in list(tasks.values()) if not t.done())
-            futures = getattr(app, '_deletion_worker_futures', None)
-            if isinstance(futures, set):
-                pending.extend(f for f in list(futures) if not f.done())
-            if not pending:
-                return
-            await asyncio.gather(*pending, return_exceptions=True)
+    """Wait for all in-flight background deletion tasks AND underlying worker threads to settle.
 
-    if timeout is None:
-        await _drain()
-    else:
-        try:
-            await asyncio.wait_for(_drain(), timeout=timeout)
-        except asyncio.TimeoutError:
+    Uses ``asyncio.wait`` (never ``asyncio.wait_for`` over raw tasks) so a timeout
+    never cancels tracked tasks or releases locks while worker threads are still running.
+    """
+    deadline = (time.monotonic() + timeout) if timeout is not None else None
+    while True:
+        pending = []
+        tasks = getattr(app, 'deletion_purge_tasks', None)
+        if isinstance(tasks, dict):
+            pending.extend(t for t in list(tasks.values()) if not t.done())
+        futures = getattr(app, '_deletion_worker_futures', None)
+        if isinstance(futures, set):
+            pending.extend(f for f in list(futures) if not f.done())
+        if not pending:
+            return
+        remaining = None
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                LOG.warning('Timed out waiting %.1fs for background deletion purges to drain', timeout)
+                return
+        _, still_pending = await asyncio.wait(pending, timeout=remaining)
+        if still_pending and deadline is not None and time.monotonic() >= deadline:
             LOG.warning('Timed out waiting %.1fs for background deletion purges to drain', timeout)
+            return
 
 
 def _schedule_background_purge(app, sid, value, held):
@@ -2530,21 +2557,12 @@ async def dispatch(app, action, args, origin, include_state, history=None):
                                 need_off_lock_recheck = (snap_state, snap_clients, now_db_witness, now_retained_refs)
                             else:
                                 # Bounded fallback: defer uncertain resourceIds to orphan GC,
-                                # but never silently abandon un-adopted attachmentIds (no attachment GC exists).
-                                adopted_att_now = set()
+                                # and fail closed if attachmentIds remain uncertain under concurrent
+                                # writes (attachments can be referenced inside retained resource bodies
+                                # and have no separate background GC).
                                 if value['attachmentIds']:
-                                    remaining_att = set(value['attachmentIds'])
-                                    tables_now = _tables(app.db)
-                                    for table, column in (('feedback_attachments', 'metadata'), ('feedback_requests', 'payload'), ('feedback_requests', 'receipt'), ('feedback_followups', 'payload'), ('feedback_followups', 'receipt')):
-                                        if table in tables_now and remaining_att:
-                                            for v, in app.db.execute('SELECT ' + column + ' FROM ' + table):
-                                                if isinstance(v, str):
-                                                    hit = {aid for aid in remaining_att if aid in v}
-                                                    adopted_att_now |= hit
-                                                    remaining_att -= hit
-                                    if remaining_att:
-                                        adopted_att_now |= _retained_sqlite_attachments(app.db, value['ids'], remaining_att)
-                                _drop_adopted(app.data_dir, value, set(value['resourceIds']), adopted_att_now)
+                                    raise ValueError('Concurrent activity changed referenced attachments; retry deletion.')
+                                _drop_adopted(app.data_dir, value, set(value['resourceIds']), set())
 
                 if need_off_lock_recheck is None:
                     if getattr(app, 'backup_in_progress', False):
@@ -2597,14 +2615,18 @@ async def dispatch(app, action, args, origin, include_state, history=None):
                 plan_witness['retained_root_refs'] = next_retained_refs
 
         # Deferred single-chat cleanup (backup_in_progress / _viewRecoveryPending) or
-        # synchronous history cleanup (storage.historyDelete): run off app.lock.
+        # synchronous history cleanup (storage.historyDelete): run serially off app.lock
+        # with the same cancellation-safe worker tracking and backup protection.
         error = str(deferred_error) if deferred_error is not None else None
         error_exc = deferred_error
+        sync_deferred = {'locks': False}
         try:
             if not error:
-                await _reconcile_resources(app)
-                await asyncio.to_thread(_purge, app.data_dir, value)
-                _invalidate_history_project(app, value.get('project'))
+                await _run_serialized_cleanup(app, sid, value, held, deferred_out=sync_deferred)
+        except asyncio.CancelledError:
+            if sync_deferred['locks']:
+                held = []
+            raise
         except (OSError, ValueError, sqlite3.Error) as exc:
             error = str(exc)
             error_exc = exc
