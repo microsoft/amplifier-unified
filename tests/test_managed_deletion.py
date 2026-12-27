@@ -2168,6 +2168,70 @@ async def test_delete_with_unshared_attachment_succeeds_and_completes_purge_unde
     assert part3_calls['count'] == 2
     assert att3_file.is_file(), 'unreadable new resource body in final gap must fail closed and preserve attachment'
 
+    # Part 4: Transitive durable adoption (output_records -> outer_ref -> inner_ref -> att4)
+    # in the final gap must traverse the full closure and preserve att4.
+    victim4 = await create(app, 'Chat with nested durable adoption')
+    att4 = save_att(app.data_dir, 'nested-durable.txt', base64.b64encode(b'nested durable upload').decode())
+    inner_ref = put_res(app.db, {'attachments': [att4]})
+    outer_ref = put_res(app.db, {'nestedContainer': inner_ref})
+    victim4['messages'].append({'id': 'm-att-4', 'role': 'user', 'text': 'nested', 'body': outer_ref, 'attachments': [att4]})
+    app._save_full(reason='seed victim4 nested container')
+    att4_file = app.data_dir / 'attachments' / att4['id'] / 'content'
+    part4_calls = {'count': 0}
+
+    async def to_thread_with_nested_durable_adoption(fn, *args, **kwargs):
+        res = await orig_to_thread(fn, *args, **kwargs)
+        if fn is orig_reverify or fn is managed_deletion._reverify_adoption_off_lock:
+            part4_calls['count'] += 1
+            async with app.lock:
+                if part4_calls['count'] == 1:
+                    other['title'] = 'part4 tick-1'
+                    app._publish_changes(sessions=(other['id'],))
+                else:
+                    app.db.execute(
+                        "INSERT OR REPLACE INTO output_records (id, value) VALUES (?, ?)",
+                        ('out-nested-chain', json.dumps({'id': 'out-nested-chain', 'sessionId': other['id'], 'body': outer_ref})),
+                    )
+                    app.db.commit()
+        return res
+
+    monkeypatch.setattr(managed_deletion.asyncio, 'to_thread', to_thread_with_nested_durable_adoption)
+    res4 = await command(app, 'web', 'session.delete', {'id': victim4['id']})
+    assert res4['accepted'] is True
+    assert part4_calls['count'] == 2
+    await managed_deletion.wait_pending_purges(app)
+    assert att4_file.is_file(), 'transitive outer->inner->attachment adoption in final gap must preserve attachment'
+
+    # Part 5: New resource body referencing victim's existing attachment-bearing container in final gap
+    # must traverse from the new resource into the victim container and preserve att5.
+    victim5 = await create(app, 'Chat with new-res-to-container adoption')
+    att5 = save_att(app.data_dir, 'new-res-container.txt', base64.b64encode(b'new res container upload').decode())
+    c5_ref = put_res(app.db, {'attachments': [att5]})
+    victim5['messages'].append({'id': 'm-att-5', 'role': 'user', 'text': 'c5', 'body': c5_ref, 'attachments': [att5]})
+    app._save_full(reason='seed victim5 container')
+    att5_file = app.data_dir / 'attachments' / att5['id'] / 'content'
+    part5_calls = {'count': 0}
+
+    async def to_thread_with_new_res_to_container(fn, *args, **kwargs):
+        res = await orig_to_thread(fn, *args, **kwargs)
+        if fn is orig_reverify or fn is managed_deletion._reverify_adoption_off_lock:
+            part5_calls['count'] += 1
+            async with app.lock:
+                if part5_calls['count'] == 1:
+                    other['title'] = 'part5 tick-1'
+                    app._publish_changes(sessions=(other['id'],))
+                else:
+                    wrapper_ref = put_res(app.db, {'adoptedFromOther': c5_ref})
+                    other['messages'].append({'id': 'm-adopted-c5', 'role': 'assistant', 'body': wrapper_ref, 'text': 'wrapped'})
+                    app._publish_changes(sessions=(other['id'],))
+        return res
+
+    monkeypatch.setattr(managed_deletion.asyncio, 'to_thread', to_thread_with_new_res_to_container)
+    res5 = await command(app, 'web', 'session.delete', {'id': victim5['id']})
+    assert res5['accepted'] is True
+    assert part5_calls['count'] == 2
+    await managed_deletion.wait_pending_purges(app)
+    assert att5_file.is_file(), 'new resource -> victim container -> attachment in final gap must preserve attachment'
 
 
 

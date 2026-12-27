@@ -1870,36 +1870,41 @@ def _state_resources_watermark(db):
     return (int(row[0]), row[1]) if row is not None else (0, None)
 
 
-def _scan_resource_body_for_ids(home, db, rid, candidates):
-    """Read a resource body and return any matching candidate IDs; raises on unreadable body."""
-    if not candidates:
-        return set()
+def _read_resource_text_and_refs(home, db, rid):
+    """Read a resource body as text AND extract its direct $resource references; raises if unreadable."""
+    from .resource_files import references as collect_refs
     artifacts_dir = Path(home) / 'artifacts'
     af = artifacts_dir / (rid + '.json')
     if af.is_file() and not af.is_symlink():
-        raw = af.read_bytes()
-        return {cid for cid in candidates if cid.encode('ascii') in raw}
+        raw = af.read_text(encoding='utf-8')
+        parsed = json.loads(raw)
+        return raw, set(collect_refs(parsed))
     from .state_storage import resource as read_resource
-    content = _json(read_resource(db, rid))
-    return {cid for cid in candidates if cid in content}
+    parsed = read_resource(db, rid)
+    return _json(parsed), set(collect_refs(parsed))
 
 
 def _reconcile_final_attempt_adoption(home, db, value, prev_watermark, new_ram_roots):
     """Targeted final-attempt adoption check under app.lock without false 409s on unrelated writes.
 
     Inspects only newly inserted state_resources rows (rowid > prev_max_rowid), newly added
-    RAM roots, and SQL instr() hits across durable root tables. Preserves any adopted
-    resource/attachment and fails closed (raises ValueError) only if the watermark row
-    vanished or a newly inserted/referenced resource body cannot be read.
+    RAM roots, and SQL instr() hits across durable root tables, then traverses the full
+    transitive $resource reference closure with a visited set. Fails closed (raises ValueError)
+    only if the watermark row vanished or a reachable resource body cannot be read.
     """
+    if not value['attachmentIds']:
+        return set(), set()
+
     tables = _tables(db)
     adopted_res = set()
     adopted_att = set()
     remaining_att = set(value['attachmentIds'])
     candidate_res = set(value['resourceIds'])
     excluded_rows = {(t, ident) for t, ident in value.get('rows', ())}
+    pending = list(set(new_ram_roots))
+    scanned = set()
 
-    # 1. Inspect only newly inserted state_resources rows since last watermark.
+    # 1. Inspect newly inserted state_resources rows since last watermark and queue their refs.
     prev_max_rowid, prev_max_id = prev_watermark
     if 'state_resources' in tables:
         if prev_max_rowid > 0:
@@ -1907,45 +1912,44 @@ def _reconcile_final_attempt_adoption(home, db, value, prev_watermark, new_ram_r
             if check_row is None or check_row[0] != prev_max_id:
                 raise ValueError('Concurrent activity changed referenced attachments; retry deletion.')
         new_res_ids = [r[0] for r in db.execute('SELECT id FROM state_resources WHERE rowid > ?', (prev_max_rowid,))]
-        for rid in new_res_ids:
-            if not remaining_att and not (candidate_res - adopted_res):
-                break
-            try:
-                hits = _scan_resource_body_for_ids(home, db, rid, remaining_att | (candidate_res - adopted_res))
-            except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
-                raise ValueError('Concurrent activity changed referenced attachments; retry deletion.') from None
-            att_hits = hits & remaining_att
-            adopted_att |= att_hits
-            remaining_att -= att_hits
-            adopted_res |= (hits & candidate_res)
+        pending.extend(new_res_ids)
 
     # 2. Search durable root tables with SQL instr() for deletion-owned resources and attachments.
-    durable_adopted_res = set()
     for table in ('smart_tool_operations', 'conversation_shares', 'output_records'):
-        if table not in tables:
+        if table not in tables or not remaining_att:
             continue
         for aid in list(remaining_att):
             rows = db.execute(f'SELECT id FROM {table} WHERE instr(value, ?) > 0', (aid,)).fetchall()
             if any((table, r[0]) not in excluded_rows for r in rows):
                 adopted_att.add(aid)
                 remaining_att.discard(aid)
-        for rid in list(candidate_res - adopted_res):
+        if not remaining_att:
+            break
+        for rid in list(candidate_res):
             rows = db.execute(f'SELECT id FROM {table} WHERE instr(value, ?) > 0', (rid,)).fetchall()
             if any((table, r[0]) not in excluded_rows for r in rows):
                 adopted_res.add(rid)
-                durable_adopted_res.add(rid)
+                pending.append(rid)
 
-    # 3. Scan bodies of any newly adopted RAM roots or durable-adopted resources for remaining attachments.
-    roots_to_scan = (set(new_ram_roots) | durable_adopted_res) if remaining_att else set()
-    for rid in roots_to_scan:
-        if not remaining_att:
-            break
+    # 3. Traverse the full transitive $resource closure from all newly added / adopted roots.
+    while pending and remaining_att:
+        rid = pending.pop()
+        if rid in scanned:
+            continue
+        scanned.add(rid)
         try:
-            hits = _scan_resource_body_for_ids(home, db, rid, remaining_att)
-        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+            body_text, child_refs = _read_resource_text_and_refs(home, db, rid)
+        except (OSError, ValueError, TypeError, KeyError, RecursionError, sqlite3.Error):
             raise ValueError('Concurrent activity changed referenced attachments; retry deletion.') from None
-        adopted_att |= hits
-        remaining_att -= hits
+        att_hits = {aid for aid in remaining_att if aid in body_text}
+        if att_hits:
+            adopted_att |= att_hits
+            remaining_att -= att_hits
+        for child in child_refs:
+            if child in candidate_res:
+                adopted_res.add(child)
+            if child not in scanned:
+                pending.append(child)
 
     # 4. Check feedback and execution/worker SQLite tables for remaining attachments.
     if remaining_att:
