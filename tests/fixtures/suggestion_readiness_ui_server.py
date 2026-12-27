@@ -107,8 +107,7 @@ async def main():
             record = records[0]
             sid = record['sessionId']
             assert PHASE == 'bootstrap', 'Reopen must restore without inference'
-            if sid == seed['sessions']['ready']:
-                assert not any(row['event'] == 'probe' and row['sessionId'] == sid for row in events())
+            assert not any(row['event'] == 'probe' and row['sessionId'] == sid for row in events())
             assert not service.db.in_transaction
             journal('probe', sessionId=sid, requestId=record['requestId'])
             if sid == seed['sessions']['unknown']:

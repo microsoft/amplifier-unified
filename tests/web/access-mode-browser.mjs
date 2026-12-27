@@ -127,7 +127,7 @@ try{
  await expect(historical).toContainText('Dismissed old request');
  await expect(historical).toContainText('Retain this note only.');
  assert.deepEqual(errors,[]);
- result={passed:true,pendingApproval:true,globalDefault:true,denyNote:true,expiredCard:true,expiredNote:true,explicitDismissal:true,revocation:true,reload:true,privateDraft:true,pendingPolicySteering:true,mobile:true,scriptedRuntime:true,realProvider:false};
+ result={passed:true,pendingApproval:true,globalDefault:true,denyNote:true,expiredCard:true,expiredNote:true,explicitDismissal:true,revocation:true,reload:true,privateDraft:true,pendingPolicyRequestBoundaryDelivery:true,mobile:true,scriptedRuntime:true,realProvider:false};
 }catch(error){failure=error;throw error}
 finally{await fixture.finish({close:[['Browser',()=>browser?.close()]],originalError:failure})}
 await writeFile(join(output,'report.json'),JSON.stringify(result,null,2));
