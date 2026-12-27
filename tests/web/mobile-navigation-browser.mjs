@@ -94,16 +94,19 @@ const workReady=()=>page.waitForFunction(()=>{
    const target=await addTrigger.boundingBox();
    assert.ok(target.width>=44&&target.height>=44&&target.x>=0&&target.x+target.width<=width,
     `Composer Add menu trigger must be contained and at least 44x44: ${JSON.stringify(target)}`);
-   // Open the Add menu and verify the computer-access entry itself remains visible,
-   // contained within the viewport, and at least 44px tall on mobile, then close it.
+   // Open the Add menu dialog and verify the computer-access control inside it remains
+   // visible, contained within the viewport (horizontally and vertically), and >=44px tall.
    await addTrigger.click();
-   const computerMenuItem=page.getByRole('menuitem',{name:/Control computer|Computer/i}).or(page.getByRole('button',{name:/Control computer|Computer/i})).first();
+   const addDialog=page.getByRole('dialog',{name:'Add to your message',exact:true});
+   await expect(addDialog).toBeVisible();
+   const computerMenuItem=addDialog.getByRole('button',{name:/computer/i}).first();
    await expect(computerMenuItem).toBeVisible();
    const computerBox=await computerMenuItem.boundingBox();
-   assert.ok(computerBox&&computerBox.height>=44&&computerBox.x>=0&&computerBox.x+computerBox.width<=width,
-    `Computer entry in Add menu must be contained and >=44px tall: ${JSON.stringify(computerBox)}`);
-   await page.keyboard.press('Escape');
-   await expect(computerMenuItem).toHaveCount(0);
+   const viewportHeight=await page.evaluate(()=>window.innerHeight);
+   assert.ok(computerBox&&computerBox.height>=44&&computerBox.x>=0&&computerBox.x+computerBox.width<=width&&computerBox.y>=0&&computerBox.y+computerBox.height<=viewportHeight,
+    `Computer entry in Add dialog must be contained in viewport and >=44px tall: ${JSON.stringify({computerBox,width,viewportHeight})}`);
+   await addDialog.getByRole('button',{name:'Close attachment menu',exact:true}).click();
+   await expect(addDialog).toHaveCount(0);
    for(const row of metrics.actions)assert.ok(contained(row)&&row.width>=44&&row.height>=44&&row.x>=0&&row.x+row.width<=width,
     `Visible header target ${row.label} must be contained and at least 44x44: ${JSON.stringify(row)}`);
   }

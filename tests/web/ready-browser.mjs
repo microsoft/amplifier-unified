@@ -256,18 +256,9 @@ try{
   ...(ring.style==='solid'&&ring.width>=2?[]:['not a solid ring of at least 2px']),
   ...(ring.inward<=ring.width?[]:[`${ring.inward}px inside, farther than its ${ring.width}px width`]),
   ...ring.cut.map(by=>'cut by '+by),...ring.covered.map(by=>'covered by '+by)];
- const focus=async(locator,label)=>{
-  const isLastTabbable=await locator.evaluate(el=>{
-   const selector='a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
-   const visible=[...document.querySelectorAll(selector)].filter(node=>{
-    if(node.closest('[hidden],[inert],[aria-hidden="true"]'))return false;
-    const style=getComputedStyle(node);
-    return style.display!=='none'&&style.visibility!=='hidden'&&node.getClientRects().length>0;
-   });
-   return visible.length>0&&visible[visible.length-1]===el;
-  });
+ const focus=async(locator,label,{boundary}={})=>{
   await locator.focus();
-  if(isLastTabbable){
+  if(boundary==='end'){
    await page.keyboard.press('Shift+Tab');await page.keyboard.press('Tab');
   }else{
    await page.keyboard.press('Tab');await page.keyboard.press('Shift+Tab');
@@ -643,7 +634,7 @@ try{
   assert.equal(primary.stroke,primary.color,'Actual Send icon stroke uses its measured ink');
   const primaryFill=await paint(send);
   await contrast(input,'Composer container');await textLeaves(input,'Composer text');
-  await composerFocus(`${scheme}-${width}`);await focus(send,'Send');
+  await composerFocus(`${scheme}-${width}`);await focus(send,'Send',{boundary:'end'});
   const add=page.getByRole('button',{name:'Add attachments',exact:true});
   const model=page.getByRole('button',{name:'Model and reasoning settings',exact:true});
   for(const control of [add,send,model]){await expect(control).toBeVisible();await expect(control).toBeInViewport();await expect(control).toBeEnabled()}
@@ -667,14 +658,14 @@ try{
  check('system-scheme',{follows:['light','dark']});
  await page.setViewportSize({width:1600,height:1000});await presentation({scheme:'dark',decorations:true});
  phase('reduced-motion');await page.emulateMedia({reducedMotion:'reduce'});await staticArt('Reduced motion');
- await composerFocus('Reduced motion');await focus(send,'Reduced-motion Send');await sidebar({rename:false});await end('Reduced-motion end');
+ await composerFocus('Reduced motion');await focus(send,'Reduced-motion Send',{boundary:'end'});await sidebar({rename:false});await end('Reduced-motion end');
  phase('decorations-off');await presentation({decorations:false});await expect(app).toHaveAttribute('data-decorations','off');
- await staticArt('Decorations off chat',true);await composerFocus('Decorations off');await focus(send,'Decorations-off Send');
+ await staticArt('Decorations off chat',true);await composerFocus('Decorations off');await focus(send,'Decorations-off Send',{boundary:'end'});
  await selection(reading(),'Decorations-off selection');
  await sidebar({rename:false});await end('Decorations-off end');
  await enter('home');await staticArt('Decorations off Home',true);await enter('chat');
  phase('forced-colors');await presentation({decorations:true});await page.emulateMedia({forcedColors:'active'});
- await staticArt('Forced colors chat',true);await composerFocus('Forced colors');await focus(send,'Forced-colors Send');
+ await staticArt('Forced colors chat',true);await composerFocus('Forced colors');await focus(send,'Forced-colors Send',{boundary:'end'});
  await selection(reading(),'Forced-colors selection');await sidebar({rename:false,forced:true});
  await end('Forced-colors end',{forced:true});await enter('workspace');await staticArt('Forced colors workspace',true);
  await page.emulateMedia({forcedColors:'none',reducedMotion:'no-preference'});
