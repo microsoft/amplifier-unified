@@ -188,7 +188,7 @@ async def test_refused_and_successful_preview_do_not_sweep_files(app_factory):
 
 
 async def test_confirmed_reconciliation_marks_once_across_directory_batches(app_factory,monkeypatch):
-    from amplifier_web.managed_deletion import _reconcile_resources
+    from amplifier_web.managed_deletion import _reconcile_resources_locked
     app=app_factory()
     for i in range(260):
         files.put(app.db, {'orphan':i});app.db.rollback()
@@ -198,7 +198,7 @@ async def test_confirmed_reconciliation_marks_once_across_directory_batches(app_
         calls.append(1);return original(*args)
     monkeypatch.setattr(files,'marked_references',observe)
     async with app.lock:
-        await _reconcile_resources(app)
+        await _reconcile_resources_locked(app)
     assert len(calls)==1
 
 

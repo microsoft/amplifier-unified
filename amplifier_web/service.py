@@ -7740,8 +7740,8 @@ class AppService:
             if self.runtime:
                 await self.runtime.close()
         await self.warmup.close()
-        if self.deletion_purge_tasks:
-            await asyncio.gather(*list(self.deletion_purge_tasks.values()), return_exceptions=True)
+        from .managed_deletion import wait_pending_purges
+        await wait_pending_purges(self, timeout=30.0)
         await self.history.close()
         await self.event_log_view.close()
         if self.update_manager:

@@ -1943,3 +1943,104 @@ async def test_concurrent_resource_and_container_adoption_during_reviewed_plan_p
         await restored.close()
 
 
+async def test_restart_recovery_preserves_resource_readopted_after_confirmation(app, tmp_path, monkeypatch):
+    """P0 regression: if a surviving chat re-adopts a hash after confirmation and before
+    restart recovery runs, recover() must NOT delete its state_resources row or file."""
+    from amplifier_web import managed_deletion
+    from amplifier_web.resource_files import marked_references, put as put_res
+    from amplifier_web.state_storage import resource as read_resource
+
+    s1 = await create(app, 'Deleted chat')
+    s2 = await create(app, 'Surviving chat')
+    payload = {'kind': 're-adopted-after-confirm', 'body': 'survives-restart-' + ('x' * 512)}
+    ref = put_res(app.db, payload)
+    rid = ref['$resource']
+    app._state['canvasArtifacts'].append({'id': 'art-s1', 'sessionId': s1['id'], 'body': ref})
+    app._save_full(reason='seed s1 artifact before delete')
+
+    # Fail background purge so the confirmed tombstone stays pending until restart.
+    monkeypatch.setattr(managed_deletion, '_purge', lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError('simulated crash before purge')))
+    res = await command(app, 'web', 'session.delete', {'id': s1['id']})
+    assert res['result']['deleted'] is True
+    await managed_deletion.wait_pending_purges(app)
+    assert app.db.execute("SELECT phase FROM managed_deletions WHERE id=?", (s1['id'],)).fetchone()[0] == 'confirmed'
+
+    # Surviving chat s2 re-adopts the exact same content-addressed hash before restart.
+    same_ref = put_res(app.db, payload)
+    assert same_ref['$resource'] == rid
+    app._state['canvasArtifacts'].append({'id': 'art-s2', 'sessionId': s2['id'], 'body': same_ref})
+    app._save_full(reason='s2 re-adopted hash after s1 confirmation')
+    assert app.db.execute('SELECT 1 FROM state_resources WHERE id=?', (rid,)).fetchone() is not None
+
+    await app.close()
+    # Restore without monkeypatch: recover() must preserve s2's re-adopted resource & file.
+    monkeypatch.undo()
+    restored = AppService(app.data_dir, Runtime(), workspace=tmp_path)
+    try:
+        assert restored.db.execute("SELECT phase FROM managed_deletions WHERE id=?", (s1['id'],)).fetchone()[0] == 'done'
+        assert restored.db.execute('SELECT 1 FROM state_resources WHERE id=?', (rid,)).fetchone() is not None
+        assert read_resource(restored.db, rid) == payload
+        assert (restored.data_dir / 'artifacts' / f'{rid}.json').is_file()
+        assert marked_references(restored.db, restored._state) is not None
+    finally:
+        await restored.close()
+
+
+async def test_cancellation_during_reconcile_and_purge_drains_worker_threads_on_close(app, monkeypatch):
+    """Cancellation during either reconcile or purge must keep locks held and drain worker threads on close()."""
+    from amplifier_web import managed_deletion
+    import threading
+
+    s1 = await create(app, 'Cancel reconcile')
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    orig_worker = managed_deletion._reconcile_resources_worker
+
+    def slow_reconcile(*args, **kwargs):
+        entered.set()
+        release.wait(timeout=5.0)
+        try:
+            return orig_worker(*args, **kwargs)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(managed_deletion, '_reconcile_resources_worker', slow_reconcile)
+    res = await command(app, 'web', 'session.delete', {'id': s1['id']})
+    assert res['result']['deleted'] is True
+    assert await asyncio.to_thread(entered.wait, 5.0)
+
+    # Cancel the outer purge task while the reconcile thread is blocked.
+    task = app.deletion_purge_tasks[s1['id']]
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    assert not finished.is_set()
+    assert managed_deletion.has_pending_purges(app) is True
+
+    # wait_pending_purges / close must wait until the underlying worker thread finishes!
+    wait_task = asyncio.create_task(managed_deletion.wait_pending_purges(app))
+    await asyncio.sleep(0.05)
+    assert not wait_task.done()
+    release.set()
+    await wait_task
+    assert finished.is_set()
+    assert managed_deletion.has_pending_purges(app) is False
+
+
+async def test_reconcile_resources_waits_for_concurrent_app_lock_holder(app):
+    """_reconcile_resources must never infer lock ownership from app.lock.locked()."""
+    from amplifier_web import managed_deletion
+
+    entered_after_unlock = False
+
+    async with app.lock:
+        task = asyncio.create_task(managed_deletion._reconcile_resources(app))
+        await asyncio.sleep(0.05)
+        assert not task.done(), '_reconcile_resources must wait for app.lock instead of running concurrently'
+        entered_after_unlock = True
+
+    await task
+    assert entered_after_unlock is True
+
+
+

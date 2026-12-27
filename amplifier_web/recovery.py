@@ -317,8 +317,13 @@ async def backup(service, *, publishing_locked=False, operation_id=None):
             return await backup(service, publishing_locked=True, operation_id=operation_id)
     started=False
     try:
+        from . import managed_deletion
+        if managed_deletion.has_pending_purges(service):
+            await managed_deletion.wait_pending_purges(service, timeout=15.0)
         async with service.lock:
             if getattr(service,'backup_in_progress',False):raise ValueError('A backup is already running.')
+            if managed_deletion.has_pending_purges(service):
+                raise ValueError('Chat deletion cleanup is still running; retry backup once it finishes.')
             service.backup_in_progress=True
             started=True
             publish_backup(service, {'phase':'backing-up','detail':'Creating a private backup in the background.'})
