@@ -1003,7 +1003,7 @@ def plan(app, sid, history=None, *, include_file_stats=False, include_file_stamp
     }
 
 
-def _cleanup_db(db, plan):
+def _cleanup_db(db, plan, *, skip_resources=False):
     ids, tables = set(plan['ids']), _tables(db)
     id_list = sorted(ids)
     marks = ','.join('?' * len(id_list))
@@ -1012,8 +1012,9 @@ def _cleanup_db(db, plan):
             if table == 'output_records' and 'output_comments' in tables:
                 db.execute('DELETE FROM output_comments WHERE output_id=?', (identity,))
             db.execute('DELETE FROM ' + table + ' WHERE id=?', (identity,))
-    for identity in plan['resourceIds']:
-        db.execute('DELETE FROM state_resources WHERE id=?', (identity,))
+    if not skip_resources and not plan.get('dbCleaned'):
+        for identity in plan['resourceIds']:
+            db.execute('DELETE FROM state_resources WHERE id=?', (identity,))
     for identity, value in db.execute('SELECT id,value FROM client_views').fetchall() if 'client_views' in tables else []:
         db.execute('UPDATE client_views SET value=? WHERE id=?', (_json(_scrub_local(json.loads(value), ids, set(plan['artifactIds']))), identity))
     # Preserve the old embedded board's deletion scope: a mention in its header
@@ -1530,19 +1531,19 @@ def _done_value(plan):
 
 
 def _stage(plan, *, db=None):
-    # Called under the app action lock. Content-addressed resource creation can
-    # now safely create a new original path while old bytes purge off-loop.
+    # Called under SQLite writer exclusion (BEGIN IMMEDIATE). Content-addressed
+    # resource creation can safely create a new original path while old bytes purge.
     for item in plan['paths']:
         path = _safe(item['path'])
         target = _safe(path.with_name('.unified-delete-' + plan['token'] + '-' + path.name))
         resource = path.parent.name == 'artifacts' and re.fullmatch('[a-f0-9]{64}\\.json', path.name)
-        if resource and not target.exists():
+        if resource and not os.path.lexists(target):
             if db is None or not db.in_transaction:
                 raise ValueError('Resource staging requires writer exclusion.')
             if db.execute('SELECT 1 FROM state_resources WHERE id=?', (path.stem,)).fetchone():
                 continue  # another owner re-adopted the exact hash before staging
-        current = target if target.exists() else path
-        if not current.exists():
+        current = target if os.path.lexists(target) else path
+        if not os.path.lexists(current):
             continue
         info = current.lstat()
         if (info.st_dev, info.st_ino) != (item['device'], item['inode']):
@@ -1555,13 +1556,16 @@ def _purge(home, plan):
     home = Path(home)
     if _verify_workspace_resources_ledger(home, plan.get('ids', ())):
         raise ValueError('Stop or remove this chat\u2019s active test environment before deleting it.')
-    with sqlite3.connect(home / 'app.sqlite3') as db:
+    with sqlite3.connect(home / 'app.sqlite3', timeout=10) as db:
         db.execute('BEGIN IMMEDIATE')
-        _stage(plan, db=db)  # recovery rechecks hashes before staging original paths
+        try:
+            _stage(plan, db=db)  # always validates paths via _safe() and rechecks hashes before staging
+        finally:
+            db.rollback()
     for item in plan['paths']:
-        path = Path(item['path'])
+        path = _safe(item['path'])
         target = _safe(path.with_name('.unified-delete-' + plan['token'] + '-' + path.name))
-        if not target.exists():
+        if not os.path.lexists(target):
             continue
         info = target.lstat()
         if (info.st_dev, info.st_ino) != (item['device'], item['inode']):
@@ -1579,6 +1583,64 @@ def _purge(home, plan):
     _cleanup_aux(home, plan)
 
 
+def _make_cleanup_status(exc, previous=None):
+    prev_attempts = 0
+    if isinstance(previous, dict) and isinstance(previous.get('attempts'), int):
+        prev_attempts = previous['attempts']
+    return {
+        'state': 'pending_retry',
+        'error': str(exc),
+        'errorType': type(exc).__name__,
+        'failedAt': time.time(),
+        'attempts': prev_attempts + 1,
+    }
+
+
+def pending_cleanup_summary(db, *, in_flight_ids=()):
+    """Return structured status for confirmed deletions whose cleanup failed or is deferred.
+
+    Healthy in-flight background purges are excluded so ordinary deletes produce no noise.
+    """
+    in_flight = set(in_flight_ids or ())
+    rows = db.execute("SELECT id, value FROM managed_deletions WHERE phase='confirmed' ORDER BY rowid").fetchall()
+    summary = []
+    for row_id, encoded in rows:
+        if row_id in in_flight:
+            continue
+        try:
+            data = json.loads(encoded)
+        except ValueError:
+            continue
+        cleanup = data.get('cleanupStatus') if isinstance(data.get('cleanupStatus'), dict) else {}
+        summary.append({
+            'id': row_id,
+            'title': data.get('title') or row_id,
+            'state': cleanup.get('state') or 'pending_retry',
+            'error': cleanup.get('error') or 'Cleanup was interrupted before completion.',
+            'errorType': cleanup.get('errorType') or 'PendingCleanup',
+            'failedAt': cleanup.get('failedAt'),
+            'attempts': cleanup.get('attempts') or 0,
+        })
+    return summary
+
+
+def _sync_pending_cleanup_state(app):
+    """Reflect only currently pending/failed cleanups in app state (CX6: omit when clear)."""
+    purge_tasks = getattr(app, 'deletion_purge_tasks', None)
+    in_flight = {sid for sid, task in purge_tasks.items() if not task.done()} if isinstance(purge_tasks, dict) else set()
+    sync_in_flight = getattr(app, '_deletion_sync_in_flight', None)
+    if isinstance(sync_in_flight, dict):
+        in_flight |= {sid for sid, fut in sync_in_flight.items() if not fut.done()}
+    elif isinstance(sync_in_flight, set):
+        in_flight |= sync_in_flight
+    items = pending_cleanup_summary(app.db, in_flight_ids=in_flight)
+    if items:
+        app._state['pendingDeletionCleanups'] = items
+    else:
+        app._state.pop('pendingDeletionCleanups', None)
+    return items
+
+
 def recover(home, db, state):
     """Resume only already-confirmed plans, before any saved view can reappear."""
     initialize(db)
@@ -1592,7 +1654,20 @@ def recover(home, db, state):
     for plan_value, in db.execute("SELECT value FROM managed_deletions WHERE phase='confirmed'").fetchall():
         value = json.loads(plan_value)
         scrub_state(state, value)
-        _cleanup_db(db, value)
+        already_cleaned = bool(value.get('dbCleaned'))
+        if not already_cleaned and value.get('resourceIds'):
+            # If a surviving chat re-adopted any content-addressed hash before this
+            # crash, preserve its state_resources row and file instead of deleting it.
+            from .resource_files import references as collect_refs
+            live_refs = set(collect_refs(state))
+            if live_refs:
+                re_adopted = set(value['resourceIds']) & live_refs
+                if re_adopted:
+                    _drop_adopted(Path(home), value, re_adopted, set())
+        _cleanup_db(db, value, skip_resources=already_cleaned)
+        if not already_cleaned:
+            value['dbCleaned'] = True
+            db.execute("UPDATE managed_deletions SET value=? WHERE id=? AND phase='confirmed'", (_json(value), value['id']))
         from .state_records import checkpoint
         checkpoint(db, state)
         db.commit()
@@ -1617,11 +1692,19 @@ def recover(home, db, state):
             _purge(Path(home), value)
         except (OSError, ValueError, sqlite3.Error) as exc:
             recovery_error = exc
+            value['cleanupStatus'] = _make_cleanup_status(exc, value.get('cleanupStatus'))
+            db.execute("UPDATE managed_deletions SET value=? WHERE id=? AND phase='confirmed'", (_json(value), value['id']))
+            db.commit()
             continue  # durable tombstone still prevents resume/reimport/replay
         finally:
             _release_all(held, cause=recovery_error or sys.exception())
         db.execute("UPDATE managed_deletions SET phase='done', value=? WHERE id=?", (_done_value(value), value['id']))
         db.commit()
+    remaining = pending_cleanup_summary(db)
+    if remaining:
+        state['pendingDeletionCleanups'] = remaining
+    else:
+        state.pop('pendingDeletionCleanups', None)
 
 
 def _git_repo_risk(repo_path, *, deadline=None):
@@ -1771,6 +1854,310 @@ def _inspect_deletion_risks(home, workspace, ids, preserve_workspace):
     }
 
 
+def _db_witness(db):
+    return (
+        db.execute('PRAGMA data_version').fetchone()[0],
+        db.execute('PRAGMA main.schema_version').fetchone()[0],
+        db.total_changes,
+    )
+
+
+def _state_resources_watermark(db):
+    """O(1) watermark of the latest state_resources row (rowid, id) for incremental attempt-2 checks."""
+    if 'state_resources' not in _tables(db):
+        return (0, None)
+    row = db.execute('SELECT rowid, id FROM state_resources ORDER BY rowid DESC LIMIT 1').fetchone()
+    return (int(row[0]), row[1]) if row is not None else (0, None)
+
+
+def _read_resource_text_and_refs(home, db, rid):
+    """Read a resource body as text AND extract its direct $resource references; raises if unreadable."""
+    from .resource_files import references as collect_refs
+    artifacts_dir = Path(home) / 'artifacts'
+    af = artifacts_dir / (rid + '.json')
+    if af.is_file() and not af.is_symlink():
+        raw = af.read_text(encoding='utf-8')
+        parsed = json.loads(raw)
+        return raw, set(collect_refs(parsed))
+    from .state_storage import resource as read_resource
+    parsed = read_resource(db, rid)
+    return _json(parsed), set(collect_refs(parsed))
+
+
+def _reconcile_final_attempt_adoption(home, db, value, prev_watermark, new_ram_roots):
+    """Targeted final-attempt adoption check under app.lock without false 409s on unrelated writes.
+
+    Inspects only newly inserted state_resources rows (rowid > prev_max_rowid), newly added
+    RAM roots, and SQL instr() hits across durable root tables, then traverses the full
+    transitive $resource reference closure with a visited set. Fails closed (raises ValueError)
+    only if the watermark row vanished or a reachable resource body cannot be read.
+    """
+    if not value['attachmentIds']:
+        return set(), set()
+
+    tables = _tables(db)
+    adopted_res = set()
+    adopted_att = set()
+    remaining_att = set(value['attachmentIds'])
+    candidate_res = set(value['resourceIds'])
+    excluded_rows = {(t, ident) for t, ident in value.get('rows', ())}
+    pending = list(set(new_ram_roots))
+    scanned = set()
+
+    # 1. Inspect newly inserted state_resources rows since last watermark and queue their refs.
+    prev_max_rowid, prev_max_id = prev_watermark
+    if 'state_resources' in tables:
+        if prev_max_rowid > 0:
+            check_row = db.execute('SELECT id FROM state_resources WHERE rowid=?', (prev_max_rowid,)).fetchone()
+            if check_row is None or check_row[0] != prev_max_id:
+                raise ValueError('Concurrent activity changed referenced attachments; retry deletion.')
+        new_res_ids = [r[0] for r in db.execute('SELECT id FROM state_resources WHERE rowid > ?', (prev_max_rowid,))]
+        pending.extend(new_res_ids)
+
+    # 2. Search durable root tables with SQL instr() for deletion-owned resources and attachments.
+    for table in ('smart_tool_operations', 'conversation_shares', 'output_records'):
+        if table not in tables or not remaining_att:
+            continue
+        for aid in list(remaining_att):
+            rows = db.execute(f'SELECT id FROM {table} WHERE instr(value, ?) > 0', (aid,)).fetchall()
+            if any((table, r[0]) not in excluded_rows for r in rows):
+                adopted_att.add(aid)
+                remaining_att.discard(aid)
+        if not remaining_att:
+            break
+        for rid in list(candidate_res):
+            rows = db.execute(f'SELECT id FROM {table} WHERE instr(value, ?) > 0', (rid,)).fetchall()
+            if any((table, r[0]) not in excluded_rows for r in rows):
+                adopted_res.add(rid)
+                pending.append(rid)
+
+    # 3. Traverse the full transitive $resource closure from all newly added / adopted roots.
+    while pending and remaining_att:
+        rid = pending.pop()
+        if rid in scanned:
+            continue
+        scanned.add(rid)
+        try:
+            body_text, child_refs = _read_resource_text_and_refs(home, db, rid)
+        except (OSError, ValueError, TypeError, KeyError, RecursionError, sqlite3.Error):
+            raise ValueError('Concurrent activity changed referenced attachments; retry deletion.') from None
+        att_hits = {aid for aid in remaining_att if aid in body_text}
+        if att_hits:
+            adopted_att |= att_hits
+            remaining_att -= att_hits
+        for child in child_refs:
+            if child in candidate_res:
+                adopted_res.add(child)
+            if child not in scanned:
+                pending.append(child)
+
+    # 4. Check feedback and execution/worker SQLite tables for remaining attachments.
+    if remaining_att:
+        for table, column in (
+            ('feedback_attachments', 'metadata'),
+            ('feedback_requests', 'payload'),
+            ('feedback_requests', 'receipt'),
+            ('feedback_followups', 'payload'),
+            ('feedback_followups', 'receipt'),
+        ):
+            if table in tables and remaining_att:
+                for aid in list(remaining_att):
+                    if db.execute(f'SELECT 1 FROM {table} WHERE instr({column}, ?) > 0 LIMIT 1', (aid,)).fetchone():
+                        adopted_att.add(aid)
+                        remaining_att.discard(aid)
+    if remaining_att:
+        adopted_att |= _retained_sqlite_attachments(db, value['ids'], remaining_att)
+
+    return adopted_res, adopted_att
+
+
+def _find_strings_in_obj(obj, remaining):
+    """Find any candidate string IDs present in an in-memory JSON-like structure without serializing."""
+    if not remaining:
+        return set()
+    found = set()
+    stack = [obj]
+    while stack and remaining:
+        current = stack.pop()
+        if isinstance(current, str):
+            for cand in list(remaining):
+                if cand in current:
+                    found.add(cand)
+                    remaining.discard(cand)
+        elif isinstance(current, dict):
+            for k, v in current.items():
+                if isinstance(k, str):
+                    for cand in list(remaining):
+                        if cand in k:
+                            found.add(cand)
+                            remaining.discard(cand)
+                if isinstance(v, (str, dict, list, tuple)):
+                    stack.append(v)
+        elif isinstance(current, (list, tuple)):
+            for item in current:
+                if isinstance(item, (str, dict, list, tuple)):
+                    stack.append(item)
+    return found
+
+
+def _paths_and_locks_for_fence(data_dir, marker, ids):
+    """Lightweight pre-fence scope & lock discovery without state deep-copy or resource/file scans."""
+    stub = SimpleNamespace(data_dir=data_dir)
+    ids_copy = set(ids)
+    _, project, native_ids, shared_ids = _paths(stub, marker, [], ids_copy)
+    preserve_workspace = not marker.get('managed', True)
+    native = amplifier_home() / 'projects' / project / 'sessions'
+    metadata_locks = [
+        str(_safe(native / f'.{identity}.metadata.lock'))
+        for identity in sorted(native_ids)
+        if (native / identity).is_dir()
+    ]
+    return {
+        'ids': sorted(ids_copy),
+        'rootId': marker['id'],
+        'workspace': marker['workspace'],
+        'project': project,
+        **({'preserveWorkspace': True} if preserve_workspace else {}),
+        'nativeIds': sorted(native_ids),
+        'sharedIds': sorted(shared_ids),
+        'metadataLocks': metadata_locks,
+    }
+
+
+def _history_fence_targets_worker(data_dir, session_headers, history):
+    from .history_cleanup import scope
+    stub = SimpleNamespace(data_dir=data_dir, state={'sessions': session_headers})
+    _, marker, _, ids, _, project, native_ids = scope(stub, history)
+    native = amplifier_home() / 'projects' / project / 'sessions'
+    metadata_locks = [
+        str(_safe(native / f'.{identity}.metadata.lock'))
+        for identity in sorted(native_ids)
+        if (native / identity).is_dir()
+    ]
+    return {
+        'ids': sorted(ids),
+        'rootId': marker['id'],
+        'workspace': marker['workspace'],
+        'project': project,
+        'preserveWorkspace': True,
+        'nativeIds': sorted(native_ids),
+        'sharedIds': sorted(native_ids),
+        'metadataLocks': metadata_locks,
+    }
+
+
+async def _fence_targets(app, sid, history=None):
+    """Resolve deletion lock targets and verify initial idle preconditions without running a full plan()."""
+    if history is None:
+        async with app.lock:
+            _, marker, sessions, ids = _scope(app, sid)
+            _idle(app, sessions, ids)
+            marker_copy = dict(marker)
+            ids_copy = set(ids)
+        return await asyncio.to_thread(_paths_and_locks_for_fence, app.data_dir, marker_copy, ids_copy)
+    async with app.lock:
+        # Match _read_plan / history_cleanup.scope by reading the same resident session snapshot.
+        raw_rows = app.state.get('sessions', [])
+        headers = [
+            {
+                'id': item['id'],
+                'nativeIdentity': item.get('nativeIdentity'),
+                'runtimeSessionId': item.get('runtimeSessionId'),
+                'workspace': item.get('workspace'),
+                'parentId': item.get('parentId'),
+            }
+            for item in raw_rows
+        ]
+    return await asyncio.to_thread(_history_fence_targets_worker, app.data_dir, headers, history)
+
+
+def _preview_fence_changed(saved_preview, fence, *, history=None):
+    keys = (
+        ('ids', 'rootId', 'workspace', 'project', 'nativeIds', 'sharedIds', 'metadataLocks')
+        if history is not None
+        else ('ids', 'rootId', 'workspace', 'project', 'preserveWorkspace', 'nativeIds', 'sharedIds', 'metadataLocks')
+    )
+    for key in keys:
+        if fence.get(key) != saved_preview.get(key):
+            return True
+    return False
+
+
+def _reverify_adoption_off_lock(home, state, clients, value):
+    """Off-lock check for resources or attachments adopted by another chat during planning."""
+    db = sqlite3.connect(home / 'app.sqlite3', timeout=10)
+    try:
+        db.execute('BEGIN')
+        ctx = SimpleNamespace(data_dir=home, db=db, state=state, _state=state,
+                              clients=SimpleNamespace(records=clients))
+        tables = _tables(db)
+        retained = _retained_view(state, value)
+        retained_clients = [_scrub_local(c, set(value['ids']), set(value['artifactIds'])) for c in clients.values()]
+        _, cold_retained = _cold_roots(ctx, set(value['ids']))
+        retained_clients.extend(cold_retained)
+        ctx._delete_removed_values = {v for (v,) in db.execute('SELECT value FROM client_views')} if 'client_views' in tables else set()
+        for table, identity in value['rows']:
+            if table in tables:
+                enc = db.execute('SELECT value FROM ' + table + ' WHERE id=?', (identity,)).fetchone()
+                if enc:
+                    ctx._delete_removed_values.add(enc[0])
+        try:
+            _, kept_now = _resources(ctx, [], [retained, retained_clients])
+        finally:
+            del ctx._delete_removed_values
+        adopted_res = (set(value['resourceIds']) & kept_now) if (value['resourceIds'] and kept_now) else set()
+        adopted_att = set()
+        if value['attachmentIds']:
+            remaining_att = set(value['attachmentIds'])
+            adopted_att |= _find_strings_in_obj([retained, retained_clients], remaining_att)
+            if remaining_att:
+                for table, column in (('feedback_attachments', 'metadata'), ('feedback_requests', 'payload'), ('feedback_requests', 'receipt'), ('feedback_followups', 'payload'), ('feedback_followups', 'receipt')):
+                    if table in tables and remaining_att:
+                        for v, in db.execute('SELECT ' + column + ' FROM ' + table):
+                            if isinstance(v, str):
+                                hit = {aid for aid in remaining_att if aid in v}
+                                adopted_att |= hit
+                                remaining_att -= hit
+            if remaining_att and kept_now and 'state_resources' in tables:
+                from .state_storage import resource as read_resource
+                artifacts_dir = home / 'artifacts'
+                cand_bytes = {aid: aid.encode('ascii') for aid in remaining_att}
+                for rid in kept_now:
+                    if not remaining_att:
+                        break
+                    af = artifacts_dir / (rid + '.json')
+                    if af.is_file() and not af.is_symlink():
+                        try:
+                            raw = af.read_bytes()
+                            hit = {aid for aid in remaining_att if cand_bytes[aid] in raw}
+                            adopted_att |= hit
+                            remaining_att -= hit
+                            continue
+                        except OSError:
+                            pass
+                    content = _json(read_resource(db, rid))
+                    hit = {aid for aid in remaining_att if aid in content}
+                    adopted_att |= hit
+                    remaining_att -= hit
+            if remaining_att:
+                hit = _retained_sqlite_attachments(db, value['ids'], remaining_att)
+                adopted_att |= hit
+        return adopted_res, adopted_att
+    finally:
+        db.close()
+
+
+def _drop_adopted(home, value, adopted_res, adopted_att):
+    if adopted_res:
+        value['resourceIds'] = [rid for rid in value['resourceIds'] if rid not in adopted_res]
+        adopted_paths = {str(home / 'artifacts' / (rid + '.json')) for rid in adopted_res}
+        value['paths'] = [item for item in value['paths'] if item['path'] not in adopted_paths]
+    if adopted_att:
+        value['attachmentIds'] = [aid for aid in value['attachmentIds'] if aid not in adopted_att]
+        adopted_att_paths = {str(home / 'attachments' / aid) for aid in adopted_att}
+        value['paths'] = [item for item in value['paths'] if item['path'] not in adopted_att_paths]
+
+
 def _read_plan(home, state, clients, sid, history=None, *, include_file_stats=False, include_file_stamp=False):
     db = sqlite3.connect(home / 'app.sqlite3')
     try:
@@ -1783,12 +2170,74 @@ def _read_plan(home, state, clients, sid, history=None, *, include_file_stats=Fa
         db.close()
 
 
-async def _reconcile_resources(app):
-    """Confirmed path holds app lock; one stable graph and writer transaction."""
+def _reconcile_resources_worker(home, live_root_ids, view_recovery_pending=False):
+    """Run resource reachability verification and bounded unindexed sweeps off-loop.
+
+    Reachability marking runs in a read-only transaction (never holding SQLite's
+    writer lock across disk body reads so concurrent app.db writes never block).
+    Unindexed sweeps acquire short writer-excluded batches validated by _db_witness.
+    """
     from .resource_files import marked_references, sweep_unindexed_locked
-    cursor = None
+    roots = [{'$resource': rid} for rid in live_root_ids]
+    if view_recovery_pending:
+        roots.append({'_viewRecoveryPending': True})
+    db = sqlite3.connect(Path(home) / 'app.sqlite3', timeout=10)
+    try:
+        for _ in range(3):
+            db.execute('BEGIN')
+            try:
+                witness_before = _db_witness(db)
+                marked = marked_references(db, roots)
+            finally:
+                db.rollback()
+            if marked is None:
+                raise ValueError('Artifact reachability is uncertain; file cleanup remains pending.')
+            cursor = None
+            restarted = False
+            try:
+                while True:
+                    db.execute('BEGIN IMMEDIATE')
+                    try:
+                        if _db_witness(db) != witness_before:
+                            restarted = True
+                            break
+                        cursor, progress = sweep_unindexed_locked(db, cursor)
+                    finally:
+                        db.rollback()
+                    if progress['complete']:
+                        return
+            finally:
+                if cursor is not None:
+                    cursor.close()
+            if not restarted:
+                return
+        # Reachability was positively verified (marked is not None), and only unrelated
+        # concurrent SQLite commits interrupted the optional orphan sweep. Proceed safely:
+        # _purge re-verifies every resource under its own BEGIN IMMEDIATE and periodic
+        # storage maintenance sweeps any remaining unindexed orphans.
+        return
+    finally:
+        db.close()
+
+
+def _track_worker_future(app, fn, *args):
+    """Start an off-loop thread task tracked in app._deletion_worker_futures until settled."""
+    futures = getattr(app, '_deletion_worker_futures', None)
+    if futures is None:
+        futures = set()
+        app._deletion_worker_futures = futures
+    worker = asyncio.create_task(asyncio.to_thread(fn, *args))
+    futures.add(worker)
+    worker.add_done_callback(futures.discard)
+    return worker
+
+
+async def _reconcile_resources_locked(app):
+    """Explicit locked variant for callers that already own app.lock."""
+    from .resource_files import marked_references, sweep_unindexed_locked
     if getattr(app, 'backup_in_progress', False):
         raise ValueError('Resource backup is active; file cleanup remains pending.')
+    cursor = None
     app.db.execute('BEGIN IMMEDIATE')
     try:
         roots = [app._state, *app.clients.records.values()]
@@ -1803,6 +2252,20 @@ async def _reconcile_resources(app):
         if cursor is not None:
             cursor.close()
         app.db.rollback()  # files only, no database mutation
+
+
+async def _reconcile_resources(app, *, _active_worker_out=None):
+    """Reconcile unindexed artifact files without holding app.lock across disk I/O."""
+    from .resource_files import references
+    async with app.lock:
+        if getattr(app, 'backup_in_progress', False):
+            raise ValueError('Resource backup is active; file cleanup remains pending.')
+        live_root_ids = sorted(references([app._state, *app.clients.records.values()]))
+        view_recovery_pending = bool(app._state.get('_viewRecoveryPending'))
+    worker = _track_worker_future(app, _reconcile_resources_worker, app.data_dir, live_root_ids, view_recovery_pending)
+    if _active_worker_out is not None:
+        _active_worker_out['worker'] = worker
+    await asyncio.shield(worker)
 
 
 def _snapshot_for_plan(app, *, strip_deleting=False):
@@ -1827,13 +2290,26 @@ def _preview_scope_changed(saved_preview, current, *, history=None):
     return False
 
 
-async def reviewed_plan(app, sid, history=None, *, include_file_stats=False, include_file_stamp=False, strip_deleting=False):
+def _retained_root_refs(state, clients, plan_result):
+    """Collect $resource root IDs referenced only by retained (non-deleting) state and clients."""
+    from .resource_files import references as collect_refs
+    retained = _retained_view(state, plan_result)
+    retained_clients = [_scrub_local(c, set(plan_result['ids']), set(plan_result['artifactIds'])) for c in clients.values()]
+    return frozenset(collect_refs([retained, retained_clients]))
+
+
+async def reviewed_plan(app, sid, history=None, *, include_file_stats=False, include_file_stamp=False, strip_deleting=False, _witness_out=None):
     async with app.lock:
         if history is None:
             _, _, sessions, ids = _scope(app, sid, allow_deleting=strip_deleting)
             _idle(app, sessions, ids, ignore_deleting=strip_deleting)
         state, clients = _snapshot_for_plan(app, strip_deleting=strip_deleting)
+        if _witness_out is not None:
+            _witness_out['db_witness'] = _db_witness(app.db)
+            _witness_out['res_watermark'] = _state_resources_watermark(app.db)
     result = await asyncio.to_thread(_read_plan, app.data_dir, state, clients, sid, history, include_file_stats=include_file_stats, include_file_stamp=include_file_stamp)
+    if _witness_out is not None:
+        _witness_out['retained_root_refs'] = await asyncio.to_thread(_retained_root_refs, state, clients, result)
     if history is not None:
         async with app.lock:
             ids = set(result['ids'])
@@ -1841,11 +2317,200 @@ async def reviewed_plan(app, sid, history=None, *, include_file_stats=False, inc
     return result
 
 
+def _invalidate_history_project(app, project):
+    history_owner = getattr(app, 'history', None)
+    index = getattr(history_owner, 'index', None)
+    if index is not None and hasattr(index, 'invalidate_project'):
+        index.invalidate_project(project)
+
+
+def _record_cleanup_diagnostic(app, event_name, *, status, error_type=None):
+    diagnostics = getattr(app, 'diagnostics', None)
+    if diagnostics is None or not hasattr(diagnostics, 'record'):
+        return
+    data = {'action': 'session.delete', 'phase': 'cleanup', 'status': status}
+    if error_type:
+        data['errorType'] = error_type
+    try:
+        diagnostics.record('app', {'event': event_name, 'data': data})
+    except Exception:
+        LOG.debug('Deletion cleanup diagnostic record skipped', exc_info=True)
+
+
+def _get_purge_lock(app):
+    lock = getattr(app, '_deletion_purge_lock', None)
+    if lock is None:
+        lock = asyncio.Lock()
+        app._deletion_purge_lock = lock
+    return lock
+
+
+def has_pending_purges(app):
+    """Return True if any background or synchronous deletion cleanup or worker thread is active."""
+    tasks = getattr(app, 'deletion_purge_tasks', None)
+    if isinstance(tasks, dict) and any(not t.done() for t in tasks.values()):
+        return True
+    sync_in_flight = getattr(app, '_deletion_sync_in_flight', None)
+    if isinstance(sync_in_flight, dict) and any(not f.done() for f in sync_in_flight.values()):
+        return True
+    if isinstance(sync_in_flight, set) and bool(sync_in_flight):
+        return True
+    futures = getattr(app, '_deletion_worker_futures', None)
+    if isinstance(futures, set) and any(not f.done() for f in futures):
+        return True
+    return False
+
+
+async def _run_serialized_cleanup(app, sid, value, held, *, deferred_out=None):
+    """Run reconcile + backup re-check + purge serially under _get_purge_lock,
+    keeping both _get_purge_lock and ``held`` locks intact until any in-flight worker thread settles."""
+    purge_lock = _get_purge_lock(app)
+    await purge_lock.acquire()
+    lock_deferred = False
+    active_worker = {'worker': None}
+    try:
+        await _reconcile_resources(app, _active_worker_out=active_worker)
+        active_worker['worker'] = None
+        async with app.lock:
+            if getattr(app, 'backup_in_progress', False):
+                raise ValueError('Resource backup is active; file cleanup remains pending.')
+        purge_worker = _track_worker_future(app, _purge, app.data_dir, value)
+        active_worker['worker'] = purge_worker
+        await asyncio.shield(purge_worker)
+        active_worker['worker'] = None
+        _invalidate_history_project(app, value.get('project'))
+    except asyncio.CancelledError as cancelled:
+        worker = active_worker.get('worker')
+        if worker is not None and not worker.done():
+            lock_deferred = True
+            if deferred_out is not None:
+                deferred_out['locks'] = True
+            def _release_after_thread(finished, locks=held, lock_obj=purge_lock, cause=cancelled):
+                if not finished.cancelled():
+                    finished.exception()
+                try:
+                    _release_all(locks, cause=cause)
+                except Exception:
+                    LOG.exception('Deletion lock release failed after cancellation for %s', sid)
+                finally:
+                    if lock_obj.locked():
+                        lock_obj.release()
+            worker.add_done_callback(_release_after_thread)
+        raise
+    finally:
+        if not lock_deferred and purge_lock.locked():
+            purge_lock.release()
+
+
+async def _run_background_purge(app, sid, value, held, *, _started=None):
+    """Serialize background purges off the request path; release locks only after thread settlement."""
+    if _started is not None:
+        _started['entered'] = True
+    error = None
+    deferred = {'locks': False}
+    try:
+        await _run_serialized_cleanup(app, sid, value, held, deferred_out=deferred)
+        async with app.lock:
+            app.db.execute("UPDATE managed_deletions SET phase='done', value=? WHERE id=?", (_done_value(value), sid))
+            app.db.commit()
+            had_pending = bool(app._state.get('pendingDeletionCleanups'))
+            _sync_pending_cleanup_state(app)
+            if had_pending:
+                app._publish_changes(globals=('pendingDeletionCleanups',))
+        _record_cleanup_diagnostic(app, 'session:deleteCleanupCompleted', status='completed')
+    except asyncio.CancelledError:
+        raise
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        error = exc
+        LOG.warning('Background deletion cleanup remains pending for %s: %s', sid, exc)
+    except Exception as exc:
+        error = exc
+        LOG.exception('Unexpected error in background deletion cleanup for %s; cleanup remains pending', sid)
+    finally:
+        if error is not None:
+            try:
+                async with app.lock:
+                    row = app.db.execute("SELECT value FROM managed_deletions WHERE id=? AND phase='confirmed'", (sid,)).fetchone()
+                    if row is not None:
+                        stored = json.loads(row[0])
+                        stored['cleanupStatus'] = _make_cleanup_status(error, stored.get('cleanupStatus'))
+                        app.db.execute("UPDATE managed_deletions SET value=? WHERE id=? AND phase='confirmed'", (_json(stored), sid))
+                        app.db.commit()
+                    purge_tasks = getattr(app, 'deletion_purge_tasks', None)
+                    if isinstance(purge_tasks, dict) and purge_tasks.get(sid) is asyncio.current_task():
+                        purge_tasks.pop(sid, None)
+                    _sync_pending_cleanup_state(app)
+                    app._publish_changes(globals=('pendingDeletionCleanups',))
+                _record_cleanup_diagnostic(app, 'session:deleteCleanupFailed', status='pending', error_type=type(error).__name__)
+            except Exception:
+                LOG.exception('Failed to record background deletion cleanup status for %s', sid)
+        if not deferred['locks']:
+            try:
+                _release_all(held, cause=error or sys.exception())
+            except Exception:
+                LOG.exception('Background deletion lock release failed for %s', sid)
+
+
+async def wait_pending_purges(app, *, timeout=None):
+    """Wait for all in-flight background deletion tasks AND underlying worker threads to settle.
+
+    Uses ``asyncio.wait`` (never ``asyncio.wait_for`` over raw tasks) so a timeout
+    never cancels tracked tasks or releases locks while worker threads are still running.
+    """
+    deadline = (time.monotonic() + timeout) if timeout is not None else None
+    while True:
+        pending = []
+        tasks = getattr(app, 'deletion_purge_tasks', None)
+        if isinstance(tasks, dict):
+            pending.extend(t for t in list(tasks.values()) if not t.done())
+        sync_in_flight = getattr(app, '_deletion_sync_in_flight', None)
+        if isinstance(sync_in_flight, dict):
+            pending.extend(f for f in list(sync_in_flight.values()) if not f.done())
+        futures = getattr(app, '_deletion_worker_futures', None)
+        if isinstance(futures, set):
+            pending.extend(f for f in list(futures) if not f.done())
+        if not pending:
+            return
+        remaining = None
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                LOG.warning('Timed out waiting %.1fs for background deletion purges to drain', timeout)
+                return
+        _, still_pending = await asyncio.wait(pending, timeout=remaining)
+        if still_pending and deadline is not None and time.monotonic() >= deadline:
+            LOG.warning('Timed out waiting %.1fs for background deletion purges to drain', timeout)
+            return
+
+
+def _schedule_background_purge(app, sid, value, held):
+    tasks = getattr(app, 'deletion_purge_tasks', None)
+    if tasks is None:
+        tasks = {}
+        app.deletion_purge_tasks = tasks
+    started = {'entered': False}
+    task = asyncio.create_task(_run_background_purge(app, sid, value, held, _started=started))
+    tasks[sid] = task
+    def _cleanup_entry(finished, registry=tasks, key=sid, locks=held, state=started):
+        if registry.get(key) is finished:
+            registry.pop(key, None)
+        if not state['entered']:
+            # Task was cancelled before the coroutine executed its first line; release held locks explicitly.
+            try:
+                cause = asyncio.CancelledError() if finished.cancelled() else finished.exception()
+                _release_all(locks, cause=cause)
+            except Exception:
+                LOG.exception('Pre-start background deletion lock release failed for %s', key)
+    task.add_done_callback(_cleanup_entry)
+    return task
+
+
 async def dispatch(app, action, args, origin, include_state, history=None):
     from .errors import AppError
     sid = args['id']
     held = []
     fenced_ids = set()
+    sync_in_flight_fut = None
     try:
         if action == 'session.deletePreview':
             current = await reviewed_plan(app, sid, history, include_file_stats=True, include_file_stamp=(history is None))
@@ -1898,7 +2563,16 @@ async def dispatch(app, action, args, origin, include_state, history=None):
             if saved and saved[1] in {'confirmed', 'done'}:
                 if token and saved[0] != token:
                     raise ValueError('Review this chat with session.deletePreview before confirming deletion.')
-                return {'accepted': True, 'result': {'id': sid, 'deleted': True, 'cleanupPending': saved[1] == 'confirmed'}, **({'state': app.browser_state()} if include_state else {})}
+                purge_tasks = getattr(app, 'deletion_purge_tasks', None)
+                in_flight = isinstance(purge_tasks, dict) and sid in purge_tasks and not purge_tasks[sid].done()
+                pending = saved[1] == 'confirmed' and not in_flight
+                result = {'id': sid, 'deleted': True, 'cleanupPending': pending}
+                if pending:
+                    saved_data = json.loads(saved[2])
+                    cleanup = saved_data.get('cleanupStatus') if isinstance(saved_data.get('cleanupStatus'), dict) else {}
+                    if cleanup.get('error'):
+                        result['warning'] = 'The chat is deleted, but some file cleanup is pending: ' + cleanup['error']
+                return {'accepted': True, 'result': result, **({'state': app.browser_state()} if include_state else {})}
             if not token and (history is not None or origin not in {'ui', 'user'}):
                 raise ValueError('Review this session history before confirming deletion.' if history is not None else 'Review this chat with session.deletePreview before confirming deletion.')
             if token:
@@ -1915,171 +2589,204 @@ async def dispatch(app, action, args, origin, include_state, history=None):
                 for question in app.questions.store.all(identity):
                     app.questions.publish_attachments(question)
 
-        # Compute initial scope & lock targets, then fence sessions BEFORE retiring runtimes.
+        # Resolve lightweight scope & lock targets (no full plan / deepcopy / resource scan),
+        # then fence sessions BEFORE retiring runtimes.
         check_files = saved_preview is not None and history is None
-        initial = await reviewed_plan(app, sid, history, include_file_stats=False, include_file_stamp=check_files)
-        if saved_preview is not None and _preview_scope_changed(saved_preview, initial, history=history):
+        fence = await _fence_targets(app, sid, history)
+        if saved_preview is not None and _preview_fence_changed(saved_preview, fence, history=history):
             raise ValueError('The chat changed since this preview. Review it again before deleting.')
         async with app.lock:
             if history is None:
                 _, _, sessions, ids = _scope(app, sid)
+                ids = set(ids) | set(fence['ids'])
             else:
-                ids = set(initial['ids'])
+                ids = set(fence['ids'])
                 sessions = [row for row in app.state['sessions'] if row['id'] in ids]
             _idle(app, sessions, ids)
-            for identity in initial['ids']:
+            for identity in fence['ids']:
                 app.canvas_views.guard_transition('session.delete', {'id': identity})
-            fenced_ids = set(initial['ids'])
+            fenced_ids = set(fence['ids'])
             for row in app.state['sessions']:
                 if row['id'] in fenced_ids:
                     row['_deleting'] = True
-                    if initial.get('preserveWorkspace'):
+                    if fence.get('preserveWorkspace'):
                         row['_deleting_preserve_workspace'] = True
 
         # Retire active runtime/warmups and acquire Foundation locks.
-        for identity in initial['ids']:
+        for identity in fence['ids']:
             task = app.warmup.pending.get(identity)
             if task:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
             if app.runtime:
                 await app.runtime.stop(identity)
-        held = await _acquire(initial)
+        held = await _acquire(fence)
         if app.operations.pending:
             await asyncio.gather(*list(app.operations.pending), return_exceptions=True)
         async with app.diagnostics.flush_lock:
             app.diagnostics.pending = [
                 item for item in app.diagnostics.pending
-                if item[3] not in initial['ids'] and (initial.get('preserveWorkspace') or item[4] != initial['workspace'])
+                if item[3] not in fence['ids'] and (fence.get('preserveWorkspace') or item[4] != fence['workspace'])
             ]
 
         # Build the authoritative final deletion plan ONCE after locks are held
         # and runtime is stopped. Unrelated app revisions never fail deletion;
         # newly shared artifacts/attachments are automatically preserved.
-        final_plan = await reviewed_plan(app, sid, history, include_file_stats=False, include_file_stamp=check_files, strip_deleting=True)
+        plan_witness = {}
+        final_plan = await reviewed_plan(
+            app, sid, history,
+            include_file_stats=False,
+            include_file_stamp=check_files,
+            strip_deleting=True,
+            _witness_out=plan_witness,
+        )
         if saved_preview is not None and _preview_scope_changed(saved_preview, final_plan, history=history):
             raise ValueError('The chat changed since this preview. Review it again before deleting.')
-        if set(final_plan['sharedIds']) - set(initial['sharedIds']) or set(final_plan['metadataLocks']) - set(initial['metadataLocks']):
+        if (set(final_plan['ids']) - set(fence['ids'])
+                or set(final_plan['sharedIds']) - set(fence['sharedIds'])
+                or set(final_plan['metadataLocks']) - set(fence['metadataLocks'])):
             raise ValueError('The chat changed while closing its runtime. Review it again before deleting.')
         value = {**final_plan, 'token': token or uuid.uuid4().hex}
 
-        async with app.lock:
-            if history is None:
-                _, _, sessions, ids = _scope(app, sid, allow_deleting=True)
-            else:
-                ids = set(value['ids'])
+        # Commit ownership/tombstone and scrub state under app.lock without running
+        # any disk-backed artifact scans, _resources(), _reconcile_resources(), or _stage()
+        # while holding app.lock. If another writer mutated SQLite or added new $resource
+        # roots during off-thread planning, re-verify adoption off-lock in a bounded loop.
+        deferred_error = None
+        for attempt in range(3):
+            need_off_lock_recheck = None
+            async with app.lock:
+                planned_ids = set(value['ids'])
+                if history is None:
+                    _, _, _, scope_ids = _scope(app, sid, allow_deleting=True)
+                    if set(scope_ids) - planned_ids:
+                        raise ValueError('The chat changed while closing its runtime. Review it again before deleting.')
+                    ids = planned_ids | set(scope_ids)
+                else:
+                    ids = planned_ids
                 sessions = [row for row in app.state['sessions'] if row['id'] in ids]
-            _idle(app, sessions, ids, ignore_deleting=True)
-            for identity in value['ids']:
-                app.canvas_views.guard_transition('session.delete', {'id': identity})
-            # Re-verify BOTH resource and attachment retention under app.lock so
-            # anything adopted by another chat during off-thread planning is
-            # preserved cleanly instead of deleted or rejected with a 409.
-            if value['resourceIds'] or value['attachmentIds']:
-                tables = _tables(app.db)
-                retained = _retained_view(app._state, value)
-                retained_clients = [_scrub_local(c, set(value['ids']), set(value['artifactIds'])) for c in app.clients.records.values()]
-                _, cold_retained = _cold_roots(app, set(value['ids']))
-                retained_clients.extend(cold_retained)
-                app._delete_removed_values = {v for (v,) in app.db.execute('SELECT value FROM client_views')} if 'client_views' in tables else set()
-                for table, identity in value['rows']:
-                    if table in tables:
-                        enc = app.db.execute('SELECT value FROM ' + table + ' WHERE id=?', (identity,)).fetchone()
-                        if enc:
-                            app._delete_removed_values.add(enc[0])
-                try:
-                    _, kept_now = _resources(app, [], [retained, retained_clients])
-                finally:
-                    del app._delete_removed_values
-                if value['resourceIds'] and kept_now:
-                    adopted_res = set(value['resourceIds']) & kept_now
-                    if adopted_res:
-                        value['resourceIds'] = [rid for rid in value['resourceIds'] if rid not in adopted_res]
-                        adopted_paths = {str(app.data_dir / 'artifacts' / (rid + '.json')) for rid in adopted_res}
-                        value['paths'] = [item for item in value['paths'] if item['path'] not in adopted_paths]
-                if value['attachmentIds']:
-                    retained_tables = []
-                    for table, column in (('feedback_attachments', 'metadata'), ('feedback_requests', 'payload'), ('feedback_requests', 'receipt'), ('feedback_followups', 'payload'), ('feedback_followups', 'receipt')):
-                        if table in tables:
-                            retained_tables.extend(v for v, in app.db.execute('SELECT ' + column + ' FROM ' + table))
-                    keep_text = _json([retained, retained_clients, retained_tables])
-                    adopted_att = {aid for aid in value['attachmentIds'] if aid in keep_text}
-                    remaining_att = set(value['attachmentIds']) - adopted_att
-                    if remaining_att and kept_now and 'state_resources' in tables:
-                        from .state_storage import resource as read_resource
-                        artifacts_dir = app.data_dir / 'artifacts'
-                        cand_bytes = {aid: aid.encode('ascii') for aid in remaining_att}
-                        for rid in kept_now:
-                            if not remaining_att:
-                                break
-                            af = artifacts_dir / (rid + '.json')
-                            if af.is_file() and not af.is_symlink():
-                                try:
-                                    raw = af.read_bytes()
-                                    hit = {aid for aid in remaining_att if cand_bytes[aid] in raw}
-                                    adopted_att |= hit
-                                    remaining_att -= hit
-                                    continue
-                                except OSError:
-                                    pass
-                            content = _json(read_resource(app.db, rid))
-                            hit = {aid for aid in remaining_att if aid in content}
-                            adopted_att |= hit
-                            remaining_att -= hit
-                    if remaining_att:
-                        hit = _retained_sqlite_attachments(app.db, value['ids'], remaining_att)
-                        adopted_att |= hit
-                        remaining_att -= hit
-                    if adopted_att:
-                        value['attachmentIds'] = [aid for aid in value['attachmentIds'] if aid not in adopted_att]
-                        adopted_att_paths = {str(app.data_dir / 'attachments' / aid) for aid in adopted_att}
-                        value['paths'] = [item for item in value['paths'] if item['path'] not in adopted_att_paths]
+                _idle(app, sessions, ids, ignore_deleting=True)
+                for identity in value['ids']:
+                    app.canvas_views.guard_transition('session.delete', {'id': identity})
+                if value['resourceIds'] or value['attachmentIds']:
+                    from .resource_files import references as collect_refs
+                    retained = _retained_view(app._state, value)
+                    retained_clients = [_scrub_local(c, set(value['ids']), set(value['artifactIds'])) for c in app.clients.records.values()]
+                    if value['attachmentIds']:
+                        ram_adopted_att = _find_strings_in_obj([retained, retained_clients], set(value['attachmentIds']))
+                        if ram_adopted_att:
+                            _drop_adopted(app.data_dir, value, set(), ram_adopted_att)
+                    if value['resourceIds'] or value['attachmentIds']:
+                        now_db_witness = _db_witness(app.db)
+                        now_res_watermark = _state_resources_watermark(app.db)
+                        now_retained_refs = frozenset(collect_refs([retained, retained_clients]))
+                        prev_retained_refs = plan_witness.get('retained_root_refs', frozenset())
+                        direct_adopted_res = bool(set(value['resourceIds']) & now_retained_refs)
+                        retained_roots_grew = not (now_retained_refs <= prev_retained_refs)
+                        db_changed = now_db_witness != plan_witness.get('db_witness')
+                        if direct_adopted_res or retained_roots_grew or db_changed:
+                            if attempt < 2:
+                                snap_state, snap_clients = _snapshot_for_plan(app, strip_deleting=True)
+                                need_off_lock_recheck = (snap_state, snap_clients, now_db_witness, now_res_watermark, now_retained_refs)
+                            else:
+                                # Final attempt: inspect only what actually changed (new state_resources
+                                # rows above the recorded watermark, new RAM roots, and SQL instr() hits
+                                # in durable root tables) so ordinary saves in other chats never fail 409.
+                                prev_wm = plan_witness.get('res_watermark', (0, None))
+                                adopted_res_now, adopted_att_now = _reconcile_final_attempt_adoption(
+                                    app.data_dir, app.db, value, prev_wm, now_retained_refs - prev_retained_refs,
+                                )
+                                _drop_adopted(app.data_dir, value, set(value['resourceIds']) | adopted_res_now, adopted_att_now)
 
-            app.db.execute("INSERT OR REPLACE INTO managed_deletions VALUES (?,?,'confirmed',?)", (sid, value['token'], _json(value)))
-            app.db.commit()  # deletion authorization survives process interruption
-            app._deleted_session_ids.update(value['ids'])
-            grants = getattr(app, '_deep_verification_grants', None)
-            if isinstance(grants, set):
-                grants.difference_update(value['ids'])
-            scrub_state(app._state, value)
-            for identity, record in list(app.clients.records.items()):
-                app.clients.records[identity] = _scrub_local(record, set(value['ids']), set(value['artifactIds']))
-                app.clients.dirty.add(identity)
-            _cleanup_db(app.db, value)
-            app.questions.store.version += 1
-            for path in list(app._view_cache):
-                if any(Path(path).is_relative_to(item['path']) for item in value['paths']):
-                    app._view_cache.pop(path, None)
-            app._save_full(reason='Confirmed deletion reconciles catalog, controller stores and references')
-            # Confirmed deletion stays durable even if staging is interrupted.
-            staging_error = None
-            try:
-                await _reconcile_resources(app)
-                if _verify_workspace_resources_ledger(app.data_dir, value.get('ids', ())):
-                    raise ValueError('Stop or remove this chat\u2019s active test environment before deleting it.')
-                app.db.execute('BEGIN IMMEDIATE')
-                try:
-                    _stage(value, db=app.db)
-                finally:
-                    app.db.rollback()
-            except (OSError, ValueError, sqlite3.Error) as exc:
-                staging_error = str(exc)
-            app._publish_changes()
+                if need_off_lock_recheck is None:
+                    if getattr(app, 'backup_in_progress', False):
+                        deferred_error = ValueError('Resource backup is active; file cleanup remains pending.')
+                    elif app._state.get('_viewRecoveryPending'):
+                        deferred_error = ValueError('Artifact reachability is uncertain; file cleanup remains pending.')
+                    if deferred_error is not None:
+                        value['cleanupStatus'] = _make_cleanup_status(deferred_error)
+                    app.db.execute("INSERT OR REPLACE INTO managed_deletions VALUES (?,?,'confirmed',?)", (sid, value['token'], _json(value)))
+                    app.db.commit()  # deletion authorization survives process interruption
+                    app._deleted_session_ids.update(value['ids'])
+                    grants = getattr(app, '_deep_verification_grants', None)
+                    if isinstance(grants, set):
+                        grants.difference_update(value['ids'])
+                    scrub_state(app._state, value)
+                    for identity, record in list(app.clients.records.items()):
+                        app.clients.records[identity] = _scrub_local(record, set(value['ids']), set(value['artifactIds']))
+                        app.clients.dirty.add(identity)
+                    _cleanup_db(app.db, value)
+                    value['dbCleaned'] = True
+                    app.db.execute("UPDATE managed_deletions SET value=? WHERE id=? AND phase='confirmed'", (_json(value), sid))
+                    app.questions.store.version += 1
+                    for path in list(app._view_cache):
+                        if any(Path(path).is_relative_to(item['path']) for item in value['paths']):
+                            app._view_cache.pop(path, None)
+                    app._save_full(reason='Confirmed deletion reconciles catalog, controller stores and references')
+                    _invalidate_history_project(app, value.get('project'))
+                    if deferred_error is None and history is None:
+                        _schedule_background_purge(app, sid, value, held)
+                        held = []
+                        _sync_pending_cleanup_state(app)
+                        app._publish_changes(globals=('pendingDeletionCleanups',))
+                        return {'accepted': True, 'result': {'id': sid, 'deleted': True, 'cleanupPending': False}, **({'state': app.browser_state()} if include_state else {})}
+                    if deferred_error is None:
+                        sync_map = getattr(app, '_deletion_sync_in_flight', None)
+                        if not isinstance(sync_map, dict):
+                            sync_map = {}
+                            app._deletion_sync_in_flight = sync_map
+                        sync_in_flight_fut = asyncio.get_running_loop().create_future()
+                        sync_map[sid] = sync_in_flight_fut
+                    _sync_pending_cleanup_state(app)
+                    app._publish_changes(globals=('pendingDeletionCleanups',))
+                    break
 
-        error = staging_error
+            if need_off_lock_recheck is not None:
+                snap_state, snap_clients, next_db_witness, next_res_watermark, next_retained_refs = need_off_lock_recheck
+                adopted_res, adopted_att = await asyncio.to_thread(_reverify_adoption_off_lock, app.data_dir, snap_state, snap_clients, value)
+                _drop_adopted(app.data_dir, value, adopted_res, adopted_att)
+                plan_witness['db_witness'] = next_db_witness
+                plan_witness['res_watermark'] = next_res_watermark
+                plan_witness['retained_root_refs'] = next_retained_refs
+
+        # Deferred single-chat cleanup (backup_in_progress / _viewRecoveryPending) or
+        # synchronous history cleanup (storage.historyDelete): run serially off app.lock
+        # with the same cancellation-safe worker tracking and backup protection.
+        error = str(deferred_error) if deferred_error is not None else None
+        error_exc = deferred_error
+        sync_deferred = {'locks': False}
         try:
             if not error:
-                await asyncio.to_thread(_purge, app.data_dir, value)
-                history_owner = getattr(app, 'history', None)
-                index = getattr(history_owner, 'index', None)
-                if index is not None and hasattr(index, 'invalidate_project'):
-                    index.invalidate_project(value.get('project'))
+                await _run_serialized_cleanup(app, sid, value, held, deferred_out=sync_deferred)
+        except asyncio.CancelledError:
+            if sync_deferred['locks']:
+                held = []
+            raise
         except (OSError, ValueError, sqlite3.Error) as exc:
             error = str(exc)
+            error_exc = exc
+        finally:
+            if sync_in_flight_fut is not None:
+                sync_map = getattr(app, '_deletion_sync_in_flight', None)
+                if isinstance(sync_map, dict) and sync_map.get(sid) is sync_in_flight_fut:
+                    sync_map.pop(sid, None)
+                if not sync_in_flight_fut.done():
+                    sync_in_flight_fut.set_result(None)
         async with app.lock:
+            had_pending = bool(app._state.get('pendingDeletionCleanups'))
             if not error:
                 app.db.execute("UPDATE managed_deletions SET phase='done', value=? WHERE id=?", (_done_value(value), sid))
                 app.db.commit()
+            elif deferred_error is None:
+                row = app.db.execute("SELECT value FROM managed_deletions WHERE id=? AND phase='confirmed'", (sid,)).fetchone()
+                if row is not None:
+                    stored = json.loads(row[0])
+                    stored['cleanupStatus'] = _make_cleanup_status(error_exc, stored.get('cleanupStatus'))
+                    app.db.execute("UPDATE managed_deletions SET value=? WHERE id=? AND phase='confirmed'", (_json(stored), sid))
+                    app.db.commit()
+            now_pending = bool(_sync_pending_cleanup_state(app))
+            if error or had_pending != now_pending:
+                app._publish_changes(globals=('pendingDeletionCleanups',))
             result = {'id': sid, 'deleted': True, 'cleanupPending': bool(error)}
             if error:
                 result['warning'] = 'The chat is deleted, but some file cleanup is pending: ' + error
@@ -2087,6 +2794,12 @@ async def dispatch(app, action, args, origin, include_state, history=None):
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise AppError(str(exc), 409) from None
     finally:
+        if sync_in_flight_fut is not None:
+            sync_map = getattr(app, '_deletion_sync_in_flight', None)
+            if isinstance(sync_map, dict) and sync_map.get(sid) is sync_in_flight_fut:
+                sync_map.pop(sid, None)
+            if not sync_in_flight_fut.done():
+                sync_in_flight_fut.set_result(None)
         for row in app.state['sessions']:
             if row['id'] in fenced_ids:
                 row.pop('_deleting', None)

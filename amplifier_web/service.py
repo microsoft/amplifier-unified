@@ -644,6 +644,7 @@ class AppService:
         self.instance_id = str(uuid.uuid4())
         self.tasks = set()
         self.workspace_setup_tasks = set()
+        self.deletion_purge_tasks = {}
         self.smart_tool_tasks = set()
         self.smart_tool_requests = {}
         self.lock = TimedLock(self, 'state.lock.wait')
@@ -694,6 +695,12 @@ class AppService:
         recover_managed_deletions(self.data_dir, self.db, self.state)
         if recovering_deletion and self._directory_migrated:
             self.state = load_working(self.db)
+            from .managed_deletion import pending_cleanup_summary
+            remaining_cleanups = pending_cleanup_summary(self.db)
+            if remaining_cleanups:
+                self.state['pendingDeletionCleanups'] = remaining_cleanups
+            else:
+                self.state.pop('pendingDeletionCleanups', None)
         from .deployment import DEFAULT_SERVER
         self.instance_branding = InstanceBranding(self.data_dir, server_config or DEFAULT_SERVER)
         self.state['instanceBranding'] = self.instance_branding.snapshot()
@@ -7670,6 +7677,11 @@ class AppService:
             and session_id not in getattr(self, '_deleted_session_ids', ())
         )
 
+    def pending_deletion_cleanups(self):
+        from .managed_deletion import pending_cleanup_summary
+        in_flight = {sid for sid, task in self.deletion_purge_tasks.items() if not task.done()}
+        return pending_cleanup_summary(self.db, in_flight_ids=in_flight)
+
     async def close(self):
         if self._close_started:
             return
@@ -7728,6 +7740,8 @@ class AppService:
             if self.runtime:
                 await self.runtime.close()
         await self.warmup.close()
+        from .managed_deletion import wait_pending_purges
+        await wait_pending_purges(self, timeout=30.0)
         await self.history.close()
         await self.event_log_view.close()
         if self.update_manager:

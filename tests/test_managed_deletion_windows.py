@@ -355,6 +355,8 @@ async def test_managed_chat_full_session_delete_completes_cleanup(tmp_path: Path
         deleted = await app.dispatch('session.delete', {'id': sid}, origin='ui')
         assert deleted['result']['deleted'] is True
         assert deleted['result']['cleanupPending'] is False
+        from amplifier_web import managed_deletion
+        await managed_deletion.wait_pending_purges(app)
         assert not chat_files.parent.exists()
         assert outside_file.read_text(encoding='utf-8') == 'external-intact'
     finally:
