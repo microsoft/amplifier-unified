@@ -252,7 +252,7 @@ def test_pinned_gnu_archive_uses_canonical_https_without_tls_fallback(
     archive.unlink()
     support = package_consumer_host.python_support()
     monkeypatch.setattr(package_consumer_host, 'python_support', lambda: support)
-    monkeypatch.setattr(support.time, 'sleep', lambda _seconds: None)
+    monkeypatch.setitem(support.download.__kwdefaults__, 'sleep', lambda _seconds: None)
     calls = []
 
     def open_url(request, **kwargs):
@@ -319,7 +319,7 @@ def test_mac_source_download_retains_default_trust_and_exact_failure_context(tmp
     archive.unlink()
     support = package_consumer_host.python_support()
     monkeypatch.setattr(package_consumer_host, 'python_support', lambda: support)
-    monkeypatch.setattr(support.time, 'sleep', lambda _seconds: None)
+    monkeypatch.setitem(support.download.__kwdefaults__, 'sleep', lambda _seconds: None)
     calls = []
 
     def fetch(request, *, timeout):
