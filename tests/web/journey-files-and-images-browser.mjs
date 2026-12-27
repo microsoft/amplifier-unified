@@ -108,7 +108,7 @@ try{await runJourney({name:'files-and-images',fixture:'empty_host_ui_server.py',
  });
  await step('Go back to the picture in the list of open documents',async()=>{
   await canvas.getByRole('button',{name:'Open documents, 2 open, notes.txt',exact:true}).click();
-  await page.getByRole('dialog',{name:'Open documents',exact:true}).getByRole('button',{name:'harbor.png image',exact:true}).click();
+  await page.getByRole('dialog',{name:'Open documents',exact:true}).getByRole('button',{name:'harbor.png harbor.png image',exact:true}).click();
   await canvasShows('harbor.png',2);
   await expect(pictureInCanvas).toBeVisible();
  });

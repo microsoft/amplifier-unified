@@ -156,6 +156,9 @@ class Interactions:
                 raise AppError(message, 409, code="mcp_request_not_sent",
                                receipt={"operationId": operation_id, "requestState": "not_sent"}) from None
             if isinstance(exc, TimeoutError):
+                # An active request timed out after dispatch; close the transport
+                # rather than reusing uncertain connection state.
+                await connection.close()
                 # Preserve a known failure category without exposing a server's
                 # exception text (which may contain private input or a URL).
                 raise AppError("The MCP request timed out. Its outcome is unconfirmed; work was not replayed.", 409) from None

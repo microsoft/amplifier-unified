@@ -1444,6 +1444,8 @@
     "dot-diagram",
     "composer-clipboard-paste",
     "accent-contrast",
+    "canvas-reload",
+    "retry-and-work-sync-boundary",
     "last-reported-plan",
     "agent-chat-navigation",
     "agent-chat-navigation-settings",

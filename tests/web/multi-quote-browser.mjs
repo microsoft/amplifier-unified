@@ -375,7 +375,7 @@ async function expectCompact(stage){
  assert.equal(geometry.pageOverflow,false,'Compact quote page must not overflow');
  assert.ok(geometry.primary.width>=44&&geometry.primary.height>=44,'Primary action retains its touch target');
  if(geometry.latest){
-  assert.ok(geometry.latest.top>=geometry.messages.bottom-1,'Latest has its own row, outside readable messages');
+  assert.ok(geometry.latest.top>=geometry.messages.top-1&&geometry.latest.bottom<=geometry.messages.bottom+1,'Latest floats anchored within the transcript viewport');
   assert.ok(geometry.latest.bottom<=geometry.composer.top+1,'Latest does not overlay the composer');
   assert.ok(geometry.latestButton.width>=44&&geometry.latestButton.height>=44,'Latest retains its touch target');
  }

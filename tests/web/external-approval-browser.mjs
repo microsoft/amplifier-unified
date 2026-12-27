@@ -37,7 +37,7 @@ try{
  for(const [label,id] of [['Allow once','allow-this'],['Always allow matching request','remember-this'],['Deny','deny-this']]){
   await send('permission-options');
   const card=page.locator('[data-approval-id^="external:"]');
-  await expect(card).toHaveCount(1);await expect(card.getByText('Requested by Legacy-Alpha.',{exact:true})).toBeVisible();
+  await expect(card).toHaveCount(1);await expect(card.getByText('Requested by Legacy-Alpha',{exact:true})).toBeVisible();
   await expect(card).toContainText('reviewed.txt');await expect(card).toContainText('Write the same reviewed file.');
   assert.equal(await card.getByRole('button').count(),3);
   const identity=await card.getAttribute('data-approval-id');

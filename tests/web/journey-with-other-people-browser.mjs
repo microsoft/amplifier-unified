@@ -136,8 +136,8 @@ await runJourney({name:'with-other-people',fixture:'external_multiparty_ui_serve
  await step('Each agent asks me for a permission under its own name: allow one, deny the other, and both go on',async()=>{
   await send('permission');
   await expect(requests).toHaveCount(2);
-  await expect(log.getByText('Requested by Alpha.',{exact:true})).toBeVisible();
-  await expect(log.getByText('Requested by Beta.',{exact:true})).toBeVisible();
+  await expect(log.getByText('Requested by Alpha',{exact:true})).toBeVisible();
+  await expect(log.getByText('Requested by Beta',{exact:true})).toBeVisible();
   await expect(log.getByText('Waiting for your approval',{exact:true})).toBeVisible();
   await log.getByRole('button',{name:'Allow once',exact:true}).first().click();
   await expect(requests).toHaveCount(1);

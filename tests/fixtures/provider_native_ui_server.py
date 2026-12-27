@@ -593,6 +593,7 @@ async def main(root):
         save(alternate, alternate_definition)
         settings = root / 'shared/settings.yaml'
         save(settings, {'bundle': {'active': str(bundle), 'app': []},
+            'chat_helpers': {'auto_name': False, 'suggested_messages': False},
             'web_bundles': {'excluded': list(DEFAULT_BEHAVIORS)}, 'sources': {'modules': paths},
             'config': {'providers': [
                 {'module': 'provider-native-fixture', 'id': identity, 'label': label, 'config': {

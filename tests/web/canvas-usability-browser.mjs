@@ -46,7 +46,7 @@ try{
   assert.deepEqual(await page.evaluate(()=>({x:scrollX,y:scrollY})),pagePosition,'Tab reveal must not move the surrounding page');
   const active=documentTabs.getByRole('tab',{selected:true});
   assert.equal(await active.getAttribute('data-artifact-id'),await page.evaluate(()=>window.amplifier.getState().canvas.id));
-  navigationEvidence.push({mode:'tabs',id:await active.getAttribute('data-artifact-id'),title:await active.getAttribute('title')});
+  navigationEvidence.push({mode:'tabs',id:await active.getAttribute('data-artifact-id'),title:await active.getAttribute('aria-label'),tooltip:await active.getAttribute('data-tooltip')});
  };
  await visibleTab();
  await action('canvas.select',{id:ids[0]});await visibleTab();
@@ -84,7 +84,10 @@ try{
  const workspace=state.workspaces.find(w=>w.id===state.selectedWorkspaceId).path;
  await writeFile(workspace+'/actual-name.md','# File content');
  await action('canvas.show',{kind:'auto',path:workspace+'/actual-name.md',title:'Friendly file title'});
- await expect(documentTabs.getByRole('tab',{selected:true})).toHaveAttribute('title','Friendly file title');
+ const activeFileTab=documentTabs.getByRole('tab',{selected:true});
+ await expect(activeFileTab).toHaveAttribute('aria-label','Friendly file title');
+ await expect(activeFileTab).toHaveText('Friendly file title');
+ await expect(activeFileTab).toHaveAttribute('data-tooltip','Friendly file title \u2014 actual-name.md');
  const filePath=panel.locator('.a-canvas-inspector details.a-canvas-file-path');
  const details=panel.getByRole('button',{name:'Canvas details',exact:true});
  await details.click();await expect(filePath).toBeHidden();

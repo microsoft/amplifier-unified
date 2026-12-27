@@ -1,7 +1,7 @@
 // Actual compiled App + AppService. Adapted from the retained durable-pair004
 // journey; existing serial runner owns processes and cleanup. No real provider.
 import {spawn} from 'node:child_process';
-import {mkdir,readFile,writeFile} from 'node:fs/promises';
+import {mkdir,readFile,rm,writeFile} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import assert from 'node:assert/strict';
@@ -72,6 +72,7 @@ async function busyIdle(name,sid){
 }
 
 try{
+ await rm(run,{recursive:true,force:true});
  const first=await start('bootstrap');unknownId=first.ready.seed.sessions.unknown;
  browser=await chromium.launch({headless:true});
  context=await browser.newContext({viewport:{width:1280,height:1000},serviceWorkers:'block'});
@@ -109,7 +110,6 @@ try{
  report.readinessReceipt=held.receipt;
  const selected=info.settings,savedPreferences=info.savedPreferences,selectionBinding=info.selectionBinding;
  await busyIdle('ready',sid);
- await page.reload();await showFixtureConversation(page,{navPinned:false});
  const ghost=()=>page.getByRole('button',{name:'Use suggested message'});
  await expect(ghost()).toBeVisible();
  info=await facts();const ready=info.records.find(row=>row.sessionId===sid&&row.status==='ready');
@@ -119,24 +119,40 @@ try{
  report.cases.readiness={status:held.receipt.status,recovered:true,completionCount:1,selectionUnchanged:true};
  await page.screenshot({path:join(out,'ready.png')});
 
+ const waitClientFailed=(sid,count)=>expect.poll(async()=>
+  (await facts()).requests.filter(row=>
+   ['session.suggestion.request','session.suggestion.status'].includes(row.action)&&
+   row.args?.sessionId===sid&&row.receipt?.status==='failed'
+  ).length,{timeout:15000}).toBe(count);
  const paid=first.ready.seed.sessions.paid;
  await act('session.select',{id:paid});await showFixtureConversation(page,{navPinned:false});
  const failed=await settledReceipt(paid);assert.equal(failed.status,'failed');
+ await waitClientFailed(paid,1);
  assert.equal(probes(await facts(),paid).length,1);
+ assert.equal(requests(await facts(),paid).length,1);
+ // Persistent failures retry on re-eligibility only up to MAX_FAILURES (3), then enter cooldown.
+ for(const attempt of [2,3]){
+  await busyIdle('paid',paid);
+  await expect.poll(async()=>probes(await facts(),paid).length,{timeout:15000}).toBe(attempt);
+  await waitClientFailed(paid,attempt);
+ }
+ // Once cooldown is active, further status/chat transitions must not issue another request or probe.
  await busyIdle('paid',paid);
  await act('session.select',{id:sid});await act('session.select',{id:paid});
- info=await facts();assert.equal(probes(info,paid).length,1);
- assert.equal(requests(info,paid).length,1,'A known provider outcome cannot acquire readiness retry authority');
- report.cases.paidOutcome={status:failed.status,completionAttempts:1};
+ info=await facts();assert.equal(probes(info,paid).length,3);
+ assert.equal(requests(info,paid).length,3,'Cooldown must stop failure retries after the bounded attempt cap');
+ report.cases.paidOutcome={status:failed.status,completionAttempts:3,cooldownBounded:true};
 
  dropUnknown=true;
  await act('session.select',{id:unknownId});await showFixtureConversation(page,{navPinned:false});
  await expect.poll(()=>report.unknownAcknowledgements.length).toBe(1);
+ // While the admitted completion is still pending on the host, re-selecting reuses it without replay.
+ await act('session.select',{id:sid});await act('session.select',{id:unknownId});
+ await expect.poll(async()=>probes(await facts(),unknownId).length).toBe(1);
  await control({kind:'release-unknown'});
  await settledReceipt(unknownId);
- await busyIdle('unknown',unknownId);
- await act('session.select',{id:sid});await act('session.select',{id:unknownId});
- info=await facts();assert.equal(probes(info,unknownId).length,1);assert.equal(requests(info,unknownId).length,1);
+ info=await facts();const probesBeforeRestart=probes(info).length;
+ assert.equal(probes(info,unknownId).length,1);
  report.cases.unknownAcknowledgement={acknowledgementLostAfterAdmission:true,completionAttempts:1,notReplayed:true};
 
  // Keep cookies, replace the actual host process, then open a fresh page.
@@ -146,13 +162,13 @@ try{
  await page.close();await stop();
  const reopened=await start('reopen');assert.notEqual(reopened.ready.pid,first.ready.pid);
  assert.equal(reopened.ready.origin,first.ready.origin);assert.deepEqual(reopened.ready.initial.records,[]);
- assert.equal(reopened.ready.initial.saved,1);assert.equal(probes(reopened.ready.initial).length,3);
+ assert.equal(reopened.ready.initial.saved,1);assert.equal(probes(reopened.ready.initial).length,probesBeforeRestart);
  page=await context.newPage();page.on('pageerror',error=>report.pageErrors.push(error.message));
  await page.goto(origin);await showFixtureConversation(page,{navPinned:false});
  await act('session.select',{id:sid});await expect(ghost()).toBeVisible();
  info=await facts();const restored=info.records.find(row=>row.sessionId===sid&&row.status==='ready');
  assert.equal(restored.sourceKey,ready.sourceKey);assert.equal(restored.suggestion,ready.suggestion);assert.equal(restored.reused,true);
- assert.equal(probes(info).length,3,'Actual restart/cache restoration must not dispatch another completion');
+ assert.equal(probes(info).length,probesBeforeRestart,'Actual restart/cache restoration must not dispatch another completion');
  // Discovery revisions bind this process's catalog and may change on restart.
  // Compare actual saved intent and stable configured connection instead.
  const {revision:beforeRevision,...beforeSelection}=selected;

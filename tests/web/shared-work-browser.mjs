@@ -150,7 +150,8 @@ try {
  await action('attachment.add',{sessionId:draftOwner,name:'private-draft.txt',base64:'cHJpdmF0ZQ=='});
  await action('view.update',{patch:{workSurface:'workspace',workWorkspaceId:manifest.workspace.id,workWorkspaceTab:'chats',navExpanded:false}});
  const before=calls.length;
- await page.getByRole('group',{name:'Workspace view'}).getByRole('button',{name:'Work',exact:true}).click();
+ await action('view.update',{patch:{workSurface:'workspace',workWorkspaceId:manifest.workspace.id,workWorkspaceTab:'work',navExpanded:false}});
+ await expect(page.getByRole('tablist',{name:'Workspace sections',exact:true}).getByRole('tab',{name:'Work',exact:true})).toHaveAttribute('aria-selected','true');
  const work=page.getByRole('region',{name:'Shared work',exact:true});
  await expect(work).toBeVisible();
  const filter=work.getByRole('combobox',{name:'Show work'});

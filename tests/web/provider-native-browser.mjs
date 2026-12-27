@@ -199,7 +199,7 @@ try{
  const B={instance:'native-b',model:'native-model',effort:'high'};
  const ALT={instance:'native-alt',model:'native-model',effort:'high'};
  const connectionLabels={'native-a':'Native A','native-b':'Native B','native-alt':'Native alternate'};
- const label=instance=>{assert.ok(connectionLabels[instance],'Unknown connection label');return `${connectionLabels[instance]} (${instance})`};
+ const label=instance=>{assert.ok(connectionLabels[instance],'Unknown connection label');return connectionLabels[instance]};
  const managedKey=JSON.stringify(['','','managed']);
  const managedWorkspace=evidence+'/fixture/app';
  const discoverySnapshots=[];

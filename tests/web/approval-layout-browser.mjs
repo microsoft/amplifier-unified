@@ -155,13 +155,17 @@ try{
   // Focus and Tab must reveal both actions, not just create off-screen DOM nodes.
   // Never activate a permission response, including the synthetic one.
   let firstStop;
-  for(const [index,identity] of ['layout-object','layout-string',ready.grant].entries()){
+  const identities=['layout-object','layout-string',ready.grant];
+  for(const [index,identity] of identities.entries()){
    const approval=page.locator(`[data-approval-id="${identity}"]`);
    const note=approval.getByRole('textbox',{name:'Note to Amplifier (optional)',exact:true});
    const allow=approval.getByRole('button',{name:'Allow',exact:true}),deny=approval.getByRole('button',{name:'Deny',exact:true});
    if(index===0)await note.focus();
    else{
+    const previous=page.locator(`[data-approval-id="${identities[index-1]}"]`);
+    const previousAccess=previous.getByRole('button',{name:'Access settings',exact:true});
     await page.keyboard.press('Tab');
+    if(await previousAccess.count())await visibleControl(previousAccess),await page.keyboard.press('Tab');
     // Chromium includes the next request's scrollable details in tab order.
     // Permit that exact reading stop, never skip an arbitrary focused control.
     if(await approval.evaluate(el=>document.activeElement===el.querySelector('pre')))await page.keyboard.press('Tab');

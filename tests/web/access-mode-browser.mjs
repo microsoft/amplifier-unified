@@ -42,7 +42,10 @@ try{
  const grant=(await response.json()).result;
  const approval=page.locator(`[data-approval-id="${grant.id}"]`);
  await expect(approval.getByText('Allow configuration changes?',{exact:true})).toBeVisible();
- await expect(approval).toContainText('This conversation only');
+ await expect(approval).toContainText('Workspace settings');
+ await approval.getByRole('button',{name:'Review current scope',exact:true}).click();
+ await expect(approval.getByRole('region',{name:'Current configuration scope'})).toContainText('Applies to this conversation until stopped, revoked, or expired.');
+ await approval.getByRole('button',{name:'Close scope review',exact:true}).click();
  await approval.getByRole('textbox',{name:'Note to Amplifier (optional)'}).fill('Use the workspace copy instead.');
  await page.screenshot({path:join(output,'approval-note.png'),animations:'disabled'});
  await approval.getByRole('button',{name:'Deny',exact:true}).click();
@@ -82,19 +85,20 @@ try{
  assert.equal(await page.evaluate(id=>window.amplifier.getState().sessions.find(s=>s.id===id).fileAccessPending,current.selected),true);
  await composer.fill('Please finish the current check before changing anything else.');
  await page.getByRole('button',{name:'Send now',exact:true}).click();
- // While a response is active the composer's Send now is a live direction to
- // that response: the host steers it, and sends no second ordinary input.
- await expect.poll(async()=>(await inspect()).sent.filter(row=>row.kind==='human-steer').length).toBe(1);
- const observed=await inspect(),steered=observed.sent.find(row=>row.kind==='human-steer');
- assert.equal(observed.sent.filter(row=>row.kind==='human-context').length,0);
+ // While a response is active the composer's Send now follows the ordinary
+ // conversation-addressed owner: it delivers into the active generation at a
+ // request boundary without creating a separate turn or applying pending policy.
+ await expect.poll(async()=>(await inspect()).sent.filter(row=>row.kind==='human-context').length).toBe(1);
+ const observed=await inspect(),steered=observed.sent.find(row=>row.kind==='human-context');
+ assert.equal(observed.sent.filter(row=>row.kind==='human-steer').length,0);
  const submitted=submissions.find(row=>row.id===steered.inputId);
  assert.ok(submitted,'The real composer submitted this exact input identity');
  assert.equal(Object.hasOwn(submitted.args,'expectedGenerationId'),false);
  assert.equal(Object.hasOwn(submitted.args,'allowNextTurn'),false);
  assert.equal(observed.contexts[current.selected].generationId,originalGeneration);
  assert.ok(observed.contexts[current.selected].inputIds.includes(steered.inputId));
- assert.ok(observed.events.some(row=>row.kind==='runtime.steering'&&row.event==='steering.applied'
-  &&row.input_id===steered.inputId&&row.target_generation_id===originalGeneration));
+ assert.ok(observed.events.some(row=>row.kind==='runtime.status'&&row.event==='input.delivered'
+  &&row.delivery==='request_boundary'&&row.input_id===steered.inputId&&row.generation_id===originalGeneration));
  assert.equal(await page.evaluate(id=>window.amplifier.getState().sessions.find(s=>s.id===id).fileAccessPending,current.selected),true,'Guidance does not apply the pending file policy');
  await expect(page.getByText('Not sent',{exact:true})).toHaveCount(0);
  const expiredResponse=await call('capability.request',{sessionId:current.selected,effects:['file_access'],scopes:['local'],reason:'Will expire at Stop'},'stale-request');

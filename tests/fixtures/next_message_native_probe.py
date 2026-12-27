@@ -186,6 +186,7 @@ async def run(root, regression=False, binding=False, lifecycle=False, model_divi
         configured.append({**other, 'id': 'alternate'})
     (shared/'settings.yaml').write_text(yaml.safe_dump({'bundle': {'active': bundles[0], 'app': []},
         'web_bundles': {'excluded': list(APPENDED_DEFAULTS)},
+        **({'chat_helpers': {'auto_name': False, 'suggested_messages': False}} if model_divider else {}),
         **({'config': {'providers': configured}} if binding else {}),
         'sources': {'modules': {'loop-live': loop, 'context-simple': context,
             ('provider-openai' if binding else 'provider-fixture'): str(provider.parent),

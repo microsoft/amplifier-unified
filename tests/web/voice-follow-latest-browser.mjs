@@ -214,7 +214,8 @@ try {
  await page.screenshot({path:'/tmp/unified-voice-follow-latest-mobile.png'});
  await action('call.end');await page.getByRole('button',{name:'End call',exact:true}).waitFor({state:'hidden'});
  await workReady();
- const endedReading=await captureReading();await append(call,2);await page.waitForTimeout(250);
+ await expect.poll(()=>pane.evaluate(el=>JSON.parse(sessionStorage.getItem('amplifier.chat-reading.v1')||'{}')[el.dataset.sessionId]?.mode)).toBe('follow-tail');
+ await scrollBack();const endedReading=await captureReading();await append(call,2);await page.waitForTimeout(250);
  await checkReading(endedReading,'Ending the call restores normal reading behavior');
  const result=await(await page.request.get(url+'/fixture')).json();assert.deepEqual(result.sent,[]);assert.deepEqual(errors,[]);
  console.log('Voice view passed: live transcript growth, late earlier-bubble growth with newer replies visible, alternating speech without delegation, deliberate scrollback, other chat isolation, paused position on return, explicit latest resumes, mobile/reduced motion and hangup restores reading behavior. Synthetic signaling only; no physical audio acceptance.');
