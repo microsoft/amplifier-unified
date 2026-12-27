@@ -219,7 +219,7 @@ try{
  await act('view.update',{patch:{workSurface:'workspace',workWorkspaceId:workspaceId}});await workspaceReady();
  await expect(landing).toHaveAttribute('data-view','brief');await expect(landing.locator(`.a-work-card[data-session-id="${workspaceChat}"]`)).toBeVisible();
  await page.screenshot({path:join(output,'workspace-chats.png')});
- report.checks.push('Workspace Chats uses unified Home grouped cards with search below workspace tabs and no redundant toolbar/Work view switcher; Work/Files/Settings retain their separate content and have no chat demand; workspace Chats survives chat visits');
+ report.checks.push('Workspace Chats uses unified Home grouped cards with search below workspace tabs and no redundant toolbar/Work view switcher; Files and Settings tabs retain their separate content and have no chat demand; workspace Chats survives chat visits');
 
  // Home and the workspace tab share presentation, not query or reading state.
  const otherWorkspace=(await act('workspace.list',{query:initial.paths.two})).result.items.find(row=>row.path===initial.paths.two);

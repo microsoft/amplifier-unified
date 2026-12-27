@@ -140,8 +140,8 @@ try{
   assert.equal(m.help.position,'absolute');assert.equal(m.help.clip,'rect(0px, 0px, 0px, 0px)');assert.equal(m.help.clipPath,'inset(50%)');
   assert.ok(m.help.width<=1&&m.help.height<=1,'User-requested visible hint is absent');
  };
- // A truly new chat has workspace and agent controls above the writing rows.
- // Keep this explicit instead of relying on the fixture's initial selection.
+ // A truly new chat shows the workspace control above the writing rows and omits
+ // the agent picker when no custom agents are configured. Keep this explicit.
  const checkNewChat=async target=>{
   const selected=await target.evaluate(()=>window.amplifier.getState().selectedSessionId);
   const drafted=await target.evaluate(()=>window.amplifier.dispatch('session.draft',{}));

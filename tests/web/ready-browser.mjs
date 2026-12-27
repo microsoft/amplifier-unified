@@ -257,11 +257,20 @@ try{
   ...(ring.inward<=ring.width?[]:[`${ring.inward}px inside, farther than its ${ring.width}px width`]),
   ...ring.cut.map(by=>'cut by '+by),...ring.covered.map(by=>'covered by '+by)];
  const focus=async(locator,label)=>{
-  await locator.focus();await page.keyboard.press('Tab');
-  if(await page.evaluate(()=>!document.activeElement||document.activeElement===document.body)){
-   await locator.focus();await page.keyboard.press('Shift+Tab');await page.keyboard.press('Tab');
+  const isLastTabbable=await locator.evaluate(el=>{
+   const selector='a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
+   const visible=[...document.querySelectorAll(selector)].filter(node=>{
+    if(node.closest('[hidden],[inert],[aria-hidden="true"]'))return false;
+    const style=getComputedStyle(node);
+    return style.display!=='none'&&style.visibility!=='hidden'&&node.getClientRects().length>0;
+   });
+   return visible.length>0&&visible[visible.length-1]===el;
+  });
+  await locator.focus();
+  if(isLastTabbable){
+   await page.keyboard.press('Shift+Tab');await page.keyboard.press('Tab');
   }else{
-   await page.keyboard.press('Shift+Tab');
+   await page.keyboard.press('Tab');await page.keyboard.press('Shift+Tab');
   }
   await expect(locator).toBeFocused();await expect(locator).toBeInViewport();
   const bounds=await locator.boundingBox();

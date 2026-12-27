@@ -32,7 +32,6 @@ try{
  }
  const [a,b]=workspaces;
  const [aChat,bChat]=chats;
- const workspaceModes=new Map();
  // Keep the destination chat outside the bounded Recent shortcut page.
  for(let index=0;index<25;index++)assert.equal((await action('session.create',{workspace:a.path,title:'Recent filler '+index})).accepted,true);
  await action('session.select',{id:aChat});
@@ -275,7 +274,7 @@ try{
   await expect(page.getByRole('button',{name:'Remove draft.txt',exact:true})).toBeVisible();
  const fixtureState=await (await page.request.get(url+'/fixture')).json();assert.deepEqual(fixtureState.sent,[]);assert.deepEqual(fixtureState.stopped,[aChat]);
  assert.equal(fixtureState.registeredWorkspaces.length,3);assert.notEqual(aChat,bChat);assert.deepEqual(errors,[]);
- const result={status:'passed',appearanceEvidence,workspaceModes:Object.fromEntries(workspaceModes),scenarios:['destination absent from pinned/recent','navigation muted idle, accent working/unread and danger attention; workspace cards show equivalent status with current card markers','independent workspace Studio/Focus choices survive return and reload','repeated workspace clicks','shared navigation action','header/body/sidebar/card coherence','details/files scope','active chat preserved','draft and attachment preserved','new chat destination','no return controls or working strip','named file preview on desktop/mobile','late preview cannot navigate','explicit same-chat reopen and stop','all chats scope','no sends'],screenshots:out};
+ const result={status:'passed',appearanceEvidence,scenarios:['destination absent from pinned/recent','navigation muted idle, accent working/unread and danger attention; workspace cards show equivalent status with current card markers','repeated workspace clicks','shared navigation action','header/body/sidebar/card coherence','details/files scope','active chat preserved','draft and attachment preserved','new chat destination','no return controls or working strip','named file preview on desktop/mobile','late preview cannot navigate','explicit same-chat reopen and stop','all chats scope','no sends'],screenshots:out};
  await writeFile(out+'/observations.json',JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify(result));
 }catch(error){failure=error;if(page)try{await page.screenshot({path:out+'/failure.png'})}catch(e){failure=new AggregateError([error,e],'Workspace assertion and failure capture',{cause:error})}throw failure}
 finally{await finishFixture({label:'Workspace switching fixture',close:[['Workspace switching browser',()=>browser?.close()]],stop:stopFixture,originalError:failure})}
