@@ -230,10 +230,17 @@ class ExternalTextCollector:
     def __init__(self, allowed):
         self.allowed, self.sent, self.connections = allowed, [], 0
         self.session_id = 'synthetic-text-participant'
+        self.initialization_metadata = {}
 
     async def connect(self, binding, save_binding, *, mcp_providers=None, source=None):
         self.connections += 1
         await save_binding({'sessionId': self.session_id})
+
+    def sync_endpoint(self, endpoint):
+        self.endpoint = endpoint
+
+    def verify_enrolled_instance(self):
+        pass
 
     def source_metadata(self, input_id, actor, sid):
         assert input_id in self.allowed, 'Only seeded external question inputs may be sent'

@@ -45,6 +45,7 @@ class MediaRuntime:
     """Real host send/encoder/checkpoint adapters; no worker or provider."""
     send = RuntimeManager.send
     _admitting_input = RuntimeManager._admitting_input
+    _check_input_interruption = RuntimeManager._check_input_interruption
     _start_and_request_input = RuntimeManager._start_and_request_input
     has_input_admission = RuntimeManager.has_input_admission
 
@@ -330,6 +331,7 @@ async def test_question_answer_actual_loop_creates_native_provenance_and_pixels(
     class LoopTransport:
         send = RuntimeManager.send
         _admitting_input = RuntimeManager._admitting_input
+        _check_input_interruption = RuntimeManager._check_input_interruption
         _start_and_request_input = RuntimeManager._start_and_request_input
         has_input_admission = RuntimeManager.has_input_admission
 

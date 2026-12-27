@@ -300,6 +300,7 @@ def test_separate_application_never_inherits_producer_runtime_or_source_override
         commands.append([str(x) for x in command])
         if 'lock' in command: (output/'collector-project/uv.lock').write_text('version=1\n')
     monkeypatch.setattr(candidate, 'run', run)
+    monkeypatch.setattr(candidate, '_run_uv_with_retry', run)
     candidate.prepare_collection(distributions=tmp_path, host_resolution=host, source=source,
                                  output=output, application_checkout=checkout)
     manifest = tomllib.loads((output/'collector-project/pyproject.toml').read_text())
@@ -348,6 +349,7 @@ def test_initial_source_choices_are_captured_and_new_observed_freeze_is_bound(tm
             (output / 'collection/collection.json').write_text(json.dumps({'authored_sources': [
                 {'uri': uri + '#subdirectory=behaviors/example.yaml', 'revision': 'a' * 40}]}))
     monkeypatch.setattr(candidate, 'run', run)
+    monkeypatch.setattr(candidate, '_run_uv_with_retry', run)
     result = candidate.candidate(distributions=tmp_path, host_resolution=host, source=source,
                                  output=output, application_checkout=checkout, freeze_only=True,
                                  source_overrides=path)
@@ -490,6 +492,7 @@ def test_collection_captures_declared_features_before_invoking_collector(tmp_pat
             # A caller changing its input mid-build cannot change the admitted declaration.
             path.write_text('{}')
     monkeypatch.setattr(candidate, 'run', run)
+    monkeypatch.setattr(candidate, '_run_uv_with_retry', run)
     candidate.prepare_collection(distributions=tmp_path, host_resolution=host, source=source,
                                  output=output, application_checkout=checkout, configuration=path)
     snapshot = output / 'runtime-configuration.json'

@@ -278,7 +278,8 @@ async def test_original_job_reclaims_allocation_before_queue_link_after_restart(
     config = environments.configuration(app)[0]
     allocated = environments.prepare(app.data_dir, receipt['senderSessionId'], scope(app)['workspaceId'],
         job['actor'], job['source'], job['backendKey'], receipt['requestId']+':start:0',
-        config.get('installationId'), config, job['profileId'], job['resourceRequest'], job['timingRequest'])
+        config.get('installationId'), config, job['profileId'], job['resourceRequest'], job['timingRequest'],
+        job.get('workspaceArchivePolicy'))
     assert not job.get('resourceId') and not backend
     recovered = app.test_queue = TestQueue(app); recovered.start = lambda: None
     await drive(recovered)

@@ -156,7 +156,7 @@ async def test_exact_recovery_allocation_survives_lower_cap(app,queue,backend):
     await configure(app,maxEnvironmentsPerChat=2)
     await submit(app,'recover',independent=True)
     receipt=record(queue,app,'recover');job=receipt['job'];config=environments.configuration(app)[0]
-    row=environments.prepare(app.data_dir,receipt['senderSessionId'],scope(app)['workspaceId'],job['actor'],job['source'],job['backendKey'],receipt['requestId']+':start:0',config.get('installationId'),config,job['profileId'],job['resourceRequest'],job['timingRequest'])
+    row=environments.prepare(app.data_dir,receipt['senderSessionId'],scope(app)['workspaceId'],job['actor'],job['source'],job['backendKey'],receipt['requestId']+':start:0',config.get('installationId'),config,job['profileId'],job['resourceRequest'],job['timingRequest'],job.get('workspaceArchivePolicy'))
     extra=environments.prepare(app.data_dir,receipt['senderSessionId'],scope(app)['workspaceId'],job['actor'],job['source'],job['backendKey'],'manual-other')
     await configure(app,maxEnvironmentsPerChat=1)
     await drive(queue)
