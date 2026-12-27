@@ -6,7 +6,7 @@ import {isAbsolute,relative,resolve,sep} from 'node:path';
 import {createHash} from 'node:crypto';
 import {chromium,expect} from '@playwright/test';
 import assert from 'node:assert/strict';
-import {openSettingsPage} from '../../.build/web-client/tests/browser-settings.mjs';
+import {openSettingsPage} from './browser-settings.mjs';
 import {ownFixture,finishFixture} from './fixture-lifecycle.mjs';
 const pair=process.env.AMPLIFIER_TEST_UPDATE_RESTART_PAIR==='1';
 const fixturePath=fileURLToPath(new URL('../../tests/fixtures/update_restart_server.py',import.meta.url));
@@ -115,6 +115,10 @@ try{
   };
  }
  await page.goto(boot.url);await page.waitForSelector('#amp-one');await openSettingsPage(page,'updates');
+ const advanced=page.locator('[data-part="ecosystem-update-details"]');
+ await expect(advanced).not.toHaveAttribute('open','');
+ await advanced.locator(':scope>summary').click();
+ await expect(advanced).toHaveAttribute('open','');
  const blockers=page.locator('[data-part="update-blockers"]'),restart=page.locator('.a-update-force-restart'),entry=restart.locator('[data-action="updates.forceRestart"]');
  const overview=page.locator('[data-part="application-update"]').first();
  const flatRows=async realRows=>{

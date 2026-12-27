@@ -1,5 +1,5 @@
 import {openChatAdvancedPage,showFixtureConversation} from './browser-chat-pages.mjs';
-import {openSettingsDialog,openSettingsPage,openPhoneNotificationSettings} from '../../.build/web-client/tests/browser-settings.mjs';
+import {openSettingsDialog,openSettingsPage,openPhoneNotificationSettings,visibleSettingsSections} from './browser-settings.mjs';
 import {settingsToolObservations} from './settings-tool-observations.mjs';
 import {settingsSections} from '../../.build/web-client/src/settings-navigation.js';
 import {createSettingsReloadObservation} from './settings-reload-observation.mjs';
@@ -132,9 +132,10 @@ try{
  await expect(footer.getByRole('button',{name:'Save destination',exact:true})).toBeVisible();await back();await route('diagnostics');
  await page.locator('.a-diagnostic-destinations button').filter({hasText:'Mobile diagnostics draft'}).click();await route('diagnostics/destination');assert.equal(await page.getByLabel('Server URL',{exact:true}).inputValue(),'https://fixture.invalid');
  // Every existing destination remains reachable through narrow navigation.
+ const offeredSections=visibleSettingsSections(await state());
  for(const width of [320,390,736,960,1280]){
   await page.setViewportSize({width,height:844});await expect(root).toHaveAttribute('data-compact',String(width<960));
-  for(const section of settingsSections)for(const [destination]of section.pages){
+  for(const section of offeredSections)for(const [destination]of section.pages){
    await openSettingsPage(page,destination);
    assert.ok(await page.locator('.a-dialog').evaluate(el=>el.scrollWidth<=el.clientWidth+1),'Horizontal overflow: '+width+' '+destination);
   }

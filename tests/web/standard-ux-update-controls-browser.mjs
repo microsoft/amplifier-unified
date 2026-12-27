@@ -6,7 +6,7 @@ import {fileURLToPath} from 'node:url';
 import {mkdir,writeFile} from 'node:fs/promises';
 import assert from 'node:assert/strict';
 import {chromium,expect} from '@playwright/test';
-import {openSettingsPage} from '../../.build/web-client/tests/browser-settings.mjs';
+import {openSettingsPage} from './browser-settings.mjs';
 const root=fileURLToPath(new URL('../../',import.meta.url)),out=process.env.AMPLIFIER_TEST_ARTIFACTS;
 if(!out)throw Error('Owned AMPLIFIER_TEST_ARTIFACTS is required');
 await mkdir(out,{recursive:true});
@@ -30,6 +30,10 @@ for(const [id,width,height,mode] of variants){
   // gesture still owned by this pointer, keyboard or touch variant (no dispatch).
   await openSettingsPage(page,'updates',{activate:(_label,control)=>activate(control)});
   await expect(page.locator('.a-settings-experience')).toHaveAttribute('data-settings-page','updates');
+  const advanced=page.locator('[data-part="ecosystem-update-details"]');
+  await expect(advanced).not.toHaveAttribute('open','');
+  await activate(advanced.locator(':scope>summary'));
+  await expect(advanced).toHaveAttribute('open','');
   const state=async()=>{const response=await page.request.get(boot.url+'/fixture/update-restart');assert.ok(response.ok());return response.json()};
   const blockers=page.locator('[data-part="update-blockers"]'),restart=page.locator('.a-update-force-restart'),entry=restart.locator('[data-action="updates.forceRestart"]');
   await expect(entry).toHaveText('Interrupt work and restart');await expect(entry).toBeVisible();

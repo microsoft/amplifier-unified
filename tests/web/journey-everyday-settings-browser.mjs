@@ -60,7 +60,7 @@ await runJourney({name:'everyday-settings',fixture:'settings_ui_server.py'},asyn
  await step('Find the notification settings by search and turn two of them on',async()=>{
   await sections.getByRole('searchbox',{name:'Find a setting',exact:true}).fill('alerts');
   await expect(sections.getByRole('status')).toHaveText('1 setting found');
-  await sections.getByRole('button',{name:'Notifications Appearance & notifications',exact:true}).click();
+  await sections.getByRole('button',{name:/^Notifications\b.*Appearance & notifications/}).click();
   await expect(heading('Notifications')).toBeVisible();
   await checkbox('Response badge').click();
   await expect(checkbox('Response badge')).toBeChecked();

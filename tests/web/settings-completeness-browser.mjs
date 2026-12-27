@@ -1,5 +1,5 @@
 import {finishFixture} from './fixture-lifecycle.mjs';
-import {openSettingsPage,openPhoneNotificationSettings} from '../../.build/web-client/tests/browser-settings.mjs';
+import {openSettingsPage,openPhoneNotificationSettings,visibleSettingsSections} from './browser-settings.mjs';
 import {settingsToolObservations} from './settings-tool-observations.mjs';
 import {settingsSections} from '../../.build/web-client/src/settings-navigation.js';
 import {startSettingsFixture,readAppearance,settledAppearance} from './settings-fixture.mjs';
@@ -157,14 +157,15 @@ try{
  await page.getByRole('button',{name:/Fixture catalog tool.*disconnected/i}).waitFor();
  const server=(await settingsToolObservations(page)).servers[0];assert.deepEqual(server.args,['--read-only','--verbose']);assert.deepEqual(server.env,{TOOL_KEY:'FIXTURE_KEY'});
  await page.reload();await page.getByRole('button',{name:/Fixture catalog tool.*disconnected/i}).waitFor();
- // Every declared destination is reachable by pointer and remains inside the
+ // Every offered destination is reachable by pointer and remains inside the
  // dialog on small phones, tablets, desktop, and both appearance schemes.
  let layouts=0;
+ const offeredSections=visibleSettingsSections(await state());
  for(const scheme of ['light','dark']){
   await openSettingsPage(page,'appearance');await presentation('scheme',scheme);
   for(const width of [320,390,736,1280]){
    await page.setViewportSize({width,height:900});
-   for(const section of settingsSections)for(const [id] of section.pages){
+   for(const section of offeredSections)for(const [id] of section.pages){
     if(id==='diagnostics'&&!diagnosticNavigation.length){
      // The route paints optimistically while diagnostics config is still
      // demand-loaded. Hold that one real navigation to distinguish route entry
@@ -223,7 +224,7 @@ try{
  await openSettingsPage(page,'notifications');await page.screenshot({animations:'disabled',path:'/tmp/settings-notifications-final.png'});
  await openSettingsPage(page,'providers');await page.screenshot({animations:'disabled',path:'/tmp/settings-providers-final.png'});
  assert.deepEqual(errors,[]);
- console.log(JSON.stringify({destinations:settingsSections.reduce((count,section)=>count+section.pages.length,0),layouts,notificationPersistence:true,privateDrafts:true,voicePersistence:true,skinPersistence:true,catalogToConnection:true,browserErrors:0}));
+ console.log(JSON.stringify({destinations:offeredSections.reduce((count,section)=>count+section.pages.length,0),layouts,notificationPersistence:true,privateDrafts:true,voicePersistence:true,skinPersistence:true,catalogToConnection:true,browserErrors:0}));
 }catch(error){
  failure=error;
  console.error(error);
