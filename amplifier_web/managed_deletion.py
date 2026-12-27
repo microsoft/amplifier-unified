@@ -1629,7 +1629,9 @@ def _sync_pending_cleanup_state(app):
     purge_tasks = getattr(app, 'deletion_purge_tasks', None)
     in_flight = {sid for sid, task in purge_tasks.items() if not task.done()} if isinstance(purge_tasks, dict) else set()
     sync_in_flight = getattr(app, '_deletion_sync_in_flight', None)
-    if isinstance(sync_in_flight, set):
+    if isinstance(sync_in_flight, dict):
+        in_flight |= {sid for sid, fut in sync_in_flight.items() if not fut.done()}
+    elif isinstance(sync_in_flight, set):
         in_flight |= sync_in_flight
     items = pending_cleanup_summary(app.db, in_flight_ids=in_flight)
     if items:
@@ -2235,6 +2237,8 @@ def has_pending_purges(app):
     if isinstance(tasks, dict) and any(not t.done() for t in tasks.values()):
         return True
     sync_in_flight = getattr(app, '_deletion_sync_in_flight', None)
+    if isinstance(sync_in_flight, dict) and any(not f.done() for f in sync_in_flight.values()):
+        return True
     if isinstance(sync_in_flight, set) and bool(sync_in_flight):
         return True
     futures = getattr(app, '_deletion_worker_futures', None)
@@ -2284,8 +2288,10 @@ async def _run_serialized_cleanup(app, sid, value, held, *, deferred_out=None):
             purge_lock.release()
 
 
-async def _run_background_purge(app, sid, value, held):
+async def _run_background_purge(app, sid, value, held, *, _started=None):
     """Serialize background purges off the request path; release locks only after thread settlement."""
+    if _started is not None:
+        _started['entered'] = True
     error = None
     deferred = {'locks': False}
     try:
@@ -2343,6 +2349,9 @@ async def wait_pending_purges(app, *, timeout=None):
         tasks = getattr(app, 'deletion_purge_tasks', None)
         if isinstance(tasks, dict):
             pending.extend(t for t in list(tasks.values()) if not t.done())
+        sync_in_flight = getattr(app, '_deletion_sync_in_flight', None)
+        if isinstance(sync_in_flight, dict):
+            pending.extend(f for f in list(sync_in_flight.values()) if not f.done())
         futures = getattr(app, '_deletion_worker_futures', None)
         if isinstance(futures, set):
             pending.extend(f for f in list(futures) if not f.done())
@@ -2365,11 +2374,19 @@ def _schedule_background_purge(app, sid, value, held):
     if tasks is None:
         tasks = {}
         app.deletion_purge_tasks = tasks
-    task = asyncio.create_task(_run_background_purge(app, sid, value, held))
+    started = {'entered': False}
+    task = asyncio.create_task(_run_background_purge(app, sid, value, held, _started=started))
     tasks[sid] = task
-    def _cleanup_entry(finished, registry=tasks, key=sid):
+    def _cleanup_entry(finished, registry=tasks, key=sid, locks=held, state=started):
         if registry.get(key) is finished:
             registry.pop(key, None)
+        if not state['entered']:
+            # Task was cancelled before the coroutine executed its first line; release held locks explicitly.
+            try:
+                cause = asyncio.CancelledError() if finished.cancelled() else finished.exception()
+                _release_all(locks, cause=cause)
+            except Exception:
+                LOG.exception('Pre-start background deletion lock release failed for %s', key)
     task.add_done_callback(_cleanup_entry)
     return task
 
@@ -2521,7 +2538,7 @@ async def dispatch(app, action, args, origin, include_state, history=None):
         # while holding app.lock. If another writer mutated SQLite or added new $resource
         # roots during off-thread planning, re-verify adoption off-lock in a bounded loop.
         deferred_error = None
-        sync_in_flight_added = False
+        sync_in_flight_fut = None
         for attempt in range(3):
             need_off_lock_recheck = None
             async with app.lock:
@@ -2597,12 +2614,12 @@ async def dispatch(app, action, args, origin, include_state, history=None):
                         app._publish_changes(globals=('pendingDeletionCleanups',))
                         return {'accepted': True, 'result': {'id': sid, 'deleted': True, 'cleanupPending': False}, **({'state': app.browser_state()} if include_state else {})}
                     if deferred_error is None:
-                        sync_set = getattr(app, '_deletion_sync_in_flight', None)
-                        if sync_set is None:
-                            sync_set = set()
-                            app._deletion_sync_in_flight = sync_set
-                        sync_set.add(sid)
-                        sync_in_flight_added = True
+                        sync_map = getattr(app, '_deletion_sync_in_flight', None)
+                        if not isinstance(sync_map, dict):
+                            sync_map = {}
+                            app._deletion_sync_in_flight = sync_map
+                        sync_in_flight_fut = asyncio.get_running_loop().create_future()
+                        sync_map[sid] = sync_in_flight_fut
                     _sync_pending_cleanup_state(app)
                     app._publish_changes(globals=('pendingDeletionCleanups',))
                     break
@@ -2631,10 +2648,12 @@ async def dispatch(app, action, args, origin, include_state, history=None):
             error = str(exc)
             error_exc = exc
         finally:
-            if sync_in_flight_added:
-                sync_set = getattr(app, '_deletion_sync_in_flight', None)
-                if isinstance(sync_set, set):
-                    sync_set.discard(sid)
+            if sync_in_flight_fut is not None:
+                sync_map = getattr(app, '_deletion_sync_in_flight', None)
+                if isinstance(sync_map, dict) and sync_map.get(sid) is sync_in_flight_fut:
+                    sync_map.pop(sid, None)
+                if not sync_in_flight_fut.done():
+                    sync_in_flight_fut.set_result(None)
         async with app.lock:
             had_pending = bool(app._state.get('pendingDeletionCleanups'))
             if not error:
