@@ -256,8 +256,13 @@ try{
   ...(ring.style==='solid'&&ring.width>=2?[]:['not a solid ring of at least 2px']),
   ...(ring.inward<=ring.width?[]:[`${ring.inward}px inside, farther than its ${ring.width}px width`]),
   ...ring.cut.map(by=>'cut by '+by),...ring.covered.map(by=>'covered by '+by)];
- const focus=async(locator,label)=>{
-  await locator.focus();await page.keyboard.press('Tab');await page.keyboard.press('Shift+Tab');
+ const focus=async(locator,label,{boundary}={})=>{
+  await locator.focus();
+  if(boundary==='end'){
+   await page.keyboard.press('Shift+Tab');await page.keyboard.press('Tab');
+  }else{
+   await page.keyboard.press('Tab');await page.keyboard.press('Shift+Tab');
+  }
   await expect(locator).toBeFocused();await expect(locator).toBeInViewport();
   const bounds=await locator.boundingBox();
   assert.ok(bounds&&bounds.width>0&&bounds.height>0,label+': focused control has painted dimensions');
@@ -570,8 +575,7 @@ try{
   else{assert.notEqual(geometry.outline,'none');assert.ok(rgb(geometry.outlineColor)[3]>0,'Forced colors retains selected outline')}
   await textLeaves(row.locator('.a-nav-chat-title > span'),'Selected navigation title');
   await textLeaves(workspaceRow.locator('.a-workspace-label > [data-scroll-title]:first-child > span'),'Workspace navigation title');
-  await textLeaves(rail.getByRole('group',{name:'Sidebar view',exact:true}).getByRole('button',{name:'Browse',exact:true}),'Sidebar selected view');
-  await textLeaves(rail.getByRole('group',{name:'Sidebar view',exact:true}).getByRole('button',{name:'Status',exact:true}),'Sidebar unselected view');
+  await textLeaves(rail.locator('.a-sidebar-modes .a-nav-search-launch'),'Sidebar search launch');
   await noOverflow(rail,'Visible sidebar rail');
   if(rename){
    await details.click();
@@ -595,8 +599,11 @@ try{
   await action('view.update',{patch:{workSurface:surface,workWorkspaceId:workspace.id,workWorkspaceTab:'chats',
    workHomeScope:'all',workHomeFilter:'all',workHomeQuery:'',navExpanded:false,navPinned:false}});
   await expect(work).toHaveAttribute('data-landing',surface);
-  const brief=work.getByRole('group',{name:'Work view',exact:true}).getByRole('button',{name:'Overview',exact:true});
-  await brief.click();await expect(work).toHaveAttribute('data-view','brief');
+  if(surface==='home'){
+   const brief=work.getByRole('group',{name:'Work view',exact:true}).getByRole('button',{name:'Overview',exact:true});
+   await brief.click();
+  }
+  await expect(work).toHaveAttribute('data-view','brief');
   await expect.poll(()=>work.locator('.a-work-card,.a-landing-chat').count()).toBeGreaterThan(0);
  };
  for(const scheme of ['light','dark'])for(const width of [1600,390]){
@@ -606,8 +613,10 @@ try{
   for(const surface of ['home','workspace']){
    phase('landing',{scheme,width,surface});await enter(surface);
    await textLeaves(work.getByRole('heading',{level:1}),'Native '+surface+' heading');
-   const brief=work.getByRole('group',{name:'Work view',exact:true}).getByRole('button',{name:'Overview',exact:true});
-   await contrast(brief,surface+' selected view');await focus(brief,surface+' view');
+   const activeControl=surface==='home'
+    ?work.getByRole('group',{name:'Work view',exact:true}).getByRole('button',{name:'Overview',exact:true})
+    :work.getByRole('tablist',{name:'Workspace sections',exact:true}).getByRole('tab',{name:'Chats',exact:true});
+   await contrast(activeControl,surface+' selected view');await focus(activeControl,surface+' view');
    await noOverflow(work,surface);await staticArt(surface);
    if(width===1600&&((surface==='home'&&scheme==='light')||(surface==='workspace'&&scheme==='dark')))
     await shot(`ready-${surface}-${scheme}-${width}`);
@@ -625,7 +634,7 @@ try{
   assert.equal(primary.stroke,primary.color,'Actual Send icon stroke uses its measured ink');
   const primaryFill=await paint(send);
   await contrast(input,'Composer container');await textLeaves(input,'Composer text');
-  await composerFocus(`${scheme}-${width}`);await focus(send,'Send');
+  await composerFocus(`${scheme}-${width}`);await focus(send,'Send',{boundary:'end'});
   const add=page.getByRole('button',{name:'Add attachments',exact:true});
   const model=page.getByRole('button',{name:'Model and reasoning settings',exact:true});
   for(const control of [add,send,model]){await expect(control).toBeVisible();await expect(control).toBeInViewport();await expect(control).toBeEnabled()}
@@ -649,14 +658,14 @@ try{
  check('system-scheme',{follows:['light','dark']});
  await page.setViewportSize({width:1600,height:1000});await presentation({scheme:'dark',decorations:true});
  phase('reduced-motion');await page.emulateMedia({reducedMotion:'reduce'});await staticArt('Reduced motion');
- await composerFocus('Reduced motion');await focus(send,'Reduced-motion Send');await sidebar({rename:false});await end('Reduced-motion end');
+ await composerFocus('Reduced motion');await focus(send,'Reduced-motion Send',{boundary:'end'});await sidebar({rename:false});await end('Reduced-motion end');
  phase('decorations-off');await presentation({decorations:false});await expect(app).toHaveAttribute('data-decorations','off');
- await staticArt('Decorations off chat',true);await composerFocus('Decorations off');await focus(send,'Decorations-off Send');
+ await staticArt('Decorations off chat',true);await composerFocus('Decorations off');await focus(send,'Decorations-off Send',{boundary:'end'});
  await selection(reading(),'Decorations-off selection');
  await sidebar({rename:false});await end('Decorations-off end');
  await enter('home');await staticArt('Decorations off Home',true);await enter('chat');
  phase('forced-colors');await presentation({decorations:true});await page.emulateMedia({forcedColors:'active'});
- await staticArt('Forced colors chat',true);await composerFocus('Forced colors');await focus(send,'Forced-colors Send');
+ await staticArt('Forced colors chat',true);await composerFocus('Forced colors');await focus(send,'Forced-colors Send',{boundary:'end'});
  await selection(reading(),'Forced-colors selection');await sidebar({rename:false,forced:true});
  await end('Forced-colors end',{forced:true});await enter('workspace');await staticArt('Forced colors workspace',true);
  await page.emulateMedia({forcedColors:'none',reducedMotion:'no-preference'});

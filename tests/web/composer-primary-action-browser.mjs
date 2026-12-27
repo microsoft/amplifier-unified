@@ -56,10 +56,12 @@ try{
  await primary.click();await matches('Start voice call','call.start','audio-lines');
  await page.evaluate(()=>{window.delayMicrophone=false;window.releaseMicrophone()});
  await primary.click();await matches('End voice call','call.end','x');
- // Screen sharing during a call is offered by the computer chooser beside
- // the message box; the chat's Advanced page no longer has Computer access.
- await page.locator('.a-composer').getByRole('button',{name:'Computer',exact:true}).click();
- const chooser=page.getByRole('dialog',{name:'Where should I work?',exact:true});
+ // Screen sharing during a call is offered from the composer's Add menu
+ // computer chooser; the chat's Advanced page no longer has Computer access.
+ await page.locator('.a-composer').getByRole('button',{name:'Add attachments',exact:true}).click();
+ const addMenu=page.getByRole('dialog',{name:'Add to your message',exact:true});
+ await addMenu.getByRole('button',{name:/^(Connect a computer|Choose computer)/}).click();
+ const chooser=page.getByRole('dialog',{name:/^(Connect a computer|Where should I work\?)$/});
  await expect(chooser.getByRole('button',{name:'Share screen — view only',exact:true})).toBeVisible();
  await chooser.getByRole('button',{name:'Close computer chooser',exact:true}).click();
  await expect(chooser).toHaveCount(0);

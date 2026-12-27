@@ -60,6 +60,10 @@ async def main(home):
                                         'metadata': copy.deepcopy(metadata), 'supported': True}}
         return result
     async def probe(manager, action, args, workspace):
+        if action == 'helper.complete':
+            # Background prompt-suggestion inference is outside model discovery;
+            # decline without spawning or flagging unexpected discovery.
+            raise ValueError('Chat helper inference is disabled in synthetic voice fixture')
         if (action not in discovery['calls']
                 or action not in {'providers.models', 'providers.schema'}
                 or args.get('id', 'fixture') != 'fixture'

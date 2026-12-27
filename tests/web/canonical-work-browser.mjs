@@ -139,7 +139,10 @@ try{
   return projection.status==='ready'&&projection.current===true&&projection.receipt?.scope==='recent-events'&&
    projection.hostInstanceId===priorProjection.hostInstanceId&&projection.sessionId===priorProjection.sessionId&&
    projection.receipt.generation>priorProjection.receipt.generation&&
-   typeof projection.receipt.windowKey==='string'&&projection.receipt.windowKey!==priorProjection.receipt.windowKey;
+   typeof projection.receipt.windowKey==='string'&&projection.receipt.windowKey===priorProjection.receipt.windowKey&&
+   projection.receipt.itemCount>priorProjection.receipt.itemCount&&
+   projection.receipt.scannedBytes>priorProjection.receipt.scannedBytes&&
+   projection.receipt.scannedEvents>priorProjection.receipt.scannedEvents;
  },{timeout:15000}).toBe(true);
  await checkGroups(['canonical@before','canonical@interim','canonical@final']);
  assert.deepEqual(await order(),['before','before','interim','interim','final','final']);

@@ -126,7 +126,7 @@ try{
  await next.click();await expect(card).toHaveAttribute('data-session-id',scopedFirst);
  await next.click();const scopedSecond=await identity();
  await page.getByRole('button',{name:'Open workspace',exact:true}).click();
- await expect(page.getByRole('group',{name:'Workspace view',exact:true})).toBeVisible();
+ await expect(page.getByRole('tablist',{name:'Workspace sections',exact:true})).toBeVisible();
  await expect(page.locator('.a-nav-chat.is-selected')).toHaveCount(0);
  await home();await expect(card).toHaveAttribute('data-session-id',scopedSecond);
  await page.getByLabel('Search your work',{exact:true}).fill('Beta 000');

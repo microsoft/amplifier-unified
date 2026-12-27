@@ -49,9 +49,9 @@ try{
  await action('view.update',{patch:{workSurface:'home',workHomeView:'brief',workHomePages:{idle:9}}});
  await expect(page.locator('.a-home-recent .a-work-card')).toHaveCount(0);
  await expect(page.locator('[data-sidebar-section=recent] .a-nav-chat')).toHaveCount(0);
- await page.getByRole('button',{name:'Status',exact:true}).click();
- await expect(page.locator('[data-status-group=idle] .a-nav-chat')).toHaveCount(1);
- await page.getByRole('button',{name:'Browse',exact:true}).click();
+ await page.getByRole('button',{name:'Activity view',exact:true}).click();
+ await expect(page.locator('[data-status-group=idle] .a-nav-chat')).toHaveCount(2);
+ await page.getByRole('button',{name:'Back to Browse',exact:true}).click();
  await openRecentFilters(page);await expect(age).toHaveValue('0');
  await page.screenshot({path:'/tmp/unified-age-home.png'});
  await action('session.pin',{id:selected,pinned:false});
@@ -131,7 +131,8 @@ try{
  await age.focus();await age.press('End');
  await expect.poll(()=>workspaceCards.count()).toBeGreaterThan(1);
  await age.press('Home');await expect(workspaceCards).toHaveCount(0);
- assert.equal(await workspaceArea.locator('.a-home-toolbar').count(),1);
+ assert.equal(await workspaceArea.locator('.a-home-query').count(),1);
+ assert.equal(await workspaceArea.locator('.a-home-toolbar').count(),0);
  await action('view.update',{patch:{workSurface:'chats'}});
  await expect(grouping).toHaveValue('status');await expect(age).toHaveValue('0');await expect(search).toHaveValue('Beta');await expect(area.getByRole('status')).toHaveText('3 chats found');
  await age.focus();await age.press('End');await grouping.selectOption('recent');

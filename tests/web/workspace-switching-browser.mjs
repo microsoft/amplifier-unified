@@ -32,7 +32,6 @@ try{
  }
  const [a,b]=workspaces;
  const [aChat,bChat]=chats;
- const workspaceModes=new Map();
  // Keep the destination chat outside the bounded Recent shortcut page.
  for(let index=0;index<25;index++)assert.equal((await action('session.create',{workspace:a.path,title:'Recent filler '+index})).accepted,true);
  await action('session.select',{id:aChat});
@@ -57,8 +56,8 @@ try{
   await expect(card.getByRole('heading',{level:3,name:workspace.name+' chat',exact:true})).toBeVisible();
   await expect(card.locator('button[data-action="session.select"]')).toBeVisible();
   await expect(body.locator(`[data-session-id="${otherChat}"]`)).toHaveCount(0);
-  if(workspaceModes.has(workspace.id))await expect(body.getByRole('group',{name:'Work view',exact:true})
-   .getByRole('button',{name:workspaceModes.get(workspace.id),exact:true})).toHaveAttribute('aria-pressed','true');
+  await expect(body.getByRole('tablist',{name:'Workspace sections',exact:true})).toBeVisible();
+  await expect(body.getByRole('group',{name:'Work view',exact:true})).toHaveCount(0);
   const current=await state();assert.equal(current.selectedSessionId,aChat);assert.equal(current.selectedWorkspaceId,a.id);
   await expect(page.getByRole('status').filter({hasText:'Project A chat · Working…'})).toHaveCount(0);
   await expect(page.getByRole('button',{name:/^Back(?: to chat)?$/})).toHaveCount(0);
@@ -72,24 +71,22 @@ try{
  await expect(idleWorkspaceStatus).toBeVisible();await expect(idleWorkspaceStatus.locator('svg')).toBeVisible();
  await expectColor(idleWorkspaceStatus,'--a-muted');
  await shortcut(a).click();await expectWorkspace(a,b);
- // Brief hides working-card footers. Choose Studio through its public control
- // before checking the visible status, never infer visibility from its CSS.
- await body.getByRole('group',{name:'Work view',exact:true}).getByRole('button',{name:'Overview',exact:true}).click();
- workspaceModes.set(a.id,'Overview');await expectWorkspace(a,b);
+ // Overview hides compact running-strip footers; filtering to Working shows
+ // the full card footer and its visible accent Working status.
+ await body.getByRole('group',{name:'Filter work',exact:true}).getByRole('button',{name:/^Working/}).click();
  const activeCardStatus=body.locator(`article.a-work-card[data-session-id="${aChat}"] .a-work-status`);
  await expect(activeCardStatus).toBeVisible();
  await expect(activeCardStatus).toHaveAttribute('data-kind','working');await expect(activeCardStatus).toHaveText('Working');
  await expectColor(activeCardStatus,'--a-accent');
+ await body.getByRole('button',{name:'Clear status filter',exact:true}).click();
  // Force optimistic UI to lead the persisted action, as on a busy host.
  await page.route('**/api/actions',async route=>{const request=route.request().postDataJSON();if(request?.action==='view.update'&&request.args?.patch?.workSurface==='workspace')await new Promise(resolve=>setTimeout(resolve,250));await route.continue()});
  await shortcut(b).click();await expectWorkspace(b,a);
- await body.getByRole('group',{name:'Work view',exact:true}).getByRole('button',{name:'One at a time',exact:true}).click();
- workspaceModes.set(b.id,'One at a time');await expectWorkspace(b,a);
  await shortcut(a).click();await expectWorkspace(a,b);
  // Agent-visible shared action uses the same navigation state as sidebar clicks.
  await action('view.update',{patch:{workSurface:'workspace',workWorkspaceId:b.id,workWorkspaceTab:'chats'}});await expectWorkspace(b,a);
- await body.getByRole('button',{name:'Details',exact:true}).click();await expect(body.getByText(b.path,{exact:true})).toBeVisible();
- await body.getByRole('button',{name:'Files',exact:true}).click();await expect(body.getByRole('button',{name:'Project B.txt',exact:true})).toBeVisible();await expect(body.getByRole('button',{name:'Project A.txt',exact:true})).toHaveCount(0);
+ await body.getByRole('tab',{name:'Settings',exact:true}).click();await expect(body.getByText(b.path,{exact:true})).toBeVisible();
+ await body.getByRole('tab',{name:'Files',exact:true}).click();await expect(body.getByRole('button',{name:'Project B.txt Read-only preview',exact:true})).toBeVisible();await expect(body.getByRole('button',{name:/^Project A\.txt/})).toHaveCount(0);
  await shortcut(a).click();await expectWorkspace(a,b);
  await shortcut(b).click();await expectWorkspace(b,a);
  await page.screenshot({path:out+'/project-b-while-a-working.png'});
@@ -122,8 +119,8 @@ try{
  await mkdir(path.join(a.path,'docs','nested'));
  await browseFiles();
  // Refresh the Files mount after adding a synthetic directory.
- await body.getByRole('button',{name:'Details',exact:true}).click();
- await body.getByRole('button',{name:'Files',exact:true}).click();
+ await body.getByRole('tab',{name:'Settings',exact:true}).click();
+ await body.getByRole('tab',{name:'Files',exact:true}).click();
  await body.getByRole('button',{name:'docs',exact:true}).click();
  // Hold before host execution to prove folder/parent controls cannot advance
  // independently of the one pending preview intent.
@@ -177,7 +174,7 @@ try{
  }
  // The normal Cancel remains available after explicitly opening a running chat.
  // The control is named "Cancel response"; its action is still conversation.stop.
- await composer.fill('');await page.getByRole('button',{name:'Remove draft.txt',exact:true}).click();
+ await page.getByRole('button',{name:'Remove draft.txt',exact:true}).click();await composer.fill('');
  await action('canvas.visibility',{sessionId:aChat,canvasId:(await state()).canvas.id,open:false});
  await page.getByRole('button',{name:'Cancel response',exact:true}).click();
  await expect.poll(async()=>(await (await page.request.get(url+'/fixture')).json()).stopped).toEqual([aChat]);
@@ -252,14 +249,16 @@ try{
   assert.equal((await state()).selectedSessionId,aChat);
   assert.ok((await state()).attention.sessions[recentId]);
   // Work and errors retain precedence over unread in both views.
-  for(const [status,kind,token,cardLabel,cardToken] of [['working','working','--a-accent','Working','--a-accent'],['error','attention','--a-danger','Needs attention','--a-ink']]){
+  for(const [status,kind,token,cardLabel,cardToken,filterButton] of [['working','working','--a-accent','Working','--a-accent',/^Working/],['error','attention','--a-danger','Needs attention','--a-ink',null]]){
    await page.request.post(url+'/fixture/activity',{data:{sessionId:recentId,status}});
    await expect(recentStatus).toHaveAttribute('data-kind',kind);
    await expect(recentStatus.locator('svg')).toBeVisible();
    await expect(recentStatus.locator('.a-navigation-unread')).toHaveCount(0);
    await expectColor(recentStatus,token);
+   if(filterButton)await body.getByRole('group',{name:'Filter work',exact:true}).getByRole('button',{name:filterButton}).click();
    await expectCardStatus(kind,cardLabel,cardToken);
    await expect(workspaceRow.getByText('New response',{exact:true})).toHaveCount(0);
+   if(filterButton)await body.getByRole('button',{name:'Clear status filter',exact:true}).click();
   }
   await page.request.post(url+'/fixture/activity',{data:{sessionId:recentId,status:'idle'}});
   await expectCardStatus('unread','New response','--a-muted');await expectUnread(recentStatus);
@@ -275,7 +274,7 @@ try{
   await expect(page.getByRole('button',{name:'Remove draft.txt',exact:true})).toBeVisible();
  const fixtureState=await (await page.request.get(url+'/fixture')).json();assert.deepEqual(fixtureState.sent,[]);assert.deepEqual(fixtureState.stopped,[aChat]);
  assert.equal(fixtureState.registeredWorkspaces.length,3);assert.notEqual(aChat,bChat);assert.deepEqual(errors,[]);
- const result={status:'passed',appearanceEvidence,workspaceModes:Object.fromEntries(workspaceModes),scenarios:['destination absent from pinned/recent','navigation muted idle, accent working/unread and danger attention; workspace cards show equivalent status with current card markers','independent workspace Studio/Focus choices survive return and reload','repeated workspace clicks','shared navigation action','header/body/sidebar/card coherence','details/files scope','active chat preserved','draft and attachment preserved','new chat destination','no return controls or working strip','named file preview on desktop/mobile','late preview cannot navigate','explicit same-chat reopen and stop','all chats scope','no sends'],screenshots:out};
+ const result={status:'passed',appearanceEvidence,scenarios:['destination absent from pinned/recent','navigation muted idle, accent working/unread and danger attention; workspace cards show equivalent status with current card markers','repeated workspace clicks','shared navigation action','header/body/sidebar/card coherence','details/files scope','active chat preserved','draft and attachment preserved','new chat destination','no return controls or working strip','named file preview on desktop/mobile','late preview cannot navigate','explicit same-chat reopen and stop','all chats scope','no sends'],screenshots:out};
  await writeFile(out+'/observations.json',JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify(result));
 }catch(error){failure=error;if(page)try{await page.screenshot({path:out+'/failure.png'})}catch(e){failure=new AggregateError([error,e],'Workspace assertion and failure capture',{cause:error})}throw failure}
 finally{await finishFixture({label:'Workspace switching fixture',close:[['Workspace switching browser',()=>browser?.close()]],stop:stopFixture,originalError:failure})}

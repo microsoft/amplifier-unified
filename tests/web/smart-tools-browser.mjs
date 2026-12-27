@@ -126,7 +126,7 @@ try{
  const pinned=(await action('canvas.views.inspect',{})).result.views[0];
  const opened=await action('smartTools.open',{id:'counter',tool:'counter_read'});
  await page.waitForFunction(()=>window.amplifier.getState().canvas.kind==='mcp-app');
- const frame=page.frameLocator('.a-canvas-html');
+ const frame=page.frameLocator('.a-canvas-html').frameLocator('iframe');
  try{await frame.getByText('Parent isolated',{exact:true}).waitFor({timeout:12000})}catch(e){console.log(await page.locator('.a-canvas-body').innerText());console.log(await frame.locator('body').innerText());throw e}
  assert.equal(await frame.locator('body').getAttribute('data-theme'),'dark','System appearance must initialize the official MCP App with the resolved dark theme');
  assert.equal(await frame.locator('body').getAttribute('data-display-mode'),'inline','Theme updates must retain the complete host context');
@@ -297,7 +297,7 @@ try{
  await appearanceChange('scheme','system',()=>page.getByRole('radiogroup',{name:'Color mode',exact:true}).getByRole('radio',{name:'System',exact:true}).check());
  await appearanceLayout('balanced');
  await page.getByRole('button',{name:'Close panel',exact:true}).click();
- await action('canvas.close',{});
+ await action('canvas.tabClose',{id:savedId});
  const reopen=action('canvas.select',{id:savedId});
  await page.evaluate(()=>window.setSystemTheme(false));
  await reopen;
@@ -319,6 +319,7 @@ try{
  }finally{await reopenedBody.dispose()}
  assert.equal((await operations()).filter(o=>o.target?.name==='counter_add').length,2,'Closing Details does not replay tool work');
  // Drive launch results through retained operations, not the App's startup read.
+ const activeFrame=page.frameLocator('[data-canvas-slot-active="true"] .a-canvas-html').frameLocator('iframe');
  const openProbe=async(callbackCase,probeId)=>{
   const called=await action('smartTools.call',{id:'counter',name:'counter_read',arguments:{callback_case:callbackCase,probe_id:probeId}});
   await expect.poll(async()=>(await operation(called.operationId))?.status).toBe('completed');
@@ -326,7 +327,7 @@ try{
   await action('smartTools.open',{id:'counter',tool:'counter_read',operationId:called.operationId});
   await expect.poll(()=>callbackEvents.filter(row=>row.kind==='tool-result'&&row.probeId===probeId).length).toBe(1);
   const received=callbackEvents.find(row=>row.kind==='tool-result'&&row.probeId===probeId);
-  await frame.locator('body[data-startup-ready="true"]').waitFor();
+  await activeFrame.locator('body[data-startup-ready="true"]').waitFor();
   assert.deepEqual(received.value,expected);
   assert.equal(received.value.count,5);
   return received;
@@ -334,18 +335,18 @@ try{
  for(const callbackCase of ['normal','result-throw','result-reject']){
   const received=await openProbe(callbackCase,'probe-'+callbackCase);
   const callsBefore=(await operations()).filter(row=>row.target?.name==='counter_read').length;
-  const fresh=await frame.locator('body').evaluate(()=>window.fixtureRead());
+  const fresh=await activeFrame.locator('body').evaluate(()=>window.fixtureRead());
   assert.equal(fresh.structuredContent.count,5,'A failed result callback must not disable the App bridge');
   assert.equal((await operations()).filter(row=>row.target?.name==='counter_read').length,callsBefore+1);
   const contextsBefore=callbackEvents.filter(row=>row.kind==='host-context'&&row.documentId===received.documentId).length;
-  const nextTheme=await frame.locator('body').getAttribute('data-theme')==='dark'?'light':'dark';
+  const nextTheme=await activeFrame.locator('body').getAttribute('data-theme')==='dark'?'light':'dark';
   await action('view.update',{patch:{scheme:nextTheme}});
   await expect.poll(()=>callbackEvents.filter(row=>row.kind==='host-context'&&row.documentId===received.documentId).length).toBeGreaterThan(contextsBefore);
   assert.equal(callbackEvents.filter(row=>row.kind==='tool-result'&&row.probeId===received.probeId).length,1,'Independent callbacks must not replay the launch result');
  }
  await openProbe('normal','probe-after-result-failures');
  for(const mode of ['normal','throw','reject','timeout']){
-  const oldDocument=await frame.locator('body').evaluate((_body,mode)=>{
+  const oldDocument=await activeFrame.locator('body').evaluate((_body,mode)=>{
    window.fixtureTeardownMode(mode);
    return window.fixtureCallbackEvents.find(row=>row.kind==='tool-result').documentId;
   },mode);
@@ -354,12 +355,12 @@ try{
   await expect.poll(()=>callbackEvents.filter(row=>row.documentId===oldDocument&&row.kind==='teardown').length).toBe(1);
   assert.equal(callbackEvents.filter(row=>row.documentId===oldDocument&&row.kind==='teardown-request').length,1);
   assert.equal(callbackEvents.find(row=>row.documentId===oldDocument&&row.kind==='teardown').mode,mode);
-  await expect.poll(async()=>frame.locator('body').evaluate((_body,old)=>{
+  await expect.poll(async()=>activeFrame.locator('body').evaluate((_body,old)=>{
    const current=window.fixtureCallbackEvents?.find(row=>row.kind==='tool-result')?.documentId;
    return !!current&&current!==old&&document.body.dataset.startupReady==='true';
   },oldDocument).catch(()=>false)).toBe(true);
-  await frame.locator('#count').filter({hasText:/^5$/}).waitFor();
-  const healthy=await frame.locator('body').evaluate(()=>window.fixtureRead());
+  await activeFrame.locator('#count').filter({hasText:/^5$/}).waitFor();
+  const healthy=await activeFrame.locator('body').evaluate(()=>window.fixtureRead());
   assert.equal(healthy.structuredContent.count,5);
   await expect(page.locator('.a-mcp-status')).toHaveAttribute('data-phase','ready');
   assert.equal(callbackEvents.filter(row=>row.documentId===oldDocument&&row.kind==='teardown').length,1,'One teardown request per old bridge');
@@ -368,10 +369,10 @@ try{
  // A saved view cannot silently acquire a replacement server configuration.
  await action('smartTools.configure',{id:'counter',name:'Changed counter',command:'invalid-command',args:[]});
  await expect.poll(async()=>(await observations()).servers.find(s=>s.id==='counter')?.command).toBe('invalid-command');
- await frame.getByRole('button',{name:'Add one'}).click();
+ await activeFrame.getByRole('button',{name:'Add one'}).click();
  await page.getByText('This server configuration changed. The saved document is retained; review the connection in Settings and open a new tool view.',{exact:true}).waitFor();
- await frame.getByRole('button',{name:'Read media'}).click();
- await frame.locator('#resource').filter({hasText:'configuration changed'}).waitFor();
+ await activeFrame.getByRole('button',{name:'Read media'}).click();
+ await activeFrame.locator('#resource').filter({hasText:'configuration changed'}).waitFor();
  const expectedCallbackErrors=new Set(['FIXTURE_RESULT_THROW','FIXTURE_RESULT_REJECT','FIXTURE_TEARDOWN_THROW','FIXTURE_TEARDOWN_REJECT']);
  assert.deepEqual(errors.filter(e=>!e.includes('configuration changed')&&!expectedCallbackErrors.has(e)),[]);
 }catch(error){failure=await recordCanvasInputFailure(page,error,{outputDir:evidence,label:'smart-tools'});throw failure}

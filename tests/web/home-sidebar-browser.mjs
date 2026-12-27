@@ -34,14 +34,19 @@ try{
  const siteNavigation=page.getByRole('navigation',{name:'Site navigation',exact:true});
  const homeButton=siteNavigation.getByRole('button',{name:'Home',exact:true});
  const brand=page.getByRole('button',{name:'Amplifier Home',exact:true});
- const sidebarView=sidebar.getByRole('group',{name:'Sidebar view',exact:true});
+ const sidebarModes=sidebar.locator('.a-sidebar-modes');
+ const activityToggle=()=>sidebarModes.getByRole('button',{name:/^(Activity view|Back to Browse)$/});
  const newChat=sidebar.getByRole('button',{name:'New chat',exact:true});
  const newChatStyle=()=>newChat.evaluate(node=>{
   const box=node.getBoundingClientRect(),style=getComputedStyle(node);
   return {x:box.x,y:box.y,width:box.width,height:box.height,padding:style.padding,background:style.backgroundColor,color:style.color,font:style.font,borderRadius:style.borderRadius};
  });
  const choose=mode=>home.getByRole('group',{name:'Work view'}).getByRole('button',{name:{Brief:'Overview',Focus:'One at a time'}[mode]||mode,exact:true}).click();
- const switchTo=mode=>sidebarView.getByRole('button',{name:mode,exact:true}).click();
+ const switchTo=async mode=>{
+  const want=mode==='Status';
+  if(((await state()).view.navMode==='status')!==want)await activityToggle().click();
+  await expect(activityToggle()).toHaveAttribute('aria-pressed',String(want));
+ };
  const ready=async()=>{await expect(home).toBeVisible();await expect(home).not.toContainText('Loading your work\u2026')};
  const goHome=async()=>{await homeButton.click();await ready()};
  const settled=()=>expect.poll(async()=>Object.keys((await shell()).navigationResourcePending||{}).length).toBe(0);
@@ -60,7 +65,7 @@ try{
  const oneRow=async()=>{
   await expect.poll(()=>sidebar.evaluate(node=>{const rail=node.getBoundingClientRect();return [...node.querySelectorAll('.a-sidebar-modes button')].every(button=>{const box=button.getBoundingClientRect();return box.left>=rail.left&&box.right<=rail.right})})).toBe(true);
   const boxes=await sidebar.locator('.a-sidebar-modes button').evaluateAll(nodes=>nodes.map(node=>{const r=node.getBoundingClientRect();return {top:r.top,bottom:r.bottom,left:r.left,right:r.right}}));
-  assert.equal(boxes.length,3);assert.ok(boxes.every(box=>Math.abs(box.top-boxes[0].top)<2));
+  assert.equal(boxes.length,3);assert.ok(boxes.every(box=>Math.abs((box.top+box.bottom)/2-(boxes[0].top+boxes[0].bottom)/2)<2));
   assert.ok(boxes.every((box,i)=>!i||box.left>=boxes[i-1].right-1));
   const rail=await sidebar.boundingBox();assert.ok(boxes.every(box=>box.left>=rail.x&&box.right<=rail.x+rail.width));
   assert.ok(await newChat.evaluate(node=>{const r=node.getBoundingClientRect();return node.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2))}));
@@ -111,7 +116,7 @@ try{
   await expect.poll(()=>scroller.evaluate(node=>node.scrollTop)).toBeGreaterThan(0);
   const bottom=await positions();
   assert.equal(bottom['.a-sidebar-modes'],top['.a-sidebar-modes']);assert.equal(bottom['.a-work-footer'],top['.a-work-footer']);
-  assert.ok(bottom['.a-nav-search-launch']<top['.a-nav-search-launch']);assert.ok(bottom['.a-chat-age-filter']<top['.a-chat-age-filter']);
+  assert.equal(bottom['.a-nav-search-launch'],top['.a-nav-search-launch']);assert.ok(bottom['.a-chat-age-filter']<top['.a-chat-age-filter']);
   await inspectFooter('compact-footer-'+width);await resetScroll();
   await page.screenshot({path:join(output,'compact-desktop-'+width+'.png')});
  }
@@ -163,11 +168,10 @@ try{
  const homeStyle=await homeButton.evaluate(node=>{const style=getComputedStyle(node);return {background:style.backgroundColor,border:style.borderWidth}});
  assert.deepEqual(homeStyle,{background:'rgba(0, 0, 0, 0)',border:'0px'},'Home uses the existing unboxed icon treatment');
  const initialNewChatStyle=await newChatStyle();
- const track=await sidebarView.evaluate(node=>{const style=getComputedStyle(node),box=node.getBoundingClientRect();return {background:style.backgroundColor,outline:style.boxShadow,radius:parseFloat(style.borderRadius),bottom:box.bottom}});
- assert.notEqual(track.background,'rgba(0, 0, 0, 0)');assert.notEqual(track.outline,'none');assert.ok(track.radius>0);
- assert.ok(initialNewChatStyle.y<track.bottom&&initialNewChatStyle.y+initialNewChatStyle.height>track.bottom-40,'New chat shares the sidebar switch row');
+ const track=await sidebarModes.evaluate(node=>{const box=node.getBoundingClientRect();return {top:box.top,bottom:box.bottom}});
+ assert.ok(initialNewChatStyle.y>=track.top-1&&initialNewChatStyle.y+initialNewChatStyle.height<=track.bottom+1,'New chat shares the sidebar header action row');
  await expect(newChat).toHaveText('');
- await expect(sidebarView.getByRole('button')).toHaveCount(2);
+ await expect(sidebarModes.getByRole('button')).toHaveCount(3);
  for(const label of ['New chat','Search chats'])await expect(sidebar.getByRole('button',{name:label,exact:true})).toBeVisible();
  assert.equal(await page.locator('header #navigation-toggle').count(),1);
  assert.equal(await sidebar.getByRole('button',{name:'Close navigation',exact:true}).count(),0);
@@ -219,12 +223,10 @@ try{
  const statusStyle=await rowStyle();assert.equal(statusStyle.location,'block');
  assert.equal(statusStyle.text,workspaceName);assert.equal(statusStyle.height,54);
  await switchTo('Browse');await settled();
- await expect(sidebarView.getByRole('button',{name:'Browse',exact:true})).toHaveAttribute('aria-pressed','true');
- await expect(sidebarView.getByRole('button',{name:'Status',exact:true})).toHaveAttribute('aria-pressed','false');
+ await expect(activityToggle()).toHaveAttribute('aria-pressed','false');
  assert.deepEqual(await newChatStyle(),initialNewChatStyle);
- await sidebarView.getByRole('button',{name:'Status',exact:true}).focus();await page.keyboard.press('Space');await settled();
- await expect(sidebarView.getByRole('button',{name:'Status',exact:true})).toHaveAttribute('aria-pressed','true');
- await expect(sidebarView.getByRole('button',{name:'Browse',exact:true})).toHaveAttribute('aria-pressed','false');
+ await activityToggle().focus();await page.keyboard.press('Space');await settled();
+ await expect(activityToggle()).toHaveAttribute('aria-pressed','true');
  assert.deepEqual(await newChatStyle(),initialNewChatStyle);
  await switchTo('Browse');await settled();
  assert.deepEqual(await rowStyle(),statusStyle);
@@ -296,7 +298,7 @@ try{
  await expect(working.getByRole('button',{name:/^Working/})).toHaveAttribute('aria-expanded','false');
  await expect.poll(async()=>(await shell()).workStatusIdle?.index).toBe(1);
  await page.reload();await ready();await settled();
- await expect(sidebar.getByRole('button',{name:'Status',exact:true})).toHaveAttribute('aria-pressed','true');
+ await expect(activityToggle()).toHaveAttribute('aria-pressed','true');
  await expect(home.getByLabel('Search your work',{exact:true})).toHaveValue('no matching home query');
  assert.deepEqual((await shell()).workStatusIdle.items.map(row=>row.id),saved);
  assert.equal((await state()).selectedSessionId,selected);
@@ -374,7 +376,7 @@ try{
  }
  await page.setViewportSize({width:390,height:844});await page.screenshot({path:join(output,'phone-brief.png')});
  await page.emulateMedia({forcedColors:'active'});await page.getByRole('button',{name:'Open navigation',exact:true}).click();
- await expect(sidebar.getByRole('button',{name:'Status',exact:true})).toBeVisible();await page.screenshot({path:join(output,'phone-forced-colors.png')});
+ await expect(activityToggle()).toBeVisible();await page.screenshot({path:join(output,'phone-forced-colors.png')});
  report.checks.push('Phone/tablet sidebar stays below the header; Escape and header control work; chat/search/new-chat close it; 320px and forced colors remain usable');
  assert.deepEqual(report.errors,[]);
  report.build=JSON.parse(await readFile(join(root,'amplifier_web/static/build.json'),'utf8'));report.passed=true;

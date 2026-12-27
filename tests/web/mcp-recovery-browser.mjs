@@ -133,7 +133,7 @@ try{
  const launch=await action('smartTools.call',{id:'recovery',name:'counter_add',arguments:{amount:7}});
  await expect.poll(async()=>(await (await page.request.get(url+'/api/smart-tools/operations/'+launch.operationId)).json()).status,{timeout:15000}).toBe('completed');
  await operation('smartTools.open',{id:'recovery',tool:'counter_add',operationId:launch.operationId});
- const frame=page.frameLocator('.a-mcp-app-viewer iframe');
+ const frame=page.frameLocator('.a-mcp-app-viewer iframe').frameLocator('iframe');
  await expect(frame.locator('body')).toHaveAttribute('data-booted','true');
  await expect(frame.locator('#count')).toHaveText('7');
  const snapshot=()=>page.evaluate(()=>{const state=window.amplifier.getState(),row=state.canvasArtifacts.find(row=>row.id===state.canvas.id);return {id:row.id,body:row.body,messageId:row.messageId,artifacts:state.canvasArtifacts.length,session:state.selectedSessionId,launch:state.canvas.mcp.operationId,arguments:state.canvas.mcp.toolArguments,grants:state.canvas.mcp.allowedTools}});
@@ -216,7 +216,7 @@ try{
  await second.getByRole('textbox',{name:'Message Amplifier'}).waitFor();
  await second.evaluate(async before=>{await window.amplifier.dispatch('session.select',{id:before.session});await window.amplifier.dispatch('canvas.select',{id:before.id});},before);
  await dismissFixtureSetup(second,'second client');
- const other=second.frameLocator('.a-mcp-app-viewer iframe');
+ const other=second.frameLocator('.a-mcp-app-viewer iframe').frameLocator('iframe');
  await expect(other.getByRole('heading',{name:'Original saved document'})).toBeVisible();
  await other.getByRole('textbox',{name:'Unfinished tool input'}).fill('Other client keeps this');
  await other.locator('body').evaluate(body=>body.dataset.preserved='original-node');
@@ -235,7 +235,7 @@ try{
  await expect(frame.getByRole('textbox',{name:'Unfinished tool input'})).toHaveValue('Current client keeps this on contract-only approval');
  assert.equal(await mutations(),2);
  const ungranted=await frame.locator('body').evaluate(async()=>{try{await window.fixtureCall('counter_extra');return 'unexpected success'}catch(error){return error.message}});
- assert.match(ungranted,/not granted/);
+ assert.match(ungranted,/not granted|not available to the App/);
  // A healthy tool keeps optional review in Canvas details, leaving its view clear.
  await expect(page.getByRole('button',{name:'Review tool changes',exact:true})).toBeHidden();
  await options.click();

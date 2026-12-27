@@ -128,7 +128,7 @@ try{
  const scopeAfter=await saved(page);
  assert.equal(scopeAfter.selectedSessionId,scopeBefore.selectedSessionId);assert.equal(scopeAfter.selectedWorkspaceId,scopeBefore.selectedWorkspaceId);assert.deepEqual(scopeAfter.view,scopeBefore.view);assert.deepEqual(scopeAfter.canvas,scopeBefore.canvas);
  await expect(pinned.getByRole('button',{name:'New chat in '+b.path,exact:true})).toHaveCount(1);
- await expect(section.getByRole('button',{name:'New chat in '+b.path,exact:true})).toHaveCount(1);
+ await expect(section.getByRole('button',{name:'New chat in '+b.path,exact:true})).toHaveCount(0);
  await action('session.pin',{id:sid,pinned:true});
  await expect(page.locator(`[data-sidebar-section=recent] [data-session-id="${sid}"]`)).toHaveCount(1);
  workspaceRegion=pinned;
@@ -159,7 +159,7 @@ try{
  await activity('idle');await action('workspace.pin',{id:a.id,pinned:false});
  const order=()=>pinned.locator('[data-order-id]').evaluateAll(rows=>rows.map(row=>row.dataset.orderId));
  await expect.poll(order).toEqual(['workspace:'+b.id,'session:'+sid]);
- await expect(section.getByRole('button',{name:'New chat in '+b.path,exact:true})).toHaveCount(1);
+ await expect(section.getByRole('button',{name:'New chat in '+b.path,exact:true})).toHaveCount(0);
  await pinned.getByRole('button',{name:'Reorder Original chat',exact:true}).focus();
  await page.keyboard.press('ArrowUp');
  await expect.poll(order).toEqual(['session:'+sid,'workspace:'+b.id]);
@@ -328,12 +328,12 @@ try{
  assert.equal(touchScopeAfter.library.sessionCount,baseline);
  const touchPinCalls=calls.slice(touchCallStart).flatMap(call=>call.action==='shell.command'?[{action:call.args.action,args:call.args.args}]:[call]);
  assert.equal(touchPinCalls.some(call=>['session.select','session.create','conversation.send','workspace.select'].includes(call.action)),false,'Touch workspace pin actions must not select or execute a conversation');
- const touchNew=touch.locator('[data-sidebar-section=workspaces]').getByRole('button',{name:'New chat in '+b.path,exact:true});
+ const touchNew=touch.locator('[data-sidebar-section=workspaces]').getByRole('button',{name:'New chat in '+a.path,exact:true});
  await expect(touchNew).toBeVisible();await expect(touchNew).toHaveCSS('opacity','1');
  await touchNew.click({trial:true});
  const box=await touchNew.boundingBox();assert.ok(box.width>=44&&box.height>=44);
  await tap(touchNew);
- await expect.poll(async()=>(await saved(touch)).view.newSessionDraft.workspace).toBe(b.path);
+ await expect.poll(async()=>(await saved(touch)).view.newSessionDraft.workspace).toBe(a.path);
  assert.equal((await saved(touch)).library.sessionCount,baseline);await expect.poll(async()=>(await saved(touch)).view.navExpanded).toBe(false);
  await touch.screenshot({path:out+'/touch.png'});
  await cdp.send('Emulation.setEmitTouchEventsForMouse',{enabled:false});

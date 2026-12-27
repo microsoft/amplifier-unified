@@ -3,6 +3,7 @@ import './composer-test-helpers.mjs';
 import {settledAppearance,updateAppearance} from './settings-fixture.mjs';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
+import {existsSync} from 'node:fs';
 import {mkdir,writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import assert from 'node:assert/strict';
@@ -13,7 +14,10 @@ const out=process.env.AMPLIFIER_TEST_OUTPUT;
 if(!out)throw Error('Set AMPLIFIER_TEST_OUTPUT to an owned evidence directory.');
 const launch={headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH}:{}),
  ...(process.env.DTU_CHROMIUM_SINGLE_PROCESS==='1'?{args:['--no-zygote','--single-process','--disable-gpu']}:{})};
-const fixture=spawn(process.env.AMPLIFIER_TEST_PYTHON||fileURLToPath(new URL('../../.venv/bin/python',import.meta.url)),[fileURLToPath(new URL('../../tests/fixtures/empty_host_ui_server.py',import.meta.url)),'--chat-controls','--navigation-history'],{stdio:['ignore','pipe','inherit']});
+const webModules=fileURLToPath(new URL('./node_modules',import.meta.url));
+const clientModules=fileURLToPath(new URL('../../.build/web-client/node_modules',import.meta.url));
+const fixtureEnv={...process.env,...(process.env.AMPLIFIER_SHELL_NODE_MODULES?{}:!existsSync(path.join(clientModules,'playwright'))&&existsSync(path.join(webModules,'playwright'))?{AMPLIFIER_SHELL_NODE_MODULES:webModules}:{})};
+const fixture=spawn(process.env.AMPLIFIER_TEST_PYTHON||fileURLToPath(new URL('../../.venv/bin/python',import.meta.url)),[fileURLToPath(new URL('../../tests/fixtures/empty_host_ui_server.py',import.meta.url)),'--chat-controls','--navigation-history'],{stdio:['ignore','pipe','inherit'],env:fixtureEnv});
 let browser,page,scenarioFailure,settingsDiagnostic,providerDiagnostic;
 // Observation only: no dispatch replacement, state mutation, retry or changed assertion.
 function observeSettingsClose(page){
@@ -748,7 +752,7 @@ try{
   ()=>back.click(),()=>forward.click(),
   async()=>{await menu.click();await placeRow(page,{kind:'home'}).click()},
   ()=>headerHome.click(),()=>page.getByRole('button',{name:'Amplifier Home',exact:true}).click(),
-  ()=>page.getByRole('group',{name:'Workspace view',exact:true}).getByRole('button',{name:'Files',exact:true}).click(),
+  ()=>page.getByRole('tablist',{name:'Workspace sections',exact:true}).getByRole('tab',{name:'Files',exact:true}).click(),
  ]){
   await providerDiagnostic.mark(cancelledWorkspaceRoutes===0?'before-first-back':'before-trigger-'+cancelledWorkspaceRoutes);
   await trigger();
@@ -810,10 +814,10 @@ try{
   const measurement=await newChat.evaluate(button=>{
    const style=getComputedStyle(button),box=button.getBoundingClientRect(),rail=button.closest('.a-nav-rail').getBoundingClientRect(),
     modes=button.closest('.a-sidebar-modes'),row=modes.getBoundingClientRect(),icon=button.querySelector('svg').getBoundingClientRect(),round=n=>Math.round(n*100)/100;
-   const siblings=[...modes.querySelectorAll('[aria-label="Sidebar view"]>button')].map(node=>node.getBoundingClientRect());
+   const siblings=[...modes.querySelectorAll(':scope > button')].filter(node=>node!==button).map(node=>node.getBoundingClientRect());
    return {text:button.textContent.trim(),native:button.tagName==='BUTTON',insideModes:button.parentElement===modes,
     box:{x:round(box.x-rail.x),y:round(box.y-rail.y),width:round(box.width),height:round(box.height)},
-    sameRow:siblings.length===2&&siblings.every(other=>Math.abs(other.top-box.top)<2&&other.right<=box.left),
+    sameRow:siblings.length===2&&siblings.every(other=>Math.abs((other.top+other.bottom)/2-(box.top+box.bottom)/2)<2&&other.right<=box.left),
     contained:box.left>=row.left&&box.right<=row.right&&box.left>=rail.left&&box.right<=rail.right
      &&box.top>=Math.max(0,rail.top)&&box.bottom<=Math.min(innerHeight,rail.bottom),
     hit:button.contains(document.elementFromPoint(box.left+box.width/2,box.top+box.height/2)),
