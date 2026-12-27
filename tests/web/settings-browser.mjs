@@ -287,7 +287,7 @@ print(base64.b64encode(out.getvalue()).decode())
  await expect.poll(async()=>(await readAppearance(page)).preview).toBe(null);
  assert.deepEqual((await settledAppearance(page)).theme,beforeDrop.theme);
  assert.deepEqual(errors,[]);
- console.log(JSON.stringify({attentionTrail:true,informationalNoticesDoNotBadge:true,noticeReviewPersists:true,compactGroupedUpdates:true,narrowerModalBreakpoint:true,typedFolderPath:true,registeredBundlePicker:true,actionSpacing:true,focusedPages:true,wildcardFilters:true,filterRetainsSelection:true,inlineBundleRadio:true,inlineAddModule:true,singleModelSelector:true,providerResult:true,providerDragOrder:true,activeRoutingEdit:true,inlineCheckbox:true,mobileFullscreen:true,noHorizontalOverflow:true,liveModuleConfig:true,liveModuleToggle:true,folderBrowser:true,fileDrop:true,browserErrors:errors.length}));
+ console.log(JSON.stringify({attentionTrail:true,informationalNoticesDoNotBadge:true,noticeReviewPersists:true,narrowerModalBreakpoint:true,typedFolderPath:true,registeredBundlePicker:true,actionSpacing:true,focusedPages:true,wildcardFilters:true,filterRetainsSelection:true,inlineBundleRadio:true,inlineAddModule:true,singleModelSelector:true,providerResult:true,providerDragOrder:true,activeRoutingEdit:true,inlineCheckbox:true,mobileFullscreen:true,noHorizontalOverflow:true,liveModuleConfig:true,liveModuleToggle:true,folderBrowser:true,fileDrop:true,browserErrors:errors.length}));
 }catch(error){
  failure=error;
  console.error(error);

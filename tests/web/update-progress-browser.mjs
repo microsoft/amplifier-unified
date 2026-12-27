@@ -291,12 +291,12 @@ try{
  result.constraintFailure.afterReload=constraintAfterReload;
  result.constraintFailure.noUpdateEffects=true;
  await stage('app-result-stale');
- await expect(advanced.locator('[data-part="confirmed-application-result"]')).toHaveCount(0);
+ await expect(updates.locator('[data-part="update-release-summary"][data-stage="after"]')).toHaveCount(0);
  await expect(overview).not.toContainText('Application updated successfully');
  await assertCurrentHealth('protected','Component source needs review','sources');
  await stage('application-confirmed');await stage('unconfirmed-restart');
  await expect(overview).toContainText('Waiting for restart confirmation');
- await expect(advanced.locator('[data-part="confirmed-application-result"]')).toHaveCount(0);
+ await expect(updates.locator('[data-part="update-release-summary"][data-stage="after"]')).toHaveCount(0);
  await expect(overview).not.toContainText('Application updated successfully');
  await stage('clear-app-result');await page.setViewportSize({width:1280,height:950});
  // These synthetic completions end the current failure but do not establish
@@ -305,6 +305,7 @@ try{
  const adoption=await page.evaluate(()=>{const u=window.amplifier.getState().updates;return {workers:u.adoption,phase:u.phase,stage:u.sequence.stage,restarting:!!u.pendingRestart}});
  assert.deepEqual(adoption,{workers:{pendingWorkers:2,activeWorkers:2},phase:'installed',stage:'complete',restarting:false});
  await stage('installed');
+ await expect.poll(()=>page.evaluate(()=>window.amplifier.getState().updates.adoption?.pendingWorkers)).toBe(0);
  await assertCurrentHealth('unverified','Component verification is incomplete','check');
  await expect(overview.locator('#update-action-status')).not.toHaveText(constraintGuidance);
  assert.equal(await page.evaluate(()=>window.amplifier.getState().updates.diagnostics.lastFailure.reason),'runtime-source-constraint');
@@ -315,6 +316,7 @@ try{
  // Settings is a persisted client view. Do not click the covered navigation
  // toggle when reload has already restored the open Updates dialog.
  if(!await overview.isVisible())await openSettingsPage(page,'updates');
+ await expect.poll(()=>page.evaluate(()=>window.amplifier.getState().updates.adoption?.pendingWorkers)).toBe(0);
  await assertCurrentHealth('unverified','Component verification is incomplete','check');
  await page.setViewportSize({width:1280,height:950});
  await openSettingsPage(page,'appearance');
@@ -444,7 +446,7 @@ try{
  await expect(advanced.locator('summary').first()).toHaveText('Advanced details · update issue');
  assert.deepEqual(await failedHistory(),priorFailureHistory);
  assert.deepEqual((await observations()).calls,{check:2,install:0,rollback:0});
- result.statusProjection={currentOperationOwnsHeading:true,fullScopeRetained:true,boundedBatchPreview:true,syntheticActivationDoesNotProveInstallation:true,missingGraphRemainsUnverified:true,reloadConsistent:true,failedHistoryPreserved:true};
+ result.statusProjection={currentOperationOwnsHeading:true,fullScopeRetained:true,syntheticActivationDoesNotProveInstallation:true,missingGraphRemainsUnverified:true,reloadConsistent:true,failedHistoryPreserved:true};
  // Consumer-only availability cases use the same served client in an isolated
  // browser context. The maintained HTTP adapter supplies synthetic owner state;
  // event delivery is synthetic too. This does not qualify scheduler, installation,
@@ -583,6 +585,9 @@ try{
    await expect(heading.getByRole('heading',{level:4})).toHaveText(availabilityState.updates.currentStatus.title);
    const beforeNavigation=await availabilityPage.evaluate(()=>window.amplifier.getState().updates);
    const priorVisit=await availabilityPage.evaluate(()=>window.amplifier.getState().view.settingsRootVisit);
+   const navDetails=panel.locator('[data-part="ecosystem-update-details"]');
+   if(!await navDetails.evaluate(el=>el.open))await navDetails.locator('summary').first().click();
+   await expect(navDetails).toHaveAttribute('open','');
    await openSettingsPage(availabilityPage,'updates');
    await expect.poll(()=>availabilityPage.evaluate(()=>window.amplifier.getState().view.settingsRootVisit)).not.toBe(priorVisit);
    for(const [size,width,height] of [['desktop',1280,950],['mobile',320,844]]){
@@ -614,8 +619,7 @@ try{
   result.availabilityIndependence.failureObservation=await availabilityPage.evaluate(()=>{
    const state=window.amplifier?.getState(),details=document.querySelector('[data-part="ecosystem-update-details"]');
    return {phase:state?.updates?.phase,application:state?.updates?.application,currentStatus:state?.updates?.currentStatus,
-    settingsRootVisit:state?.view?.settingsRootVisit,detailsOpen:details?.open,
-    applicationLabel:document.querySelector('.a-app-update-status')?.textContent};
+    settingsRootVisit:state?.view?.settingsRootVisit,detailsOpen:details?.open};
   });
   await availabilityPage.screenshot({path:output+'-app-check-failed.png'});throw error;
  }
@@ -624,7 +628,7 @@ try{
  assert.deepEqual(await readObservations(),beforeAvailability);
  result.availabilityIndependence.originalApplicationResult=confirmedAppResult;
  result.availabilityIndependence.noUpdateEffects=true;
- assert.deepEqual(errors,[]);result.status='passed';result.checks={progress:true,componentIdentity:true,completedMilestones:true,partialSuccess:true,partialSuccessReload:true,staleAppResultExcluded:true,unconfirmedRestartExcluded:true,savedPreferences:true,unknownIntervalPreserved:true,explicitCheckFailureRetry:true,noInstallEffects:true,noPrematureActivation:true,waitingDistinct:true,activationBusy:true,duplicateInstallDisabled:true,reducedMotion:true,retryAfterFailure:true,completionRestoresControls:true,failureDistinct:true,reload:true,mobileOverflow:false};result.browserErrors=errors;result.browserVersion=browser.version();
+ assert.deepEqual(errors,[]);result.status='passed';result.checks={progress:true,partialSuccess:true,partialSuccessReload:true,staleAppResultExcluded:true,unconfirmedRestartExcluded:true,savedPreferences:true,unknownIntervalPreserved:true,explicitCheckFailureRetry:true,noInstallEffects:true,noPrematureActivation:true,waitingDistinct:true,activationBusy:true,duplicateInstallDisabled:true,reducedMotion:true,retryAfterFailure:true,completionRestoresControls:true,failureDistinct:true,reload:true,mobileOverflow:false};result.browserErrors=errors;result.browserVersion=browser.version();
  }
  }catch(error){result.status='failed';result.error=String(error);if(page)await page.screenshot({path:output+'-failed.png'});throw error}
 finally{try{await browser?.close()}finally{fixture.kill('SIGTERM');await new Promise(resolve=>{if(fixture.exitCode!==null)return resolve();const timer=setTimeout(()=>{fixture.kill('SIGKILL');resolve()},10000);fixture.once('exit',()=>{clearTimeout(timer);resolve()})});result.fixtureLog=log;await writeFile(output+'.json',JSON.stringify(result,null,2));console.log(JSON.stringify(result));}}

@@ -19,6 +19,11 @@ test('visibleSettingsSections filters native-only and password-sign-in-only page
  const nativeIds=native.flatMap(section=>section.pages.map(([id])=>id));
  assert.equal(nativeIds.includes('companion'),true);
  assert.equal(nativeIds.includes('install-app'),false);
+
+ const nativeNoCompanion=visibleSettingsSections({client:{passwordSignIn:false}},{nativeAvailable:true,nativeWindow:true,showCompanionTab:false});
+ const nativeNoCompanionIds=nativeNoCompanion.flatMap(section=>section.pages.map(([id])=>id));
+ assert.equal(nativeNoCompanionIds.includes('companion'),false);
+ assert.equal(nativeNoCompanionIds.includes('install-app'),false);
 });
 
 test('openSettingsPage navigates through cross-section parent Advanced for automation',async()=>{

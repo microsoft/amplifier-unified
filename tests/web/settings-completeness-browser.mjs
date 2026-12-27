@@ -157,7 +157,7 @@ try{
  await page.getByRole('button',{name:/Fixture catalog tool.*disconnected/i}).waitFor();
  const server=(await settingsToolObservations(page)).servers[0];assert.deepEqual(server.args,['--read-only','--verbose']);assert.deepEqual(server.env,{TOOL_KEY:'FIXTURE_KEY'});
  await page.reload();await page.getByRole('button',{name:/Fixture catalog tool.*disconnected/i}).waitFor();
- // Every declared destination is reachable by pointer and remains inside the
+ // Every offered destination is reachable by pointer and remains inside the
  // dialog on small phones, tablets, desktop, and both appearance schemes.
  let layouts=0;
  const offeredSections=visibleSettingsSections(await state());
@@ -224,7 +224,7 @@ try{
  await openSettingsPage(page,'notifications');await page.screenshot({animations:'disabled',path:'/tmp/settings-notifications-final.png'});
  await openSettingsPage(page,'providers');await page.screenshot({animations:'disabled',path:'/tmp/settings-providers-final.png'});
  assert.deepEqual(errors,[]);
- console.log(JSON.stringify({destinations:settingsSections.reduce((count,section)=>count+section.pages.length,0),layouts,notificationPersistence:true,privateDrafts:true,voicePersistence:true,skinPersistence:true,catalogToConnection:true,browserErrors:0}));
+ console.log(JSON.stringify({destinations:offeredSections.reduce((count,section)=>count+section.pages.length,0),layouts,notificationPersistence:true,privateDrafts:true,voicePersistence:true,skinPersistence:true,catalogToConnection:true,browserErrors:0}));
 }catch(error){
  failure=error;
  console.error(error);
