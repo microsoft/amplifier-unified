@@ -2396,6 +2396,7 @@ async def dispatch(app, action, args, origin, include_state, history=None):
     sid = args['id']
     held = []
     fenced_ids = set()
+    sync_in_flight_fut = None
     try:
         if action == 'session.deletePreview':
             current = await reviewed_plan(app, sid, history, include_file_stats=True, include_file_stamp=(history is None))
@@ -2538,7 +2539,6 @@ async def dispatch(app, action, args, origin, include_state, history=None):
         # while holding app.lock. If another writer mutated SQLite or added new $resource
         # roots during off-thread planning, re-verify adoption off-lock in a bounded loop.
         deferred_error = None
-        sync_in_flight_fut = None
         for attempt in range(3):
             need_off_lock_recheck = None
             async with app.lock:
@@ -2676,6 +2676,12 @@ async def dispatch(app, action, args, origin, include_state, history=None):
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise AppError(str(exc), 409) from None
     finally:
+        if sync_in_flight_fut is not None:
+            sync_map = getattr(app, '_deletion_sync_in_flight', None)
+            if isinstance(sync_map, dict) and sync_map.get(sid) is sync_in_flight_fut:
+                sync_map.pop(sid, None)
+            if not sync_in_flight_fut.done():
+                sync_in_flight_fut.set_result(None)
         for row in app.state['sessions']:
             if row['id'] in fenced_ids:
                 row.pop('_deleting', None)
