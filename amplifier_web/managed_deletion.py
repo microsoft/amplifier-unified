@@ -1862,30 +1862,109 @@ def _db_witness(db):
     )
 
 
-def _adoption_witness(db):
-    """Cheap witness tracking changes to state_resources AND durable root-bearing tables.
+def _state_resources_watermark(db):
+    """O(1) watermark of the latest state_resources row (rowid, id) for incremental attempt-2 checks."""
+    if 'state_resources' not in _tables(db):
+        return (0, None)
+    row = db.execute('SELECT rowid, id FROM state_resources ORDER BY rowid DESC LIMIT 1').fetchone()
+    return (int(row[0]), row[1]) if row is not None else (0, None)
 
-    Any insert/update in smart_tool_operations, conversation_shares, or output_records
-    could adopt an existing content-addressed resource containing an attachment, so
-    covering them alongside state_resources closes durable-root adoption gaps while
-    staying invariant across unrelated chat streaming commits.
+
+def _scan_resource_body_for_ids(home, db, rid, candidates):
+    """Read a resource body and return any matching candidate IDs; raises on unreadable body."""
+    if not candidates:
+        return set()
+    artifacts_dir = Path(home) / 'artifacts'
+    af = artifacts_dir / (rid + '.json')
+    if af.is_file() and not af.is_symlink():
+        raw = af.read_bytes()
+        return {cid for cid in candidates if cid.encode('ascii') in raw}
+    from .state_storage import resource as read_resource
+    content = _json(read_resource(db, rid))
+    return {cid for cid in candidates if cid in content}
+
+
+def _reconcile_final_attempt_adoption(home, db, value, prev_watermark, new_ram_roots):
+    """Targeted final-attempt adoption check under app.lock without false 409s on unrelated writes.
+
+    Inspects only newly inserted state_resources rows (rowid > prev_max_rowid), newly added
+    RAM roots, and SQL instr() hits across durable root tables. Preserves any adopted
+    resource/attachment and fails closed (raises ValueError) only if the watermark row
+    vanished or a newly inserted/referenced resource body cannot be read.
     """
     tables = _tables(db)
+    adopted_res = set()
+    adopted_att = set()
+    remaining_att = set(value['attachmentIds'])
+    candidate_res = set(value['resourceIds'])
+    excluded_rows = {(t, ident) for t, ident in value.get('rows', ())}
+
+    # 1. Inspect only newly inserted state_resources rows since last watermark.
+    prev_max_rowid, prev_max_id = prev_watermark
     if 'state_resources' in tables:
-        row = db.execute('SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM state_resources').fetchone()
-        res_sig = (int(row[0]), int(row[1]))
-    else:
-        res_sig = (0, 0)
-    h = hashlib.sha256()
+        if prev_max_rowid > 0:
+            check_row = db.execute('SELECT id FROM state_resources WHERE rowid=?', (prev_max_rowid,)).fetchone()
+            if check_row is None or check_row[0] != prev_max_id:
+                raise ValueError('Concurrent activity changed referenced attachments; retry deletion.')
+        new_res_ids = [r[0] for r in db.execute('SELECT id FROM state_resources WHERE rowid > ?', (prev_max_rowid,))]
+        for rid in new_res_ids:
+            if not remaining_att and not (candidate_res - adopted_res):
+                break
+            try:
+                hits = _scan_resource_body_for_ids(home, db, rid, remaining_att | (candidate_res - adopted_res))
+            except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+                raise ValueError('Concurrent activity changed referenced attachments; retry deletion.') from None
+            att_hits = hits & remaining_att
+            adopted_att |= att_hits
+            remaining_att -= att_hits
+            adopted_res |= (hits & candidate_res)
+
+    # 2. Search durable root tables with SQL instr() for deletion-owned resources and attachments.
+    durable_adopted_res = set()
     for table in ('smart_tool_operations', 'conversation_shares', 'output_records'):
-        if table in tables:
-            h.update(table.encode('ascii'))
-            for identity, val in db.execute(f'SELECT id, value FROM {table} ORDER BY id'):
-                h.update(str(identity).encode('utf-8', 'replace'))
-                h.update(b'\0')
-                h.update((val if isinstance(val, str) else str(val)).encode('utf-8', 'replace'))
-                h.update(b'\n')
-    return (res_sig, h.hexdigest())
+        if table not in tables:
+            continue
+        for aid in list(remaining_att):
+            rows = db.execute(f'SELECT id FROM {table} WHERE instr(value, ?) > 0', (aid,)).fetchall()
+            if any((table, r[0]) not in excluded_rows for r in rows):
+                adopted_att.add(aid)
+                remaining_att.discard(aid)
+        for rid in list(candidate_res - adopted_res):
+            rows = db.execute(f'SELECT id FROM {table} WHERE instr(value, ?) > 0', (rid,)).fetchall()
+            if any((table, r[0]) not in excluded_rows for r in rows):
+                adopted_res.add(rid)
+                durable_adopted_res.add(rid)
+
+    # 3. Scan bodies of any newly adopted RAM roots or durable-adopted resources for remaining attachments.
+    roots_to_scan = (set(new_ram_roots) | durable_adopted_res) if remaining_att else set()
+    for rid in roots_to_scan:
+        if not remaining_att:
+            break
+        try:
+            hits = _scan_resource_body_for_ids(home, db, rid, remaining_att)
+        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+            raise ValueError('Concurrent activity changed referenced attachments; retry deletion.') from None
+        adopted_att |= hits
+        remaining_att -= hits
+
+    # 4. Check feedback and execution/worker SQLite tables for remaining attachments.
+    if remaining_att:
+        for table, column in (
+            ('feedback_attachments', 'metadata'),
+            ('feedback_requests', 'payload'),
+            ('feedback_requests', 'receipt'),
+            ('feedback_followups', 'payload'),
+            ('feedback_followups', 'receipt'),
+        ):
+            if table in tables and remaining_att:
+                for aid in list(remaining_att):
+                    if db.execute(f'SELECT 1 FROM {table} WHERE instr({column}, ?) > 0 LIMIT 1', (aid,)).fetchone():
+                        adopted_att.add(aid)
+                        remaining_att.discard(aid)
+    if remaining_att:
+        adopted_att |= _retained_sqlite_attachments(db, value['ids'], remaining_att)
+
+    return adopted_res, adopted_att
 
 
 def _find_strings_in_obj(obj, remaining):
@@ -2223,7 +2302,7 @@ async def reviewed_plan(app, sid, history=None, *, include_file_stats=False, inc
         state, clients = _snapshot_for_plan(app, strip_deleting=strip_deleting)
         if _witness_out is not None:
             _witness_out['db_witness'] = _db_witness(app.db)
-            _witness_out['adoption_witness'] = _adoption_witness(app.db)
+            _witness_out['res_watermark'] = _state_resources_watermark(app.db)
     result = await asyncio.to_thread(_read_plan, app.data_dir, state, clients, sid, history, include_file_stats=include_file_stats, include_file_stamp=include_file_stamp)
     if _witness_out is not None:
         _witness_out['retained_root_refs'] = await asyncio.to_thread(_retained_root_refs, state, clients, result)
@@ -2595,38 +2674,25 @@ async def dispatch(app, action, args, origin, include_state, history=None):
                             _drop_adopted(app.data_dir, value, set(), ram_adopted_att)
                     if value['resourceIds'] or value['attachmentIds']:
                         now_db_witness = _db_witness(app.db)
-                        now_adoption_witness = _adoption_witness(app.db)
+                        now_res_watermark = _state_resources_watermark(app.db)
                         now_retained_refs = frozenset(collect_refs([retained, retained_clients]))
+                        prev_retained_refs = plan_witness.get('retained_root_refs', frozenset())
                         direct_adopted_res = bool(set(value['resourceIds']) & now_retained_refs)
-                        retained_roots_grew = not (now_retained_refs <= plan_witness.get('retained_root_refs', frozenset()))
-                        adoption_tables_changed = now_adoption_witness != plan_witness.get('adoption_witness')
+                        retained_roots_grew = not (now_retained_refs <= prev_retained_refs)
                         db_changed = now_db_witness != plan_witness.get('db_witness')
-                        if direct_adopted_res or retained_roots_grew or adoption_tables_changed or db_changed:
+                        if direct_adopted_res or retained_roots_grew or db_changed:
                             if attempt < 2:
                                 snap_state, snap_clients = _snapshot_for_plan(app, strip_deleting=True)
-                                need_off_lock_recheck = (snap_state, snap_clients, now_db_witness, now_adoption_witness, now_retained_refs)
+                                need_off_lock_recheck = (snap_state, snap_clients, now_db_witness, now_res_watermark, now_retained_refs)
                             else:
-                                # Bounded fallback: fail closed on attachmentIds whenever retained
-                                # RAM roots, state_resources, OR durable root tables
-                                # (smart_tool_operations, conversation_shares, output_records) changed.
-                                # Purely unrelated chat streaming commits settle attachments via
-                                # DB-side checks without causing false 409s.
-                                if value['attachmentIds'] and (direct_adopted_res or retained_roots_grew or adoption_tables_changed):
-                                    raise ValueError('Concurrent activity changed referenced attachments; retry deletion.')
-                                adopted_att_now = set()
-                                if value['attachmentIds']:
-                                    remaining_att = set(value['attachmentIds'])
-                                    tables_now = _tables(app.db)
-                                    for table, column in (('feedback_attachments', 'metadata'), ('feedback_requests', 'payload'), ('feedback_requests', 'receipt'), ('feedback_followups', 'payload'), ('feedback_followups', 'receipt')):
-                                        if table in tables_now and remaining_att:
-                                            for v, in app.db.execute('SELECT ' + column + ' FROM ' + table):
-                                                if isinstance(v, str):
-                                                    hit = {aid for aid in remaining_att if aid in v}
-                                                    adopted_att_now |= hit
-                                                    remaining_att -= hit
-                                    if remaining_att:
-                                        adopted_att_now |= _retained_sqlite_attachments(app.db, value['ids'], remaining_att)
-                                _drop_adopted(app.data_dir, value, set(value['resourceIds']), adopted_att_now)
+                                # Final attempt: inspect only what actually changed (new state_resources
+                                # rows above the recorded watermark, new RAM roots, and SQL instr() hits
+                                # in durable root tables) so ordinary saves in other chats never fail 409.
+                                prev_wm = plan_witness.get('res_watermark', (0, None))
+                                adopted_res_now, adopted_att_now = _reconcile_final_attempt_adoption(
+                                    app.data_dir, app.db, value, prev_wm, now_retained_refs - prev_retained_refs,
+                                )
+                                _drop_adopted(app.data_dir, value, set(value['resourceIds']) | adopted_res_now, adopted_att_now)
 
                 if need_off_lock_recheck is None:
                     if getattr(app, 'backup_in_progress', False):
@@ -2672,11 +2738,11 @@ async def dispatch(app, action, args, origin, include_state, history=None):
                     break
 
             if need_off_lock_recheck is not None:
-                snap_state, snap_clients, next_db_witness, next_adoption_witness, next_retained_refs = need_off_lock_recheck
+                snap_state, snap_clients, next_db_witness, next_res_watermark, next_retained_refs = need_off_lock_recheck
                 adopted_res, adopted_att = await asyncio.to_thread(_reverify_adoption_off_lock, app.data_dir, snap_state, snap_clients, value)
                 _drop_adopted(app.data_dir, value, adopted_res, adopted_att)
                 plan_witness['db_witness'] = next_db_witness
-                plan_witness['adoption_witness'] = next_adoption_witness
+                plan_witness['res_watermark'] = next_res_watermark
                 plan_witness['retained_root_refs'] = next_retained_refs
 
         # Deferred single-chat cleanup (backup_in_progress / _viewRecoveryPending) or

@@ -2044,11 +2044,13 @@ async def test_reconcile_resources_waits_for_concurrent_app_lock_holder(app):
 
 
 async def test_delete_with_unshared_attachment_succeeds_and_completes_purge_under_concurrent_committer(app, monkeypatch):
-    """Liveness + safety regression (Fable B1/B2 + Astra R6):
-    1) Deterministically hitting attempt 2 via unrelated DB commits still succeeds without 409
-       and completes background purge cleanly on disk.
+    """Liveness + safety regression (Fable B1/B2/R3 + Astra R6):
+    1) Deterministically hitting attempt 2 with a real app._publish_changes(sessions=(other,))
+       (including a newly inserted state_resources row in the final gap) still succeeds without
+       409 and completes background purge cleanly on disk.
     2) Deterministically adopting a durable output_records root referencing an existing
-       attachment-bearing resource at attempt 2 fails closed (409) and preserves the attachment."""
+       attachment-bearing resource in the final gap preserves BOTH resource and attachment.
+    3) An unreadable newly inserted state_resources body in the final gap fails closed (409)."""
     from amplifier_web import managed_deletion
     from amplifier_web.attachments import save as save_att
     from amplifier_web.resource_files import put as put_res
@@ -2062,47 +2064,46 @@ async def test_delete_with_unshared_attachment_succeeds_and_completes_purge_unde
     att_file = app.data_dir / 'attachments' / att['id'] / 'content'
     assert att_file.is_file()
 
-    # Deterministically inject an unrelated DB commit on every reviewed_plan and reverify call
-    # so all 3 attempts (0, 1, and attempt 2 fallback) execute with db_changed=True.
+    # Part 1: Real app._publish_changes(sessions=(other,)) + new state_resources row in EVERY gap,
+    # including the final gap right before attempt 2.
     reverify_calls = {'count': 0}
     orig_reviewed = managed_deletion.reviewed_plan
     orig_reverify = managed_deletion._reverify_adoption_off_lock
+    orig_to_thread = managed_deletion.asyncio.to_thread
 
-    async def reviewed_with_unrelated_commit(*args, **kwargs):
+    async def reviewed_with_other_publish(*args, **kwargs):
         result = await orig_reviewed(*args, **kwargs)
         async with app.lock:
             other['title'] = 'Active streaming chat tick-0'
+            other['messages'].append({'id': 'm-stream-0', 'role': 'assistant', 'text': 'chunk ' * 120})
             app._publish_changes(sessions=(other['id'],))
         return result
 
-    def reverify_with_unrelated_commit(*args, **kwargs):
-        reverify_calls['count'] += 1
-        res = orig_reverify(*args, **kwargs)
-        # Insert an unrelated command receipt via a side connection to reliably advance
-        # PRAGMA data_version on app.db without touching state_resources or durable adoption tables.
-        import sqlite3
-        with sqlite3.connect(app.data_dir / 'app.sqlite3', timeout=10) as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO commands (id, fingerprint, receipt) VALUES (?, 'fp', ?)",
-                (f"unrelated-tick-{reverify_calls['count']}", json.dumps({'accepted': True})),
-            )
-            conn.commit()
+    async def to_thread_with_other_publish(fn, *args, **kwargs):
+        res = await orig_to_thread(fn, *args, **kwargs)
+        if fn is orig_reverify or fn is managed_deletion._reverify_adoption_off_lock:
+            reverify_calls['count'] += 1
+            async with app.lock:
+                other['title'] = f"Active streaming chat tick-{reverify_calls['count']}"
+                new_ref = put_res(app.db, {'streamChunk': reverify_calls['count'], 'pad': 'y' * 256})
+                other['messages'].append({'id': f"m-stream-{reverify_calls['count']}", 'role': 'assistant', 'body': new_ref, 'text': 'streaming'})
+                app._publish_changes(sessions=(other['id'],))
         return res
 
-    monkeypatch.setattr(managed_deletion, 'reviewed_plan', reviewed_with_unrelated_commit)
-    monkeypatch.setattr(managed_deletion, '_reverify_adoption_off_lock', reverify_with_unrelated_commit)
+    monkeypatch.setattr(managed_deletion, 'reviewed_plan', reviewed_with_other_publish)
+    monkeypatch.setattr(managed_deletion.asyncio, 'to_thread', to_thread_with_other_publish)
 
     res = await command(app, 'web', 'session.delete', {'id': victim['id']})
     assert res['accepted'] is True
     assert res['result'] == {'id': victim['id'], 'deleted': True, 'cleanupPending': False}
-    assert reverify_calls['count'] == 2, 'must deterministically exercise both rechecks and reach attempt-2 fallback'
+    assert reverify_calls['count'] == 2, 'must deterministically reach attempt-2 incremental check'
     await managed_deletion.wait_pending_purges(app)
     assert app.db.execute("SELECT phase FROM managed_deletions WHERE id=?", (victim['id'],)).fetchone()[0] == 'done'
-    assert not att_file.exists(), 'unshared attachment must be purged on disk even after attempt-2 fallback'
+    assert not att_file.exists(), 'unshared attachment must be purged on disk even with real concurrent publish in final gap'
     assert not app.pending_deletion_cleanups()
 
     # Part 2: Durable root adoption in output_records referencing an EXISTING resource containing
-    # an attachment must flip _adoption_witness and fail closed at attempt 2, preserving the file.
+    # an attachment in the final gap must preserve BOTH the container resource and the attachment.
     victim2 = await create(app, 'Chat with shared durable attachment')
     att2 = save_att(app.data_dir, 'shared.txt', base64.b64encode(b'shared durable upload').decode())
     container_ref = put_res(app.db, {'attachments': [att2]})
@@ -2113,30 +2114,60 @@ async def test_delete_with_unshared_attachment_succeeds_and_completes_purge_unde
 
     part2_calls = {'count': 0}
 
-    def reverify_with_durable_adoption(*args, **kwargs):
-        part2_calls['count'] += 1
-        res = orig_reverify(*args, **kwargs)
-        import sqlite3
-        with sqlite3.connect(app.data_dir / 'app.sqlite3', timeout=10) as conn:
-            if part2_calls['count'] == 1:
-                conn.execute(
-                    "INSERT OR REPLACE INTO commands (id, fingerprint, receipt) VALUES ('part2-tick-1', 'fp', ?)",
-                    (json.dumps({'accepted': True}),),
-                )
-            else:
-                conn.execute(
-                    "INSERT OR REPLACE INTO output_records (id, value) VALUES (?, ?)",
-                    ('out-adopted-existing-res', json.dumps({'id': 'out-adopted-existing-res', 'sessionId': other['id'], 'body': container_ref})),
-                )
-            conn.commit()
+    async def to_thread_with_durable_adoption(fn, *args, **kwargs):
+        res = await orig_to_thread(fn, *args, **kwargs)
+        if fn is orig_reverify or fn is managed_deletion._reverify_adoption_off_lock:
+            part2_calls['count'] += 1
+            async with app.lock:
+                if part2_calls['count'] == 1:
+                    other['title'] = 'part2 tick-1'
+                    app._publish_changes(sessions=(other['id'],))
+                else:
+                    app.db.execute(
+                        "INSERT OR REPLACE INTO output_records (id, value) VALUES (?, ?)",
+                        ('out-adopted-existing-res', json.dumps({'id': 'out-adopted-existing-res', 'sessionId': other['id'], 'body': container_ref})),
+                    )
+                    app.db.commit()
         return res
 
-    monkeypatch.setattr(managed_deletion, '_reverify_adoption_off_lock', reverify_with_durable_adoption)
+    monkeypatch.setattr(managed_deletion.asyncio, 'to_thread', to_thread_with_durable_adoption)
+    res2 = await command(app, 'web', 'session.delete', {'id': victim2['id']})
+    assert res2['accepted'] is True
+    assert part2_calls['count'] == 2
+    await managed_deletion.wait_pending_purges(app)
+    assert att2_file.is_file(), 'durable-root adoption in final gap must preserve the shared attachment on disk'
+    assert (app.data_dir / 'artifacts' / f"{container_ref['$resource']}.json").is_file()
+
+    # Part 3: Unreadable newly inserted state_resources row in the final gap must fail closed (409).
+    victim3 = await create(app, 'Chat with unreadable concurrent resource')
+    att3 = save_att(app.data_dir, 'unreadable-guard.txt', base64.b64encode(b'keep safe').decode())
+    victim3['messages'].append({'id': 'm-att-3', 'role': 'user', 'text': 'safe', 'attachments': [att3]})
+    app._save_full(reason='seed victim3 attachment')
+    att3_file = app.data_dir / 'attachments' / att3['id'] / 'content'
+    part3_calls = {'count': 0}
+
+    async def to_thread_with_unreadable_res(fn, *args, **kwargs):
+        res = await orig_to_thread(fn, *args, **kwargs)
+        if fn is orig_reverify or fn is managed_deletion._reverify_adoption_off_lock:
+            part3_calls['count'] += 1
+            async with app.lock:
+                if part3_calls['count'] == 1:
+                    other['title'] = 'part3 tick-1'
+                    app._publish_changes(sessions=(other['id'],))
+                else:
+                    bad_ref = put_res(app.db, {'corrupt': 'will-be-missing'})
+                    app.db.commit()
+                    # Remove its backing file so _scan_resource_body_for_ids cannot read it.
+                    (app.data_dir / 'artifacts' / f"{bad_ref['$resource']}.json").unlink(missing_ok=True)
+        return res
+
+    monkeypatch.setattr(managed_deletion.asyncio, 'to_thread', to_thread_with_unreadable_res)
     from amplifier_web.errors import AppError
     with pytest.raises(AppError, match='Concurrent activity changed referenced attachments'):
-        await command(app, 'web', 'session.delete', {'id': victim2['id']})
-    assert part2_calls['count'] == 2
-    assert att2_file.is_file(), 'durable-root adoption at attempt 2 must fail closed and preserve attachment on disk'
+        await command(app, 'web', 'session.delete', {'id': victim3['id']})
+    assert part3_calls['count'] == 2
+    assert att3_file.is_file(), 'unreadable new resource body in final gap must fail closed and preserve attachment'
+
 
 
 
