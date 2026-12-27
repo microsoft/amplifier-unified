@@ -69,9 +69,12 @@ def oracle(service):
 
 @pytest.mark.parametrize('after', [False, True])
 @pytest.mark.parametrize('managed', [False, True])
-async def test_twelve_busy_roots_settle_first_query_before_and_after_worker_read(service, tmp_path, after, managed):
+async def test_twelve_busy_roots_settle_first_query_before_and_after_worker_read(service, tmp_path, monkeypatch, after, managed):
     catalog, project = setup(service, tmp_path, managed=managed)
     owner = service.shell.resources
+    # Freeze the 60-second age-clock bucket so crossing a wall-clock minute boundary
+    # mid-loop does not change the expected query key.
+    monkeypatch.setattr(owner, '_age_clock', lambda _scoped: 1798362780)
     owner.queries.factory = held
     if after:
         (service.data_dir/'hold-after').touch()

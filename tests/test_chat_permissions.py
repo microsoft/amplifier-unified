@@ -257,10 +257,10 @@ async def test_delayed_reset_rechecks_revocation_at_write_owner(app, monkeypatch
     else:
         import amplifier_web.preferences as preferences
         original = preferences.update_settings
-        def locked(path, mutator):
+        def locked(path, mutator, *args, **kwargs):
             current = app.configuration_authority.record(row['id'])
             app.configuration_authority.save({**current, 'status':'revoked', 'revision':current['revision']+1})
-            return original(path, mutator)
+            return original(path, mutator, *args, **kwargs)
         monkeypatch.setattr(preferences, 'update_settings', locked)
         await agent(app, source, 'permissions.reset', values, 'delayed')
     done = await finished(app, 'delayed')

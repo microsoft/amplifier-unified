@@ -173,6 +173,7 @@ async def test_bootstrap_local_browser_only_is_quiet_idempotent_respects_opt_out
                 permission_calls.append((identity, method, params))
             return {}
 
+        monkeypatch.setattr(svc.computers, "_is_headless_linux", lambda: False)
         monkeypatch.setattr(reach_delivery, "ensure_packaged_caller", AsyncMock(return_value=str(fake_bin)))
         monkeypatch.setattr(svc.computers, "ensure_caller", AsyncMock(return_value=str(fake_bin)))
         monkeypatch.setattr(svc.computers, "executable", lambda: str(fake_bin))
@@ -269,6 +270,7 @@ async def test_managed_browser_only_reach_survives_restart_respects_revocation_a
             svc.computers.readiness[identity] = result
             return result
 
+        monkeypatch.setattr(svc.computers, "_is_headless_linux", lambda: False)
         monkeypatch.setattr(reach_delivery, "ensure_packaged_caller", AsyncMock(return_value=str(fake_bin)))
         monkeypatch.setattr(svc.computers, "ensure_caller", AsyncMock(return_value=str(fake_bin)))
         monkeypatch.setattr(svc.computers, "executable", lambda: str(fake_bin))
@@ -357,6 +359,7 @@ async def test_bootstrap_local_browser_only_never_escalates_running_helper(tmp_p
             svc.computers.readiness[identity] = result
             return result
 
+        monkeypatch.setattr(svc.computers, "_is_headless_linux", lambda: False)
         monkeypatch.setattr(reach_delivery, "ensure_packaged_caller", AsyncMock(return_value=str(fake_bin)))
         monkeypatch.setattr(svc.computers, "executable", lambda: str(fake_bin))
         monkeypatch.setattr(svc.computers, "cli", fake_cli)
@@ -412,6 +415,7 @@ async def test_bootstrap_local_browser_only_cleanup_preserves_concurrent_upgrade
         async def failing_probe(identity, *, passive=False):
             raise RuntimeError("transient probe failure")
 
+        monkeypatch.setattr(svc2.computers, "_is_headless_linux", lambda: False)
         monkeypatch.setattr(reach_delivery, "ensure_packaged_caller", AsyncMock(return_value=str(fake_bin)))
         monkeypatch.setattr(svc2.computers, "executable", lambda: str(fake_bin))
         monkeypatch.setattr(svc2.computers, "cli", fake_cli2)
@@ -518,6 +522,7 @@ async def test_combined_packaged_startup_never_escalates_running_helper(tmp_path
             svc.computers.readiness[identity] = result
             return result
 
+        monkeypatch.setattr(svc.computers, "_is_headless_linux", lambda: False)
         monkeypatch.setattr(svc.computers, "cli", ok_cli)
         monkeypatch.setattr(svc.smart_tools, "connect", ok_connect)
         monkeypatch.setattr(svc.computers, "probe_readiness", ok_probe)
@@ -583,6 +588,7 @@ async def test_combined_packaged_startup_link_timeout_after_ensure_never_escalat
                 pytest.fail("reconnect_running_local must NOT adopt full-computer after link timeout")
             raise AssertionError(f"Unexpected cli args: {args}")
 
+        monkeypatch.setattr(svc.computers, "_is_headless_linux", lambda: False)
         monkeypatch.setattr(svc.computers, "cli", timeout_cli)
         monkeypatch.setattr(
             svc.smart_tools,

@@ -1016,6 +1016,7 @@ async def test_mcp_sandbox_proxy_app_honors_trusted_proxy_forwarded_host(tmp_pat
 
 
 async def test_trusted_proxies_cannot_be_mutated_via_app_control(tmp_path):
+    import json
     app = await _make_app(
         tmp_path,
         public_origins=["https://unified.example"],
@@ -1025,7 +1026,13 @@ async def test_trusted_proxies_cannot_be_mutated_via_app_control(tmp_path):
     try:
         actions = service.get_actions()
         action_names = [a["name"] if isinstance(a, dict) else str(a) for a in actions]
-        assert not any("proxy" in name.lower() or "trusted_prox" in name.lower() for name in action_names)
+        # setupProxy.* manages temporary browser setup handoff proxies, never server trusted_proxies.
+        non_setup_proxy = [name for name in action_names if not name.startswith("setupProxy.")]
+        assert not any("proxy" in name.lower() or "trusted_prox" in name.lower() for name in non_setup_proxy)
+        assert not any(
+            "trusted_prox" in json.dumps(a).lower() or "trustedprox" in json.dumps(a).lower()
+            for a in actions
+        )
         assert service.server_config["trusted_proxies"] == ["127.0.0.1"]
         assert deployment.load_server_config(tmp_path)["trusted_proxies"] == ["127.0.0.1"]
     finally:

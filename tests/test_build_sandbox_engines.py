@@ -252,6 +252,7 @@ def test_pinned_gnu_archive_uses_canonical_https_without_tls_fallback(
     archive.unlink()
     support = package_consumer_host.python_support()
     monkeypatch.setattr(package_consumer_host, 'python_support', lambda: support)
+    monkeypatch.setattr(support.time, 'sleep', lambda _seconds: None)
     calls = []
 
     def open_url(request, **kwargs):
@@ -272,7 +273,7 @@ def test_pinned_gnu_archive_uses_canonical_https_without_tls_fallback(
         engines.acquire_sources(selection, cache, sources, 'linux-aarch64', record)
         assert archive.read_bytes() == payload
         assert engines.verify_sources(selection, cache, sources, 'linux-aarch64')
-    assert len(calls) == 1 and selection == original
+    assert len(calls) == (3 if refused else 1) and selection == original
     assert record['acquisitionSources'] == [{
         'source': row['name'], 'url': row['url'],
         'downloadUrl': canonical_url,
@@ -318,6 +319,7 @@ def test_mac_source_download_retains_default_trust_and_exact_failure_context(tmp
     archive.unlink()
     support = package_consumer_host.python_support()
     monkeypatch.setattr(package_consumer_host, 'python_support', lambda: support)
+    monkeypatch.setattr(support.time, 'sleep', lambda _seconds: None)
     calls = []
 
     def fetch(request, *, timeout):
@@ -337,7 +339,7 @@ def test_mac_source_download_retains_default_trust_and_exact_failure_context(tmp
         assert archive.read_bytes() == original
         assert engines.verify_sources(selection, args.cache, args.sources, args.target)
     row = selection['sources'][0]
-    assert bound == ['a' * 40] and calls == [row['url']]
+    assert bound == ['a' * 40] and calls == [row['url']] * (3 if refused else 1)
     result = json.loads(args.preparation_receipt.read_bytes())
     assert result['tls']['checkHostname'] and result['tls']['verifyMode'] == ssl.CERT_REQUIRED
     assert result['tls']['certificates']['x509_ca'] > 0 and result['tls']['bundledCafile']
