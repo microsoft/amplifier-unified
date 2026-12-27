@@ -2043,11 +2043,15 @@ async def test_reconcile_resources_waits_for_concurrent_app_lock_holder(app):
     assert entered_after_unlock is True
 
 
-async def test_delete_with_unshared_attachment_succeeds_and_completes_purge_under_concurrent_committer(app):
-    """Liveness regression (Fable B1/B2): continuous unrelated app.db commits every 20ms
-    must not trigger false 409s on unshared attachments or leave background purge stuck."""
+async def test_delete_with_unshared_attachment_succeeds_and_completes_purge_under_concurrent_committer(app, monkeypatch):
+    """Liveness + safety regression (Fable B1/B2 + Astra R6):
+    1) Deterministically hitting attempt 2 via unrelated DB commits still succeeds without 409
+       and completes background purge cleanly on disk.
+    2) Deterministically adopting a durable output_records root referencing an existing
+       attachment-bearing resource at attempt 2 fails closed (409) and preserves the attachment."""
     from amplifier_web import managed_deletion
     from amplifier_web.attachments import save as save_att
+    from amplifier_web.resource_files import put as put_res
     import base64
 
     victim = await create(app, 'Chat with upload')
@@ -2058,31 +2062,82 @@ async def test_delete_with_unshared_attachment_succeeds_and_completes_purge_unde
     att_file = app.data_dir / 'attachments' / att['id'] / 'content'
     assert att_file.is_file()
 
-    stop = asyncio.Event()
-    commits = {'count': 0}
+    # Deterministically inject an unrelated DB commit on every reviewed_plan and reverify call
+    # so all 3 attempts (0, 1, and attempt 2 fallback) execute with db_changed=True.
+    reverify_calls = {'count': 0}
+    orig_reviewed = managed_deletion.reviewed_plan
+    orig_reverify = managed_deletion._reverify_adoption_off_lock
 
-    async def concurrent_committer():
-        while not stop.is_set():
-            async with app.lock:
-                other['title'] = f"Active streaming chat {commits['count']}"
-                app._publish_changes(sessions=(other['id'],))
-                commits['count'] += 1
-            await asyncio.sleep(0.02)
+    async def reviewed_with_unrelated_commit(*args, **kwargs):
+        result = await orig_reviewed(*args, **kwargs)
+        async with app.lock:
+            other['title'] = 'Active streaming chat tick-0'
+            app._publish_changes(sessions=(other['id'],))
+        return result
 
-    committer = asyncio.create_task(concurrent_committer())
-    try:
-        await asyncio.sleep(0.05)
-        res = await command(app, 'web', 'session.delete', {'id': victim['id']})
-        assert res['accepted'] is True
-        assert res['result'] == {'id': victim['id'], 'deleted': True, 'cleanupPending': False}
-        await managed_deletion.wait_pending_purges(app)
-        assert app.db.execute("SELECT phase FROM managed_deletions WHERE id=?", (victim['id'],)).fetchone()[0] == 'done'
-        assert not att_file.exists(), 'unshared attachment must be purged on disk even under concurrent commits'
-        assert not app.pending_deletion_cleanups()
-        assert commits['count'] >= 3
-    finally:
-        stop.set()
-        await committer
+    def reverify_with_unrelated_commit(*args, **kwargs):
+        reverify_calls['count'] += 1
+        res = orig_reverify(*args, **kwargs)
+        # Insert an unrelated command receipt via a side connection to reliably advance
+        # PRAGMA data_version on app.db without touching state_resources or durable adoption tables.
+        import sqlite3
+        with sqlite3.connect(app.data_dir / 'app.sqlite3', timeout=10) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO commands (id, fingerprint, receipt) VALUES (?, 'fp', ?)",
+                (f"unrelated-tick-{reverify_calls['count']}", json.dumps({'accepted': True})),
+            )
+            conn.commit()
+        return res
+
+    monkeypatch.setattr(managed_deletion, 'reviewed_plan', reviewed_with_unrelated_commit)
+    monkeypatch.setattr(managed_deletion, '_reverify_adoption_off_lock', reverify_with_unrelated_commit)
+
+    res = await command(app, 'web', 'session.delete', {'id': victim['id']})
+    assert res['accepted'] is True
+    assert res['result'] == {'id': victim['id'], 'deleted': True, 'cleanupPending': False}
+    assert reverify_calls['count'] == 2, 'must deterministically exercise both rechecks and reach attempt-2 fallback'
+    await managed_deletion.wait_pending_purges(app)
+    assert app.db.execute("SELECT phase FROM managed_deletions WHERE id=?", (victim['id'],)).fetchone()[0] == 'done'
+    assert not att_file.exists(), 'unshared attachment must be purged on disk even after attempt-2 fallback'
+    assert not app.pending_deletion_cleanups()
+
+    # Part 2: Durable root adoption in output_records referencing an EXISTING resource containing
+    # an attachment must flip _adoption_witness and fail closed at attempt 2, preserving the file.
+    victim2 = await create(app, 'Chat with shared durable attachment')
+    att2 = save_att(app.data_dir, 'shared.txt', base64.b64encode(b'shared durable upload').decode())
+    container_ref = put_res(app.db, {'attachments': [att2]})
+    victim2['messages'].append({'id': 'm-att-2', 'role': 'user', 'text': 'container', 'body': container_ref, 'attachments': [att2]})
+    app._save_full(reason='seed victim2 attachment and container resource')
+    att2_file = app.data_dir / 'attachments' / att2['id'] / 'content'
+    assert att2_file.is_file()
+
+    part2_calls = {'count': 0}
+
+    def reverify_with_durable_adoption(*args, **kwargs):
+        part2_calls['count'] += 1
+        res = orig_reverify(*args, **kwargs)
+        import sqlite3
+        with sqlite3.connect(app.data_dir / 'app.sqlite3', timeout=10) as conn:
+            if part2_calls['count'] == 1:
+                conn.execute(
+                    "INSERT OR REPLACE INTO commands (id, fingerprint, receipt) VALUES ('part2-tick-1', 'fp', ?)",
+                    (json.dumps({'accepted': True}),),
+                )
+            else:
+                conn.execute(
+                    "INSERT OR REPLACE INTO output_records (id, value) VALUES (?, ?)",
+                    ('out-adopted-existing-res', json.dumps({'id': 'out-adopted-existing-res', 'sessionId': other['id'], 'body': container_ref})),
+                )
+            conn.commit()
+        return res
+
+    monkeypatch.setattr(managed_deletion, '_reverify_adoption_off_lock', reverify_with_durable_adoption)
+    from amplifier_web.errors import AppError
+    with pytest.raises(AppError, match='Concurrent activity changed referenced attachments'):
+        await command(app, 'web', 'session.delete', {'id': victim2['id']})
+    assert part2_calls['count'] == 2
+    assert att2_file.is_file(), 'durable-root adoption at attempt 2 must fail closed and preserve attachment on disk'
+
 
 
 

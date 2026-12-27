@@ -1862,12 +1862,30 @@ def _db_witness(db):
     )
 
 
-def _state_resources_witness(db):
-    """Cheap witness tracking whether state_resources gained or changed rows."""
-    if 'state_resources' not in _tables(db):
-        return (0, 0)
-    row = db.execute('SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM state_resources').fetchone()
-    return (int(row[0]), int(row[1]))
+def _adoption_witness(db):
+    """Cheap witness tracking changes to state_resources AND durable root-bearing tables.
+
+    Any insert/update in smart_tool_operations, conversation_shares, or output_records
+    could adopt an existing content-addressed resource containing an attachment, so
+    covering them alongside state_resources closes durable-root adoption gaps while
+    staying invariant across unrelated chat streaming commits.
+    """
+    tables = _tables(db)
+    if 'state_resources' in tables:
+        row = db.execute('SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM state_resources').fetchone()
+        res_sig = (int(row[0]), int(row[1]))
+    else:
+        res_sig = (0, 0)
+    h = hashlib.sha256()
+    for table in ('smart_tool_operations', 'conversation_shares', 'output_records'):
+        if table in tables:
+            h.update(table.encode('ascii'))
+            for identity, val in db.execute(f'SELECT id, value FROM {table} ORDER BY id'):
+                h.update(str(identity).encode('utf-8', 'replace'))
+                h.update(b'\0')
+                h.update((val if isinstance(val, str) else str(val)).encode('utf-8', 'replace'))
+                h.update(b'\n')
+    return (res_sig, h.hexdigest())
 
 
 def _find_strings_in_obj(obj, remaining):
@@ -2205,7 +2223,7 @@ async def reviewed_plan(app, sid, history=None, *, include_file_stats=False, inc
         state, clients = _snapshot_for_plan(app, strip_deleting=strip_deleting)
         if _witness_out is not None:
             _witness_out['db_witness'] = _db_witness(app.db)
-            _witness_out['resources_witness'] = _state_resources_witness(app.db)
+            _witness_out['adoption_witness'] = _adoption_witness(app.db)
     result = await asyncio.to_thread(_read_plan, app.data_dir, state, clients, sid, history, include_file_stats=include_file_stats, include_file_stamp=include_file_stamp)
     if _witness_out is not None:
         _witness_out['retained_root_refs'] = await asyncio.to_thread(_retained_root_refs, state, clients, result)
@@ -2577,23 +2595,23 @@ async def dispatch(app, action, args, origin, include_state, history=None):
                             _drop_adopted(app.data_dir, value, set(), ram_adopted_att)
                     if value['resourceIds'] or value['attachmentIds']:
                         now_db_witness = _db_witness(app.db)
-                        now_res_witness = _state_resources_witness(app.db)
+                        now_adoption_witness = _adoption_witness(app.db)
                         now_retained_refs = frozenset(collect_refs([retained, retained_clients]))
                         direct_adopted_res = bool(set(value['resourceIds']) & now_retained_refs)
                         retained_roots_grew = not (now_retained_refs <= plan_witness.get('retained_root_refs', frozenset()))
-                        resources_grew = now_res_witness != plan_witness.get('resources_witness')
+                        adoption_tables_changed = now_adoption_witness != plan_witness.get('adoption_witness')
                         db_changed = now_db_witness != plan_witness.get('db_witness')
-                        if direct_adopted_res or retained_roots_grew or db_changed:
+                        if direct_adopted_res or retained_roots_grew or adoption_tables_changed or db_changed:
                             if attempt < 2:
                                 snap_state, snap_clients = _snapshot_for_plan(app, strip_deleting=True)
-                                need_off_lock_recheck = (snap_state, snap_clients, now_db_witness, now_res_witness, now_retained_refs)
+                                need_off_lock_recheck = (snap_state, snap_clients, now_db_witness, now_adoption_witness, now_retained_refs)
                             else:
-                                # Bounded fallback: only fail closed on attachmentIds if retained
-                                # roots or state_resources actually grew (meaning a retained
-                                # resource body could newly reference an attachment). Purely
-                                # unrelated DB commits settle attachments via DB-side checks so
-                                # concurrent streaming in other chats never causes false 409s.
-                                if value['attachmentIds'] and (direct_adopted_res or retained_roots_grew or resources_grew):
+                                # Bounded fallback: fail closed on attachmentIds whenever retained
+                                # RAM roots, state_resources, OR durable root tables
+                                # (smart_tool_operations, conversation_shares, output_records) changed.
+                                # Purely unrelated chat streaming commits settle attachments via
+                                # DB-side checks without causing false 409s.
+                                if value['attachmentIds'] and (direct_adopted_res or retained_roots_grew or adoption_tables_changed):
                                     raise ValueError('Concurrent activity changed referenced attachments; retry deletion.')
                                 adopted_att_now = set()
                                 if value['attachmentIds']:
@@ -2654,11 +2672,11 @@ async def dispatch(app, action, args, origin, include_state, history=None):
                     break
 
             if need_off_lock_recheck is not None:
-                snap_state, snap_clients, next_db_witness, next_res_witness, next_retained_refs = need_off_lock_recheck
+                snap_state, snap_clients, next_db_witness, next_adoption_witness, next_retained_refs = need_off_lock_recheck
                 adopted_res, adopted_att = await asyncio.to_thread(_reverify_adoption_off_lock, app.data_dir, snap_state, snap_clients, value)
                 _drop_adopted(app.data_dir, value, adopted_res, adopted_att)
                 plan_witness['db_witness'] = next_db_witness
-                plan_witness['resources_witness'] = next_res_witness
+                plan_witness['adoption_witness'] = next_adoption_witness
                 plan_witness['retained_root_refs'] = next_retained_refs
 
         # Deferred single-chat cleanup (backup_in_progress / _viewRecoveryPending) or
