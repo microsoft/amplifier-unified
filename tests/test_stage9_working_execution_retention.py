@@ -1374,13 +1374,13 @@ async def test_corrupt_cold_body_fails_before_mutating_worker_spawn(tmp_path, mo
     runtime = _FakeRuntime()
     app = AppService(tmp_path / 'app', runtime=runtime, workspace=tmp_path)
     try:
-        for name in ('other', 'ws-cfg', 'ws-exec', 'ws-race'):
+        for name in ('other', 'ws-cfg', 'ws-exec', 'ws-race', 'ws-missing', 'ws-pending'):
             row = app._new_session({})
             row.update(
                 id=name,
                 runtimeSessionId=name,
                 status='idle',
-                historyManaged=True,
+                historyManaged=name != 'ws-pending',
                 approvals=[],
                 workers=[],
                 messages=[{'id': f'{name}-{n}', 'role': 'user', 'text': 'x' * 1000, 'createdAt': n,
@@ -1389,6 +1389,9 @@ async def test_corrupt_cold_body_fails_before_mutating_worker_spawn(tmp_path, mo
                            'turns': []},
                 configuration={'plan': {'tools': [f'{name}-' + 't' * 20000]}},
             )
+            if name == 'ws-pending':
+                row['configurationPending'] = True
+                row['fileAccessPending'] = True
             app.state['sessions'].append(row)
         app.state['selectedSessionId'] = 'other'
         app._publish()
@@ -1467,6 +1470,50 @@ async def test_corrupt_cold_body_fails_before_mutating_worker_spawn(tmp_path, mo
         assert app.db.execute("SELECT 1 FROM commands WHERE id='cmd-ws-race'").fetchone() is None
         assert not scheduled
         race_path.write_bytes(race_saved)
+
+        # 4. Missing (unlinked) cold resource file returns user-safe 409 without leaking path; retry succeeds after restore.
+        missing_row = app._session('ws-missing')
+        missing_path = root(app.db) / (dict.get(missing_row, MARKER)['configuration']['$resource'] + '.json')
+        missing_saved = missing_path.read_bytes()
+        missing_path.unlink()
+        with pytest.raises(AppError, match='could not be read') as exc_info:
+            await app.dispatch('worker.spawn', {'sessionId': 'ws-missing', 'instruction': 'Run check'}, command_id='cmd-ws-missing')
+        assert exc_info.value.status == 409
+        assert str(tmp_path) not in str(exc_info.value)
+        assert dict.get(missing_row, 'status') == 'idle'
+        assert dict.get(missing_row, 'historyManaged') is True
+        assert app.db.execute("SELECT 1 FROM commands WHERE id='cmd-ws-missing'").fetchone() is None
+        assert not scheduled
+        missing_path.write_bytes(missing_saved)
+        res = await app.dispatch('worker.spawn', {'sessionId': 'ws-missing', 'instruction': 'Run check'}, command_id='cmd-ws-missing')
+        assert res['accepted'] is True and len(scheduled) == 1
+        scheduled.clear()
+
+        # 5. Retirement race with configurationPending=True: refresh_configuration validates under lock before claiming/clearing.
+        pending_row = app._session('ws-pending')
+        pending_path = root(app.db) / (dict.get(pending_row, MARKER)['configuration']['$resource'] + '.json')
+        pending_saved = pending_path.read_bytes()
+
+        async def retire_pending_after_ensure(sid, *, hydrate=False):
+            await real_ensure(sid, hydrate=hydrate)
+            if sid == 'ws-pending':
+                with monkeypatch.context() as ctx:
+                    ctx.setattr(app.cold_display, 'RECENT_LIMIT', 0)
+                    app.cold_display.retire(force=True)
+                pending_path.unlink()
+
+        with monkeypatch.context() as ctx:
+            ctx.setattr(app.history, 'ensure_loaded', retire_pending_after_ensure)
+            with pytest.raises(AppError, match='could not be read') as exc_info:
+                await app.dispatch('worker.spawn', {'sessionId': 'ws-pending', 'instruction': 'Run check'}, command_id='cmd-ws-pending')
+        assert exc_info.value.status == 409
+        assert dict.get(pending_row, 'configurationPending') is True
+        assert dict.get(pending_row, 'fileAccessPending') is True
+        assert not dict.get(pending_row, 'configurationBusy')
+        assert dict.get(pending_row, 'status') == 'idle'
+        assert app.db.execute("SELECT 1 FROM commands WHERE id='cmd-ws-pending'").fetchone() is None
+        assert not scheduled
+        pending_path.write_bytes(pending_saved)
     finally:
         await app.close()
 
@@ -1484,7 +1531,7 @@ async def test_corrupt_cold_body_fails_before_mutating_current_message_edit(tmp_
 
     app = AppService(tmp_path / 'app', runtime=_FakeRuntime(), workspace=tmp_path)
     try:
-        for name in ('other', 'ed-exec', 'ed-act', 'ed-race', 'ed-fork'):
+        for name in ('other', 'ed-exec', 'ed-act', 'ed-missing', 'ed-race', 'ed-fork'):
             row = app._new_session({})
             row.update(
                 id=name,
@@ -1564,6 +1611,26 @@ async def test_corrupt_cold_body_fails_before_mutating_current_message_edit(tmp_
 
         act_path.write_bytes(act_saved)
         res = await app.dispatch('message.edit', act_args, command_id='cmd-ed-act')
+        assert res['accepted'] is True and len(edited) == 1
+
+        # 2b. Missing (unlinked) cold resource file on current-mode edit returns user-safe 409; retry succeeds after restore.
+        edited.clear()
+        missing_row = app._session('ed-missing')
+        missing_path = root(app.db) / (dict.get(missing_row, MARKER)['historyActivity']['$resource'] + '.json')
+        missing_saved = missing_path.read_bytes()
+        missing_path.unlink()
+        missing_args = {'sessionId': 'ed-missing', 'messageId': 'ed-missing-0', 'text': 'Revised', 'mode': 'current'}
+        with pytest.raises(AppError, match='could not be read') as exc_info:
+            await app.dispatch('message.edit', missing_args, command_id='cmd-ed-missing')
+        assert exc_info.value.status == 409
+        assert str(tmp_path) not in str(exc_info.value)
+        assert not dict.get(missing_row, 'configurationBusy')
+        assert dict.get(missing_row, 'historyEdit') is None
+        assert dict.get(missing_row, 'historyManaged') is True
+        assert app.db.execute("SELECT 1 FROM commands WHERE id='cmd-ed-missing'").fetchone() is None
+        assert not edited
+        missing_path.write_bytes(missing_saved)
+        res = await app.dispatch('message.edit', missing_args, command_id='cmd-ed-missing')
         assert res['accepted'] is True and len(edited) == 1
 
         # 3. Post-ensure_loaded race on current-mode edit exercises the under-lock hydrate=True guard directly.
