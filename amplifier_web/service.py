@@ -3173,20 +3173,30 @@ class AppService:
             if sid:
                 checked_session = sid
                 implicit_session = not (args.get('sessionId') or (args.get('id') if action in {'session.fork', 'session.recover', 'session.takeover', 'session.naming', 'configuration.inspect', 'configuration.apply'} else None))
+                eager_hydrate = action == 'worker.spawn' or (action == 'message.edit' and args.get('mode', 'fork') == 'current')
                 try:
                     with measure(self, 'input.history', session_id=sid) if action in {'conversation.send', 'conversation.retry', 'conversation.queue.sendNow'} else nullcontext():
                         if action in {'conversation.send', 'conversation.retry', 'conversation.queue.sendNow'}:
                             await self.history.ensure_loaded(sid, hydrate=False)
+                        elif eager_hydrate:
+                            await self.history.ensure_loaded(sid, hydrate=True)
                         else:
                             await self.history.ensure_loaded(sid)
                 except ValueError as exc:
                     raise AppError(str(exc), 409) from None
+                except OSError:
+                    if eager_hydrate:
+                        raise AppError('The saved conversation data could not be read. Its files were preserved.', 409) from None
+                    raise
                 from .queued_delivery import steering_now
                 deferred_or_steering = (action == 'conversation.send' and (args.get('deliveryMode') == 'after_turn'
                     or steering_now(self._session(sid, hydrate=False), args)))
                 if not deferred_or_steering and action in {'conversation.send','conversation.retry','worker.spawn','call.start','runtime.control','configuration.inspect','configuration.apply','bundle.save','bundle.export','bundle.preview','bundle.switch','bundle.fork'}:
                     with measure(self, 'input.configuration', session_id=sid) if action in {'conversation.send', 'conversation.retry'} else nullcontext():
-                        await self.refresh_configuration(sid)
+                        if action == 'worker.spawn':
+                            await self.refresh_configuration(sid, hydrate=True)
+                        else:
+                            await self.refresh_configuration(sid)
                     current=self._session(sid, hydrate=False)
                     if current.get('configurationPending') and current.get('configurationRefresh',{}).get('phase')=='error':
                         raise AppError(current['configurationRefresh']['error'],409)
@@ -4088,7 +4098,12 @@ class AppService:
                 if result.get('requestId') == args['requestId']:
                     result.update(status=args['status'],message=args.get('message',''))
             elif action == 'message.edit':
-                source = self._session(args['sessionId'])
+                try:
+                    source = self._session(args['sessionId'], hydrate=args.get('mode', 'fork') == 'current')
+                except ValueError as exc:
+                    raise AppError(str(exc), 409) from None
+                except OSError:
+                    raise AppError('The saved conversation data could not be read. Its files were preserved.', 409) from None
                 original = next((m for m in source['messages'] if m['id']==args['messageId'] and m['role']=='user'),None)
                 if (not original or original.get('inputOrigin') in {'agent', 'peer', 'scheduler'}
                         or original.get('via') in {'peer', 'schedule'}
@@ -4469,7 +4484,12 @@ class AppService:
                 pending.append((self._stop, (session["id"], boundary,
                                              self._capture_stop_guard(session, boundary))))
             elif action == "worker.spawn":
-                session = self._session(args.get("sessionId"), hydrate=False)
+                try:
+                    session = self._session(args.get("sessionId"), hydrate=True)
+                except ValueError as exc:
+                    raise AppError(str(exc), 409) from None
+                except OSError:
+                    raise AppError('The saved conversation data could not be read. Its files were preserved.', 409) from None
                 text = args["instruction"].strip()
                 if not text:
                     raise AppError("Describe the worker's task.")
@@ -7015,7 +7035,7 @@ class AppService:
                     # its existing durable guards. A real Stop still suppresses it.
                     self._task(self.collaboration.drain(identity))
 
-    async def refresh_configuration(self,identity):
+    async def refresh_configuration(self,identity, *, hydrate=False):
         # Ordinary requests must keep their existing admission-lock order.
         # An extra no-op lock turn lets later maintenance overtake queued input.
         try:
@@ -7023,8 +7043,10 @@ class AppService:
             if session.get('externalAgent') or not session.get('configurationPending'):return
         except AppError:return
         async with self.lock:
-            try:session=self._session(identity, hydrate=False)
+            try:session=self._session(identity, hydrate=hydrate)
             except AppError:return
+            except ValueError as exc:raise AppError(str(exc), 409) from None
+            except OSError:raise AppError('The saved conversation data could not be read. Its files were preserved.', 409) from None
             previous=bool(session.get('configurationPending'))
             claimed=self._claim_configuration_refresh(session)
             if claimed or previous!=bool(session.get('configurationPending')):self._publish_progress(session_ids={identity}, record_only=True)

@@ -1352,3 +1352,336 @@ async def test_corrupt_handoff_sender_cold_body_fails_one_schedule_without_stall
         assert any(s == healthy_sid for s, _ in runtime.inputs)
     finally:
         await app.close()
+
+
+async def test_corrupt_cold_body_fails_before_mutating_worker_spawn(tmp_path, monkeypatch):
+    """Unreadable cold configuration or execution must fail worker.spawn before mutating state or committing receipts."""
+    from amplifier_web.resource_files import root
+    from amplifier_web.service import AppError, AppService
+
+    class _FakeRuntime:
+        workers, _preparations = {}, {}
+
+        def __init__(self):
+            self.sent = []
+
+        async def send(self, session, text, input_id, emit):
+            self.sent.append(input_id)
+
+        async def close(self):
+            pass
+
+    runtime = _FakeRuntime()
+    app = AppService(tmp_path / 'app', runtime=runtime, workspace=tmp_path)
+    try:
+        for name in ('other', 'ws-cfg', 'ws-exec', 'ws-race', 'ws-missing', 'ws-pending'):
+            row = app._new_session({})
+            row.update(
+                id=name,
+                runtimeSessionId=name,
+                status='idle',
+                historyManaged=name != 'ws-pending',
+                approvals=[],
+                workers=[],
+                messages=[{'id': f'{name}-{n}', 'role': 'user', 'text': 'x' * 1000, 'createdAt': n,
+                           'inputOrigin': 'ui'} for n in range(80)],
+                execution={'nodes': [{'id': f'{name}-n-{i}', 'kind': 'tool', 'summary': 'z' * 500} for i in range(80)],
+                           'turns': []},
+                configuration={'plan': {'tools': [f'{name}-' + 't' * 20000]}},
+            )
+            if name == 'ws-pending':
+                row['configurationPending'] = True
+                row['fileAccessPending'] = True
+            app.state['sessions'].append(row)
+        app.state['selectedSessionId'] = 'other'
+        app._publish()
+        with monkeypatch.context() as ctx:
+            ctx.setattr(app.cold_display, 'RECENT_LIMIT', 0)
+            app.cold_display.retire(force=True)
+
+        scheduled = []
+
+        async def fake_send(*a, **kw):
+            scheduled.append(a)
+            return {}
+
+        monkeypatch.setattr(app, '_send', fake_send)
+        monkeypatch.setattr(app, '_task', lambda coro: (scheduled.append(coro), coro.close())[0])
+
+        # 1. Corrupt cold configuration on unbound caller: clean 409, zero mutations, same-ID retry works after repair.
+        cfg_row = app._session('ws-cfg')
+        assert not dict.__contains__(cfg_row, 'configuration')
+        cfg_path = root(app.db) / (dict.get(cfg_row, MARKER)['configuration']['$resource'] + '.json')
+        cfg_saved = cfg_path.read_bytes()
+        cfg_path.write_text('{"tampered":true}')
+        with pytest.raises(AppError, match='display payload changed') as exc_info:
+            await app.dispatch('worker.spawn', {'sessionId': 'ws-cfg', 'instruction': 'Run check'}, command_id='cmd-ws-cfg')
+        assert exc_info.value.status == 409
+        assert dict.get(cfg_row, 'status') == 'idle'
+        assert dict.get(cfg_row, 'historyManaged') is True
+        assert len(cfg_row['messages']) == 80
+        assert app.db.execute("SELECT 1 FROM commands WHERE id='cmd-ws-cfg'").fetchone() is None
+        assert not scheduled
+        cfg_path.write_bytes(cfg_saved)
+        res = await app.dispatch('worker.spawn', {'sessionId': 'ws-cfg', 'instruction': 'Run check'}, command_id='cmd-ws-cfg')
+        assert res['accepted'] is True and len(scheduled) == 1
+        assert len(cfg_row['messages']) == 81
+
+        # 2. Missing/corrupt cold execution: fails before mutating messages, status, historyManaged, or receipts.
+        exec_row = app._session('ws-exec')
+        exec_meta = dict.get(exec_row, MARKER)['execution']
+        scheduled.clear()
+        if exec_meta.get('executionProjection') == 3:
+            from amplifier_web import execution_store
+            execution_store.delete_session(app.db, 'ws-exec')
+            app.db.commit()
+        else:
+            (root(app.db) / (exec_meta['$resource'] + '.json')).write_text('{"tampered":true}')
+        with pytest.raises(AppError) as exc_info:
+            await app.dispatch('worker.spawn', {'sessionId': 'ws-exec', 'instruction': 'Run check'}, command_id='cmd-ws-exec')
+        assert exc_info.value.status == 409
+        assert dict.get(exec_row, 'status') == 'idle'
+        assert dict.get(exec_row, 'historyManaged') is True
+        assert len(exec_row['messages']) == 80
+        assert app.db.execute("SELECT 1 FROM commands WHERE id='cmd-ws-exec'").fetchone() is None
+        assert not scheduled
+
+        # 3. Post-ensure_loaded retirement race: exercises the under-lock hydrate=True guard directly.
+        race_row = app._session('ws-race')
+        race_path = root(app.db) / (dict.get(race_row, MARKER)['configuration']['$resource'] + '.json')
+        race_saved = race_path.read_bytes()
+        real_ensure = app.history.ensure_loaded
+
+        async def retire_and_corrupt_after_ensure(sid, *, hydrate=False):
+            await real_ensure(sid, hydrate=hydrate)
+            if sid == 'ws-race':
+                with monkeypatch.context() as ctx:
+                    ctx.setattr(app.cold_display, 'RECENT_LIMIT', 0)
+                    app.cold_display.retire(force=True)
+                race_path.write_text('{"tampered":true}')
+
+        with monkeypatch.context() as ctx:
+            ctx.setattr(app.history, 'ensure_loaded', retire_and_corrupt_after_ensure)
+            with pytest.raises(AppError, match='display payload changed') as exc_info:
+                await app.dispatch('worker.spawn', {'sessionId': 'ws-race', 'instruction': 'Run check'}, command_id='cmd-ws-race')
+        assert exc_info.value.status == 409
+        assert dict.get(race_row, 'status') == 'idle'
+        assert dict.get(race_row, 'historyManaged') is True
+        assert app.db.execute("SELECT 1 FROM commands WHERE id='cmd-ws-race'").fetchone() is None
+        assert not scheduled
+        race_path.write_bytes(race_saved)
+
+        # 4. Missing (unlinked) cold resource file returns user-safe 409 without leaking path; retry succeeds after restore.
+        missing_row = app._session('ws-missing')
+        missing_path = root(app.db) / (dict.get(missing_row, MARKER)['configuration']['$resource'] + '.json')
+        missing_saved = missing_path.read_bytes()
+        missing_path.unlink()
+        with pytest.raises(AppError, match='could not be read') as exc_info:
+            await app.dispatch('worker.spawn', {'sessionId': 'ws-missing', 'instruction': 'Run check'}, command_id='cmd-ws-missing')
+        assert exc_info.value.status == 409
+        assert str(tmp_path) not in str(exc_info.value)
+        assert dict.get(missing_row, 'status') == 'idle'
+        assert dict.get(missing_row, 'historyManaged') is True
+        assert app.db.execute("SELECT 1 FROM commands WHERE id='cmd-ws-missing'").fetchone() is None
+        assert not scheduled
+        missing_path.write_bytes(missing_saved)
+        res = await app.dispatch('worker.spawn', {'sessionId': 'ws-missing', 'instruction': 'Run check'}, command_id='cmd-ws-missing')
+        assert res['accepted'] is True and len(scheduled) == 1
+        scheduled.clear()
+
+        # 5. Retirement race with configurationPending=True: refresh_configuration validates under lock before claiming/clearing.
+        pending_row = app._session('ws-pending')
+        pending_path = root(app.db) / (dict.get(pending_row, MARKER)['configuration']['$resource'] + '.json')
+        pending_saved = pending_path.read_bytes()
+
+        async def retire_pending_after_ensure(sid, *, hydrate=False):
+            await real_ensure(sid, hydrate=hydrate)
+            if sid == 'ws-pending':
+                with monkeypatch.context() as ctx:
+                    ctx.setattr(app.cold_display, 'RECENT_LIMIT', 0)
+                    app.cold_display.retire(force=True)
+                pending_path.unlink()
+
+        with monkeypatch.context() as ctx:
+            ctx.setattr(app.history, 'ensure_loaded', retire_pending_after_ensure)
+            with pytest.raises(AppError, match='could not be read') as exc_info:
+                await app.dispatch('worker.spawn', {'sessionId': 'ws-pending', 'instruction': 'Run check'}, command_id='cmd-ws-pending')
+        assert exc_info.value.status == 409
+        assert dict.get(pending_row, 'configurationPending') is True
+        assert dict.get(pending_row, 'fileAccessPending') is True
+        assert not dict.get(pending_row, 'configurationBusy')
+        assert dict.get(pending_row, 'status') == 'idle'
+        assert app.db.execute("SELECT 1 FROM commands WHERE id='cmd-ws-pending'").fetchone() is None
+        assert not scheduled
+        pending_path.write_bytes(pending_saved)
+    finally:
+        await app.close()
+
+
+async def test_corrupt_cold_body_fails_before_mutating_current_message_edit(tmp_path, monkeypatch):
+    """Unreadable cold execution or historyActivity must fail message.edit(mode='current') before mutating or editing."""
+    from amplifier_web.resource_files import root
+    from amplifier_web.service import AppError, AppService
+
+    class _FakeRuntime:
+        workers, _preparations = {}, {}
+
+        async def close(self):
+            pass
+
+    app = AppService(tmp_path / 'app', runtime=_FakeRuntime(), workspace=tmp_path)
+    try:
+        for name in ('other', 'ed-exec', 'ed-act', 'ed-missing', 'ed-race', 'ed-fork'):
+            row = app._new_session({})
+            row.update(
+                id=name,
+                runtimeSessionId=name,
+                status='idle',
+                historyManaged=True,
+                approvals=[],
+                workers=[],
+                messages=[{'id': f'{name}-{n}', 'role': 'user', 'text': 'x' * 1000, 'createdAt': n,
+                           'inputOrigin': 'ui'} for n in range(80)],
+                execution={'nodes': [{'id': f'{name}-n-{i}', 'kind': 'tool', 'summary': 'z' * 500} for i in range(80)],
+                           'turns': []},
+                historyActivity={'turns': [{'id': f'{name}-t-{i}', 'summary': 'a' * 500} for i in range(80)]},
+            )
+            app.state['sessions'].append(row)
+        app.state['selectedSessionId'] = 'other'
+        app._publish()
+        with monkeypatch.context() as ctx:
+            ctx.setattr(app.cold_display, 'RECENT_LIMIT', 0)
+            app.cold_display.retire(force=True)
+
+        edited = []
+
+        async def fake_edit_current(payload):
+            edited.append(payload)
+
+        async def fake_send(*a, **kw):
+            return {}
+
+        monkeypatch.setattr(app, '_edit_current', fake_edit_current)
+
+        # 1. Corrupt cold execution on current-mode edit (both unbound and bound web client): clean 409, no mutation.
+        exec_row = app._session('ed-exec')
+        exec_meta = dict.get(exec_row, MARKER)['execution']
+        if exec_meta.get('executionProjection') == 3:
+            from amplifier_web import execution_store
+            execution_store.delete_session(app.db, 'ed-exec')
+            app.db.commit()
+        else:
+            (root(app.db) / (exec_meta['$resource'] + '.json')).write_text('{"tampered":true}')
+
+        edit_args = {'sessionId': 'ed-exec', 'messageId': 'ed-exec-0', 'text': 'Updated text', 'mode': 'current'}
+        with pytest.raises(AppError) as exc_info:
+            await app.dispatch('message.edit', edit_args, command_id='cmd-ed-exec')
+        assert exc_info.value.status == 409
+        assert not dict.get(exec_row, 'configurationBusy')
+        assert dict.get(exec_row, 'historyEdit') is None
+        assert dict.get(exec_row, 'historyManaged') is True
+        assert app.db.execute("SELECT 1 FROM commands WHERE id='cmd-ed-exec'").fetchone() is None
+        assert not edited
+
+        # Same check with a bound web client attached
+        app.clients.attach('web-1')
+        with app.clients.bind('web-1'):
+            with pytest.raises(AppError) as exc_info:
+                await app.dispatch('message.edit', edit_args, command_id='cmd-ed-exec-web')
+            assert exc_info.value.status == 409
+        assert not dict.get(exec_row, 'configurationBusy')
+        assert dict.get(exec_row, 'historyEdit') is None
+        assert not edited
+
+        # 2. Corrupt cold historyActivity on current-mode edit: fails cleanly before mutation, succeeds on retry after repair.
+        act_row = app._session('ed-act')
+        assert not dict.__contains__(act_row, 'historyActivity')
+        act_path = root(app.db) / (dict.get(act_row, MARKER)['historyActivity']['$resource'] + '.json')
+        act_saved = act_path.read_bytes()
+        act_path.write_text('{"tampered":true}')
+        act_args = {'sessionId': 'ed-act', 'messageId': 'ed-act-0', 'text': 'Revised', 'mode': 'current'}
+        with pytest.raises(AppError, match='display payload changed') as exc_info:
+            await app.dispatch('message.edit', act_args, command_id='cmd-ed-act')
+        assert exc_info.value.status == 409
+        assert not dict.get(act_row, 'configurationBusy')
+        assert dict.get(act_row, 'historyEdit') is None
+        assert dict.get(act_row, 'historyManaged') is True
+        assert app.db.execute("SELECT 1 FROM commands WHERE id='cmd-ed-act'").fetchone() is None
+        assert not edited
+
+        act_path.write_bytes(act_saved)
+        res = await app.dispatch('message.edit', act_args, command_id='cmd-ed-act')
+        assert res['accepted'] is True and len(edited) == 1
+
+        # 2b. Missing (unlinked) cold resource file on current-mode edit returns user-safe 409; retry succeeds after restore.
+        edited.clear()
+        missing_row = app._session('ed-missing')
+        missing_path = root(app.db) / (dict.get(missing_row, MARKER)['historyActivity']['$resource'] + '.json')
+        missing_saved = missing_path.read_bytes()
+        missing_path.unlink()
+        missing_args = {'sessionId': 'ed-missing', 'messageId': 'ed-missing-0', 'text': 'Revised', 'mode': 'current'}
+        with pytest.raises(AppError, match='could not be read') as exc_info:
+            await app.dispatch('message.edit', missing_args, command_id='cmd-ed-missing')
+        assert exc_info.value.status == 409
+        assert str(tmp_path) not in str(exc_info.value)
+        assert not dict.get(missing_row, 'configurationBusy')
+        assert dict.get(missing_row, 'historyEdit') is None
+        assert dict.get(missing_row, 'historyManaged') is True
+        assert app.db.execute("SELECT 1 FROM commands WHERE id='cmd-ed-missing'").fetchone() is None
+        assert not edited
+        missing_path.write_bytes(missing_saved)
+        res = await app.dispatch('message.edit', missing_args, command_id='cmd-ed-missing')
+        assert res['accepted'] is True and len(edited) == 1
+
+        # 3. Post-ensure_loaded race on current-mode edit exercises the under-lock hydrate=True guard directly.
+        race_row = app._session('ed-race')
+        race_path = root(app.db) / (dict.get(race_row, MARKER)['historyActivity']['$resource'] + '.json')
+        race_saved = race_path.read_bytes()
+        real_ensure = app.history.ensure_loaded
+        edited.clear()
+
+        async def retire_and_corrupt_after_ensure(sid, *, hydrate=False):
+            await real_ensure(sid, hydrate=hydrate)
+            if sid == 'ed-race':
+                with monkeypatch.context() as ctx:
+                    ctx.setattr(app.cold_display, 'RECENT_LIMIT', 0)
+                    app.cold_display.retire(force=True)
+                race_path.write_text('{"tampered":true}')
+
+        with monkeypatch.context() as ctx:
+            ctx.setattr(app.history, 'ensure_loaded', retire_and_corrupt_after_ensure)
+            with pytest.raises(AppError, match='display payload changed') as exc_info:
+                await app.dispatch(
+                    'message.edit',
+                    {'sessionId': 'ed-race', 'messageId': 'ed-race-0', 'text': 'Race edit', 'mode': 'current'},
+                    command_id='cmd-ed-race',
+                )
+        assert exc_info.value.status == 409
+        assert not dict.get(race_row, 'configurationBusy')
+        assert dict.get(race_row, 'historyEdit') is None
+        assert dict.get(race_row, 'historyManaged') is True
+        assert not edited
+        race_path.write_bytes(race_saved)
+
+        # 4. Fork-mode edit with corrupt cold execution also fails cleanly (409) without inserting a forked chat.
+        fork_row = app._session('ed-fork')
+        fork_meta = dict.get(fork_row, MARKER)['execution']
+        if fork_meta.get('executionProjection') == 3:
+            from amplifier_web import execution_store
+            execution_store.delete_session(app.db, 'ed-fork')
+            app.db.commit()
+        else:
+            (root(app.db) / (fork_meta['$resource'] + '.json')).write_text('{"tampered":true}')
+        sessions_before = [s['id'] for s in app.state['sessions']]
+        monkeypatch.setattr(app, '_send', fake_send)
+        with pytest.raises(AppError) as exc_info:
+            await app.dispatch(
+                'message.edit',
+                {'sessionId': 'ed-fork', 'messageId': 'ed-fork-0', 'text': 'Forked text', 'mode': 'fork'},
+                command_id='cmd-ed-fork',
+            )
+        assert exc_info.value.status == 409
+        assert [s['id'] for s in app.state['sessions']] == sessions_before
+        assert app.db.execute("SELECT 1 FROM commands WHERE id='cmd-ed-fork'").fetchone() is None
+    finally:
+        await app.close()
