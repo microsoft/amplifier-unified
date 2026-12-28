@@ -3173,12 +3173,10 @@ class AppService:
             if sid:
                 checked_session = sid
                 implicit_session = not (args.get('sessionId') or (args.get('id') if action in {'session.fork', 'session.recover', 'session.takeover', 'session.naming', 'configuration.inspect', 'configuration.apply'} else None))
+                eager_hydrate = action == 'worker.spawn' or (action == 'message.edit' and args.get('mode', 'fork') == 'current')
                 try:
                     with measure(self, 'input.history', session_id=sid) if action in {'conversation.send', 'conversation.retry', 'conversation.queue.sendNow'} else nullcontext():
-                        if action in {'conversation.send', 'conversation.retry', 'conversation.queue.sendNow'}:
-                            await self.history.ensure_loaded(sid, hydrate=False)
-                        else:
-                            await self.history.ensure_loaded(sid)
+                        await self.history.ensure_loaded(sid, hydrate=eager_hydrate)
                 except ValueError as exc:
                     raise AppError(str(exc), 409) from None
                 from .queued_delivery import steering_now
@@ -4088,7 +4086,10 @@ class AppService:
                 if result.get('requestId') == args['requestId']:
                     result.update(status=args['status'],message=args.get('message',''))
             elif action == 'message.edit':
-                source = self._session(args['sessionId'])
+                try:
+                    source = self._session(args['sessionId'], hydrate=args.get('mode', 'fork') == 'current')
+                except ValueError as exc:
+                    raise AppError(str(exc), 409) from None
                 original = next((m for m in source['messages'] if m['id']==args['messageId'] and m['role']=='user'),None)
                 if (not original or original.get('inputOrigin') in {'agent', 'peer', 'scheduler'}
                         or original.get('via') in {'peer', 'schedule'}
@@ -4469,7 +4470,10 @@ class AppService:
                 pending.append((self._stop, (session["id"], boundary,
                                              self._capture_stop_guard(session, boundary))))
             elif action == "worker.spawn":
-                session = self._session(args.get("sessionId"), hydrate=False)
+                try:
+                    session = self._session(args.get("sessionId"), hydrate=True)
+                except ValueError as exc:
+                    raise AppError(str(exc), 409) from None
                 text = args["instruction"].strip()
                 if not text:
                     raise AppError("Describe the worker's task.")
