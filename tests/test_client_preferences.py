@@ -665,6 +665,40 @@ async def test_failed_or_empty_initial_report_does_not_count_as_reported(app, re
     assert refused.value.code == 'client_preferences_unreported'
 
 
+@pytest.mark.parametrize('report', [
+    {'status': 'failed', 'error': 'Storage unavailable'},
+    {'status': 'ready', 'values': {}},
+    {'status': 'stored', 'values': {'enterReturnKey': 'send'}},  # Not a ready observation, no command.
+])
+async def test_failed_or_empty_report_after_ready_invalidates_until_a_fresh_ready_report(app, report):
+    await _report_ready(app, 'browser-a', revision=3)
+    result = (await _report(app, 'browser-a', revision=4, **report))['result']
+    assert result['reported'] is False and result['values'] is None
+    assert result['lastError'] == report.get('error')
+
+    read = (await _agent(app, 'read', clientId='browser-a'))['result']
+    assert read['reported'] is False and read['values'] is None
+    assert read['connected'] is True and read['availability'] == 'awaiting_client_report'
+    with app.clients.bind('browser-a'):
+        assert app.get_state()['clientPreferences']['values'] is None
+    with pytest.raises(AppError) as refused:
+        await _agent(app, 'update', clientId='browser-a', patch={'enterReturnKey': 'send'})
+    assert refused.value.status == 409 and refused.value.code == 'client_preferences_unreported'
+
+    # A delayed report from before the failed observation is not a fresh one.
+    with pytest.raises(AppError) as delayed:
+        await _report_ready(app, 'browser-a', revision=3)
+    assert delayed.value.code == 'stale_revision'
+
+    fresh = (await _report(app, 'browser-a', revision=5, values={'canvasStarts': 'open'}))['result']
+    assert fresh['reported'] is True and fresh['availability'] == 'reported_live'
+    assert fresh['lastError'] is None
+    # Nothing cached from before the failed observation comes back.
+    assert fresh['values'] == {**{key: None for key in PREFERENCE_SPECS}, 'canvasStarts': 'open'}
+    update = await _agent(app, 'update', clientId='browser-a', patch={'enterReturnKey': 'send'})
+    assert update['result']['status'] == 'awaiting-storage'
+
+
 async def test_only_observed_values_are_returned_and_a_new_document_starts_clean(app):
     await _report_ready(app, 'browser-a')
     result = (await _report(app, 'browser-a', generation=2, values={'enterReturnKey': 'send'}))['result']

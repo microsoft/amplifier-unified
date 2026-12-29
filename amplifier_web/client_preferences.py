@@ -457,7 +457,9 @@ class ClientPreferences:
                 409,
                 code='stale_generation',
             )
-        if generation == entry['generation'] and entry['reported'] and revision < entry['revision']:
+        # Also applies after a failed observation, so a delayed older report
+        # cannot restore readiness.
+        if generation == entry['generation'] and revision < entry['revision']:
             raise AppError(
                 'Ignored stale browser preference report from an older revision.',
                 409,
@@ -509,13 +511,16 @@ class ClientPreferences:
             if generation > entry['generation']:
                 # A new document: earlier observations and commands are not its own.
                 entry.update(values={}, reported=False, command=None)
-            if status == 'failed':
-                entry['lastError'] = error_text or 'Browser local storage is unavailable.'
-            else:
+            if status == 'ready' and reported_values:
                 entry['values'].update(reported_values)
-                entry['lastError'] = None
-                if reported_values:
-                    entry['reported'] = True
+                entry['reported'] = True
+            else:
+                # A failed or empty observation: earlier values no longer describe
+                # this browser until it reports successfully again.
+                entry.update(values={}, reported=False)
+            entry['lastError'] = (
+                (error_text or 'Browser local storage is unavailable.') if status == 'failed' else None
+            )
 
         entry['generation'] = generation
         entry['revision'] = revision
