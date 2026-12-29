@@ -484,15 +484,17 @@ def read_field(session, reference, *, offset=0, limit=4096, check_budget=None):
             pinfo = payload_metadata(pfiles.get(reference['key'])) if isinstance(pfiles, dict) else None
             if not pinfo:
                 raise ValueError('The provider recording is unavailable on this host.')
-            if pinfo['bytes'] > DETAIL_READ_MAX_BYTES:
-                value = (
-                    f'Recorded provider payload is {pinfo["bytes"]:,} bytes, which exceeds the '
-                    f'{DETAIL_READ_MAX_BYTES:,}-byte inline viewer limit. Download the full recording instead.'
-                )
-            else:
+            guard()
+            with open_record_from_data(path, event['data'], reference['key'], pinfo['sha256'])[0] as payload_stream:
                 guard()
-                with open_record_from_data(path, event['data'], reference['key'], pinfo['sha256'])[0] as payload_stream:
-                    guard()
+                if pinfo['bytes'] > DETAIL_READ_MAX_BYTES:
+                    preview = payload_stream.read(DETAIL_READ_MAX_BYTES).decode('utf-8', errors='replace')
+                    value = (
+                        preview
+                        + f'\n... [truncated inline preview at {DETAIL_READ_MAX_BYTES:,} bytes of '
+                        + f'{pinfo["bytes"]:,}; download the full recording instead]'
+                    )
+                else:
                     value = _bounded_json(payload_stream.read(DETAIL_READ_MAX_BYTES + 1), guard)
         else:
             raise ValueError('Invalid canonical event field')

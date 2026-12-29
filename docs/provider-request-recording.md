@@ -88,16 +88,15 @@ storage, and expire automatically after **12 hours** by default
 (`providerPayloadKeepHours: 12` in Storage cleanup settings, enabled by default
 for both new and existing installations; configurable from 1 to 8,760 hours or
 `null` to disable). On POSIX, automatic housekeeping also performs a one-shot
-`context_intelligence.prune` pass (`include_responses=True`, `repeat_pruned=False`,
+`context_intelligence.prune` pass (`include_responses=False`, `repeat_pruned=False`,
 execution-lock fencing, deny-replay receipt, `.unified-append.lock`, and
 exclusion of logs referenced in `diagnostics/events.sqlite3`) over inactive
-legacy root `events.jsonl` files. That one-shot pass prunes legacy inline
-`data.raw` fields on `llm:request` and `llm:response` (all first-party providers;
-legacy inline `raw_request`/`raw_response` aliases from older LiteLLM captures
-are not rewritten by the current Context Intelligence pruner, while all new
-captures externalize `raw`, `raw_request`, and `raw_response` alike to
-`provider-payloads/`). Structured events, usage, tool calls, and `transcript.jsonl`
-remain intact. Existing bundle exporters and session-export formats contain only
+legacy root `events.jsonl` files, matching `context_intelligence.prune.run_scheduled`
+so scheduled Context Intelligence maintenance stays compatible. That one-shot
+pass prunes legacy inline `data.raw` fields on `llm:request` (all new captures
+externalize `raw`, `raw_request`, and `raw_response` on both requests and
+responses to `provider-payloads/` under the 12-hour TTL). Structured events,
+usage, tool calls, and `transcript.jsonl` remain intact. Existing bundle exporters and session-export formats contain only
 event metadata, not these separate diagnostic files. Use the model call's
 download for a portable copy within the retention window, and treat it as private
 conversation data.

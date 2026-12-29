@@ -33,6 +33,17 @@ LOG = logging.getLogger(__name__)
 
 DEFAULT_KEEP_HOURS = 12
 _HEX64_JSON = re.compile(r'^[0-9a-f]{64}\.json$')
+_ROOT_SESSION_ID = re.compile(r'^[A-Za-z0-9-]{1,128}$')
+_SUPPORTED_OWNER_APPS = frozenset({'amplifier-cli', 'amplifier-unified', 'amplifier-tui'})
+_PERMANENT_SKIP_PREFIXES = (
+    'not a recognized root-session path',
+    'no unique existing execution lock',
+    'unrecognized execution-lock owner protocol',
+    'coordination identity does not match native session',
+    'not an unambiguous completed root session',
+    'pruned-capture:',
+)
+_FIRST_FILE_MAX_SECONDS = 20.0
 _CURSOR_FILE = 'housekeeping-provider-payload-cursors.json'
 _CLEAN_STAMPS_FILE = 'housekeeping-events-pruned-stamps.json'
 
@@ -350,6 +361,21 @@ def _diagnostics_referenced_event_paths(home: Path) -> set[str] | None:
         return None
 
 
+def _owner_is_known_inactive_app(owner_path: Path) -> bool:
+    """Cheap advisory pre-filter before calling CI's locked prune_file."""
+    try:
+        if _is_link_or_reparse(owner_path) or not owner_path.is_file():
+            return False
+        data = json.loads(owner_path.read_text(encoding='utf-8'))
+        return (
+            isinstance(data, dict)
+            and data.get('app') in _SUPPORTED_OWNER_APPS
+            and data.get('active') is False
+        )
+    except (OSError, ValueError):
+        return False
+
+
 def strip_aged_inline_provider_payloads(
     home: Path,
     projects_root: Path,
@@ -360,7 +386,7 @@ def strip_aged_inline_provider_payloads(
     deadline: float | None = None,
     state_root: Path | None = None,
 ) -> dict[str, int | bool]:
-    """One-shot prune of aged inline `data.raw` in inactive root `events.jsonl` via `context_intelligence.prune`."""
+    """One-shot prune of aged inline `llm:request.data.raw` in inactive root `events.jsonl` via `context_intelligence.prune`."""
     if os.name == 'nt' or active_session_ids is None or max_age_hours is None or max_age_hours < 0:
         return {'removed': 0, 'reclaimedBytes': 0, 'moreWork': False}
 
@@ -392,13 +418,18 @@ def strip_aged_inline_provider_payloads(
         LOG.debug('Skipping aged events.jsonl pruning: unable to load session inventory: %s', exc)
         return {'removed': 0, 'reclaimedBytes': 0, 'moreWork': False}
 
+    active_file_deadline = [deadline]
+
     def _check_deadline() -> None:
-        if time.monotonic() >= deadline:
+        if time.monotonic() >= active_file_deadline[0]:
             raise PruneError('housekeeping-budget-exceeded')
 
+    # Keep include_responses=False so CI's own `run_scheduled` repeat fence
+    # remains 100% compatible (exit_code=0). All new captures externalize both
+    # requests and responses to provider-payloads/ under the 12h TTL.
     request = PruneRequest(
         root=projects_root,
-        policy=Policy(cutoff=cutoff_dt, include_responses=True),
+        policy=Policy(cutoff=cutoff_dt, include_responses=False),
         apply=True,
         inactive_only=True,
         repeat_pruned=False,
@@ -414,7 +445,7 @@ def strip_aged_inline_provider_payloads(
     stamps_dirty = False
     seen_keys: set[str] | None = set() if start_cursor is None else None
     last_key = start_cursor
-    pruned_files, reclaimed, hit_deadline, advanced = 0, 0, False, False
+    pruned_files, attempted_files, reclaimed, hit_deadline, advanced = 0, 0, 0, False, False
 
     try:
         for key, sid, ci_dir in _iter_session_ci_dirs(projects_root, after_key=start_cursor):
@@ -425,7 +456,11 @@ def strip_aged_inline_provider_payloads(
             if seen_keys is not None:
                 seen_keys.add(rel_key)
 
-            if sid in active_session_ids or sid not in inventory.owners:
+            owners = inventory.owners.get(sid) if _ROOT_SESSION_ID.fullmatch(sid) else None
+            if (sid in active_session_ids
+                    or not owners
+                    or len(owners) != 1
+                    or not _owner_is_known_inactive_app(owners[0])):
                 last_key = key
                 advanced = True
                 continue
@@ -453,6 +488,16 @@ def strip_aged_inline_provider_payloads(
                 advanced = True
                 continue
 
+            # Give the first eligible file in a slice up to _FIRST_FILE_MAX_SECONDS
+            # so large logs complete cleanly instead of looping forever; subsequent
+            # files obey the slice deadline directly.
+            active_file_deadline[0] = (
+                max(deadline, time.monotonic() + _FIRST_FILE_MAX_SECONDS)
+                if attempted_files == 0
+                else deadline
+            )
+            attempted_files += 1
+
             append_lock = FileLock(str(ci_dir / '.unified-append.lock'), timeout=0)
             try:
                 with append_lock:
@@ -468,6 +513,10 @@ def strip_aged_inline_provider_payloads(
                 continue
 
             if result.status == 'error' and result.reason == 'housekeeping-budget-exceeded':
+                # Advance cursor past the over-budget session without marking it clean so
+                # later sessions are never starved; a wrap-around sweep revisits it later.
+                last_key = key
+                advanced = True
                 hit_deadline = True
                 break
             if result.status == 'pruned':
@@ -482,13 +531,19 @@ def strip_aged_inline_provider_payloads(
             elif result.status == 'unchanged':
                 stamps[rel_key] = stamp
                 stamps_dirty = True
+            elif (result.status == 'skipped'
+                    and isinstance(result.reason, str)
+                    and result.reason.startswith(_PERMANENT_SKIP_PREFIXES)):
+                stamps[rel_key] = stamp
+                stamps_dirty = True
             elif result.status == 'error' and result.reason:
                 LOG.debug('CI prune reported error on %s: %s', events_path, result.reason)
             last_key = key
             advanced = True
     finally:
-        if hit_deadline and last_key is not None:
-            cursors['eventsCursor'] = [last_key[0], last_key[1]]
+        if hit_deadline:
+            if last_key is not None:
+                cursors['eventsCursor'] = [last_key[0], last_key[1]]
         else:
             cursors.pop('eventsCursor', None)
             if seen_keys is not None:

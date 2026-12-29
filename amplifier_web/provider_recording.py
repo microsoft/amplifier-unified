@@ -212,6 +212,7 @@ def install_request_redaction(coordinator, *, directory=None):
             return HookResult(action='modify', data=result)
         truncated = False
         externalized = False
+        fallback_used = False
         capture_limit = MAX_CAPTURE_CHARS
         for key in fields:
             if directory is not None:
@@ -228,7 +229,8 @@ def install_request_redaction(coordinator, *, directory=None):
                     saved = await asyncio.to_thread(save, directory, data[key])
                     result.setdefault('provider_payloads', {})[key] = saved
                     externalized = True
-                    capture_limit = PAYLOAD_MAX_CHARS
+                    if not fallback_used:
+                        capture_limit = PAYLOAD_MAX_CHARS
                     truncated = truncated or bool(saved.get('truncated'))
                     continue
                 except Exception:
@@ -236,6 +238,7 @@ def install_request_redaction(coordinator, *, directory=None):
                     # operation when diagnostic storage fails.
                     result['provider_payload_unavailable'] = True
                     truncated = True
+                    fallback_used = True
                     capture_limit = 4096
                     try:
                         result[key], _ = redact_request(data[key], limit=4096)

@@ -145,12 +145,14 @@ async def test_detail_read_enforces_size_budget_for_large_externalized_payloads(
     ref = node['_eventFields']['request']
 
     msg = event_log_view.read_field(ref)
-    assert 'Download the full recording instead' in msg
+    assert 'download the full recording instead' in msg
+    assert '"body"' in msg and len(msg) < 900
 
     session = {'id': 's', 'nativeProject': 'p', 'nativeIdentity': 's', 'workspace': str(tmp_path)}
     win = event_window.read_window(session, window_key='event-window:s:1', cursor_key=b'k' * 32)
     page = event_window.read_field(session, win['items'][0]['_eventFields']['request'], offset=0, limit=4096)
-    assert 'Download the full recording instead' in page['text']
+    assert 'download the full recording instead' in page['text']
+    assert '"body"' in page['text'] and page['total'] < 900
 
 
 async def test_preserved_request_scalars_are_redacted_and_forged_provider_payloads_always_stripped(tmp_path, monkeypatch):
@@ -290,13 +292,12 @@ def test_strip_aged_inline_delegates_to_ci_prune_and_protects_diagnostics_and_lo
         )
 
     assert res['removed'] == 1
-    assert res['reclaimedBytes'] > 20_000
+    assert res['reclaimedBytes'] > 10_000
 
-    # ev_ok was pruned via context_intelligence.prune (both request & response raw stripped, usage intact).
+    # ev_ok was pruned via context_intelligence.prune (llm:request raw stripped, response & usage intact).
     ok_lines = [json.loads(line) for line in ev_ok.read_text(encoding='utf-8').splitlines()]
     assert len(ok_lines) == 2
     assert 'raw' not in ok_lines[0]['data']
-    assert 'raw' not in ok_lines[1]['data']
     assert ok_lines[1]['data']['usage'] == {'input_tokens': 11}
     # Diagnostics-referenced, append-locked, and active sessions remain untouched.
     assert 'R' * 100 in ev_diag.read_text(encoding='utf-8')
@@ -320,6 +321,64 @@ def test_strip_aged_inline_delegates_to_ci_prune_and_protects_diagnostics_and_lo
         )
     assert res2['removed'] == 0
     assert called == [], f'Clean and already-pruned logs must be skipped without calling prune_file: {called}'
+
+    # Starved pass (already past deadline) must NOT wipe the clean-stamp cache.
+    res_starved = strip_aged_inline_provider_payloads(
+        home, projects, {'44444444-4444-4444-8444-444444444444'},
+        max_age_hours=12, deadline=0.0, state_root=state_root,
+    )
+    assert res_starved['removed'] == 0
+    with FileLock(str(ev_locked.parent / '.unified-append.lock')):
+        strip_aged_inline_provider_payloads(
+            home, projects, {'44444444-4444-4444-8444-444444444444'},
+            max_age_hours=12, state_root=state_root,
+        )
+    assert called == [], 'Starved pass must not wipe clean-scan stamps'
+
+    # Context Intelligence run_scheduled remains 100% compatible (exit_code == 0) after Unified prune.
+    monkeypatch.setattr(ci_prune, 'prune_file', orig_prune)
+    sched_dir = tmp_path / 'ci-sched'
+    sched_dir.mkdir(mode=0o700)
+    sched_cfg = sched_dir / 'schedule.json'
+    sched_cfg.write_text(json.dumps(ci_prune.ScheduleConfig(
+        root=projects, state_root=state_root, older_than='12h', min_inactive='1d', min_idle='12h',
+    ).to_dict()), encoding='utf-8')
+    os.chmod(sched_cfg, 0o600)
+    sched_res = ci_prune.run_scheduled(sched_cfg, dry_run=False)
+    assert sched_res['exit_code'] == 0, f'CI run_scheduled must stay compatible: {sched_res}'
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='context_intelligence.prune inactive_only requires POSIX execution locks')
+def test_over_budget_first_session_advances_cursor_and_does_not_starve_later_sessions(tmp_path, monkeypatch):
+    home = tmp_path / 'app'
+    home.mkdir()
+    projects = tmp_path / 'projects'
+    state_root = tmp_path / 'state'
+    state_root.mkdir(mode=0o700)
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+
+    ev1 = _create_inactive_root_fixture(projects, state_root, workspace, '11111111-1111-4111-8111-111111111111')
+    ev2 = _create_inactive_root_fixture(projects, state_root, workspace, '22222222-2222-4222-8222-222222222222')
+
+    import context_intelligence.prune as ci_prune
+    orig_prune = ci_prune.prune_file
+
+    def budget_fail_first(path, req, **kw):
+        if path == ev1:
+            return ci_prune.FileResult(path, status='error', reason='housekeeping-budget-exceeded')
+        return orig_prune(path, req, **kw)
+
+    monkeypatch.setattr(ci_prune, 'prune_file', budget_fail_first)
+
+    r1 = strip_aged_inline_provider_payloads(home, projects, set(), max_age_hours=12, state_root=state_root)
+    assert r1['removed'] == 0 and r1['moreWork'] is True
+    assert 'R' * 100 in ev1.read_text(encoding='utf-8')
+
+    # Pass 2 resumes past ev1 and prunes ev2 without starving it.
+    r2 = strip_aged_inline_provider_payloads(home, projects, set(), max_age_hours=12, state_root=state_root)
+    assert r2['removed'] == 1
+    assert 'raw' not in json.loads(ev2.read_text(encoding='utf-8').splitlines()[0])['data']
 
 
 def test_prefix_sibling_projects_are_not_skipped_across_cursor_resume(tmp_path, monkeypatch):

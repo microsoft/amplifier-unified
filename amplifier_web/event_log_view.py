@@ -262,12 +262,14 @@ def read_field(reference):
         pinfo = payload_metadata(pfiles.get(key)) if isinstance(pfiles, dict) else None
         if not pinfo:
             raise ValueError('The provider recording is unavailable on this host.')
-        if pinfo['bytes'] > DETAIL_READ_MAX_BYTES:
-            return (
-                f'Recorded provider payload is {pinfo["bytes"]:,} bytes, which exceeds the '
-                f'{DETAIL_READ_MAX_BYTES:,}-byte inline viewer limit. Download the full recording instead.'
-            )
         with open_record_from_data(reference['path'], data, key, pinfo['sha256'])[0] as payload_stream:
+            if pinfo['bytes'] > DETAIL_READ_MAX_BYTES:
+                preview = payload_stream.read(DETAIL_READ_MAX_BYTES).decode('utf-8', errors='replace')
+                return (
+                    preview
+                    + f'\n... [truncated inline preview at {DETAIL_READ_MAX_BYTES:,} bytes of '
+                    + f'{pinfo["bytes"]:,}; download the full recording instead]'
+                )
             value = json.load(payload_stream)
     else:
         raise ValueError('This recorded field is no longer available.')
