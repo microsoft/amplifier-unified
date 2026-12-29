@@ -2239,12 +2239,16 @@ class Worker:
                         finish(self.controls, {'type': 'generation.detached'})
                     await self.controls.close()
                 if self.session:
-                    if (self.root_generation_outcome in {"error", "interrupted"}
-                            and getattr(getattr(self.session, "status", None), "status", None)
-                            in {None, "completed", "running"}):
-                        self.session.status.status = (
-                            "failed" if self.root_generation_outcome == "error" else "interrupted"
-                        )
+                    status_obj = getattr(self.session, "status", None)
+                    if (status_obj is not None
+                            and self.root_generation_outcome in {"error", "interrupted"}
+                            and getattr(status_obj, "status", None) in {None, "completed", "running"}):
+                        try:
+                            status_obj.status = (
+                                "failed" if self.root_generation_outcome == "error" else "interrupted"
+                            )
+                        except (AttributeError, TypeError):
+                            pass
                     await self.session.cleanup()
                 if self.shared_handle is not None:
                     try:

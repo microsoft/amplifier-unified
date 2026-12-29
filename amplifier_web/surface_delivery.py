@@ -260,6 +260,17 @@ class SurfaceProvider:
         from .foreground_preparation import prepare
         return prepare(self, request, request_options)
 
+    def _discard_work(self, binding):
+        if binding is not None and hasattr(self.delivery, "discard_work"):
+            self.delivery.discard_work(binding)
+
+    def _cache_prepared(self, entry):
+        entries = self.prepared + [entry]
+        evicted, self.prepared = entries[:-4], entries[-4:]
+        for old in evicted:
+            self._release_media(old[0])
+            self._discard_work(old[3])
+
     def release_media_request(self, canonical, *, request_options=None):
         row = self._media.get(id(canonical))
         if row is None or row[0] is not canonical:
@@ -267,22 +278,41 @@ class SurfaceProvider:
         from .host.media import effective_options
         if row[1].options != effective_options(canonical, request_options):
             return False
-        binding = next((entry[3] for entry in self.prepared if entry[0] is canonical), None)
         self._release_media(canonical)
-        self.prepared = [entry for entry in self.prepared if entry[0] is not canonical]
-        if binding is not None and hasattr(self.delivery, "discard_work"):
-            self.delivery.discard_work(binding)
         return True
 
     def has_prepared_media_request(self, canonical):
         row = self._media.get(id(canonical))
         return row is not None and row[0] is canonical
 
-    def _release_media(self, canonical):
+    @staticmethod
+    def _foreign_foreground(entry):
+        if len(entry) <= 5:
+            return False
+        owner = getattr(entry[5], 'task', None)
+        if owner is None:
+            return False
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            return True
+        return owner is not current
+
+    def _release_media(self, canonical, *, discard_work=True):
         row = self._media.pop(id(canonical), None)
         if row is not None and row[0] is canonical:
             row[1].release()
-            self.prepared = [entry for entry in self.prepared if entry[0] is not canonical]
+        kept, removed = [], []
+        for entry in self.prepared:
+            if entry[0] is canonical and not self._foreign_foreground(entry):
+                removed.append(entry)
+            else:
+                kept.append(entry)
+        if removed:
+            self.prepared = kept
+            if discard_work:
+                for entry in removed:
+                    self._discard_work(entry[3])
 
     async def close_media(self):
         for canonical, _ in list(self._media.values()):
@@ -310,11 +340,8 @@ class SurfaceProvider:
                     raise ValueError('Fitted image request options changed; prepare a new request')
                 media_row[1].validate()
             except BaseException as exc:
-                self._release_media(request)
-                self.prepared = [row for row in self.prepared if row[0] is not request]
                 binding = entry[3] if entry is not None else None
-                if binding is not None and hasattr(self.delivery, "discard_work"):
-                    self.delivery.discard_work(binding)
+                self._release_media(request)
                 if (commit and candidate is None and entry is not None
                         and isinstance(exc, MediaBindingInvalidated)):
                     from .request_refit import RequestFitChanged
@@ -343,7 +370,12 @@ class SurfaceProvider:
                 if refused and hasattr(self.delivery, "revalidate"):
                     # Stabilize revoked visual/context warnings BEFORE the new
                     # measurement. Never replace fitted bytes during transport.
-                    cached = await self.delivery.revalidate(cached)
+                    try:
+                        cached = await self.delivery.revalidate(cached)
+                    except BaseException:
+                        if hasattr(self.delivery, "finalize_work"):
+                            self._discard_work(self.delivery.work_request(cached))
+                        raise
                 if preparation is not None:
                     from .host.media import has_media
                     # Projection is optional for plain text. Leave image ownership
@@ -366,6 +398,7 @@ class SurfaceProvider:
             except BaseException:
                 if registry is not None:
                     registry.release(cached)
+                self._discard_work(binding)
                 raise
             if media is not None:
                 media.bind_canonical(request)
@@ -404,13 +437,9 @@ class SurfaceProvider:
                         current['assuranceUnavailable'] = True
                 except BaseException:
                     self._release_media(request)
-                    if hasattr(self.delivery, "discard_work"):
-                        self.delivery.discard_work(current)
+                    self._discard_work(current)
                     raise
-            evicted = (self.prepared + [entry])[:-4]
-            self.prepared = (self.prepared + [entry])[-4:]
-            for old in evicted:
-                self._release_media(old[0])
+            self._cache_prepared(entry)
             self.refused = [row for row in self.refused if row[0] is not request]
         _, cached, fitted, binding = entry[:4]
         if projection_out is not None:
@@ -448,8 +477,7 @@ class SurfaceProvider:
                     # Its scope releases only its own row and provisional Work.
                     raise
                 had_media = self.has_prepared_media_request(request)
-                self.prepared = [row for row in self.prepared if row[0] is not request]
-                self._release_media(request)
+                self._release_media(request, discard_work=False)
                 # Revalidation can remove unavailable optional observations.
                 # Refit that reduced request rather than reintroducing the
                 # same pixels/memory and racing their checks a second time.
@@ -460,8 +488,8 @@ class SurfaceProvider:
                            and error.reason == 'content_changed' and binding
                            and self.delivery.work_request(cached) is binding
                            and entry[1].model_dump_json() == fitted else None)
-                if reduced is None and hasattr(self.delivery, "discard_work"):
-                    self.delivery.discard_work(binding)
+                if reduced is None:
+                    self._discard_work(binding)
                 self.refused.append((request, error, binding, reduced,
                                      None if had_media else (entry[4] if len(entry) > 4 else None)))
                 if len(self.refused) > 16:
@@ -524,8 +552,8 @@ class SurfaceProvider:
             self.delivery.check_execution_scope(binding['executionScope'])
             cached = row[3]
             if cached is not None and self.delivery.work_request(cached) is binding:
-                self.prepared = (self.prepared + [(request, cached, cached.model_dump_json(), binding,
-                                                  row[4] if len(row) > 4 else None)])[-4:]
+                self._cache_prepared((request, cached, cached.model_dump_json(), binding,
+                                      row[4] if len(row) > 4 else None))
                 self.refused = [item for item in self.refused if item[0] is not request]
             else:
                 cached = await self._prepare(
@@ -541,11 +569,7 @@ class SurfaceProvider:
             capture.finish_fit(ticket, decision)
             return decision
         except BaseException:
-            replacement = next((item[3] for item in self.prepared if item[0] is request), None)
             self._release_media(request)
-            self.prepared = [item for item in self.prepared if item[0] is not request]
-            if replacement is not None and hasattr(self.delivery, "discard_work"):
-                self.delivery.discard_work(replacement)
             if ticket is not None:ticket.close()
             raise
 
@@ -657,7 +681,6 @@ class SurfaceProvider:
                     return decision
                 except BaseException:
                     self._release_media(original_request)
-                    self.prepared = [row for row in self.prepared if row[0] is not original_request]
                     if ticket is not None:ticket.close()
                     raise
             return budget

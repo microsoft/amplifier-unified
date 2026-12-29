@@ -590,3 +590,165 @@ async def test_worker_cleanup_aligns_session_end_status_after_failed_or_interrup
     worker.read = noop_read
     await worker._run()
     assert emitted == [expected]
+
+
+@pytest.mark.parametrize("status_kind", ["missing", "none", "readonly"])
+@pytest.mark.parametrize("outcome", ["error", "interrupted"])
+async def test_worker_cleanup_runs_when_session_status_is_missing_none_or_readonly(
+    status_kind, outcome
+):
+    from amplifier_web.runtime_worker import Worker
+
+    cleaned = []
+
+    class ReadOnlyStatus:
+        @property
+        def status(self):
+            return "running"
+
+    class FakeSession:
+        def __init__(self):
+            if status_kind == "none":
+                self.status = None
+            elif status_kind == "readonly":
+                self.status = ReadOnlyStatus()
+
+        async def cleanup(self):
+            cleaned.append(status_kind)
+
+    worker = Worker()
+    worker.session = FakeSession()
+    worker.root_generation_outcome = outcome
+    worker.shutdown.set()
+
+    async def noop_read():
+        return None
+
+    worker.read = noop_read
+    await worker._run()
+    assert cleaned == [status_kind]
+
+
+def _track_discarded_work(delivery):
+    discarded = []
+    orig_discard = delivery.discard_work
+
+    def tracked(binding):
+        discarded.append(binding)
+        orig_discard(binding)
+
+    delivery.discard_work = tracked
+    return discarded
+
+
+async def test_unconsumed_provisional_work_is_discarded_on_prepare_budget_stream_close_and_release(
+    tmp_path, monkeypatch
+):
+    rig = await _build_binding_rig(tmp_path)
+    discarded = _track_discarded_work(rig.delivery)
+    options = {"temperature": 0.3}
+    try:
+        # 1) prepare_media() raising after work_request(cached) captures a binding.
+        async def fail_prepare_media(*args, **kwargs):
+            raise RuntimeError("prepare_media boom")
+
+        monkeypatch.setattr(media, "prepare_media", fail_prepare_media)
+        with pytest.raises(RuntimeError, match="prepare_media boom"):
+            await rig.surface.request_budget(rig.request, context_estimate=20, request_options=options)
+        assert len(discarded) == 1
+        assert not rig.delivery.requests and not rig.surface.prepared and not rig.surface._media
+        monkeypatch.undo()
+
+        # 2) Initial provider budget measurement raising (both media and plain-text requests).
+        for req in (
+            rig.request,
+            ChatRequest(messages=[Message(role="user", content="plain text")], tools=rig.request.tools),
+        ):
+            discarded.clear()
+            rig.provider.fail_on_count = len(rig.provider.measured) + 1
+            with pytest.raises(ValueError, match="offline count failed"):
+                await rig.surface.request_budget(req, context_estimate=20, request_options=options)
+            assert len(discarded) == 1
+            assert not rig.delivery.requests and not rig.surface.prepared and not rig.surface._media
+        rig.provider.fail_on_count = None
+
+        # 3) Never-started _ClosingMediaStream closure discards provisional Work (media and plain-text).
+        for req in (
+            rig.request,
+            ChatRequest(messages=[Message(role="user", content="stream never started")], tools=rig.request.tools),
+        ):
+            discarded.clear()
+            await rig.surface.request_budget(req, context_estimate=20, request_options=options)
+            expected_binding = rig.surface.prepared[-1][3]
+            assert any(row is expected_binding for row in rig.delivery.requests.values())
+            stream = rig.surface.stream(req, **options)
+            await stream.aclose()
+            assert len(discarded) == 1 and discarded[0] is expected_binding
+            assert not rig.delivery.requests and not rig.surface.prepared and not rig.surface._media
+
+        # 4) Explicit release_media_request() discards provisional Work.
+        discarded.clear()
+        await rig.surface.request_budget(rig.request, context_estimate=20, request_options=options)
+        explicit_binding = rig.surface.prepared[-1][3]
+        assert rig.surface.release_media_request(rig.request, request_options=options) is True
+        assert len(discarded) == 1 and discarded[0] is explicit_binding
+        assert not rig.delivery.requests and not rig.surface.prepared and not rig.surface._media
+        _assert_media_scope_clean(rig)
+    finally:
+        await rig.current.session.cleanup()
+
+
+async def test_provisional_work_is_discarded_on_cache_eviction_and_kept_when_committed(tmp_path):
+    rig = await _build_binding_rig(tmp_path)
+    discarded = _track_discarded_work(rig.delivery)
+    options = {"temperature": 0.3}
+    try:
+        # 1) Prepared-entry eviction discards the evicted older unconsumed provisional Work.
+        orig_remember = rig.delivery._remember_work
+        # Keep all bindings in delivery.requests so only SurfaceProvider's discard_work can remove evicted ones.
+        rig.delivery._remember_work = lambda identity, binding: rig.delivery.requests.__setitem__(identity, binding)
+        try:
+            reqs = [
+                rig.request,
+                *[
+                    ChatRequest(messages=[Message(role="user", content=f"turn {i}")], tools=rig.request.tools)
+                    for i in range(1, 5)
+                ],
+            ]
+            await rig.surface.request_budget(reqs[0], context_estimate=20, request_options=options)
+            first_binding = rig.surface.prepared[0][3]
+            assert first_binding is not None and rig.surface.has_prepared_media_request(reqs[0])
+            for req in reqs[1:]:
+                await rig.surface.request_budget(req, context_estimate=20, request_options=options)
+            assert len(discarded) == 1 and discarded[0] is first_binding
+            assert all(row is not first_binding for row in rig.delivery.requests.values())
+            assert len(rig.surface.prepared) == 4 and len(rig.delivery.requests) == 4
+            assert not rig.surface.has_prepared_media_request(reqs[0])
+            for req in reqs[1:]:
+                rig.surface._release_media(req)
+            assert not rig.delivery.requests and not rig.surface.prepared
+        finally:
+            rig.delivery._remember_work = orig_remember
+
+        # 2) Committed complete() and started stream() MUST NOT discard committed Work.
+        discarded.clear()
+        await rig.surface.request_budget(rig.request, context_estimate=20, request_options=options)
+        complete_binding = rig.surface.prepared[-1][3]
+        assert await rig.surface.complete(rig.request, **options) == "done"
+        assert discarded == []
+        assert any(row is complete_binding for row in rig.delivery.requests.values())
+        assert not rig.surface.prepared and not rig.surface._media
+
+        discarded.clear()
+        await rig.surface.request_budget(rig.request, context_estimate=20, request_options=options)
+        stream_binding = rig.surface.prepared[-1][3]
+        stream = rig.surface.stream(rig.request, **options)
+        chunks = [chunk async for chunk in stream]
+        await stream.aclose()
+        assert chunks == ["done"]
+        assert discarded == []
+        assert any(row is stream_binding for row in rig.delivery.requests.values())
+        assert not rig.surface.prepared and not rig.surface._media
+        _assert_media_scope_clean(rig)
+    finally:
+        await rig.current.session.cleanup()
