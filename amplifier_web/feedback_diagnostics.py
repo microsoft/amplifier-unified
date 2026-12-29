@@ -56,7 +56,11 @@ ERROR_TYPES = {'Error', 'RuntimeError', 'RuntimeStartupError', 'ConfiguredModule
     'ManagerTurnError', 'RequestFitChanged', 'OSError', 'ConnectionError', 'TypeError',
     'KeyError', 'AttributeError', 'CompactionError', 'LLMError', 'FunctionCallTruncationError',
     'MediaRefusal', 'MediaBindingInvalidated'}
-FAILURE_CODES = {'computer_result_not_image', 'function_call_truncated', 'media_binding_changed'}
+FAILURE_CODES = {
+    'computer_result_not_image', 'function_call_truncated', 'media_binding_changed',
+    'invalid_image', 'tool_configuration', 'tool_history_mismatch',
+    'history_payload_rejected', 'unsupported_parameter', 'provider_invalid_request',
+}
 FAILURE_STAGES = {'turn_setup', 'context_preparation', 'provider_request', 'manager_turn', 'persistence'}
 ACTIVITY_PHASES = {'idle', 'starting', 'preparing', 'model', 'tools', 'retrying',
     'compacting', 'stopping', 'stopped', 'error', 'completed', 'waiting', 'approval'}
@@ -161,13 +165,18 @@ def failure_report(session):
              'core.py', 'execution.py', 'execution_events.py', 'storage.py', 'session_store.py',
              'orchestrator.py', 'media.py', 'media_projection.py', 'surface_delivery.py',
              'composer_replay.py', '_media_request.py'}
+    from .invalid_request_diagnostics import public_provider_failure, public_provider_metadata
     def chain(value):
         rows = []
         for row in public_exception_chain(value):
             item = {'errorType': _enum(row['errorType'], ERROR_TYPES, 'other'),
                     'frames': [{'file': frame['file'], 'line': frame['line']}
                                for frame in row['frames'] if frame['file'] in files]}
-            item.update({key: row[key] for key in ('errno', 'winerror', 'requestFit', 'providerFailure') if key in row})
+            item.update({key: row[key] for key in ('errno', 'winerror', 'requestFit') if key in row})
+            if 'providerFailure' in row:
+                safe_provider = public_provider_failure(row['providerFailure'], include_local_ids=False)
+                if safe_provider:
+                    item['providerFailure'] = safe_provider
             rows.append(item)
         return rows
     latest = latest_root_event(session)
@@ -198,6 +207,9 @@ def failure_report(session):
               'runtime': {'applicationVersion': _identity(_object(support.get('environment')).get('applicationVersion'),
                          r'[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.+-]{0,40}'), 'packages': versions},
               'timeline': timeline}
+    provider_failure = public_provider_metadata(failure.get('providerFailure'), include_local_ids=False)
+    if provider_failure:
+        result['providerFailure'] = provider_failure
     native = _object(failure.get('nativeFailure'))
     if native:
         result['nativeFailure'] = {'category': _enum(native.get('category'), FAILURE_CATEGORIES),
