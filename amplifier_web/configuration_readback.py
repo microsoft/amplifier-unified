@@ -18,28 +18,31 @@ _FILE_POLICY_KEYS = ('allowed_write_paths', 'denied_write_paths', 'allowed_read_
 _SEARCH_POLICY_KEYS = ('allowed_paths', 'denied_paths')
 
 
-def _resolve_policy_paths(values, execution_root, history_root):
+def _resolve_policy_paths(values, execution_root, history_root, *, rebase_history=False):
     """Match _apply_host_policy path resolution without masking type/membership diffs."""
     if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
         return values
-    from .host.config import MissingConfiguredEnvironment, expand_environment
-    try:
-        expanded = expand_environment(values)
-    except MissingConfiguredEnvironment:
-        return values
-    if not isinstance(expanded, list) or any(not isinstance(value, str) for value in expanded):
-        return values
+    if rebase_history:
+        from .host.config import MissingConfiguredEnvironment, expand_environment
+        try:
+            expanded = expand_environment(values)
+        except MissingConfiguredEnvironment:
+            return values
+        if not isinstance(expanded, list) or any(not isinstance(value, str) for value in expanded):
+            return values
+    else:
+        expanded = values
     result = []
     for value in expanded:
         try:
             path = Path(value).expanduser()
             if path.is_absolute():
                 path = path.resolve()
-            elif execution_root is not None:
+            elif rebase_history and execution_root is not None:
                 path = (execution_root / path).resolve()
             else:
                 return values
-            if (execution_root is not None and history_root is not None
+            if (rebase_history and execution_root is not None and history_root is not None
                     and execution_root != history_root
                     and path.is_relative_to(history_root)
                     and not path.is_relative_to(execution_root)):
@@ -50,14 +53,14 @@ def _resolve_policy_paths(values, execution_root, history_root):
     return list(dict.fromkeys(result))
 
 
-def _normalize_policy_paths(plan, *, execution_workspace=None, history_workspace=None):
-    """Normalize only host-projected file/search policy path lists on both sides."""
+def _normalize_policy_paths(plan, *, execution_workspace=None, history_workspace=None, rebase_history=False):
+    """Normalize host-projected file/search policy path lists; rebase history only on expected."""
     execution_root = None
     history_root = None
     try:
         if execution_workspace:
             execution_root = Path(execution_workspace).expanduser().resolve()
-        if history_workspace:
+        if rebase_history and history_workspace:
             history_root = Path(history_workspace).expanduser().resolve()
     except (OSError, RuntimeError, ValueError):
         execution_root = history_root = None
@@ -67,7 +70,8 @@ def _normalize_policy_paths(plan, *, execution_workspace=None, history_workspace
             return
         for key in keys:
             if key in target:
-                target[key] = _resolve_policy_paths(target[key], execution_root, history_root)
+                target[key] = _resolve_policy_paths(
+                    target[key], execution_root, history_root, rebase_history=rebase_history)
 
     def visit(node):
         if not isinstance(node, dict):
@@ -102,7 +106,7 @@ def _normalize_policy_paths(plan, *, execution_workspace=None, history_workspace
     return plan
 
 
-def _normalized(value, aliases, *, execution_workspace=None, history_workspace=None):
+def _normalized(value, aliases, *, execution_workspace=None, history_workspace=None, rebase_history=False):
     from .runtime_controls import PLAN_KEYS, SECTIONS, public_config
 
     value = {key: copy.deepcopy(item) for key, item in public_config(value).items() if key in PLAN_KEYS}
@@ -113,7 +117,8 @@ def _normalized(value, aliases, *, execution_workspace=None, history_workspace=N
         if row.get('source') in aliases:
             row['source'] = aliases[row['source']]
     return _normalize_policy_paths(
-        value, execution_workspace=execution_workspace, history_workspace=history_workspace)
+        value, execution_workspace=execution_workspace, history_workspace=history_workspace,
+        rebase_history=rebase_history)
 
 
 def matches(expected, actual, *, sources=None, execution_workspace=None, history_workspace=None):
@@ -122,9 +127,11 @@ def matches(expected, actual, *, sources=None, execution_workspace=None, history
 
     # Redacted public equality is not proof of the underlying secret bytes.
     return (fingerprint(_normalized(expected, sources or {},
-                execution_workspace=execution_workspace, history_workspace=history_workspace))
+                execution_workspace=execution_workspace, history_workspace=history_workspace,
+                rebase_history=True))
             == fingerprint(_normalized(actual, {},
-                execution_workspace=execution_workspace, history_workspace=history_workspace)))
+                execution_workspace=execution_workspace, history_workspace=None,
+                rebase_history=False)))
 
 
 def mismatch_summary(expected, actual, *, sources=None, execution_workspace=None, history_workspace=None):
@@ -137,9 +144,11 @@ def mismatch_summary(expected, actual, *, sources=None, execution_workspace=None
     from .configuration_authority import fingerprint
 
     expected = _normalized(expected, sources or {},
-        execution_workspace=execution_workspace, history_workspace=history_workspace)
+        execution_workspace=execution_workspace, history_workspace=history_workspace,
+        rebase_history=True)
     actual = _normalized(actual, {},
-        execution_workspace=execution_workspace, history_workspace=history_workspace)
+        execution_workspace=execution_workspace, history_workspace=None,
+        rebase_history=False)
     rows = {id(row) for row in [*declarations(expected), *declarations(actual)]}
 
     def kinds(left, right):

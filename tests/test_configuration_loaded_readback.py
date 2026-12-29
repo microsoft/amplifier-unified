@@ -688,3 +688,46 @@ async def test_apply_tool_apply_patch_with_unnormalized_paths_passes_loaded_read
     assert not b.owner['configurationBusy']
     assert b.owner['configuration']['plan']['tools'][1]['config']['allowed_write_paths'] == [
         str(workspace.resolve()), str(target.resolve())]
+
+
+def test_policy_path_history_rebasing_applies_only_to_expected_not_actual(tmp_path):
+    history_ws = tmp_path / 'history-ws'
+    execution_ws = tmp_path / 'execution-ws'
+    (history_ws / 'sub').mkdir(parents=True)
+    (execution_ws / 'sub').mkdir(parents=True)
+
+    expected = plan(2)
+    expected['tools'] = [
+        {'module': 'tool-filesystem', 'config': {
+            'allowed_write_paths': [str(history_ws), str(history_ws / 'sub')],
+        }},
+        {'module': 'tool-search', 'config': {
+            'allowed_paths': [str(history_ws)],
+            'denied_paths': [],
+        }},
+    ]
+
+    # Actual loaded plan rebased to execution_workspace -> matches.
+    rebased_actual = plan(2)
+    rebased_actual['tools'] = [
+        {'module': 'tool-filesystem', 'config': {
+            'allowed_write_paths': [str(execution_ws.resolve()), str((execution_ws / 'sub').resolve())],
+        }},
+        {'module': 'tool-search', 'config': {
+            'allowed_paths': [str(execution_ws.resolve())],
+            'denied_paths': [],
+        }},
+    ]
+    assert matches(expected, rebased_actual, execution_workspace=execution_ws, history_workspace=history_ws)
+    assert mismatch_summary(expected, rebased_actual, execution_workspace=execution_ws, history_workspace=history_ws) == ''
+
+    # Actual loaded plan STILL pointing at stale history_workspace -> MUST mismatch!
+    stale_actual = copy.deepcopy(expected)
+    assert not matches(expected, stale_actual, execution_workspace=execution_ws, history_workspace=history_ws)
+    assert mismatch_summary(expected, stale_actual, execution_workspace=execution_ws, history_workspace=history_ws) == 'tools (value)'
+
+    # Even a single stale search path on actual must mismatch.
+    stale_search_actual = copy.deepcopy(rebased_actual)
+    stale_search_actual['tools'][1]['config']['allowed_paths'] = [str(history_ws.resolve())]
+    assert not matches(expected, stale_search_actual, execution_workspace=execution_ws, history_workspace=history_ws)
+    assert mismatch_summary(expected, stale_search_actual, execution_workspace=execution_ws, history_workspace=history_ws) == 'tools (value)'

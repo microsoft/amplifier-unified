@@ -10,6 +10,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import subprocess
 from urllib.parse import urlsplit, urlunsplit
 
@@ -22,13 +23,66 @@ from ..provider_environment import iter_provider_rows, materialize_bundle_provid
 
 LOOP_SOURCE = "git+https://github.com/microsoft/amplifier-module-loop-live@main"
 
+_NON_SECRET_TOKEN_KEYS = frozenset({
+    "token_budget",
+    "token_limit",
+    "token_count",
+    "token_meter",
+    "max_tokens",
+    "max_output_tokens",
+    "max_input_tokens",
+    "context_tokens",
+    "context_window_tokens",
+    "prompt_tokens",
+    "completion_tokens",
+    "input_tokens",
+    "output_tokens",
+    "total_tokens",
+    "cache_tokens",
+    "cached_tokens",
+    "thinking_tokens",
+    "reasoning_tokens",
+})
+_NON_SECRET_TOKEN_SUFFIXES = (
+    "_token_budget",
+    "_token_limit",
+    "_token_count",
+    "_token_meter",
+)
+_NON_SECRET_TOKENS_PREFIXES = (
+    "max_",
+    "min_",
+    "input_",
+    "output_",
+    "context_",
+    "prompt_",
+    "completion_",
+    "thinking_",
+    "reasoning_",
+    "budget_",
+    "target_",
+    "reserve_",
+    "soft_",
+    "hard_",
+    "total_",
+    "cache_",
+    "cached_",
+    "estimated_",
+)
+
 
 def _redact_key(key, *, module=None):
     from ..runtime_controls import credential_field
-    normalized = str(key).lower().replace("-", "_")
-    return (credential_field(key, module=module)
-            or normalized == "token"
-            or normalized.endswith("_token"))
+    if credential_field(key, module=module):
+        return True
+    normalized = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(key)).lower().replace("-", "_")
+    if "token" not in normalized:
+        return False
+    if normalized in _NON_SECRET_TOKEN_KEYS or normalized.endswith(_NON_SECRET_TOKEN_SUFFIXES):
+        return False
+    if normalized.endswith("_tokens") and normalized.startswith(_NON_SECRET_TOKENS_PREFIXES):
+        return False
+    return True
 
 
 def redact(value, *, _module=None):

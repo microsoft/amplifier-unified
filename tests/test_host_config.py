@@ -356,23 +356,56 @@ class HostSettingsTests(unittest.TestCase):
                 {'module': 'tool-skills', 'config': {'visibility': {'enabled': True, 'visibility_token_budget': 2500}}},
                 {'module': 'tool-team-pulse', 'config': {'key': 'pulse-secret', 'url': 'https://example.invalid'}},
                 {'module': 'tool-fixture', 'config': {
-                    'token': 'bare-secret', 'auth_token': 'auth-secret', 'access_token': 'access-secret',
-                    'max_tokens': 100000, 'max_output_tokens': 4096, 'token_meter': True,
+                    'token': 'bare-secret',
+                    'auth_token': 'auth-secret',
+                    'access_token': 'access-secret',
+                    'bearer_token': 'bearer-secret',
+                    'session_token': 'session-secret',
+                    'client_token': 'client-secret',
+                    'accessToken': 'camel-access-secret',
+                    'refreshToken': 'camel-refresh-secret',
+                    'authToken': 'camel-auth-secret',
+                    'apiToken': 'camel-api-secret',
+                    'tokens': 'plural-tokens-secret',
+                    'token_value': 'token-value-secret',
+                    'max_tokens': 100000,
+                    'max_output_tokens': 4096,
+                    'max_input_tokens': 64000,
+                    'context_tokens': 32000,
+                    'prompt_tokens': 1200,
+                    'completion_tokens': 800,
+                    'total_tokens': 2000,
+                    'cache_tokens': 500,
+                    'token_meter': True,
                 }},
             ],
         })
         serialized = json.dumps(value)
-        for secret in ('pulse-secret', 'bare-secret', 'auth-secret', 'access-secret'):
+        for secret in (
+            'pulse-secret', 'bare-secret', 'auth-secret', 'access-secret',
+            'bearer-secret', 'session-secret', 'client-secret',
+            'camel-access-secret', 'camel-refresh-secret', 'camel-auth-secret',
+            'camel-api-secret', 'plural-tokens-secret', 'token-value-secret',
+        ):
             self.assertNotIn(secret, serialized)
         self.assertEqual(value['tools'][0]['config']['visibility']['visibility_token_budget'], 2500)
         self.assertEqual(value['tools'][1]['config']['key'], '[REDACTED]')
         self.assertEqual(value['tools'][1]['config']['url'], 'https://example.invalid')
-        self.assertEqual(value['tools'][2]['config']['token'], '[REDACTED]')
-        self.assertEqual(value['tools'][2]['config']['auth_token'], '[REDACTED]')
-        self.assertEqual(value['tools'][2]['config']['access_token'], '[REDACTED]')
-        self.assertEqual(value['tools'][2]['config']['max_tokens'], 100000)
-        self.assertEqual(value['tools'][2]['config']['max_output_tokens'], 4096)
-        self.assertIs(value['tools'][2]['config']['token_meter'], True)
+        cfg = value['tools'][2]['config']
+        for secret_key in (
+            'token', 'auth_token', 'access_token', 'bearer_token', 'session_token', 'client_token',
+            'accessToken', 'refreshToken', 'authToken', 'apiToken', 'tokens', 'token_value',
+        ):
+            self.assertEqual(cfg[secret_key], '[REDACTED]', secret_key)
+        self.assertEqual(cfg['max_tokens'], 100000)
+        self.assertEqual(cfg['max_output_tokens'], 4096)
+        self.assertEqual(cfg['max_input_tokens'], 64000)
+        self.assertEqual(cfg['context_tokens'], 32000)
+        self.assertEqual(cfg['prompt_tokens'], 1200)
+        self.assertEqual(cfg['completion_tokens'], 800)
+        self.assertEqual(cfg['total_tokens'], 2000)
+        self.assertEqual(cfg['cache_tokens'], 500)
+        self.assertIs(cfg['token_meter'], True)
 
     def test_null_yaml_configurator_overrides_and_bundle_do_not_crash_provider_loading_or_editing(self):
         from amplifier_web import bundle_defaults, bundle_selection, decision_settings, naming_backfill
