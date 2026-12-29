@@ -1801,7 +1801,7 @@ class UpdateManager:
             from .application_retention import reclaim
             # Drain multiple obsolete application batches within a bounded idle
             # slice so accumulated upgrades clear promptly without stalling turns.
-            drain_deadline = time.monotonic() + 20.0
+            drain_deadline = time.monotonic() + (90.0 if os.name == 'nt' else 20.0)
             for _ in range(16):
                 step = await reclaim(self)
                 if not isinstance(step, dict) or step.get('deferred') or not step.get('removed'):
@@ -1810,7 +1810,11 @@ class UpdateManager:
                     break
                 await asyncio.sleep(0.05)
         except Exception as exc:
-            LOG.warning('Application retention deferred: %s', exc)
+            from .update_retention import ProbeFailure
+            if isinstance(exc, ProbeFailure):
+                LOG.warning('Application retention deferred: %s (%s)', exc, exc.diagnostic_summary())
+            else:
+                LOG.warning('Application retention deferred: %s', exc)
         try:
             # Tool result retention is its own existing promise, independent of
             # whether unused-code cleanup is enabled in Settings.

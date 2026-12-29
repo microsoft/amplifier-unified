@@ -695,3 +695,18 @@ def test_per_pass_plan_cache_skips_unchanged_json_parses_and_tracks_changes(tmp_
     new_rel.mkdir(parents=True)
     fourth = retention.storage_references(mgr, plan_cache=cache)
     assert parse_calls == 5 and str(old) in fourth['references']
+
+
+def test_windows_process_references_delegates_to_application_process_text(tmp_path, monkeypatch):
+    from amplifier_web import application_retention
+
+    home = tmp_path / 'AppHome'
+    home.mkdir()
+    resolved = str(home.resolve())
+    sample = f'C:\\Other\\unrelated.exe --flag\n{resolved}\\updates\\releases\\aaa\\python.exe --run\n'
+    monkeypatch.setattr(retention, 'os', SimpleNamespace(name='nt', path=os.path))
+    monkeypatch.setattr(application_retention, 'process_text', lambda: sample)
+    monkeypatch.setattr(retention.subprocess, 'run', lambda *a, **k: pytest.fail('Must not invoke ps on Windows'))
+
+    matched = retention.process_references(home)
+    assert matched == f'{resolved}\\updates\\releases\\aaa\\python.exe --run'

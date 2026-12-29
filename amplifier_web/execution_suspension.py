@@ -78,7 +78,7 @@ def stable_bytes(target, *, missing=False):
     if not stat.S_ISREG(before.st_mode) or target.parent.is_symlink() or before.st_size > MAX_BYTES:
         raise ValueError("Saved execution controls are not a bounded private regular file")
     import os
-    descriptor = os.open(target, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+    descriptor = os.open(target, os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0))
     with os.fdopen(descriptor, "rb") as stream:
         opened = os.fstat(stream.fileno())
         if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):

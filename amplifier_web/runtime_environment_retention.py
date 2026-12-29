@@ -136,7 +136,7 @@ def reference_snapshot(home, workspaces, *, process_text=None, on_text=None, inc
     snapshot = {'witnesses': list(witnesses.items())}
     # A caller inspecting application paths already owns reference selection;
     # do not also search every body for unrelated runtime-environment paths.
-    pattern = (re.compile(re.escape(str(home / 'runtime')) + '/(' + PROJECT.pattern + r')(?=/|[\s\"\']|$)')
+    pattern = (re.compile(re.escape(str(home / 'runtime')) + r'[/\\](' + PROJECT.pattern + r')(?=[/\\]|[\s\"\']|$)')
                if on_text is None else None)
     processes = retention.process_references(home) if process_text is None else process_text
     referenced = {match[1] for match in pattern.finditer(processes)} if pattern else set()
@@ -157,7 +157,7 @@ def reference_snapshot(home, workspaces, *, process_text=None, on_text=None, inc
                 raw = stream.read(size + 1)
         if len(raw) != size:
             raise ValueError('Runtime references changed during inspection')
-        text = raw.decode('utf-8')
+        text = raw.decode('utf-8-sig')
         del raw
         if pattern:
             referenced.update(match[1] for match in pattern.finditer(text))
