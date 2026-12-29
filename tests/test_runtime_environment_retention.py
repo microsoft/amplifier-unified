@@ -460,3 +460,55 @@ async def test_populated_metadata_does_no_reads_or_probes_under_admission(app, m
     # guard above prevents reintroducing full reads/probes in the critical path.
     with capsys.disabled():
         print('RUNTIME_RETENTION_TIMING=' + json.dumps({'savedConfigurations': 6155, 'admissionMs': durations}))
+
+
+def test_windows_runtime_reference_pattern_matches_equivalent_path_spellings():
+    from amplifier_web import runtime_environment_retention as environments
+
+    root = r'C:\Users\Owner\AppData\Local\Amplifier\app\runtime'
+    pattern = environments._runtime_reference_pattern(root, windows=True)
+    p1 = 'q-' + 'a' * 32
+    p2 = 'q-' + 'b' * 32 + '-12345678'
+    p3 = 'c' * 16
+    p4 = 'prepare-' + 'd' * 32
+    samples = '\n'.join([
+        rf'{root}\{p1}\.venv\Scripts\python.exe',
+        rf'c:\users\owner\appdata\local\amplifier\app\runtime\{p2}\.venv\Scripts\python.exe',
+        f'C:/Users/Owner/AppData/Local/Amplifier/app/runtime/{p3}/.venv/Scripts/python.exe',
+        json.dumps({'python': rf'{root}\{p4}\.venv\Scripts\python.exe'}),
+        rf'C:\Other\runtime\{"e" * 16}\.venv\Scripts\python.exe',
+    ])
+    matched = {m[1].lower() for m in pattern.finditer(samples)}
+    assert matched == {p1, p2, p3, p4}
+
+
+def test_windows_reference_snapshot_normalizes_uppercase_and_json_escaped_project_ids(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from amplifier_web import application_retention, runtime_environment_retention as environments
+
+    home = tmp_path / 'AppHome'
+    shared = tmp_path / 'Shared'
+    (home / 'runtime').mkdir(parents=True)
+    shared.mkdir(parents=True)
+
+    proc_project = 'q-' + 'a' * 32
+    cfg_project = 'q-' + 'b' * 32 + '-12345678'
+    resolved_home = str(home.resolve())
+    win_home = resolved_home.replace('/', '\\')
+    json_escaped_cmd = json.dumps({
+        'python': f'{win_home}\\runtime\\{proc_project.upper()}\\.venv\\Scripts\\python.exe',
+    })
+    (shared / 'settings.yaml').write_text(
+        f'runtime: "{win_home.upper()}\\\\RUNTIME\\\\{cfg_project.upper()}\\\\.venv\\\\Scripts\\\\python.exe"\n'
+    )
+
+    monkeypatch.setattr(environments, 'os', SimpleNamespace(name='nt', lstat=os.lstat))
+    monkeypatch.setattr(retention, 'os', SimpleNamespace(name='nt', path=os.path, sep=os.sep))
+    monkeypatch.setattr(application_retention, 'process_text', lambda: f'unrelated.exe\n{json_escaped_cmd}\n')
+    monkeypatch.setattr('amplifier_web.session_files.amplifier_home', lambda: shared)
+
+    snapshot = environments.reference_snapshot(home, [])
+    # Production collection must already emit canonical lowercase project IDs
+    # that match lowercase project directory names directly (without .lower() here).
+    assert proc_project in snapshot['referenced']
+    assert cfg_project in snapshot['referenced']

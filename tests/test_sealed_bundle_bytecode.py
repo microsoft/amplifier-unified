@@ -323,9 +323,32 @@ def test_worker_commands_pass_no_bytecode_before_module(tmp_path: Path, monkeypa
         async def close(self):
             return None
 
+    class _FakeStdin:
+        def write(self, _data):
+            return None
+
+        async def drain(self):
+            return None
+
+        def close(self):
+            return None
+
+    class _FakeStream:
+        def __init__(self, data: bytes):
+            self._chunks = [data] if data else []
+
+        async def read(self, _size=-1):
+            return self._chunks.pop(0) if self._chunks else b""
+
     async def _fake_spawn(*argv, **_kwargs):
         captured.append(tuple(str(part) for part in argv))
-        return SimpleNamespace(returncode=0, communicate=lambda _d: asyncio.sleep(0, (b'{"ok": true}', b"")))
+        return SimpleNamespace(
+            returncode=0,
+            stdin=_FakeStdin(),
+            stdout=_FakeStream(b'{"ok": true}'),
+            stderr=_FakeStream(b""),
+            wait=lambda: asyncio.sleep(0, 0),
+        )
 
     monkeypatch.setattr(automatic_naming_query, "_stamp", lambda *_args: (0, 0, {}, {}))
     monkeypatch.setattr(probe_process, "spawn", _fake_spawn)

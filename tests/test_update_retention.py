@@ -695,3 +695,100 @@ def test_per_pass_plan_cache_skips_unchanged_json_parses_and_tracks_changes(tmp_
     new_rel.mkdir(parents=True)
     fourth = retention.storage_references(mgr, plan_cache=cache)
     assert parse_calls == 5 and str(old) in fourth['references']
+
+
+def test_windows_process_references_delegates_to_application_process_text(tmp_path, monkeypatch):
+    from amplifier_web import application_retention
+
+    home = tmp_path / 'AppHome'
+    home.mkdir()
+    resolved = str(home.resolve())
+    sample = f'C:\\Other\\unrelated.exe --flag\n{resolved}\\updates\\releases\\aaa\\python.exe --run\n'
+    monkeypatch.setattr(retention, 'os', SimpleNamespace(name='nt', path=os.path))
+    monkeypatch.setattr(application_retention, 'process_text', lambda: sample)
+    monkeypatch.setattr(retention.subprocess, 'run', lambda *a, **k: pytest.fail('Must not invoke ps on Windows'))
+
+    matched = retention.process_references(home)
+    assert matched == f'{resolved}\\updates\\releases\\aaa\\python.exe --run'
+
+
+def test_retire_passes_owned_root_and_cleans_empty_entry_on_receipt_failure(tmp_path, monkeypatch):
+    from amplifier_web import deployment
+
+    home = tmp_path / 'app'
+    updates = home / 'updates'
+    src = updates / 'a' / ('a' * 32) / 'payload'
+    src.mkdir(parents=True)
+    (src / 'item.txt').write_text('ok')
+    manager = SimpleNamespace(home=home, directory=updates)
+
+    seen_owned = []
+    real_write = deployment.write_private
+
+    def failing_write(path, text, *, owned_root=None):
+        seen_owned.append(owned_root)
+        raise OSError('simulated receipt failure')
+
+    monkeypatch.setattr(deployment, 'write_private', failing_write)
+    with pytest.raises(OSError, match='simulated receipt failure'):
+        retention.retire(
+            manager, src, None, remove_project=False,
+            generation='a' * 32, measurement={'stamp': '0' * 64}, kind='application',
+        )
+    assert seen_owned == [home]
+    assert src.exists()
+    assert list((updates / 'retired').iterdir()) == []
+
+    # Success path also forwards owned_root.
+    seen_owned.clear()
+
+    def tracking_write(path, text, *, owned_root=None):
+        seen_owned.append(owned_root)
+        return real_write(path, text, owned_root=owned_root)
+
+    monkeypatch.setattr(deployment, 'write_private', tracking_write)
+    entry = retention.retire(
+        manager, src, None, remove_project=False,
+        generation='a' * 32, measurement={'stamp': '0' * 64}, kind='application',
+    )
+    assert seen_owned == [home]
+    assert (entry / 'retirement.json').is_file()
+
+
+def test_protected_generations_matches_windows_equivalent_path_spellings():
+    root = r'C:\Users\Owner\AppData\Local\Amplifier\app\updates\releases'
+    pattern = retention._generation_source_pattern(root, windows=True)
+    gen_a, gen_b, gen_c, gen_d = 'a' * 32, 'b' * 32, 'c' * 32, 'd' * 32
+    text = '\n'.join([
+        rf'{root}\{gen_a}\src',
+        rf'c:\users\owner\appdata\local\amplifier\app\updates\releases\{gen_b}\src',
+        f'C:/Users/Owner/AppData/Local/Amplifier/app/updates/releases/{gen_c}/src',
+        json.dumps({'path': rf'{root}\{gen_d}\src'}),
+        rf'C:\Other\updates\releases\{"f" * 32}\src',
+    ])
+    found = {m.lower() for m in pattern.findall(text)}
+    assert found == {gen_a, gen_b, gen_c, gen_d}
+
+
+def test_windows_process_references_and_storage_references_match_json_escaped_command_lines(tmp_path, monkeypatch):
+    from amplifier_web import application_retention
+
+    home = tmp_path / 'AppHome'
+    gen = 'a' * 32
+    release = home / 'updates/releases' / gen
+    release.mkdir(parents=True)
+    shared = tmp_path / 'Shared'
+    shared.mkdir()
+
+    resolved_release = str(release.resolve()).replace('/', '\\')
+    escaped_line = json.dumps({'module': f'{resolved_release.upper()}\\src\\pkg.py'})
+    monkeypatch.setattr(retention, 'os', SimpleNamespace(name='nt', path=os.path, sep=os.sep))
+    monkeypatch.setattr(application_retention, 'process_text', lambda: f'other.exe\n{escaped_line}\n')
+    monkeypatch.setattr('amplifier_web.session_files.amplifier_home', lambda: shared)
+
+    prefiltered = retention.process_references(home)
+    assert escaped_line in prefiltered
+
+    mgr = SimpleNamespace(home=home, service=SimpleNamespace(state={'sessions': []}))
+    refs = retention.storage_references(mgr)
+    assert str(release) in refs

@@ -62,6 +62,22 @@ def references_unchanged(snapshot):
     return all(stat_witness(path) == stamp for path, stamp in snapshot['witnesses'])
 
 
+def _runtime_reference_pattern(runtime_root, *, windows=None):
+    """Build a regex matching runtime_root/<project> across equivalent path spellings."""
+    raw = str(runtime_root)
+    is_windows = (os.name == 'nt') if windows is None else windows
+    if not is_windows:
+        return re.compile(re.escape(raw) + r'[/\\](' + PROJECT.pattern + r')(?=[/\\]|[\s\"\']|$)')
+    parts = [re.escape(part) for part in re.split(r'[/\\]+', raw.rstrip('/\\')) if part]
+    sep = r'(?:\\\\|[\\/])'
+    prefix = sep.join(parts)
+    if raw.startswith(('\\\\', '//')):
+        prefix = sep + sep + prefix
+    elif raw.startswith(('/', '\\')):
+        prefix = sep + prefix
+    return re.compile(prefix + sep + r'(' + PROJECT.pattern + r')(?=' + sep + r'|[\s\"\']|$)', re.IGNORECASE)
+
+
 def reference_snapshot(home, workspaces, *, process_text=None, on_text=None, include_effective=False,
                        include_execution=False):
     """Inspect canonical source settings once, outside runtime admission.
@@ -136,10 +152,13 @@ def reference_snapshot(home, workspaces, *, process_text=None, on_text=None, inc
     snapshot = {'witnesses': list(witnesses.items())}
     # A caller inspecting application paths already owns reference selection;
     # do not also search every body for unrelated runtime-environment paths.
-    pattern = (re.compile(re.escape(str(home / 'runtime')) + '/(' + PROJECT.pattern + r')(?=/|[\s\"\']|$)')
-               if on_text is None else None)
+    is_windows = os.name == 'nt'
+    pattern = _runtime_reference_pattern(home / 'runtime', windows=is_windows) if on_text is None else None
     processes = retention.process_references(home) if process_text is None else process_text
-    referenced = {match[1] for match in pattern.finditer(processes)} if pattern else set()
+    referenced = (
+        {match[1].lower() if is_windows else match[1] for match in pattern.finditer(processes)}
+        if pattern else set()
+    )
     for path in paths:
         if not path.exists():
             continue
@@ -157,10 +176,10 @@ def reference_snapshot(home, workspaces, *, process_text=None, on_text=None, inc
                 raw = stream.read(size + 1)
         if len(raw) != size:
             raise ValueError('Runtime references changed during inspection')
-        text = raw.decode('utf-8')
+        text = raw.decode('utf-8-sig')
         del raw
         if pattern:
-            referenced.update(match[1] for match in pattern.finditer(text))
+            referenced.update(match[1].lower() if is_windows else match[1] for match in pattern.finditer(text))
         if on_text:
             on_text(path, text)
         del text
@@ -350,7 +369,7 @@ async def reclaim(manager, *, inspect_only=False, selected=None, evidence=None):
                         if evidence:
                             evidence('attempting', item)
                         entry = retention.retire_runtime(manager, project, measured)
-                await retention.finish_runtime_retirement(entry, timeout=remaining())
+                await retention.finish_runtime_retirement(entry, timeout=remaining(), owned_root=manager.home)
                 # Recursive deletion does not hold runtime admission or uv.
                 # Save completion before discarding the retirement receipt so
                 # a failed evidence write can reconcile on a later policy pass.

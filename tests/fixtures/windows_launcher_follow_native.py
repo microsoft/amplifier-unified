@@ -739,6 +739,7 @@ def run(case="follow"):
 
             begin(2)
             validated = []
+            requirements_texts = []
             for index, row in enumerate(prepared["generations"]):
                 folder = generations.directory(home, new["revision"], row["generation"])
                 assert refresher._same(folder, folders[index])
@@ -753,9 +754,17 @@ def run(case="follow"):
                          "attemptId": uuid.uuid4().hex, "extras": [], "componentGraph": graph,
                          "componentDigest": components.digest(graph), "artifact": artifact,
                          "installation": generations.bootstrap_identity(prefixes[index])}
-                (folder / "validated.json").write_text(json.dumps(value))
-                (folder / "components.txt").write_text(components.requirements(graph), encoding="utf-8")
                 validated.append(value)
+                requirements_texts.append(components.requirements(graph))
+
+            def stage_receipt(index):
+                folder = generations.directory(home, new["revision"], validated[index]["generation"])
+                (folder / "validated.json").write_text(json.dumps(validated[index]))
+                (folder / "components.txt").write_text(requirements_texts[index], encoding="utf-8")
+
+            # Write each generation's validated receipt only when that generation is promoted,
+            # matching real updates so later prebuilt fixture generations are not retired while unused.
+            stage_receipt(0)
             generations.promote(home, validated[0], launcher)
             first = launcher_command("--no-open", timeout=1500)
             report["firstStart"] = first
@@ -798,6 +807,7 @@ def run(case="follow"):
                 stop()
                 use_uv(root, uv_mode)
                 if (generations.active(home) or {}).get("generation") != validated[index]["generation"]:
+                    stage_receipt(index)
                     generations.promote(home, validated[index], launcher)
                 bootstrap = generations.bootstrap_identity(launcher)
                 recovery._write(spec, {
@@ -1071,7 +1081,13 @@ def run(case="follow"):
             begin(9)
             # A helper task that is registered at the uninstall, as a host registers
             # it. It is not started; its first timed start is 5 minutes away.
-            helper_python = str(prefixes[2] / "Scripts/pythonw.exe")
+            # Fall back to prefixes[0] (the live fixture Python) if retention already
+            # reclaimed the settled prefixes[2] generation during check 8.
+            helper_python = str(
+                prefixes[2] / "Scripts/pythonw.exe"
+                if (prefixes[2] / "Scripts/pythonw.exe").is_file()
+                else prefixes[0] / "Scripts/pythonw.exe"
+            )
             task.ensure(home, uuid.uuid4().hex, spec.registration_id, helper_python)
             assert helper_task().get("exists") is True
             removed = execute([launcher_python, "-I", "-B", Path(__file__), "uninstall"], timeout=600)

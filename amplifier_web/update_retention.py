@@ -21,16 +21,101 @@ from pathlib import Path
 
 
 MAX_CANDIDATES = 4
-PASS_SECONDS = 30
-INSPECTION_SECONDS = 5
-INITIAL_REFERENCE_SECONDS = 10
-REFERENCE_SECONDS = 2
+PASS_SECONDS = 90 if os.name == 'nt' else 30
+INSPECTION_SECONDS = 30 if os.name == 'nt' else 5
+INITIAL_REFERENCE_SECONDS = 45 if os.name == 'nt' else 10
+REFERENCE_SECONDS = 15 if os.name == 'nt' else 2
+
+
+_PROBE_ERROR_PREFIX = b'AMPLIFIER_STORAGE_PROBE_ERROR:'
+_STDERR_TAIL_BYTES = 16 * 1024
+_SAFE_IDENT_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_.:-]{0,79}')
+_SAFE_PROCESS_NAME_RE = re.compile(r'[A-Za-z0-9_.()@+ -]{1,128}')
+_PROBE_DETAIL_INT_KEYS = frozenset({'winerror', 'errno', 'nativeStatus', 'cimCode'})
+_PROBE_DETAIL_BOOL_KEYS = frozenset({'missingImage', 'missingCommand'})
+_PROBE_DETAIL_STR_KEYS = frozenset({'errorType', 'stage', 'code', 'nativeOperation'})
+
+
+def _sanitize_probe_detail(raw):
+    """Keep only bounded, path-free scalar diagnostic facts from a storage probe."""
+    if not isinstance(raw, dict):
+        return None
+    clean = {}
+    for key in _PROBE_DETAIL_STR_KEYS:
+        val = raw.get(key)
+        if isinstance(val, str) and _SAFE_IDENT_RE.fullmatch(val):
+            clean[key] = val
+    pname = raw.get('processName')
+    if isinstance(pname, str) and _SAFE_PROCESS_NAME_RE.fullmatch(pname):
+        clean['processName'] = pname
+    for key in _PROBE_DETAIL_INT_KEYS:
+        val = raw.get(key)
+        if type(val) is int and -(2**31) <= val < 2**32:
+            clean[key] = val
+    for key in _PROBE_DETAIL_BOOL_KEYS:
+        val = raw.get(key)
+        if type(val) is bool:
+            clean[key] = val
+    return clean or None
+
+
+def _parse_probe_error(stderr):
+    """Extract our own structured diagnostic trailer from stderr; ignore arbitrary text."""
+    if not isinstance(stderr, (bytes, bytearray)) or _PROBE_ERROR_PREFIX not in stderr:
+        return None
+    for line in reversed(bytes(stderr).splitlines()):
+        if line.startswith(_PROBE_ERROR_PREFIX) and len(line) <= 4096:
+            try:
+                return _sanitize_probe_detail(json.loads(line[len(_PROBE_ERROR_PREFIX):].decode('ascii')))
+            except (ValueError, TypeError, UnicodeError, RecursionError):
+                return None
+    return None
+
+
+def _emit_probe_error(exc):
+    """Write one closed, path-free diagnostic trailer to stderr before exiting non-zero."""
+    payload = {'errorType': type(exc).__name__}
+    facts = getattr(exc, 'diagnostic_facts', None)
+    if isinstance(facts, dict):
+        payload.update(facts)
+    for attr, key in (('errno', 'errno'), ('winerror', 'winerror'),
+                      ('native_operation', 'nativeOperation'), ('native_status', 'nativeStatus')):
+        val = getattr(exc, attr, None)
+        if val is not None and key not in payload:
+            payload[key] = val
+    clean = _sanitize_probe_detail(payload)
+    if clean:
+        try:
+            sys.stderr.buffer.write(
+                _PROBE_ERROR_PREFIX + json.dumps(clean, ensure_ascii=True, separators=(',', ':')).encode('ascii') + b'\n'
+            )
+            sys.stderr.buffer.flush()
+        except OSError:
+            pass
 
 
 class ProbeFailure(ValueError):
-    def __init__(self, reason):
+    def __init__(self, reason, *, operation=None, returncode=None, detail=None):
         self.reason = reason
+        self.operation = operation
+        self.returncode = returncode
+        self.detail = _sanitize_probe_detail(detail) if isinstance(detail, dict) else None
         super().__init__('Storage inspection could not be verified')
+
+    def diagnostic_summary(self):
+        parts = []
+        if isinstance(self.operation, str) and _SAFE_IDENT_RE.fullmatch(self.operation):
+            parts.append(f'operation={self.operation}')
+        parts.append(f'reason={self.reason}')
+        if type(self.returncode) is int:
+            parts.append(f'returncode={self.returncode}')
+        if self.detail:
+            for key in ('stage', 'errorType', 'code', 'nativeOperation', 'winerror',
+                        'errno', 'nativeStatus', 'cimCode', 'processName',
+                        'missingImage', 'missingCommand'):
+                if key in self.detail:
+                    parts.append(f'{key}={self.detail[key]}')
+        return ' '.join(parts)
 
 
 async def _probe(operation, values, *, timeout):
@@ -47,29 +132,55 @@ async def _probe(operation, values, *, timeout):
     return await isolated(lambda: _probe_process(operation, payload, timeout))
 
 
+async def _stderr_tail_bytes(stream, *, limit=_STDERR_TAIL_BYTES):
+    """Drain stderr continuously while retaining only the last `limit` bytes."""
+    if stream is None:
+        return b''
+    tail = bytearray()
+    while chunk := await stream.read(8192):
+        if len(chunk) >= limit:
+            tail = bytearray(chunk[-limit:])
+        else:
+            tail.extend(chunk)
+            if len(tail) > limit:
+                del tail[:-limit]
+    return bytes(tail)
+
+
 async def _probe_process(operation, payload, timeout):
+    from .probe_diagnostics import communicate
     from .probe_process import spawn, stop
 
     proc = await spawn(
         sys.executable, '-B', '-m', __name__, operation,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
     )
-    # Keep draining during stop, including a full pipe or an exited root with
-    # live descendants. Cancelling the caller must not cancel this reader first.
-    exchange = asyncio.create_task(proc.communicate(payload))
+    # Keep draining stdout and bounded stderr during stop, including a full
+    # pipe or an exited root with live descendants. Cancelling the caller must
+    # not cancel these readers first.
+    exchange = asyncio.create_task(communicate(proc, payload))
+    err_task = asyncio.create_task(_stderr_tail_bytes(proc.stderr))
+    combined = asyncio.gather(exchange, err_task)
     try:
-        output, _ = await asyncio.wait_for(
-            asyncio.shield(exchange), timeout,
+        output, err = await asyncio.wait_for(
+            asyncio.shield(combined), timeout,
         )
         if proc.returncode:
-            raise ProbeFailure('process-failed')
+            raise ProbeFailure(
+                'process-failed',
+                operation=operation,
+                returncode=proc.returncode,
+                detail=_parse_probe_error(err),
+            )
         try:
             return json.loads(output)
         except (ValueError, UnicodeError):
-            raise ProbeFailure('invalid-response') from None
+            raise ProbeFailure('invalid-response', operation=operation, returncode=proc.returncode) from None
     finally:
-        await stop(proc, exchange)
+        await stop(proc, exchange, err_task)
+        if combined.done() and not combined.cancelled():
+            combined.exception()
 
 
 def workspace_paths(manager):
@@ -143,8 +254,25 @@ def maintenance_blocked(manager, *, owned_lock=False):
             or state.get('phase') in {'checking', 'staging', 'validating', 'activating', 'app-staged'})
 
 
+_WIN_SEP_RE = re.compile(r'[\\/]+')
+
+
+def _norm_scan_text(text):
+    """Normalize text for path-prefix scanning across Windows case and separator forms."""
+    if os.name == 'nt':
+        return _WIN_SEP_RE.sub('/', text).lower()
+    return os.path.normcase(text)
+
+
 def process_references(home):
     """Keep command lines private; inability to inspect means no reclamation."""
+    resolved = str(Path(home).resolve())
+    if os.name == 'nt':
+        from .application_retention import process_text
+        text = process_text()
+        root = _norm_scan_text(resolved)
+        return "\n".join(line for line in text.splitlines() if root in _norm_scan_text(line))
+    root = os.path.normcase(resolved)
     result = subprocess.run(
         ["ps", "-axo", "command="],
         capture_output=True,
@@ -154,7 +282,6 @@ def process_references(home):
     )
     if result.returncode:
         raise ValueError("Process references could not be checked")
-    root = os.path.normcase(str(Path(home).resolve()))
     return "\n".join(line for line in result.stdout.splitlines() if root in os.path.normcase(line))
 
 
@@ -226,7 +353,7 @@ def local_source_paths(source, workspaces):
 
 
 def _scan_text_for_roots(text, by_root, found):
-    folded = os.path.normcase(text)
+    folded = _norm_scan_text(text)
     for root, names in by_root.items():
         start = folded.find(root)
         while start >= 0:
@@ -323,8 +450,8 @@ def storage_references(manager, plan_cache=None):
                         continue
     by_root = {}
     for path in candidates:
-        root = os.path.normcase(str(path.parent) + os.sep)
-        by_root.setdefault(root, {})[os.path.normcase(path.name)] = str(path)
+        root = _norm_scan_text(str(path.parent) + os.sep)
+        by_root.setdefault(root, {})[_norm_scan_text(path.name)] = str(path)
     found = set()
     for text in (process_references(home), configuration_references(manager)):
         _scan_text_for_roots(text, by_root, found)
@@ -333,6 +460,22 @@ def storage_references(manager, plan_cache=None):
     if plan_cache is None:
         return sorted(found)
     return {'references': sorted(found), 'planCache': next_cache}
+
+
+def _generation_source_pattern(root, *, windows=None):
+    """Match generation IDs beneath `root` across Windows/POSIX separator and case forms."""
+    raw = str(root)
+    is_windows = (os.name == 'nt') if windows is None else windows
+    if not is_windows:
+        return re.compile(re.escape(raw) + r'[/\\]([a-f0-9]{32})[/\\]')
+    parts = [re.escape(part) for part in re.split(r'[/\\]+', raw.rstrip('/\\')) if part]
+    sep = r'(?:\\\\|[\\/])'
+    prefix = sep.join(parts)
+    if raw.startswith(('\\\\', '//')):
+        prefix = sep + sep + prefix
+    elif raw.startswith(('/', '\\')):
+        prefix = sep + prefix
+    return re.compile(prefix + sep + r'([a-f0-9]{32})' + sep, re.IGNORECASE)
 
 
 def protected_generations(manager):
@@ -355,6 +498,7 @@ def protected_generations(manager):
         if entry.get('parentGeneration') in protected:
             protected.add(entry['generation'])
     root = Path(manager.directory) / "releases"
+    source_pattern = _generation_source_pattern(root)
     # A retained environment may contain an explicit editable source from an
     # earlier generation. Follow those edges before deleting any source tree.
     # Shared immutable store objects are outside generation deletion entirely.
@@ -368,9 +512,10 @@ def protected_generations(manager):
             if not graph.exists():
                 continue
             text = graph.read_text()
-            for source in re.findall(re.escape(str(root)) + r'/([a-f0-9]{32})/', text):
-                if source not in protected:
-                    protected.add(source)
+            for source in source_pattern.findall(text):
+                normalized = source.lower()
+                if normalized not in protected:
+                    protected.add(normalized)
                     changed = True
     return protected
 
@@ -551,6 +696,49 @@ def _retirement_paths(manager, folder, project):
     return [str(folder)] + ([str(project)] if remove_project else [])
 
 
+def _owned_home(manager, entry=None):
+    """Resolve the app-owned root required by write_private(..., owned_root=...) on Windows."""
+    home = getattr(manager, 'home', None)
+    if home is not None:
+        return Path(home)
+    directory = getattr(manager, 'directory', None)
+    if directory is not None:
+        return Path(directory).parent
+    if entry is not None:
+        return Path(entry).parent.parent.parent
+    return None
+
+
+def _create_retirement_entry(root, owned_root):
+    """Create a fresh retirement entry directory and payload subdir under `root`."""
+    entry = root / uuid.uuid4().hex
+    if os.name == 'nt' and owned_root is not None:
+        from .windows_files import directory
+        with directory(entry, owned_root=owned_root, create=True):
+            pass
+    else:
+        root.mkdir(exist_ok=True)
+        entry.mkdir(mode=0o700)
+    payload = entry / 'payload'
+    try:
+        payload.mkdir()
+    except BaseException:
+        _discard_empty_retirement(entry, payload)
+        raise
+    return entry, payload
+
+
+def _discard_empty_retirement(entry, payload):
+    """Best-effort cleanup of an empty retirement directory created before any rename."""
+    if (entry / 'retirement.json').exists():
+        return
+    for folder in (payload, entry):
+        try:
+            folder.rmdir()
+        except OSError:
+            pass
+
+
 def retire(manager, folder, project, *, remove_project, measurement=None, generation=None, kind=None):
     """Only metadata renames hold admission; partial retirement is preserved."""
     from .deployment import write_private
@@ -563,18 +751,19 @@ def retire(manager, folder, project, *, remove_project, measurement=None, genera
     root = Path(manager.directory) / 'retired'
     if root.is_symlink():
         raise ValueError('Unknown retirement storage')
-    root.mkdir(exist_ok=True)
-    entry = root / uuid.uuid4().hex
-    entry.mkdir(mode=0o700)
-    payload = entry / 'payload'
-    payload.mkdir()
+    owned_root = _owned_home(manager)
+    entry, payload = _create_retirement_entry(root, owned_root)
     record = {'schema': 1, 'phase': 'retiring', 'generation': identity,
               'project': project.name if remove_project else None}
     if kind:
         record.update(kind=kind, stamp=measurement['stamp'])
         if measurement.get('archiveSha256'):
             record['archiveSha256'] = measurement['archiveSha256']
-    write_private(entry / 'retirement.json', json.dumps(record))
+    try:
+        write_private(entry / 'retirement.json', json.dumps(record), owned_root=owned_root)
+    except BaseException:
+        _discard_empty_retirement(entry, payload)
+        raise
     # These renames stay on the app-owned filesystem. If either fails, retain
     # the incomplete receipt and both locations; do not guess a rollback.
     folder.rename(payload / 'release')
@@ -590,7 +779,7 @@ def retire(manager, folder, project, *, remove_project, measurement=None, genera
         if measure(paths)['stamp'] != measurement['stamp']:
             raise ValueError('Files changed during retirement. The detached copies were retained for inspection.')
     record['phase'] = 'retired'
-    write_private(entry / 'retirement.json', json.dumps(record))
+    write_private(entry / 'retirement.json', json.dumps(record), owned_root=owned_root)
     return entry
 
 
@@ -602,27 +791,79 @@ def retire_runtime(manager, project, measurement):
     root = Path(manager.directory) / 'retired'
     if root.is_symlink():
         raise ValueError('Unknown retirement storage')
-    root.mkdir(exist_ok=True)
-    entry = root / uuid.uuid4().hex
-    entry.mkdir(mode=0o700)
-    payload = entry / 'payload'
-    payload.mkdir()
+    owned_root = _owned_home(manager)
+    entry, payload = _create_retirement_entry(root, owned_root)
     record = {'schema': 1, 'phase': 'retiring', 'kind': KIND, 'project': project.name,
               'stamp': measurement['stamp']}
-    write_private(entry / 'retirement.json', json.dumps(record))
+    try:
+        write_private(entry / 'retirement.json', json.dumps(record), owned_root=owned_root)
+    except BaseException:
+        _discard_empty_retirement(entry, payload)
+        raise
     (project / '.venv').rename(payload / 'runtime')
     return entry
 
 
-async def finish_runtime_retirement(entry, *, timeout):
+def _measure_seconds(timeout):
+    if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout > 5:
+        return max(4, min(int(timeout) - 1, 90))
+    return 4
+
+
+def _remove_tree(raw_path):
+    """Remove a detached retirement payload, handling Windows long paths and read-only files."""
+    import stat as _stat
+    from .consumer_bundles import _io_path
+    target = _io_path(raw_path)
+
+    def _unseal(candidate):
+        try:
+            info = os.lstat(candidate)
+            if (_stat.S_ISLNK(info.st_mode)
+                    or (getattr(info, 'st_file_attributes', 0) & 0x400)):
+                return
+            # Never chmod a hard-linked regular file whose inode is shared externally.
+            if _stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+                return
+            extra = _stat.S_IWUSR | (_stat.S_IXUSR if _stat.S_ISDIR(info.st_mode) else 0)
+            os.chmod(candidate, info.st_mode | extra)
+        except OSError:
+            pass
+
+    def _handle_exc(func, path, exc):
+        if isinstance(exc, PermissionError) and func in (os.unlink, os.rmdir):
+            parent = Path(path).parent
+            if parent == target or target in parent.parents:
+                _unseal(parent)
+            _unseal(path)
+            func(path)
+            return
+        raise exc
+
+    attempts = 3 if os.name == 'nt' else 1
+    for attempt in range(attempts):
+        try:
+            shutil.rmtree(target, onexc=_handle_exc)
+            return
+        except PermissionError:
+            if attempt == attempts - 1 or not target.exists():
+                raise
+            time.sleep(0.5)
+
+
+async def finish_runtime_retirement(entry, *, timeout, owned_root=None):
     """Full inventory runs after detach, outside runtime admission."""
     from .deployment import write_private
     record = json.loads((entry / 'retirement.json').read_text())
-    measured = await _probe('measure', {'paths': [str(entry / 'payload/runtime')]}, timeout=timeout)
+    measured = await _probe('measure', {
+        'paths': [str(entry / 'payload/runtime')],
+        'seconds': _measure_seconds(timeout),
+    }, timeout=timeout)
     if measured['stamp'] != record['stamp']:
         raise ValueError('Runtime files changed during retirement; detached evidence kept')
     record['phase'] = 'retired'
-    write_private(entry / 'retirement.json', json.dumps(record))
+    root = Path(owned_root) if owned_root is not None else Path(entry).parent.parent.parent
+    write_private(entry / 'retirement.json', json.dumps(record), owned_root=root)
 
 
 async def remove_retired(manager, entry, *, timeout, resolved=None):
@@ -631,6 +872,7 @@ async def remove_retired(manager, entry, *, timeout, resolved=None):
     if (root.is_symlink() or entry.parent != root or entry.is_symlink()
             or not re.fullmatch('[a-f0-9]{32}', entry.name)):
         raise ValueError('Unknown retirement storage')
+    owned_root = _owned_home(manager, entry)
     record = json.loads((entry / 'retirement.json').read_text())
     from .runtime_environment_retention import KIND, PROJECT
     orphan = record.get('kind') == KIND
@@ -657,19 +899,23 @@ async def remove_retired(manager, entry, *, timeout, resolved=None):
                 archive = record.get('archiveSha256')
                 if archive is not None and not re.fullmatch('[a-f0-9]{64}', archive):
                     raise ValueError('Unknown application archive identity retained')
-                actual = await _probe('measure', {'paths': paths, **({'fileSha256': True} if archive else {})}, timeout=timeout)
+                actual = await _probe('measure', {
+                    'paths': paths,
+                    'seconds': _measure_seconds(timeout),
+                    **({'fileSha256': True} if archive else {}),
+                }, timeout=timeout)
                 if actual['stamp'] != record['stamp'] or archive and actual.get('sha256') != archive:
                     raise ValueError('Detached application changed; files kept')
             from .deployment import write_private
             record.update(phase='retired', disposition='removed' if paths else 'not-detached')
-            write_private(entry / 'retirement.json', json.dumps(record))
+            write_private(entry / 'retirement.json', json.dumps(record), owned_root=owned_root)
         if orphan and record['phase'] == 'retiring':
             if not re.fullmatch('[a-f0-9]{64}', record.get('stamp', '')):
                 raise ValueError('Unknown retirement identity retained')
             if (payload / 'runtime').exists():
                 # A cancelled inventory can resume only this detached payload.
                 # It never reads or renames a recreated live .venv.
-                await finish_runtime_retirement(entry, timeout=timeout)
+                await finish_runtime_retirement(entry, timeout=timeout, owned_root=owned_root)
             else:
                 # The receipt was saved before rename. Settle this empty
                 # attempt; a future policy pass must independently inspect any
@@ -679,7 +925,7 @@ async def remove_retired(manager, entry, *, timeout, resolved=None):
                 # cancellation or failed receipt callback can safely resume it.
                 from .deployment import write_private
                 record.update(phase='retired', disposition=disposition)
-                write_private(entry / 'retirement.json', json.dumps(record))
+                write_private(entry / 'retirement.json', json.dumps(record), owned_root=owned_root)
         await _probe('remove', {'path': str(payload)}, timeout=timeout)
     elif orphan and record['phase'] == 'retiring':
         raise ValueError('Incomplete retirement storage retained')
@@ -928,34 +1174,33 @@ async def reclaim(manager, *, inspect_only=False, selected=None, evidence=None):
         manager._reference_plan_cache = None
 
 
-if __name__ == '__main__':
-    values = json.load(sys.stdin)
-    if sys.argv[1] == 'references':
+def _run_cli(operation, values):
+    if operation == 'references':
         from types import SimpleNamespace
         manager = SimpleNamespace(home=values['home'], service=SimpleNamespace(state={
             'sessions': [{'workspace': value} for value in values['workspaces']]}))
         print(json.dumps(storage_references(manager, plan_cache=values.get('planCache'))))
-    elif sys.argv[1] == 'runtime-references':
+    elif operation == 'runtime-references':
         from .runtime_environment_retention import reference_snapshot
         print(json.dumps(reference_snapshot(values['home'], values['workspaces'])))
-    elif sys.argv[1] == 'application-references':
+    elif operation == 'application-references':
         from .application_retention import references
         print(json.dumps(references(**values)))
-    elif sys.argv[1] == 'application-processes':
+    elif operation == 'application-processes':
         from .application_retention import process_references
         print(json.dumps(process_references(values['paths'])))
-    elif sys.argv[1] == 'application-payload':
+    elif operation == 'application-payload':
         from .application_retention import inspect_payload
         print(json.dumps(inspect_payload(values)))
-    elif sys.argv[1] in {'runtime-payload', 'runtime-identity'}:
+    elif operation in {'runtime-payload', 'runtime-identity'}:
         from .runtime_environment_retention import inspect_payload, payload_identity
-        operation = inspect_payload if sys.argv[1] == 'runtime-payload' else payload_identity
-        print(json.dumps(operation(values['project'])))
-    elif sys.argv[1] == 'generation':
+        runner = inspect_payload if operation == 'runtime-payload' else payload_identity
+        print(json.dumps(runner(values['project'])))
+    elif operation == 'generation':
         from .runtime_qualification import verify_recorded
         verify_recorded(Path(values['project']), Path(values['folder']))
         print('null')
-    elif sys.argv[1] == 'bytecode':
+    elif operation == 'bytecode':
         result = True
         for row in values['caches']:
             source, tracked = Path(row['source']), set(row['tracked'])
@@ -967,22 +1212,33 @@ if __name__ == '__main__':
                 result = {'reasonCode': 'unverified_generated_files'}
                 break
         print(json.dumps(result))
-    elif sys.argv[1] == 'runner':
+    elif operation == 'runner':
         from .managed_runner_updates import runtime_identity
         if runtime_identity(values['installation']) != values['runtime']:
             raise ValueError('Runner runtime changed')
         print('null')
-    elif sys.argv[1] == 'measure':
+    elif operation == 'measure':
         from .storage_cleanup_measure import measure
-        measured = measure(values['paths'])
+        raw_seconds = values.get('seconds', 4)
+        if isinstance(raw_seconds, bool) or not isinstance(raw_seconds, (int, float)) or not 0 < raw_seconds <= 120:
+            raise ValueError('Invalid storage measurement budget')
+        measured = measure(values['paths'], seconds=raw_seconds)
         if values.get('fileSha256'):
             from .consumer_bundles import _digest
             if len(values['paths']) != 1:
                 raise ValueError('Archive measurement needs one file')
             measured['sha256'] = _digest(Path(values['paths'][0]))
         print(json.dumps(measured))
-    elif sys.argv[1] == 'remove':
-        shutil.rmtree(values['path'])
+    elif operation == 'remove':
+        _remove_tree(values['path'])
         print('null')
     else:
         raise ValueError('Unknown storage inspection')
+
+
+if __name__ == '__main__':
+    try:
+        _run_cli(sys.argv[1], json.load(sys.stdin))
+    except Exception as exc:
+        _emit_probe_error(exc)
+        raise SystemExit(1) from None

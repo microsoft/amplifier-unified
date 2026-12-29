@@ -1091,3 +1091,403 @@ async def test_composed_downloads_keep_only_current_exact_runtime_archive(app_ma
     assert (folder / 'runtime.zip').exists() is keep_runtime
     assert not (folder / 'application.zip').exists() and not (folder / 'manifest.json').exists()
     assert (folder / 'selection.json').exists()
+
+
+async def test_retire_storage_logs_actionable_probe_failure_reason(app_manager, monkeypatch, caplog):
+    import logging
+    from amplifier_web import updates, storage_cleanup, update_storage
+
+    manager, _, _ = app_manager
+
+    async def no_sleep(_):
+        pass
+
+    async def no_keys(_):
+        pass
+
+    async def failing_reclaim(_):
+        raise retention.ProbeFailure(
+            'process-failed',
+            operation='application-references',
+            returncode=1,
+            detail={'stage': 'process-text', 'errorType': 'ValueError', 'cimCode': -2146233087},
+        )
+
+    async def no_cleanup(*args, **kwargs):
+        return {'status': 'disabled', 'removedFileBytes': 0}
+
+    async def publish(**kwargs):
+        pass
+
+    monkeypatch.setattr(updates.asyncio, 'sleep', no_sleep)
+    monkeypatch.setattr(update_storage, 'scrub_stage_keys', no_keys)
+    monkeypatch.setattr(applications, 'reclaim', failing_reclaim)
+    monkeypatch.setattr(storage_cleanup, 'run', no_cleanup)
+    manager.publish = publish
+
+    with caplog.at_level(logging.WARNING, logger='amplifier_web.updates'):
+        await updates.UpdateManager.retire_storage(manager)
+    messages = [record.getMessage() for record in caplog.records if 'Application retention deferred' in record.getMessage()]
+    assert len(messages) == 1
+    assert 'Storage inspection could not be verified' in messages[0]
+    assert 'operation=application-references' in messages[0]
+    assert 'reason=process-failed' in messages[0]
+    assert 'stage=process-text' in messages[0]
+    assert 'cimCode=-2146233087' in messages[0]
+
+
+def test_windows_process_observer_uses_utf8_binary_capture_and_partial_copy_exit_race(monkeypatch):
+    from contextlib import contextmanager
+    import subprocess
+    from amplifier_web import windows_service, windows_task_runtime
+
+    assert 'UTF8Encoding' in applications._WINDOWS_PROCESSES
+    assert 'PSModulePath' in applications._WINDOWS_PROCESSES
+    assert 'CimCmdlets.psd1' in applications._WINDOWS_PROCESSES
+    assert 'OperationTimeoutSec' in applications._WINDOWS_PROCESSES
+
+    captured = {}
+
+    def fake_run(command, **kwargs):
+        captured.update(kwargs)
+        payload = json.dumps({
+            'values': [r'C:\Users\Owner\AppData\Local\App\python.exe', 'python.exe --label cafe\u0301 \u2014 ok'],
+            'missing': [],
+            'seen': [101],
+        }).encode('utf-8-sig')
+        return SimpleNamespace(stdout=payload, stderr=b'', returncode=0)
+
+    monkeypatch.setattr(applications, 'os', SimpleNamespace(name='nt', path=os.path))
+    monkeypatch.setattr(applications, '_own_windows_pids', lambda: [101])
+    monkeypatch.setattr(windows_service, '_powershell', lambda: r'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe')
+    monkeypatch.setattr(subprocess, 'run', fake_run)
+    monkeypatch.setattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000, raising=False)
+
+    observed = applications.process_text()
+    assert 'text' not in captured
+    assert 'cafe\u0301' in observed
+
+    calls = []
+
+    @contextmanager
+    def partial_copy_exited(pid, **options):
+        calls.append((pid, options))
+        if options['query_only']:
+            err = OSError('partial copy while terminating')
+            err.native_operation = 'NtQueryInformationProcess'
+            err.native_status = 0x8000000D
+            raise err
+        yield None
+
+    monkeypatch.setattr(windows_task_runtime, 'process', partial_copy_exited)
+    result = applications._windows_process_text(
+        json.dumps({'values': [], 'seen': [202], 'missing': [
+            {'pid': 202, 'name': 'helper (1).exe', 'missingImage': False, 'missingCommand': True},
+        ]}),
+        pids=[202],
+    )
+    assert result == ''
+    assert calls == [
+        (202, {'query_only': True, 'command_line': True}),
+        (202, {'query_only': False, 'command_line': True}),
+    ]
+
+
+async def test_application_reference_scan_tolerates_null_yaml_sections_bom_and_non_plan_config(app_manager, tmp_path):
+    manager, _, _ = app_manager
+    folder = packaged(manager, 'a')
+    config_dir = manager.home / 'config'
+    config_dir.mkdir(parents=True)
+    # Non-plan server config + null sections must never abort reference inspection.
+    (config_dir / 'server.yaml').write_text('host: 127.0.0.1\nport: 8765\nsession:\nagents:\n')
+    shared = tmp_path / 'shared'
+    shared.mkdir()
+    link = tmp_path / 'linked-tool'
+    link.symlink_to(folder / 'payload', target_is_directory=True)
+    bom_yaml = (
+        '\ufeffproviders:\n'
+        'tools:\n'
+        'hooks:\n'
+        'agents:\n'
+        'config:\n'
+        '  tools:\n'
+        f'    - module: local-tool\n      source: {link}\n'
+    )
+    (shared / 'settings.yaml').write_bytes(bom_yaml.encode('utf-8'))
+
+    snapshot = applications.references(manager.home, [], [str(folder / 'payload')])
+    assert snapshot['protected'] == [str(folder / 'payload')]
+
+
+def test_windows_unrecorded_stale_launchers_discovered_safely_and_unsafe_entries_protected(app_manager, monkeypatch, tmp_path):
+    from amplifier_web import windows_launcher_refresh as refresh
+    manager, current, _ = app_manager
+    store = tmp_path / 'installation'
+    active_host = store / 'host'
+    active_python = active_host / 'python'
+    uv_environment(active_python)
+    current['bootstrap'] = str(active_python)
+    current['runtime'] = str(active_host)
+
+    # 1. Unrecorded valid packaged stale launcher backup in store -> discovered.
+    stale_pkg = store / 'staging-pkg'
+    pkg_python = stale_pkg / 'python'
+    pkg_identity = uv_environment(pkg_python)
+    (pkg_python / 'lib/python3.13/site-packages/amplifier_web').mkdir(parents=True)
+    (pkg_python / 'lib/python3.13/site-packages/amplifier_web/release-source.json').write_text(
+        json.dumps({'revision': 'c' * 40})
+    )
+    bundle_doc = {
+        'schema_version': 1, 'product': 'amplifier-unified', 'version': '99.0.0',
+        'source': 'c' * 40, 'target': 'windows-x86_64', 'python': 'python/python.exe', 'files': [],
+    }
+    (stale_pkg / 'bundle.json').write_text(json.dumps(bundle_doc))
+    stale_pkg_final = store / ('launcher-99.0.0-' + pkg_identity['digest'][:8])
+    stale_pkg.rename(stale_pkg_final)
+
+    # 2. Unrecorded valid classic stale launcher backup in store -> discovered.
+    stale_classic = store / 'staging-classic'
+    uv_environment(stale_classic)
+    classic_dist = stale_classic / 'lib/python3.13/site-packages/amplifier_unified-99.0.0.dist-info'
+    (classic_dist / 'METADATA').write_text('Name: amplifier-unified\nVersion: 98.0.0\n')
+    classic_identity = generations.bootstrap_identity(stale_classic)
+    stale_classic_final = store / ('launcher-98.0.0-' + classic_identity['digest'][:8])
+    stale_classic.rename(stale_classic_final)
+
+    # 3. Unsafe / protected siblings that must NEVER be yielded:
+    # - launcher-not-used (no explicit proof in KEPT)
+    (store / 'launcher-not-used').mkdir()
+    # - symlink mimicking launcher-<ver>-<hash>
+    outside = tmp_path / 'outside-target'
+    outside.mkdir()
+    (store / 'launcher-99.0.0-abcdef01').symlink_to(outside, target_is_directory=True)
+    # - tampered / mismatched identity hash
+    tampered = store / 'launcher-99.0.0-00000000'
+    uv_environment(tampered)
+    # - unrelated directory
+    (store / 'user-notes').mkdir()
+
+    service = SimpleNamespace(launcher=active_python)
+    monkeypatch.setattr(refresh, 'TaskService', lambda home: service)
+    monkeypatch.setattr(refresh, '_WINDOWS', False)
+    (manager.home / 'config/services').mkdir(parents=True)
+
+    items = list(applications._windows_backups(manager.home, current))
+    assert sorted(item['path'] for item in items) == sorted([str(stale_pkg_final), str(stale_classic_final)])
+
+    # _settled_backup must be a no-op when KEPT does not exist / does not list the unrecorded item.
+    applications._settled_backup(manager.home, items[0])
+    assert refresh.read_json(manager.home, refresh.KEPT) is None
+
+    # Unsettled journal must still refuse and protect all backups.
+    refresh.write_json(manager.home, refresh.JOURNAL, {'schema': 1, 'done': False, 'previous': str(stale_pkg_final)})
+    with pytest.raises(ValueError, match='not settled'):
+        list(applications._windows_backups(manager.home, current))
+
+
+def _packaged_launcher_backup(store, version, revision, *, target='windows-x86_64', extra_file=None, mutate_after=False):
+    stage = store / f'staging-{version}-{revision[:8]}'
+    py_rel = 'python/python.exe' if target.startswith('windows-') else 'python/bin/python3.13'
+    py_path = stage / py_rel
+    py_path.parent.mkdir(parents=True)
+    py_path.write_bytes(b'owned launcher interpreter fixture')
+    py_path.chmod(0o755)
+    site_rel = 'python/Lib/site-packages' if target.startswith('windows-') else 'python/lib/python3.13/site-packages'
+    dist_rel = f'{site_rel}/amplifier_unified-{version}.dist-info'
+    meta_path = stage / dist_rel / 'METADATA'
+    meta_path.parent.mkdir(parents=True)
+    meta_path.write_text(f'Name: amplifier-unified\nVersion: {version}\n')
+    rev_path = stage / site_rel / 'amplifier_web/release-source.json'
+    rev_path.parent.mkdir(parents=True)
+    rev_path.write_text(json.dumps({'revision': revision}))
+    files = []
+    for rel in (py_rel, f'{dist_rel}/METADATA', f'{site_rel}/amplifier_web/release-source.json'):
+        p = stage / rel
+        raw = p.read_bytes()
+        mode = 0o755 if rel == py_rel else 0o644
+        p.chmod(mode)
+        files.append({'path': rel, 'size': len(raw), 'mode': mode, 'sha256': hashlib.sha256(raw).hexdigest()})
+    bundle_doc = {
+        'schema_version': 1, 'product': 'amplifier-unified', 'version': version,
+        'source': revision, 'target': target, 'python': py_rel, 'files': files,
+    }
+    (stage / 'bundle.json').write_text(json.dumps(bundle_doc))
+    identity = generations.bootstrap_identity(stage / 'python')
+    final = store / f"launcher-{version}-{identity['digest'][:8]}"
+    stage.rename(final)
+    if extra_file:
+        (final / extra_file).write_text('untracked user file')
+    if mutate_after:
+        (final / py_rel).write_bytes(b'tampered launcher bytes!')
+    return final
+
+
+async def test_unrecorded_stale_launcher_full_reclaim_lifecycle_and_safety_boundaries(app_manager, monkeypatch, tmp_path):
+    from amplifier_web import windows_launcher_refresh as refresh
+
+    manager, current, _ = app_manager
+    store = tmp_path / 'installation'
+    active_host = store / 'host'
+    active_python = active_host / 'python'
+    uv_environment(active_python)
+    current['bootstrap'] = str(active_python)
+    current['runtime'] = str(active_host)
+    target = 'linux-aarch64' if os.name != 'nt' else 'windows-x86_64'
+
+    # 1. Valid unrecorded stale launcher -> discovered, qualified, retired, removed.
+    valid_orphan = _packaged_launcher_backup(store, '0.145.23', 'a' * 40, target=target)
+    # 2. Modified file inside unrecorded launcher -> retained by validate_bundle.
+    modified_orphan = _packaged_launcher_backup(store, '0.145.24', 'b' * 40, target=target, mutate_after=True)
+    # 3. Extra untracked file inside unrecorded launcher -> retained by validate_bundle.
+    untracked_orphan = _packaged_launcher_backup(store, '0.145.25', 'c' * 40, target=target, extra_file='notes.txt')
+    # 4. Process-referenced unrecorded launcher -> retained by application-references.
+    proc_ref_orphan = _packaged_launcher_backup(store, '0.145.26', 'd' * 40, target=target)
+    # 5. Settings-referenced unrecorded launcher -> retained by application-references.
+    cfg_ref_orphan = _packaged_launcher_backup(store, '0.145.27', 'e' * 40, target=target)
+    # 6. Unrelated directory in store -> never discovered or touched.
+    unrelated = store / 'user-notes'
+    unrelated.mkdir()
+    (unrelated / 'keep.txt').write_text('keep')
+
+    (manager.home / 'config/services').mkdir(parents=True)
+    shared = tmp_path / 'shared'
+    shared.mkdir(exist_ok=True)
+    (shared / 'settings.yaml').write_text(f'tools:\n  - module: pinned\n    source: {cfg_ref_orphan}\n')
+
+    service = SimpleNamespace(launcher=active_python)
+    monkeypatch.setattr(refresh, 'TaskService', lambda home: service)
+    monkeypatch.setattr(refresh, '_WINDOWS', False)
+    monkeypatch.setattr(applications, 'process_text', lambda: str(proc_ref_orphan / 'python/bin/python3.13'))
+    monkeypatch.setattr(
+        applications, 'candidates',
+        lambda mgr, cur: sorted(
+            {row['path']: row for row in applications._windows_backups(Path(mgr.home), cur) if Path(row['path']).exists()}.values(),
+            key=lambda row: row['path'],
+        ),
+    )
+
+    # Drain across two batches (5 launcher candidates > MAX_CANDIDATES=4).
+    first = await applications.reclaim(manager)
+    second = await applications.reclaim(manager)
+    assert first['removed'] + second['removed'] == 1
+    assert not valid_orphan.exists()
+    assert modified_orphan.exists()
+    assert untracked_orphan.exists()
+    assert proc_ref_orphan.exists()
+    assert cfg_ref_orphan.exists()
+    assert (unrelated / 'keep.txt').read_text() == 'keep'
+    assert active_python.exists()
+    assert not list((manager.directory / 'retired').iterdir())
+
+
+async def test_reclaim_logs_warning_when_reference_snapshot_remains_stale(app_manager, monkeypatch, caplog):
+    import logging
+
+    manager, _, _ = app_manager
+    folder = packaged(manager, 'a')
+    unrelated = manager.home / 'sessions/busy'
+    unrelated.mkdir(parents=True)
+    state_file = unrelated / 'control-state.json'
+    state_file.write_text(json.dumps({'version': 1}))
+
+    original = retention._probe
+    counter = 0
+
+    async def always_mutate(action, value, **kwargs):
+        nonlocal counter
+        res = await original(action, value, **kwargs)
+        if action == 'application-processes':
+            counter += 1
+            state_file.write_text(json.dumps({'version': 1, 'tick': counter}))
+        return res
+
+    monkeypatch.setattr(retention, '_probe', always_mutate)
+    with caplog.at_level(logging.WARNING, logger='amplifier_web.application_retention'):
+        result = await applications.reclaim(manager)
+    assert result == {'removed': 0, 'retained': 1}
+    assert (folder / 'payload').exists()
+    assert any('reference snapshot changed during admission' in rec.getMessage() for rec in caplog.records)
+
+
+async def test_active_classic_generation_protects_its_release_wheel_until_settled(app_manager, monkeypatch):
+    from amplifier_web.app_component_graph import digest, normalized
+
+    manager, current, _ = app_manager
+    folder = generations.directory(manager.home, 'e' * 40, 'f' * 32)
+    prefix = folder / 'tools/amplifier-unified'
+    identity = uv_environment(prefix)
+    wheel = folder / 'amplifier_unified-99.0.0-py3-none-any.whl'
+    wheel.write_bytes(b'release wheel bytes')
+    artifact = {
+        'url': 'https://github.com/microsoft/amplifier-unified/releases/download/v99.0.0/' + wheel.name,
+        'sha256': hashlib.sha256(wheel.read_bytes()).hexdigest(),
+        'path': str(wheel),
+    }
+    graph = normalized([{'name': 'amplifier-unified', 'version': '99.0.0', 'direct': None}])
+    value = {
+        'revision': 'e' * 40, 'generation': 'f' * 32, 'version': '99.0.0',
+        'installation': identity, 'componentGraph': graph, 'componentDigest': digest(graph),
+        'artifact': artifact,
+    }
+    (folder / 'validated.json').write_text(json.dumps(value))
+
+    # While this generation is active (awaiting launcher refresh), BOTH its prefix AND its release wheel stay protected.
+    selected = {'folder': folder, 'prefix': prefix, 'generation': 'f' * 32}
+    current.update(runtime=str(prefix), active=selected)
+    monkeypatch.setattr(generations, 'active', lambda home: selected)
+    result = await applications.reclaim(manager)
+    assert result == {'removed': 0, 'retained': 0}
+    assert prefix.is_dir() and wheel.is_file()
+
+    # Once launcher refresh settles (active pointer cleared and runtime moved back to stable bootstrap), both are reclaimed.
+    current.update(runtime=current['bootstrap'], active=None)
+    monkeypatch.setattr(generations, 'active', lambda home: None)
+    settled = await applications.reclaim(manager)
+    assert settled == {'removed': 2, 'retained': 0}
+    assert not prefix.exists() and not wheel.exists()
+    assert (folder / 'validated.json').is_file()
+
+
+async def test_final_process_recheck_protects_json_escaped_windows_path(app_manager, monkeypatch):
+    import ntpath
+    from amplifier_web import update_retention as retention
+    from amplifier_web.app_component_graph import digest, normalized
+
+    manager, current, _ = app_manager
+    # 1. Direct unit check with Windows ntpath semantics: JSON-escaped \\ matches candidate path.
+    candidate_win = r'C:\Users\Owner\AppData\Local\Amplifier\launcher-0.145.27-12345678'
+    escaped_cmdline = '{"python":"c:\\\\users\\\\owner\\\\appdata\\\\local\\\\amplifier\\\\launcher-0.145.27-12345678\\\\python\\\\pythonw.exe"}'
+    with monkeypatch.context() as ctx:
+        ctx.setattr(retention.os, 'name', 'nt')
+        ctx.setattr(retention.os, 'path', ntpath)
+        ctx.setattr(applications, 'process_text', lambda: escaped_cmdline)
+        assert applications.process_references([candidate_win]) == [candidate_win]
+
+    # 2. End-to-end reclaim(): candidate is unreferenced on initial scan, then a JSON-escaped
+    #    command line appears during the final application-processes recheck -> candidate retained.
+    folder = generations.directory(manager.home, 'a' * 40, 'e' * 32)
+    prefix = folder / 'tools/amplifier-unified'
+    identity = uv_environment(prefix)
+    graph = normalized([{'name': 'amplifier-unified', 'version': '0.145.27', 'direct': None}])
+    (folder / 'validated.json').write_text(json.dumps({
+        'revision': 'a' * 40, 'generation': 'e' * 32, 'version': '0.145.27',
+        'installation': identity, 'componentGraph': graph, 'componentDigest': digest(graph),
+    }))
+    current.update(runtime=current['bootstrap'], active=None)
+    monkeypatch.setattr(generations, 'active', lambda _home: None)
+
+    escaped_prefix = json.dumps({'python': str(prefix).replace('/', '\\\\') + '\\\\python.exe'})
+    real_probe = retention._probe
+    async def probe_with_late_escaped_process(operation, values, *, timeout):
+        if operation == 'application-processes':
+            with monkeypatch.context() as ctx:
+                ctx.setattr(retention.os, 'name', 'nt')
+                ctx.setattr(retention.os, 'path', ntpath)
+                ctx.setattr(applications, 'process_text', lambda: escaped_prefix)
+                return applications.process_references(values['paths'])
+        return await real_probe(operation, values, timeout=timeout)
+
+    monkeypatch.setattr(retention, '_probe', probe_with_late_escaped_process)
+    result = await applications.reclaim(manager)
+    assert result == {'removed': 0, 'retained': 1}
+    assert prefix.is_dir()

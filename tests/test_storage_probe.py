@@ -192,3 +192,150 @@ async def test_probe_failure_is_bounded_and_does_not_echo_output(monkeypatch, sc
         await retention._probe('references', {}, timeout=2)
     assert error.value.reason == reason
     assert str(error.value) == 'Storage inspection could not be verified'
+
+
+async def test_probe_failure_captures_closed_diagnostic_trailer_without_leaking_stderr(monkeypatch):
+    create = asyncio.create_subprocess_exec
+    script = (
+        'import json, sys; '
+        'sys.stderr.write("private secret path /sensitive/token\\n"); '
+        'sys.stderr.write("AMPLIFIER_STORAGE_PROBE_ERROR:" + json.dumps({'
+        '"stage": "process-text", "errorType": "ValueError", "nativeOperation": "OpenProcess", '
+        '"winerror": 5, "path": "/sensitive/must-drop", "commandLine": "secret-args"}) + "\\n"); '
+        'raise SystemExit(3)'
+    )
+
+    async def start(*args, **kwargs):
+        return await create(sys.executable, '-c', script, **kwargs)
+
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', start)
+    with pytest.raises(retention.ProbeFailure) as error:
+        await retention._probe('application-references', {}, timeout=5)
+    exc = error.value
+    assert str(exc) == 'Storage inspection could not be verified'
+    assert exc.reason == 'process-failed'
+    assert exc.operation == 'application-references'
+    assert exc.returncode == 3
+    assert exc.detail == {
+        'stage': 'process-text',
+        'errorType': 'ValueError',
+        'nativeOperation': 'OpenProcess',
+        'winerror': 5,
+    }
+    summary = exc.diagnostic_summary()
+    assert 'operation=application-references' in summary
+    assert 'reason=process-failed' in summary
+    assert 'returncode=3' in summary
+    assert 'stage=process-text' in summary
+    assert 'nativeOperation=OpenProcess' in summary
+    assert 'winerror=5' in summary
+    assert 'sensitive' not in summary and 'secret' not in summary
+
+
+async def test_remove_retired_forwards_measure_seconds_and_unseals_readonly_files(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from amplifier_web.storage_cleanup_measure import measure
+
+    home = tmp_path / 'app'
+    retired = home / 'updates/retired'
+    entry = retired / ('a' * 32)
+    payload = entry / 'payload/release'
+    nested = payload / 'sub'
+    nested.mkdir(parents=True)
+    ro_file = nested / 'readonly.txt'
+    ro_file.write_text('locked')
+    ro_file.chmod(0o444)
+    nested.chmod(0o555)
+    measured = measure([str(payload)])
+    (entry / 'retirement.json').write_text(json.dumps({
+        'schema': 1, 'phase': 'retiring', 'kind': 'application',
+        'generation': 'b' * 32, 'project': None, 'stamp': measured['stamp'],
+    }))
+
+    seen = []
+    real_probe = retention._probe
+
+    async def spy_probe(operation, values, *, timeout):
+        seen.append((operation, dict(values), timeout))
+        return await real_probe(operation, values, timeout=timeout)
+
+    monkeypatch.setattr(retention, '_probe', spy_probe)
+    manager = SimpleNamespace(directory=home / 'updates')
+    await retention.remove_retired(manager, entry, timeout=120)
+    assert not entry.exists()
+    measure_calls = [(values, timeout) for op, values, timeout in seen if op == 'measure']
+    assert len(measure_calls) == 1
+    assert measure_calls[0][0]['seconds'] == 90
+    assert measure_calls[0][1] == 120
+
+
+@pytest.mark.parametrize('with_trailer', [True, False])
+async def test_probe_failure_drains_oversized_stderr_with_bounded_tail(monkeypatch, with_trailer):
+    create = asyncio.create_subprocess_exec
+    trailer = (
+        'sys.stderr.write("AMPLIFIER_STORAGE_PROBE_ERROR:" + json.dumps('
+        '{"stage": "process-text", "errorType": "OSError", "winerror": 31}) + "\\n"); '
+        if with_trailer else ''
+    )
+    script = (
+        'import json, sys; '
+        'chunk = ("private-noise-" + "x" * 16370 + "\\n"); '
+        '[sys.stderr.write(chunk) for _ in range(140)]; '
+        + trailer
+        + 'sys.stderr.flush(); raise SystemExit(2)'
+    )
+
+    async def start(*args, **kwargs):
+        return await create(sys.executable, '-c', script, **kwargs)
+
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', start)
+    with pytest.raises(retention.ProbeFailure) as error:
+        await retention._probe('application-references', {}, timeout=10)
+    exc = error.value
+    assert str(exc) == 'Storage inspection could not be verified'
+    assert exc.reason == 'process-failed'
+    assert exc.returncode == 2
+    if with_trailer:
+        assert exc.detail == {'stage': 'process-text', 'errorType': 'OSError', 'winerror': 31}
+    else:
+        assert exc.detail is None
+    assert 'private-noise' not in exc.diagnostic_summary()
+
+
+def test_parse_probe_error_handles_deeply_nested_and_malformed_stderr():
+    deeply_nested = b'AMPLIFIER_STORAGE_PROBE_ERROR:' + (b'[' * 1500) + (b']' * 1500) + b'\n'
+    assert retention._parse_probe_error(deeply_nested) is None
+    assert retention._parse_probe_error(b'AMPLIFIER_STORAGE_PROBE_ERROR:\xff\xfe\n') is None
+    assert retention._parse_probe_error(b'AMPLIFIER_STORAGE_PROBE_ERROR:{"errorType":"' + (b'a' * 5000) + b'"}\n') is None
+    assert retention._parse_probe_error(b'AMPLIFIER_STORAGE_PROBE_ERROR:not-json\n') is None
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX chmod/hardlink permission check')
+def test_remove_tree_skips_chmod_on_hardlinked_and_symlinked_files(tmp_path):
+    import stat
+
+    external_dir = tmp_path / 'external'
+    external_dir.mkdir()
+    external_ro = external_dir / 'shared.txt'
+    external_ro.write_text('shared')
+    external_ro.chmod(0o444)
+
+    symlink_target = external_dir / 'target.txt'
+    symlink_target.write_text('keep')
+    symlink_target.chmod(0o444)
+
+    detached = tmp_path / 'detached'
+    sub = detached / 'sub'
+    sub.mkdir(parents=True)
+    standalone_ro = sub / 'standalone.txt'
+    standalone_ro.write_text('drop')
+    standalone_ro.chmod(0o444)
+    os.link(external_ro, sub / 'hardlink.txt')
+    (sub / 'link.txt').symlink_to(symlink_target)
+    sub.chmod(0o555)
+
+    retention._remove_tree(detached)
+    assert not detached.exists()
+    assert stat.S_IMODE(external_ro.stat().st_mode) == 0o444
+    assert stat.S_IMODE(symlink_target.stat().st_mode) == 0o444

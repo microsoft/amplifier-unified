@@ -1969,3 +1969,35 @@ def test_settle_automatic_preserves_nested_desktop_recycle_reasons(installed, mo
     assert settled['desktopRecycle'] == {
         'launched': True, 'candidates': 1, 'excluded': 1, 'closed': 0, 'reasons': {'visibleWindow': 1},
     }
+
+
+def test_try_lock_preserves_lock_file_on_windows(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    import filelock
+    from amplifier_web import windows_files
+
+    captured = {}
+
+    class FakeLock:
+        def __init__(self, path, **kwargs):
+            captured['path'] = Path(path)
+            captured['kwargs'] = kwargs
+
+        def acquire(self):
+            return None
+
+        def release(self):
+            return None
+
+    @contextmanager
+    def fake_dir(folder, *, owned_root, create=False):
+        Path(folder).mkdir(parents=True, exist_ok=True)
+        yield None
+
+    monkeypatch.setattr(refresher, '_WINDOWS', True)
+    monkeypatch.setattr(windows_files, 'directory', fake_dir)
+    monkeypatch.setattr(filelock, 'FileLock', FakeLock)
+    with refresher.try_lock(tmp_path / 'app') as held:
+        assert held is True
+    assert captured['path'] == tmp_path / 'app/config/services' / refresher.LOCK
+    assert captured['kwargs'].get('preserve_lock_file') is True

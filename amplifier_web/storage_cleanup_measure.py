@@ -6,14 +6,30 @@ import stat
 import time
 
 
+def _measure_root(raw):
+    """Validate that a storage root is not redirected and return its I/O path."""
+    root = Path(raw)
+    if os.name != 'nt':
+        if root.is_symlink() or root.resolve() != root.absolute():
+            raise ValueError('A storage root is redirected.')
+        return root
+    from .consumer_bundles import _io_path
+    from .consumer_runtime import _ordinary_path, _resolve_path
+    io_root = _io_path(root)
+    info = io_root.lstat()
+    if stat.S_ISLNK(info.st_mode) or (getattr(info, 'st_file_attributes', 0) & 0x400):
+        raise ValueError('A storage root is redirected.')
+    if _resolve_path(root) != _ordinary_path(root):
+        raise ValueError('A storage root is redirected.')
+    return io_root
+
+
 def measure(paths, *, limit=200000, seconds=4):
     deadline = time.monotonic() + seconds
     seen, rows = set(), []
     content = exclusive = files = links = 0
     for index, raw in enumerate(paths):
-        root = Path(raw)
-        if root.is_symlink() or root.resolve() != root.absolute():
-            raise ValueError('A storage root is redirected.')
+        root = _measure_root(raw)
         stack = [root]
         while stack:
             if len(rows) >= limit or time.monotonic() >= deadline:

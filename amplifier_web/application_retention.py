@@ -120,7 +120,7 @@ def inspect_payload(item):
         # Small original evidence survives removal. This isolated inspection is
         # outside host admission; no full manifest copy belongs in its lock.
         write_private(Path(item['folder']) / 'bundle.manifest.json', manifest, owned_root=item['home'])
-    result = measure([str(path)], seconds=30)
+    result = measure([str(path)], seconds=90)
     if item.get('archive'):
         result['archiveSha256'] = item['archive']
     return result
@@ -171,11 +171,17 @@ def _own_windows_pids():
 
 _WINDOWS_PROCESSES = r"""
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$env:PSModulePath = "$PSHOME\Modules"
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $wanted = @(__PIDS__)
 $answer = @()
 $missing = @()
 $seen = @()
-try { $rows = @(Get-CimInstance Win32_Process) }
+try {
+    Import-Module "$PSHOME\Modules\CimCmdlets\CimCmdlets.psd1" -ErrorAction Stop
+    $rows = @(CimCmdlets\Get-CimInstance -Namespace root/cimv2 -ClassName Win32_Process -OperationTimeoutSec 20)
+}
 catch {
     ConvertTo-Json -InputObject @{error='cim';code=$_.Exception.HResult} -Compress
     return
@@ -199,22 +205,27 @@ ConvertTo-Json -InputObject @{values=$answer;missing=$missing;seen=$seen} -Depth
 _EXITING_PROCESS_OPERATIONS = frozenset({
     'GetProcessTimes', 'QueryFullProcessImageNameW', 'NtQueryInformationProcess',
 })
-_STATUS_PROCESS_IS_TERMINATING = frozenset({-1073741558, 0xC000010A})
+_EXITING_WINERRORS = frozenset({31, 299})
+_EXITING_NTSTATUSES = frozenset({
+    -1073741558, 0xC000010A,  # STATUS_PROCESS_IS_TERMINATING
+    -2147483635, 0x8000000D,  # STATUS_PARTIAL_COPY
+    -1073741819, 0xC0000005,  # STATUS_ACCESS_VIOLATION
+})
 
 
 def _maybe_exiting_process_error(error):
     operation = getattr(error, 'native_operation', None)
     if operation not in _EXITING_PROCESS_OPERATIONS:
         return False
-    return (getattr(error, 'winerror', None) == 31
-            or getattr(error, 'native_status', None) in _STATUS_PROCESS_IS_TERMINATING)
+    return (getattr(error, 'winerror', None) in _EXITING_WINERRORS
+            or getattr(error, 'native_status', None) in _EXITING_NTSTATUSES)
 
 
 def _windows_process_missing(value):
     from .windows_task_runtime import process
     if (not isinstance(value, dict) or type(value.get('pid')) is not int
             or not 0 < value['pid'] <= 0xffffffff or not isinstance(value.get('name'), str)
-            or not re.fullmatch(r'[A-Za-z0-9_. -]{1,128}', value['name'])
+            or not re.fullmatch(r'[A-Za-z0-9_.()@+ -]{1,128}', value['name'])
             or any(type(value.get(key)) is not bool for key in ('missingImage', 'missingCommand'))
             or not (value['missingImage'] or value['missingCommand'])):
         raise ValueError('Process inspection is incomplete')
@@ -226,11 +237,12 @@ def _windows_process_missing(value):
     except (OSError, ValueError) as error:
         if isinstance(error, OSError) and _maybe_exiting_process_error(error):
             # A process that exited between enumeration and metadata read can leave a
-            # zombie handle whose QueryFullProcessImageNameW fails with ERROR_GEN_FAILURE
-            # (31) or STATUS_PROCESS_IS_TERMINATING. Escalate (never weaken) to a
-            # synchronized handle so only kernel-proven exit (WaitForSingleObject == 0
-            # or OpenProcess winerror=87) can omit the PID; a recycled live PID returns
-            # its current image/command line, and any refusal preserves the original error.
+            # zombie handle whose metadata query fails with ERROR_GEN_FAILURE (31),
+            # ERROR_PARTIAL_COPY (299), or STATUS_PROCESS_IS_TERMINATING/PARTIAL_COPY.
+            # Escalate (never weaken) to a synchronized handle so only kernel-proven
+            # exit (WaitForSingleObject == 0 or OpenProcess winerror=87) can omit the
+            # PID; a recycled live PID returns its current image/command line, and any
+            # refusal preserves the original error.
             try:
                 with process(value['pid'], query_only=False, command_line=True) as verified:
                     if verified is None:
@@ -239,17 +251,27 @@ def _windows_process_missing(value):
             except (OSError, ValueError):
                 pass
         detail = ''
+        facts = {
+            'stage': 'process-text',
+            'processName': value['name'],
+            'missingImage': value['missingImage'],
+            'missingCommand': value['missingCommand'],
+        }
         operation = getattr(error, 'native_operation', None)
         if operation in {'OpenProcess', 'GetProcessTimes', 'QueryFullProcessImageNameW',
                          'NtQueryInformationProcess', 'CloseHandle'}:
             detail = f' nativeOperation={operation}'
-            for key in ('winerror', 'native_status'):
+            facts['nativeOperation'] = operation
+            for key, fact_key in (('winerror', 'winerror'), ('native_status', 'nativeStatus')):
                 code = getattr(error, key, None)
                 if type(code) is int:
                     detail += f' {key}={code}'
-        raise ValueError('Owned Windows process inspection incomplete: '
+                    facts[fact_key] = code
+        raised = ValueError('Owned Windows process inspection incomplete: '
             f"pid={value['pid']} name={value['name']} "
-            f"missingImage={value['missingImage']} missingCommand={value['missingCommand']}{detail}") from None
+            f"missingImage={value['missingImage']} missingCommand={value['missingCommand']}{detail}")
+        raised.diagnostic_facts = facts
+        raise raised from None
 
 
 def _windows_process_text(output, *, pids):
@@ -261,7 +283,9 @@ def _windows_process_text(output, *, pids):
         # facts. Never surface command lines, environment or raw CIM messages.
         if (result.get('error') == 'cim' and type(result.get('code')) is int
                 and -(2**31) <= result['code'] < 2**31):
-            raise ValueError(f"Windows CIM process inspection failed: code={result['code']}")
+            raised = ValueError(f"Windows CIM process inspection failed: code={result['code']}")
+            raised.diagnostic_facts = {'stage': 'process-text', 'cimCode': result['code']}
+            raise raised
     if not isinstance(result, dict) or set(result) != {'values', 'missing', 'seen'}:
         raise ValueError('Process inspection is incomplete')
     values, missing = result['values'], result['missing']
@@ -295,24 +319,68 @@ def process_text():
     script = _WINDOWS_PROCESSES.replace('__PIDS__', ','.join(str(pid) for pid in pids))
     command = [_powershell(), '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand',
                base64.b64encode(script.encode('utf-16-le')).decode('ascii')]
-    result = subprocess.run(command, capture_output=True, text=True, timeout=30, check=True,
+    result = subprocess.run(command, capture_output=True, timeout=30, check=True,
                             creationflags=subprocess.CREATE_NO_WINDOW)
-    return _windows_process_text(result.stdout, pids=pids)
+    return _windows_process_text(result.stdout.decode('utf-8-sig'), pids=pids)
 
 
 def process_references(paths):
-    text = os.path.normcase(process_text())
-    return sorted(path for path in paths if os.path.normcase(path) in text)
+    from . import update_retention as retention
+    text = retention._norm_scan_text(process_text())
+    return sorted(path for path in paths if retention._norm_scan_text(path) in text)
+
+
+def _declaration_sources(value, *, is_yaml):
+    """Yield string module sources from a mount plan or YAML settings document."""
+    def _walk_plan(plan):
+        if not isinstance(plan, dict):
+            return
+        for section in ('providers', 'tools', 'hooks'):
+            rows = plan.get(section)
+            if isinstance(rows, list):
+                for row in rows:
+                    if isinstance(row, dict) and isinstance(row.get('source'), str):
+                        yield row['source']
+        session = plan.get('session')
+        if isinstance(session, dict):
+            for row in session.values():
+                if isinstance(row, dict) and 'module' in row and isinstance(row.get('source'), str):
+                    yield row['source']
+        spawn = plan.get('spawn')
+        if isinstance(spawn, dict) and isinstance(spawn.get('tools'), list):
+            for row in spawn['tools']:
+                if isinstance(row, dict) and isinstance(row.get('source'), str):
+                    yield row['source']
+        agents = plan.get('agents')
+        if isinstance(agents, dict):
+            for agent in agents.values():
+                if isinstance(agent, dict):
+                    yield from _walk_plan(agent)
+
+    yield from _walk_plan(value)
+    if not is_yaml:
+        return
+    if isinstance(value.get('config'), dict):
+        yield from _walk_plan(value['config'])
+    if isinstance(value.get('overrides'), dict):
+        for row in value['overrides'].values():
+            if isinstance(row, dict) and isinstance(row.get('source'), str):
+                yield row['source']
+    if isinstance(value.get('sources'), dict):
+        for group in value['sources'].values():
+            if isinstance(group, dict):
+                for source in group.values():
+                    if isinstance(source, str):
+                        yield source
 
 
 def references(home, workspaces, paths):
     """One bounded settings/worker scan per maintenance batch, never per copy."""
     from .runtime_environment_retention import reference_snapshot
-    from .host.components import declarations
     protected = set()
     def match(value):
-        folded = os.path.normcase(value)
-        protected.update(path for path in paths if os.path.normcase(path) in folded)
+        folded = retention._norm_scan_text(value)
+        protected.update(path for path in paths if retention._norm_scan_text(path) in folded)
     def inspect(path, text):
         if path.name in {'execution-suspension.json', 'control-state.json'}:
             from .execution_suspension import FIELD, decode_controls, decode_dedicated, validate, retained, packaged_folder
@@ -350,11 +418,9 @@ def references(home, workspaces, paths):
                 return
             if not isinstance(value, dict):
                 raise ValueError('Saved session configuration could not be verified')
-            for row in declarations(value):
-                source = row.get('source') if isinstance(row, dict) else None
-                if isinstance(source, str):
-                    for resolved in retention.local_source_paths(source, workspaces):
-                        match(resolved)
+            for source in _declaration_sources(value, is_yaml=path.suffix == '.yaml'):
+                for resolved in retention.local_source_paths(source, workspaces):
+                    match(resolved)
     processes = process_text()
     match(processes)
     snapshot = reference_snapshot(home, workspaces, process_text=processes, on_text=inspect,
@@ -399,6 +465,9 @@ def _protected(item, current):
             and selected.get('generation') == item['generation']
             and ((selected.get('consumerBundle') or {}).get('recipe') or {}).get('runtime') == item['runtimeSelection']):
         return True  # The next app can reuse this exact selected runtime archive.
+    if (item.get('archive') and isinstance(item.get('artifact'), dict)
+            and selected and selected.get('generation') == item.get('generation')):
+        return True  # Launcher refresh needs the active generation's release wheel until settled.
     path = Path(item['path'])
     return (Path(current['runtime']).is_relative_to(path)
             or Path(current['bootstrap']).is_relative_to(path)
@@ -424,6 +493,88 @@ def archives(item):
     return [{**item, 'path': str(path), 'archive': sha} for path in paths if path.exists()]
 
 
+def _is_reparse_or_link(path):
+    if path.is_symlink():
+        return True
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return bool(getattr(info, 'st_file_attributes', 0) & 0x400)
+
+
+def _launcher_backup_witnesses(home, refresh):
+    return [[str(home / 'config/services' / name),
+             hashlib.sha256(_read(home / 'config/services' / name)).hexdigest()]
+            for name in (refresh.KEPT, refresh.JOURNAL)
+            if (home / 'config/services' / name).exists()]
+
+
+def _unrecorded_windows_backups(home, store, current, seen, suffix, refresh):
+    """Discover self-verified orphaned `launcher-<version>-<8hex>` backups in `store`.
+
+    Ownership criterion:
+    - Direct child of the verified installation `store` matching
+      `launcher-<semver>-<8hex>(?:-(?:[2-9]|[1-9][0-9]+))?` (never `launcher-not-used*`).
+    - Real non-symlink, non-reparse directory whose resolved path equals its absolute path.
+    - Disjoint from the active bootstrap, running runtime, and active app generation.
+    - Embedded `launcher_facts(prefix)` matches its own folder name `<version>-<digest[:8]>`,
+      and (when packaged) `bundle.json` declares `product == 'amplifier-unified'` matching
+      `facts['version']` and `facts['revision']`.
+
+    Yielding a candidate grants no deletion authority on its own: `reclaim()` still runs
+    full `application-references`, `application-payload` (`validate_bundle` /
+    `inspect_environment`), `application-processes`, admission locks, and retirement
+    verification. Any OSError or verification mismatch on one sibling skips only that
+    sibling so it can never abort cleanup of other valid backups.
+    """
+    try:
+        if not store.is_dir() or _is_reparse_or_link(store):
+            return
+        entries = sorted(store.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return
+    name_re = re.compile(r'launcher-\d+\.\d+\.\d+-[a-f0-9]{8}' + suffix)
+    active_paths = [Path(current['bootstrap']), Path(current['runtime'])]
+    if current.get('active'):
+        active_paths.extend((Path(current['active']['folder']), Path(current['active']['prefix'])))
+    witnesses = _launcher_backup_witnesses(home, refresh)
+    for entry in entries:
+        if os.path.normcase(str(entry)) in seen:
+            continue
+        try:
+            if (not name_re.fullmatch(entry.name) or _is_reparse_or_link(entry)
+                    or not entry.is_dir() or entry.parent != store
+                    or entry.resolve() != entry.absolute()):
+                continue
+            if any(active.is_relative_to(entry) for active in active_paths):
+                continue
+            packaged = (entry / 'bundle.json').is_file()
+            prefix = entry / 'python' if packaged else entry
+            facts = refresh.launcher_facts(prefix)
+            if not facts.get('version') or not facts.get('identity'):
+                continue
+            expected = re.escape('launcher-' + facts['version'] + '-' + facts['identity']['digest'][:8])
+            if not re.fullmatch(expected + suffix, entry.name):
+                continue
+            item = {'kind': 'launcher', 'path': str(entry), 'folder': str(entry),
+                    'generation': hashlib.sha256(str(entry).encode()).hexdigest()[:32],
+                    'installation': facts.get('identity'), 'version': facts['version'],
+                    'revision': facts['revision'], 'witnesses': witnesses}
+            if packaged:
+                manifest = _read(entry / 'bundle.json', 16 * 1024 * 1024)
+                value = json.loads(manifest)
+                if (not isinstance(value, dict) or value.get('product') != 'amplifier-unified'
+                        or value.get('version') != facts['version']
+                        or value.get('source') != facts['revision']
+                        or not isinstance(value.get('target'), str)):
+                    continue
+                item['delivery'] = {'manifestSha256': hashlib.sha256(manifest).hexdigest(), 'target': value['target']}
+            yield item
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            continue
+
+
 def _windows_backups(home, current):
     from . import windows_launcher_refresh as refresh
     service = refresh.TaskService(home)
@@ -442,15 +593,17 @@ def _windows_backups(home, current):
             paths.append(journal['previous'])
     suffix = r'(?:-(?:[2-9]|[1-9][0-9]+))?'
     adopted = (store / 'consumer-adoption.json').is_file() or (home / 'config/consumer-installation.json').is_file()
+    seen = set()
     for raw in dict.fromkeys(paths):
         path = Path(raw)
+        seen.add(os.path.normcase(str(path)))
         proof = kept.get('proofs', {}).get(raw)
         if proof is None and journal and journal.get('previous') == raw:
             proof = journal.get('setupBaseline')
         unused = isinstance(proof, dict) and proof.get('kind') == 'unused-launcher'
         name = r'launcher-not-used' if unused else r'launcher-\d+\.\d+\.\d+-[a-f0-9]{8}'
         if path.parent != store:
-            if (adopted and not unused and not path.is_symlink()
+            if (adopted and not unused and not _is_reparse_or_link(path)
                     and path.resolve() == path.absolute()
                     and re.fullmatch(name + suffix, path.name)):
                 # Pre-adoption backups live outside the packaged store; never delete
@@ -458,7 +611,7 @@ def _windows_backups(home, current):
                 # backups inside `store`.
                 continue
             raise ValueError('The previous launcher does not belong to this installation')
-        if (path.is_symlink()
+        if (_is_reparse_or_link(path)
                 or path.resolve() != path.absolute() or not re.fullmatch(name + suffix, path.name)):
             raise ValueError('The previous launcher does not belong to this installation')
         if not path.exists():
@@ -483,10 +636,7 @@ def _windows_backups(home, current):
             pattern = 'launcher-not-used'
         if not re.fullmatch(pattern + suffix, path.name):
             raise ValueError('The old launcher identity changed')
-        witnesses = [[str(home / 'config/services' / name),
-                      hashlib.sha256(_read(home / 'config/services' / name)).hexdigest()]
-                     for name in (refresh.KEPT, refresh.JOURNAL)
-                     if (home / 'config/services' / name).exists()]
+        witnesses = _launcher_backup_witnesses(home, refresh)
         item = {'kind': 'launcher', 'path': str(path), 'folder': str(path),
                 'generation': hashlib.sha256(str(path).encode()).hexdigest()[:32],
                 'installation': facts.get('identity'), 'version': facts['version'],
@@ -498,6 +648,7 @@ def _windows_backups(home, current):
             if proof:
                 item['repairSnapshot'] = proof['snapshot']
         yield item
+    yield from _unrecorded_windows_backups(home, store, current, seen, suffix, refresh)
 
 
 def _repair_backups(home, current, *, manager=None):
@@ -609,14 +760,22 @@ def _settled_backup(home, item):
     if item['kind'] != 'launcher':
         return
     from . import windows_launcher_refresh as refresh
+    target = os.path.normcase(item['path'])
     kept = refresh.read_json(home, refresh.KEPT)
     if kept:
-        paths = [path for path in kept['paths'] if path != item['path']]
-        proofs = {path: value for path, value in kept.get('proofs', {}).items() if path != item['path']}
-        refresh.write_json(home, refresh.KEPT, {**kept, 'paths': paths, **({'proofs': proofs} if 'proofs' in kept else {})})
+        paths = [path for path in kept['paths'] if os.path.normcase(path) != target]
+        proofs = {path: value for path, value in kept.get('proofs', {}).items() if os.path.normcase(path) != target}
+        if len(paths) != len(kept['paths']) or len(proofs) != len(kept.get('proofs', {})):
+            refresh.write_json(home, refresh.KEPT, {**kept, 'paths': paths, **({'proofs': proofs} if 'proofs' in kept else {})})
     journal = refresh.read_json(home, refresh.JOURNAL)
-    if journal and journal.get('done') is True and journal.get('previous') == item['path']:
+    if journal and journal.get('done') is True and journal.get('previous') and os.path.normcase(journal['previous']) == target:
         refresh._retire(home)
+
+
+def _format_error(exc):
+    if isinstance(exc, retention.ProbeFailure):
+        return f'{exc} ({exc.diagnostic_summary()})'
+    return str(exc)
 
 
 async def reclaim(manager):
@@ -626,6 +785,8 @@ async def reclaim(manager):
     if _blocked(manager):
         return {**result, 'deferred': True}
     current = await _current(manager)
+    ref_timeout = 90 if os.name == 'nt' else 45
+    remove_timeout = 300 if os.name == 'nt' else 120
     retired = Path(manager.directory) / 'retired'
     pending = sorted(retired.iterdir()) if retired.exists() else []
     retired_cursor = getattr(manager, '_application_retired_cursor', '')
@@ -636,8 +797,10 @@ async def reclaim(manager):
             return {**result, 'deferred': True}
         try:
             if json.loads(_read(entry / 'retirement.json')).get('kind') == 'application':
-                await retention.remove_retired(manager, entry, timeout=120)
-        except (OSError, ValueError, KeyError, TypeError, TimeoutError):
+                await retention.remove_retired(manager, entry, timeout=remove_timeout)
+                result['removed'] += 1
+        except (OSError, ValueError, KeyError, TypeError, TimeoutError) as exc:
+            LOG.warning('Application retention deferred retired entry %s: %s', entry.name, _format_error(exc))
             result['retained'] += 1
     rows = candidates(manager, current)
     cursor = getattr(manager, '_application_retention_cursor', '')
@@ -647,7 +810,7 @@ async def reclaim(manager):
     query = {'home': str(manager.home), 'workspaces': workspaces, 'paths': [row['path'] for row in rows]}
     if not rows:
         return result
-    snapshot = await retention._probe('application-references', query, timeout=45)
+    snapshot = await retention._probe('application-references', query, timeout=ref_timeout)
     for item in rows:
         manager._application_retention_cursor = item['path']
         try:
@@ -659,7 +822,7 @@ async def reclaim(manager):
             measured = await retention._probe('application-payload', item, timeout=480)
             entry = None
             for attempt in range(2):
-                processes = await retention._probe('application-processes', {'paths': query['paths']}, timeout=45)
+                processes = await retention._probe('application-processes', {'paths': query['paths']}, timeout=ref_timeout)
                 stale_snapshot = False
                 async with manager.service.runtime_lifecycle(), manager.lock:
                     with ExitStack() as locks:
@@ -683,6 +846,10 @@ async def reclaim(manager):
                             if attempt == 0:
                                 stale_snapshot = True
                             else:
+                                LOG.warning(
+                                    'Application retention retained %s: reference snapshot changed during admission',
+                                    item.get('path'),
+                                )
                                 result['retained'] += 1
                                 break
                         if not stale_snapshot:
@@ -691,15 +858,15 @@ async def reclaim(manager):
                             _settled_backup(manager.home, item)
                             break
                 if stale_snapshot:
-                    snapshot = await retention._probe('application-references', query, timeout=45)
+                    snapshot = await retention._probe('application-references', query, timeout=ref_timeout)
                     if item['path'] in snapshot['protected']:
                         result['retained'] += 1
                         break
             if entry is None:
                 continue
-            await retention.remove_retired(manager, entry, timeout=120)
+            await retention.remove_retired(manager, entry, timeout=remove_timeout)
             result['removed'] += 1
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, TimeoutError) as exc:
-            LOG.warning('Application retention skipped %s: %s', item.get('path'), exc)
+            LOG.warning('Application retention skipped %s: %s', item.get('path'), _format_error(exc))
             result['retained'] += 1
     return result
