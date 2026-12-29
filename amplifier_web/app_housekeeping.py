@@ -630,6 +630,164 @@ def prune_legacy_runtime_content(
     return {'removed': removed, 'reclaimedBytes': reclaimed}
 
 
+_HEX64_JSON = re.compile(r'^[0-9a-f]{64}\.json$')
+_SETTLED_REVISION_PHASES = frozenset({'committed', 'aborted', 'superseded'})
+_HISTORY_REVISION_COMPACT_MIN_BYTES = 2048
+_HISTORY_REVISION_TMP_PREFIX = '.history-rev-'
+
+
+def _is_link_or_reparse(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        isjunction = getattr(os.path, 'isjunction', None)
+        if callable(isjunction) and isjunction(path):
+            return True
+        st = os.lstat(path)
+        reparse_flag = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)
+        if reparse_flag and (getattr(st, 'st_file_attributes', 0) & reparse_flag):
+            return True
+    except OSError:
+        return True
+    return False
+
+
+def compact_settled_history_revisions(
+    home: Path,
+    active_session_ids: set[str] | None,
+    working_edit_sessions: set[str] | None,
+    *,
+    max_age_days: int | None = 7,
+    now: float | None = None,
+    deadline: float | None = None,
+) -> dict[str, int | bool]:
+    """Compact aged (>7d) settled `history-revisions/*.json` files to small no-replay receipts.
+
+    Preserves `<sha256>.json` existence so `history_revision.rewind()` single-admission
+    protection stays intact while reclaiming multi-hundred-MB historical context copies.
+    Never touches active sessions, sessions with an active `historyEdit.phase == 'working'`,
+    sessions with `pending-history-edit.json`, or receipts in `phase == 'prepared'`.
+    """
+    if (active_session_ids is None or working_edit_sessions is None
+            or max_age_days is None or max_age_days < 0):
+        return {'removed': 0, 'reclaimedBytes': 0, 'moreWork': False}
+    sessions_root = Path(home) / 'sessions'
+    if not sessions_root.is_dir() or not _unlinked_ancestors(sessions_root):
+        return {'removed': 0, 'reclaimedBytes': 0, 'moreWork': False}
+
+    import tempfile
+
+    now = time.time() if now is None else now
+    cutoff = now - max_age_days * 86400
+    deadline = (time.monotonic() + 1.5) if deadline is None else deadline
+    protected = active_session_ids | working_edit_sessions
+    compacted, reclaimed, more_work = 0, 0, False
+
+    try:
+        session_dirs = sorted(sessions_root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return {'removed': 0, 'reclaimedBytes': 0, 'moreWork': False}
+
+    for session_dir in session_dirs:
+        if time.monotonic() >= deadline:
+            more_work = True
+            break
+        if _is_link_or_reparse(session_dir) or not session_dir.is_dir():
+            continue
+        if session_dir.name in protected:
+            continue
+        pending_pointer = session_dir / 'pending-history-edit.json'
+        if os.path.lexists(pending_pointer):
+            continue
+        rev_dir = session_dir / 'history-revisions'
+        if not rev_dir.is_dir() or _is_link_or_reparse(rev_dir):
+            continue
+        try:
+            entries = sorted(os.scandir(rev_dir), key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in entries:
+            if time.monotonic() >= deadline:
+                more_work = True
+                break
+            name = entry.name
+            if not _HEX64_JSON.fullmatch(name):
+                continue
+            path = Path(entry.path)
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if (not stat.S_ISREG(st.st_mode)
+                    or st.st_size <= _HISTORY_REVISION_COMPACT_MIN_BYTES
+                    or st.st_mtime > cutoff
+                    or _is_link_or_reparse(path)):
+                continue
+            initial_stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+            tmp_path: Path | None = None
+            try:
+                fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+                with os.fdopen(fd, 'rb') as stream:
+                    opened = os.fstat(stream.fileno())
+                    if (not stat.S_ISREG(opened.st_mode)
+                            or (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns) != initial_stamp):
+                        continue
+                    receipt = json.loads(stream.read())
+                if not isinstance(receipt, dict):
+                    continue
+                phase = receipt.get('phase')
+                if phase not in _SETTLED_REVISION_PHASES or receipt.get('bodyExpired') is True:
+                    continue
+                compact_body = {
+                    'phase': phase,
+                    'operationId': receipt.get('operationId'),
+                    'messageId': receipt.get('messageId'),
+                    'bodyExpired': True,
+                    'expiredAt': int(now),
+                }
+                encoded = json.dumps(compact_body, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+                if len(encoded) >= st.st_size:
+                    continue
+                with tempfile.NamedTemporaryFile(
+                    dir=rev_dir, prefix=_HISTORY_REVISION_TMP_PREFIX, suffix='.tmp', delete=False,
+                ) as tmp_stream:
+                    tmp_path = Path(tmp_stream.name)
+                    tmp_stream.write(encoded)
+                    tmp_stream.flush()
+                    os.fsync(tmp_stream.fileno())
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except OSError:
+                    pass
+                try:
+                    os.utime(tmp_path, ns=(st.st_atime_ns, st.st_mtime_ns))
+                except OSError:
+                    pass
+                if (not _unlinked_ancestors(path)
+                        or os.path.lexists(pending_pointer)):
+                    continue
+                now_st = os.lstat(path)
+                if (not stat.S_ISREG(now_st.st_mode)
+                        or (now_st.st_dev, now_st.st_ino, now_st.st_size, now_st.st_mtime_ns) != initial_stamp):
+                    continue
+                os.replace(tmp_path, path)
+                tmp_path = None
+                compacted += 1
+                reclaimed += max(0, st.st_size - len(encoded))
+            except (OSError, ValueError):
+                continue
+            finally:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        if more_work:
+            break
+
+    return {'removed': compacted, 'reclaimedBytes': reclaimed, 'moreWork': more_work}
+
+
 def run_sync(
     home: Path,
     *,
@@ -639,8 +797,10 @@ def run_sync(
     active_generation: str | None | object = ACTIVE_GENERATION_UNKNOWN,
     known_session_ids: set[str] | None = None,
     active_session_ids: set[str] | None = None,
+    working_edit_sessions: set[str] | None = None,
     process_text: str | None = None,
     provider_payload_keep_hours: int | None = 12,
+    history_revision_keep_days: int | None = 7,
     budget_seconds: float = 4.0,
 ) -> dict[str, object]:
     """Run one bounded, fail-closed housekeeping sweep over app-owned disposable waste."""
@@ -670,6 +830,10 @@ def run_sync(
         'ghostProjects': prune_ghost_qualification_projects(
             home, shared, protected_releases=protected_releases, deadline=deadline
         ),
+        'historyRevisions': compact_settled_history_revisions(
+            home, active_session_ids, working_edit_sessions,
+            max_age_days=history_revision_keep_days, deadline=deadline,
+        ),
     }
     remaining = max(0.25, deadline - time.monotonic())
     results['providerPayloads'] = prune_provider_payloads(
@@ -691,7 +855,13 @@ def run_sync(
     }
 
 
-async def run(app, *, budget_seconds: float = 4.0, provider_payload_keep_hours: int | None = 12) -> dict[str, object]:
+async def run(
+    app,
+    *,
+    budget_seconds: float = 4.0,
+    provider_payload_keep_hours: int | None = 12,
+    history_revision_keep_days: int | None = 7,
+) -> dict[str, object]:
     """Async off-loop entry point invoked under storage_cleanup.lock(app)."""
     import asyncio
     from . import application_generations as generations
@@ -725,17 +895,23 @@ async def run(app, *, budget_seconds: float = 4.0, provider_payload_keep_hours: 
 
     resident_ids: set[str] = set()
     active_session_ids: set[str] = set()
+    working_edit_sessions: set[str] = set()
     for row in list(app.state.get('sessions', [])):
         if isinstance(row, dict):
             row_active = row.get('status') in {'starting', 'working', 'paused'}
+            edit_working = isinstance(row.get('historyEdit'), dict) and row['historyEdit'].get('phase') == 'working'
             if row.get('id'):
                 resident_ids.add(row['id'])
                 if row_active:
                     active_session_ids.add(row['id'])
+                if edit_working:
+                    working_edit_sessions.add(row['id'])
             if row.get('runtimeSessionId'):
                 resident_ids.add(row['runtimeSessionId'])
                 if row_active:
                     active_session_ids.add(row['runtimeSessionId'])
+                if edit_working:
+                    working_edit_sessions.add(row['runtimeSessionId'])
             for worker in row.get('workers', ()):
                 if isinstance(worker, dict) and worker.get('id'):
                     resident_ids.add(worker['id'])
@@ -764,7 +940,9 @@ async def run(app, *, budget_seconds: float = 4.0, provider_payload_keep_hours: 
         active_generation=active_gen,
         known_session_ids=known_session_ids,
         active_session_ids=active_session_ids,
+        working_edit_sessions=working_edit_sessions,
         process_text=procs,
         provider_payload_keep_hours=provider_payload_keep_hours,
+        history_revision_keep_days=history_revision_keep_days,
         budget_seconds=budget_seconds,
     )

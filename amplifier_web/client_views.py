@@ -9,11 +9,17 @@ import copy
 from collections.abc import MutableMapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+import hashlib
 import ipaddress
 import json
+import math
 import re
 import time
 import uuid
+
+
+def _json_digest(encoded: str) -> bytes:
+    return hashlib.sha256(encoded.encode('utf-8')).digest()
 
 
 LOCAL_KEYS = frozenset({"view", "selectedSessionId", "selectedWorkspaceId", "canvas", "canvasTabs", "deviceCommands"})
@@ -83,8 +89,8 @@ class ClientViews:
         self.records = {}
         self.saved = {}
         self.dirty = set()
-        self.saved_raw = {}
-        self._pending_raw = {}
+        self.saved_raw_digest = {}
+        self._pending_raw_digest = {}
         self.startup_selections = {}
         self.transport_meta = {}
         service.db.execute("CREATE TABLE IF NOT EXISTS client_views (id TEXT PRIMARY KEY, value TEXT NOT NULL)")
@@ -93,7 +99,7 @@ class ClientViews:
             self.records[identity]["canvasTabs"] = self.records[identity].get("canvasTabs") or {}
             _sanitize_nav_status_collapsed(self.records[identity].get("view"))
             self.saved[identity] = value
-            self.saved_raw[identity] = json.dumps(self.records[identity])
+            self.saved_raw_digest[identity] = _json_digest(json.dumps(self.records[identity]))
             self.startup_selections[identity] = (
                 self.records[identity].get('selectedSessionId'),
                 self.records[identity].get('selectedWorkspaceId'))
@@ -697,7 +703,7 @@ class ClientViews:
         for identity in pending:
             self.remember_canvas(self.records[identity])
             self.selection_revision(identity)
-            self._pending_raw[identity] = json.dumps(self.records[identity])
+            self._pending_raw_digest[identity] = _json_digest(json.dumps(self.records[identity]))
             value = copy.deepcopy(self.records[identity])
             # The artifact store already owns large bodies. A presentation
             # record keeps only the currently selected artifact and controls.
@@ -723,7 +729,7 @@ class ClientViews:
     def has_unsaved_changes(self):
         """True only if any dirty client record actually differs from its last acknowledged save.
 
-        Compares raw record JSON against saved_raw (so clients with Canvas
+        Compares raw record JSON digest against saved_raw_digest (so clients with Canvas
         documents whose bodies are externalized to contentResource in saved[]
         still match like-for-like) and prunes false-dirty read entries.
         """
@@ -734,10 +740,11 @@ class ClientViews:
             if record is None:
                 self.dirty.discard(identity)
                 continue
-            baseline = self.saved_raw.get(identity)
-            if baseline is None:
-                baseline = self.saved.get(identity)
-            if baseline is not None and json.dumps(record) == baseline:
+            baseline_digest = self.saved_raw_digest.get(identity)
+            if baseline_digest is None:
+                saved = self.saved.get(identity)
+                baseline_digest = _json_digest(saved) if saved is not None else None
+            if baseline_digest is not None and _json_digest(json.dumps(record)) == baseline_digest:
                 self.dirty.discard(identity)
                 continue
             return True
@@ -746,9 +753,94 @@ class ClientViews:
     def acknowledge(self, written):
         self.saved.update(written)
         for identity in written:
-            raw = self._pending_raw.pop(identity, None)
-            if raw is not None:
-                self.saved_raw[identity] = raw
+            digest = self._pending_raw_digest.pop(identity, None)
+            if digest is not None:
+                self.saved_raw_digest[identity] = digest
             elif identity in self.records:
-                self.saved_raw[identity] = json.dumps(self.records[identity])
+                self.saved_raw_digest[identity] = _json_digest(json.dumps(self.records[identity]))
         self.dirty.difference_update(written)
+
+    def prune_stale(self, *, max_age_days=30, now=None):
+        """Prune disconnected client_views untouched for more than `max_age_days`.
+
+        Caller must hold `service.lock`. Never prunes connected clients, the currently
+        bound task client, dirty clients, clients with pending question attachments,
+        clients missing a valid numeric timestamp, or any client referenced as a
+        `questionAttachmentClientId` custodian by a retained client.
+        """
+        if max_age_days is None or max_age_days < 0:
+            return {'removed': 0, 'reclaimedBytes': 0}
+        db = getattr(self.service, 'db', None)
+        if db is None or db.in_transaction:
+            return {'removed': 0, 'reclaimedBytes': 0}
+        now = time.time() if now is None else now
+        cutoff = now - max_age_days * 86400
+
+        connected = set(getattr(self.service, 'queue_clients', {}).values())
+        current = self.current.get()
+        if current is not None:
+            connected.add(current)
+
+        retained = set()
+        candidates = []
+        for identity, record in list(self.records.items()):
+            if identity in connected or identity in self.dirty:
+                retained.add(identity)
+                continue
+            if not isinstance(record, dict) or record.get('questionAttachments'):
+                retained.add(identity)
+                continue
+            ts = record.get('updatedAt')
+            if ts is None:
+                ts = record.get('lastSeen')
+            if ts is None:
+                ts = record.get('createdAt')
+            if (isinstance(ts, bool) or not isinstance(ts, (int, float))
+                    or not math.isfinite(ts) or ts > cutoff):
+                retained.add(identity)
+                continue
+            candidates.append(identity)
+
+        if not candidates:
+            return {'removed': 0, 'reclaimedBytes': 0}
+
+        # Protect transitive questionAttachmentClientId custodians referenced by any retained client.
+        queue = list(retained)
+        while queue:
+            cid = queue.pop()
+            rec = self.records.get(cid)
+            custodian = rec.get('questionAttachmentClientId') if isinstance(rec, dict) else None
+            if isinstance(custodian, str) and custodian in self.records and custodian not in retained:
+                retained.add(custodian)
+                queue.append(custodian)
+
+        expired = [cid for cid in candidates if cid not in retained]
+        if not expired:
+            return {'removed': 0, 'reclaimedBytes': 0}
+
+        reclaimed = 0
+        try:
+            for cid in expired:
+                saved = self.saved.get(cid)
+                reclaimed += len(saved.encode('utf-8')) if isinstance(saved, str) else 0
+                db.execute("DELETE FROM client_views WHERE id = ?", (cid,))
+            db.commit()
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            return {'removed': 0, 'reclaimedBytes': 0}
+
+        snapshots = getattr(self.service, '_client_snapshots', None)
+        for cid in expired:
+            self.records.pop(cid, None)
+            self.saved.pop(cid, None)
+            self.saved_raw_digest.pop(cid, None)
+            self._pending_raw_digest.pop(cid, None)
+            self.startup_selections.pop(cid, None)
+            self.transport_meta.pop(cid, None)
+            if isinstance(snapshots, dict):
+                for key in [k for k in snapshots if k[0] == cid]:
+                    snapshots.pop(key, None)
+        return {'removed': len(expired), 'reclaimedBytes': reclaimed}
