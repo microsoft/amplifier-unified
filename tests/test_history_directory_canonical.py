@@ -181,20 +181,25 @@ async def test_external_agent_rename_is_not_masked_by_colliding_native_metadata(
     assert not restarted.runtime.started and not restarted.runtime.sent
 
 
-@pytest.mark.parametrize('native_meta,expected', [
-    ({'name': 'Generated Native Name', 'name_source': 'generated', 'name_revision': 1}, 'Local Manual Name'),
-    ({'name': 'CLI Manual Name', 'name_source': 'manual', 'name_revision': 1}, 'CLI Manual Name'),
-    ({'name': 'Legacy Unclassified Name', 'name_revision': 1}, 'Legacy Unclassified Name'),
-    ({'name': 'Policy Pinned Generated', 'name_source': 'generated', 'name_revision': 1, 'name_policy_revision': 1}, 'Policy Pinned Generated'),
+@pytest.mark.parametrize('auto_name,native_meta,expected', [
+    (False, {'name': 'Generated Native Name', 'name_source': 'generated', 'name_revision': 1}, 'Local Manual Name'),
+    (None, {'name': 'Generated Native Name', 'name_source': 'generated', 'name_revision': 1}, 'Generated Native Name'),
+    (False, {'name': 'CLI Manual Name', 'name_source': 'manual', 'name_revision': 1}, 'CLI Manual Name'),
+    (False, {'name': 'Legacy Unclassified Name', 'name_revision': 1}, 'Legacy Unclassified Name'),
+    (False, {'name': 'Policy Pinned Generated', 'name_source': 'generated', 'name_revision': 1, 'name_policy_revision': 1}, 'Policy Pinned Generated'),
 ])
-async def test_sql_directory_and_effective_index_honor_local_manual_optout(app_factory, tmp_path, native_meta, expected):
+async def test_sql_directory_and_effective_index_honor_local_manual_optout(app_factory, tmp_path, auto_name, native_meta, expected):
     from pathlib import Path
     app = app_factory()
     workspace = Path(app.default_workspace)
-    # Create a non-history-managed local session with an explicit manual opt-out.
+    # Create a non-history-managed local session with a manual title and optional autoName opt-out.
     local = app._new_session({'title': 'Local Manual Name', 'workspace': str(workspace)})
     sid = local['id']
-    local.update(title='Local Manual Name', titleSource='manual', autoName=False, historyManaged=False, nativeNameRevision=1)
+    local.update(title='Local Manual Name', titleSource='manual', historyManaged=False, nativeNameRevision=1)
+    if auto_name is None:
+        local.pop('autoName', None)
+    else:
+        local['autoName'] = auto_name
     other = app._new_session({'title': 'Selected other', 'workspace': str(workspace)})
     app._state['sessions'].extend([local, other])
     app._state['selectedSessionId'] = other['id']
@@ -223,41 +228,56 @@ async def test_sql_directory_and_effective_index_honor_local_manual_optout(app_f
     await restarted.close()
 
 
-def test_history_local_rows_migration_adds_and_backfills_external_agent(tmp_path):
+def test_history_local_external_side_table_migration_and_rollback_compatibility(tmp_path):
     import sqlite3
     from amplifier_web import history_directory
     db = sqlite3.connect(tmp_path / 'legacy.sqlite3')
-    old_columns = [name for name in history_directory.COLUMNS if name != 'external_agent']
     col_defs = ','.join(f'{name} ' + ('REAL' if name in {'created', 'recent'} else
         'INTEGER' if name in {'managed', 'available', 'agent_created', 'unread',
                               'execution', 'preparing', 'loading', 'notice_count', 'history_managed',
                               'auto_name', 'name_revision', 'name_policy_revision'} else 'TEXT')
-        for name in old_columns)
+        for name in history_directory.COLUMNS)
     db.execute(f'CREATE TABLE history_local_rows ({col_defs}, startup INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(id))')
-    marks = ','.join('?' for _ in range(len(old_columns) + 1))
+    marks = ','.join('?' for _ in range(len(history_directory.COLUMNS) + 1))
     ext_summary = json.dumps({'id': 'ext-1', 'title': 'External', 'externalAgent': {'id': 'soren', 'label': 'Soren'}})
     nat_summary = json.dumps({'id': 'nat-1', 'title': 'Native'})
     def row(sid, summary, startup):
-        vals = {c: 0 for c in old_columns}
+        vals = {c: 0 for c in history_directory.COLUMNS}
         vals.update(id=sid, title=sid, summary=summary, source='local', session_kind='root', ordinal=sid)
-        return tuple(vals[c] for c in old_columns) + (startup,)
+        return tuple(vals[c] for c in history_directory.COLUMNS) + (startup,)
     db.execute(f'INSERT INTO history_local_rows VALUES({marks})', row('ext-1', ext_summary, 1))
     db.execute(f'INSERT INTO history_local_rows VALUES({marks})', row('nat-1', nat_summary, 0))
+    db.execute(f'INSERT INTO history_local_rows VALUES({marks})', row('bad-json', '{not json', 0))
     db.commit()
 
-    history_directory.initialize(db)
-    rows = {sid: (ext, startup) for sid, ext, startup in db.execute(
-        'SELECT id, external_agent, startup FROM history_local_rows'
-    ).fetchall()}
-    assert rows == {'ext-1': (1, 1), 'nat-1': (0, 0)}
-
-    # Explicit-column sync after ALTER TABLE must not swap external_agent and startup.
+    # Pre-migration sync (e.g. stopped-host pause repair) must not fail when side table is absent.
+    db.execute('CREATE TABLE history_directory_notices(owner TEXT, slot INTEGER, key TEXT, fingerprint TEXT, is_error INTEGER, value TEXT, PRIMARY KEY(owner,slot))')
+    db.execute('CREATE TABLE history_directory_layout(version INTEGER NOT NULL, revision INTEGER NOT NULL, membership_revision INTEGER NOT NULL DEFAULT 0)')
+    db.execute('INSERT INTO history_directory_layout VALUES(1, 1, 0)')
+    db.execute('CREATE TABLE history_directory_order(id INTEGER PRIMARY KEY CHECK(id=1), next INTEGER NOT NULL)')
+    db.execute('INSERT INTO history_directory_order VALUES(1, 0)')
+    db.execute('CREATE TABLE history_navigation_tasks(id TEXT PRIMARY KEY, value TEXT NOT NULL)')
+    db.execute('CREATE TABLE navigation_fact_versions(version INTEGER PRIMARY KEY)')
+    db.execute('INSERT INTO navigation_fact_versions VALUES(3)')
+    from amplifier_web.history_directory_observations import initialize as obs_init
+    obs_init(db)
     service = type('S', (), {'db': db, '_state': {'sessions': [], 'attentionRead': {}, 'runtimeControl': {}}})()
+    pre_dir = history_directory.HistoryDirectory(service, db=db, snapshot=True)
+    pre_dir.sync([{'id': 'nat-1', 'title': 'Repaired Native', 'workspace': str(tmp_path), 'status': 'idle', 'sessionKind': 'root'}], service._state)
+
+    # Normal initialization creates and atomically backfills history_local_external without altering history_local_rows.
+    history_directory.initialize(db)
+    assert [r[0] for r in db.execute('SELECT id FROM history_local_external ORDER BY id').fetchall()] == ['ext-1']
+    assert len(db.execute('PRAGMA table_info(history_local_rows)').fetchall()) == len(history_directory.COLUMNS) + 1
+
+    # Rollback safety: an older build's positional 38-value insert into history_local_rows still succeeds.
+    db.execute(f'INSERT OR REPLACE INTO history_local_rows VALUES({marks})', row('nat-old-host', nat_summary, 0))
+
+    # Sync adds new external chats and cleans up deleted ones.
     directory = history_directory.HistoryDirectory(service)
     directory.sync([
         {'id': 'ext-2', 'title': 'External 2', 'workspace': str(tmp_path), 'status': 'idle',
          'sessionKind': 'root', 'externalAgent': {'id': 'soren', 'label': 'Soren'}},
-    ], service._state)
-    ext2 = db.execute('SELECT external_agent, startup FROM history_local_rows WHERE id=?', ('ext-2',)).fetchone()
-    assert ext2 == (1, 0)
+    ], service._state, deleted=('ext-1',))
+    assert [r[0] for r in db.execute('SELECT id FROM history_local_external ORDER BY id').fetchall()] == ['ext-2']
     db.close()

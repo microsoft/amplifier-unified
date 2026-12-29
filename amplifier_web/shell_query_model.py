@@ -132,6 +132,7 @@ class ShellQueryModel:
                     if self._keep_connection:
                         self._directory = directory
                 directory._live_values = inputs['live']
+                directory._live_external = frozenset(inputs.get('liveExternal', ()))
                 directory._live_notices = inputs['notices']
                 directory._frozen_state = state
                 operation, args = inputs['operation'], inputs['args']
