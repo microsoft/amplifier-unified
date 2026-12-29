@@ -387,6 +387,91 @@ def test_capture_sources_protects_assets_referenced_by_bundle_behavior_profile_a
         assert not (root_dir / rel).exists(), f"Unreferenced non-runtime file should have been pruned: {rel}"
 
 
+def test_capture_sources_protects_assets_in_single_and_multiline_yaml_flow_collections(tmp_path):
+    """Single-line and multiline YAML flow sequences/mappings protect referenced assets from pruning."""
+    source, selection, uri, wheel, bindings = source_input(tmp_path)
+
+    (source / "bundle.md").write_text(
+        "---\n"
+        "bundle: {\n"
+        "  name: packaged-example,\n"
+        "  version: 1.0.0,\n"
+        "}\n"
+        "includes: [\n"
+        "  {\n"
+        "    bundle: evals/flow-behavior.yaml, # inline comment with ] and } ignored\n"
+        "  },\n"
+        "]\n"
+        "context:\n"
+        "  include: [\n"
+        "    evals/context/rubric.md, # comment with ] must not close flow early\n"
+        '    "evals/context/quoted.md",\n'
+        "  ]\n"
+        "---\n"
+        "Included context.\n"
+    )
+
+    files = {
+        # Single-line flow sequence in a live behavior:
+        "behaviors/single-line-flow.yaml": (
+            "bundle:\n"
+            "  name: single-line-flow\n"
+            "context:\n"
+            "  include: [evals/context/single_line.md]\n"
+        ),
+        # Multiline flow sequence starting on the next line + block-sequence flow mapping with #subdirectory:
+        "evals/flow-behavior.yaml": (
+            "bundle:\n"
+            "  name: flow-behavior\n"
+            "agents:\n"
+            "  include:\n"
+            "    [\n"
+            "      evals/agents/flow-grader.md,\n"
+            "    ]\n"
+            "tools:\n"
+            "  - {\n"
+            "      module: custom-flow-mod,\n"
+            "      source: git+https://github.com/example/packaged-example@main#subdirectory=evals/custom-flow-mod,\n"
+            "    }\n"
+            "  - module: tool-skills\n"
+            "    config:\n"
+            "      skills: [\n"
+            '        "@packaged-example:evals/skills/flow-skill/SKILL.md",\n'
+            "        # comment line with ] and \" must be ignored\n"
+            "      ]\n"
+        ),
+        # Referenced assets (MUST all be preserved):
+        "evals/context/rubric.md": "# Multiline flow rubric\n",
+        "evals/context/quoted.md": "# Multiline quoted flow context\n",
+        "evals/context/single_line.md": "# Single-line flow context\n",
+        "evals/agents/flow-grader.md": "# Flow grader agent\n",
+        "evals/custom-flow-mod/__init__.py": "FLOW = True\n",
+        "evals/skills/flow-skill/SKILL.md": "# Flow skill\n",
+        # Unreferenced non-runtime file (MUST still be pruned):
+        "evals/harness/unreferenced.py": "# unreferenced eval harness\n",
+    }
+    revision = _commit_files(source, files)
+    _update_selection_revision(selection, uri, bindings, revision)
+
+    payload = tmp_path / "payload"
+    source_builder.capture_sources(selection, payload, {"packaged-example": wheel}, bindings)
+    sources_doc = json.loads((payload / "runtime/sources.json").read_text())
+    root_dir = payload / sources_doc["sources"][0]["root"]
+
+    for rel in (
+        "evals/flow-behavior.yaml",
+        "evals/context/rubric.md",
+        "evals/context/quoted.md",
+        "evals/context/single_line.md",
+        "evals/agents/flow-grader.md",
+        "evals/custom-flow-mod/__init__.py",
+        "evals/skills/flow-skill/SKILL.md",
+    ):
+        assert (root_dir / rel).is_file(), f"Flow-referenced runtime asset was pruned: {rel}"
+
+    assert not (root_dir / "evals/harness/unreferenced.py").exists()
+
+
 def test_capture_sources_fails_loudly_if_protected_referenced_asset_exceeds_budget(tmp_path):
     """A referenced asset inside evals/ is protected, so if it blows MAX_PATH the build fails loudly."""
     source, selection, uri, wheel, bindings = source_input(tmp_path)

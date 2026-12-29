@@ -338,6 +338,38 @@ def _extract_yaml_value(
     refs.append(scalar)
 
 
+def _consume_flow_line(
+    line: str,
+    *,
+    depth: int,
+    in_single: bool,
+    in_double: bool,
+) -> tuple[str, int, bool, bool]:
+    """Strip inline YAML comments outside quotes and update flow bracket depth."""
+    escaped = False
+    end = len(line)
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if in_double and ch == "\\":
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif not in_single and not in_double:
+            if ch == "#" and (idx == 0 or line[idx - 1].isspace()):
+                end = idx
+                break
+            if ch in "[{":
+                depth += 1
+            elif ch in "]}":
+                depth = max(0, depth - 1)
+    return line[:end].strip(), depth, in_single, in_double
+
+
 def _scan_yaml_manifest(text: str) -> tuple[set[str], str | None, list[str]]:
     """Pure-stdlib YAML scanner extracting bundle namespaces and candidate asset references."""
     bundle_names: set[str] = set()
@@ -345,8 +377,61 @@ def _scan_yaml_manifest(text: str) -> tuple[set[str], str | None, list[str]]:
     refs: list[str] = []
     key_stack: list[tuple[int, str]] = []
     block_indent: int | None = None
+    flow_parts: list[str] = []
+    flow_depth = 0
+    flow_in_single = False
+    flow_in_double = False
+    flow_key = ""
+    flow_parent_key = ""
+
+    def _handle_value(value: str, *, key: str, parent_key: str) -> None:
+        nonlocal flow_parts, flow_depth, flow_in_single, flow_in_double, flow_key, flow_parent_key
+        if value.startswith(("[", "{")):
+            part, depth, in_single, in_double = _consume_flow_line(
+                value, depth=0, in_single=False, in_double=False
+            )
+            if depth > 0:
+                flow_parts = [part] if part else []
+                flow_depth = depth
+                flow_in_single = in_single
+                flow_in_double = in_double
+                flow_key = key
+                flow_parent_key = parent_key
+                return
+            value = part
+        _extract_yaml_value(
+            value,
+            key=key,
+            parent_key=parent_key,
+            bundle_names=bundle_names,
+            namespace_roots=namespace_roots,
+            refs=refs,
+        )
 
     for raw_line in text.splitlines():
+        if flow_depth > 0:
+            part, flow_depth, flow_in_single, flow_in_double = _consume_flow_line(
+                raw_line,
+                depth=flow_depth,
+                in_single=flow_in_single,
+                in_double=flow_in_double,
+            )
+            if part:
+                flow_parts.append(part)
+            if flow_depth == 0:
+                _extract_yaml_value(
+                    " ".join(flow_parts),
+                    key=flow_key,
+                    parent_key=flow_parent_key,
+                    bundle_names=bundle_names,
+                    namespace_roots=namespace_roots,
+                    refs=refs,
+                )
+                flow_parts = []
+                flow_key = ""
+                flow_parent_key = ""
+            continue
+
         if block_indent is not None:
             if not raw_line.strip():
                 continue
@@ -380,23 +465,27 @@ def _scan_yaml_manifest(text: str) -> tuple[set[str], str | None, list[str]]:
                 if item_val and _BLOCK_SCALAR_RE.match(item_val):
                     block_indent = item_indent
                 elif item_val:
-                    _extract_yaml_value(
+                    _handle_value(
                         item_val,
                         key=item_key,
                         parent_key=parent_key,
-                        bundle_names=bundle_names,
-                        namespace_roots=namespace_roots,
-                        refs=refs,
                     )
             else:
-                _extract_yaml_value(
+                _handle_value(
                     item,
                     key=parent_key,
                     parent_key=key_stack[-2][1] if len(key_stack) >= 2 else "",
-                    bundle_names=bundle_names,
-                    namespace_roots=namespace_roots,
-                    refs=refs,
                 )
+            continue
+
+        if stripped.startswith(("[", "{")):
+            while key_stack and key_stack[-1][0] > indent:
+                key_stack.pop()
+            _handle_value(
+                stripped,
+                key=key_stack[-1][1] if key_stack else "",
+                parent_key=key_stack[-2][1] if len(key_stack) >= 2 else "",
+            )
             continue
 
         while key_stack and key_stack[-1][0] >= indent:
@@ -414,13 +503,10 @@ def _scan_yaml_manifest(text: str) -> tuple[set[str], str | None, list[str]]:
         if _BLOCK_SCALAR_RE.match(val):
             block_indent = indent
             continue
-        _extract_yaml_value(
+        _handle_value(
             val,
             key=key,
             parent_key=parent_key,
-            bundle_names=bundle_names,
-            namespace_roots=namespace_roots,
-            refs=refs,
         )
 
     return bundle_names, (namespace_roots[0] if namespace_roots else None), refs
