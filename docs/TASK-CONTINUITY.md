@@ -208,8 +208,15 @@ for the current canonical prefix. It requires an idle owner and a stable host
 command identity. Optional `targetBytes` chooses a tentative batch size, not a
 token allowance. An `armed` receipt means only that the intent was saved: it
 does not run a model, submit input, resume a task, or settle an unknown effect.
+A request is refused when it arrives during active work; it is not queued.
 `context.recovery.status` reports the retained intent outcome without returning
-private native windows.
+private native windows. The top-level action, and a `runtime.control` status call
+from an agent or any other non-person origin, are passive: they read only an
+existing ready worker or the saved record (`workerActive: false`). Only a
+person's (`ui` or `user`) `runtime.control` status call applies pending
+configuration and prepares a cold or stale chat's runtime, so the shipped
+"Continue preparing this chat" panel can receive its `allowanceOffer`. That read
+runs no model and submits no input.
 
 The next independently authorized ordinary request supplies the loop's real
 request builder, selected provider, tools and overlays. Before compaction, the

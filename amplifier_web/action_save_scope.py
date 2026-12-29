@@ -74,7 +74,8 @@ def scope(service, action, args, *, previous_session=None):
         return set(), COMMON | {'diagnostics'}
     if action.startswith(('bundle.', 'bundles.', 'configuration.', 'runtime.',
                           'permissions.', 'history.', 'maintenance.', 'notifications.',
-                          'providers.', 'routing.', 'modules.', 'sources.', 'locations.')):
+                          'providers.', 'routing.', 'modules.', 'sources.', 'locations.',
+                          'context.recovery.')):
         # This dispatch branch only queues work. The management controller owns
         # the later result and publishes its declared owners separately.
         return set(), set(COMMON)

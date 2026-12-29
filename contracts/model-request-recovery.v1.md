@@ -332,7 +332,17 @@ progress survives; unknown paid calls never automatically replay.
 After every base reservation is confirmed as native compaction and its native
 checkpoint is saved, an exhausted model transition can offer one additional
 allowance for that exact transition.
-The existing `context.recovery.status` control returns `allowanceOffer` with an
+The `context.recovery.status` action (every origin) and a `runtime.control`
+`context.recovery.status` call from any origin other than a person (`ui` or
+`user`) are passive reads. They never prepare, start, retire or replace a
+runtime. Without a current ready worker they return the saved record with
+`workerActive: false` and no offer.
+A person's `runtime.control` `context.recovery.status` call is different. It
+applies pending configuration and prepares the chat's runtime when necessary, so
+a cold or stale paused chat can still show "Continue preparing this chat". It
+runs no model and submits no input.
+That `runtime.control` read and a passive read of a ready worker return
+`allowanceOffer` with an
 opaque `offerId`, `expectedInterruptionRevision` and `maxAdditionalCalls` (32).
 A fresh ordinary human `conversation.send` can include the original `sessionId`,
 that Stop revision and `recoveryAllowance: {offerId, additionalCalls}`. The amount

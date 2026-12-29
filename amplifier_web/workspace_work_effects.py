@@ -43,7 +43,7 @@ SAFE_ACTIONS = frozenset({
     'coordination.awareness', 'coordination.intent.read', 'coordination.diagnostics',
     'coordination.reply', 'coordination.cancel', 'coordination.unsubscribe', 'coordination.acknowledge', 'coordination.wait',
     'task.get', 'task.history', 'task.detail', 'task.receipt',
-    'context.maintenance.status',
+    'context.maintenance.status', 'context.recovery.status',
     'operations.list', 'operations.read', 'operations.wait',
     'workspace.tests.read', 'workspace.tests.result', 'workspace.tests.cancel',
     'workspace.environments.read', 'workspace.environments.reconcile',
@@ -84,11 +84,13 @@ def recovery_read(tool_name, tool_input):
     if operation in {'get_state', 'list_actions', 'history', 'context.read'}:
         return True
     arguments = tool_input.get('args')
+    # These are agent tool calls, so context.recovery.status is passive here. The
+    # person-initiated runtime.control read that prepares a chat never passes.
     if (operation == 'dispatch' and isinstance(arguments, dict)
             and arguments.get('action') == 'runtime.control'):
         values = arguments.get('args')
         return isinstance(values, dict) and values.get('operation') in {
-            'task.get', 'task.history', 'task.detail', 'task.receipt'}
+            'task.get', 'task.history', 'task.detail', 'task.receipt', 'context.recovery.status'}
     return operation == 'dispatch' and isinstance(arguments, dict) and arguments.get('action') in SAFE_ACTIONS
 
 

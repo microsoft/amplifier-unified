@@ -33,6 +33,50 @@ def current_terminal_failure(session):
         and failure['recordedAt'] >= terminal['at'])
 
 
+_CONTEXT_BUDGET_CATEGORIES = {'context_compaction', 'context_limit'}
+# Allowlist: only failures that explicit idle-boundary recovery can address.
+# Unknown, missing, "report first" and "do not re-arm" codes advertise nothing.
+_RECOVERABLE_CONTEXT_CODES = {
+    'context_compaction': frozenset({'native_input_oversized', 'native_checkpoint_invalid', 'context_limit'}),
+    'context_limit': frozenset({None, 'context_limit'}),
+}
+
+
+def context_recovery_metadata(category, *, code=None, session_id=None, idle=None):
+    """Structured contextual recovery hint for compaction and context-budget failures.
+
+    Points callers and agents to the discoverable idle-boundary context recovery
+    actions without claiming recovery is automatic or active during a turn.
+    ``idle`` is an observation of saved state; request admission is authoritative.
+    """
+    if code not in _RECOVERABLE_CONTEXT_CODES.get(category, ()):
+        return None
+    metadata = {
+        'requestAction': 'context.recovery.request',
+        'statusAction': 'context.recovery.status',
+        'runtimeControlOperations': ['context.recovery.request', 'context.recovery.status'],
+        'boundary': 'idle_only',
+        'preservesOriginalHistory': True,
+        'replaysWork': False,
+    }
+    if isinstance(code, str) and code:
+        metadata['failureCode'] = code
+    if isinstance(session_id, str) and session_id:
+        metadata['sessionId'] = session_id
+    if isinstance(idle, bool):
+        metadata['idle'] = idle
+    return metadata
+
+
+def refresh_context_recovery(failure):
+    """Derive the hint again from the final category and code; drop a stale one."""
+    result = {key: value for key, value in failure.items() if key != 'contextRecovery'}
+    recovery = context_recovery_metadata(result.get('category'), code=result.get('code'))
+    if recovery:
+        result['contextRecovery'] = recovery
+    return result
+
+
 def generation_failure(event):
     """Project loop-live's bounded failure vocabulary, never arbitrary messages."""
     category = event.get('error_category')
@@ -61,7 +105,10 @@ def generation_failure(event):
     kind = kind if isinstance(kind, str) and re.fullmatch(r'[A-Za-z][A-Za-z0-9_.]{0,99}', kind) else 'Error'
     code = event.get('error_code')
     from .context_failures import context_code, CONTEXT_FAILURE_MESSAGES, UNKNOWN_CONTEXT_MESSAGE
-    code = context_code(code)
+    supplied, code = code, context_code(code)
+    if category == 'context_limit' and supplied is not None and code is None:
+        # A supplied but unreadable code is not the same as no code.
+        code = 'unrecognized_code'
     if category == 'context_compaction':
         stage = 'context_preparation'
         summary, guidance = CONTEXT_FAILURE_MESSAGES.get(code, UNKNOWN_CONTEXT_MESSAGE)
@@ -133,8 +180,11 @@ def generation_failure(event):
         guidance = 'Original history and the saved checkpoint are preserved. ' + reasons.get(reason, 'The counting failure needs investigation.')
         if count['retryable']:
             guidance += ' Wait briefly, then send a new message in this chat to try again. The earlier message will not be automatically resent.'
-    return {**({'code': code} if category == 'context_compaction' and code else {}),
+    recovery = context_recovery_metadata(category, code=code)
+    # Keep the code on the failure so later refreshes apply the same allowlist.
+    return {**({'code': code} if category in _CONTEXT_BUDGET_CATEGORIES and code else {}),
             **({'countFailure': count} if category == 'context_measurement' else {}),
+            **({'contextRecovery': recovery} if recovery else {}),
             'category': category, 'errorType': kind, 'stage': stage,
             'summary': summary, 'guidance': guidance, 'effects': 'not_rolled_back',
             'replayed': False, 'retryable': count.get('retryable', False) if category == 'context_measurement' else event.get('retryable') is True}
@@ -260,7 +310,9 @@ def failure_details(error, error_type=None):
         classified = _classify_failure_invalid_request(error, kind, field, require_evidence=True)
         if classified is not None:
             return _invalid_request_details(classified, error_type=kind)
-    return {'category': category, 'errorType': kind, 'summary': summary, 'guidance': guidance, 'replayed': False}
+    recovery = context_recovery_metadata(category)
+    return {**({'contextRecovery': recovery} if recovery else {}),
+            'category': category, 'errorType': kind, 'summary': summary, 'guidance': guidance, 'replayed': False}
 
 
 def startup_failure_details(event):
@@ -522,8 +574,8 @@ def terminal_exception_failure(session, value):
             'guidance': causes.get(refusal.get('cause'), reasons[refusal['reason']]) +
                 ' This request was not sent. Earlier work is preserved; inspect the saved details before continuing.',
             'retryable': False}
-    return {**existing, **detail, 'exceptionChain': capture['exceptionChain'],
-            **({'secondaryFailure': capture['secondaryFailure']} if 'secondaryFailure' in capture else {})}
+    return refresh_context_recovery({**existing, **detail, 'exceptionChain': capture['exceptionChain'],
+            **({'secondaryFailure': capture['secondaryFailure']} if 'secondaryFailure' in capture else {})})
 
 
 def request_call_failure(session, inputs, generation=None, error_type=None):
@@ -808,15 +860,49 @@ def inspect_session(home, session):
                     'source': 'saved_provider_event', 'evidenceRecordedAt': candidate['recordedAt']}
                 report['failure'].setdefault('recordedAt', candidate['recordedAt'])
     report['canRecover'] = session.get('status') not in {'starting', 'working', 'running', 'stopping'} and not session.get('configurationBusy') and not any(worker.get('status') in {'queued', 'starting', 'running', 'working', 'stopping'} for worker in session.get('workers', []))
+    for key in ('failure', 'reportedFailure'):
+        if isinstance(report.get(key), dict):
+            report[key] = refresh_context_recovery(report[key])
+    failure = report.get('failure')
+    if isinstance(failure, dict):
+        from .management import Management
+        recovery = context_recovery_metadata(
+            failure.get('category'),
+            code=failure.get('code'),
+            session_id=session.get('id'),
+            idle=report['canRecover'] and Management.session_state_idle(session),
+        )
+        if recovery is not None:
+            report['contextRecovery'] = recovery
     return report
 
 
-def recovery_context(messages):
+_RECOVERY_TOOL_TEXT_LIMIT = 4000
+
+
+def recovery_tool_text_limit(failure):
+    """Bound tool evidence only when the copy recovers a context-budget failure."""
+    if isinstance(failure, dict) and failure.get('category') in _CONTEXT_BUDGET_CATEGORIES:
+        return _RECOVERY_TOOL_TEXT_LIMIT
+    return None
+
+
+def _bounded_recovery_tool_text(text, max_chars=_RECOVERY_TOOL_TEXT_LIMIT):
+    if max_chars is None or not isinstance(text, str) or len(text) <= max_chars:
+        return text, False
+    head = max(0, max_chars - 240)
+    omitted = len(text) - head
+    return (text[:head] + f'\n[... {omitted} characters omitted from recovery reference; original transcript preserved ...]'), True
+
+
+def recovery_context(messages, *, max_tool_text_chars=None):
     """Keep public history as reference text; never rehydrate native tool calls.
 
     Original transcript and visible chat remain untouched. System instructions
     are rebuilt from the selected bundle. Images and private provider blocks
     stay in the original, never passed off as usable screenshots in the copy.
+    Context-budget recovery passes max_tool_text_chars so oversized tool payloads
+    do not immediately re-trigger the same failure.
     """
     from .native_message_projection import text_blocks, text_content
     result, positions = [], {}
@@ -835,7 +921,9 @@ def recovery_context(messages):
             result.append({'role': row['role'], 'content': plain, 'metadata': metadata})
         evidence = None
         if row.get('role') == 'tool':
-            evidence = {'toolCallId': row.get('tool_call_id'), 'name': row.get('name'), 'text': text}
+            bounded_text, truncated = _bounded_recovery_tool_text(text, max_chars=max_tool_text_chars)
+            evidence = {'toolCallId': row.get('tool_call_id'), 'name': row.get('name'), 'text': bounded_text,
+                        **({'truncated': True, 'originalChars': len(text)} if truncated else {})}
         elif calls:
             evidence = {'calls': [{'id': call.get('id'), 'name': call.get('name') or (call.get('function') or {}).get('name')} for call in calls]}
         if evidence:

@@ -215,7 +215,7 @@ ACTION_DEFINITIONS = {
     "configuration.cancel": ("Cancel queued changes or a stopped worker's unfinished configuration load; saved settings remain",schema({"id":string(200)})),
     "configuration.inspect": ("Inspect resolved modules and configuration",schema({"id":string(200)})),
     "configuration.apply": ("Apply edits to the loaded session mount plan, optionally waiting for idle",schema({"id":string(200),"config":{"type":"object"},"whenIdle":{"type":"boolean"}},["id","config"])),
-    "runtime.control": ("Manage runtime modes, goals, provider, budgets, skills and tools",schema({"sessionId":string(200),"operation":string(100),"args":{"type":"object"}},["sessionId","operation"])),
+    "runtime.control": ("Manage runtime modes, goals, provider, budgets, skills, tools and explicit context recovery (context.recovery.request, context.recovery.status)",schema({"sessionId":string(200),"operation":string(100),"args":{"type":"object"}},["sessionId","operation"])),
     "modules.list": ("List scoped module configuration",schema({"scope":{"enum":["global","project","local"]}},[])),
     "modules.diagnostics": ("Inspect retained capability restrictions and their configuration scopes without changing them",schema({"scope":{"enum":["global","project","local"]}},["scope"])),
     "modules.reconcile": ("Explicitly reconcile one supported retained preference at its source scope. Requires fresh diagnostic revision and confirmation; other restrictions and existing chats remain unchanged.",schema({"id":string(200),"scope":{"enum":["global","project","local"]},"expectedRevision":string(64),"resolution":{"enum":["inherit"]},"confirm":{"const":True}},["id","scope","expectedRevision","resolution","confirm"])),
@@ -348,6 +348,8 @@ from .context_inspection_read import definitions as context_inspection_definitio
 ACTION_DEFINITIONS.update(context_inspection_definitions(schema, string))
 from .context_maintenance import definitions as context_maintenance_definitions
 ACTION_DEFINITIONS.update(context_maintenance_definitions(schema, string))
+from .context_continuity import definitions as context_recovery_definitions
+ACTION_DEFINITIONS.update(context_recovery_definitions(schema, string))
 from .coordination import definitions as coordination_definitions
 ACTION_DEFINITIONS.update(coordination_definitions())
 from .integration_evidence import definitions as integration_definitions
@@ -453,7 +455,7 @@ for _access, _actions in {
         *ink_definitions(schema, string), 'computers.mode', 'computers.setClientDefault',
         "conversation.send", "conversation.stop", "conversation.retry", "conversation.configure", "worker.spawn",
         "conversation.pause", "conversation.resume",
-        "worker.message", "worker.steer", "worker.stop", "runtime.control", "message.edit",
+        "worker.message", "worker.steer", "worker.stop", "runtime.control", "context.recovery.request", "message.edit",
         "session.warm", "session.takeover", "session.fork", "session.promoteToWorkspace", "configuration.apply",
         "configuration.cancel", "bundle.switch", "bundle.fork", "bundle.save", "bundle.export",
         "call.start", "permissions.save", "permissions.reset", "providers.save", "providers.rename", "providers.finishSetup",
@@ -489,7 +491,7 @@ for _access, _actions in {
         "diagnostics.records", "task.get", "task.history", "task.detail", "task.receipt",
         "capacity.read", "modelCapacity.read", "question.list", "question.read",
         "requestedReturn.list",
-        "context.inspect", "context.maintenance.status",
+        "context.inspect", "context.maintenance.status", "context.recovery.status",
         "schedule.list", "schedule.read", "schedule.overview", "session.plans", "storage.inspect", "workspace.deleteFilesPreview", "feedback.destination",
         "worktree.inspect", "worktree.list", "worktree.status", "worktree.check",
         "coordination.awareness", "coordination.intent.read",
@@ -2535,11 +2537,12 @@ class AppService:
                 raise AppError('Select a chat first.', 404)
         if action == 'runtime.control' and args.get('operation', '').startswith(('kernels.', 'operations.')):
             raise AppError('Use the shared computation and operation actions; their ownership and dependency checks cannot be bypassed.', 403)
-        if action == 'runtime.control' and args.get('operation', '').startswith('context.recovery.'):
-            if origin == 'agent' and (not caller_session_id or args.get('sessionId') != caller_session_id):
+        if action in {'context.recovery.request', 'context.recovery.status'} or (
+                action == 'runtime.control' and args.get('operation', '').startswith('context.recovery.')):
+            if origin not in {'ui', 'user'} and (not caller_session_id or args.get('sessionId') != caller_session_id):
                 raise AppError('Context recovery belongs to the calling conversation.', 409)
             from .collaboration import PRINCIPAL
-            if origin == 'agent' and PRINCIPAL.get() not in {None, caller_session_id}:
+            if origin not in {'ui', 'user'} and PRINCIPAL.get() not in {None, caller_session_id}:
                 raise AppError('A child cannot borrow its parent context recovery authority.', 403)
         if action == 'runtime.control' and args.get('operation') == 'tool.invoke':
             if origin == 'agent' and (not caller_session_id or args.get('sessionId') != caller_session_id):
@@ -2563,7 +2566,7 @@ class AppService:
         if action == 'runtime.control' and args.get('operation', '').startswith(('task.', 'capacity.')):
             action, args = args['operation'], {**args.get('args', {}), 'sessionId': args.get('sessionId')}
         defer_publish = action == 'smartTools.appCall' and not include_state
-        if action.startswith(("smartTools.","providers.")) or action in {'updates.featureInstall', 'updates.safeResume', 'updates.forceRestart', 'updates.reconcileManualHandoff', 'updates.waitForIdle', 'updates.cancelWait'} or action.startswith('permissions.') and args.get('scope') == 'session':
+        if action.startswith(("smartTools.","providers.")) or action in {'updates.featureInstall', 'updates.safeResume', 'updates.forceRestart', 'updates.reconcileManualHandoff', 'updates.waitForIdle', 'updates.cancelWait', 'context.recovery.request', 'context.recovery.status'} or (action == 'runtime.control' and args.get('operation') in {'context.recovery.request', 'context.recovery.status'}) or action.startswith('permissions.') and args.get('scope') == 'session':
             command_id = command_id or str(uuid.uuid4())
         if action not in ACTION_DEFINITIONS:
             raise AppError("Unknown action: " + action, 404)
@@ -3182,7 +3185,16 @@ class AppService:
             return {'accepted': True, 'result': result, **({'state': self.browser_state()} if include_state else {})}
         passive_configuration = action == 'bundle.preview' or (
             action == 'runtime.control' and args.get('operation') in {'configuration.catalog', 'provider.queueSelection'})
-        if not passive_configuration and action in {'question.answer', 'conversation.send', 'conversation.queue.sendNow', 'conversation.retry', 'conversation.delivery', 'worker.spawn', 'worker.message', 'worker.steer', 'worker.stop', 'call.start', 'message.edit', 'session.fork', 'session.recover', 'session.takeover', 'session.naming', 'runtime.control', 'configuration.inspect', 'configuration.apply', 'bundle.save', 'bundle.export', 'bundle.preview', 'bundle.switch', 'bundle.fork'}:
+        # Top-level recovery actions share every runtime.control pre-admission fence.
+        recovery_operation = action if action in {'context.recovery.request', 'context.recovery.status'} else (
+            args.get('operation') if action == 'runtime.control'
+            and args.get('operation') in {'context.recovery.request', 'context.recovery.status'} else None)
+        # A person's runtime.control status read still prepares a cold or stale
+        # chat: the shipped "Continue preparing this chat" panel needs its offer.
+        # The top-level action and every other origin stay passive.
+        preparing_status = (action == 'runtime.control' and origin in {'ui', 'user'}
+                            and recovery_operation == 'context.recovery.status')
+        if not passive_configuration and action in {'question.answer', 'conversation.send', 'conversation.queue.sendNow', 'conversation.retry', 'conversation.delivery', 'worker.spawn', 'worker.message', 'worker.steer', 'worker.stop', 'call.start', 'message.edit', 'session.fork', 'session.recover', 'session.takeover', 'session.naming', 'runtime.control', 'context.recovery.request', 'context.recovery.status', 'configuration.inspect', 'configuration.apply', 'bundle.save', 'bundle.export', 'bundle.preview', 'bundle.switch', 'bundle.fork'}:
             sid = args.get('sessionId') or (args.get('id') if action in {'session.fork', 'session.recover', 'session.takeover', 'session.naming', 'configuration.inspect', 'configuration.apply'} else None) or self.state.get('selectedSessionId')
             if sid:
                 checked_session = sid
@@ -3205,11 +3217,13 @@ class AppService:
                 from .queued_delivery import steering_now
                 deferred_or_steering = (action == 'conversation.send' and (args.get('deliveryMode') == 'after_turn'
                     or steering_now(self._session(sid, hydrate=False), args)))
-                if not deferred_or_steering and action in {'conversation.send','conversation.retry','worker.spawn','call.start','runtime.control','configuration.inspect','configuration.apply','bundle.save','bundle.export','bundle.preview','bundle.switch','bundle.fork'}:
+                if not deferred_or_steering and action in {'conversation.send','conversation.retry','worker.spawn','call.start','runtime.control','context.recovery.request','context.recovery.status','configuration.inspect','configuration.apply','bundle.save','bundle.export','bundle.preview','bundle.switch','bundle.fork'}:
                     with measure(self, 'input.configuration', session_id=sid) if action in {'conversation.send', 'conversation.retry'} else nullcontext():
                         if action == 'worker.spawn':
                             await self.refresh_configuration(sid, hydrate=True)
-                        else:
+                        elif recovery_operation != 'context.recovery.status' or preparing_status:
+                            # A passive status read never retires a stale worker. A
+                            # saved refresh failure still refuses it below.
                             await self.refresh_configuration(sid)
                     current=self._session(sid, hydrate=False)
                     if current.get('configurationPending') and current.get('configurationRefresh',{}).get('phase')=='error':
@@ -3488,7 +3502,8 @@ class AppService:
                 raise AppError("The app changed. Refresh its state and retry.", 409)
             external_scoped = (action.startswith('conversation.') or action in {
                 'call.start', 'worker.spawn', 'worker.stop', 'worker.steer', 'worker.message',
-                'runtime.control', 'configuration.inspect', 'configuration.apply',
+                'runtime.control', 'context.recovery.request', 'context.recovery.status',
+                'configuration.inspect', 'configuration.apply',
                 'bundle.switch', 'bundle.preview', 'bundle.fork', 'bundle.save', 'bundle.export',
                 'message.edit', 'history.export', 'session.fork', 'session.recover',
                 'session.takeover', 'session.naming'})
@@ -3496,6 +3511,14 @@ class AppService:
                 external_target = checked_session or args.get('sessionId') or (args.get('id') if action.startswith('session.') else None) or self.state.get('selectedSessionId')
                 if external_target and self._session(external_target, hydrate=False).get('externalAgent'):
                     self.external_conversations.guard(self._session(external_target), action, args)
+            if recovery_operation == 'context.recovery.request':
+                # Fail closed now. A queued request could otherwise become
+                # eligible after the active work ends. No receipt is retained,
+                # so the command identity stays unused.
+                if not self.management:
+                    raise AppError('Management service is unavailable.')
+                if not self.management.configuration_idle(self._session(args['sessionId'], hydrate=False)):
+                    raise AppError('Finish active work before requesting context recovery. Nothing was armed.', 409)
             from .update_drain import held as update_held, new_work as update_new_work
             wait_admission(self, action, args, origin, caller_session_id, command_id)
             update_message = action == 'conversation.send' and update_held(self) and not args.get('expectedGenerationId')
@@ -4207,7 +4230,16 @@ class AppService:
                 self.state["selectedSessionId"] = session["id"]
                 self.state['view']['messageEdit']=None
                 if action == 'session.recover':
+                    from .session_health import context_recovery_metadata
+                    source_failure = source.get('failure') if isinstance(source.get('failure'), dict) else {}
+                    source_recovery = context_recovery_metadata(
+                        source_failure.get('category'),
+                        code=source_failure.get('code'),
+                        session_id=session['id'],
+                        idle=True,
+                    )
                     diagnostic_result = {'sessionId': session['id'], 'sourceSessionId': source['id'], 'workReplayed': False, 'status': 'idle',
+                                         **({'contextRecovery': source_recovery} if source_recovery else {}),
                                          **({'configurationFallback': session['configurationFallback']} if session.get('configurationFallback') else {})}
                 from .workspace_selection import select_session_workspace
                 select_session_workspace(self.state,session)
@@ -4797,11 +4829,18 @@ class AppService:
                         self.db.execute('INSERT INTO commands VALUES(?,?,?)', (command_id, fingerprint, json.dumps(rejected)))
                         self.db.commit()
                     raise AppError(message, status) from None
-            elif action.startswith(("bundle.","bundles.","configuration.","runtime.","permissions.","history.","maintenance.","notifications.","providers.","routing.","modules.","sources.","locations.")):
+            elif action.startswith(("bundle.","bundles.","configuration.","runtime.","permissions.","history.","maintenance.","notifications.","providers.","routing.","modules.","sources.","locations.")) or action in {'context.recovery.request', 'context.recovery.status'}:
                 if not self.management: raise AppError("Management service is unavailable.")
-                values = (action, copy.deepcopy(args), command_id, configuration_authority)
-                if action == 'configuration.apply' or action == 'runtime.control' and args.get('operation') == 'configuration.apply':
-                    target = self._session(args.get('id') or args.get('sessionId'))
+                if action in {'context.recovery.request', 'context.recovery.status'}:
+                    managed_action = 'runtime.control'
+                    managed_args = {'sessionId': args['sessionId'], 'operation': action,
+                        'args': {key: copy.deepcopy(value) for key, value in args.items() if key != 'sessionId'}}
+                else:
+                    managed_action = action
+                    managed_args = copy.deepcopy(args)
+                values = (managed_action, managed_args, command_id, configuration_authority)
+                if managed_action == 'configuration.apply' or managed_action == 'runtime.control' and managed_args.get('operation') == 'configuration.apply':
+                    target = self._session(managed_args.get('id') or managed_args.get('sessionId'))
                     from .configuration_continuation import capture
                     # Host-only provenance, captured before the background wait;
                     # never accept origin or caller identity from model arguments.
@@ -4809,14 +4848,17 @@ class AppService:
                         'generation': copy.deepcopy(target.get('collaborationGeneration')),
                         'continuation': capture(self, target, caller_session_id, origin),
                         'target': self.management.configuration_target_binding(target)},)
-                elif action == 'runtime.control' and args.get('operation') == 'context.recovery.request':
+                elif managed_action == 'runtime.control' and managed_args.get('operation') == 'context.recovery.request':
                     # Capture before the queue. A Stop or configuration change
                     # cannot lend new authority to this older command.
-                    target = self._session(args['sessionId'])
+                    target = self._session(managed_args['sessionId'])
                     values += ({'recovery': self.management.recovery_admission_binding(target)},)
-                elif action == 'history.cleanup':
+                elif preparing_status:
+                    # Host-only provenance; never accept it from request arguments.
+                    values += ({'prepareRecoveryStatus': True},)
+                elif managed_action == 'history.cleanup':
                     values += ({'origin': origin, 'callerSessionId': caller_session_id},)
-                elif action == 'maintenance.reset' and set(args.get('parts', [])) & {'preferences', 'cleanStart'}:
+                elif managed_action == 'maintenance.reset' and set(managed_args.get('parts', [])) & {'preferences', 'cleanStart'}:
                     values += ({'origin': origin, 'callerSessionId': caller_session_id,
                                 'clientId': self.clients.current.get()},)
                 pending.append((self.management.command, values))
@@ -5084,7 +5126,7 @@ class AppService:
             if action in {'configuration.operation.reconcile', 'configuration.operation.resume', 'configuration.operation.cancel'}:
                 receipt['configurationRecovery'] = {'action': action, 'sessionId': args['sessionId'],
                     'operationId': args['operationId'], 'expectedRevision': args['expectedRevision']}
-            if action in {"locations.create", "notifications.save", "history.cleanup", "maintenance.reset"} or action.startswith("providers.") or action.startswith("smartTools.") and action != "smartTools.context" or action.startswith('permissions.') and args.get('scope') == 'session':
+            if action in {"locations.create", "notifications.save", "history.cleanup", "maintenance.reset", "context.recovery.request", "context.recovery.status"} or (action == "runtime.control" and args.get("operation") in {"context.recovery.request", "context.recovery.status"}) or action.startswith("providers.") or action.startswith("smartTools.") and action != "smartTools.context" or action.startswith('permissions.') and args.get('scope') == 'session':
                 receipt["operationId"] = command_id
             if action in {"feedback.submit", "feedback.get", "feedback.comment", "feedback.reconcile", "feedback.update", "feedback.close", "feedback.reopen",
                           "feedback.attachments.review", "feedback.attachments.add", "feedback.attachments.reconcile"}:
@@ -6626,7 +6668,8 @@ class AppService:
                     if projected['category'] == 'context_limit' and not projected.get('stage') else detail)
                 if payload.get('event') == 'persistence.failed':
                     session['error'] = projected['summary'] + ' ' + projected['guidance']
-                session['failure'] = {**projected, 'recordedAt': session['errorAt']}
+                from .session_health import refresh_context_recovery
+                session['failure'] = refresh_context_recovery({**projected, 'recordedAt': session['errorAt']})
                 if (capture and not session['failure'].get('exceptionChain')
                         and (not session['failure'].get('generationId') or (
                             capture.get('generationId') == session['failure']['generationId']
@@ -6691,6 +6734,13 @@ class AppService:
                         session['failure'] = {**existing, 'generationId': payload.get('generation_id'),
                             'inputIds': payload.get('input_ids', []),
                             'stage': (failure or {}).get('stage', 'manager_turn')}
+                        if (failure and failure.get('code') and failure['category'] == 'context_limit'
+                                and existing.get('category') == 'context_limit'):
+                            # An earlier call carries no code. The terminal's explicit
+                            # code still decides whether recovery is offered.
+                            from .session_health import refresh_context_recovery
+                            session['failure'] = refresh_context_recovery(
+                                {**session['failure'], 'code': failure['code']})
                     from .input_status import record_failure
                     record_failure(session, session.get('failure') or {})
                     recorded_failure = session.get('failure') or {}
@@ -7365,9 +7415,10 @@ class AppService:
                 if action_args.get('sessionId', session_id) != session_id:
                     raise AppError('Worktree actions must target the calling task.', 409)
                 action_args['sessionId'] = session_id
-            if args['action'] == 'runtime.control' and str(action_args.get('operation', '')).startswith(('native.', 'context.recovery.')):
+            if args['action'] in {'context.recovery.request', 'context.recovery.status'} or (
+                    args['action'] == 'runtime.control' and str(action_args.get('operation', '')).startswith(('native.', 'context.recovery.'))):
                 if action_args.get('sessionId', session_id) != session_id:
-                    raise AppError('Native provider actions belong to the calling conversation.', 409)
+                    raise AppError('Context recovery belongs to the calling conversation.' if args['action'].startswith('context.recovery.') or str(action_args.get('operation', '')).startswith('context.recovery.') else 'Native provider actions belong to the calling conversation.', 409)
                 action_args['sessionId'] = session_id
             if args['action'] == 'runtime.control' and action_args.get('operation') == 'tool.invoke':
                 if action_args.get('sessionId', session_id) != session_id:
@@ -7438,7 +7489,7 @@ class AppService:
                     result['result'] = {**result['result'], 'sessionId': action_args['sessionId'], 'readOnly': True}
                 return result
             compact_smart_tool = args['action'].startswith('smartTools.')
-            compact_domain_receipt = args['action'] in SETTINGS_ACTIONS or args['action'] in CLIENT_PREFERENCE_ACTIONS or args['action'].startswith(('session.handoff.', 'capability.', 'coordination.', 'worktree.', 'assignment.', 'integration.', 'workspace.', 'permissions.', 'providers.', 'configuration.', 'bundles.', 'modules.', 'sources.', 'locations.', 'outputs.', 'instanceBranding.', 'verification.')) or args['action'] == 'runtime.provenance'
+            compact_domain_receipt = args['action'] in SETTINGS_ACTIONS or args['action'] in CLIENT_PREFERENCE_ACTIONS or args['action'].startswith(('session.handoff.', 'capability.', 'coordination.', 'worktree.', 'assignment.', 'integration.', 'workspace.', 'permissions.', 'providers.', 'configuration.', 'bundles.', 'modules.', 'sources.', 'locations.', 'outputs.', 'instanceBranding.', 'verification.', 'context.recovery.')) or args['action'] == 'runtime.provenance' or (args['action'] == 'runtime.control' and str(action_args.get('operation', '')).startswith('context.recovery.'))
             task_action = action_args.get('operation') if args['action'] == 'runtime.control' else args['action']
             compact_task_receipt = (isinstance(task_action, str) and task_action in task_definitions(schema, string)
                                     or args['action'].startswith('assignment.task.'))
@@ -7558,14 +7609,15 @@ class AppService:
             if receipt_mode:
                 from .agent_receipts import compact_receipt
                 return compact_receipt(result, action=args['action'], session_id=session_id,
-                    revision=self.state['revision'], client_id=canvas_client, command_id=args.get('id'))
+                    revision=self.state['revision'], client_id=canvas_client, command_id=args.get('id'),
+                    operation=action_args.get('operation'))
             if compact_domain_receipt:
                 # The exact domain receipt already carries admission, correlation
                 # and result evidence. Repeating the app overview on each tool
                 # call can exhaust a single, non-compactable human turn.
                 from .agent_receipts import domain_receipt
                 return domain_receipt(result, action=args['action'], session_id=session_id,
-                                      revision=self.state['revision'])
+                                      revision=self.state['revision'], operation=action_args.get('operation'))
             if compact_smart_tool:
                 context = {'revision': self.state['revision'], 'sessionId': session_id,
                            '_stateAccess': {'note': 'Use smartTools.readResult with the receipt operationId to read status and results. Use get_state with a JSON Pointer for other app state.'}}

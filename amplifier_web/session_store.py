@@ -607,8 +607,9 @@ def fork_session(home, source, target_id, *, turn=None, after_message_id=None, b
                 leftover_counts[key] -= 1
     target_positions = {}
     if recovery:
-        from .session_health import recovery_context
-        messages, target_positions = recovery_context([row for _, row in retained])
+        from .session_health import recovery_context, recovery_tool_text_limit
+        messages, target_positions = recovery_context([row for _, row in retained],
+            max_tool_text_chars=recovery_tool_text_limit(source.get('failure')))
     else:
         messages = complete_tool_exchanges([row for _, row in retained], positions=target_positions)
     index_map = {original: target_positions[position] for position, (original, _) in enumerate(retained) if position in target_positions}
