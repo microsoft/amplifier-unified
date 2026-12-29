@@ -25,7 +25,7 @@ def detail_facts(row):
     fields = {key: row.get(key) for key in SUMMARY_FIELDS
               if key not in {'recentActivityAt', 'navigationActivityAt'}}
     fields.update({key: row.get(key) for key in
-                   ('error', 'completion', 'manualUnread', 'approvals', 'questions', 'ownership', 'unreadCompletion')})
+                   ('error', 'completion', 'manualUnread', 'approvals', 'questions', 'secretRequests', 'ownership', 'unreadCompletion')})
     from .session_activity import activity_flags
     fields['activityFlags'] = activity_flags(row)
     fields['navigationActivity'] = navigation_activity(row)
