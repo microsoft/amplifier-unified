@@ -649,7 +649,7 @@ class AutomaticHistory:
                         # nothing merely because discovery observed its files.
                         admitted = {(row.get('nativeProject') or (project_slug(row['workspace']) if row.get('workspace') else None),
                                      row.get('nativeIdentity') or row.get('runtimeSessionId') or row['id'])
-                                    for row in self.service._state['sessions']}
+                                    for row in self.service._state['sessions'] if not row.get('externalAgent')}
                         workspace_projects = {row['nativeProject'] for row in incoming['workspaces']}
                         refresh_keys = admitted if full_merge else {
                             key for key in admitted if key[0] in workspace_projects}
@@ -861,6 +861,8 @@ class AutomaticHistory:
                         previous = existing.get(key)
                         if previous is None and directory_mode:
                             continue  # selection/action admission owns the working set
+                        if previous is not None and previous.get('externalAgent'):
+                            continue  # External conversations own their metadata; never overlay from native rows.
                         if previous is not None:
                             resident_before[previous['id']] = resident_catalog_facts(previous)
                         if previous is None:

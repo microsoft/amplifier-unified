@@ -110,7 +110,7 @@ def _seed_corpus(root: Path):
             sid, nid, nproj, None, None, kind, None, ws["path"], ws["id"], 0, 1,
             f"Title {sid}", "", recent - 5, recent, ordinal, "idle", agent_created,
             base_kind, base_label, int(notice_count > 0), 0, 0, 0, summary, "local", None, None,
-            notice_count, base_kind, base_label, hist_managed, "manual", None, 0, 0, 0, 0,
+            notice_count, base_kind, base_label, hist_managed, "manual", None, 0, 0, 0, 0, 0,
         )
 
     local_rows = [
@@ -119,7 +119,7 @@ def _seed_corpus(root: Path):
         _lrow("local-unread", ws=workspaces[1], recent=now - 3, notice_count=1, ordinal="00000000000000000003"),
         _lrow("local-agent", ws=workspaces[0], recent=now - 4, agent_created=1, ordinal="00000000000000000004"),
     ]
-    app_db.executemany("INSERT INTO history_local_rows VALUES (" + ",".join("?" * 38) + ")", local_rows)
+    app_db.executemany("INSERT INTO history_local_rows VALUES (" + ",".join("?" * len(local_rows[0])) + ")", local_rows)
     app_db.execute(
         "INSERT INTO history_directory_notices VALUES(?,?,?,?,?,?)",
         ("local-unread", 0, "notice:local-unread:1", "fp-1", 0, json.dumps({"kind": "response"})),
