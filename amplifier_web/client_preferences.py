@@ -15,6 +15,10 @@ admission/acknowledgement boundary used by ``appearance_preferences.py``:
   unattached/wrong clients.
 - Queued changes are recorded as pending client commands until acknowledged by
   the exact targeted browser via ``client.preferences.report``.
+
+This is the host half only. A browser reports and applies values when its client
+bundle implements the bridge. Until a browser has reported, ``values`` is null:
+host defaults are never presented as that browser's values.
 """
 from __future__ import annotations
 
@@ -26,101 +30,121 @@ from .errors import AppError
 
 SCHEMA_VERSION = 1
 
-# Authoritative registry of browser-local preference keys and their storage
-# contracts, matching shipped client settings controls.
+# Registry of browser-local preference keys, matching the storage contract of the
+# shipped client (amplifier-client-web: composer-return.js, chat-reading.js,
+# chat-layout.js, dictation.js). ``storageField`` marks one property of a JSON
+# object stored under ``storageKey``; otherwise the stored value is the string.
+# ``controls`` maps each settings-catalog control ID to its shipped label.
+_LAYOUT_KEY = 'amplifier.chat.layout.v1'
+_CHAT_WIDTH_CONTROL = {'appearance.chat-width': 'Chat width'}
+_START_VALUES = ('layout', 'open', 'closed')
+
 PREFERENCE_SPECS: dict[str, dict] = {
     'enterReturnKey': {
         'label': 'Enter / Return key',
-        'catalogId': 'chat-input.enter-return-key',
+        'controls': {'chat-input.enter-return-key': 'Enter / Return key'},
         'pageId': 'chat-input',
-        'storageKey': 'amplifier.chat.return.v1',
+        'storageKey': 'amplifier.composer.returnKey.v1',
         'type': 'enum',
-        'values': ('send', 'newline'),
-        'default': 'send',
-        'description': 'Whether Enter sends the message ("send") or inserts a new line ("newline").',
+        'values': ('automatic', 'newline', 'send'),
+        'default': 'automatic',
+        'description': 'Return key behavior: "automatic" (platform default), "newline", or "send".',
     },
     'sendScrollBehavior': {
         'label': 'When sending a message',
-        'catalogId': 'chat-input.when-sending-a-message',
+        'controls': {'chat-input.when-sending-a-message': 'When sending a message'},
         'pageId': 'chat-input',
         'storageKey': 'amplifier.chat.sendScroll.v1',
         'type': 'enum',
-        'values': ('bottom', 'top'),
-        'default': 'bottom',
-        'description': 'Scroll position when sending a message ("bottom" or "top").',
+        'values': ('pin', 'follow'),
+        'default': 'pin',
+        'description': '"pin" stays at the start of the reply; "follow" follows live output.',
     },
     'chatWidth': {
         'label': 'Chat width',
-        'catalogId': 'appearance.chat-width',
+        'controls': _CHAT_WIDTH_CONTROL,
         'pageId': 'appearance',
-        'storageKey': 'amplifier.chat.layout.v1',
+        'storageKey': _LAYOUT_KEY,
+        'storageField': 'widthMode',
         'type': 'enum',
-        'values': ('normal', 'full', 'custom'),
-        'default': 'normal',
-        'description': 'Reading width mode for the chat column ("normal", "full", or "custom").',
+        'values': ('fixed', 'percentage', 'full'),
+        'default': 'fixed',
+        'description': 'Width mode: "fixed" (maximum pixels), "percentage" of the chat panel, or "full".',
     },
     'chatWidthPercent': {
         'label': 'Chat width percentage',
-        'catalogId': 'appearance.chat-width',
+        'controls': _CHAT_WIDTH_CONTROL,
         'pageId': 'appearance',
-        'storageKey': 'amplifier.chat.layout.v1',
+        'storageKey': _LAYOUT_KEY,
+        'storageField': 'percentage',
         'type': 'integer',
-        'minimum': 45,
+        'minimum': 50,
         'maximum': 100,
-        'default': 72,
-        'description': 'Custom chat column width percentage (45-100) when chatWidth is "custom".',
+        'default': 100,
+        'description': 'Chat panel percentage used when chatWidth is "percentage".',
+    },
+    'chatWidthPixels': {
+        'label': 'Chat maximum width (pixels)',
+        'controls': _CHAT_WIDTH_CONTROL,
+        'pageId': 'appearance',
+        'storageKey': _LAYOUT_KEY,
+        'storageField': 'width',
+        'type': 'integer',
+        'minimum': 480,
+        'maximum': 2400,
+        'default': 960,
+        'description': 'Maximum column width in pixels used when chatWidth is "fixed".',
     },
     'navigationStarts': {
         'label': 'Navigation starts',
-        'catalogId': 'appearance.navigation-starts',
+        'controls': {'appearance.navigation-starts': 'Navigation starts'},
         'pageId': 'appearance',
-        'storageKey': 'amplifier.chat.layout.v1',
+        'storageKey': _LAYOUT_KEY,
+        'storageField': 'navigation',
         'type': 'enum',
-        'values': ('expanded', 'collapsed'),
-        'default': 'expanded',
-        'description': 'Initial navigation sidebar state for this browser ("expanded" or "collapsed").',
+        'values': _START_VALUES,
+        'default': 'layout',
+        'description': 'Navigation in new chats: "layout" (follow layout), "open", or "closed".',
     },
     'canvasStarts': {
         'label': 'Canvas starts',
-        'catalogId': 'appearance.canvas-starts',
+        'controls': {'appearance.canvas-starts': 'Canvas starts'},
         'pageId': 'appearance',
-        'storageKey': 'amplifier.chat.layout.v1',
+        'storageKey': _LAYOUT_KEY,
+        'storageField': 'canvas',
         'type': 'enum',
-        'values': ('auto', 'closed'),
-        'default': 'auto',
-        'description': 'Initial canvas pane behavior for this browser ("auto" or "closed").',
+        'values': _START_VALUES,
+        'default': 'layout',
+        'description': 'Canvas in new chats: "layout" (follow layout), "open", or "closed".',
     },
-    'dictationEnabled': {
-        'label': 'Dictation',
-        'catalogId': 'voice.dictation',
-        'pageId': 'voice',
-        'storageKey': 'amplifier.dictation.visibility',
-        'type': 'boolean',
-        'default': True,
-        'description': 'Whether browser dictation support is enabled in this browser.',
-    },
-    'microphoneInComposer': {
+    'dictationVisibility': {
         'label': 'Microphone in the message box',
-        'catalogId': 'voice.microphone-in-the-message-box',
+        'controls': {
+            'voice.dictation': 'Dictation',
+            'voice.microphone-in-the-message-box': 'Microphone in the message box',
+        },
         'pageId': 'voice',
         'storageKey': 'amplifier.dictation.visibility',
-        'type': 'boolean',
-        'default': True,
-        'description': 'Whether the microphone dictation button is shown in the message composer.',
+        'type': 'enum',
+        'values': ('auto', 'show', 'hide'),
+        'default': 'auto',
+        'description': 'Dictation microphone in the message box: "auto", "show", or "hide".',
     },
 }
 
 DEFAULTS: dict[str, object] = {key: spec['default'] for key, spec in PREFERENCE_SPECS.items()}
 
+# Derived from PREFERENCE_SPECS: catalog control ID -> preference keys.
 CATALOG_CONTROL_KEYS: dict[str, tuple[str, ...]] = {
-    'chat-input.enter-return-key': ('enterReturnKey',),
-    'chat-input.when-sending-a-message': ('sendScrollBehavior',),
-    'appearance.chat-width': ('chatWidth', 'chatWidthPercent'),
-    'appearance.navigation-starts': ('navigationStarts',),
-    'appearance.canvas-starts': ('canvasStarts',),
-    'voice.dictation': ('dictationEnabled',),
-    'voice.microphone-in-the-message-box': ('microphoneInComposer',),
+    control_id: tuple(key for key, spec in PREFERENCE_SPECS.items() if control_id in spec['controls'])
+    for spec in PREFERENCE_SPECS.values()
+    for control_id in spec['controls']
 }
+
+BRIDGE_NOTE = (
+    'Live browser values and updates require client-side preference bridge support; '
+    'until this browser reports, its values are unknown.'
+)
 
 ACTIONS = frozenset({
     'client.preferences.read',
@@ -132,8 +156,6 @@ ACTIONS = frozenset({
 def _value_schema(spec: dict) -> dict:
     if spec['type'] == 'enum':
         return {'enum': list(spec['values'])}
-    if spec['type'] == 'boolean':
-        return {'type': 'boolean'}
     if spec['type'] == 'integer':
         return {'type': 'integer', 'minimum': spec['minimum'], 'maximum': spec['maximum']}
     return {'type': 'string'}
@@ -157,7 +179,8 @@ def definitions(schema, string) -> dict[str, tuple[str, dict]]:
     return {
         'client.preferences.read': (
             'Read observed browser-local preferences (Enter/Return key, send-scroll behavior, chat width, '
-            'panel start states, dictation visibility) for one targeted attached browser client.',
+            'panel start states, dictation visibility) for one targeted attached browser client. '
+            'Values are null until that browser reports them through client-side bridge support.',
             schema({
                 'clientId': string(120),
                 'keys': {
@@ -170,7 +193,9 @@ def definitions(schema, string) -> dict[str, tuple[str, dict]]:
         'client.preferences.update': (
             'Request a browser-local preference update (Enter/Return key, send-scroll behavior, chat width, '
             'panel start states, dictation visibility) for one targeted attached browser client. '
-            'Fails closed on unknown preference keys, invalid values, or unattached/wrong clients.',
+            'Fails closed on unknown preference keys, invalid values, unattached/wrong clients, or a browser '
+            'that has not reported or has no live connection. Queues a command; storage is confirmed only '
+            'by that browser.',
             schema({
                 'clientId': string(120),
                 'patch': _patch_schema(),
@@ -181,7 +206,7 @@ def definitions(schema, string) -> dict[str, tuple[str, dict]]:
         ),
         'client.preferences.report': (
             'Report the browser-observed localStorage preference values and acknowledge queued updates '
-            'for the calling browser client.',
+            'for the calling signed-in browser client only.',
             schema({
                 'clientId': string(120),
                 'generation': {'type': 'integer', 'minimum': 0},
@@ -221,13 +246,6 @@ def validate_patch(patch, *, require_nonempty: bool = True) -> dict[str, object]
                     400,
                     code='invalid_preference_value',
                 )
-        elif kind == 'boolean':
-            if not isinstance(value, bool):
-                raise AppError(
-                    f'Preference "{key}" must be a boolean.',
-                    400,
-                    code='invalid_preference_value',
-                )
         elif kind == 'integer':
             if isinstance(value, bool) or not isinstance(value, int) or not (spec['minimum'] <= value <= spec['maximum']):
                 raise AppError(
@@ -259,9 +277,10 @@ def preference_catalog_metadata() -> dict[str, dict]:
     return {
         key: {
             'label': spec['label'],
-            'catalogId': spec['catalogId'],
+            'catalogIds': list(spec['controls']),
             'pageId': spec['pageId'],
             'storageKey': spec['storageKey'],
+            **({'storageField': spec['storageField']} if 'storageField' in spec else {}),
             'type': spec['type'],
             **({'values': list(spec['values'])} if 'values' in spec else {}),
             **({'minimum': spec['minimum'], 'maximum': spec['maximum']} if spec['type'] == 'integer' else {}),
@@ -284,7 +303,7 @@ class ClientPreferences:
             'reported': False,
             'revision': 0,
             'storageVersion': None,
-            'values': copy.deepcopy(DEFAULTS),
+            'values': {},  # Only values this browser explicitly reported.
             'command': None,
             'lastError': None,
         })
@@ -325,11 +344,22 @@ class ClientPreferences:
             )
         return identity
 
+    def _live_queues(self, identity: str) -> list:
+        """The one eligibility rule for a live browser-state stream.
+
+        Session-only subscriptions never carry browser-wide state, so they count
+        neither for admission nor for delivery.
+        """
+        return [
+            queue for queue in self.service.queues
+            if self.service.queue_clients.get(queue) == identity
+            and self.service.queue_sessions.get(queue) is None
+        ]
+
     def _require_connected(self, identity: str) -> None:
-        """Ensure the targeted browser client currently has a live SSE/state subscription."""
-        if identity not in self.service.queue_clients.values():
+        if not self._live_queues(identity):
             raise AppError(
-                'The targeted browser client is not currently connected; no local storage command was issued.',
+                'The targeted browser client has no live browser-state connection.',
                 409,
                 code='client_disconnected',
             )
@@ -338,11 +368,7 @@ class ClientPreferences:
         """Invalidate cached snapshot and push an updated state snapshot to the targeted browser's live queue(s)."""
         self.service._client_snapshots.pop(identity, None)
         observed = None
-        for queue in self.service.queues:
-            if self.service.queue_sessions.get(queue) is not None:
-                continue
-            if self.service.queue_clients.get(queue) != identity:
-                continue
+        for queue in self._live_queues(identity):
             if observed is None:
                 with self.service.clients.bind(identity):
                     observed = self.service.browser_state()
@@ -350,14 +376,11 @@ class ClientPreferences:
                 queue.get_nowait()
             queue.put_nowait(observed)
 
-    def read(self, client_id: str | None = None, *, keys: list[str] | None = None) -> dict:
-        """Return observed state, schema metadata, and any pending command for one client."""
-        identity = self._attached_client(client_id, require_match_bound=True)
-        selected_keys = validate_keys(keys)
+    def _observed(self, identity: str, keys: list[str] | None = None) -> dict:
         entry = self._entry(identity)
-        values = copy.deepcopy(entry['values'])
-        if selected_keys is not None:
-            values = {k: values[k] for k in selected_keys}
+        values = None
+        if entry['reported']:
+            values = {key: entry['values'].get(key) for key in (keys if keys is not None else PREFERENCE_SPECS)}
         return {
             'schemaVersion': SCHEMA_VERSION,
             'clientId': identity,
@@ -366,25 +389,141 @@ class ClientPreferences:
             'revision': entry['revision'],
             'storageVersion': entry['storageVersion'],
             'values': values,
-            'defaults': copy.deepcopy(DEFAULTS if selected_keys is None else {k: DEFAULTS[k] for k in selected_keys}),
             'command': copy.deepcopy(entry['command']),
             'lastError': entry['lastError'],
+        }
+
+    def read(self, client_id: str | None = None, *, keys: list[str] | None = None) -> dict:
+        """Return observed state, schema metadata, and any pending command for one client."""
+        identity = self._attached_client(client_id, require_match_bound=True)
+        selected_keys = validate_keys(keys)
+        connected = bool(self._live_queues(identity))
+        observed = self._observed(identity, selected_keys)
+        if not observed['reported']:
+            availability = 'awaiting_client_report'
+        else:
+            availability = 'reported_live' if connected else 'reported_disconnected'
+        return {
+            **observed,
+            'connected': connected,
+            'availability': availability,
+            **({} if observed['reported'] else {'note': BRIDGE_NOTE}),
+            'defaults': {key: DEFAULTS[key] for key in (selected_keys if selected_keys is not None else DEFAULTS)},
             'supportedKeys': sorted(PREFERENCE_SPECS),
         }
 
     def project(self, client_id: str) -> dict:
         """Lightweight client-snapshot projection for web clients (never raises for attached clients)."""
-        entry = self._entry(client_id)
+        return self._observed(client_id)
+
+    def _require_browser_report(self, args: dict, origin: str) -> str:
+        """Only the signed-in browser that owns the bound client may report its storage."""
+        from .prompt_suggestions import BROWSER
+        bound = self.service.clients.current.get()
+        browser = BROWSER.get()
+        if origin != 'ui' or not bound or not browser or not browser['valid']():
+            raise AppError(
+                'Storage reports require the originating signed-in browser connection.',
+                403,
+                code='browser_report_only',
+            )
+        requested = args.get('clientId')
+        if requested is not None and requested != bound:
+            raise AppError(
+                'Storage report targets a different client than the bound browser connection.',
+                403,
+                code='client_mismatch',
+            )
+        if self.service.clients.records.get(bound, {}).get('deviceOwner') is not None:
+            raise AppError(
+                'This client belongs to a paired device, not the signed-in browser.',
+                403,
+                code='client_ownership',
+            )
+        return bound
+
+    def _apply_report(self, identity: str, args: dict) -> dict:
+        reported_values = validate_patch(args.get('values'), require_nonempty=False)
+        entry = self._entry(identity)
+        generation = args['generation']
+        revision = args['revision']
+        status = args['status']
+        ack_command_id = args.get('commandId')
+        error_text = args.get('error')
+
+        if generation < entry['generation']:
+            raise AppError(
+                'Ignored stale browser preference report from an older client generation.',
+                409,
+                code='stale_generation',
+            )
+        if generation == entry['generation'] and entry['reported'] and revision < entry['revision']:
+            raise AppError(
+                'Ignored stale browser preference report from an older revision.',
+                409,
+                code='stale_revision',
+            )
+
+        command = entry['command']
+        acknowledged = False
+        if ack_command_id is not None:
+            if command is None or command['id'] != ack_command_id:
+                raise AppError(
+                    'Browser preference acknowledgement does not match any pending command for this client.',
+                    409,
+                    code='unknown_command_ack',
+                )
+            if generation != command['generation']:
+                raise AppError(
+                    'Browser preference acknowledgement is from a different client generation than the command.',
+                    409,
+                    code='stale_command_generation',
+                )
+            if status == 'stored':
+                # Every patched key must be observed in this report. Previously
+                # cached values are never evidence that this write happened.
+                mismatched = {
+                    key: {'expected': expected, 'observed': reported_values.get(key)}
+                    for key, expected in command['patch'].items()
+                    if reported_values.get(key) != expected
+                }
+                if mismatched:
+                    raise AppError(
+                        f'Browser report did not confirm requested preference values: {json.dumps(mismatched, sort_keys=True)}.',
+                        409,
+                        code='unconfirmed_preference_values',
+                    )
+                entry['values'].update(reported_values)
+                entry['lastError'] = None
+            elif status == 'failed':
+                entry['lastError'] = error_text or 'The browser refused to store the preference update.'
+            else:
+                raise AppError(
+                    'A command acknowledgement must report status "stored" or "failed".',
+                    400,
+                    code='invalid_ack_status',
+                )
+            entry['command'] = None
+            acknowledged = True
+        else:
+            if generation > entry['generation']:
+                # A new document: earlier observations and commands are not its own.
+                entry.update(values={}, reported=False, command=None)
+            if status == 'failed':
+                entry['lastError'] = error_text or 'Browser local storage is unavailable.'
+            else:
+                entry['values'].update(reported_values)
+                entry['lastError'] = None
+                if reported_values:
+                    entry['reported'] = True
+
+        entry['generation'] = generation
+        entry['revision'] = revision
+        entry['storageVersion'] = args.get('storageVersion')
         return {
-            'schemaVersion': SCHEMA_VERSION,
-            'clientId': client_id,
-            'generation': entry['generation'],
-            'reported': entry['reported'],
-            'revision': entry['revision'],
-            'storageVersion': entry['storageVersion'],
-            'values': copy.deepcopy(entry['values']),
-            'command': copy.deepcopy(entry['command']),
-            'lastError': entry['lastError'],
+            'status': status,
+            'stored': status == 'stored' and acknowledged,
+            'acknowledged': acknowledged,
         }
 
     async def dispatch(self, action: str, args: dict, origin: str, command_id: str | None = None) -> dict:
@@ -396,103 +535,15 @@ class ClientPreferences:
                 return {'accepted': True, 'result': result, 'effects': []}
 
         if action == 'client.preferences.report':
-            bound = self.service.clients.current.get()
-            if not bound or origin != 'ui':
-                raise AppError(
-                    'Storage reports require the originating browser connection.',
-                    403,
-                    code='browser_report_only',
-                )
-            requested = args.get('clientId')
-            if requested is not None and requested != bound:
-                raise AppError(
-                    'Storage report targets a different client than the bound browser connection.',
-                    403,
-                    code='client_mismatch',
-                )
+            bound = self._require_browser_report(args, origin)
             async with self.service.lock:
                 identity = self._attached_client(bound, require_match_bound=True)
-                reported_values = validate_patch(args.get('values'), require_nonempty=False)
-                entry = self._entry(identity)
-                generation = args['generation']
-                revision = args['revision']
-                storage_version = args.get('storageVersion')
-                status = args['status']
-                ack_command_id = args.get('commandId')
-                error_text = args.get('error')
-
-                if generation < entry['generation']:
-                    raise AppError(
-                        'Ignored stale browser preference report from an older client generation.',
-                        409,
-                        code='stale_generation',
-                    )
-                if generation == entry['generation'] and entry['reported'] and revision < entry['revision']:
-                    raise AppError(
-                        'Ignored stale browser preference report from an older revision.',
-                        409,
-                        code='stale_revision',
-                    )
-
-                command = entry['command']
-                acknowledged = False
-                if ack_command_id is not None:
-                    if command is None or command['id'] != ack_command_id:
-                        raise AppError(
-                            'Browser preference acknowledgement does not match any pending command for this client.',
-                            409,
-                            code='unknown_command_ack',
-                        )
-                    if status == 'stored':
-                        # Verify reported values actually include the requested patch.
-                        merged = {**entry['values'], **reported_values}
-                        mismatched = {
-                            k: {'expected': expected, 'observed': merged.get(k)}
-                            for k, expected in command['patch'].items()
-                            if merged.get(k) != expected
-                        }
-                        if mismatched:
-                            raise AppError(
-                                f'Browser report did not confirm requested preference values: {json.dumps(mismatched, sort_keys=True)}.',
-                                409,
-                                code='unconfirmed_preference_values',
-                            )
-                        entry['values'] = {**DEFAULTS, **entry['values'], **reported_values}
-                        entry['command'] = None
-                        entry['lastError'] = None
-                        acknowledged = True
-                    elif status == 'failed':
-                        entry['command'] = None
-                        entry['lastError'] = error_text or 'The browser refused to store the preference update.'
-                        acknowledged = True
-                    else:
-                        raise AppError(
-                            'A command acknowledgement must report status "stored" or "failed".',
-                            400,
-                            code='invalid_ack_status',
-                        )
-                else:
-                    if status == 'failed':
-                        entry['lastError'] = error_text or 'Browser local storage is unavailable.'
-                    else:
-                        entry['values'] = {**DEFAULTS, **entry['values'], **reported_values}
-                        entry['lastError'] = None
-                        if generation > entry['generation']:
-                            entry['command'] = None
-
-                entry['generation'] = generation
-                entry['revision'] = revision
-                entry['storageVersion'] = storage_version
-                entry['reported'] = True
+                self._require_connected(identity)
+                outcome = self._apply_report(identity, args)
                 self._notify_client(identity)
                 return {
                     'accepted': True,
-                    'result': {
-                        **self.read(identity),
-                        'status': status,
-                        'stored': status == 'stored' and acknowledged,
-                        'acknowledged': acknowledged,
-                    },
+                    'result': {**self.read(identity), **outcome},
                     'effects': [],
                 }
 
@@ -505,7 +556,7 @@ class ClientPreferences:
 
             if not entry['reported']:
                 raise AppError(
-                    'This browser has not reported its current local preferences yet. Wait for the browser to attach and report before updating.',
+                    'This browser has not reported its current local preferences. ' + BRIDGE_NOTE,
                     409,
                     code='client_preferences_unreported',
                 )
@@ -557,7 +608,7 @@ class ClientPreferences:
                     'stored': False,
                     'activated': False,
                     'command': copy.deepcopy(command),
-                    'current': copy.deepcopy(entry['values']),
+                    'current': self._observed(identity)['values'],
                     'requested': copy.deepcopy(after),
                 },
                 'effects': [{'type': 'client.preferences.command', 'clientId': identity, 'command': copy.deepcopy(command)}],

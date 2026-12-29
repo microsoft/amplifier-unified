@@ -7,7 +7,20 @@ from pathlib import Path
 import pytest
 
 from amplifier_web import settings_navigation as nav
+from amplifier_web.client_preferences import CATALOG_CONTROL_KEYS, PREFERENCE_SPECS
 from amplifier_web.service import AppService
+
+# Exact shipped client titles for targets outside Settings.
+NON_SETTINGS_LABELS = {
+    'memory': ('Memory & past work', ['Chat', 'Advanced', 'Memory & past work']),
+    'chat-models': ('Model & tools', ['Chat', 'Advanced', 'Model & tools']),
+    'chat-advanced': ('Advanced', ['Chat', 'Advanced']),
+    'session-details': ('Chat info', ['Chat', 'Chat info']),
+    'canvas-outputs': ('Outputs & review', ['Canvas', 'Chat overview', 'Outputs & review']),
+    'canvas-publishing': ('Publishing', ['Canvas', 'Chat overview', 'Publishing']),
+}
+# Bounded overviews carry settingsUI on every read (20k budget for the whole overview).
+SETTINGS_STATE_BUDGET = 5_000
 
 
 def _shipped_catalog() -> dict:
@@ -16,6 +29,21 @@ def _shipped_catalog() -> dict:
 
 def _shipped_build() -> dict:
     return json.loads(nav.BUILD_PATH.read_text(encoding='utf-8'))
+
+
+def _shipped_app_bundle() -> str:
+    bundles = sorted((nav.CATALOG_PATH.parent / 'assets').glob('app-*.js'))
+    assert bundles, 'shipped app bundle is missing'
+    return '\n'.join(path.read_text(encoding='utf-8') for path in bundles)
+
+
+@pytest.fixture
+async def registered_actions(tmp_path):
+    service = AppService(tmp_path / 'data', workspace=tmp_path)
+    try:
+        yield {item['name'] for item in service.get_actions()}
+    finally:
+        await service.close()
 
 
 def test_global_pages_match_shipped_settings_catalog_exactly():
@@ -60,18 +88,16 @@ def test_settings_catalog_and_settings_ui_expose_exact_grouped_hierarchy_and_bre
         }
         for cat in catalog['categories']
     ]
-    actual_ui_cats = [
-        {
-            'id': cat['id'],
-            'title': cat['title'],
-            'pages': [(p['id'], p['title'], p.get('parent')) for p in cat['pages']],
-        }
-        for cat in ui['categories']
-    ]
     assert actual_catalog_cats == expected_categories
-    assert actual_ui_cats == expected_categories
     assert catalog['advancedGroups'] == raw['advancedGroups']
-    assert ui['advancedGroups'] == raw['advancedGroups']
+
+    # settingsUI carries one compact page list with category/parent metadata only.
+    assert [(p['id'], p['title'], p.get('category'), p.get('parent')) for p in ui['pages']] == [
+        (p['id'], p['title'], cat['title'], p.get('parent'))
+        for cat in raw['categories'] for p in cat['pages']
+    ]
+    assert not {'categories', 'pageDetails', 'advancedGroups', 'navigationTargets'} & set(ui)
+    assert ui['chatPages'] == nav.CHAT_PAGES
 
     # Parent/tab hierarchy is reflected accurately in breadcrumbs (never flat legacy labels).
     by_id = {entry['id']: entry for entry in catalog['entries']}
@@ -90,62 +116,116 @@ def test_settings_catalog_and_settings_ui_expose_exact_grouped_hierarchy_and_bre
     assert ui_legacy['page'] == 'computers'
     assert ui_legacy['breadcrumbs'] == ['Settings', 'Computers & connections', 'Computers']
 
-    # Non-Settings navigation targets are exposed on both /settings/catalog and settingsUI.
-    expected_target_ids = {'memory', 'chat-models', 'chat-advanced', 'session-details', 'canvas-outputs', 'canvas-publishing'}
-    assert {t['id'] for t in catalog['navigationTargets']} == expected_target_ids
-    assert {t['id'] for t in ui['navigationTargets']} == expected_target_ids
-    for tid in expected_target_ids:
-        assert tid in by_id
-        assert by_id[tid]['breadcrumbs'][0] in {'Chat options', 'Canvas'}
+    # Non-Settings targets use the shipped client titles verbatim.
+    assert {t['id']: (t['label'], t['breadcrumbs']) for t in catalog['navigationTargets']} == NON_SETTINGS_LABELS
+    for tid, (label, crumbs) in NON_SETTINGS_LABELS.items():
+        assert (by_id[tid]['label'], by_id[tid]['breadcrumbs']) == (label, crumbs)
+    fallback = {row['id']: row for row in nav._fallback_entries()}
+    for tid, (label, crumbs) in NON_SETTINGS_LABELS.items():
+        assert (fallback[tid]['label'], fallback[tid]['breadcrumbs']) == (label, crumbs)
 
-    # Versioned staleness/reconciliation metadata matches shipped catalog & build.json.
-    for payload in (catalog['reconciliation'], ui['reconciliation']):
-        assert payload['status'] == 'synchronized'
-        assert payload['stale'] is False
-        assert payload['source'] == 'client'
-        assert payload['catalogVersion'] == raw['version']
-        assert payload['clientBuildVersion'] == build['version']
-        assert payload['clientBuildId'] == build['id']
-        assert payload['missingFromGlobalPages'] == []
-        assert payload['extraInGlobalPages'] == []
+    # Versioned staleness/reconciliation metadata states what it actually compared.
+    payload = catalog['reconciliation']
+    assert payload['status'] == 'synchronized'
+    assert payload['stale'] is False
+    assert payload['coverage'] == 'settings_page_ids'
+    assert payload['source'] == 'client'
+    assert payload['catalogVersion'] == raw['version']
+    assert payload['clientBuildVersion'] == build['version']
+    assert payload['clientBuildId'] == build['id']
+    assert payload['missingFromGlobalPages'] == []
+    assert payload['extraInGlobalPages'] == []
+    assert ui['reconciliation'] == {'status': 'synchronized', 'stale': False, 'coverage': 'settings_page_ids'}
     assert ui['catalogRevision'] == catalog['revision']
-    assert ui['catalogVersion'] == raw['version']
 
 
-def test_every_catalog_entry_has_actions_or_explicit_structured_justification():
-    """No /settings/catalog entry may omit readActions or writeActions without an explicit structured justification."""
+def test_settings_state_stays_within_the_bounded_overview_budget():
     nav._load_catalog.cache_clear()
-    catalog = nav.settings_catalog()
-    violations = []
-    for entry in catalog['entries']:
-        justifications = entry.get('emptyActionJustifications') or {}
-        for side, field in (('read', 'readActions'), ('write', 'writeActions')):
-            actions = entry.get(field)
-            if not actions:
-                item = justifications.get(side)
-                if not (
-                    isinstance(item, dict)
-                    and isinstance(item.get('code'), str) and item['code'].strip()
-                    and isinstance(item.get('reason'), str) and len(item['reason'].strip()) >= 12
-                ):
-                    violations.append((entry['id'], side, item))
-    assert violations == [], f'Unjustified empty readActions/writeActions entries: {violations}'
+    for page in nav.GLOBAL_PAGES:
+        state = {'view': {'panel': 'settings', 'settingsExpanded': [page], 'setupJourney': 'manual'}}
+        assert len(json.dumps(nav.settings_state(state), ensure_ascii=False)) < SETTINGS_STATE_BUDGET, page
 
 
-def test_all_advertised_catalog_actions_exist_in_app_service(tmp_path):
-    """Every readAction/writeAction advertised by /settings/catalog (and fallback) must exist in AppService.get_actions()."""
-    service = AppService(tmp_path / 'data')
-    registered = {item['name'] for item in service.get_actions()}
+def test_shipped_and_fallback_catalogs_have_complete_honest_action_coverage(registered_actions):
+    """Every side is a registered action or a justification that hides no registered action."""
     nav._load_catalog.cache_clear()
-
     for label, entries in (('client', nav.settings_catalog()['entries']), ('fallback', nav._fallback_entries())):
-        missing = [
-            (entry['id'], action)
-            for entry in entries
-            for action in (*entry.get('readActions', []), *entry.get('writeActions', []))
-            if action not in registered
-        ]
-        assert missing == [], f'Unknown actions advertised in {label} catalog: {missing}'
+        assert nav.action_coverage_violations(entries, registered_actions) == [], label
+
+
+def test_coverage_validator_rejects_broken_fixtures(registered_actions):
+    justified = {'write': {'code': 'no-writes', 'reason': 'This surface has no direct writes.'}}
+
+    def entry(reason=None, **changes):
+        value = {'id': 'x', 'readActions': ['history.list'], 'writeActions': [],
+                 'emptyActionJustifications': justified}
+        if reason is not None:
+            value['emptyActionJustifications'] = {'write': {'code': 'gap', 'reason': reason}}
+        return {**value, **changes}
+
+    assert nav.action_coverage_violations([entry()], registered_actions) == []
+    cases = [
+        (entry(emptyActionJustifications={}), 'missing justification'),
+        (entry(emptyActionJustifications={'write': {'code': 'gap', 'reason': 'short'}}), 'missing justification'),
+        (entry(writeActions=['history.invented']), 'unregistered action: history.invented'),
+        (entry('Limits are updated via modelCapacity.set.'), 'justification cites registered action: modelCapacity.set'),
+        (entry('Automations are changed by schedule.* actions.'), 'justification cites registered action: schedule.*'),
+    ]
+    for broken, problem in cases:
+        assert nav.action_coverage_violations([broken], registered_actions) == [('x', 'write', problem)]
+
+
+def test_preference_specs_match_shipped_client_storage_contract():
+    """Keys, fields, enums, ranges and defaults are the shipped client's, not invented."""
+    layout = 'amplifier.chat.layout.v1'
+    starts = ('layout', 'open', 'closed')
+    assert {
+        key: (spec['storageKey'], spec.get('storageField'),
+              spec['values'] if spec['type'] == 'enum' else (spec['minimum'], spec['maximum']), spec['default'])
+        for key, spec in PREFERENCE_SPECS.items()
+    } == {
+        'enterReturnKey': ('amplifier.composer.returnKey.v1', None, ('automatic', 'newline', 'send'), 'automatic'),
+        'sendScrollBehavior': ('amplifier.chat.sendScroll.v1', None, ('pin', 'follow'), 'pin'),
+        'chatWidth': (layout, 'widthMode', ('fixed', 'percentage', 'full'), 'fixed'),
+        'chatWidthPercent': (layout, 'percentage', (50, 100), 100),
+        'chatWidthPixels': (layout, 'width', (480, 2400), 960),
+        'navigationStarts': (layout, 'navigation', starts, 'layout'),
+        'canvasStarts': (layout, 'canvas', starts, 'layout'),
+        'dictationVisibility': ('amplifier.dictation.visibility', None, ('auto', 'show', 'hide'), 'auto'),
+    }
+    bundle = _shipped_app_bundle()
+    for spec in PREFERENCE_SPECS.values():
+        assert spec['storageKey'] in bundle
+    # amplifier.chat.return.v1 is the client's reading position, not the Return key.
+    assert 'amplifier.chat.return.v1' not in {spec['storageKey'] for spec in PREFERENCE_SPECS.values()}
+    assert '{widthMode:"fixed",width:960,percentage:100,navigation:"layout",canvas:"layout"}' in bundle
+
+    # Every shipped browser-local control without its own actions is bridged.
+    unbridged = {
+        row['id'] for row in nav.settings_catalog()['entries']
+        if row.get('storage') == 'This browser' and not (row['readActions'] and row['writeActions'])
+    }
+    assert unbridged == set()
+    shipped_ids = {row['id'] for row in nav.settings_catalog()['entries']}
+    assert set(CATALOG_CONTROL_KEYS) <= shipped_ids
+
+
+def test_client_declared_actions_are_not_overwritten_by_the_bridge(tmp_path, monkeypatch):
+    file = tmp_path / 'settings-catalog.json'
+    file.write_text(json.dumps({'categories': [{'id': 'general', 'title': 'General', 'pages': [{
+        'id': 'chat-input', 'title': 'Chat & input', 'readActions': ['providers.list'],
+        'writeActions': ['providers.save'], 'sections': [{'title': 'Writing', 'controls': [
+            {'label': 'Enter / Return key', 'storage': 'Account',
+             'readActions': ['account.read'], 'writeActions': ['account.write']},
+            {'label': 'When sending a message', 'readActions': ['account.read'], 'writeActions': []},
+        ]}]}]}]}), encoding='utf-8')
+    monkeypatch.setattr(nav, 'CATALOG_PATH', file)
+    by_id = {row['id']: row for row in nav.settings_catalog()['entries']}
+    declared = by_id['chat-input.enter-return-key']
+    assert (declared['readActions'], declared['writeActions']) == (['account.read'], ['account.write'])
+    assert declared['storage'] == 'Account' and 'preferenceKeys' not in declared
+    partial = by_id['chat-input.when-sending-a-message']
+    assert (partial['readActions'], partial['writeActions']) == (['account.read'], ['client.preferences.update'])
 
 
 def test_drift_detection_flags_unjustified_empty_actions_and_global_page_drift(tmp_path, monkeypatch):

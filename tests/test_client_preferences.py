@@ -1,10 +1,14 @@
 """Tests for the generic host-side browser-local preference bridge."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 import pytest
 
+from amplifier_web.auth import SESSION_COOKIE, new_session
 from amplifier_web.client_preferences import DEFAULTS, PREFERENCE_SPECS
 from amplifier_web.errors import AppError
+from amplifier_web.prompt_suggestions import BROWSER
 from amplifier_web.server import create_app
 from amplifier_web.service import AppService
 from test_service import Runtime
@@ -27,6 +31,30 @@ async def app(tmp_path):
     await service.close()
 
 
+@contextmanager
+def signed_in(service: AppService, client_id: str, *, valid: bool = True):
+    """The context the HTTP adapter sets for a cookie-authenticated browser request."""
+    token = BROWSER.set({'principal': 'test-browser', 'valid': lambda: valid})
+    try:
+        with service.clients.bind(client_id):
+            yield
+    finally:
+        BROWSER.reset(token)
+
+
+async def _report(app: AppService, client_id: str, **args):
+    with signed_in(app, client_id):
+        return await app.dispatch(
+            'client.preferences.report',
+            {'generation': 1, 'revision': 1, 'values': {}, 'status': 'ready', **args},
+            origin='ui',
+        )
+
+
+async def _agent(app: AppService, action: str, **args):
+    return await app.app_bridge('dispatch', {'action': 'client.preferences.' + action, 'args': args}, session_id(app))
+
+
 def session_id(service: AppService) -> str:
     return service.state['sessions'][0]['id']
 
@@ -47,7 +75,7 @@ async def _report_ready(
     revision: int = 1,
     storage_version: str = 'v1',
 ):
-    with app.clients.bind(client_id):
+    with signed_in(app, client_id):
         return await app.dispatch(
             'client.preferences.report',
             {
@@ -70,15 +98,15 @@ async def test_browser_local_preferences_end_to_end_round_trip_and_sse_delivery(
 
     # Browser A reports initial localStorage preferences.
     ready = await _report_ready(app, 'browser-a', {
-        'enterReturnKey': 'send',
-        'sendScrollBehavior': 'bottom',
-        'chatWidth': 'normal',
-        'chatWidthPercent': 72,
+        'enterReturnKey': 'automatic',
+        'sendScrollBehavior': 'pin',
+        'chatWidth': 'fixed',
+        'chatWidthPercent': 100,
     })
     assert ready['accepted'] is True
     assert ready['result']['reported'] is True
-    assert ready['result']['values']['enterReturnKey'] == 'send'
-    assert ready['result']['values']['sendScrollBehavior'] == 'bottom'
+    assert ready['result']['values']['enterReturnKey'] == 'automatic'
+    assert ready['result']['values']['sendScrollBehavior'] == 'pin'
     _drain(q_a)
     _drain(q_b)
 
@@ -89,7 +117,7 @@ async def test_browser_local_preferences_end_to_end_round_trip_and_sse_delivery(
         sid,
     )
     assert read_res['accepted'] is True
-    assert read_res['result']['values'] == {'enterReturnKey': 'send', 'sendScrollBehavior': 'bottom'}
+    assert read_res['result']['values'] == {'enterReturnKey': 'automatic', 'sendScrollBehavior': 'pin'}
     assert read_res['result']['revision'] == 1
 
     # Agent requests updating Enter/Return key + scroll behavior + chat width on Browser A.
@@ -101,8 +129,8 @@ async def test_browser_local_preferences_end_to_end_round_trip_and_sse_delivery(
                 'clientId': 'browser-a',
                 'patch': {
                     'enterReturnKey': 'newline',
-                    'sendScrollBehavior': 'top',
-                    'chatWidth': 'custom',
+                    'sendScrollBehavior': 'follow',
+                    'chatWidth': 'percentage',
                     'chatWidthPercent': 85,
                 },
                 'expectedRevision': 1,
@@ -119,12 +147,12 @@ async def test_browser_local_preferences_end_to_end_round_trip_and_sse_delivery(
     assert cmd['clientId'] == 'browser-a'
     assert cmd['patch'] == {
         'enterReturnKey': 'newline',
-        'sendScrollBehavior': 'top',
-        'chatWidth': 'custom',
+        'sendScrollBehavior': 'follow',
+        'chatWidth': 'percentage',
         'chatWidthPercent': 85,
     }
     assert set(cmd['storageKeys']) == {
-        'amplifier.chat.return.v1',
+        'amplifier.composer.returnKey.v1',
         'amplifier.chat.sendScroll.v1',
         'amplifier.chat.layout.v1',
     }
@@ -147,7 +175,7 @@ async def test_browser_local_preferences_end_to_end_round_trip_and_sse_delivery(
     assert snap_b['clientPreferences']['command'] is None
 
     # Browser A writes localStorage and acknowledges with observed values.
-    with app.clients.bind('browser-a'):
+    with signed_in(app, 'browser-a'):
         ack = await app.dispatch(
             'client.preferences.report',
             {
@@ -157,8 +185,8 @@ async def test_browser_local_preferences_end_to_end_round_trip_and_sse_delivery(
                 'storageVersion': 'v2',
                 'values': {
                     'enterReturnKey': 'newline',
-                    'sendScrollBehavior': 'top',
-                    'chatWidth': 'custom',
+                    'sendScrollBehavior': 'follow',
+                    'chatWidth': 'percentage',
                     'chatWidthPercent': 85,
                 },
                 'commandId': cmd['id'],
@@ -176,7 +204,7 @@ async def test_browser_local_preferences_end_to_end_round_trip_and_sse_delivery(
     assert ack_pushed_a, 'browser-a SSE queue must receive cleared command snapshot on ACK'
     assert ack_pushed_a[-1]['clientPreferences']['command'] is None
     assert ack_pushed_a[-1]['clientPreferences']['values']['enterReturnKey'] == 'newline'
-    assert ack_pushed_a[-1]['clientPreferences']['values']['sendScrollBehavior'] == 'top'
+    assert ack_pushed_a[-1]['clientPreferences']['values']['sendScrollBehavior'] == 'follow'
 
     # Subsequent agent read sees the confirmed values and cleared pending command.
     after_read = await app.app_bridge(
@@ -185,8 +213,8 @@ async def test_browser_local_preferences_end_to_end_round_trip_and_sse_delivery(
         sid,
     )
     assert after_read['result']['values']['enterReturnKey'] == 'newline'
-    assert after_read['result']['values']['sendScrollBehavior'] == 'top'
-    assert after_read['result']['values']['chatWidth'] == 'custom'
+    assert after_read['result']['values']['sendScrollBehavior'] == 'follow'
+    assert after_read['result']['values']['chatWidth'] == 'percentage'
     assert after_read['result']['values']['chatWidthPercent'] == 85
     assert after_read['result']['revision'] == 2
     assert after_read['result']['command'] is None
@@ -195,8 +223,8 @@ async def test_browser_local_preferences_end_to_end_round_trip_and_sse_delivery(
 async def test_browser_local_preferences_isolation_between_clients(app):
     """Updates to browser-a never mutate browser-b."""
     sid = session_id(app)
-    await _report_ready(app, 'browser-a', {'enterReturnKey': 'send', 'sendScrollBehavior': 'bottom'})
-    await _report_ready(app, 'browser-b', {'enterReturnKey': 'send', 'sendScrollBehavior': 'bottom'})
+    await _report_ready(app, 'browser-a', {'enterReturnKey': 'automatic', 'sendScrollBehavior': 'pin'})
+    await _report_ready(app, 'browser-b', {'enterReturnKey': 'automatic', 'sendScrollBehavior': 'pin'})
 
     upd = await app.app_bridge(
         'dispatch',
@@ -204,7 +232,7 @@ async def test_browser_local_preferences_isolation_between_clients(app):
         sid,
     )
     cmd_id = upd['result']['command']['id']
-    with app.clients.bind('browser-a'):
+    with signed_in(app, 'browser-a'):
         await app.dispatch(
             'client.preferences.report',
             {'clientId': 'browser-a', 'generation': 1, 'revision': 2, 'values': {'enterReturnKey': 'newline'}, 'commandId': cmd_id, 'status': 'stored'},
@@ -214,7 +242,7 @@ async def test_browser_local_preferences_isolation_between_clients(app):
     read_a = await app.app_bridge('dispatch', {'action': 'client.preferences.read', 'args': {'clientId': 'browser-a'}}, sid)
     read_b = await app.app_bridge('dispatch', {'action': 'client.preferences.read', 'args': {'clientId': 'browser-b'}}, sid)
     assert read_a['result']['values']['enterReturnKey'] == 'newline'
-    assert read_b['result']['values']['enterReturnKey'] == 'send'
+    assert read_b['result']['values']['enterReturnKey'] == 'automatic'
 
 
 async def test_fail_closed_refusal_on_unknown_preference_keys_and_invalid_values(app):
@@ -267,14 +295,12 @@ async def test_fail_closed_refusal_on_unknown_preference_keys_and_invalid_values
         )
     assert exc_bad_width.value.status == 400
 
-    # Wrong type (string for boolean).
-    with pytest.raises(AppError) as exc_bad_bool:
-        await app.app_bridge(
-            'dispatch',
-            {'action': 'client.preferences.update', 'args': {'clientId': 'browser-a', 'patch': {'dictationEnabled': 'yes'}}},
-            sid,
-        )
-    assert exc_bad_bool.value.status == 400
+    # Values the shipped client never stores, and invented keys.
+    for patch in ({'dictationVisibility': True}, {'sendScrollBehavior': 'bottom'}, {'chatWidth': 'custom'},
+                  {'navigationStarts': 'collapsed'}, {'chatWidthPixels': 479}, {'dictationEnabled': True}):
+        with pytest.raises(AppError) as exc_invented:
+            await _agent(app, 'update', clientId='browser-a', patch=patch)
+        assert exc_invented.value.status == 400, patch
 
     # Empty patch rejected.
     with pytest.raises(AppError) as exc_empty:
@@ -382,15 +408,15 @@ async def test_fail_closed_refusal_on_unattached_missing_wrong_or_non_web_client
     # Wrong client attempting to report/acknowledge browser-a's command fails closed.
     upd = await app.app_bridge(
         'dispatch',
-        {'action': 'client.preferences.update', 'args': {'clientId': 'browser-a', 'patch': {'sendScrollBehavior': 'top'}}},
+        {'action': 'client.preferences.update', 'args': {'clientId': 'browser-a', 'patch': {'sendScrollBehavior': 'follow'}}},
         sid,
     )
     cmd_id = upd['result']['command']['id']
-    with app.clients.bind('browser-b'):
+    with signed_in(app, 'browser-b'):
         with pytest.raises(AppError) as exc_wrong_ack:
             await app.dispatch(
                 'client.preferences.report',
-                {'clientId': 'browser-b', 'generation': 1, 'revision': 2, 'values': {'sendScrollBehavior': 'top'}, 'commandId': cmd_id, 'status': 'stored'},
+                {'clientId': 'browser-b', 'generation': 1, 'revision': 2, 'values': {'sendScrollBehavior': 'follow'}, 'commandId': cmd_id, 'status': 'stored'},
                 origin='ui',
             )
     assert exc_wrong_ack.value.status == 409
@@ -445,10 +471,20 @@ async def test_fail_closed_on_unbound_http_or_non_ui_report_spoofing(authenticat
         q_a = service.subscribe()
     try:
         client = await authenticated_client(web_app)
-        # Legit bound browser HTTP report succeeds.
-        res_ok = await client.post(
+        cookie = f'{SESSION_COOKIE}={new_session(web_app["session_secret"])}'
+        signed_in_headers = {'Authorization': '', 'Cookie': cookie}
+        # The control token is not a browser, even when it names an attached client.
+        res_bearer = await client.post(
             '/api/actions',
             headers={'X-Amplifier-Client': 'browser-a'},
+            json={'action': 'client.preferences.report', 'args': {
+                'generation': 1, 'revision': 1, 'values': {'enterReturnKey': 'send'}, 'status': 'ready'}},
+        )
+        assert res_bearer.status == 403
+        # Legit bound signed-in browser HTTP report succeeds.
+        res_ok = await client.post(
+            '/api/actions',
+            headers={'X-Amplifier-Client': 'browser-a', **signed_in_headers},
             json={
                 'action': 'client.preferences.report',
                 'args': {
@@ -456,7 +492,7 @@ async def test_fail_closed_on_unbound_http_or_non_ui_report_spoofing(authenticat
                     'generation': 1,
                     'revision': 1,
                     'storageVersion': 'v1',
-                    'values': {'enterReturnKey': 'send', 'sendScrollBehavior': 'bottom'},
+                    'values': {'enterReturnKey': 'automatic', 'sendScrollBehavior': 'pin'},
                     'status': 'ready',
                 },
             },
@@ -480,6 +516,7 @@ async def test_fail_closed_on_unbound_http_or_non_ui_report_spoofing(authenticat
         # Unbound HTTP POST /api/actions (no X-Amplifier-Client) attempting to forge ACK fails closed with 403.
         res_unbound = await client.post(
             '/api/actions',
+            headers=signed_in_headers,
             json={
                 'action': 'client.preferences.report',
                 'args': {
@@ -500,7 +537,7 @@ async def test_fail_closed_on_unbound_http_or_non_ui_report_spoofing(authenticat
         service.clients.attach('browser-b', kind='web')
         res_cross = await client.post(
             '/api/actions',
-            headers={'X-Amplifier-Client': 'browser-b'},
+            headers={'X-Amplifier-Client': 'browser-b', **signed_in_headers},
             json={
                 'action': 'client.preferences.report',
                 'args': {
@@ -516,7 +553,7 @@ async def test_fail_closed_on_unbound_http_or_non_ui_report_spoofing(authenticat
         assert res_cross.status == 403
 
         # Direct origin='user' report (even with bound client) fails closed with 403.
-        with service.clients.bind('browser-a'):
+        with signed_in(service, 'browser-a'):
             with pytest.raises(AppError) as exc_user:
                 await service.dispatch(
                     'client.preferences.report',
@@ -535,7 +572,7 @@ async def test_fail_closed_on_unbound_http_or_non_ui_report_spoofing(authenticat
 
         # Verify browser-a's pending command and values were untouched by spoof attempts.
         read = await service.app_bridge('dispatch', {'action': 'client.preferences.read', 'args': {'clientId': 'browser-a'}}, sid)
-        assert read['result']['values']['enterReturnKey'] == 'send'
+        assert read['result']['values']['enterReturnKey'] == 'automatic'
         assert read['result']['command']['id'] == cmd_id
     finally:
         service.unsubscribe(q_a)
@@ -602,3 +639,89 @@ async def test_all_documented_preference_keys_are_schema_advertised(app):
     assert 'client.preferences.report' in actions
     update_props = actions['client.preferences.update']['inputSchema']['properties']['patch']['properties']
     assert set(update_props) == set(PREFERENCE_SPECS)
+
+
+async def test_unreported_browser_values_are_null_not_host_defaults(app):
+    read = (await _agent(app, 'read', clientId='browser-a'))['result']
+    assert read['values'] is None
+    assert read['reported'] is False
+    assert read['availability'] == 'awaiting_client_report'
+    assert 'client-side preference bridge support' in read['note']
+    assert read['defaults'] == DEFAULTS
+    with app.clients.bind('browser-a'):
+        assert app.get_state()['clientPreferences']['values'] is None
+
+
+@pytest.mark.parametrize('report', [
+    {'status': 'failed', 'error': 'Storage unavailable'},
+    {'status': 'ready', 'values': {}},
+])
+async def test_failed_or_empty_initial_report_does_not_count_as_reported(app, report):
+    result = (await _report(app, 'browser-a', **report))['result']
+    assert result['reported'] is False and result['values'] is None
+    assert result['lastError'] == report.get('error')
+    with pytest.raises(AppError) as refused:
+        await _agent(app, 'update', clientId='browser-a', patch={'enterReturnKey': 'send'})
+    assert refused.value.code == 'client_preferences_unreported'
+
+
+async def test_only_observed_values_are_returned_and_a_new_document_starts_clean(app):
+    await _report_ready(app, 'browser-a')
+    result = (await _report(app, 'browser-a', generation=2, values={'enterReturnKey': 'send'}))['result']
+    assert result['values'] == {**{key: None for key in PREFERENCE_SPECS}, 'enterReturnKey': 'send'}
+    assert result['availability'] == 'reported_live'
+
+
+async def test_session_only_subscription_is_not_a_live_browser_stream(app):
+    await _report_ready(app, 'browser-a')
+    app.unsubscribe(app._test_queues['browser-a'])
+    with app.clients.bind('browser-a'):
+        session_queue = app.subscribe(session_id=session_id(app))
+    try:
+        read = (await _agent(app, 'read', clientId='browser-a'))['result']
+        assert read['connected'] is False and read['availability'] == 'reported_disconnected'
+        with pytest.raises(AppError) as refused_update:
+            await _agent(app, 'update', clientId='browser-a', patch={'enterReturnKey': 'send'})
+        assert refused_update.value.code == 'client_disconnected'
+        with pytest.raises(AppError) as refused_report:
+            await _report(app, 'browser-a', revision=2, values=dict(DEFAULTS))
+        assert refused_report.value.code == 'client_disconnected'
+        assert session_queue.empty()
+    finally:
+        app.unsubscribe(session_queue)
+
+
+async def test_acknowledgement_needs_every_patched_value_observed_in_the_command_generation(app):
+    await _report_ready(app, 'browser-a')
+    # The cached value already equals the patch; that is not evidence of a write.
+    patch = {'enterReturnKey': 'automatic', 'canvasStarts': 'open'}
+    command = (await _agent(app, 'update', clientId='browser-a', patch=patch))['result']['command']
+    ack = {'revision': 2, 'commandId': command['id'], 'status': 'stored'}
+    for values in ({}, {'canvasStarts': 'open'}):
+        with pytest.raises(AppError) as unconfirmed:
+            await _report(app, 'browser-a', values=values, **ack)
+        assert unconfirmed.value.code == 'unconfirmed_preference_values'
+    with pytest.raises(AppError) as other_document:
+        await _report(app, 'browser-a', generation=2, values=patch, **ack)
+    assert other_document.value.code == 'stale_command_generation'
+    read = (await _agent(app, 'read', clientId='browser-a'))['result']
+    assert read['command']['id'] == command['id'] and read['values']['canvasStarts'] == 'layout'
+    result = (await _report(app, 'browser-a', values=patch, **ack))['result']
+    assert result['stored'] is True and result['values']['canvasStarts'] == 'open'
+
+
+async def test_report_requires_a_signed_in_browser_that_owns_the_client(app):
+    args = {'generation': 1, 'revision': 1, 'values': dict(DEFAULTS), 'status': 'ready'}
+    with app.clients.bind('browser-a'):
+        with pytest.raises(AppError) as anonymous:
+            await app.dispatch('client.preferences.report', args, origin='ui')
+    assert anonymous.value.code == 'browser_report_only'
+    with signed_in(app, 'browser-a', valid=False):
+        with pytest.raises(AppError) as expired:
+            await app.dispatch('client.preferences.report', args, origin='ui')
+    assert expired.value.code == 'browser_report_only'
+    app.clients.records['browser-a']['deviceOwner'] = 'paired-device'
+    with pytest.raises(AppError) as device:
+        await _report(app, 'browser-a', values=dict(DEFAULTS))
+    assert device.value.code == 'client_ownership'
+    assert (await _agent(app, 'read', clientId='browser-a'))['result']['reported'] is False

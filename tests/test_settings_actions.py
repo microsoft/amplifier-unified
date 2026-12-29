@@ -20,7 +20,7 @@ async def test_settings_catalog_is_single_passive_call(app, monkeypatch):
     assert row['breadcrumbs'][0] == 'Settings' and result['revision']
     assert row['readActions'] == ['client.preferences.read']
     assert row['writeActions'] == ['client.preferences.update']
-    assert row['preferenceKeys'] == ['chatWidth', 'chatWidthPercent']
+    assert row['preferenceKeys'] == ['chatWidth', 'chatWidthPercent', 'chatWidthPixels']
     assert row['storage'] == 'This browser' and row['scope'] == 'This browser'
 
 
@@ -30,13 +30,13 @@ async def test_settings_catalog_preserves_control_action_boundaries(app):
     # Browser-local controls are routed through the generic client.preferences.*
     # host bridge instead of falsely inheriting page-level host actions.
     expected_browser_controls = {
-        'appearance.chat-width': ['chatWidth', 'chatWidthPercent'],
+        'appearance.chat-width': ['chatWidth', 'chatWidthPercent', 'chatWidthPixels'],
         'appearance.navigation-starts': ['navigationStarts'],
         'appearance.canvas-starts': ['canvasStarts'],
         'chat-input.enter-return-key': ['enterReturnKey'],
         'chat-input.when-sending-a-message': ['sendScrollBehavior'],
-        'voice.dictation': ['dictationEnabled'],
-        'voice.microphone-in-the-message-box': ['microphoneInComposer'],
+        'voice.dictation': ['dictationVisibility'],
+        'voice.microphone-in-the-message-box': ['dictationVisibility'],
     }
     for control_id, pref_keys in expected_browser_controls.items():
         row = by_id[control_id]
@@ -131,7 +131,7 @@ def test_settings_catalog_fallback_is_explicit_and_usable(tmp_path, monkeypatch,
     assert plan['source'] == 'fallback' and plan['total'] == 1
     assert plan['entries'][0]['readActions'] == ['appearance.preferences.read']
     assert plan['entries'][0]['writeActions'] == ['appearance.preferences.update']
-    assert navigation.resolve_breadcrumb('memory') == 'Chat options → Advanced → Memory & past work'
+    assert navigation.resolve_breadcrumb('memory') == 'Chat → Advanced → Memory & past work'
     for query in (False, {}, 'x' * 501):
         with pytest.raises(ValueError, match='Settings query'):
             navigation.settings_catalog(query)

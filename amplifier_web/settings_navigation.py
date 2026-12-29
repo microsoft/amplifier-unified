@@ -4,41 +4,54 @@ from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
+import re
 
 from .client_preferences import CATALOG_CONTROL_KEYS as CLIENT_PREFERENCE_CONTROLS
-from .client_preferences import preference_catalog_metadata
+from .client_preferences import PREFERENCE_SPECS, preference_catalog_metadata
 
 CATALOG_PATH = Path(__file__).parent / 'static' / 'settings-catalog.json'
 BUILD_PATH = Path(__file__).parent / 'static' / 'build.json'
 
-# Canonical host-level action-gap justifications for catalog entries whose
-# readActions or writeActions are intentionally empty. Any entry with empty
-# readActions or writeActions MUST carry a structured justification object
-# ({code, reason, scope, ...}) — drift tests enforce that no entry omits
-# readActions/writeActions without one.
-_HOST_CONTROL_ACTION_OVERRIDES: dict[str, dict[str, object]] = {
-    # Browser-local controls operable via the host-side client.preferences.* bridge.
-    control_id: {
-        'readActions': ['client.preferences.read'],
-        'writeActions': ['client.preferences.update'],
-        'preferenceKeys': list(keys),
-        'storage': 'This browser',
-        'scope': 'This browser',
-    }
-    for control_id, keys in CLIENT_PREFERENCE_CONTROLS.items()
+# Browser-local controls are operated through the client.preferences.* bridge.
+_BRIDGE_ACTIONS = {
+    'readActions': ('client.preferences.read',),
+    'writeActions': ('client.preferences.update',),
+}
+
+_CAPACITY = (('modelCapacity.read',), ('modelCapacity.set',))
+_SMART_TOOLS_READ = (('smartTools.catalog',), ())
+_TERMINAL = (('terminal.devices',), ('terminal.prepare', 'terminal.revoke'))
+_SCHEDULE = (('schedule.list', 'schedule.overview'),
+             ('schedule.create', 'schedule.update', 'schedule.pause', 'schedule.resume', 'schedule.cancel'))
+
+# Registered host actions for entries where the client catalog declares none,
+# as (readActions, writeActions). They fill empty sides only; anything the
+# client catalog declares itself is kept.
+_HOST_ACTIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    'overview': (('providers.list', 'routing.list'), ()),
+    'automation': (_TERMINAL[0] + _SCHEDULE[0], _TERMINAL[1] + _SCHEDULE[1]),
+    'automation.terminal-commands': _TERMINAL,
+    'automation.scheduled-automations': _SCHEDULE,
+    'smart-tools.installed-smart-tools': _SMART_TOOLS_READ,
+    'smart-tools.mcp-connections': _SMART_TOOLS_READ,
+    'tool-connections': _SMART_TOOLS_READ,
+    'tool-connections.mcp-connections': _SMART_TOOLS_READ,
+    'model-capacity': _CAPACITY,
+    'model-capacity.maximum-waiting-model-calls': _CAPACITY,
+    'model-capacity.maximum-wait-in-seconds': _CAPACITY,
+    'model-capacity.use-unlimited-waiting': _CAPACITY,
+    'repair': (('maintenance.repairInfo',), ()),
+    'diagnostics.diagnostic-capture': (('diagnostics.records',), ()),
+    'history': (('history.list', 'history.shared.list'), ()),
 }
 
 # Explicit, structured justifications keyed by entry ID for entries where
 # readActions and/or writeActions remain intentionally empty.
 _EXPLICIT_EMPTY_ACTION_JUSTIFICATIONS: dict[str, dict[str, dict[str, str]]] = {
     'overview': {
-        'read': {
-            'code': 'navigation-landing-page',
-            'reason': 'Settings overview is an alias landing surface for AI connections; use ai-connections actions (providers.list, routing.list) to read connections.',
-        },
         'write': {
             'code': 'navigation-landing-page',
-            'reason': 'Settings overview performs no direct mutations; manage connections through ai-connections actions.',
+            'reason': 'Settings overview performs no direct changes; manage connections on the AI connections page.',
         },
     },
     'workspaces.default-workspace-folder': {
@@ -51,36 +64,6 @@ _EXPLICIT_EMPTY_ACTION_JUSTIFICATIONS: dict[str, dict[str, dict[str, str]]] = {
         'read': {
             'code': 'state-snapshot-read',
             'reason': 'Sidebar folder-path display preference is exposed passively in get_state (settings.workspaces) without a dedicated read action.',
-        },
-    },
-    'automation': {
-        'read': {
-            'code': 'sub-surface-hub',
-            'reason': 'Terminal & automation links to terminal.devices and schedule.list/schedule.overview workflows rather than a single read action.',
-        },
-        'write': {
-            'code': 'sub-surface-hub',
-            'reason': 'Terminal & automation delegates writes to terminal.prepare/terminal.revoke and schedule.* actions.',
-        },
-    },
-    'automation.terminal-commands': {
-        'read': {
-            'code': 'interactive-surface-action-family',
-            'reason': 'Terminal setup state is inspected via terminal.devices / interactive terminal setup flow.',
-        },
-        'write': {
-            'code': 'interactive-surface-action-family',
-            'reason': 'Terminal setup mutations require interactive terminal.prepare / terminal.revoke confirmation.',
-        },
-    },
-    'automation.scheduled-automations': {
-        'read': {
-            'code': 'conversation-scoped-action-family',
-            'reason': 'Scheduled automations are inspected via schedule.list / schedule.overview in the active conversation context.',
-        },
-        'write': {
-            'code': 'conversation-scoped-action-family',
-            'reason': 'Scheduled automations are created and modified via schedule.create / schedule.update in conversation context.',
         },
     },
     'install-app': {
@@ -103,18 +86,6 @@ _EXPLICIT_EMPTY_ACTION_JUSTIFICATIONS: dict[str, dict[str, dict[str, str]]] = {
             'reason': 'OS app installation must be launched directly by the user.',
         },
     },
-    'smart-tools.installed-smart-tools': {
-        'read': {
-            'code': 'page-catalog-read',
-            'reason': 'Installed Smart Tools are returned by the parent page read action smartTools.catalog.',
-        },
-    },
-    'smart-tools.mcp-connections': {
-        'read': {
-            'code': 'page-catalog-read',
-            'reason': 'MCP connection entries are returned by the parent page read action smartTools.catalog.',
-        },
-    },
     'advanced': {
         'read': {
             'code': 'navigation-hub',
@@ -133,58 +104,6 @@ _EXPLICIT_EMPTY_ACTION_JUSTIFICATIONS: dict[str, dict[str, dict[str, str]]] = {
         'write': {
             'code': 'navigation-hub',
             'reason': 'Advanced index control performs navigation only.',
-        },
-    },
-    'model-capacity': {
-        'read': {
-            'code': 'state-backed-capacity-controls',
-            'reason': 'Model capacity controls are backed by modelCapacity.read and host state.',
-        },
-        'write': {
-            'code': 'state-backed-capacity-controls',
-            'reason': 'Model capacity limits are updated via modelCapacity.set.',
-        },
-    },
-    'model-capacity.maximum-waiting-model-calls': {
-        'read': {
-            'code': 'state-backed-capacity-controls',
-            'reason': 'Maximum waiting model calls is exposed via modelCapacity.read.',
-        },
-        'write': {
-            'code': 'state-backed-capacity-controls',
-            'reason': 'Maximum waiting model calls is updated via modelCapacity.set.',
-        },
-    },
-    'model-capacity.maximum-wait-in-seconds': {
-        'read': {
-            'code': 'state-backed-capacity-controls',
-            'reason': 'Maximum wait duration is exposed via modelCapacity.read.',
-        },
-        'write': {
-            'code': 'state-backed-capacity-controls',
-            'reason': 'Maximum wait duration is updated via modelCapacity.set.',
-        },
-    },
-    'model-capacity.use-unlimited-waiting': {
-        'read': {
-            'code': 'state-backed-capacity-controls',
-            'reason': 'Unlimited waiting toggle is exposed via modelCapacity.read.',
-        },
-        'write': {
-            'code': 'state-backed-capacity-controls',
-            'reason': 'Unlimited waiting toggle is updated via modelCapacity.set.',
-        },
-    },
-    'tool-connections': {
-        'read': {
-            'code': 'shared-smart-tools-catalog',
-            'reason': 'Tool connections are read through smartTools.catalog.',
-        },
-    },
-    'tool-connections.mcp-connections': {
-        'read': {
-            'code': 'shared-smart-tools-catalog',
-            'reason': 'MCP connections are read through smartTools.catalog.',
         },
     },
     'ready-conversations': {
@@ -249,12 +168,6 @@ _EXPLICIT_EMPTY_ACTION_JUSTIFICATIONS: dict[str, dict[str, dict[str, str]]] = {
             'reason': 'Desktop Companion settings are written only through the native companion interface on this computer.',
         },
     },
-    'repair': {
-        'read': {
-            'code': 'state-or-repair-info',
-            'reason': 'Backup & repair diagnostics are surfaced via maintenance.repairInfo / host state.',
-        },
-    },
     'repair.create-full-backup': {
         'read': {
             'code': 'imperative-action-only',
@@ -281,18 +194,6 @@ _EXPLICIT_EMPTY_ACTION_JUSTIFICATIONS: dict[str, dict[str, dict[str, str]]] = {
             'reason': 'Privacy & files summary performs navigation only.',
         },
     },
-    'diagnostics.diagnostic-capture': {
-        'read': {
-            'code': 'page-read-action',
-            'reason': 'Diagnostic capture settings are read via diagnostics.records.',
-        },
-    },
-    'history': {
-        'read': {
-            'code': 'history-query-family',
-            'reason': 'Saved work is queried via history.list / history.shared.list in the history query family.',
-        },
-    },
     'history.import-a-conversation-file': {
         'read': {
             'code': 'imperative-action-only',
@@ -302,7 +203,7 @@ _EXPLICIT_EMPTY_ACTION_JUSTIFICATIONS: dict[str, dict[str, dict[str, str]]] = {
     'storage.review-unused-copies': {
         'write': {
             'code': 'read-only-preview',
-            'reason': 'Review unused copies is a read-only preview action (storage.cleanup.preview); deletion uses storage.cleanup.run.',
+            'reason': 'Review unused copies is a preview that changes nothing; deletion is the separate Clean up now control.',
         },
     },
     'reset': {
@@ -320,15 +221,17 @@ _EXPLICIT_EMPTY_ACTION_JUSTIFICATIONS: dict[str, dict[str, dict[str, str]]] = {
 }
 
 # Non-Settings navigation targets exposed alongside Settings so agents and UI
-# never invent legacy Settings breadcrumbs for Chat options or Canvas Library.
+# never invent legacy Settings breadcrumbs. Labels and breadcrumbs are the
+# shipped client's own titles: the chat header menu is "Chat", and Canvas
+# delivery sections live in its "Chat overview".
 NON_SETTINGS_NAVIGATION_TARGETS: tuple[dict, ...] = (
     {
         'id': 'memory',
         'label': 'Memory & past work',
-        'surface': 'chat-options',
+        'surface': 'chat',
         'panel': 'chat-memory',
         'pageId': 'chat-memory',
-        'breadcrumbs': ['Chat options', 'Advanced', 'Memory & past work'],
+        'breadcrumbs': ['Chat', 'Advanced', 'Memory & past work'],
         'scope': 'workspace',
         'keywords': ['memory', 'recall', 'past work', 'remember'],
         'readActions': ['memory.status', 'memory.list'],
@@ -336,23 +239,23 @@ NON_SETTINGS_NAVIGATION_TARGETS: tuple[dict, ...] = (
     },
     {
         'id': 'chat-models',
-        'label': 'Models & modules',
-        'surface': 'chat-options',
+        'label': 'Model & tools',
+        'surface': 'chat',
         'panel': 'chat-models',
         'pageId': 'chat-models',
-        'breadcrumbs': ['Chat options', 'Models & modules'],
+        'breadcrumbs': ['Chat', 'Advanced', 'Model & tools'],
         'scope': 'conversation',
-        'keywords': ['loaded modules', 'share bundle', 'chat model', 'bundle'],
+        'keywords': ['loaded modules', 'share bundle', 'chat model', 'bundle', 'models'],
         'readActions': ['conversation.configuration'],
         'writeActions': ['conversation.configure'],
     },
     {
         'id': 'chat-advanced',
-        'label': 'Advanced chat options',
-        'surface': 'chat-options',
+        'label': 'Advanced',
+        'surface': 'chat',
         'panel': 'chat-advanced',
         'pageId': 'chat-advanced',
-        'breadcrumbs': ['Chat options', 'Advanced'],
+        'breadcrumbs': ['Chat', 'Advanced'],
         'scope': 'conversation',
         'keywords': ['runtime', 'chat runtime', 'advanced chat'],
         'readActions': ['conversation.configuration'],
@@ -360,11 +263,11 @@ NON_SETTINGS_NAVIGATION_TARGETS: tuple[dict, ...] = (
     },
     {
         'id': 'session-details',
-        'label': 'Conversation details',
-        'surface': 'chat-options',
+        'label': 'Chat info',
+        'surface': 'chat',
         'panel': 'session-details',
         'pageId': 'session-details',
-        'breadcrumbs': ['Chat options', 'Conversation details'],
+        'breadcrumbs': ['Chat', 'Chat info'],
         'scope': 'conversation',
         'keywords': ['conversation', 'session info', 'chat details'],
         'readActions': ['session.inspect'],
@@ -372,30 +275,25 @@ NON_SETTINGS_NAVIGATION_TARGETS: tuple[dict, ...] = (
     },
     {
         'id': 'canvas-outputs',
-        'label': 'Outputs',
-        'surface': 'canvas-library',
-        'panel': 'canvas-library',
+        'label': 'Outputs & review',
+        'surface': 'canvas',
+        'canvasDelivery': 'outputs',
         'pageId': 'outputs',
-        'breadcrumbs': ['Canvas', 'Library', 'Outputs'],
-        'scope': 'workspace',
-        'keywords': ['outputs', 'deliverables', 'canvas outputs'],
-        'readActions': ['outputs.list'],
-        'writeActions': [],
-        'emptyActionJustifications': {
-            'write': {
-                'code': 'read-only-library-view',
-                'reason': 'Canvas Library Outputs is a read/browse surface; outputs are produced by workspace work and actions.',
-            },
-        },
+        'breadcrumbs': ['Canvas', 'Chat overview', 'Outputs & review'],
+        'scope': 'conversation',
+        'keywords': ['outputs', 'deliverables', 'canvas outputs', 'review'],
+        'readActions': ['outputs.list', 'outputs.read'],
+        'writeActions': ['outputs.write', 'outputs.review', 'outputs.comment',
+                         'outputs.attach', 'outputs.unlink', 'outputs.relink'],
     },
     {
         'id': 'canvas-publishing',
         'label': 'Publishing',
-        'surface': 'canvas-library',
-        'panel': 'canvas-library',
+        'surface': 'canvas',
+        'canvasDelivery': 'publishing',
         'pageId': 'publishing',
-        'breadcrumbs': ['Canvas', 'Library', 'Publishing'],
-        'scope': 'workspace',
+        'breadcrumbs': ['Canvas', 'Chat overview', 'Publishing'],
+        'scope': 'conversation',
         'keywords': ['publishing', 'publish', 'share output'],
         'readActions': ['publishing.list', 'publishing.status'],
         'writeActions': ['publishing.deploy'],
@@ -408,6 +306,7 @@ _FALLBACK_PAGES = {
     'ai-connections': ('AI connections', 'AI connections'),
     'chat-input': ('General', 'Chat & input'),
     'workspaces': ('General', 'Workspaces'),
+    'voice': ('General', 'Voice'),
     'smart-tools': ('Connected apps', 'Smart Tools'),
     'appearance': ('Appearance & notifications', 'Appearance'),
     'notifications': ('Appearance & notifications', 'Notifications'),
@@ -432,6 +331,7 @@ _FALLBACK_PAGE_ACTIONS = {
     'chat-input': (['providers.chatHelpers'], ['providers.configureChatHelpers']),
     'workspaces': (['locations.list'], ['settings.update', 'view.update']),
     'smart-tools': (['smartTools.catalog'], ['smartTools.configure']),
+    'voice': (['voice.configuration'], ['voice.configure']),
     'appearance': (['appearance.preferences.read'], ['appearance.preferences.update', 'appearance.preferences.select']),
     'notifications': (['notifications.get'], ['notifications.save']),
     'history': ([], ['history.importFile', 'history.cleanup']),
@@ -449,11 +349,14 @@ _FALLBACK_PAGE_ACTIONS = {
 }
 
 
-def _justify_entry(entry: dict) -> dict:
-    """Attach explicit structured justifications whenever readActions or writeActions is empty."""
+def _complete_actions(entry: dict) -> dict:
+    """Fill known host actions, then justify whichever side is still empty."""
     entry_id = entry.get('id')
     if not isinstance(entry_id, str) or not entry_id:
         return entry
+    for field, actions in zip(('readActions', 'writeActions'), _HOST_ACTIONS.get(entry_id, ((), ()))):
+        if actions and not entry.get(field):
+            entry[field] = list(actions)
     page_id = entry.get('pageId')
     reads = entry.get('readActions') or []
     writes = entry.get('writeActions') or []
@@ -486,7 +389,7 @@ def _fallback_entries():
     entries = []
     for page, labels in _FALLBACK_PAGES.items():
         reads, writes = _FALLBACK_PAGE_ACTIONS.get(page, ([], []))
-        entries.append(_justify_entry({
+        entries.append(_complete_actions({
             'id': page,
             'label': labels[-1],
             'breadcrumbs': ['Settings', *labels],
@@ -495,30 +398,38 @@ def _fallback_entries():
             'readActions': list(reads),
             'writeActions': list(writes),
         }))
-    for identity, label, page, scope, reads, writes, pref_keys in (
-        ('appearance.chat-width', 'Chat width', 'appearance', 'This browser', ['client.preferences.read'], ['client.preferences.update'], ['chatWidth', 'chatWidthPercent']),
-        ('chat-input.enter-return-key', 'Enter / Return key', 'chat-input', 'This browser', ['client.preferences.read'], ['client.preferences.update'], ['enterReturnKey']),
-        ('chat-input.when-sending-a-message', 'When sending a message', 'chat-input', 'This browser', ['client.preferences.read'], ['client.preferences.update'], ['sendScrollBehavior']),
-        ('plan-location', 'Plan location', 'appearance', 'device', ['appearance.preferences.read'], ['appearance.preferences.update'], None),
-        ('reasoning-effort', 'Reasoning effort', 'ai-connections', 'app', ['providers.list'], ['providers.save'], None),
-        ('automatic-cleanup', 'Automatic cleanup', 'storage', 'app', ['storage.cleanup.read'], ['storage.cleanup.save'], None),
-        ('phone-notifications', 'Phone notifications', 'notifications', 'app', ['notifications.get'], ['notifications.save'], None),
-        ('pinned-workspaces', 'Pinned workspaces', 'workspaces', 'device', ['locations.list'], ['view.update'], None),
-        ('sign-in-password', 'Set or change the password', 'remote-sign-in', 'app', [], [], None),
+    for control_id, keys in CLIENT_PREFERENCE_CONTROLS.items():
+        spec = PREFERENCE_SPECS[keys[0]]
+        page, label = spec['pageId'], spec['controls'][control_id]
+        entries.append(_complete_actions({
+            'id': control_id,
+            'label': label,
+            'breadcrumbs': ['Settings', *_FALLBACK_PAGES[page], label],
+            'pageId': page,
+            'scope': 'This browser',
+            'storage': 'This browser',
+            'preferenceKeys': list(keys),
+            **{field: list(actions) for field, actions in _BRIDGE_ACTIONS.items()},
+        }))
+    for identity, label, page, scope, reads, writes in (
+        ('plan-location', 'Plan location', 'appearance', 'device', ['appearance.preferences.read'], ['appearance.preferences.update']),
+        ('reasoning-effort', 'Reasoning effort', 'ai-connections', 'app', ['providers.list'], ['providers.save']),
+        ('automatic-cleanup', 'Automatic cleanup', 'storage', 'app', ['storage.cleanup.read'], ['storage.cleanup.save']),
+        ('phone-notifications', 'Phone notifications', 'notifications', 'app', ['notifications.get'], ['notifications.save']),
+        ('pinned-workspaces', 'Pinned workspaces', 'workspaces', 'device', ['locations.list'], ['view.update']),
+        ('sign-in-password', 'Set or change the password', 'remote-sign-in', 'app', [], []),
     ):
-        entries.append(_justify_entry({
+        entries.append(_complete_actions({
             'id': identity,
             'label': label,
             'breadcrumbs': ['Settings', *_FALLBACK_PAGES[page], label],
             'pageId': page,
             'scope': scope,
-            **({'storage': 'This browser'} if scope == 'This browser' else {}),
-            **({'preferenceKeys': pref_keys} if pref_keys else {}),
             'readActions': list(reads),
             'writeActions': list(writes),
         }))
     for target in NON_SETTINGS_NAVIGATION_TARGETS:
-        entries.append(_justify_entry(copy.deepcopy(target)))
+        entries.append(_complete_actions(copy.deepcopy(target)))
     return entries
 
 
@@ -626,7 +537,7 @@ def _entries_from_categories(value):
             })
             if page_id not in seen:
                 seen.add(page_id)
-                entries.append(_justify_entry({
+                entries.append(_complete_actions({
                     'id': page_id,
                     'label': page_title,
                     'breadcrumbs': list(page_crumbs),
@@ -665,9 +576,23 @@ def _entries_from_categories(value):
                         control.get('scope') if isinstance(control.get('scope'), str) and control.get('scope') else (
                             control.get('storage') if isinstance(control.get('storage'), str) and control.get('storage') else (
                                 page.get('scope') if isinstance(page.get('scope'), str) and page.get('scope') else 'app')))
-                    read_actions = control.get('readActions')
-                    write_actions = control.get('writeActions')
-                    override = _HOST_CONTROL_ACTION_OVERRIDES.get(cid)
+                    storage = control.get('storage') if isinstance(control.get('storage'), str) and control.get('storage') else None
+                    preference_keys = CLIENT_PREFERENCE_CONTROLS.get(cid)
+                    actions, bridged = {}, False
+                    for field in ('readActions', 'writeActions'):
+                        declared = control.get(field)
+                        if isinstance(declared, list) and declared:
+                            actions[field] = list(declared)
+                        elif preference_keys:
+                            # A browser-local control never inherits page actions.
+                            actions[field], bridged = list(_BRIDGE_ACTIONS[field]), True
+                        elif isinstance(declared, list):
+                            actions[field] = []
+                        else:
+                            actions[field] = list(page.get(field) or [])
+                    if bridged:
+                        scope = control.get('scope') or 'This browser'
+                        storage = storage or 'This browser'
                     entry = {
                         'id': cid,
                         'label': label,
@@ -677,19 +602,13 @@ def _entries_from_categories(value):
                         'categoryTitle': cat_title,
                         'parent': page_parent,
                         **({'tab': page_tab} if page_tab else {}),
-                        'scope': override['scope'] if override else scope,
-                        **({'storage': override['storage']} if override else (
-                            {'storage': control['storage']} if isinstance(control.get('storage'), str) and control.get('storage') else {})),
-                        **({'preferenceKeys': list(override['preferenceKeys'])} if override else {}),
+                        'scope': scope,
+                        **({'storage': storage} if storage else {}),
+                        **({'preferenceKeys': list(preference_keys)} if bridged else {}),
                         'keywords': list(control.get('keywords') or []),
-                        'readActions': (
-                            list(override['readActions']) if override else (
-                                list(read_actions) if isinstance(read_actions, list) else list(page.get('readActions') or []))),
-                        'writeActions': (
-                            list(override['writeActions']) if override else (
-                                list(write_actions) if isinstance(write_actions, list) else list(page.get('writeActions') or []))),
+                        **actions,
                     }
-                    entries.append(_justify_entry(entry))
+                    entries.append(_complete_actions(entry))
         grouped_categories.append({'id': cat_id, 'title': cat_title, 'pages': cat_pages})
 
     # Preserve semantic host breadcrumb targets if the client catalog didn't emit them under exact IDs.
@@ -698,7 +617,7 @@ def _entries_from_categories(value):
                         for row in entries if row['id'] == pid), None)
         base_crumbs = list(desktop['breadcrumbs']) if desktop else ['Settings', 'Computers & connections', 'Sign-in from other devices']
         seen.add('sign-in-password')
-        entries.append(_justify_entry({
+        entries.append(_complete_actions({
             'id': 'sign-in-password',
             'label': 'Set a password',
             'breadcrumbs': [*base_crumbs, 'Set a password'],
@@ -712,7 +631,7 @@ def _entries_from_categories(value):
     for target in NON_SETTINGS_NAVIGATION_TARGETS:
         if target['id'] not in seen:
             seen.add(target['id'])
-            entries.append(_justify_entry(copy.deepcopy(target)))
+            entries.append(_complete_actions(copy.deepcopy(target)))
 
     advanced_groups = []
     for group in value.get('advancedGroups') or []:
@@ -747,6 +666,9 @@ def _reconciliation_metadata(source, catalog_version, entries, categories, build
     return {
         'status': status,
         'stale': stale,
+        # Only page IDs are compared with GLOBAL_PAGES. Labels, controls,
+        # non-Settings targets and storage contracts are not checked here.
+        'coverage': 'settings_page_ids',
         'source': source,
         'catalogVersion': catalog_version,
         'clientBuildVersion': build_meta.get('version'),
@@ -773,7 +695,7 @@ def _load_catalog(path, stamp, build_stamp):
             entries, grouped_categories, advanced_groups = _entries_from_categories(value)
         else:
             raw_entries = value.get('entries') if isinstance(value, dict) else value
-            entries = [_justify_entry(dict(row)) if isinstance(row, dict) else row for row in raw_entries] if isinstance(raw_entries, list) else raw_entries
+            entries = [_complete_actions(dict(row)) if isinstance(row, dict) else row for row in raw_entries] if isinstance(raw_entries, list) else raw_entries
         if not isinstance(entries, list) or not entries:
             raise ValueError('No settings catalog')
         if any(not isinstance(row, dict) or not all(isinstance(row.get(key), str) and row[key]
@@ -840,6 +762,40 @@ def settings_catalog(query=None):
     }
 
 
+def _cited_actions(text, registered):
+    """Registered action names (or ``family.*`` wildcards) mentioned in prose."""
+    cited = {name for name in registered
+             if '.' in name and re.search(rf'(?<![\w.]){re.escape(name)}(?!\w|\.\w)', text)}
+    for family in re.findall(r'(?<![\w.])([A-Za-z][\w.]*)\.\*', text):
+        if any(name.startswith(family + '.') for name in registered):
+            cited.add(family + '.*')
+    return sorted(cited)
+
+
+def action_coverage_violations(entries, registered_actions):
+    """Return ``(entry_id, side, problem)`` for incomplete or dishonest action coverage."""
+    registered = set(registered_actions)
+    violations = []
+    for entry in entries:
+        justifications = entry.get('emptyActionJustifications') or {}
+        for side, field in (('read', 'readActions'), ('write', 'writeActions')):
+            actions = entry.get(field)
+            if actions:
+                violations += [(entry['id'], side, f'unregistered action: {name}')
+                               for name in actions if name not in registered]
+                continue
+            item = justifications.get(side)
+            if not (isinstance(item, dict)
+                    and isinstance(item.get('code'), str) and item['code'].strip()
+                    and isinstance(item.get('reason'), str) and len(item['reason'].strip()) >= 12):
+                violations.append((entry['id'], side, 'missing justification'))
+                continue
+            cited = _cited_actions(f"{item['code']} {item['reason']}", registered)
+            if cited:
+                violations.append((entry['id'], side, f"justification cites registered action: {', '.join(cited)}"))
+    return violations
+
+
 def catalog_entries(query=None):
     return settings_catalog(query)['entries']
 
@@ -895,39 +851,29 @@ GLOBAL_PAGES = (
 
 
 def settings_state(state):
+    """Compact route orientation for bounded overviews.
+
+    The grouped hierarchy, controls, advanced groups and navigation targets are
+    served once, on demand, by ``/settings/catalog``.
+    """
     view = state.get('view', {})
-    revision, entries, source, catalog_version, categories, advanced_groups, reconciliation = _current_catalog_bundle()
-    pages = {}
-    page_hierarchy = {}
-    for entry in entries:
-        if entry['pageId'] in GLOBAL_PAGES and entry['id'] == entry['pageId']:
-            pages[entry['pageId']] = entry['label']
-            page_hierarchy[entry['pageId']] = {
-                'id': entry['pageId'],
-                'title': entry['label'],
-                'breadcrumbs': list(entry['breadcrumbs']),
-                'parent': entry.get('parent'),
-                **({'tab': entry['tab']} if 'tab' in entry else {}),
-                **({'categoryId': entry['categoryId'], 'categoryTitle': entry['categoryTitle']}
-                   if 'categoryId' in entry else {}),
-            }
+    revision, entries, _, _, _, _, reconciliation = _current_catalog_bundle()
+    pages = {entry['pageId']: entry for entry in entries
+             if entry['pageId'] in GLOBAL_PAGES and entry['id'] == entry['pageId']}
     raw_page = next((p for p in view.get('settingsExpanded', []) if p in GLOBAL_PAGES or p in LEGACY_PAGE_REDIRECTS), 'ai-connections')
     active_page = LEGACY_PAGE_REDIRECTS.get(raw_page, raw_page)
-    active_info = page_hierarchy.get(active_page)
+    active = pages.get(active_page)
     return {
         'surface': 'canvas' if state.get('canvas', {}).get('kind') == 'settings' and state.get('canvas', {}).get('open') and not view.get('canvasDraft', {}).get('library') and view.get('panel') not in {'settings', 'appearance'} else 'dialog' if view.get('panel') in {'settings', 'appearance'} else 'closed',
         'page': active_page,
-        'breadcrumbs': list(active_info['breadcrumbs']) if active_info else ['Settings'],
-        'pages': [{'id': key, 'title': value} for key, value in pages.items()],
-        'pageDetails': [copy.deepcopy(info) for info in page_hierarchy.values()],
-        'categories': copy.deepcopy(categories),
-        'advancedGroups': copy.deepcopy(advanced_groups),
+        'breadcrumbs': list(active['breadcrumbs']) if active else ['Settings'],
+        'pages': [{'id': key, 'title': entry['label'],
+                   **({'category': entry['categoryTitle']} if entry.get('categoryTitle') else {}),
+                   **({'parent': entry['parent']} if entry.get('parent') else {})}
+                  for key, entry in pages.items()],
         'chatPages': CHAT_PAGES,
-        'navigationTargets': copy.deepcopy(list(NON_SETTINGS_NAVIGATION_TARGETS)),
         'catalogRevision': revision,
-        'catalogSource': source,
-        'catalogVersion': catalog_version,
-        'reconciliation': copy.deepcopy(reconciliation),
+        'reconciliation': {key: reconciliation[key] for key in ('status', 'stale', 'coverage')},
         'setupStep': view.get('setupJourney'),
         **({'setupGuide': 'Ask what the user wants to work on. Offer to finish settings, then an optional tour: file attachments, Canvas outputs, workspaces and pins, plans and Chat overview, dictation or voice, and images. Demonstrate only chosen features. Explain changes and any paid or external action first. Offer to skip to a new chat. Credentials must be entered privately in Settings.'} if view.get('setupJourney') == 'assisted' else {}),
     }
