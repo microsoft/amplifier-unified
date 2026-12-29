@@ -196,24 +196,53 @@ def _extract_markdown_mentions(text: str) -> list[str]:
     return [f"@{match}" for match in _MENTION_RE.findall(cleaned)]
 
 
+def _consume_quoted_or_step(
+    text: str,
+    idx: int,
+    *,
+    in_single: bool,
+    in_double: bool,
+    at_token_start: bool,
+) -> tuple[int, bool, bool, bool, bool]:
+    """Advance past quoted YAML text; returns (next_idx, in_single, in_double, at_token_start, is_unquoted)."""
+    ch = text[idx]
+    if in_double:
+        if ch == "\\" and idx + 1 < len(text):
+            return idx + 2, False, True, False, False
+        if ch == '"':
+            return idx + 1, False, False, False, False
+        return idx + 1, False, True, False, False
+    if in_single:
+        if ch == "'":
+            if idx + 1 < len(text) and text[idx + 1] == "'":
+                return idx + 2, True, False, False, False
+            return idx + 1, False, False, False, False
+        return idx + 1, True, False, False, False
+    if at_token_start and ch == "'":
+        return idx + 1, True, False, False, False
+    if at_token_start and ch == '"':
+        return idx + 1, False, True, False, False
+    return idx + 1, False, False, at_token_start, True
+
+
 def _strip_yaml_comment(line: str) -> str:
     in_single = False
     in_double = False
-    escaped = False
-    for idx, ch in enumerate(line):
-        if escaped:
-            escaped = False
-            continue
-        if in_double and ch == "\\":
-            escaped = True
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-        elif ch == '"' and not in_single:
-            in_double = not in_double
-        elif ch == "#" and not in_single and not in_double:
-            if idx == 0 or line[idx - 1].isspace():
+    at_token_start = True
+    idx = 0
+    while idx < len(line):
+        next_idx, in_single, in_double, at_token_start, unquoted = _consume_quoted_or_step(
+            line, idx, in_single=in_single, in_double=in_double, at_token_start=at_token_start
+        )
+        if unquoted:
+            ch = line[idx]
+            if ch == "#" and (idx == 0 or line[idx - 1].isspace()):
                 return line[:idx]
+            if ch in "[{,:" or (ch == "-" and at_token_start and (idx + 1 == len(line) or line[idx + 1].isspace())):
+                at_token_start = True
+            elif not ch.isspace():
+                at_token_start = False
+        idx = next_idx
     return line
 
 
@@ -230,26 +259,29 @@ def _split_flow_top_level(inner: str) -> list[str]:
     depth = 0
     in_single = False
     in_double = False
-    escaped = False
-    for idx, ch in enumerate(inner):
-        if escaped:
-            escaped = False
-            continue
-        if in_double and ch == "\\":
-            escaped = True
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-        elif ch == '"' and not in_single:
-            in_double = not in_double
-        elif not in_single and not in_double:
+    at_token_start = True
+    idx = 0
+    while idx < len(inner):
+        next_idx, in_single, in_double, at_token_start, unquoted = _consume_quoted_or_step(
+            inner, idx, in_single=in_single, in_double=in_double, at_token_start=at_token_start
+        )
+        if unquoted:
+            ch = inner[idx]
             if ch in "[{":
                 depth += 1
+                at_token_start = True
             elif ch in "]}":
                 depth = max(0, depth - 1)
+                at_token_start = False
             elif ch == "," and depth == 0:
                 items.append(inner[start:idx].strip())
                 start = idx + 1
+                at_token_start = True
+            elif ch in ",:":
+                at_token_start = True
+            elif not ch.isspace():
+                at_token_start = False
+        idx = next_idx
     tail = inner[start:].strip()
     if tail:
         items.append(tail)
@@ -257,29 +289,30 @@ def _split_flow_top_level(inner: str) -> list[str]:
 
 
 def _split_flow_key_value(entry: str) -> tuple[str, str] | None:
+    depth = 0
     in_single = False
     in_double = False
-    escaped = False
-    depth = 0
-    for idx, ch in enumerate(entry):
-        if escaped:
-            escaped = False
-            continue
-        if in_double and ch == "\\":
-            escaped = True
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-        elif ch == '"' and not in_single:
-            in_double = not in_double
-        elif not in_single and not in_double:
+    at_token_start = True
+    idx = 0
+    while idx < len(entry):
+        next_idx, in_single, in_double, at_token_start, unquoted = _consume_quoted_or_step(
+            entry, idx, in_single=in_single, in_double=in_double, at_token_start=at_token_start
+        )
+        if unquoted:
+            ch = entry[idx]
             if ch in "[{":
                 depth += 1
+                at_token_start = True
             elif ch in "]}":
                 depth = max(0, depth - 1)
+                at_token_start = False
             elif ch == ":" and depth == 0 and (idx + 1 == len(entry) or entry[idx + 1].isspace()):
-                key = _unquote_yaml_scalar(entry[:idx]).lower()
-                return key, entry[idx + 1:].strip()
+                return _unquote_yaml_scalar(entry[:idx]).lower(), entry[idx + 1:].strip()
+            elif ch in ",:":
+                at_token_start = True
+            elif not ch.isspace():
+                at_token_start = False
+        idx = next_idx
     return None
 
 
@@ -291,12 +324,14 @@ def _extract_yaml_value(
     bundle_names: set[str],
     namespace_roots: list[str],
     refs: list[str],
+    allow_unclosed: bool = False,
 ) -> None:
     value = value.strip()
     if not value:
         return
-    if value.startswith("{") and value.endswith("}"):
-        for item in _split_flow_top_level(value[1:-1]):
+    if value.startswith("{") and (value.endswith("}") or allow_unclosed):
+        inner = value[1:-1] if value.endswith("}") else value[1:]
+        for item in _split_flow_top_level(inner):
             pair = _split_flow_key_value(item)
             if pair is None:
                 continue
@@ -308,10 +343,12 @@ def _extract_yaml_value(
                 bundle_names=bundle_names,
                 namespace_roots=namespace_roots,
                 refs=refs,
+                allow_unclosed=allow_unclosed,
             )
         return
-    if value.startswith("[") and value.endswith("]"):
-        for item in _split_flow_top_level(value[1:-1]):
+    if value.startswith("[") and (value.endswith("]") or allow_unclosed):
+        inner = value[1:-1] if value.endswith("]") else value[1:]
+        for item in _split_flow_top_level(inner):
             _extract_yaml_value(
                 item,
                 key=key,
@@ -319,6 +356,7 @@ def _extract_yaml_value(
                 bundle_names=bundle_names,
                 namespace_roots=namespace_roots,
                 refs=refs,
+                allow_unclosed=allow_unclosed,
             )
         return
     scalar = _unquote_yaml_scalar(value)
@@ -344,33 +382,39 @@ def _consume_flow_line(
     depth: int,
     in_single: bool,
     in_double: bool,
-) -> tuple[str, int, bool, bool]:
+    at_token_start: bool = True,
+) -> tuple[str, int, bool, bool, bool]:
     """Strip inline YAML comments outside quotes and update flow bracket depth."""
-    escaped = False
     end = len(line)
-    for idx, ch in enumerate(line):
-        if escaped:
-            escaped = False
-            continue
-        if in_double and ch == "\\":
-            escaped = True
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-        elif ch == '"' and not in_single:
-            in_double = not in_double
-        elif not in_single and not in_double:
+    idx = 0
+    while idx < len(line):
+        next_idx, in_single, in_double, at_token_start, unquoted = _consume_quoted_or_step(
+            line, idx, in_single=in_single, in_double=in_double, at_token_start=at_token_start
+        )
+        if unquoted:
+            ch = line[idx]
             if ch == "#" and (idx == 0 or line[idx - 1].isspace()):
                 end = idx
                 break
             if ch in "[{":
                 depth += 1
+                at_token_start = True
             elif ch in "]}":
                 depth = max(0, depth - 1)
-    return line[:end].strip(), depth, in_single, in_double
+                at_token_start = False
+            elif ch in ",:":
+                at_token_start = True
+            elif not ch.isspace():
+                at_token_start = False
+        idx = next_idx
+    return line[:end].strip(), depth, in_single, in_double, at_token_start
 
 
-def _scan_yaml_manifest(text: str) -> tuple[set[str], str | None, list[str]]:
+def _scan_yaml_manifest(
+    text: str,
+    *,
+    _allow_eof_rescan: bool = True,
+) -> tuple[set[str], str | None, list[str]]:
     """Pure-stdlib YAML scanner extracting bundle namespaces and candidate asset references."""
     bundle_names: set[str] = set()
     namespace_roots: list[str] = []
@@ -378,23 +422,29 @@ def _scan_yaml_manifest(text: str) -> tuple[set[str], str | None, list[str]]:
     key_stack: list[tuple[int, str]] = []
     block_indent: int | None = None
     flow_parts: list[str] = []
+    flow_continuation_lines: list[str] = []
     flow_depth = 0
     flow_in_single = False
     flow_in_double = False
+    flow_at_token_start = True
     flow_key = ""
     flow_parent_key = ""
 
     def _handle_value(value: str, *, key: str, parent_key: str) -> None:
-        nonlocal flow_parts, flow_depth, flow_in_single, flow_in_double, flow_key, flow_parent_key
+        nonlocal flow_parts, flow_continuation_lines, flow_depth
+        nonlocal flow_in_single, flow_in_double, flow_at_token_start
+        nonlocal flow_key, flow_parent_key
         if value.startswith(("[", "{")):
-            part, depth, in_single, in_double = _consume_flow_line(
-                value, depth=0, in_single=False, in_double=False
+            part, depth, in_single, in_double, at_token_start = _consume_flow_line(
+                value, depth=0, in_single=False, in_double=False, at_token_start=True
             )
             if depth > 0:
                 flow_parts = [part] if part else []
+                flow_continuation_lines = []
                 flow_depth = depth
                 flow_in_single = in_single
                 flow_in_double = in_double
+                flow_at_token_start = at_token_start
                 flow_key = key
                 flow_parent_key = parent_key
                 return
@@ -410,11 +460,13 @@ def _scan_yaml_manifest(text: str) -> tuple[set[str], str | None, list[str]]:
 
     for raw_line in text.splitlines():
         if flow_depth > 0:
-            part, flow_depth, flow_in_single, flow_in_double = _consume_flow_line(
+            flow_continuation_lines.append(raw_line)
+            part, flow_depth, flow_in_single, flow_in_double, flow_at_token_start = _consume_flow_line(
                 raw_line,
                 depth=flow_depth,
                 in_single=flow_in_single,
                 in_double=flow_in_double,
+                at_token_start=flow_at_token_start,
             )
             if part:
                 flow_parts.append(part)
@@ -428,6 +480,8 @@ def _scan_yaml_manifest(text: str) -> tuple[set[str], str | None, list[str]]:
                     refs=refs,
                 )
                 flow_parts = []
+                flow_continuation_lines = []
+                flow_at_token_start = True
                 flow_key = ""
                 flow_parent_key = ""
             continue
@@ -508,6 +562,26 @@ def _scan_yaml_manifest(text: str) -> tuple[set[str], str | None, list[str]]:
             key=key,
             parent_key=parent_key,
         )
+
+    if flow_depth > 0 and flow_parts:
+        _extract_yaml_value(
+            " ".join(flow_parts),
+            key=flow_key,
+            parent_key=flow_parent_key,
+            bundle_names=bundle_names,
+            namespace_roots=namespace_roots,
+            refs=refs,
+            allow_unclosed=True,
+        )
+        if _allow_eof_rescan and flow_continuation_lines:
+            tail_names, tail_ns_root, tail_refs = _scan_yaml_manifest(
+                "\n".join(flow_continuation_lines),
+                _allow_eof_rescan=False,
+            )
+            bundle_names.update(tail_names)
+            if tail_ns_root is not None:
+                namespace_roots.append(tail_ns_root)
+            refs.extend(tail_refs)
 
     return bundle_names, (namespace_roots[0] if namespace_roots else None), refs
 

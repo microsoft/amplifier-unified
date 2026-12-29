@@ -472,6 +472,69 @@ def test_capture_sources_protects_assets_in_single_and_multiline_yaml_flow_colle
     assert not (root_dir / "evals/harness/unreferenced.py").exists()
 
 
+@pytest.mark.parametrize(
+    ("manifest_body", "expected_kept"),
+    [
+        pytest.param(
+            "bundle:\n  name: case-map\nmeta: {note: don't prune}\ncontext:\n  include: [evals/keep/me.md]\n",
+            ["evals/keep/me.md"],
+            id="apostrophe-in-flow-map",
+        ),
+        pytest.param(
+            "bundle:\n  name: case-seq\ntags: [dev's, x]\ncontext:\n  include: [dev's, evals/keep/after_tags.md]\n",
+            ["evals/keep/after_tags.md"],
+            id="apostrophe-in-flow-seq",
+        ),
+        pytest.param(
+            "bundle:\n  name: case-item\ntools:\n  - {module: a, note: it's ok}\n"
+            "  - module: b\n    source: evals/keep\n"
+            "  - {module: c, note: it's also ok, source: evals/keep_inline}\n",
+            ["evals/keep/__init__.py", "evals/keep_inline/__init__.py"],
+            id="apostrophe-in-seq-item-map",
+        ),
+        pytest.param(
+            "bundle:\n  name: case-escaped\nmeta: {note: 'don''t } prune'}\n"
+            "context:\n  include: [evals/keep/after_escaped.md]\n",
+            ["evals/keep/after_escaped.md"],
+            id="escaped-single-quote-in-flow",
+        ),
+        pytest.param(
+            "bundle:\n  name: case-unclosed-flow\ncontext:\n  include: [\n"
+            "    evals/keep/unclosed_a.md,\n    evals/keep/unclosed_b.md\n",
+            ["evals/keep/unclosed_a.md", "evals/keep/unclosed_b.md"],
+            id="unclosed-flow-at-eof",
+        ),
+        pytest.param(
+            "bundle:\n  name: case-unclosed-quote\nmeta: {note: 'unclosed\n"
+            "context:\n  include: [evals/keep/after_unclosed_quote.md]\n",
+            ["evals/keep/after_unclosed_quote.md"],
+            id="unclosed-quote-at-eof",
+        ),
+    ],
+)
+def test_capture_sources_apostrophes_in_plain_flow_scalars_and_unclosed_eof_flow(
+    tmp_path, manifest_body, expected_kept
+):
+    """Apostrophes inside plain flow scalars and unclosed EOF flows never drop later references."""
+    source, selection, uri, wheel, bindings = source_input(tmp_path)
+    files = {
+        "behaviors/case.yaml": manifest_body,
+        **{rel: "# kept\n" for rel in expected_kept},
+        "evals/harness/unreferenced.py": "# unreferenced eval harness\n",
+    }
+    revision = _commit_files(source, files)
+    _update_selection_revision(selection, uri, bindings, revision)
+
+    payload = tmp_path / "payload"
+    source_builder.capture_sources(selection, payload, {"packaged-example": wheel}, bindings)
+    sources_doc = json.loads((payload / "runtime/sources.json").read_text())
+    root_dir = payload / sources_doc["sources"][0]["root"]
+
+    for rel in expected_kept:
+        assert (root_dir / rel).is_file(), f"Referenced runtime asset was pruned: {rel}"
+    assert not (root_dir / "evals/harness/unreferenced.py").exists()
+
+
 def test_capture_sources_fails_loudly_if_protected_referenced_asset_exceeds_budget(tmp_path):
     """A referenced asset inside evals/ is protected, so if it blows MAX_PATH the build fails loudly."""
     source, selection, uri, wheel, bindings = source_input(tmp_path)
