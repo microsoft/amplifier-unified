@@ -325,8 +325,9 @@ def process_text():
 
 
 def process_references(paths):
-    text = os.path.normcase(process_text())
-    return sorted(path for path in paths if os.path.normcase(path) in text)
+    from . import update_retention as retention
+    text = retention._norm_scan_text(process_text())
+    return sorted(path for path in paths if retention._norm_scan_text(path) in text)
 
 
 def _declaration_sources(value, *, is_yaml):

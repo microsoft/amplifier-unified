@@ -1446,3 +1446,48 @@ async def test_active_classic_generation_protects_its_release_wheel_until_settle
     assert settled == {'removed': 2, 'retained': 0}
     assert not prefix.exists() and not wheel.exists()
     assert (folder / 'validated.json').is_file()
+
+
+async def test_final_process_recheck_protects_json_escaped_windows_path(app_manager, monkeypatch):
+    import ntpath
+    from amplifier_web import update_retention as retention
+    from amplifier_web.app_component_graph import digest, normalized
+
+    manager, current, _ = app_manager
+    # 1. Direct unit check with Windows ntpath semantics: JSON-escaped \\ matches candidate path.
+    candidate_win = r'C:\Users\Owner\AppData\Local\Amplifier\launcher-0.145.27-12345678'
+    escaped_cmdline = '{"python":"c:\\\\users\\\\owner\\\\appdata\\\\local\\\\amplifier\\\\launcher-0.145.27-12345678\\\\python\\\\pythonw.exe"}'
+    with monkeypatch.context() as ctx:
+        ctx.setattr(retention.os, 'name', 'nt')
+        ctx.setattr(retention.os, 'path', ntpath)
+        ctx.setattr(applications, 'process_text', lambda: escaped_cmdline)
+        assert applications.process_references([candidate_win]) == [candidate_win]
+
+    # 2. End-to-end reclaim(): candidate is unreferenced on initial scan, then a JSON-escaped
+    #    command line appears during the final application-processes recheck -> candidate retained.
+    folder = generations.directory(manager.home, 'a' * 40, 'e' * 32)
+    prefix = folder / 'tools/amplifier-unified'
+    identity = uv_environment(prefix)
+    graph = normalized([{'name': 'amplifier-unified', 'version': '0.145.27', 'direct': None}])
+    (folder / 'validated.json').write_text(json.dumps({
+        'revision': 'a' * 40, 'generation': 'e' * 32, 'version': '0.145.27',
+        'installation': identity, 'componentGraph': graph, 'componentDigest': digest(graph),
+    }))
+    current.update(runtime=current['bootstrap'], active=None)
+    monkeypatch.setattr(generations, 'active', lambda _home: None)
+
+    escaped_prefix = json.dumps({'python': str(prefix).replace('/', '\\\\') + '\\\\python.exe'})
+    real_probe = retention._probe
+    async def probe_with_late_escaped_process(operation, values, *, timeout):
+        if operation == 'application-processes':
+            with monkeypatch.context() as ctx:
+                ctx.setattr(retention.os, 'name', 'nt')
+                ctx.setattr(retention.os, 'path', ntpath)
+                ctx.setattr(applications, 'process_text', lambda: escaped_prefix)
+                return applications.process_references(values['paths'])
+        return await real_probe(operation, values, timeout=timeout)
+
+    monkeypatch.setattr(retention, '_probe', probe_with_late_escaped_process)
+    result = await applications.reclaim(manager)
+    assert result == {'removed': 0, 'retained': 1}
+    assert prefix.is_dir()
