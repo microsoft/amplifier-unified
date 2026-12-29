@@ -34,6 +34,8 @@ GLOBAL_ACTIONS = {
     'presentation.dismiss': set(),
     'settings.update': {'settings', 'workspaceDefaults', 'bundleDefaults'},
     'bundle.default': {'settings', 'bundleDefaults'},
+    'newChat.default.set': {'settings', 'newChatDefaults', 'draftDefaults'},
+    'newChat.default.get': set(),
     'theme.save': set(), 'theme.import': set(), 'theme.update': set(), 'theme.delete': set(),
     'theme.apply': {'theme'}, 'theme.preview': set(),
     'theme.revert': {'theme'}, 'theme.reset': {'theme'},

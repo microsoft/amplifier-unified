@@ -88,7 +88,15 @@ def record(session, receipt, configuration_revision=None):
             elif hint.get('coldModels') and selection['instance'] == prior['instance'] and selection['model'] != prior['model']:
                 change['impact'] = 'cold-request'
         turn['modelChange'] = change
-    latest = session['previousTurnSettings'] = {'selection': selection}
+    latest = session['previousTurnSettings'] = {
+        'selection': selection, **({'pinned': True} if captured.get('pinned') else {})}
+    if (not session.get('externalAgent') and session.get('sessionKind', 'root') == 'root'
+            and not session.get('selection') and not session.get('inheritedSelection')
+            and not captured.get('pinned')):
+        from .new_chat import normalize_inherited_selection
+        established = normalize_inherited_selection(selection)
+        if established:
+            session['inheritedSelection'] = established
     witness = captured.get('bindingProof')
     if witness and session.get('bundle'):
         latest.update(inputId=input_id, generationId=generation, bundle=session['bundle'],
@@ -158,6 +166,7 @@ def restore(service, session, input_id, generation, authority, *, keep_independe
     if retained:
         choice = retained
     if private['pinned'] or retained:
+        session.pop('inheritedSelection', None)
         session['selection'] = choice.copy()
         session['modelConnectionKey'] = binding
         if queued or retained:
@@ -167,6 +176,15 @@ def restore(service, session, input_id, generation, authority, *, keep_independe
     else:
         session['selection'] = None
         session.pop('modelConnectionKey', None)
+        if queued:
+            # A queued corrective plan resolves the bundle default on Send.
+            session.pop('inheritedSelection', None)
+        else:
+            # Undo of a choice that never mounted: keep the provider in use.
+            from .new_chat import native_identity, normalize_inherited_selection, save_inherited_selection
+            established = normalize_inherited_selection(choice)
+            session['inheritedSelection'] = established
+            save_inherited_selection(service.data_dir, native_identity(session), established)
     if queued and (bundle_pending or not (private['pinned'] or retained) or previous['bundle'] != session.get('bundle')):
         session['pendingBundleSelection'] = {'bundle': previous['bundle'], 'resetModel': not bool(private['pinned'] or retained),
                                             'authority': authority, 'target': target(session)}

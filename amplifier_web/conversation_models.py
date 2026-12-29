@@ -31,6 +31,15 @@ def accept_report(service, session, payload):
     if payload['report'].get('root_bundle'):
         session['bundle'] = payload['report']['root_bundle']
     effective = reported_selection(service, session)
+    session['_inheritedTracked'] = True
+    if (effective and not session.get('externalAgent') and session.get('sessionKind', 'root') == 'root'
+            and not session.get('selection') and not session.get('pendingModelSelection')
+            and not payload['report'].get('selection')):
+        # A current mounted report is what this chat now inherits.
+        from .new_chat import normalize_inherited_selection
+        established = normalize_inherited_selection(effective)
+        if established:
+            session['inheritedSelection'] = established
     if effective:
         selected = session.get('pendingModelSelection') or session.get('selection')
         for key in ('configuration.catalog', 'configuration.providers'):
@@ -101,7 +110,9 @@ async def browse(management, session, *, refresh=False, instance=None, include_h
         if not _same_catalog_observation(observed, _catalog_observation(service, current)):
             return
         selection = current.get('selection') if 'selection' in current else result.get('selection')
-        result.update(effective=current.get('pendingModelSelection') or selection or reported_selection(service, current) or result.get('effective', {}),
+        from .new_chat import establish_inherited
+        inherited = None if selection else establish_inherited(service.data_dir, current)
+        result.update(effective=current.get('pendingModelSelection') or selection or reported_selection(service, current) or inherited or result.get('effective', {}),
                       pinned=bool(selection), phase='ready', configurationRevision=revision,
                       nextMessageRevision=desired_revision)
         browse_scope = (current['workspace'], current.get('location', {}).get('kind') == 'managed')
@@ -150,9 +161,15 @@ async def select(management, session, requested):
         # Validation of mounted capabilities and compaction happens on Send.
         # Persist the explicit intent before touching any worker.
         from .provider_catalog import configured_binding
-        current['modelConnectionKey']=configured_binding(service.data_dir,current['workspace'],selected['instance'],
+        binding = configured_binding(service.data_dir,current['workspace'],selected['instance'],
             global_only=current.get('location',{}).get('kind')=='managed')
+        # A failed delete raises before anything about this chat changes.
+        from .new_chat import clear_inherited_selection
+        runtime_id = current.get('runtimeSessionId') or current.get('nativeIdentity') or current['id']
+        clear_inherited_selection(service.data_dir, runtime_id)
+        current['modelConnectionKey'] = binding
         current['selection'] = copy.deepcopy(selected)
+        current.pop('inheritedSelection', None)
         current['pendingModelSelection'] = copy.deepcopy(selected)
         current.pop('pendingChoiceAuthority', None)  # Independent owner choice supersedes peer model intent.
         current['nextMessageRevision'] = current.get('nextMessageRevision', 0) + 1

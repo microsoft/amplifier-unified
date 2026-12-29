@@ -1449,8 +1449,94 @@ def install_checkpoint_hooks(coordinator, runtime, checkpoint):
         registration_hooks(coordinator).register(event, checkpoint_hook, name="unified-checkpoint-" + event)
 
 
+def _default_model(provider):
+    info = provider.get_info() if callable(getattr(provider, "get_info", None)) else None
+    if inspect.isawaitable(info):
+        if inspect.iscoroutine(info):
+            info.close()
+        info = None
+    defaults = (info.get("defaults") if isinstance(info, dict) else getattr(info, "defaults", None)) or {}
+    return defaults.get("model") or defaults.get("default_model") or getattr(provider, "default_model", None)
+
+
+def _install_inherited_selection(loop, coordinator, inherited_selection):
+    """Preserve an inherited conversation's established provider/model across priority reorders.
+
+    Only the provider instance and model are pinned. Effort is never injected:
+    it stays whatever the connection itself sends.
+
+    Explicit root_provider selections (from provider.select or budget.set) still take precedence.
+    If the established provider instance is missing or unavailable, fail closed rather than
+    silently substituting another provider.
+    """
+    original_selector = getattr(loop, "_unified_original_select_provider", None) or getattr(loop, "_select_provider", None)
+    if not callable(original_selector):
+        return
+    pinned = {key: inherited_selection[key] for key in ("instance", "model") if inherited_selection.get(key)}
+    identity = pinned.get("instance")
+    if not identity:
+        return
+    loop._unified_original_select_provider = original_selector
+    loop._unified_inherited_selection = pinned
+    # One stable wrapper per provider object: loop-streaming compares the
+    # selector's result by identity to decide whether the route changed.
+    # Each wrapper holds its provider, so a cached id cannot be reused.
+    wrappers = {}
+
+    def _select_inherited(providers):
+        root = getattr(loop, "root_provider", None)
+        if root is not None:
+            return root
+        if getattr(loop, "_pinned_provider_name", None) is not None:
+            return original_selector(providers)
+        from ..provider_isolation import UnavailableProvider, require_available
+        require_available(coordinator, identity)
+        provider = (providers or {}).get(identity)
+        if provider is None:
+            from .model_selection import ProviderSelectionError
+            raise ProviderSelectionError(
+                f"This conversation's established provider '{identity}' is unavailable; select a connection explicitly."
+            )
+        if isinstance(provider, UnavailableProvider):
+            provider.unavailable()
+        if not pinned.get("model") or _default_model(provider) == pinned["model"]:
+            return provider
+        wrapper = wrappers.get(id(provider))
+        if wrapper is None:
+            wrapper = wrappers[id(provider)] = SelectedProvider(provider, pinned)
+            while len(wrappers) > 16:
+                wrappers.pop(next(iter(wrappers)))
+        return wrapper
+
+    loop._select_provider = _select_inherited
+
+
+def clear_inherited_selection_pin(loop):
+    """Restore original priority provider selection on an explicit user choice."""
+    original_selector = getattr(loop, "_unified_original_select_provider", None)
+    if callable(original_selector):
+        loop._select_provider = original_selector
+    if hasattr(loop, "_unified_inherited_selection"):
+        delattr(loop, "_unified_inherited_selection")
+
+
+def suspend_inherited_selection_pin(loop):
+    """Lift the live pin; the returned callable puts the same pin back."""
+    if not hasattr(loop, "_unified_inherited_selection"):
+        return lambda: None
+    selector, pinned = loop._select_provider, loop._unified_inherited_selection
+    clear_inherited_selection_pin(loop)
+
+    def restore():
+        loop._select_provider = selector
+        loop._unified_inherited_selection = pinned
+
+    return restore
+
+
 async def prepare_manager(workspace, *, runtime=None, bundle=None, background_delegate=True,
                           ask=None, report_dir=None, resume=False, selection=None,
+                          inherited_selection=None, replace_saved_selection=False,
                           application_host="Amplifier", shared_handle=None,
                           shared_handle_getter=None, shared_snapshot=None,
                           write_guard=None, resolved_root=None, execution_workspace=None, owner_session_id=None,
@@ -1752,16 +1838,53 @@ async def prepare_manager(workspace, *, runtime=None, bundle=None, background_de
             "session_id": runtime.session_id, "workspace": str(config.workspace),
             "provider_choices": choices, "selection": selection}, default=str))
         loop = coordinator.get("orchestrator")
+        from ..new_chat import (
+            clear_inherited_selection,
+            load_inherited_selection,
+            normalize_inherited_selection,
+            save_inherited_selection,
+        )
+        effective_inherited = None
         if selection:
             identity = selection.get("instance")
             if identity not in providers or not selection.get("model"):
                 from .model_selection import ProviderSelectionError
                 raise ProviderSelectionError("Root selection needs an available provider instance and model")
             loop.root_provider = SelectedProvider(providers[identity], selection)
+            if not qualification_readonly:
+                clear_inherited_selection(config.home, runtime.session_id)
+        else:
+            if replace_saved_selection:
+                if not qualification_readonly:
+                    clear_inherited_selection(config.home, runtime.session_id)
+            else:
+                effective_inherited = normalize_inherited_selection(inherited_selection)
+                if effective_inherited is None and resume:
+                    effective_inherited = load_inherited_selection(config.home, runtime.session_id)
+            if effective_inherited:
+                identity = effective_inherited.get("instance")
+                if identity not in providers:
+                    from .model_selection import ProviderSelectionError
+                    raise ProviderSelectionError(
+                        f"This conversation's established provider '{identity}' is unavailable; select a connection explicitly."
+                    )
+                from ..provider_isolation import require_available
+                require_available(coordinator, identity)
+                _install_inherited_selection(loop, coordinator, effective_inherited)
         from ..provider_isolation import require_selected
         require_selected(coordinator)
         selected = loop._select_provider(providers)
-        effective = selection or next((row for row in choices if providers[row["id"]] is selected), None)
+        selected_original = getattr(selected, "original", selected)
+        effective = selection or next((row for row in choices if providers[row["id"]] is selected_original), None)
+        if not selection and effective is not None:
+            if effective_inherited and effective_inherited.get("model"):
+                effective = {**effective, "model": effective_inherited["model"]}
+            established = normalize_inherited_selection(effective)
+            if established:
+                if not qualification_readonly:
+                    save_inherited_selection(config.home, runtime.session_id, established)
+                if not effective_inherited:
+                    _install_inherited_selection(loop, coordinator, established)
         metadata = {**({key:saved[1][key] for key in ("fork","preserve_system") if key in saved[1]} if saved else {}),
             "session_id": runtime.session_id, "parent_id": None,
             "bundle_name": bundle_identity, "working_dir": str(config.workspace),

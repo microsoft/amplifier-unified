@@ -16,7 +16,7 @@ def preparation_source(session):
     Keep these inputs aligned with RuntimeManager._start_locked's configuration.
     """
     fields = ('id', 'workspace', 'workingDirectory', 'executionRevision', 'bundle',
-              'selection', 'runtimeSessionId', 'nativeIdentity', 'forkContext',
+              'selection', 'inheritedSelection', 'runtimeSessionId', 'nativeIdentity', 'forkContext',
               'replaceSavedSelection', 'bundleReplacement')
     source = {key: session[key] for key in fields if key in session}
     if session.get('forkContext'):
@@ -59,6 +59,8 @@ class SessionWarmup:
                 if not self.allowed(session):
                     return
                 with measure(self.service, 'warmup.snapshot', synchronous=True, session_id=identity):
+                    from .new_chat import establish_inherited
+                    establish_inherited(self.service.data_dir, session)
                     source = preparation_source(session)
 
             preparing = True

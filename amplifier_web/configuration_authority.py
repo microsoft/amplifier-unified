@@ -74,6 +74,8 @@ def requirement(action, args):
         return 'bundles', 'global'
     if action == 'bundle.default':
         return 'bundles', 'local' if args['scope'] == 'workspace' else 'global'
+    if action == 'newChat.default.set':
+        return 'model_defaults', 'local' if args.get('scope') == 'workspace' else 'global'
     if action == 'bundle.save':
         return 'bundles', 'global'
     if action in {'bundle.switch', 'bundle.fork'} or action == 'conversation.configure' and ('bundle' in args or 'restorePreviousInputId' in args):

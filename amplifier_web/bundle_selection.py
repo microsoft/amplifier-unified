@@ -181,7 +181,8 @@ class BundleTransaction:
         self.native = SessionStore.for_app(home, workspace).directory(identity)
         self.path = self.local / 'bundle-transition.json'
         self.paths = {f'{kind}/{name}': directory/name for kind, directory, names in (
-            ('local', self.local, ('configuration.json', 'control-state.json', 'effective-configuration.json')),
+            ('local', self.local, ('configuration.json', 'control-state.json', 'effective-configuration.json',
+                                   'inherited-selection.json')),
             ('native', self.native, ('transcript.jsonl', 'transcript.jsonl.backup', 'metadata.json', 'metadata.json.backup')))
             for name in names}
 
@@ -208,9 +209,14 @@ class BundleTransaction:
         if not self.path.exists(): return False
         saved = json.loads(self.path.read_bytes())
         version, files = saved.get('version'), saved.get('files')
-        if version not in (1, 2) or not isinstance(files, dict) or set(files) != set(self.paths):
+        # Journals written before inherited pins were journaled omit that file.
+        optional = {'local/inherited-selection.json'}
+        if (version not in (1, 2) or not isinstance(files, dict)
+                or not set(self.paths) - optional <= set(files) <= set(self.paths)):
             raise ValueError('The saved bundle transition cannot be recovered automatically.')
         for key, path in self.paths.items():
+            if key not in files:
+                continue
             value = files[key]
             if version == 1 and _WINDOWS and key.startswith('native/') and not path.is_relative_to(app_home()):
                 # V1 read text using the platform encoding, changing line ends
