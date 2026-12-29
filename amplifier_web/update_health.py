@@ -16,6 +16,76 @@ from .update_diagnostics import RUNTIME_SOURCE_REASONS, failure_guidance
 DETERMINISTIC = RUNTIME_SOURCE_REASONS - {'runtime-source-changed'} | {
     'host-component-conflict', 'missing-configured-environment', 'incompatible-conversation-loop'}
 
+# Pre-replacement application staging phases that never modify the running host.
+# Deliberately excludes `candidate-dependencies` (same-revision optional feature
+# installation) and all replacement/restart phases (`replacement-*`, `service-*`).
+_CANDIDATE_STAGING_PHASES = frozenset({
+    'stage',
+    'host-components', 'host-dependency-extras', 'host-components-record',
+    'candidate-artifact', 'candidate-install', 'candidate-probe', 'candidate-version',
+    'candidate-components', 'candidate-components-record', 'candidate-capabilities',
+    'candidate-record', 'candidate-components-recheck',
+    'target-discovery', 'restart-capability', 'activation-validation',
+    'bootstrap-artifact-compatibility', 'replacement-artifact',
+})
+
+
+def _hex40(value):
+    return value if isinstance(value, str) and re.fullmatch('[a-f0-9]{40}', value) else None
+
+
+def _version_tuple(value):
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(r'v?(\d+)\.(\d+)\.(\d+)', value.strip())
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
+def superseded_application_failure(state, failure, *, evidence=None, packaged=False):
+    """True when a failed pre-replacement app staging attempt is superseded by the running host.
+
+    Never clears uncertain replacements, pending restarts, interrupted states,
+    same-revision optional-feature failures (`candidate-dependencies`), or genuine
+    failures targeting a newer application version. Diagnostic history remains
+    immutable and inspectable.
+    """
+    if (state.get('phase') != 'error'
+            or any(state.get(key) for key in ('pendingReplacement', 'pendingRestart', 'pendingApp', 'pendingRelease'))
+            or not isinstance(failure, dict)
+            or failure.get('kind') != 'application'
+            or failure.get('status') != 'failed'
+            or failure.get('phase') not in _CANDIDATE_STAGING_PHASES):
+        return False
+    app = state.get('application') or {}
+    running_rev = _hex40(app.get('runningRevision'))
+    failed_rev = _hex40(failure.get('revision'))
+    running_ver = _version_tuple(app.get('current'))
+    failed_ver = _version_tuple(failure.get('expectedVersion'))
+    if failed_ver is None and failed_rev and _hex40(app.get('revision')) == failed_rev:
+        failed_ver = _version_tuple(app.get('latest'))
+    # Target version strictly older than the currently running host.
+    if running_ver and failed_ver and failed_ver < running_ver:
+        return True
+    is_packaged = bool(packaged or (evidence or {}).get('packagedRuntime'))
+    # Currently running host already matches the failed candidate revision.
+    if running_rev and failed_rev and running_rev == failed_rev:
+        if is_packaged or failure.get('applicationExtras') in (None, []):
+            return True
+        has_feature_error = any(
+            isinstance(row, dict) and row.get('status') == 'error'
+            for row in (state.get('featureResults') or {}).values()
+        )
+        if not has_feature_error:
+            return True
+    # Running host is confirmed current on its own revision, while the historical
+    # candidate targeted a different (and not newer) revision.
+    if (app.get('status') == 'current' and running_rev and failed_rev
+            and _hex40(app.get('revision')) == running_rev
+            and failed_rev != running_rev
+            and (failed_ver is None or running_ver is None or failed_ver <= running_ver)):
+        return True
+    return False
+
 PREPARED_WAITING = 'Application release validated. Waiting for work to finish before restarting.'
 PREPARED_STARTING = 'Application release validated. No work is running. Amplifier installs the update and restarts by itself.'
 STALE_STAGE_KEYS = ('Amplifier did not switch component versions. The version that it would switch to may still hold '
@@ -778,7 +848,8 @@ def current(state, evidence=None, *, explicit_retry=False, connection=None, retr
                 or type(check_started) in (int, float) and (
                     type(failure.get('at')) not in (int, float) or failure['at'] < check_started)):
             failure = {}  # Another operation/check must not borrow the old cause.
-        return failed(failure)
+        if not superseded_application_failure(state, failure, evidence=evidence):
+            return failed(failure)
     if any(row.get('failure') for row in state.get('pendingSmartTools', [])):
         return result('action-required', 'Some tools were not updated',
                       'Their current versions remain installed. Review the failed tool to retry or keep its current version.',
