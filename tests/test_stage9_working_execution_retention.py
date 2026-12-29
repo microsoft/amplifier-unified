@@ -1685,3 +1685,251 @@ async def test_corrupt_cold_body_fails_before_mutating_current_message_edit(tmp_
         assert app.db.execute("SELECT 1 FROM commands WHERE id='cmd-ed-fork'").fetchone() is None
     finally:
         await app.close()
+
+
+async def test_capacity_admission_v3_fast_path_skips_materialize_and_preserves_exact_parity(tmp_path, monkeypatch):
+    """capacity.admission() on SQLite v3 WorkingExecution skips full materialize and matches usage_snapshot()."""
+    from amplifier_web import capacity
+
+    app = AppService(tmp_path / 'app', workspace=tmp_path)
+    try:
+        sid = 'cap-v3'
+        row = app._new_session({'title': 'Capacity v3'})
+        tree = _make_v3_tree(sid, num_nodes=140, num_retired=140)
+        # Cross-session retired receipt (different sessionId than root) to test covering-index lookup.
+        tree['retiredUsageNodes'].append({
+            'id': 'retired-child-call',
+            'kind': 'llm',
+            'sessionId': 'child-sess-99',
+            'rootSessionId': sid,
+            'phase': 'completed',
+            'endedAt': 100.0,
+            'revision': 2,
+            'usage': {'inputTokens': 5, 'outputTokens': 5, 'totalTokens': 10},
+        })
+        # Active llm in nodes superseded by a completed higher-revision counterpart in retiredUsageNodes.
+        tree['nodes'].append({
+            'id': 'superseded-by-retired',
+            'kind': 'llm',
+            'turnId': 'turn-0',
+            'sessionId': sid,
+            'rootSessionId': sid,
+            'phase': 'running',
+            'revision': 1,
+            'admittedAt': 10.0,
+        })
+        tree['retiredUsageNodes'].append({
+            'id': 'superseded-by-retired',
+            'kind': 'llm',
+            'sessionId': sid,
+            'rootSessionId': sid,
+            'phase': 'completed',
+            'endedAt': 20.0,
+            'revision': 2,
+        })
+        # Active llm in retiredUsageNodes superseded by a completed higher-revision counterpart in nodes.
+        tree['nodes'].append({
+            'id': 'superseded-by-node',
+            'kind': 'llm',
+            'turnId': 'turn-0',
+            'sessionId': sid,
+            'rootSessionId': sid,
+            'phase': 'completed',
+            'endedAt': 25.0,
+            'revision': 3,
+        })
+        tree['retiredUsageNodes'].append({
+            'id': 'superseded-by-node',
+            'kind': 'llm',
+            'sessionId': sid,
+            'rootSessionId': sid,
+            'phase': 'running',
+            'revision': 1,
+        })
+        # Genuinely in-flight root llm call.
+        tree['nodes'].append({
+            'id': 'still-live-root',
+            'kind': 'llm',
+            'turnId': 'turn-0',
+            'sessionId': sid,
+            'rootSessionId': sid,
+            'phase': 'running',
+            'revision': 1,
+            'admittedAt': 30.0,
+        })
+        row.update(id=sid, runtimeSessionId=sid, status='idle', execution=tree)
+        del tree
+        app.state['sessions'].append(row)
+        app._publish_changes(sessions={sid})
+        # Force retire into cold v3 SQLite and clear any resident dict.
+        other = app._new_session({'title': 'Other'})
+        app.state['sessions'].append(other)
+        app.state['selectedSessionId'] = other['id']
+        app._publish()
+        with monkeypatch.context() as ctx:
+            ctx.setattr(app.cold_display, 'RECENT_LIMIT', 0)
+            app.cold_display.retire(force=True)
+
+        session = app._session(sid)
+        assert not dict.__contains__(session, 'execution')
+        assert dict.get(session, MARKER)['execution']['executionProjection'] == 3
+
+        # 1. Fresh admission & duplicate checks must never call execution_store.materialize().
+        with monkeypatch.context() as guard:
+            guard.setattr(
+                execution_store,
+                'materialize',
+                lambda *_a, **_kw: pytest.fail('capacity.admission unexpectedly materialized full execution'),
+            )
+            # Duplicate in SQLite nodes -> refused.
+            dup_node = await capacity.admission(app, sid, {'call': {
+                'id': 'tool-0', 'kind': 'llm', 'phase': 'running',
+                'sessionId': sid, 'rootSessionId': sid, 'turnId': 'turn-0',
+            }})
+            assert dup_node['allowed'] is False and dup_node['state'] == 'paused'
+
+            # Duplicate in cross-session SQLite retiredUsageNodes -> refused.
+            dup_ret = await capacity.admission(app, sid, {'call': {
+                'id': 'retired-child-call', 'kind': 'llm', 'phase': 'running',
+                'sessionId': sid, 'rootSessionId': sid, 'turnId': 'turn-0',
+            }})
+            assert dup_ret['allowed'] is False and dup_ret['state'] == 'paused'
+
+            # Fresh call -> admitted, inFlightCalls == 1 (only still-live-root; both superseded pairs excluded).
+            ok = await capacity.admission(app, sid, {'call': {
+                'id': 'fresh-call-1', 'kind': 'llm', 'phase': 'running',
+                'sessionId': sid, 'rootSessionId': sid, 'turnId': 'turn-0',
+            }})
+            assert ok['allowed'] is True and ok['inFlightCalls'] == 1
+            assert not dict.__contains__(session, 'execution')
+            assert getattr(session, '_working_execution', None) is not None
+
+            # Re-submitting fresh-call-1 (now in resident overlay) -> refused without materialize.
+            dup_overlay = await capacity.admission(app, sid, {'call': {
+                'id': 'fresh-call-1', 'kind': 'llm', 'phase': 'running',
+                'sessionId': sid, 'rootSessionId': sid, 'turnId': 'turn-0',
+            }})
+            assert dup_overlay['allowed'] is False and dup_overlay['state'] == 'paused'
+
+            # Second fresh call sees both still-live-root and fresh-call-1 in-flight.
+            ok2 = await capacity.admission(app, sid, {'call': {
+                'id': 'fresh-call-2', 'kind': 'llm', 'phase': 'running',
+                'sessionId': sid, 'rootSessionId': sid, 'turnId': 'turn-0',
+            }})
+            assert ok2['allowed'] is True and ok2['inFlightCalls'] == 2
+
+            # Deleted overlay row is not treated as duplicate.
+            owner = execution_working_set.working(session)
+            admitted_row = owner.record('nodes', '["tool-1"]')
+            assert admitted_row is not None
+            owner.current['nodes'] = [r for r in owner.current['nodes'] if r.get('id') != 'tool-1']
+            is_dup_deleted, _ = owner.admission_check(session, 'tool-1', need_usage_metrics=False)
+            assert is_dup_deleted is False
+            owner.current['nodes'].append(admitted_row)
+            del admitted_row
+
+            # Policy enabled: duplicate ID STILL refuses without materialize.
+            monkeypatch.setattr(capacity, 'saved_policy', lambda *_a, **_kw: {
+                'revision': 3, 'enabled': True, 'maxTotalTokens': 10**9, 'maxCostUsd': None,
+                'warningFraction': 0.8, 'unknownPolicy': 'allow', 'includeEstimatedCost': True,
+            })
+            dup_enabled = await capacity.admission(app, sid, {'call': {
+                'id': 'retired-child-call', 'kind': 'llm', 'phase': 'running',
+                'sessionId': sid, 'rootSessionId': sid, 'turnId': 'turn-0',
+            }})
+            assert dup_enabled['allowed'] is False and dup_enabled['budgetRevision'] == 3
+
+        # 2. Policy enabled + non-duplicate falls back cleanly and evaluates full metrics.
+        ok_enabled = await capacity.admission(app, sid, {'call': {
+            'id': 'fresh-call-enabled', 'kind': 'llm', 'phase': 'running',
+            'sessionId': sid, 'rootSessionId': sid, 'turnId': 'turn-0',
+        }})
+        assert ok_enabled['allowed'] is True and ok_enabled['budgetRevision'] == 3
+
+        # 3. Un-admitted live child llm authorized only by an inactive historical worker falls back cleanly.
+        monkeypatch.setattr(capacity, 'saved_policy', lambda *_a, **_kw: {
+            'revision': 0, 'enabled': False, 'maxTotalTokens': None, 'maxCostUsd': None,
+            'warningFraction': 0.8, 'unknownPolicy': 'pause', 'includeEstimatedCost': False,
+        })
+        owner = execution_working_set.working(session)
+        owner.current['nodes'].append({
+            'id': 'hist-worker-1', 'kind': 'worker', 'turnId': 'turn-0',
+            'sessionId': 'child-hist-1', 'rootSessionId': sid, 'phase': 'completed', 'endedAt': 50.0,
+        })
+        app._publish_changes(sessions={sid})
+        owner = execution_working_set.working(session)
+        owner.current['nodes'].append({
+            'id': 'unadmitted-child-live', 'kind': 'llm', 'turnId': 'turn-0',
+            'sessionId': 'child-hist-1', 'rootSessionId': sid, 'phase': 'running', 'revision': 1,
+        })
+        assert owner.admission_check(session, 'probe-child-fallback', need_usage_metrics=False) is None
+        res_fallback = await capacity.admission(app, sid, {'call': {
+            'id': 'probe-child-fallback', 'kind': 'llm', 'phase': 'running',
+            'sessionId': sid, 'rootSessionId': sid, 'turnId': 'turn-0',
+        }})
+        expected_u = capacity.usage_snapshot(session, admission_only=True)
+        # inFlightCalls before probe-child-fallback was ingested = total live now minus 1
+        assert res_fallback['allowed'] is True
+        assert res_fallback['inFlightCalls'] == capacity.evaluate({'enabled': False}, expected_u)['inFlightCalls'] - 1
+
+        # 4. Stale expected_generation still raises ValueError identically to execution_snapshot().
+        owner = execution_working_set.working(session)
+        owner._expected_generation = 999999
+        with pytest.raises(ValueError, match='changed during selection'):
+            owner.admission_check(session, 'fresh-gen-check', need_usage_metrics=False)
+    finally:
+        await app.close()
+
+
+def test_capacity_admission_v3_edge_cases_oversized_counterpart_falsy_sid_and_live_subset():
+    """Verify oversized retired counterpart under generation fence, falsy sessionId fallback, and LIVE subset."""
+    from amplifier_web import capacity, execution
+
+    # Invariant: capacity.LIVE must remain a subset of execution.LIVE_PHASES for active=1 partial index soundness.
+    assert capacity.LIVE <= execution.LIVE_PHASES
+
+    db = sqlite3.connect(':memory:')
+    execution_store.initialize(db)
+
+    # Oversized (4.2 MB) inactive higher-revision retired counterpart must not raise byte-budget error under _expected_generation.
+    sid_b2 = 'sess-b2-big'
+    tree_b2 = {
+        'nodes': [{
+            'id': 'call-big', 'kind': 'llm', 'turnId': 't0', 'sessionId': sid_b2, 'rootSessionId': sid_b2,
+            'phase': 'running', 'revision': 1, 'admittedAt': 1.0,
+        }],
+        'turns': [{'id': 't0', 'phase': 'running', 'anchorMessageId': None}],
+        'retiredUsageNodes': [{
+            'id': 'call-big', 'kind': 'llm', 'sessionId': sid_b2, 'rootSessionId': sid_b2,
+            'phase': 'completed', 'endedAt': 2.0, 'revision': 2, 'blob': 'x' * 4_200_000,
+        }],
+    }
+    ref_b2 = execution_store.import_tree(db, (sid_b2,), tree_b2)
+    gen_b2 = execution_store.current_generation(db, ref_b2, owner=(sid_b2,))
+    db.commit()
+    sess_b2 = ColdRecord({'id': sid_b2, 'messages': [], MARKER: {'execution': copy.deepcopy(ref_b2)}}, db=db)
+    sess_b2._sqlite_generation = gen_b2
+    owner_b2 = execution_working_set.working(sess_b2)
+    dup_b2, inf_b2 = owner_b2.admission_check(sess_b2, 'new-call', need_usage_metrics=False)
+    assert dup_b2 is False and inf_b2 == []
+
+    # Falsy sessionId ('' or None) on a live admitted llm node falls back (returns None) so usage_snapshot() counts it.
+    for idx, bad_sid in enumerate(('', None)):
+        sid_b3 = f'sess-b3-{idx}'
+        tree_b3 = {
+            'nodes': [{
+                'id': f'call-falsy-{idx}', 'kind': 'llm', 'turnId': 't0',
+                'sessionId': bad_sid, 'rootSessionId': sid_b3,
+                'phase': 'running', 'revision': 1, 'admittedAt': 1.0,
+            }],
+            'turns': [{'id': 't0', 'phase': 'running', 'anchorMessageId': None}],
+            'retiredUsageNodes': [],
+        }
+        ref_b3 = execution_store.import_tree(db, (sid_b3,), tree_b3)
+        db.commit()
+        sess_b3 = ColdRecord({'id': sid_b3, 'messages': [], MARKER: {'execution': copy.deepcopy(ref_b3)}}, db=db)
+        owner_b3 = execution_working_set.working(sess_b3)
+        assert owner_b3.admission_check(sess_b3, 'next-call', need_usage_metrics=False) is None
+        u_b3 = capacity.usage_snapshot(sess_b3, admission_only=True)
+        assert capacity.evaluate({'enabled': False}, u_b3)['inFlightCalls'] == 1
+    db.close()
