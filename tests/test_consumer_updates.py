@@ -1002,3 +1002,69 @@ async def test_stage_candidate_timeout_during_qualification_blocks_validated_rec
         await asyncio.gather(task, return_exceptions=True)
 
 
+async def test_observe_verified_runtime_reuses_and_invalidates_on_changes(tmp_path, monkeypatch):
+    home, candidate, _rows, _ = await stage(tmp_path)
+    runtime = updates.selected_runtime(candidate["folder"], candidate)
+    for key, value in runtime.environment().items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(updates.sys, "prefix", str(candidate["prefix"]))
+    updates._observed_runtime.cache_clear()
+
+    # Non-PackagedRuntime values are rejected.
+    with pytest.raises(ValueError, match="verified packaged runtime"):
+        updates.observe_verified_runtime(home, SimpleNamespace(folder=runtime.folder, sha256=runtime.sha256))
+
+    # Mismatched sys.prefix is rejected.
+    monkeypatch.setattr(updates.sys, "prefix", str(tmp_path / "other-prefix"))
+    with pytest.raises(ValueError, match="serving interpreter"):
+        updates.observe_verified_runtime(home, runtime)
+    monkeypatch.setattr(updates.sys, "prefix", str(candidate["prefix"]))
+
+    original = updates.load_runtime
+    loads = []
+
+    def counted(*args, **kwargs):
+        loads.append(Path(args[0]))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(updates, "load_runtime", counted)
+
+    try:
+        # Seeding with an already-verified runtime avoids a second load_runtime in running_runtime().
+        assert updates.observe_verified_runtime(home, runtime) is runtime
+        assert updates.running_runtime(home) is runtime
+        assert updates.running_runtime(home) is runtime
+        assert loads == []
+
+        # Clearing the cache forces a fresh full verification.
+        updates._observed_runtime.cache_clear()
+        fresh = updates.running_runtime(home)
+        assert fresh.sha256 == runtime.sha256
+        assert loads == [runtime.folder.resolve()]
+
+        # Re-seed, then modify bundle.json: signature mismatch forces fresh verification and fails.
+        updates._observed_runtime.cache_clear()
+        loads.clear()
+        updates.observe_verified_runtime(home, runtime)
+        manifest = runtime.folder / "bundle.json"
+        original_manifest = manifest.read_bytes()
+        manifest.write_bytes(original_manifest + b"\n")
+        with pytest.raises(ValueError, match="Bundle differs from the selected release"):
+            updates.running_runtime(home)
+        assert loads == [runtime.folder.resolve()]
+        manifest.write_bytes(original_manifest)
+
+        # Re-seed, then modify validated.json + a member file: signature mismatch forces fresh verification and fails.
+        updates._observed_runtime.cache_clear()
+        loads.clear()
+        updates.observe_verified_runtime(home, runtime)
+        marker = candidate["folder"] / "validated.json"
+        (runtime.folder / "python/bin/python3.13").write_text("tampered interpreter")
+        marker.write_bytes(marker.read_bytes() + b"\n")
+        with pytest.raises(ValueError, match="inventory"):
+            updates.running_runtime(home)
+        assert loads == [runtime.folder.resolve()]
+    finally:
+        updates._observed_runtime.cache_clear()
+
+

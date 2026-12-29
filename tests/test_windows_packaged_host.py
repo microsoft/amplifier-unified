@@ -653,6 +653,7 @@ async def test_host_prepares_serving_observation_before_listener_without_another
     def prepare():
         if changed == 'preparation':
             (folder / 'python/pythonw.exe').write_bytes(b'MZ changed during preparation')
+            marker.write_bytes(marker.read_bytes() + b'\n')
     monkeypatch.setattr(host_dependencies, 'prepare_environment', prepare)
     monkeypatch.setattr(cli, '_parse', lambda: None)
     # Exercise the real Windows receipt signatures without changing this
@@ -666,14 +667,13 @@ async def test_host_prepares_serving_observation_before_listener_without_another
     monkeypatch.setattr(consumer_runtime, 'load_runtime', inventory)
     monkeypatch.setattr(updates, 'load_runtime', inventory)
     def serve(*args, **kwargs):
-        # Explicit launch verification plus first serving observation: both
-        # before listening. Readiness inherits no success, only that existing
-        # observation; an unchanged read does not pay for a third scan.
-        assert reads == [(folder, False), (folder, False)]
+        # Launch verification primes the signature-bound observation cache so
+        # startup validates the payload once instead of twice before listening.
+        assert reads == [(folder, False)]
         events.append('listening')
         first = updates.running_runtime(t.home)
         assert first is updates.running_runtime(t.home)
-        assert len(reads) == 2
+        assert len(reads) == 1
         if changed == 'qualification':
             (folder / 'python/pythonw.exe').write_bytes(b'MZ changed after preparation')
             marker.write_bytes(marker.read_bytes() + b'\n')
@@ -683,7 +683,7 @@ async def test_host_prepares_serving_observation_before_listener_without_another
         with pytest.raises(ValueError, match='inventory' if changed == 'qualification'
                            else 'Bundle differs from the selected release'):
             updates.running_runtime(t.home)
-        assert reads == [(folder, False), (folder, False), (folder, True)]
+        assert reads == [(folder, False), (folder, True)]
     monkeypatch.setattr(cli, '_serve', serve)
     try:
         if changed == 'preparation':
@@ -1086,3 +1086,165 @@ def test_payload_main_service_status_skips_full_hash_and_delegate_while_enforcin
     monkeypatch.setattr(installation_health, 'status', forbidden)
     with pytest.raises((ValueError, FileNotFoundError)):
         native.main(['--root', str(t.root), '--', 'service', 'status', '--json'])
+
+
+def test_payload_main_service_stop_skips_full_hash_and_delegate_while_enforcing_binding(installed, monkeypatch):
+    import subprocess
+    from amplifier_web import (
+        application_generations as generations,
+        consumer_bundles,
+        consumer_runtime,
+        consumer_updates,
+        deployment_service,
+        host_dependencies,
+        windows_consumer,
+    )
+    t = installed
+    for name in ('shared', 'ownership', 'capture', 'import', 'tools', 'tool-bin',
+                 'cache', 'python', 'python-bin', 'temp'):
+        (t.root / name).mkdir(exist_ok=True)
+    monkeypatch.setattr(windows_consumer, 'source_store', lambda root: root / 'store')
+    monkeypatch.setattr(native, 'installation', lambda root: (t.root, native.read(root)))
+    prepared = []
+    monkeypatch.setattr(host_dependencies, 'prepare_environment', lambda: prepared.append(True))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('service stop fast path must not run full hashing, GRAPH_PROBE, or delegate()')
+
+    monkeypatch.setattr(generations, 'delegate', forbidden)
+    monkeypatch.setattr(generations, 'verify_candidate', forbidden)
+    monkeypatch.setattr(consumer_runtime, 'load_runtime', forbidden)
+    monkeypatch.setattr(consumer_updates, 'load_runtime', forbidden)
+    monkeypatch.setattr(consumer_bundles, '_verify_members', forbidden)
+    monkeypatch.setattr(subprocess, 'run', forbidden)
+
+    stopped = []
+    monkeypatch.setattr(deployment_service, 'command', lambda name, data_dir: stopped.append((name, Path(data_dir))))
+
+    # Plain `service stop`, `--data-dir <home> service stop`, and `service stop --json` all use fast path.
+    native.main(['--root', str(t.root), '--', 'service', 'stop'])
+    native.main(['--root', str(t.root), '--', '--data-dir', str(t.home), 'service', 'stop'])
+    native.main(['--root', str(t.root), '--', 'service', 'stop', '--json'])
+    assert stopped == [('stop', t.home)] * 3
+    assert len(prepared) == 3
+
+    # Foreign --data-dir is still rejected before invoking stop.
+    stopped.clear()
+    with pytest.raises(ValueError, match='another data folder'):
+        native.main(['--root', str(t.root), '--', '--data-dir', str(t.root / 'other'), 'service', 'stop'])
+    assert stopped == []
+
+    # Stop failures exit with the same SystemExit message as cli.main.
+    def fail_stop(name, data_dir):
+        raise RuntimeError('stop refused')
+
+    monkeypatch.setattr(deployment_service, 'command', fail_stop)
+    with pytest.raises(SystemExit, match='Service stop did not complete: stop refused'):
+        native.main(['--root', str(t.root), '--', 'service', 'stop'])
+
+    # Stopping still works even when an active generation is missing pythonw.exe.
+    monkeypatch.setattr(deployment_service, 'command', lambda name, data_dir: stopped.append((name, Path(data_dir))))
+    active = generations.active(t.home)
+    assert active is not None
+    (Path(active['folder']) / 'payload/python/pythonw.exe').unlink()
+    native.main(['--root', str(t.root), '--', 'service', 'stop'])
+    assert stopped == [('stop', t.home)]
+
+    # Strict parser rejects --replace, --workspace, trailing --data-dir, unknown flags, and non-stop commands.
+    assert native._parse_service_stop(['service', 'stop']) is True
+    assert native._parse_service_stop(['--data-dir', str(t.home), 'service', 'stop', '--json']) is True
+    assert native._parse_service_stop(['--data-dir=' + str(t.home), 'service', 'stop', '--verbose', '--wait', '5']) is True
+    assert native._parse_service_stop(['service', 'stop', '--replace']) is False
+    assert native._parse_service_stop(['--workspace', str(t.root), 'service', 'stop']) is False
+    assert native._parse_service_stop(['service', 'stop', '--data-dir', str(t.home)]) is False
+    assert native._parse_service_stop(['service', 'stop', '--unknown']) is False
+    assert native._parse_service_stop(['service', 'stop', '--wait', '\u00b2']) is False
+    assert native._parse_service_stop(['service', 'stop', 'extra']) is False
+    assert native._parse_service_stop(['service', 'start']) is False
+    assert native._parse_service_stop(['service', 'restart']) is False
+    assert native._parse_service_stop(['service', 'install']) is False
+    assert native._parse_service_stop(['service', 'uninstall']) is False
+    assert native._parse_service_stop(['serve']) is False
+
+
+def test_payload_main_metadata_commands_skip_full_hash_and_delegate_strictly(installed, monkeypatch, capsys):
+    import subprocess
+    from amplifier_web import (
+        application_generations as generations,
+        consumer_bundles,
+        consumer_runtime,
+        consumer_updates,
+        windows_consumer,
+    )
+    t = installed
+    for name in ('shared', 'ownership', 'capture', 'import', 'tools', 'tool-bin',
+                 'cache', 'python', 'python-bin', 'temp'):
+        (t.root / name).mkdir(exist_ok=True)
+    monkeypatch.setattr(windows_consumer, 'source_store', lambda root: root / 'store')
+    monkeypatch.setattr(native, 'installation', lambda root: (t.root, native.read(root)))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('metadata fast path must not run full hashing, GRAPH_PROBE, or delegate()')
+
+    monkeypatch.setattr(generations, 'delegate', forbidden)
+    monkeypatch.setattr(generations, 'verify_candidate', forbidden)
+    monkeypatch.setattr(consumer_runtime, 'load_runtime', forbidden)
+    monkeypatch.setattr(consumer_updates, 'load_runtime', forbidden)
+    monkeypatch.setattr(consumer_bundles, '_verify_members', forbidden)
+    monkeypatch.setattr(subprocess, 'run', forbidden)
+
+    # --version reports the active generation's version without full hashing.
+    native.main(['--root', str(t.root), '--', '--version'])
+    assert capsys.readouterr().out.strip() == f'amplifier {t.new[0]}'
+
+    # --data-dir <home> --version also succeeds.
+    native.main(['--root', str(t.root), '--', '--data-dir', str(t.home), '--version'])
+    assert capsys.readouterr().out.strip() == f'amplifier {t.new[0]}'
+
+    # --help, -h, and subcommand help print help and exit 0 without full hashing.
+    for argv in (['--help'], ['-h'], ['service', '--help'], ['config', 'get', '-h'],
+                 ['--data-dir', str(t.home), '--help']):
+        with pytest.raises(SystemExit) as exited:
+            native.main(['--root', str(t.root), '--', *argv])
+        assert exited.value.code == 0
+        out = capsys.readouterr().out
+        assert 'usage:' in out
+
+    # Foreign --data-dir is rejected for both --version and --help.
+    for argv in (['--data-dir', str(t.root / 'other'), '--version'],
+                 ['--data-dir', str(t.root / 'other'), '--help']):
+        with pytest.raises(ValueError, match='another data folder'):
+            native.main(['--root', str(t.root), '--', *argv])
+
+    # Tampered active generation is rejected for --version.
+    active = generations.active(t.home)
+    assert active is not None
+    (Path(active['folder']) / 'payload/python/pythonw.exe').unlink()
+    with pytest.raises((ValueError, FileNotFoundError)):
+        native.main(['--root', str(t.root), '--', '--version'])
+
+    # Without an active generation, --version reports the baseline version.
+    (t.home / 'updates/application-active.json').unlink()
+    native.main(['--root', str(t.root), '--', '--version'])
+    assert capsys.readouterr().out.strip() == f'amplifier {t.old[0]}'
+
+    # Strict parser rejects spoofed, combined, or non-metadata invocations.
+    assert native._parse_metadata_command(['--version']) == ('version',)
+    assert native._parse_metadata_command(['--data-dir=' + str(t.home), '--version']) == ('version',)
+    assert native._parse_metadata_command(['--help']) == ('help', ['--help'])
+    assert native._parse_metadata_command(['-h']) == ('help', ['-h'])
+    assert native._parse_metadata_command(['service', '--help']) == ('help', ['service', '--help'])
+    assert native._parse_metadata_command(['config', 'set', '-h']) == ('help', ['config', 'set', '-h'])
+    assert native._parse_metadata_command([]) is None
+    assert native._parse_metadata_command(['-V']) is None
+    assert native._parse_metadata_command(['version']) is None
+    assert native._parse_metadata_command(['help']) is None
+    assert native._parse_metadata_command(['--version', 'serve']) is None
+    assert native._parse_metadata_command(['--workspace', str(t.root), '--version']) is None
+    assert native._parse_metadata_command(['run', '--', '--help']) is None
+    assert native._parse_metadata_command(['run', '--help', 'prompt']) is None
+    assert native._parse_metadata_command(['serve', '--port', '8080']) is None
+    assert native._parse_metadata_command(['unknown-subcommand', '--help']) is None
+    assert native._parse_metadata_command(['config', 'unknown', '--help']) is None
+    assert native._parse_metadata_command(['--data-dir', '--version']) is None
+    assert native._parse_metadata_command(['--data-dir']) is None

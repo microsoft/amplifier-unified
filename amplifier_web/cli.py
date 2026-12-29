@@ -47,6 +47,16 @@ def run_service_status(data_dir: Path, *, wait: int = 0, as_json: bool = False, 
         raise SystemExit(f"Service status did not complete: {exc}") from None
 
 
+def run_service_stop(data_dir: Path) -> None:
+    """Shared `service stop` body used by both cli.main and packaged service stop."""
+    import subprocess
+    from . import deployment_service
+    try:
+        deployment_service.command("stop", data_dir)
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+        raise SystemExit(f"Service stop did not complete: {exc}") from None
+
+
 def _data_dir(value: str | None) -> Path:
     from .host.config import app_home
     if value and browser_entry.is_windows():
@@ -1343,6 +1353,8 @@ def main():
                     print(f"Previous definition saved at: {result['backup']}")
             elif args.service_command == "status":
                 run_service_status(data_dir, wait=args.wait, as_json=args.json, verbose=args.verbose)
+            elif args.service_command == "stop":
+                run_service_stop(data_dir)
             elif args.service_command == "uninstall":
                 deployment_service.uninstall(data_dir)
             else:

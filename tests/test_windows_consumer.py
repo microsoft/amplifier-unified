@@ -1208,8 +1208,8 @@ def test_start_classifies_desktop_subprocess_errors_without_progress_or_browser_
     assert browser_called == []
 
 
-def test_maintenance_skips_full_file_verification_only_for_status(tmp_path, monkeypatch):
-    from amplifier_web import installation_health, windows_installation
+def test_maintenance_skips_full_file_verification_for_status_stop_and_uninstall(tmp_path, monkeypatch):
+    from amplifier_web import installation_health, windows_installation, windows_uninstall
     seen = []
 
     def fake_env(root, value, **kw):
@@ -1219,16 +1219,30 @@ def test_maintenance_skips_full_file_verification_only_for_status(tmp_path, monk
     async def fake_status(home):
         return {"ok": True, "message": "Ready."}
 
+    async def fake_uninstall(root):
+        return {"ok": True, "cancelled": True}
+
+    async def fake_prepare(r, launcher, env, *, identity, progress=None):
+        env()
+        return {"background": True}
+
     monkeypatch.setattr(consumer, "installation", lambda root: (root, {}))
     monkeypatch.setattr(consumer, "environment", fake_env)
+    monkeypatch.setattr(consumer, "_uninstall", fake_uninstall)
+    monkeypatch.setattr(consumer, "_one_at_a_time", lambda root: nullcontext())
+    monkeypatch.setattr(windows_uninstall, "unfinished", lambda root: False)
     monkeypatch.setattr(installation_health, "status", fake_status)
     monkeypatch.setattr(windows_installation, "owner_notice", lambda text, confirm=False: False)
+    monkeypatch.setattr(windows_installation, "prepare_background", fake_prepare)
 
-    assert asyncio.run(consumer.maintenance(tmp_path, "status"))["ok"] is True
-    assert seen == [{"verify_files": False}]
+    for operation in ("status", "stop", "uninstall"):
+        seen.clear()
+        assert asyncio.run(consumer.maintenance(tmp_path, operation))["ok"] is True
+        assert seen == [{"verify_files": False}], f"{operation} should skip full file hashing"
 
+    # Launch still retains default full file verification (verify_files=True).
     seen.clear()
-    assert asyncio.run(consumer.maintenance(tmp_path, "stop")) == {"ok": True, "cancelled": True}
+    assert asyncio.run(consumer._start(tmp_path, {}, False, None)) == {"background": True}
     assert seen == [{}]
 
 
