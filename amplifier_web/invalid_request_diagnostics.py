@@ -100,11 +100,89 @@ _PARAMETER_ROOTS = frozenset({
     'betas', 'response_format', 'parallel_tool_calls', 'store',
 })
 
-_PARAM_SEGMENT_RE = re.compile(r'^([a-z][a-z0-9_]{0,40})(?:\[(\d{1,6})\])?$')
+INVALID_REQUEST_ERROR_TYPES = frozenset({
+    'InvalidRequestError',
+    'BadRequestError',
+})
+
+_GENERIC_PROVIDER_ERROR_TYPES = frozenset({
+    '',
+    'Error',
+    'ProviderError',
+    'APIStatusError',
+    'APIError',
+})
+
+_NON_INVALID_REQUEST_ERROR_TYPES = frozenset({
+    'ContentFilterError',
+    'AuthenticationError',
+    'AccessDeniedError',
+    'PermissionDeniedError',
+    'RateLimitError',
+    'QuotaExceededError',
+    'NotFoundError',
+    'ProviderUnavailableError',
+    'ServiceUnavailableError',
+    'NetworkError',
+    'APIConnectionError',
+    'LLMTimeoutError',
+    'APITimeoutError',
+    'TimeoutError',
+    'AbortError',
+    'StreamError',
+    'ConfigurationError',
+    'RuntimeError',
+    'ValueError',
+    'TypeError',
+    'KeyError',
+    'AttributeError',
+    'OSError',
+    'ConnectionError',
+    'PermissionError',
+    'FileNotFoundError',
+    'ImportError',
+    'ModuleNotFoundError',
+})
+
+_PARAM_SEGMENT_RE = re.compile(r'^([a-z][a-z0-9_]{0,40})(?:\[([0-9]{1,6})\])?$')
 _PARAM_CANDIDATE_RE = re.compile(
     r"(?:['\"]([a-z][a-z0-9_.\[\]]{2,119})['\"]"
     r"|(?:^|[\s(])([a-z][a-z0-9_]*[\[.][a-z0-9_.\[\]]{1,110})(?=[\s:.,;)'\"]|$))"
 )
+_REQUEST_ID_RE = re.compile(
+    r'(?:'
+    r'(?:req|msg|resp|chatcmpl|cmpl|batch|gen)_[A-Za-z0-9]{8,64}'
+    r'|chatcmpl-[A-Za-z0-9]{8,64}'
+    r'|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
+    r'|[0-9a-f]{16,64}'
+    r')'
+)
+
+
+def sanitize_request_id(raw):
+    """Accept only recognized opaque provider request-ID formats."""
+    if not isinstance(raw, str):
+        return None
+    return raw if _REQUEST_ID_RE.fullmatch(raw) else None
+
+
+def has_invalid_request_evidence(*, error_type=None, status=None, api_code=None, api_type=None):
+    """Require explicit invalid-request evidence before falling back to invalid_request."""
+    short_kind = error_type.rsplit('.', 1)[-1] if isinstance(error_type, str) else ''
+    if short_kind in _NON_INVALID_REQUEST_ERROR_TYPES:
+        return False
+    if short_kind in INVALID_REQUEST_ERROR_TYPES:
+        return True
+    valid_status = type(status) is int and status in (400, 422)
+    if type(status) is int and not valid_status:
+        return False
+    has_api_signal = (
+        (isinstance(api_type, str) and api_type in API_ERROR_TYPES)
+        or (isinstance(api_code, str) and api_code in API_ERROR_CODES)
+    )
+    if has_api_signal:
+        return True
+    return valid_status and short_kind in _GENERIC_PROVIDER_ERROR_TYPES
 
 
 def sanitize_request_param(raw, *, require_structured=False):
@@ -120,7 +198,7 @@ def sanitize_request_param(raw, *, require_structured=False):
     if not root_match or root_match.group(1) not in _PARAM_ROOTS:
         return None
     for part in parts[1:]:
-        if re.fullmatch(r'\d{1,6}', part):
+        if re.fullmatch(r'[0-9]{1,6}', part):
             continue
         match = _PARAM_SEGMENT_RE.fullmatch(part)
         if not match or match.group(1) not in _PARAM_SEGMENTS:
@@ -160,7 +238,7 @@ def _error_request_id(error):
         headers = getattr(getattr(error, 'response', None), 'headers', None)
         if headers is not None and hasattr(headers, 'get'):
             raw = headers.get('x-request-id') or headers.get('request-id')
-    return raw if isinstance(raw, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,100}', raw) else None
+    return sanitize_request_id(raw)
 
 
 def _sdk_error_fields(error):
@@ -206,7 +284,7 @@ def _classify_reason(lowered, api_code, param):
             or param_root in {'tools', 'tool_choice'}
             or 'toolconfigurationerror:' in lowered
             or 'invalid schema for function' in lowered
-            or (re.search(r'tools(?:\.\d+|\[\d+\])', lowered)
+            or (re.search(r'tools(?:\.[0-9]+|\[[0-9]+\])', lowered)
                 and any(w in lowered for w in ('input tag', 'extra inputs are not permitted', 'input_schema', 'invalid', 'schema', 'parameters')))):
         return 'tool_configuration'
     if (any(marker in lowered for marker in (
@@ -228,7 +306,7 @@ def _classify_reason(lowered, api_code, param):
             or (param is not None and param.startswith(('input[', 'input.', 'messages[', 'messages.')))
             or (('encrypted_content' in lowered or 'encrypted content' in lowered)
                 and any(w in lowered for w in ('invalid', 'decrypt', 'corrupt', 'could not')))
-            or re.search(r'(?:^|[\s\'"])(?:input|messages)(?:\[\d+\]|\.\d+)', lowered)):
+            or re.search(r'(?:^|[\s\'"])(?:input|messages)(?:\[[0-9]+\]|\.[0-9]+)', lowered)):
         return 'history_payload_rejected'
     if (api_code in {'unsupported_parameter', 'unknown_parameter', 'unsupported_value'}
             or param_root in _PARAMETER_ROOTS
@@ -261,7 +339,7 @@ def classify_invalid_request(text, *, status=None, api_code=None, api_type=None,
         'requestId': request_id,
     })
     code = _classify_reason(lowered, (metadata or {}).get('apiCode'), (metadata or {}).get('param'))
-    if code is None and metadata:
+    if code is None and metadata and metadata.get('httpStatus') in (None, 400, 422):
         code = 'provider_invalid_request'
     if code is None:
         return None
@@ -295,9 +373,11 @@ def public_provider_failure(value, *, include_local_ids=True):
     if not isinstance(value, dict):
         return None
     code = value.get('code')
+    if not isinstance(code, str):
+        return None
     if code in {'function_call_truncated', 'media_binding_changed'}:
         return {'code': code} if set(value) == {'code'} else None
-    if not isinstance(code, str) or code not in INVALID_REQUEST_CODES:
+    if code not in INVALID_REQUEST_CODES:
         return None
     result = {'code': code, **(public_provider_metadata(value, include_local_ids=include_local_ids) or {})}
     if code == 'computer_result_not_image':
@@ -329,7 +409,7 @@ def public_provider_metadata(value, *, include_local_ids=True):
     if param is not None:
         result['param'] = param
     if include_local_ids:
-        request_id = value.get('requestId')
-        if isinstance(request_id, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,100}', request_id):
+        request_id = sanitize_request_id(value.get('requestId'))
+        if request_id is not None:
             result['requestId'] = request_id
     return result or None

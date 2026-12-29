@@ -140,6 +140,39 @@ def generation_failure(event):
             'replayed': False, 'retryable': count.get('retryable', False) if category == 'context_measurement' else event.get('retryable') is True}
 
 
+def _classify_failure_invalid_request(error, kind, field, *, require_evidence=False):
+    from .invalid_request_diagnostics import (
+        INVALID_REQUEST_ERROR_TYPES,
+        classify_invalid_request,
+        has_invalid_request_evidence,
+    )
+    short_kind = kind.rsplit('.', 1)[-1]
+    status = field('status_code')
+    if status is None and isinstance(error, dict):
+        status = error.get('httpStatus')
+    api_code = field('code') if short_kind in INVALID_REQUEST_ERROR_TYPES or isinstance(error, dict) else None
+    api_type = field('api_type') or (error.get('error_type') if isinstance(error, dict) else None)
+    if require_evidence and not has_invalid_request_evidence(
+        error_type=short_kind,
+        status=status,
+        api_code=api_code,
+        api_type=api_type,
+    ):
+        return None
+    raw_text = (error.get('msg') or error.get('message') or '') if isinstance(error, dict) else str(error)
+    classified = classify_invalid_request(
+        raw_text if isinstance(raw_text, str) else str(error),
+        status=status if (short_kind in INVALID_REQUEST_ERROR_TYPES or type(status) is not int or status in (400, 422)) else None,
+        api_code=api_code,
+        api_type=api_type,
+        param=field('param'),
+        request_id=field('request_id') or (error.get('requestId') if isinstance(error, dict) else None),
+    )
+    if classified is None and short_kind in INVALID_REQUEST_ERROR_TYPES:
+        classified = {'code': 'provider_invalid_request'}
+    return classified
+
+
 def failure_details(error, error_type=None):
     """Classify public errors without retaining arbitrary SDK payloads or secrets."""
     field = (lambda name: error.get(name)) if isinstance(error, dict) else (lambda name: getattr(error, name, None))
@@ -202,33 +235,15 @@ def failure_details(error, error_type=None):
         category, summary = 'bundle_configuration', 'The selected bundle could not be prepared.'
         guidance = 'Inspect the saved startup diagnostic and the bundle configuration before retrying. Your history and saved message are kept; this attempt did not send it.'
     elif 'invalidimageerror:' in text or (('base64' in text or 'image_url' in text or 'screenshot' in text) and any(word in text for word in ('invalid', 'expected', 'malformed', 'missing'))):
-        from .invalid_request_diagnostics import classify_invalid_request
-        raw_text = (error.get('msg') or error.get('message') or '') if isinstance(error, dict) else str(error)
-        classified = classify_invalid_request(
-            raw_text if isinstance(raw_text, str) else str(error),
-            status=field('status_code') if field('status_code') is not None else (error.get('httpStatus') if isinstance(error, dict) else None),
-            api_code=field('code'),
-            api_type=field('api_type') or (error.get('error_type') if isinstance(error, dict) else None),
-            param=field('param'),
-            request_id=field('request_id') or (error.get('requestId') if isinstance(error, dict) else None),
-        )
+        classified = _classify_failure_invalid_request(error, kind, field)
         if classified and classified['code'] == 'invalid_image' and len(classified) > 1:
             return _invalid_request_details(classified, error_type=kind)
         category, summary = 'invalid_image', 'The provider rejected an image or computer-tool result in the conversation context.'
         guidance = 'Restarting may leave the same invalid history. Create a recovery copy to continue with readable history and without old tool or image payloads.'
     elif kind.rsplit('.', 1)[-1] == 'ContextLengthError' or any(value in text for value in ('contextlengtherror', 'context_length', 'context window', 'maximum context', 'input allowance before dispatch')):
         category, summary, guidance = 'context_limit', 'The conversation exceeded the model context limit.', 'Choose a model with more context or start a new conversation with a summary.'
-    elif 'toolconfigurationerror:' in text or (re.search(r'tools\.\d+', text) and any(value in text for value in ('input tag', 'extra inputs are not permitted', 'input_schema'))):
-        from .invalid_request_diagnostics import classify_invalid_request
-        raw_text = (error.get('msg') or error.get('message') or '') if isinstance(error, dict) else str(error)
-        classified = classify_invalid_request(
-            raw_text if isinstance(raw_text, str) else str(error),
-            status=field('status_code') if field('status_code') is not None else (error.get('httpStatus') if isinstance(error, dict) else None),
-            api_code=field('code'),
-            api_type=field('api_type') or (error.get('error_type') if isinstance(error, dict) else None),
-            param=field('param'),
-            request_id=field('request_id') or (error.get('requestId') if isinstance(error, dict) else None),
-        )
+    elif 'toolconfigurationerror:' in text or (re.search(r'tools\.[0-9]+', text) and any(value in text for value in ('input tag', 'extra inputs are not permitted', 'input_schema'))):
+        classified = _classify_failure_invalid_request(error, kind, field)
         if classified and classified['code'] == 'tool_configuration' and len(classified) > 1:
             return _invalid_request_details(classified, error_type=kind)
         category, summary, guidance = 'tool_configuration', 'The provider rejected a tool definition for the selected model.', 'The provider/tool integration needs correction. Your conversation is saved; changing API keys will not repair a tool-format error.'
@@ -242,22 +257,7 @@ def failure_details(error, error_type=None):
     elif kind == 'RuntimeStartupError':
         category, summary, guidance = 'worker_startup', 'The conversation worker could not start.', 'Open conversation details for the runtime message and any saved diagnostic location. This attempt did not send your message.'
     else:
-        from .invalid_request_diagnostics import classify_invalid_request
-        short_kind = kind.rsplit('.', 1)[-1]
-        status = field('status_code')
-        if status is None and isinstance(error, dict):
-            status = error.get('httpStatus')
-        raw_text = (error.get('msg') or error.get('message') or '') if isinstance(error, dict) else str(error)
-        classified = classify_invalid_request(
-            raw_text if isinstance(raw_text, str) else str(error),
-            status=status,
-            api_code=field('code') if short_kind in {'InvalidRequestError', 'BadRequestError'} or isinstance(error, dict) else None,
-            api_type=field('api_type') or (error.get('error_type') if isinstance(error, dict) else None),
-            param=field('param'),
-            request_id=field('request_id') or (error.get('requestId') if isinstance(error, dict) else None),
-        )
-        if classified is None and short_kind in {'InvalidRequestError', 'BadRequestError'}:
-            classified = {'code': 'provider_invalid_request'}
+        classified = _classify_failure_invalid_request(error, kind, field, require_evidence=True)
         if classified is not None:
             return _invalid_request_details(classified, error_type=kind)
     return {'category': category, 'errorType': kind, 'summary': summary, 'guidance': guidance, 'replayed': False}
@@ -397,18 +397,26 @@ def exception_details(error):
     if terminal_media_binding_failure(chain):
         return {**_media_binding_failure_details(chain[0]['errorType']), 'exceptionChain': chain}
     invalid_request = terminal_invalid_request(chain)
-    if invalid_request:
+    if invalid_request and invalid_request['code'] != 'provider_invalid_request':
         return {**_invalid_request_details(invalid_request), 'exceptionChain': chain}
     current, seen = error, set()
+    fallback = None
     while id(current) not in seen:
         seen.add(id(current))
         detail = failure_details(current)
         if detail['category'] != 'unknown':
-            return {**detail, 'exceptionChain': chain}
+            if detail['category'] == 'invalid_request' and detail.get('code') == 'provider_invalid_request':
+                fallback = fallback or detail
+            else:
+                return {**detail, 'exceptionChain': chain}
         next_error = current.__cause__ or current.__context__
         if next_error is None:
-            return {**detail, 'exceptionChain': chain}
+            if invalid_request:
+                return {**_invalid_request_details(invalid_request), 'exceptionChain': chain}
+            return {**(fallback or detail), 'exceptionChain': chain}
         current = next_error
+    if invalid_request:
+        return {**_invalid_request_details(invalid_request), 'exceptionChain': chain}
     return failure_details(error)
 
 

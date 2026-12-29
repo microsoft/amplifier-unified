@@ -351,17 +351,3 @@ def event_detail(row):
             result['message'] = message
             result['timeoutSeconds'] = float(match[1])
     return result
-
-
-def execution_detail(row):
-    result = event_detail(row)
-    failure = row.get('failure')
-    if isinstance(failure, dict):
-        result['failure'] = {key: failure[key] for key in
-            ('category', 'errorType', 'stage', 'code', 'retryable') if key in failure}
-        from .invalid_request_diagnostics import public_provider_metadata
-        metadata = public_provider_metadata(failure.get('providerFailure'))
-        if metadata:
-            result['failure']['providerFailure'] = metadata
-        result['failure']['exceptionChain'] = public_exception_chain(failure.get('exceptionChain', []))
-    return result
