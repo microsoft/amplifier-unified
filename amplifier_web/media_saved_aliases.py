@@ -47,8 +47,11 @@ def binding_hint(session, reference, rows):
             bindings.append({name: row[name] for name in SCALAR_FIELDS
                              if name in row and type(row[name]) in (str, int, bool, type(None))
                              and (not isinstance(row[name], str) or len(row[name]) <= 200)})
+    ref_id = reference.get('$resource')
+    if ref_id is None and reference.get('messageProjection') == 1:
+        ref_id = f"sqlite-messages:{reference['$sqliteMessages']}:{reference['incarnation']}"
     return {**reference, 'mediaBindings': {
-        'resource': reference['$resource'], 'scope': native_scope(session),
+        'resource': ref_id, 'scope': native_scope(session),
         'project': dict.get(session, 'nativeProject'),
         'revision': copy.deepcopy(dict.get(session, 'nativeRevision')), 'bindings': bindings}}
 
@@ -343,6 +346,39 @@ class SavedAliases:
 
     def resolve(self, source, value, message_id, revision, facts):
         with self.lock:
+            from . import message_store
+            if isinstance(source, message_store.SqliteMessageSource):
+                import io
+                signature = message_store.detached_signature(source)
+                if signature != source.signature:
+                    raise ValueError('Saved message source changed.')
+                cache_key = (
+                    source.db_path, source.identity, message_id,
+                    json.dumps(
+                        {name: item for name, item in value.items()
+                         if name not in ('rows', 'claimants')},
+                        sort_keys=True, ensure_ascii=False,
+                    ),
+                    tuple(revision),
+                )
+                cached = self.cache.get(cache_key)
+                if cached and cached[1] == signature:
+                    fact = cached[0]
+                    if ([item for item in facts if item[0] == fact[0]] != [fact]
+                            or any(item[0] in cached[2] for item in facts)):
+                        raise ValueError(ERROR)
+                    self.cache.move_to_end(cache_key)
+                    return fact, signature
+                self.cache.pop(cache_key, None)
+                rows = message_store.load_detached_rows(source)
+                encoded = json.dumps(rows, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+                fact, alias_ids = discover(io.BytesIO(encoded), value, message_id, facts)
+                if message_store.detached_signature(source) != signature:
+                    raise ValueError('Saved message source changed.')
+                self.cache[cache_key] = (fact, signature, alias_ids)
+                while len(self.cache) > self.LIMIT:
+                    self.cache.popitem(last=False)
+                return fact, signature
             # Validate pointer/path evidence even on a hit. Inline classification
             # comes from indexed content, not whether SQLite is file-backed.
             signature = detached_signature(source)

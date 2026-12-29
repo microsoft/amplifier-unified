@@ -61,11 +61,18 @@ def canonical_required(value):
 
 def detached(db, value):
     """SQLite capture only, on the owner thread while app.lock is held."""
+    from . import message_store
     from .resource_files import detach
     reference = value.get('coldMessages')
-    if reference is not None and (not isinstance(reference, dict) or '$resource' not in reference):
+    if reference is None:
+        return None
+    if not isinstance(reference, dict):
         raise ValueError(ERROR)
-    return detach(db, reference['$resource']) if reference is not None else None
+    if message_store.is_sqlite_reference(reference):
+        return message_store.detach(db, reference)
+    if '$resource' not in reference:
+        raise ValueError(ERROR)
+    return detach(db, reference['$resource'])
 
 
 def check_claimants(value, message_id, fact, rows, canonical_ids):
@@ -146,9 +153,14 @@ def resolve(value, message_id, saved=None, aliases=None):
         if aliases is None:
             raise ValueError(ERROR)
         fact, signature = aliases.resolve(saved, value, message_id, before or [], facts)
+        from . import message_store
         from .resource_files import detached_signature
-        if (before is None or revision(value) != before
-                or detached_signature(saved) != signature):
+        current_sig = (
+            message_store.detached_signature(saved)
+            if isinstance(saved, message_store.SqliteMessageSource)
+            else detached_signature(saved)
+        )
+        if before is None or revision(value) != before or current_sig != signature:
             raise ValueError(ERROR)
         return {'snapshot': value, 'fact': fact, 'revision': before,
                 'detached': saved, 'signature': signature,

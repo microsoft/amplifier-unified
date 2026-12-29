@@ -281,9 +281,24 @@ class TranscriptWindows:
     def _cold_source(self, session):
         reference = dict.get(session, '_coldFields', {}).get('messages')
         if reference and not dict.__contains__(session, 'messages'):
+            from . import message_store
+            if message_store.is_sqlite_reference(reference):
+                return message_store.detach(self.service.db, reference)
             from .resource_files import detach
             return detach(self.service.db, reference['$resource'])
         return None
+
+    def _cold_identity(self, session):
+        reference = dict.get(session, '_coldFields', {}).get('messages')
+        if not isinstance(reference, dict):
+            return None
+        from . import message_store
+        if message_store.is_sqlite_reference(reference):
+            try:
+                return message_store.reference_identity(self.service.db, reference)
+            except ValueError:
+                return None
+        return reference.get('$resource')
 
     def _saved_stamp(self, session):
         rows = session.get('messages', [])
@@ -301,9 +316,13 @@ class TranscriptWindows:
         cold = self._cold_source(session)
         if cold is None:
             return dict.get(session, 'messages', ())
-        from .saved_message_window import read_saved_window
+        from . import message_store
         identity, source, fence = session['id'], _source(session), self._fence(session['id'])
-        page = read_saved_window(cold, self.reader, session_id=identity, fence=fence, limit=100)
+        if isinstance(cold, message_store.SqliteMessageSource):
+            page = message_store.read_detached_window(cold, self.reader, session_id=identity, fence=fence, limit=100)
+        else:
+            from .saved_message_window import read_saved_window
+            page = read_saved_window(cold, self.reader, session_id=identity, fence=fence, limit=100)
         current = self.service._session(identity, hydrate=False)
         if (_source(current) != source or self._fence(identity) != fence
                 or self._cold_source(current) != cold or page['hasEarlier'] or page['unavailableRanges']):
@@ -375,9 +394,27 @@ class TranscriptWindows:
         and fresh physical signature. A change re-enters the canonical bounded
         reader; physical storage identity is not the utility's public input.
         """
+        from . import message_store
+        source = _source(session)
+        if isinstance(cold, message_store.SqliteMessageSource):
+            signature = list(message_store.detached_signature(cold))
+            binding = {'source': source, 'resource': cold.identity, 'signature': signature}
+            for page, _ in reversed(self.pages.values()):
+                if page.get('_savedUtilityBinding') == binding:
+                    return page, signature
+            page = message_store.read_detached_window(
+                cold, self.reader, session_id=session['id'], fence=0,
+                limit=RAW_LIMIT, contiguous=True,
+            )
+            if list(message_store.detached_signature(cold)) != signature:
+                raise ValueError('The public saved source changed during reading.')
+            page['_savedUtilityBinding'] = binding
+            page['windowKey'] = _digest([page['windowKey'], 'public-utility'])
+            size = len(json.dumps(page, ensure_ascii=False, separators=(',', ':')).encode())
+            self._retain(session['id'], page, size)
+            return page, signature
         from .resource_files import detached_signature
         from .saved_message_window import read_saved_window
-        source = _source(session)
         signature = list(detached_signature(cold))
         binding = {'source': source, 'resource': cold.identity,
                    'directory': str(cold.directory), 'index': cold.indexed, 'signature': signature}
@@ -421,9 +458,16 @@ class TranscriptWindows:
                 result = _native_page(self.reader, source, before, limit,
                                       **({'public_only': True} if public_only else {}))
             elif cold is not None:
-                from .saved_message_window import read_saved_window
-                result = read_saved_window(cold, self.reader, session_id=session_id,
-                                           fence=fence, before=before, limit=limit)
+                from . import message_store
+                if isinstance(cold, message_store.SqliteMessageSource):
+                    result = message_store.read_detached_window(
+                        cold, self.reader, session_id=session_id,
+                        fence=fence, before=before, limit=limit,
+                    )
+                else:
+                    from .saved_message_window import read_saved_window
+                    result = read_saved_window(cold, self.reader, session_id=session_id,
+                                               fence=fence, before=before, limit=limit)
             else:
                 result = page
             if not use_native:
@@ -507,11 +551,18 @@ class TranscriptWindows:
             from .media_saved_aliases import _indexed_evidence
             current = self.service._session(session_id, hydrate=False, allow_deleting=True)
             try:
-                reference = dict.get(current, '_coldFields', {}).get('messages', {}).get('$resource')
+                reference = self._cold_identity(current)
                 if dict.__contains__(current, 'messages') or reference != page['_peerSource']:
                     proof = None
                 elif proof.revision[1][0] == 'inline':
                     if page.get('_peerIndexEpoch') is None or page['_peerIndexEpoch'] != self._database_epoch():
+                        proof = None
+                elif proof.revision[1][0] == 'sqlite':
+                    from . import message_store
+                    cold = self._cold_source(current)
+                    if (not isinstance(cold, message_store.SqliteMessageSource)
+                            or cold.identity != page['_peerSource']
+                            or cold.signature != proof.revision[1]):
                         proof = None
                 else:
                     cold = self._cold_source(current)
@@ -579,7 +630,7 @@ class TranscriptWindows:
                         self.initial.pop(session_id, None)
                         return
                     raise
-                reference = dict.get(session, '_coldFields', {}).get('messages', {}).get('$resource')
+                reference = self._cold_identity(session)
                 self.initial[session_id] = {'status': 'unavailable', 'source': _source(session),
                     'savedSource': [reference, self._fence(session_id)],
                     'error': 'Could not read this saved message window. Original files are unchanged.'}
@@ -742,7 +793,7 @@ class TranscriptWindows:
         entry = self.initial.get(session['id'], {})
         if not session.get('historyManaged'):
             if dict.get(session, '_coldFields', {}).get('messages') and not dict.__contains__(session, 'messages'):
-                reference = dict.get(session, '_coldFields', {})['messages']['$resource']
+                reference = self._cold_identity(session)
                 retained = self.pages.get(entry.get('key'))
                 if retained is None or entry.get('savedSource') != [reference, self._fence(session['id'])]:
                     failed = (entry.get('status') == 'unavailable' and entry.get('savedSource') == [reference, self._fence(session['id'])])

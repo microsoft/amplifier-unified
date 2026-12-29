@@ -277,6 +277,20 @@ class PeerOriginals:
 
     def cold(self, source, wanted_rows):
         wanted = requested_identities(wanted_rows)
+        from . import message_store
+        if isinstance(source, message_store.SqliteMessageSource):
+            with self.lock:
+                signature = message_store.detached_signature(source)
+                if signature != source.signature:
+                    raise ValueError('Peer original source changed.')
+                rows = message_store.load_detached_rows(source)
+                if message_store.detached_signature(source) != signature:
+                    raise ValueError('Peer original source changed.')
+            proof = self.resident(rows, wanted_rows)
+            return Proof(
+                proof.originals, proof.id_counts, proof.input_counts, proof.native_counts,
+                (source.identity, signature),
+            )
         with self.lock:
             signature = detached_signature(source)
             if len(source.indexed) > self.max_scan_bytes:

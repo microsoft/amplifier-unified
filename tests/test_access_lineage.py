@@ -169,7 +169,8 @@ async def test_committed_payload_wins_over_mutable_view_without_loading_cold_his
         manifest = json.loads(row[0])
         assert 'collaboration' not in manifest
         return read_detached(detach(app.db, manifest['$viewPayload']['$resource']))
-    cold_messages = payload(source)['_coldFields']['messages']['$resource']
+    cold_ref = payload(source)['_coldFields']['messages']
+    cold_messages = cold_ref.get('$resource') or cold_ref.get('$sqliteMessages')
     uncommitted = payload(target)
     uncommitted['collaboration']['creatorSessionId'] = 'uncommitted-source'
     uncommitted['nativeIdentity'] = 'uncommitted-native'

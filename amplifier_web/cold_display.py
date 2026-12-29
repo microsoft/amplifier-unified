@@ -26,6 +26,9 @@ def load(db, reference):
     if reference.get('workerProjection') == 1:
         from . import worker_store
         return worker_store.load_workers(db, reference)
+    if reference.get('messageProjection') == 1:
+        from . import message_store
+        return message_store.load_messages(db, reference)
     value = resource(db, reference['$resource'])
     encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
     if hashlib.sha256(encoded.encode()).hexdigest() != reference['$resource']:
@@ -63,6 +66,15 @@ def detached(row):
                 existing_wgen = getattr(row, '_sqlite_workers_generation', None)
                 wgen = existing_wgen if existing_wgen is not None else worker_store.current_generation(row.db, workers_ref)
                 result._sqlite_workers_generation = wgen
+            except ValueError:
+                pass
+        messages_ref = value[MARKER].get('messages')
+        if messages_ref and messages_ref.get('messageProjection') == 1 and 'messages' not in value:
+            from . import message_store
+            try:
+                existing_mgen = getattr(row, '_sqlite_messages_generation', None)
+                mgen = existing_mgen if existing_mgen is not None else message_store.current_generation(row.db, messages_ref)
+                result._sqlite_messages_generation = mgen
             except ValueError:
                 pass
         return result
@@ -122,6 +134,16 @@ def _load_workers(row, db, reference):
     )
 
 
+def _load_messages(row, db, reference):
+    from . import message_store
+    return message_store.load_messages(
+        db,
+        reference,
+        owner=dict.get(row, 'id') if isinstance(row, dict) else None,
+        expected_generation=getattr(row, '_sqlite_messages_generation', None),
+    )
+
+
 def materialize(row, db):
     value = raw(row)
     references = value.pop(MARKER, {})
@@ -129,6 +151,8 @@ def materialize(row, db):
         if key not in value:
             if key == 'workers' and reference.get('workerProjection') == 1:
                 value[key] = _load_workers(row, db, reference)
+            elif key == 'messages' and reference.get('messageProjection') == 1:
+                value[key] = _load_messages(row, db, reference)
             else:
                 owner = getattr(row, '_working_execution', None) if key == 'execution' else None
                 value[key] = owner.snapshot() if owner is not None else load(db, reference)
@@ -142,10 +166,10 @@ def cold_snapshot(row):
     any active ``_working_execution`` overlay via ``owner.detached()`` so
     callers (like ``_send``, ``_retry_message``, and ``_notify_completion``)
     observe exact current turn state without materializing multi-megabyte cold
-    execution/message blobs from disk. For mutable SQLite v3 executions and
-    SQLite workers, freezes a detached copy at the snapshot boundary (honoring
-    any attached generation fence) so later commits cannot alter an existing
-    snapshot.
+    execution/message blobs from disk. For mutable SQLite v3 executions,
+    SQLite workers, and SQLite messages, freezes a detached copy at the snapshot
+    boundary (honoring any attached generation fence) so later commits cannot
+    alter an existing snapshot.
     """
     if not isinstance(row, ColdRecord):
         return copy.deepcopy(row)
@@ -153,9 +177,13 @@ def cold_snapshot(row):
     owner = getattr(row, '_working_execution', None)
     exec_ref = copied.get(MARKER, {}).get('execution')
     workers_ref = copied.get(MARKER, {}).get('workers')
+    messages_ref = copied.get(MARKER, {}).get('messages')
     if workers_ref and workers_ref.get('workerProjection') == 1 and 'workers' not in copied:
         copied['workers'] = _load_workers(row, row.db, workers_ref)
         copied[MARKER].pop('workers', None)
+    if messages_ref and messages_ref.get('messageProjection') == 1 and 'messages' not in copied:
+        copied['messages'] = _load_messages(row, row.db, messages_ref)
+        copied[MARKER].pop('messages', None)
     if exec_ref and exec_ref.get('executionProjection') == 3 and 'execution' not in copied:
         copied['execution'] = owner.snapshot() if owner is not None else load(row.db, exec_ref)
         copied[MARKER].pop('execution', None)
@@ -190,6 +218,8 @@ class ColdRecord(dict):
                     )
                 if key == 'workers' and reference.get('workerProjection') == 1:
                     value = _load_workers(self, self.db, reference)
+                elif key == 'messages' and reference.get('messageProjection') == 1:
+                    value = _load_messages(self, self.db, reference)
                 else:
                     value = owner.expose() if owner is not None else load(self.db, reference)
                 if owner is not None:
@@ -382,7 +412,7 @@ class ColdDisplay:
                 control[key]
         return row
 
-    def _cool(self, row, fields, *, deferred_sqlite=None):
+    def _cool(self, row, fields, *, deferred_sqlite=None, deferred_sqlite_messages=None):
         safe = {key for key in fields if dict.__contains__(row, key)
                 and exclusively_owned(row, key)}
         values = raw(row)
@@ -405,6 +435,14 @@ class ColdDisplay:
                     deferred_sqlite[row['id']] = (row, value)
                     continue
                 reference = execution_reference(self.service.db, value)
+            elif key == 'messages':
+                from . import message_store
+                if (message_store.use_sqlite_messages()
+                        and deferred_sqlite_messages is not None
+                        and isinstance(value, list)):
+                    deferred_sqlite_messages[row['id']] = (row, value)
+                    continue
+                reference = put(self.service.db, value)
             else:
                 reference = put(self.service.db, value)
             if key == 'messages':
@@ -446,6 +484,7 @@ class ColdDisplay:
             candidates = [index.by_id[sid] for sid in ids if sid in index.by_id]
         began = time.monotonic()
         deferred_sqlite = {}
+        deferred_sqlite_messages = {}
         try:
             for row in candidates:
                 if not force:
@@ -474,10 +513,14 @@ class ColdDisplay:
                         service._state['runtimeControl'][row['id']] = control
                     else:
                         control = None
-                body_refs = self._cool(row, SESSION_FIELDS, deferred_sqlite=deferred_sqlite)
+                body_refs = self._cool(
+                    row, SESSION_FIELDS,
+                    deferred_sqlite=deferred_sqlite,
+                    deferred_sqlite_messages=deferred_sqlite_messages,
+                )
                 control_refs = self._cool(control, CONTROL_FIELDS) if control is not None else {}
                 if (body_refs != dict.get(row, MARKER, {}) or control_refs != dict.get(control or {}, MARKER, {})
-                        or row['id'] in deferred_sqlite):
+                        or row['id'] in deferred_sqlite or row['id'] in deferred_sqlite_messages):
                     eligible.append((row, control, body_refs, control_refs))
                 if not force and (len(eligible) >= self.RETIRE_BATCH
                                   or time.monotonic() - began >= self.SLICE_SECONDS):
@@ -522,6 +565,21 @@ class ColdDisplay:
                         except ValueError:
                             ref = execution_reference(service.db, stored_tree)
                     row[MARKER]['execution'] = ref
+            if deferred_sqlite_messages:
+                from . import message_store
+                from .media_saved_aliases import binding_hint
+                if not service.db.in_transaction:
+                    service.db.execute('BEGIN IMMEDIATE')
+                for sid, (row, messages) in deferred_sqlite_messages.items():
+                    service.db.execute('SAVEPOINT msg_retire')
+                    try:
+                        ref = message_store.sync_messages(service.db, sid, messages)
+                        service.db.execute('RELEASE SAVEPOINT msg_retire')
+                    except (ValueError, TypeError):
+                        service.db.execute('ROLLBACK TO SAVEPOINT msg_retire')
+                        service.db.execute('RELEASE SAVEPOINT msg_retire')
+                        ref = put(service.db, messages)
+                    row[MARKER]['messages'] = binding_hint(row, ref, messages)
             # Persist references while values still exist; persistence explicitly
             # prefers committed refs. Failure rolls back any staged SQLite v3 import
             # and must not evict resident bodies.
