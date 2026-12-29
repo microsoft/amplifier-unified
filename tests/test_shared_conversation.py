@@ -334,6 +334,19 @@ async def test_stop_while_ordinary_turn_waits_for_permission_revokes_late_choice
     assert not any(row['role'] == 'assistant' for row in session['messages'])
 
 
+async def test_shared_permission_cards_carry_upstream_truncation(app_factory, tmp_path):
+    app = app_factory()
+    session = await room(app, tmp_path)
+    await send(app, session['id'], 'permission-truncated', 'truncated-permission')
+    await until(lambda: len([row for row in session['approvals'] if row['status'] == 'pending']) == 2)
+    assert {row['agentId'] for row in session['approvals']} == {'alpha', 'beta'}
+    assert [row['truncation'] for row in session['approvals']] == [{
+        'truncated': True, 'source': 'upstream', 'fullTextAvailable': False,
+        'reason': 'Shared agent clipped this.', 'previewLength': None, 'originalLength': 7000}] * 2
+    await app.dispatch('conversation.stop', {'sessionId': session['id']}, command_id='stop-truncated')
+    await idle(app, session['id'])
+
+
 @pytest.mark.parametrize('change', ['stop', 'source', 'endpoint'])
 async def test_attention_wait_rechecks_current_stop_and_source_before_prompt(app_factory, tmp_path, monkeypatch, change):
     from amplifier_web.acp_participant import ACPParticipant

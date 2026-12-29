@@ -8,10 +8,10 @@ import uuid
 
 from acp import RequestError, run_agent
 from acp.schema import (AgentCapabilities, AgentMessageChunk, AgentThoughtChunk, ContentToolCallContent, Cost,
-                        FileEditToolCallContent, InitializeResponse, NewSessionResponse, PromptResponse,
+                        InitializeResponse, NewSessionResponse, PromptResponse,
                         ResumeSessionResponse, SessionAdditionalDirectoriesCapabilities, SessionCapabilities,
                         SessionResumeCapabilities, SessionUpdateCompactionUpdate, TextContentBlock,
-                        ToolCallLocation, ToolCallProgress, ToolCallStart, ToolCallUpdate, PermissionOption,
+                        ToolCallProgress, ToolCallStart, ToolCallUpdate, PermissionOption,
                         PromptCapabilities, Usage, UsageUpdate)
 
 

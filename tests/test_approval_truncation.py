@@ -4,11 +4,9 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from acp.client.router import build_client_router
-from acp.schema import PermissionOption, ToolCallUpdate
 import pytest
 
 from amplifier_core import ApprovalRequest
@@ -100,6 +98,8 @@ async def test_long_multiline_external_approval_survives_intact_without_truncati
         assert card['details']['command'] == long_command
         assert card['toolCall']['rawInput'] == raw_input
         assert card['toolCall']['locations'] == locations
+        assert card['locations'] == locations
+        assert f"Diff: {tmp_path / 'repo/scripts/deploy.sh'}\nOld:\n{old_text}\nNew:\n{new_text}" in card['prompt']
         assert card['policyDescription'] == policy_description
         assert card['authorityLifetime'] == 'request'
         assert 'truncation' not in card
@@ -200,7 +200,7 @@ async def test_request_level_acp_meta_truncation_reaches_external_card_over_real
             'source': 'upstream',
             'fullTextAvailable': False,
             'reason': 'Agent transport clipped request-level payload.',
-            'previewLength': len(preview_text),
+            'previewLength': None,
             'originalLength': 9001,
         }
     finally:
@@ -238,13 +238,13 @@ async def test_acp_client_router_forwards_unpacked_request_meta_and_propagates_c
     assert len(received) == 1
     tool_dump, req_meta = received[0]
     assert req_meta == {'truncation': {'truncated': True, 'reason': 'Clipped at router boundary', 'originalLength': 5000}}
-    normalized = _external_truncation(tool_dump, req_meta, default_preview_length=len(tool_dump['title']))
+    normalized = _external_truncation(tool_dump, req_meta)
     assert normalized == {
         'truncated': True,
         'source': 'upstream',
         'fullTextAvailable': False,
         'reason': 'Clipped at router boundary',
-        'previewLength': len('Clipped preview'),
+        'previewLength': None,
         'originalLength': 5000,
     }
 
@@ -330,7 +330,6 @@ def test_truncation_normalization_edge_cases_and_negative_controls():
                 'originalLength': 900,
             },
         },
-        default_preview_length=50,
     )
     assert flat == {
         'truncated': True,
@@ -356,21 +355,19 @@ def test_truncation_normalization_edge_cases_and_negative_controls():
                 }
             },
         },
-        default_preview_length=42,
     )
     assert sanitized == {
         'truncated': True,
         'source': 'upstream',
         'fullTextAvailable': False,
         'reason': DEFAULT_UPSTREAM_TRUNCATION_REASON,
-        'previewLength': 42,
+        'previewLength': None,
         'originalLength': None,
     }
 
     # Oversized reason falls back to default reason rather than clipping silently.
     oversized = _external_truncation(
         {'toolCallId': 'tc-huge-reason', '_meta': {'truncation': {'truncated': True, 'reason': 'r' * 600}}},
-        default_preview_length=10,
     )
     assert oversized['reason'] == DEFAULT_UPSTREAM_TRUNCATION_REASON
     assert oversized['source'] == 'upstream'
@@ -595,3 +592,101 @@ async def test_native_approval_preserves_long_multiline_payload_and_binds_reques
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize('nested', [
+    {'reason': 'Nested reason.'},
+    {'truncated': 'true', 'reason': 'Nested reason.'},
+])
+def test_nested_dict_without_literal_true_does_not_discard_flat_signal(nested):
+    result = _external_truncation({'_meta': {'truncation': nested, 'truncated': True, 'originalLength': 700}})
+    assert result == {
+        'truncated': True, 'source': 'upstream', 'fullTextAvailable': False,
+        'reason': 'Nested reason.', 'previewLength': None, 'originalLength': 700,
+    }
+
+
+def test_nested_denial_fields_and_inconsistent_lengths_are_dropped():
+    denied = _extract_truncation({
+        'truncation': {'truncated': False, 'reason': 'not truncated', 'originalLength': 5},
+        'truncated': True,
+    })
+    assert denied['reason'] == DEFAULT_UPSTREAM_TRUNCATION_REASON
+    assert denied['originalLength'] is None
+
+    inconsistent = _extract_truncation({'truncated': True, 'previewLength': 901, 'originalLength': 900})
+    assert inconsistent['previewLength'] is None
+    assert inconsistent['originalLength'] == 900
+    assert _extract_truncation({'truncated': True, 'originalLength': 2 ** 53})['originalLength'] is None
+
+
+def test_diff_labels_distinguish_erasing_a_file_from_creating_it():
+    def prompt(**sides):
+        return _extract_prompt_text({'content': [{'type': 'diff', 'path': '/a', **sides}]})
+
+    assert prompt(oldText='body', newText='') == 'Diff: /a\nOld:\nbody\nNew:'
+    assert prompt(newText='body') == 'Diff: /a\nNew:\nbody'
+
+
+@pytest.mark.parametrize('wrapper', ['field_meta', '_meta'])
+@pytest.mark.parametrize('wrapped', [{}, {'traceId': 'unrelated'}])
+async def test_wrapped_request_meta_keeps_unpacked_sibling_truncation(wrapper, wrapped):
+    received = []
+
+    async def permission_handler(tool_call, options, request_meta=None):
+        received.append(request_meta)
+        return {'outcome': {'outcome': 'cancelled'}}
+
+    participant = ACPParticipant(
+        {'id': 'fixture', 'label': 'Fixture', 'command': 'true', 'args': []},
+        '/tmp', update=AsyncMock(), permission=permission_handler,
+    )
+    participant.session_id = 'sess-1'
+    await participant.request_permission(
+        'sess-1', None, [], truncated=True, originalLength=5000, **{wrapper: wrapped})
+    assert received == [{**wrapped, 'truncated': True, 'originalLength': 5000}]
+    assert _external_truncation({}, received[0])['originalLength'] == 5000
+
+
+async def test_oversized_untrusted_meta_is_never_stored_or_published(app_factory, tmp_path):
+    app = app_factory()
+    session = await create(app, tmp_path)
+    blob = 'Z' * 50_000
+    meta = {'blob': blob}
+    content = [{'type': 'content', '_meta': meta,
+                'content': {'type': 'text', 'text': 'Review me', '_meta': meta}}]
+    locations = [{'path': '/repo/a.py', 'line': 3, '_meta': meta}]
+    raw_input = {'command': 'ls', '_meta': 'part of the reviewed input'}
+    tool_meta = {**_policy_meta(), 'truncation': {'truncated': True, 'reason': blob}}
+    _write_permission_spec(tmp_path, {'toolCall': {
+        'toolCallId': 'tc-huge-meta', 'title': 'Run command', 'kind': 'execute', 'status': 'pending',
+        'rawInput': raw_input, 'content': content, 'locations': locations, '_meta': tool_meta,
+    }})
+
+    card = await offer(app, session, 'permission-custom')
+    try:
+        assert card['toolCall'] == {
+            'toolCallId': 'tc-huge-meta', 'title': 'Run command', 'kind': 'execute', 'status': 'pending',
+            'rawInput': raw_input,
+            'content': [{'type': 'content', 'content': {'type': 'text', 'text': 'Review me'}}],
+            'locations': [{'path': '/repo/a.py', 'line': 3}],
+        }
+        assert card['locations'] == [{'path': '/repo/a.py', 'line': 3}]
+        assert card['details'] == raw_input
+        assert card['truncation']['reason'] == DEFAULT_UPSTREAM_TRUNCATION_REASON
+        assert card['policyDescription']
+        for published in (card, app.session_state(session['id']), app.browser_state(session['id'])):
+            assert blob not in json.dumps(published)
+
+        # Repeating what the agent already sent is not a changed request.
+        turn = app.external_conversations.turns[session['id']]
+        approvals = app.external_conversations.approvals
+        approvals.observe(session, turn, {
+            'toolCallId': 'tc-huge-meta', '_meta': tool_meta, 'content': content, 'locations': locations})
+        assert card['status'] == 'pending'
+        approvals.observe(session, turn, {'toolCallId': 'tc-huge-meta', '_meta': {'changed': True}})
+        assert card['status'] == 'expired'
+    finally:
+        await app.dispatch('conversation.stop', {'sessionId': session['id']})
+        await until(lambda: session['id'] not in app.external_conversations.turns)
+    assert not app.external_conversations.approvals.received

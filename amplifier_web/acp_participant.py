@@ -454,13 +454,13 @@ class ACPParticipant:
             return {'outcome': {'outcome': 'cancelled'}}
         # acp.router.model_to_kwargs unpacks RequestPermissionRequest.field_meta
         # keys directly into **kwargs; direct callers may also pass field_meta or _meta.
-        request_meta = kwargs.get('field_meta')
-        if not isinstance(request_meta, dict):
-            request_meta = kwargs.get('_meta')
-        if not isinstance(request_meta, dict):
-            extra = {k: v for k, v in kwargs.items() if k not in {'field_meta', '_meta'}}
-            request_meta = extra or None
-        if request_meta is not None and self._accepts_request_meta(self.permission):
+        # Keep every form; an unpacked sibling key wins over the same wrapped key.
+        request_meta = {}
+        for key in ('field_meta', '_meta'):
+            if isinstance(kwargs.get(key), dict):
+                request_meta.update(kwargs[key])
+        request_meta.update({k: v for k, v in kwargs.items() if k not in {'field_meta', '_meta'}})
+        if request_meta and self._accepts_request_meta(self.permission):
             return await self.permission(tool_call, options, request_meta)
         return await self.permission(tool_call, options)
 

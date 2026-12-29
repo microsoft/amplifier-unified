@@ -155,8 +155,11 @@ class SharedFixture(Fixture):
             return PromptResponse(stop_reason='end_turn')
         await self.client.session_update(session_id=session_id,
             update=AgentThoughtChunk(content=TextContentBlock(text='Private reasoning')))
-        if source == 'permission':
-            request = asyncio.create_task(self.client.request_permission(session_id=session_id,
+        if source in {'permission', 'permission-truncated'}:
+            request_meta = ({'truncation': {'truncated': True, 'reason': 'Shared agent clipped this.',
+                                            'originalLength': 7000}}
+                            if source == 'permission-truncated' else {})
+            request = asyncio.create_task(self.client.request_permission(session_id=session_id, **request_meta,
                 tool_call=ToolCallUpdate(tool_call_id='synthetic', title='Synthetic permission'),
                 options=[PermissionOption(option_id='allow-this', name='Allow once', kind='allow_once'),
                          PermissionOption(option_id='deny-this', name='Deny', kind='reject_once')]))
