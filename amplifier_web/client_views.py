@@ -559,6 +559,8 @@ class ClientViews:
             snapshot['client']['build'] = self.service.installed_build.project()
             appearance = self.service.appearance.read(self.current.get())
             snapshot['appearance'] = appearance
+            if hasattr(self.service, 'client_preferences'):
+                snapshot['clientPreferences'] = self.service.client_preferences.project(self.current.get())
             if appearance.get('availability') != 'failed':
                 snapshot['view'] = {**snapshot.get('view', {}), **{
                     key: value for key, value in appearance['effective'].items() if key in ('scheme', 'layout')}}

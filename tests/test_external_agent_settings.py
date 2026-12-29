@@ -237,7 +237,7 @@ async def test_external_settings_page_is_discoverable_and_opens_on_its_browser(a
     service = app_factory()
     service.clients.attach('web', kind='web')
     pages = settings_state(service.state)['pages']
-    assert {'id': 'external-agents', 'title': 'External agents'} in pages
+    assert ('external-agents', 'External agents') in {(page['id'], page['title']) for page in pages}
     receipt = await command(service, 'web', 'settings.open',
                             {'page': 'external-agents', 'surface': 'dialog'})
     assert receipt['accepted']
