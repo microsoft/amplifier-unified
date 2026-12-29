@@ -2710,6 +2710,12 @@ class AppService:
                 except (ValueError, OSError, KeyError, TypeError):
                     raise AppError('The retained configuration operation cannot be verified. Nothing was retried.', 409) from None
             return {'accepted': True, 'result': result}
+        if action == 'configuration.operation.cancel' and args.get('stopIdleWorker') is True:
+            from .configuration_recovery import stop_and_cancel
+            fingerprint = command_fingerprint(action, args, origin, client_id, caller_session_id=caller_session_id)
+            return await stop_and_cancel(
+                self, args, origin, caller_session_id, command_id, fingerprint,
+                admission_check=admission_check, expected_revision=expected_revision, include_state=include_state)
         if action.startswith("session.handoff."):
             return await self.handoffs.dispatch(action, args, origin, caller_session_id,
                 include_state=include_state, admission_check=admission_check)
@@ -3497,7 +3503,7 @@ class AppService:
                 input_without_new_settings = (action == 'conversation.send' and (
                     args.get('deliveryMode') == 'after_turn' or steering_now(current, args)))
                 if (current.get('configurationBusy') or self.management and self.management.unresolved_configuration(current)) and action != 'question.answer' and not input_without_new_settings:
-                    raise AppError('Applying or reconciling conversation settings; new input must wait.',409)
+                    raise AppError(self._configuration_busy_message(current), 409)
                 if action != 'question.answer' and current.get('fileAccessPending'):
                     # Existing work retains its mounted policy until it settles.
                     # Only the native owner may decide whether this input can
@@ -6950,6 +6956,16 @@ class AppService:
         except Exception:
             return False
 
+    @staticmethod
+    def _configuration_busy_message(session):
+        pending = (session or {}).get('pendingConfiguration') or {}
+        phase, stage = pending.get('phase'), pending.get('stage')
+        if phase == 'error':
+            return 'Conversation settings failed to apply and remain unresolved; recover or cancel the pending settings change before sending new input.'
+        if phase == 'applying' and stage == 'interrupted':
+            return 'Conversation settings were interrupted and remain unresolved; check the saved outcome or cancel the pending settings change before sending new input.'
+        return 'Applying or reconciling conversation settings; new input must wait.'
+
     def _claim_configuration_refresh(self,session):
         """Reserve an idle runtime under the service lock before deferring it."""
         if (session.get('historyManaged') and not session.get('fileAccessPending')) or not session.get('configurationPending') or session['status'] not in {'idle','stopped','interrupted','error'}:return
@@ -7581,7 +7597,7 @@ class AppService:
             if self.assignments.blocked(session):
                 raise AppError('This assignment is stopped.', 409, code='assignment_stopped')
             if session.get('configurationBusy') or self.management and self.management.unresolved_configuration(session):
-                raise AppError('Applying or reconciling conversation settings; new input must wait.', 409)
+                raise AppError(self._configuration_busy_message(session), 409)
             if session.get('fileAccessPending'):
                 from .chat_permissions import PENDING_DETAIL
                 raise AppError(PENDING_DETAIL, 409)

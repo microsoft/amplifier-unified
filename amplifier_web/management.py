@@ -775,12 +775,16 @@ class Management:
             or pending.get('phase') in {'error', 'applying'} and pending.get('effect', 'unknown') != 'none')
 
     @staticmethod
-    def configuration_readback_matches(expected, actual, *, home=None):
+    def configuration_readback_matches(expected, actual, *, home=None, execution_workspace=None,
+                                       history_workspace=None, project_expected=False):
         from .configuration_readback import matches
         from .host.components import portable_module_sources
         pair = portable_module_sources(
             {'agents': {'expected': expected, 'actual': actual}}, home)['agents']
-        return matches(pair['expected'], pair['actual'])
+        return matches(pair['expected'], pair['actual'],
+                       execution_workspace=execution_workspace,
+                       history_workspace=history_workspace,
+                       project_expected=project_expected)
 
     def queued_path(self,identity):
         return self.service.data_dir/'sessions'/identity/'pending-configuration.json'

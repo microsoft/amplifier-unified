@@ -583,3 +583,276 @@ async def test_portable_source_operation_seals_saves_and_finishes_readback(
     assert saved['state']['phase'] == 'ready' and saved['state']['effect'] == 'mounted'
     assert not b.owner['configurationBusy']
     assert b.runtime.calls.count('saved') == 1 and not b.runtime.inputs
+
+
+def test_policy_path_normalization_matches_host_policy_and_preserves_real_diffs(tmp_path):
+    from types import SimpleNamespace
+    from amplifier_web.host.session import _apply_host_policy
+
+    workspace = tmp_path / 'ws'
+    extra_real = tmp_path / 'extra-real'
+    extra_link = tmp_path / 'extra-link'
+    sub = workspace / 'sub'
+    workspace.mkdir()
+    extra_real.mkdir()
+    sub.mkdir()
+    extra_link.symlink_to(extra_real, target_is_directory=True)
+
+    raw_paths = [
+        str(workspace) + '/',
+        str(extra_link),
+        './sub',
+        str(extra_real) + '/',  # duplicate after symlink + trailing-slash resolution
+    ]
+    expected = plan(2)
+    expected['tools'] = [
+        {'module': 'tool-filesystem', 'config': {'allowed_write_paths': [str(workspace), str(extra_real)]}},
+        {'module': 'tool-apply-patch', 'config': {'engine': 'native', 'allowed_write_paths': list(raw_paths)}},
+        {'module': 'tool-search', 'config': {
+            'allowed_paths': [str(extra_link)], 'denied_paths': [],
+            'grep': {'allowed_paths': [str(extra_link)], 'denied_paths': []},
+            'glob': {'allowed_paths': [str(extra_link)], 'denied_paths': []},
+        }},
+    ]
+    bundle = SimpleNamespace(tools=copy.deepcopy(expected['tools']), agents={})
+    _apply_host_policy(bundle, SimpleNamespace(workspace=workspace, settings={}))
+    actual = copy.deepcopy(expected)
+    actual['tools'] = copy.deepcopy(bundle.tools)
+
+    assert matches(expected, actual, execution_workspace=workspace, history_workspace=workspace, project_expected=True)
+    assert mismatch_summary(expected, actual, execution_workspace=workspace, history_workspace=workspace, project_expected=True) == ''
+
+    # Default (symmetric) comparison compares unprojected configs symmetrically without projecting one side.
+    assert matches(expected, copy.deepcopy(expected), execution_workspace=workspace, history_workspace=workspace)
+    assert not matches(expected, actual, execution_workspace=workspace, history_workspace=workspace)
+
+    # Genuine differences stay rejected: dropped path, different path, reordered paths, or literal [REDACTED].
+    dropped = copy.deepcopy(actual)
+    dropped['tools'][1]['config']['allowed_write_paths'] = dropped['tools'][1]['config']['allowed_write_paths'][:2]
+    assert not matches(expected, dropped, execution_workspace=workspace, history_workspace=workspace, project_expected=True)
+    assert mismatch_summary(expected, dropped, execution_workspace=workspace, history_workspace=workspace, project_expected=True) == 'tools (presence)'
+
+    changed = copy.deepcopy(actual)
+    changed['tools'][1]['config']['allowed_write_paths'][1] = str(tmp_path / 'other')
+    assert not matches(expected, changed, execution_workspace=workspace, history_workspace=workspace, project_expected=True)
+    assert mismatch_summary(expected, changed, execution_workspace=workspace, history_workspace=workspace, project_expected=True) == 'tools (value)'
+
+    reordered = copy.deepcopy(actual)
+    reordered['tools'][1]['config']['allowed_write_paths'] = list(reversed(reordered['tools'][1]['config']['allowed_write_paths']))
+    assert not matches(expected, reordered, execution_workspace=workspace, history_workspace=workspace, project_expected=True)
+    assert mismatch_summary(expected, reordered, execution_workspace=workspace, history_workspace=workspace, project_expected=True) == 'tools (order)'
+
+    redacted_literal = copy.deepcopy(actual)
+    redacted_literal['tools'][1]['config']['allowed_write_paths'][0] = '[REDACTED]'
+    assert not matches(expected, redacted_literal, execution_workspace=workspace, history_workspace=workspace, project_expected=True)
+    assert mismatch_summary(expected, redacted_literal, execution_workspace=workspace, history_workspace=workspace, project_expected=True) == 'tools (value)'
+
+
+async def test_apply_tool_apply_patch_with_unnormalized_paths_passes_loaded_readback(boundary, tmp_path):
+    from types import SimpleNamespace
+    from amplifier_web.host.session import _apply_host_policy
+
+    b = boundary
+    workspace = tmp_path / 'ws-apply'
+    target = tmp_path / 'real-dir'
+    alias = tmp_path / 'alias-dir'
+    workspace.mkdir()
+    target.mkdir()
+    alias.symlink_to(target, target_is_directory=True)
+    b.owner['workspace'] = str(workspace)
+    b.owner['workingDirectory'] = str(workspace)
+
+    requested = plan(2)
+    requested['tools'] = [
+        {'module': 'tool-filesystem', 'config': {'allowed_write_paths': [str(workspace), str(target)]}},
+        {'module': 'tool-apply-patch', 'config': {
+            'engine': 'native',
+            'allowed_write_paths': [str(workspace) + '/', str(alias)],
+        }},
+    ]
+    b.runtime.coordinator.config = copy.deepcopy(requested)
+    original_control = b.runtime.control
+
+    async def host_projected_inspect(sid, name, args, **kwargs):
+        result = await original_control(sid, name, args, **kwargs)
+        if name == 'configuration.inspect':
+            projected = copy.deepcopy(result['plan'])
+            bundle = SimpleNamespace(tools=projected['tools'], agents=projected.get('agents', {}))
+            _apply_host_policy(bundle, SimpleNamespace(workspace=workspace, settings={}))
+            projected['tools'] = bundle.tools
+            result = {**result, 'plan': projected}
+        return result
+
+    b.runtime.control = host_projected_inspect
+    b.runtime.block_start = False
+    b.owner['status'] = 'idle'
+    await b.app.management.perform('configuration.apply', {'id': b.owner['id'], 'config': requested, 'whenIdle': False})
+    saved = operation(b)
+    assert saved['state']['phase'] == 'ready' and saved['state']['effect'] == 'mounted'
+    assert not b.owner['configurationBusy']
+    assert b.owner['configuration']['plan']['tools'][1]['config']['allowed_write_paths'] == [
+        str(workspace.resolve()), str(target.resolve())]
+
+
+@pytest.mark.parametrize('lost_readback', [False, True])
+async def test_apply_tool_apply_patch_with_relative_paths_passes_ack_and_loaded_readback(
+        boundary, tmp_path, lost_readback):
+    from types import SimpleNamespace
+    from amplifier_web.host.session import _apply_host_policy
+
+    b = boundary
+    workspace = tmp_path / 'ws-rel'
+    sub = workspace / 'sub'
+    sub.mkdir(parents=True)
+    b.owner['workspace'] = str(workspace)
+    b.owner['workingDirectory'] = str(workspace)
+
+    requested = plan(2)
+    requested['tools'] = [
+        {'module': 'tool-filesystem', 'config': {'allowed_write_paths': [str(workspace)]}},
+        {'module': 'tool-apply-patch', 'config': {
+            'engine': 'native',
+            'allowed_write_paths': ['.', './sub'],
+        }},
+    ]
+    b.runtime.coordinator.config = copy.deepcopy(requested)
+    original_control = b.runtime.control
+    lose = lost_readback
+
+    async def host_projected_inspect(sid, name, args, **kwargs):
+        result = await original_control(sid, name, args, **kwargs)
+        if name == 'configuration.inspect':
+            if lose:
+                raise RuntimeError('Synthetic lost loaded-plan readback')
+            projected = copy.deepcopy(result['plan'])
+            bundle = SimpleNamespace(tools=projected['tools'], agents=projected.get('agents', {}))
+            _apply_host_policy(bundle, SimpleNamespace(workspace=workspace, settings={}))
+            projected['tools'] = bundle.tools
+            result = {**result, 'plan': projected}
+        return result
+
+    b.runtime.control = host_projected_inspect
+    b.runtime.block_start = False
+    b.owner['status'] = 'idle'
+    if lost_readback:
+        with pytest.raises(RuntimeError, match='Synthetic lost loaded-plan readback'):
+            await b.app.management.perform('configuration.apply', {'id': b.owner['id'], 'config': requested, 'whenIdle': False})
+        saved = operation(b)
+        assert saved['state']['phase'] == 'error' and saved['state']['effect'] == 'saved_not_mounted'
+        b.runtime.workers = {b.owner['id']: {'runtimeOwnerId': 'same-mounted-owner'}}
+        lose = False
+        await finish_resume(b, operator=True)
+    else:
+        await b.app.management.perform('configuration.apply', {'id': b.owner['id'], 'config': requested, 'whenIdle': False})
+    saved = operation(b)
+    assert saved['state']['phase'] == 'ready' and saved['state']['effect'] == 'mounted'
+    assert not b.owner['configurationBusy']
+    assert b.owner['configuration']['plan']['tools'][1]['config']['allowed_write_paths'] == [
+        str(workspace.resolve()), str(sub.resolve())]
+
+
+@pytest.mark.parametrize('lost_readback', [False, True])
+async def test_apply_tool_apply_patch_with_managed_checkout_history_path_passes_ack_and_readback(
+        boundary, tmp_path, lost_readback):
+    from types import SimpleNamespace
+    from amplifier_web.host.session import _apply_host_policy
+
+    b = boundary
+    history_ws = tmp_path / 'history-ws-apply'
+    execution_ws = tmp_path / 'execution-ws-apply'
+    (history_ws / 'sub').mkdir(parents=True)
+    (execution_ws / 'sub').mkdir(parents=True)
+    b.owner['workspace'] = str(history_ws)
+    b.owner['workingDirectory'] = str(execution_ws)
+
+    requested = plan(2)
+    requested['tools'] = [
+        {'module': 'tool-filesystem', 'config': {'allowed_write_paths': [str(history_ws)]}},
+        {'module': 'tool-apply-patch', 'config': {
+            'engine': 'native',
+            'allowed_write_paths': [str(history_ws), str(history_ws / 'sub')],
+        }},
+    ]
+    b.runtime.coordinator.config = copy.deepcopy(requested)
+    original_control = b.runtime.control
+    lose = lost_readback
+
+    async def host_projected_inspect(sid, name, args, **kwargs):
+        result = await original_control(sid, name, args, **kwargs)
+        if name == 'configuration.inspect':
+            if lose:
+                raise RuntimeError('Synthetic lost loaded-plan readback')
+            projected = copy.deepcopy(result['plan'])
+            bundle = SimpleNamespace(tools=projected['tools'], agents=projected.get('agents', {}))
+            _apply_host_policy(bundle, SimpleNamespace(workspace=history_ws, settings={}),
+                               execution_workspace=execution_ws)
+            projected['tools'] = bundle.tools
+            result = {**result, 'plan': projected}
+        return result
+
+    b.runtime.control = host_projected_inspect
+    b.runtime.block_start = False
+    b.owner['status'] = 'idle'
+    if lost_readback:
+        with pytest.raises(RuntimeError, match='Synthetic lost loaded-plan readback'):
+            await b.app.management.perform('configuration.apply', {'id': b.owner['id'], 'config': requested, 'whenIdle': False})
+        saved = operation(b)
+        assert saved['state']['phase'] == 'error' and saved['state']['effect'] == 'saved_not_mounted'
+        b.runtime.workers = {b.owner['id']: {'runtimeOwnerId': 'same-mounted-owner'}}
+        lose = False
+        await finish_resume(b, operator=True)
+    else:
+        await b.app.management.perform('configuration.apply', {'id': b.owner['id'], 'config': requested, 'whenIdle': False})
+    saved = operation(b)
+    assert saved['state']['phase'] == 'ready' and saved['state']['effect'] == 'mounted'
+    assert not b.owner['configurationBusy']
+    assert b.owner['configuration']['plan']['tools'][1]['config']['allowed_write_paths'] == [
+        str(execution_ws.resolve()), str((execution_ws / 'sub').resolve())]
+
+
+def test_policy_path_history_rebasing_applies_only_to_expected_not_actual(tmp_path):
+    history_ws = tmp_path / 'history-ws'
+    execution_ws = tmp_path / 'execution-ws'
+    (history_ws / 'sub').mkdir(parents=True)
+    (execution_ws / 'sub').mkdir(parents=True)
+
+    expected = plan(2)
+    expected['tools'] = [
+        {'module': 'tool-filesystem', 'config': {
+            'allowed_write_paths': [str(history_ws), str(history_ws / 'sub')],
+        }},
+        {'module': 'tool-search', 'config': {
+            'allowed_paths': [str(history_ws)],
+            'denied_paths': [],
+        }},
+    ]
+
+    # Actual loaded plan rebased to execution_workspace -> matches when project_expected=True.
+    rebased_actual = plan(2)
+    rebased_actual['tools'] = [
+        {'module': 'tool-filesystem', 'config': {
+            'allowed_write_paths': [str(execution_ws.resolve()), str((execution_ws / 'sub').resolve())],
+        }},
+        {'module': 'tool-search', 'config': {
+            'allowed_paths': [str(execution_ws.resolve())],
+            'denied_paths': [],
+        }},
+    ]
+    assert matches(expected, rebased_actual, execution_workspace=execution_ws, history_workspace=history_ws, project_expected=True)
+    assert mismatch_summary(expected, rebased_actual, execution_workspace=execution_ws, history_workspace=history_ws, project_expected=True) == ''
+
+    # Symmetric comparison (default project_expected=False) matches identical unprojected history paths,
+    # and does NOT silently rebase one side.
+    assert matches(expected, copy.deepcopy(expected), execution_workspace=execution_ws, history_workspace=history_ws)
+    assert not matches(expected, rebased_actual, execution_workspace=execution_ws, history_workspace=history_ws)
+
+    # Actual loaded plan STILL pointing at stale history_workspace -> MUST mismatch when project_expected=True!
+    stale_actual = copy.deepcopy(expected)
+    assert not matches(expected, stale_actual, execution_workspace=execution_ws, history_workspace=history_ws, project_expected=True)
+    assert mismatch_summary(expected, stale_actual, execution_workspace=execution_ws, history_workspace=history_ws, project_expected=True) == 'tools (value)'
+
+    # Even a single stale search path on actual must mismatch.
+    stale_search_actual = copy.deepcopy(rebased_actual)
+    stale_search_actual['tools'][1]['config']['allowed_paths'] = [str(history_ws.resolve())]
+    assert not matches(expected, stale_search_actual, execution_workspace=execution_ws, history_workspace=history_ws, project_expected=True)
+    assert mismatch_summary(expected, stale_search_actual, execution_workspace=execution_ws, history_workspace=history_ws, project_expected=True) == 'tools (value)'
