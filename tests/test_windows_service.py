@@ -1601,7 +1601,7 @@ def test_host_publishes_starting_before_slow_selection_and_honors_stop(monkeypat
         state["stop"] = stop == "selection"
         return sys.executable, None, None
     monkeypatch.setattr(service, "_launch_selection", select)
-    monkeypatch.setattr(windows_consumer_payload, "apply_environment", lambda *a: events.append("environment"))
+    monkeypatch.setattr(windows_consumer_payload, "apply_environment", lambda *a, **kw: events.append("environment"))
     monkeypatch.setattr(host_dependencies, "prepare_environment", lambda: events.append("dependencies"))
     def observe(home):
         assert home == value.data_dir and "serve" not in events

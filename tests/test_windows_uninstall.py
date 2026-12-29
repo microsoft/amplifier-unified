@@ -3506,7 +3506,7 @@ for name, path in (("start", root / "tools/amplifier-unified/Scripts/python.exe"
         images[name] = hashlib.sha256(path.read_bytes()).hexdigest()
 library = ctypes.WinDLL(str(root / "python/probe/probe.dll")) if "dll" in images else None
 consumer.installation = lambda value: (windows_files.address(value), {})
-consumer.environment = lambda *values: {}
+consumer.environment = lambda *values, **kw: {}
 async def working(home):
     return None
 installation_health.windows_working = working
@@ -3849,7 +3849,7 @@ paths = dict(package=amplifier_web.__file__, base=sys.base_prefix,
              stdlib=os.__file__, executable=sys.executable)
 assert all(Path(path).is_relative_to(root) for path in paths.values()), paths
 consumer.installation = lambda value: (windows_files.address(value), {})
-consumer.environment = lambda *values: {}
+consumer.environment = lambda *values, **kw: {}
 async def working(home):
     return None
 installation_health.windows_working = working

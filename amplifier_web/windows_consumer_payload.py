@@ -214,16 +214,16 @@ def bootstrap_python(bootstrap, home):
     return bootstrap / "Scripts/python.exe"
 
 
-def apply_environment(home, verified_runtime):
+def apply_environment(home, verified_runtime, *, verify_files=True):
     """Use this launch's verified selection, or verify its installed baseline."""
     import os
     selected = {}
-    verified = verified_runtime
-    if verified is None and Path(sys.prefix) == prefix(Path(sys.prefix).parent.parent):
+    if verified_runtime is not None:
+        selected = verified_runtime.environment()
+    elif Path(sys.prefix) == prefix(Path(sys.prefix).parent.parent):
         value = record(home)
-        verified = runtime(Path(value["root"]))
-    if verified is not None:
-        selected = verified.environment()
+        loaded = runtime(Path(value["root"])) if verify_files else runtime(Path(value["root"]), verify_files=False)
+        selected = loaded.environment()
     for name in ("AMPLIFIER_CONSUMER_BUNDLE", "AMPLIFIER_CONSUMER_BUNDLE_SHA256", "AMPLIFIER_RUNTIME_IMMUTABLE"):
         os.environ.pop(name, None)
     os.environ.update(selected)
@@ -232,7 +232,6 @@ def apply_environment(home, verified_runtime):
         # and real providers stay available; this is package-client policy.
         os.environ.update(UV_NO_INDEX="1", PIP_NO_INDEX="1")
         sys.dont_write_bytecode = True
-    return verified
 
 
 def _observe_active(active):
@@ -319,7 +318,7 @@ def _strip_leading_data_dir(arguments):
 
 
 def _parse_wait(raw_wait):
-    if not (raw_wait.isascii() and raw_wait.isdigit()):
+    if not (raw_wait.isascii() and raw_wait.isdigit()) or len(raw_wait) > 4:
         return None
     wait = int(raw_wait)
     return wait if 0 <= wait <= 120 else None

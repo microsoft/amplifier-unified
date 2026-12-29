@@ -9,8 +9,8 @@ remain responsible for switching a serving installation.
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
 import json
+from functools import lru_cache
 import os
 from pathlib import Path
 import re
@@ -172,73 +172,12 @@ def _file_signature(path):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-class _ObservedRuntimeCache:
-    """Bounded signature-keyed observation cache for the serving runtime."""
-
-    def __init__(self, maxsize=8):
-        self._maxsize = maxsize
-        self._entries = OrderedDict()
-        self._lock = threading.Lock()
-
-    def __call__(self, folder, checksum, manifest_signature, qualification_signature):
-        # Observation does not rehash hundreds of MB for every health/UI read.
-        # Explicit candidate/launcher verification remains uncached; module source
-        # admission independently rechecks the tree before loading it.
-        key = (folder, checksum, manifest_signature, qualification_signature)
-        with self._lock:
-            cached = self._entries.get(key)
-            if cached is not None:
-                self._entries.move_to_end(key)
-                return cached
-        runtime = load_runtime(Path(folder), expected_sha256=checksum)
-        with self._lock:
-            self._entries[key] = runtime
-            self._entries.move_to_end(key)
-            while len(self._entries) > self._maxsize:
-                self._entries.popitem(last=False)
-        return runtime
-
-    def seed(self, folder, checksum, manifest_signature, qualification_signature, runtime):
-        key = (folder, checksum, manifest_signature, qualification_signature)
-        with self._lock:
-            self._entries[key] = runtime
-            self._entries.move_to_end(key)
-            while len(self._entries) > self._maxsize:
-                self._entries.popitem(last=False)
-
-    def cache_clear(self):
-        with self._lock:
-            self._entries.clear()
-
-
-_observed_runtime = _ObservedRuntimeCache(maxsize=8)
-
-
-def observe_verified_runtime(home, runtime):
-    """Record a freshly verified serving runtime for subsequent signature-bound reads.
-
-    Only accepts a real ``PackagedRuntime`` whose resolved location, serving
-    interpreter, qualification receipt, and manifest digest all match right now.
-    Subsequent ``running_runtime`` calls still check ``sys.prefix``, re-stat
-    ``bundle.json`` and qualification files, and re-verify ``runtime_delivery``;
-    any manifest or qualification change misses the cache and triggers a full
-    re-verification.
-    """
-    from .consumer_runtime import PackagedRuntime
-    if not isinstance(runtime, PackagedRuntime):
-        raise ValueError("Observation cache requires a verified packaged runtime")
-    from .host.config import app_home
-    home = Path(home) if home is not None else app_home()
-    folder = runtime.folder.resolve()
-    if Path(sys.prefix).resolve() != folder / "python":
-        raise ValueError("Consumer payload is not the serving interpreter")
-    validated, signature = runtime_qualification(home, folder)
-    runtime_delivery(runtime, validated)
-    manifest_signature = _file_signature(folder / "bundle.json")
-    seed = getattr(_observed_runtime, "seed", None)
-    if seed is not None:
-        seed(str(folder), runtime.sha256, manifest_signature, signature, runtime)
-    return runtime
+@lru_cache(maxsize=8)
+def _observed_runtime(folder, checksum, manifest_signature, qualification_signature):
+    # Observation does not rehash hundreds of MB for every health/UI read.
+    # Explicit candidate/launcher verification remains uncached; module source
+    # admission independently rechecks the tree before loading it.
+    return load_runtime(Path(folder), expected_sha256=checksum)
 
 
 def runtime_qualification(home, folder):

@@ -653,7 +653,6 @@ async def test_host_prepares_serving_observation_before_listener_without_another
     def prepare():
         if changed == 'preparation':
             (folder / 'python/pythonw.exe').write_bytes(b'MZ changed during preparation')
-            marker.write_bytes(marker.read_bytes() + b'\n')
     monkeypatch.setattr(host_dependencies, 'prepare_environment', prepare)
     monkeypatch.setattr(cli, '_parse', lambda: None)
     # Exercise the real Windows receipt signatures without changing this
@@ -661,19 +660,30 @@ async def test_host_prepares_serving_observation_before_listener_without_another
     monkeypatch.setattr(updates, 'os', SimpleNamespace(name='nt', environ=os.environ))
     updates._observed_runtime.cache_clear()
     original = consumer_runtime.load_runtime
+    original_fast = consumer_runtime._load_runtime_for_worker
+    fast_reads = []
     def inventory(*args, **kwargs):
         reads.append((Path(args[0]), 'listening' in events))
         return original(*args, **kwargs)
+    def fast_inventory(*args, **kwargs):
+        fast_reads.append((Path(args[0]), 'listening' in events))
+        return original_fast(*args, **kwargs)
     monkeypatch.setattr(consumer_runtime, 'load_runtime', inventory)
+    monkeypatch.setattr(consumer_runtime, '_load_runtime_for_worker', fast_inventory)
     monkeypatch.setattr(updates, 'load_runtime', inventory)
+    expected_before_listen = [(folder, False)] if baseline else [(folder, False), (folder, False)]
     def serve(*args, **kwargs):
-        # Launch verification primes the signature-bound observation cache so
-        # startup validates the payload once instead of twice before listening.
-        assert reads == [(folder, False)]
+        # Baseline startup runs one manifest-only read in apply_environment and
+        # one authoritative full scan in running_runtime after prepare_environment;
+        # active-generation startup retains launch verification plus fresh
+        # post-GRAPH_PROBE/post-preparation observation. Neither runs another
+        # scan once listening.
+        assert reads == expected_before_listen
+        assert fast_reads == ([(folder, False)] if baseline else [])
         events.append('listening')
         first = updates.running_runtime(t.home)
         assert first is updates.running_runtime(t.home)
-        assert len(reads) == 1
+        assert len(reads) == len(expected_before_listen)
         if changed == 'qualification':
             (folder / 'python/pythonw.exe').write_bytes(b'MZ changed after preparation')
             marker.write_bytes(marker.read_bytes() + b'\n')
@@ -683,14 +693,15 @@ async def test_host_prepares_serving_observation_before_listener_without_another
         with pytest.raises(ValueError, match='inventory' if changed == 'qualification'
                            else 'Bundle differs from the selected release'):
             updates.running_runtime(t.home)
-        assert reads == [(folder, False), (folder, True)]
+        assert reads == [*expected_before_listen, (folder, True)]
     monkeypatch.setattr(cli, '_serve', serve)
     try:
         if changed == 'preparation':
             with pytest.raises(ValueError, match='inventory'):
                 service._serve_host(spec)
             assert events == ['starting', 'failed']
-            assert reads == [(folder, False), (folder, False)]
+            assert reads == expected_before_listen
+            assert fast_reads == ([(folder, False)] if baseline else [])
         else:
             assert service._serve_host(spec) == 0
             assert events == ['starting', 'listening', 'stopped']
@@ -1248,3 +1259,37 @@ def test_payload_main_metadata_commands_skip_full_hash_and_delegate_strictly(ins
     assert native._parse_metadata_command(['config', 'unknown', '--help']) is None
     assert native._parse_metadata_command(['--data-dir', '--version']) is None
     assert native._parse_metadata_command(['--data-dir']) is None
+
+
+def test_payload_cli_subcommands_match_cli_parser_and_wait_bounds(monkeypatch):
+    import argparse
+    from amplifier_web import cli
+
+    captured = {}
+
+    class _Captured(Exception):
+        pass
+
+    def capture_parse(self, *args, **kwargs):
+        captured['parser'] = self
+        raise _Captured()
+
+    monkeypatch.setattr(argparse.ArgumentParser, 'parse_args', capture_parse)
+    with pytest.raises(_Captured):
+        cli._parse()
+
+    parser = captured['parser']
+    subparsers_action = next(action for action in parser._actions if isinstance(action, argparse._SubParsersAction))
+    assert set(subparsers_action.choices) == set(native._CLI_SUBCOMMANDS)
+    config_parser = subparsers_action.choices['config']
+    config_subparsers = next(action for action in config_parser._actions if isinstance(action, argparse._SubParsersAction))
+    assert set(config_subparsers.choices) == set(native._CLI_CONFIG_SUBCOMMANDS)
+
+    # _parse_wait enforces [0, 120] and safely rejects huge digit strings without ValueError.
+    assert native._parse_wait('0') == 0
+    assert native._parse_wait('120') == 120
+    assert native._parse_wait('121') is None
+    assert native._parse_wait('-1') is None
+    assert native._parse_wait('9' * 10000) is None
+    assert native._parse_service_stop(['service', 'stop', '--wait', '9' * 10000]) is False
+    assert native._parse_readonly_service_status(['service', 'status', '--wait=' + '9' * 10000]) is None

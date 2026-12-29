@@ -129,21 +129,31 @@ cover running/stopped results, fresh manifest/source checks, wrong release
 identities, missing interpreters and changes during admission.
 
 An installed Windows `--consumer-setup-observe` (`windows_consumer_payload.main`
-and `observe_installed`), read-only `service status` (`windows_consumer_payload.main`
-for exact `service status` flags without `--workspace`), and the Start-menu
-`windows_consumer --status` check follow the same read-only separation for both
-the baseline payload (`runtime(..., verify_files=False)`) and any selected active
-application generation (`selected_runtime(..., verify_files=False)` for packaged
-generations, or `bootstrap_identity` plus `Scripts/pythonw.exe` regular-file
-checks for legacy generations): they verify the private installation record,
-qualification bindings, manifest digest/schema/source/version/target, and
-interpreter regular-file presence (`observe_installed` also verifies task
-ownership) without hashing every payload member or running the 30-second graph
-probe, and run status observation directly from the stable command without
-delegating execution to an unhashed generation. Explicit service-start (`--consumer-setup-service`), `runtime status`, launch, stop,
-uninstall, and setup/maintenance paths (including `--workspace`) retain complete
-payload and graph verification; this status observation is not complete
-executable-integrity evidence and has not yet been timed on native Windows.
+and `observe_installed`), exact `service status`, exact `service stop`, exact
+metadata CLI invocations (`--version`, `-h`/`--help`, `<subcommand> -h|--help`,
+`config <subcommand> -h|--help` without `--workspace`), and the Start-menu
+maintenance operations (`windows_consumer --status`, `--stop`, `--uninstall`)
+skip full payload file hashing for the baseline payload (`runtime(...,
+verify_files=False)`): they verify the private installation record, launcher
+SHA-256, owned directories, qualification bindings, manifest
+digest/schema/source/version/target, `runtime/sources.json` digest/bindings,
+and interpreter regular-file presence without hashing every payload member or
+running the 30-second graph probe, and run directly from the stable command
+without delegating execution to an unhashed generation. (`observe_installed`,
+`service status`, and `--version` also validate any active generation via
+`selected_runtime(..., verify_files=False)` or legacy `bootstrap_identity` plus
+regular `Scripts/pythonw.exe`, while `service stop` still stops the owned task
+if an active generation is damaged.) Baseline host startup in
+`windows_service._serve_host` calls `apply_environment(..., verify_files=False)`
+before `prepare_environment()` so `running_runtime(spec.data_dir)` performs one
+authoritative full post-preparation verification scan before `cli._serve()`
+instead of two full scans back-to-back, while active-generation startup retains
+launch verification plus fresh post-preparation observation. Explicit
+service-start (`--consumer-setup-service`), `runtime status`, launch
+(`windows_consumer._start`), `service start|restart|install|uninstall`, and
+setup/upgrade paths (including `--workspace`) retain complete payload and graph
+verification; these fast paths are not complete executable-integrity evidence
+and have not yet been timed on native Windows.
 
 Read-only measurements on a Mac's installed 29,622-file baseline took 23.654 s
 for the first full read and 10.164 s warm, versus 0.139–0.156 s for three
