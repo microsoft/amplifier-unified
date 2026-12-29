@@ -831,8 +831,8 @@ identity until ownership transfers to the rollback journal or sweep),
 of the refresh. Every journal names the main task's registration; the journal
 of an automatic refresh also names its request. A payload file modified between
 pre-stop qualification and swap is caught by the restarted host's full startup
-inventory (`apply_environment` -> `runtime(root)`), which fails readiness and
-triggers full rollback.
+inventory (`running_runtime(spec.data_dir)` before importing `cli` or listening),
+which fails readiness and triggers full rollback.
 
 **The rules.** No clock decides safety; time limits decide only when a side
 gives up.

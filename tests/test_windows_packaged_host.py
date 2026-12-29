@@ -697,8 +697,24 @@ async def test_host_prepares_serving_observation_before_listener_without_another
     monkeypatch.setattr(cli, '_serve', serve)
     try:
         if changed == 'preparation':
-            with pytest.raises(ValueError, match='inventory'):
-                service._serve_host(spec)
+            # cli must not even be imported before full post-preparation verification passes.
+            saved_cli = sys.modules.pop('amplifier_web.cli', None)
+            import builtins
+            real_import = builtins.__import__
+            cli_imported = []
+            def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+                if name == 'amplifier_web.cli' or (level == 1 and fromlist and 'cli' in fromlist and (globals or {}).get('__package__') == 'amplifier_web'):
+                    cli_imported.append((name, fromlist))
+                    raise AssertionError('cli must not be imported before running_runtime verifies the payload')
+                return real_import(name, globals, locals, fromlist, level)
+            monkeypatch.setattr(builtins, '__import__', guarded_import)
+            try:
+                with pytest.raises(ValueError, match='inventory'):
+                    service._serve_host(spec)
+            finally:
+                if saved_cli is not None:
+                    sys.modules['amplifier_web.cli'] = saved_cli
+            assert not cli_imported
             assert events == ['starting', 'failed']
             assert reads == expected_before_listen
             assert fast_reads == ([(folder, False)] if baseline else [])

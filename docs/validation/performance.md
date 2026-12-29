@@ -129,27 +129,34 @@ cover running/stopped results, fresh manifest/source checks, wrong release
 identities, missing interpreters and changes during admission.
 
 An installed Windows `--consumer-setup-observe` (`windows_consumer_payload.main`
-and `observe_installed`), exact `service status`, exact `service stop`, exact
-metadata CLI invocations (`--version`, `-h`/`--help`, `<subcommand> -h|--help`,
-`config <subcommand> -h|--help` without `--workspace`), and the Start-menu
-maintenance operations (`windows_consumer --status`, `--stop`, `--uninstall`)
-skip full payload file hashing for the baseline payload (`runtime(...,
-verify_files=False)`): they verify the private installation record, launcher
-SHA-256, owned directories, qualification bindings, manifest
+and `observe_installed`), exact `service status`, exact `service stop`, and
+exact metadata CLI invocations (`--version`, `-h`/`--help`, `<subcommand>
+-h|--help`, `config <subcommand> -h|--help` without `--workspace`) skip full
+payload file hashing for the baseline payload (`runtime(..., verify_files=False)`):
+they verify the private installation record, launcher SHA-256, owned
+directories, qualification bindings (`record(home)`), manifest
 digest/schema/source/version/target, `runtime/sources.json` digest/bindings,
 and interpreter regular-file presence without hashing every payload member or
 running the 30-second graph probe, and run directly from the stable command
-without delegating execution to an unhashed generation. (`observe_installed`,
-`service status`, and `--version` also validate any active generation via
-`selected_runtime(..., verify_files=False)` or legacy `bootstrap_identity` plus
-regular `Scripts/pythonw.exe`, while `service stop` still stops the owned task
-if an active generation is damaged.) Baseline host startup in
-`windows_service._serve_host` calls `apply_environment(..., verify_files=False)`
-before `prepare_environment()` so `running_runtime(spec.data_dir)` performs one
-authoritative full post-preparation verification scan before `cli._serve()`
-instead of two full scans back-to-back, while active-generation startup retains
-launch verification plus fresh post-preparation observation. Explicit
-service-start (`--consumer-setup-service`), `runtime status`, launch
+without delegating execution to an unhashed generation. The Start-menu
+maintenance operations (`windows_consumer --status`, `--stop`, `--uninstall`)
+use the same `verify_files=False` baseline check through `installation()` and
+`environment()` (verifying the private installation record, launcher SHA-256,
+owned directories, manifest digest/schema/source/version/target,
+`runtime/sources.json` digest/bindings, and interpreter regular-file presence,
+without reading the packaged CLI's `record(home)` qualification binding).
+(`observe_installed`, `service status`, and `--version` also validate any
+active generation via `selected_runtime(..., verify_files=False)` or legacy
+`bootstrap_identity` plus regular `Scripts/pythonw.exe`; `--help` prints the
+stable baseline parser rather than delegating to a newer active generation,
+while `service stop` still stops the owned task if an active generation is
+damaged.) Baseline host startup in `windows_service._serve_host` calls
+`apply_environment(..., verify_files=False)` before `prepare_environment()` so
+`running_runtime(spec.data_dir)` performs one authoritative full
+post-preparation verification scan before importing `cli` and calling
+`cli._serve()` instead of two full scans back-to-back, while active-generation
+startup retains launch verification plus fresh post-preparation observation.
+Explicit service-start (`--consumer-setup-service`), `runtime status`, launch
 (`windows_consumer._start`), `service start|restart|install|uninstall`, and
 setup/upgrade paths (including `--workspace`) retain complete payload and graph
 verification; these fast paths are not complete executable-integrity evidence
