@@ -19,10 +19,13 @@ import shlex
 import stat
 import sys
 
-from filelock import FileLock
-
 from .consumer_bundles import _object, _regular
 from .consumer_runtime import _load_runtime_for_worker, load_runtime
+
+
+def _install_lock(root: Path):
+    from filelock import FileLock
+    return FileLock(root / ".consumer-install.lock", timeout=0, mode=0o600)
 
 RECORD = "consumer-installation.json"
 BINDING = "config/consumer-installation.json"
@@ -383,7 +386,7 @@ def replacement_locks(root, repair):
 def replace_prepared(root, operation, repair):
     """Replace only the stable payload; the caller's setup operation journals intent."""
     root = _root(root)
-    with FileLock(root / ".consumer-install.lock", timeout=0, mode=0o600), replacement_locks(root, repair) as home:
+    with _install_lock(root), replacement_locks(root, repair) as home:
         _repair_unchanged(root, repair)
         _replace_payload(root, operation, repair, home)
     return {"home": str(home), "launcher": repair["replacement"]["launcher"], "network": repair["network"]}
@@ -447,7 +450,7 @@ def restore_repair(root, operation, repair):
         raise ValueError("Reinstall has no earlier program to restore. Keep its saved operation for inspection.")
     root = _root(root)
     folder = repair_folder(root, operation)
-    with FileLock(root / ".consumer-install.lock", timeout=0, mode=0o600), replacement_locks(root, repair) as home:
+    with _install_lock(root), replacement_locks(root, repair) as home:
         path, service = services.registration(home)
         if (str(path) != repair["servicePath"] or hashlib.sha256(service).hexdigest()
                 not in {repair["serviceSha256"], repair.get("stoppedServiceSha256")}):
@@ -560,7 +563,7 @@ async def prepare(archive, destination, *, delivery, revision, version, target, 
         identity["launcher"] = str(_launcher_path(root, previous.get("launcher")))
         if any(previous.get(key) != item for key, item in identity.items()):
             raise ValueError("This folder holds another installation; use its normal updater.")
-    with FileLock(root / ".consumer-install.lock", timeout=0, mode=0o600):
+    with _install_lock(root):
         if created:
             _write(root / RECORD, {**identity, "phase": "preparing"})
         else:

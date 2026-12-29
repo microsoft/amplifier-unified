@@ -1324,3 +1324,68 @@ def test_payload_cli_subcommands_match_cli_parser_and_wait_bounds(monkeypatch):
     assert native._parse_wait('9' * 10000) is None
     assert native._parse_service_stop(['service', 'stop', '--wait', '9' * 10000]) is False
     assert native._parse_readonly_service_status(['service', 'status', '--wait=' + '9' * 10000]) is None
+
+
+def test_baseline_running_runtime_cold_imports_avoid_app_dependencies_before_inventory(installed):
+    import hashlib
+    import subprocess
+    from amplifier_web import consumer_installation
+    t = installed
+    folder = t.root / 'host'
+    (t.home / 'updates/application-active.json').unlink()
+    manifest_sha = hashlib.sha256((folder / 'bundle.json').read_bytes()).hexdigest()
+    inst = consumer_installation.record(t.home)
+    qual_doc = consumer_installation.baseline_qualification(t.home)
+    repo_root = str(Path(__file__).resolve().parents[1])
+    probe = (
+        "import builtins, json, os, sys\n"
+        "from pathlib import Path\n"
+        "from types import SimpleNamespace\n"
+        "blocked = {'amplifier_web.cli', 'amplifier_web.host.config', 'amplifier_web.deployment', "
+        "'amplifier_web.session_files', 'yaml', 'filelock'}\n"
+        "real_import = builtins.__import__\n"
+        "def guard(name, globals=None, locals=None, fromlist=(), level=0):\n"
+        "    if name in blocked or name.split('.')[0] in {'yaml', 'filelock'}:\n"
+        "        raise AssertionError(f'early import: {name}')\n"
+        "    mod = real_import(name, globals, locals, fromlist, level)\n"
+        "    for bad in blocked:\n"
+        "        if bad in sys.modules:\n"
+        "            raise AssertionError(f'early transitive import: {bad} via {name}')\n"
+        "    return mod\n"
+        "builtins.__import__ = guard\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "folder = Path(sys.argv[2]).resolve()\n"
+        "home = Path(sys.argv[3]).resolve()\n"
+        "sys.prefix = str(folder / 'python')\n"
+        "os.environ['AMPLIFIER_CONSUMER_BUNDLE'] = str(folder)\n"
+        "os.environ['AMPLIFIER_CONSUMER_BUNDLE_SHA256'] = sys.argv[4]\n"
+        "os.environ['AMPLIFIER_RUNTIME_IMMUTABLE'] = '1'\n"
+        "from amplifier_web import consumer_updates, host_dependencies\n"
+        "host_dependencies.prepare_environment()\n"
+        "# Import consumer_installation cold under the guard, then run running_runtime.\n"
+        "import amplifier_web.consumer_installation as ci\n"
+        "inst = json.loads(sys.argv[5])\n"
+        "qual_doc = json.loads(sys.argv[6])\n"
+        "ci.record = lambda _home, **kw: inst\n"
+        "ci.baseline_qualification = lambda _home: qual_doc\n"
+        "consumer_updates.os = SimpleNamespace(name='nt', environ=os.environ)\n"
+        "seen = []\n"
+        "real_load = consumer_updates.load_runtime\n"
+        "def record_load(*a, **kw):\n"
+        "    seen.append(a[0])\n"
+        "    return real_load(*a, **kw)\n"
+        "consumer_updates.load_runtime = record_load\n"
+        "rt = consumer_updates.running_runtime(home)\n"
+        "assert rt is not None and len(seen) == 1\n"
+        "for bad in blocked:\n"
+        "    assert bad not in sys.modules, f'imported before inventory: {bad}'\n"
+        "print('COLD_IMPORT_GUARD_OK', len(seen))\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, '-B', '-I', '-c', probe, repo_root, str(folder), str(t.home),
+         manifest_sha, json.dumps(inst), json.dumps(qual_doc)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    stdout, stderr = proc.communicate(timeout=30)
+    assert proc.returncode == 0, f'stdout={stdout}\nstderr={stderr}'
+    assert 'COLD_IMPORT_GUARD_OK 1' in stdout
