@@ -1,6 +1,6 @@
 import {showFixtureConversation} from './browser-chat-pages.mjs';
 import {prepareCanvasReaderInput} from './canvas-reader-input.mjs';
-// Real sidebar and guarded selection; browser-reserved keys remain untouched.
+// Real sidebar and guarded Cmd/Ctrl+1..9 selection; Digit0 zoom reset remains untouched.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
@@ -137,6 +137,7 @@ try{
  // proves duplicates each receive their own distinct number (no session-ID deduplication).
  const firstId=frozen[0].id;
  await act('session.pin',{id:firstId,pinned:true});
+ await expect(rail.locator('[data-sidebar-section="pinned"] .a-nav-chat[data-session-id="'+firstId+'"]')).toHaveCount(1);
  const expectedWithPins=await visibleRowCount();
  assert.ok(expectedWithPins>=4,`Expected at least 4 visible rows, got ${expectedWithPins}`);
  const withPin=await reveal();
@@ -147,14 +148,17 @@ try{
  assert.notEqual(dupes[0].number,dupes[1].number);
  await release();
  await act('session.pin',{id:firstId,pinned:false});
+ await expect(rail.locator('[data-sidebar-section="pinned"] .a-nav-chat[data-session-id="'+firstId+'"]')).toHaveCount(0);
  const expectedCount=await visibleRowCount();
- // Works globally while typing in the composer, including immediate switching before 400ms reveal.
+ // Works while typing in the composer, including immediate switching before 400ms reveal.
  const composer=page.getByRole('textbox',{name:'Message Amplifier',exact:true});await composer.focus();
- await hold();await expect(badges).toHaveCount(expectedCount);
- // Strict modifier guard: adding Shift hides badges immediately and releasing Shift does not re-arm.
- await page.keyboard.down('Shift');await expect(badges).toHaveCount(0);
- await page.keyboard.up('Shift');await page.waitForTimeout(500);await expect(badges).toHaveCount(0);
- await release();
+ // Strict modifier guard: adding Shift, Alt, or the non-primary modifier hides badges immediately and releasing does not re-arm.
+ for(const extra of ['Shift','Alt',secondaryKey]){
+  await hold();await expect(badges).toHaveCount(expectedCount);
+  await page.keyboard.down(extra);await expect(badges).toHaveCount(0);
+  await page.keyboard.up(extra);await page.waitForTimeout(500);await expect(badges).toHaveCount(0);
+  await release();
+ }
  // Immediate Cmd/Ctrl+1 switches while composer is focused without waiting for 400ms reveal.
  const currentTargets=await reveal();await release();
  await composer.focus();
@@ -263,7 +267,7 @@ try{
  await page.keyboard.press('Digit'+scopedTarget.number);await release();await expect.poll(selected).toBe(scopedTarget.id);
  await setComposition(originalComposition);await expect(rail.locator('[data-sidebar-section="recent"] .a-nav-chat')).toHaveCount(20);
 
- // Narrow navigation retains row geometry; the overlaid badges stay within each row.
+ // Narrow navigation retains row geometry; badges sit inside each row's trailing slot.
  await page.setViewportSize({width:390,height:844});await page.getByRole('button',{name:'Open navigation',exact:true}).click();await expect(rail).toBeVisible();
  // Opening hidden navigation reacquires its resources. Measure the accepted
  // pinned/recent/project rows, not the transient layout while they are loading.
@@ -279,7 +283,7 @@ try{
  // A collapsed section contributes no targets; focus/reading layout stays intact.
  await rail.locator('[data-sidebar-section="recent"] .a-sidebar-section-heading>button').first().click();await expect(rail.locator('[data-sidebar-section="recent"] .a-sidebar-section-heading>button').first()).toHaveAttribute('aria-expanded','false');await blur();await hold();await expect(badges).toHaveCount(1);await release();
  assert.deepEqual(errors,[]);await writeFile(out+'/result.json',JSON.stringify({passed:true,durationMs:Math.round(performance.now()-started),browser:browser.version(),geometry:before,frozen,reorderedTarget:ninth.id,selected:chosen,draftRoundtrip:true,dirtyCanvas:{navigationRefused:true,mountRetained:true,editRetained:true,composerRetained:true},scoped,scopedSelected:scopedTarget.id,narrow,limits:['Synthetic provider and Chromium; native OS shortcut assignments not exercised.','Workspace-scoped sidebar uses the canonical shell composition action; quiet sidebar has no text-filter control.']},null,2)+'\n');
- console.log('PASS: frozen targets, unchanged desktop/narrow geometry, unsent draft roundtrip, dirty Canvas refusal, workspace-scoped/fewer targets, typing/IME/dialog/tab-key/blur/Escape/collapse guards.');
+ console.log('PASS: Cmd/Ctrl+1..9 frozen targets, trailing slot placement, duplicate numbering, unchanged desktop/narrow geometry, composer switching, unsent draft roundtrip, dirty Canvas refusal, workspace-scoped/fewer targets, modifier/Digit0/IME/dialog/blur/Escape/collapse guards.');
 }catch(error){
  primary=error;
  if(page&&!page.isClosed()){
