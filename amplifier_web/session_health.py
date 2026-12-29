@@ -44,7 +44,7 @@ def generation_failure(event):
         'authentication': ('The selected provider rejected its credentials.', 'Check the selected provider in Settings before continuing.'),
         'rate_limit': ('The selected provider rate limit was reached.', 'Wait for the provider limit to reset before continuing.'),
         'content_filter': ('The provider stopped the request under its content policy.', 'Review the request and the provider guidance. Recovery does not clear a safety stop.'),
-        'invalid_request': ('The provider could not accept the request format.', 'Inspect the selected model, attachments and tool configuration before continuing.'),
+        'invalid_request': ('The provider could not accept the request format.', 'Inspect the selected model, attachments, tool configuration, or saved details before continuing. If this persists in an existing chat, create a recovery copy to continue with readable history without old native tool or image payloads; nothing is replayed.'),
         'provider_timeout': ('The provider request timed out; its outcome may be unknown.', 'Inspect saved results before retrying. An interrupted request may already have had effects.'),
         'provider_unavailable': ('The selected provider is unavailable.', 'Check the connection and service availability before continuing.'),
     }
@@ -202,11 +202,35 @@ def failure_details(error, error_type=None):
         category, summary = 'bundle_configuration', 'The selected bundle could not be prepared.'
         guidance = 'Inspect the saved startup diagnostic and the bundle configuration before retrying. Your history and saved message are kept; this attempt did not send it.'
     elif 'invalidimageerror:' in text or (('base64' in text or 'image_url' in text or 'screenshot' in text) and any(word in text for word in ('invalid', 'expected', 'malformed', 'missing'))):
+        from .invalid_request_diagnostics import classify_invalid_request
+        raw_text = (error.get('msg') or error.get('message') or '') if isinstance(error, dict) else str(error)
+        classified = classify_invalid_request(
+            raw_text if isinstance(raw_text, str) else str(error),
+            status=field('status_code') if field('status_code') is not None else (error.get('httpStatus') if isinstance(error, dict) else None),
+            api_code=field('code'),
+            api_type=field('api_type') or (error.get('error_type') if isinstance(error, dict) else None),
+            param=field('param'),
+            request_id=field('request_id') or (error.get('requestId') if isinstance(error, dict) else None),
+        )
+        if classified and classified['code'] == 'invalid_image' and len(classified) > 1:
+            return _invalid_request_details(classified, error_type=kind)
         category, summary = 'invalid_image', 'The provider rejected an image or computer-tool result in the conversation context.'
         guidance = 'Restarting may leave the same invalid history. Create a recovery copy to continue with readable history and without old tool or image payloads.'
     elif kind.rsplit('.', 1)[-1] == 'ContextLengthError' or any(value in text for value in ('contextlengtherror', 'context_length', 'context window', 'maximum context', 'input allowance before dispatch')):
         category, summary, guidance = 'context_limit', 'The conversation exceeded the model context limit.', 'Choose a model with more context or start a new conversation with a summary.'
     elif 'toolconfigurationerror:' in text or (re.search(r'tools\.\d+', text) and any(value in text for value in ('input tag', 'extra inputs are not permitted', 'input_schema'))):
+        from .invalid_request_diagnostics import classify_invalid_request
+        raw_text = (error.get('msg') or error.get('message') or '') if isinstance(error, dict) else str(error)
+        classified = classify_invalid_request(
+            raw_text if isinstance(raw_text, str) else str(error),
+            status=field('status_code') if field('status_code') is not None else (error.get('httpStatus') if isinstance(error, dict) else None),
+            api_code=field('code'),
+            api_type=field('api_type') or (error.get('error_type') if isinstance(error, dict) else None),
+            param=field('param'),
+            request_id=field('request_id') or (error.get('requestId') if isinstance(error, dict) else None),
+        )
+        if classified and classified['code'] == 'tool_configuration' and len(classified) > 1:
+            return _invalid_request_details(classified, error_type=kind)
         category, summary, guidance = 'tool_configuration', 'The provider rejected a tool definition for the selected model.', 'The provider/tool integration needs correction. Your conversation is saved; changing API keys will not repair a tool-format error.'
     elif 'authentication' in text or 'invalid_api_key' in text or 'unauthorized' in text:
         category, summary, guidance = 'authentication', 'The provider rejected its credentials.', 'Check the selected provider in Settings before continuing.'
@@ -217,6 +241,25 @@ def failure_details(error, error_type=None):
         guidance = 'Your message is saved. You can retry it when the chat is free.'
     elif kind == 'RuntimeStartupError':
         category, summary, guidance = 'worker_startup', 'The conversation worker could not start.', 'Open conversation details for the runtime message and any saved diagnostic location. This attempt did not send your message.'
+    else:
+        from .invalid_request_diagnostics import classify_invalid_request
+        short_kind = kind.rsplit('.', 1)[-1]
+        status = field('status_code')
+        if status is None and isinstance(error, dict):
+            status = error.get('httpStatus')
+        raw_text = (error.get('msg') or error.get('message') or '') if isinstance(error, dict) else str(error)
+        classified = classify_invalid_request(
+            raw_text if isinstance(raw_text, str) else str(error),
+            status=status,
+            api_code=field('code') if short_kind in {'InvalidRequestError', 'BadRequestError'} or isinstance(error, dict) else None,
+            api_type=field('api_type') or (error.get('error_type') if isinstance(error, dict) else None),
+            param=field('param'),
+            request_id=field('request_id') or (error.get('requestId') if isinstance(error, dict) else None),
+        )
+        if classified is None and short_kind in {'InvalidRequestError', 'BadRequestError'}:
+            classified = {'code': 'provider_invalid_request'}
+        if classified is not None:
+            return _invalid_request_details(classified, error_type=kind)
     return {'category': category, 'errorType': kind, 'summary': summary, 'guidance': guidance, 'replayed': False}
 
 
@@ -251,6 +294,76 @@ def _media_binding_failure_details(error_type='InvalidRequestError'):
             'effects': 'not_rolled_back', 'replayed': False, 'retryable': False}
 
 
+def _invalid_request_details(provider_failure, *, error_type='InvalidRequestError'):
+    """Project bounded, content-free provider invalid-request diagnostics."""
+    from .invalid_request_diagnostics import public_provider_metadata
+    code = provider_failure['code']
+    if code == 'computer_result_not_image':
+        result = {
+            'category': 'computer_capture_stop', 'code': 'computer_result_not_image',
+            'errorType': error_type, 'stage': 'provider_request',
+            'summary': 'The computer tool returned an error or safety stop instead of a usable screenshot.',
+            'guidance': 'Inspect the original tool result and resolve any safety stop. An explicit recovery copy preserves readable history without replaying the failed call. Recovery does not clear any tool or provider halt.',
+            'effects': 'not_rolled_back', 'replayed': False, 'retryable': False,
+        }
+        if 'toolCallId' in provider_failure:
+            result['toolCallId'] = provider_failure['toolCallId']
+        if 'resultKind' in provider_failure:
+            result['resultKind'] = provider_failure['resultKind']
+        return result
+
+    metadata = public_provider_metadata(provider_failure)
+    parts = []
+    if metadata:
+        if 'httpStatus' in metadata:
+            parts.append(f"HTTP {metadata['httpStatus']}")
+        if 'apiCode' in metadata:
+            parts.append(f"code {metadata['apiCode']}")
+        if 'param' in metadata:
+            parts.append(f"field '{metadata['param']}'")
+    suffix = f" ({', '.join(parts)})" if parts else ''
+
+    specs = {
+        'invalid_image': (
+            'invalid_image',
+            f'The provider rejected an image or computer-tool result in the conversation context{suffix}.',
+            'Restarting or switching models may leave the same invalid history. Create a recovery copy to continue with readable history and without old tool or image payloads; nothing is replayed.',
+        ),
+        'tool_configuration': (
+            'tool_configuration',
+            f'The provider rejected a tool definition for the selected model{suffix}.',
+            'The provider/tool integration needs correction. Your conversation is saved; changing API keys will not repair a tool-format error.',
+        ),
+        'tool_history_mismatch': (
+            'invalid_request',
+            f'The provider rejected an incomplete or mismatched tool call exchange in the saved conversation history{suffix}.',
+            'Restarting or switching models may keep the same invalid tool history. Create a recovery copy to continue with readable history without old native tool or image payloads; original history is preserved and nothing is replayed.',
+        ),
+        'history_payload_rejected': (
+            'invalid_request',
+            f'The provider rejected a saved conversation history item{suffix}.',
+            'Restarting or switching models may keep the same rejected history payload. Create a recovery copy to continue with readable history without old native tool or image payloads; original history is preserved and nothing is replayed.',
+        ),
+        'unsupported_parameter': (
+            'invalid_request',
+            f'The selected provider or model rejected a request parameter{suffix}.',
+            'Inspect the selected model and reasoning or provider settings before continuing. Your conversation is saved and nothing was replayed.',
+        ),
+        'provider_invalid_request': (
+            'invalid_request',
+            f'The provider could not accept the request format{suffix}.',
+            'Inspect the selected model, attachments, tool configuration, or saved details before continuing. If this persists in an existing chat, create a recovery copy to continue with readable history without old native tool or image payloads; nothing is replayed.',
+        ),
+    }
+    category, summary, guidance = specs.get(code, specs['provider_invalid_request'])
+    return {
+        'category': category, 'code': code, 'errorType': error_type, 'stage': 'provider_request',
+        'summary': summary, 'guidance': guidance,
+        **({'providerFailure': metadata} if metadata else {}),
+        'effects': 'not_rolled_back', 'replayed': False, 'retryable': False,
+    }
+
+
 def _context_recovery_details(code):
     detail = generation_failure({'error_category': 'context_compaction', 'error_code': code})
     category = {'transition_unsupported': 'provider_selection',
@@ -267,7 +380,8 @@ def _context_recovery_details(code):
 
 def exception_details(error):
     from .support_diagnostics import (
-        exception_chain, terminal_function_call_truncation, terminal_media_binding_failure,
+        exception_chain, terminal_function_call_truncation,
+        terminal_invalid_request, terminal_media_binding_failure,
     )
     chain = exception_chain(error)
     # The Worker separately certifies and correlates native manager wrappers.
@@ -282,6 +396,9 @@ def exception_details(error):
         return {**_function_call_truncation_details(), 'exceptionChain': chain}
     if terminal_media_binding_failure(chain):
         return {**_media_binding_failure_details(chain[0]['errorType']), 'exceptionChain': chain}
+    invalid_request = terminal_invalid_request(chain)
+    if invalid_request:
+        return {**_invalid_request_details(invalid_request), 'exceptionChain': chain}
     current, seen = error, set()
     while id(current) not in seen:
         seen.add(id(current))
@@ -299,7 +416,8 @@ def terminal_exception_failure(session, value):
     """Bind the confirmed terminal cause to its generation and inputs."""
     from .support_diagnostics import (
         terminal_compaction_code, terminal_context_recovery, terminal_exception_capture,
-        terminal_function_call_truncation, terminal_media_binding_failure, terminal_request_refusal,
+        terminal_function_call_truncation, terminal_invalid_request,
+        terminal_media_binding_failure, terminal_request_refusal,
     )
     capture = terminal_exception_capture(value)
     existing = session.get('failure')
@@ -359,12 +477,23 @@ def terminal_exception_failure(session, value):
             'errorType': existing['errorType'],
             'nativeFailure': {key: existing[key] for key in
                               ('category', 'errorType', 'stage', 'retryable') if key in existing}}
+    media_binding = terminal_media_binding_failure(capture['exceptionChain'])
     if (existing.get('category') in {'invalid_request', 'unknown'}
             and capture['errorType'] in {'InvalidRequestError', 'ValueError'}
-            and terminal_media_binding_failure(capture['exceptionChain'])):
+            and media_binding):
         detail = {**_media_binding_failure_details(existing['errorType']),
             'nativeFailure': {key: existing[key] for key in
                               ('category', 'errorType', 'stage', 'retryable') if key in existing}}
+    invalid_request = terminal_invalid_request(capture['exceptionChain'])
+    if (not media_binding and invalid_request
+            and existing.get('category') == 'invalid_request'
+            and latest.get('error_category') == 'invalid_request'
+            and existing.get('stage') == 'provider_request'):
+        refined = _invalid_request_details(invalid_request, error_type=existing['errorType'])
+        if refined['category'] != existing['category']:
+            refined['nativeFailure'] = {key: existing[key] for key in
+                                        ('category', 'errorType', 'stage', 'retryable') if key in existing}
+        detail = refined
     if refusal and existing.get('category') == 'unknown':
         causes = {
             'bridge_timeout': 'The host did not answer the Work currentness check before its deadline.',
@@ -607,7 +736,13 @@ def inspect_session(home, session):
     report['runtimeFaults'] = [{**event_detail(row), 'exceptionChain': public_exception_chain(row.get('exceptionChain'))}
         for row in session.get('runtimeEvents', [])[-100:]
         if row.get('type') == 'runtime.error' and row.get('generationId') == latest.get('generation_id')][-5:]
-    if session.get('error') and report['failure']['category'] == 'unknown':
+    unexplained_invalid_request = (
+        report.get('failure', {}).get('category') == 'invalid_request'
+        and not report['failure'].get('code')
+        and not report['failure'].get('providerFailure')
+        and not report['failure'].get('exceptionChain')
+    )
+    if session.get('error') and (report['failure']['category'] == 'unknown' or unexplained_invalid_request):
         # Older versions discarded the cause at the manager boundary. Read a
         # bounded tail of this session's own native event log, only on request.
         directory = SessionStore.for_app(home, session.get('workspace')).directory(identity)
@@ -637,6 +772,8 @@ def inspect_session(home, session):
                         continue
                     error = data.get('error', data.get('message', ''))
                     kind = error.get('type', 'ProviderError') if isinstance(error, dict) else data.get('error_type', 'ProviderError')
+                    if isinstance(error, dict) and 'status_code' not in error and type(data.get('status_code')) is int:
+                        error = {**error, 'status_code': data['status_code']}
                     detail = failure_details(error, kind)
                     evidence = event_detail({**data, **{k: event[k] for k in ('event', 'timestamp', 'ts') if k in event}})
                     evidence['classification'] = detail
@@ -648,9 +785,18 @@ def inspect_session(home, session):
         if candidates:
             candidate = sorted(candidates, key=lambda row: str(row.get('recordedAt') or ''))[-1]
             report['failureEvidence'] = [row['evidence'] for row in candidates]
-            if candidate['detail']['category'] != 'unknown':
+            candidate_detail = candidate['detail']
+            promote = (
+                candidate_detail['category'] != 'unknown'
+                if report['failure']['category'] == 'unknown'
+                else (candidate_detail['category'] in {'invalid_image', 'tool_configuration', 'computer_capture_stop'}
+                      or (candidate_detail['category'] == 'invalid_request'
+                          and (candidate_detail.get('code') not in (None, 'provider_invalid_request')
+                               or bool(candidate_detail.get('providerFailure')))))
+            )
+            if promote:
                 report['reportedFailure'] = report['failure']
-                report['failure'] = {**report['failure'], **candidate['detail'],
+                report['failure'] = {**report['failure'], **candidate_detail,
                     'source': 'saved_provider_event', 'evidenceRecordedAt': candidate['recordedAt']}
                 report['failure'].setdefault('recordedAt', candidate['recordedAt'])
     report['canRecover'] = session.get('status') not in {'starting', 'working', 'running', 'stopping'} and not session.get('configurationBusy') and not any(worker.get('status') in {'queued', 'starting', 'running', 'working', 'stopping'} for worker in session.get('workers', []))

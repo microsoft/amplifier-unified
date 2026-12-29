@@ -6656,8 +6656,15 @@ class AppService:
                     existing = request_call_failure(session, payload.get('input_ids', []),
                                                     payload.get('generation_id'), payload.get('error_type'))
                     safety_categories = {'content_filter', 'computer_capture_stop'}
+                    invalid_request_refinement = (
+                        failure and failure.get('category') == 'invalid_request'
+                        and failure.get('stage') == 'provider_request'
+                        and isinstance(existing, dict)
+                        and existing.get('category') in {'invalid_image', 'tool_configuration'}
+                        and existing.get('stage', 'provider_request') == 'provider_request'
+                    )
                     explicit_change = (failure and failure.get('category') != 'unknown'
-                        and isinstance(existing, dict) and (
+                        and isinstance(existing, dict) and not invalid_request_refinement and (
                             failure['category'] != existing.get('category')
                             or failure.get('stage') != existing.get('stage', 'provider_request')))
                     # A terminal's explicit cause supersedes an earlier transient

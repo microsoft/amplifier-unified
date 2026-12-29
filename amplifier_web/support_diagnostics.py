@@ -107,6 +107,11 @@ def exception_chain(error):
             item['providerFailure'] = {'code': 'function_call_truncated'}
         elif _is_certified_media_binding_error(error):
             item['providerFailure'] = {'code': 'media_binding_changed'}
+        else:
+            from .invalid_request_diagnostics import extract_invalid_request_failure
+            provider_failure = extract_invalid_request_failure(error)
+            if provider_failure:
+                item['providerFailure'] = provider_failure
         if type(error).__name__ == 'ContextRecoveryError':
             from .context_continuity import ContextRecoveryError
             if type(error) is ContextRecoveryError:
@@ -163,6 +168,11 @@ def public_exception_chain(value):
         elif (kind in {'InvalidRequestError', 'MediaBindingInvalidated'}
               and item.get('providerFailure') == {'code': 'media_binding_changed'}):
             row['providerFailure'] = {'code': 'media_binding_changed'}
+        elif kind == 'InvalidRequestError':
+            from .invalid_request_diagnostics import public_provider_failure
+            provider_failure = public_provider_failure(item.get('providerFailure'))
+            if provider_failure and provider_failure['code'] not in {'function_call_truncated', 'media_binding_changed'}:
+                row['providerFailure'] = provider_failure
         if kind == 'ContextRecoveryError':
             row.update(_context_recovery_fields(item.get('contextRecoveryCode'), item.get('contextRecoveryReason')))
         if kind == 'CompactionError':
@@ -271,6 +281,17 @@ def terminal_media_binding_failure(chain):
         and chain[index].get('providerFailure') == {'code': 'media_binding_changed'})
 
 
+def terminal_invalid_request(chain):
+    """Only the certified immediate InvalidRequestError cause, never an earlier error."""
+    index = 1 if chain and chain[0]['errorType'] == 'ManagerTurnError' else 0
+    if len(chain) > index and chain[index]['errorType'] == 'InvalidRequestError':
+        from .invalid_request_diagnostics import public_provider_failure
+        provider_failure = public_provider_failure(chain[index].get('providerFailure'))
+        if provider_failure and provider_failure['code'] not in {'function_call_truncated', 'media_binding_changed'}:
+            return provider_failure
+    return None
+
+
 def callback_rejection_detail(row):
     """Closed callback facts, not proof that earlier work had no effects."""
     callback = row.get('callback_kind')
@@ -338,5 +359,9 @@ def execution_detail(row):
     if isinstance(failure, dict):
         result['failure'] = {key: failure[key] for key in
             ('category', 'errorType', 'stage', 'code', 'retryable') if key in failure}
+        from .invalid_request_diagnostics import public_provider_metadata
+        metadata = public_provider_metadata(failure.get('providerFailure'))
+        if metadata:
+            result['failure']['providerFailure'] = metadata
         result['failure']['exceptionChain'] = public_exception_chain(failure.get('exceptionChain', []))
     return result
