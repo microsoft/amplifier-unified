@@ -2239,6 +2239,12 @@ class Worker:
                         finish(self.controls, {'type': 'generation.detached'})
                     await self.controls.close()
                 if self.session:
+                    if (self.root_generation_outcome in {"error", "interrupted"}
+                            and getattr(getattr(self.session, "status", None), "status", None)
+                            in {None, "completed", "running"}):
+                        self.session.status.status = (
+                            "failed" if self.root_generation_outcome == "error" else "interrupted"
+                        )
                     await self.session.cleanup()
                 if self.shared_handle is not None:
                     try:

@@ -54,8 +54,9 @@ ERROR_TYPES = {'Error', 'RuntimeError', 'RuntimeStartupError', 'ConfiguredModule
     'BadRequestError', 'APIConnectionError', 'APITimeoutError', 'TimeoutError',
     'PermissionError', 'FileNotFoundError', 'ValueError', 'ModuleNotFoundError', 'ImportError',
     'ManagerTurnError', 'RequestFitChanged', 'OSError', 'ConnectionError', 'TypeError',
-    'KeyError', 'AttributeError', 'CompactionError', 'LLMError', 'FunctionCallTruncationError'}
-FAILURE_CODES = {'computer_result_not_image', 'function_call_truncated'}
+    'KeyError', 'AttributeError', 'CompactionError', 'LLMError', 'FunctionCallTruncationError',
+    'MediaRefusal', 'MediaBindingInvalidated'}
+FAILURE_CODES = {'computer_result_not_image', 'function_call_truncated', 'media_binding_changed'}
 FAILURE_STAGES = {'turn_setup', 'context_preparation', 'provider_request', 'manager_turn', 'persistence'}
 ACTIVITY_PHASES = {'idle', 'starting', 'preparing', 'model', 'tools', 'retrying',
     'compacting', 'stopping', 'stopped', 'error', 'completed', 'waiting', 'approval'}
@@ -156,8 +157,10 @@ def failure_report(session):
         return hashlib.sha256(value.encode()).hexdigest()[:16] if isinstance(value, str) and 0 < len(value) <= 200 else None
     # Names from private hooks/files are not shareable even if syntactically valid.
     files = {'runtime.py', 'runtime_worker.py', 'service.py', 'loop.py', 'streaming.py',
-             'provider.py', 'context.py', 'request_refit.py', 'session.py', 'core.py',
-             'execution.py', 'execution_events.py', 'storage.py', 'session_store.py', 'orchestrator.py'}
+             'provider.py', 'context.py', 'request_refit.py', '_request_refit.py', 'session.py',
+             'core.py', 'execution.py', 'execution_events.py', 'storage.py', 'session_store.py',
+             'orchestrator.py', 'media.py', 'media_projection.py', 'surface_delivery.py',
+             'composer_replay.py', '_media_request.py'}
     def chain(value):
         rows = []
         for row in public_exception_chain(value):
@@ -228,7 +231,7 @@ def snapshot(state, device=None, *, now=None):
             'availableWorkspaces': sum(_object(w).get('available') is True for w in _rows(state.get('workspaces'))),
             'scope': 'all' if view.get('navChatScope') == 'all' else 'workspace', 'filterActive': bool(view.get('navFilter')),
             'page': _count(_object(state.get('chatNavigation')).get('index'))},
-        'conversation': {'status': _enum(session.get('status'), {'idle', 'working', 'running', 'starting', 'stopping', 'stopped', 'error', 'ready'}, 'other'),
+        'conversation': {'status': _enum(session.get('status'), {'idle', 'working', 'running', 'starting', 'stopping', 'stopped', 'interrupted', 'error', 'ready'}, 'other'),
             'kind': 'internal' if session.get('sessionKind') == 'internal' else ('worker' if session.get('sessionKind') == 'worker' or session.get('nativeParentId') else 'root'),
             'historyLoaded': _boolean(session.get('historyLoaded')), 'historyLoading': bool(session.get('historyLoading')),
             'historyError': bool(session.get('historyError')), 'runtimeError': bool(session.get('error')),

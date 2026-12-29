@@ -267,8 +267,11 @@ class SurfaceProvider:
         from .host.media import effective_options
         if row[1].options != effective_options(canonical, request_options):
             return False
+        binding = next((entry[3] for entry in self.prepared if entry[0] is canonical), None)
         self._release_media(canonical)
         self.prepared = [entry for entry in self.prepared if entry[0] is not canonical]
+        if binding is not None and hasattr(self.delivery, "discard_work"):
+            self.delivery.discard_work(binding)
         return True
 
     def has_prepared_media_request(self, canonical):
@@ -299,16 +302,29 @@ class SurfaceProvider:
             raise ValueError("Ordinary request belongs to another preparation task")
         media_row = self._media.get(id(request))
         if media_row is not None:
-            from .host.media import effective_options
+            from .host.media import MediaBindingInvalidated, effective_options
             try:
                 if getattr(media_row[1], 'provider', self.original) is not self.original:
                     raise ValueError('Fitted media execution provider changed')
                 if media_row[1].options != effective_options(request, request_options):
                     raise ValueError('Fitted image request options changed; prepare a new request')
                 media_row[1].validate()
-            except BaseException:
+            except BaseException as exc:
                 self._release_media(request)
                 self.prepared = [row for row in self.prepared if row[0] is not request]
+                binding = entry[3] if entry is not None else None
+                if binding is not None and hasattr(self.delivery, "discard_work"):
+                    self.delivery.discard_work(binding)
+                if (commit and candidate is None and entry is not None
+                        and isinstance(exc, MediaBindingInvalidated)):
+                    from .request_refit import RequestFitChanged
+                    refit_error = RequestFitChanged('binding_changed', components=('messages',))
+                    refit_error.local_refusal = True
+                    self.refused.append((request, refit_error, binding, None, None))
+                    if len(self.refused) > 16:
+                        self.refused.pop(0)
+                        self.refusal_overflow = True
+                    raise refit_error from exc
                 raise
         refused = any(row[0] is request for row in self.refused) or (entry is None and self.refusal_overflow)
         if refused and not explicit_budget:

@@ -243,6 +243,14 @@ def _function_call_truncation_details():
             'effects': 'not_rolled_back', 'replayed': False, 'retryable': False}
 
 
+def _media_binding_failure_details(error_type='InvalidRequestError'):
+    return {'category': 'invalid_request', 'code': 'media_binding_changed',
+            'errorType': error_type, 'stage': 'provider_request',
+            'summary': 'A private media request could not be sent because its binding changed between counting and sending.',
+            'guidance': 'No earlier tool effects were replayed. Send a new message to continue in this conversation, or reattach the image if you still need it inspected.',
+            'effects': 'not_rolled_back', 'replayed': False, 'retryable': False}
+
+
 def _context_recovery_details(code):
     detail = generation_failure({'error_category': 'context_compaction', 'error_code': code})
     category = {'transition_unsupported': 'provider_selection',
@@ -258,7 +266,9 @@ def _context_recovery_details(code):
 
 
 def exception_details(error):
-    from .support_diagnostics import exception_chain, terminal_function_call_truncation
+    from .support_diagnostics import (
+        exception_chain, terminal_function_call_truncation, terminal_media_binding_failure,
+    )
     chain = exception_chain(error)
     # The Worker separately certifies and correlates native manager wrappers.
     recovery = chain[0].get('contextRecoveryCode') if chain else None
@@ -270,6 +280,8 @@ def exception_details(error):
             'error_type': 'CompactionError', 'error_code': compaction}), 'exceptionChain': chain}
     if terminal_function_call_truncation(chain):
         return {**_function_call_truncation_details(), 'exceptionChain': chain}
+    if terminal_media_binding_failure(chain):
+        return {**_media_binding_failure_details(chain[0]['errorType']), 'exceptionChain': chain}
     current, seen = error, set()
     while id(current) not in seen:
         seen.add(id(current))
@@ -287,7 +299,7 @@ def terminal_exception_failure(session, value):
     """Bind the confirmed terminal cause to its generation and inputs."""
     from .support_diagnostics import (
         terminal_compaction_code, terminal_context_recovery, terminal_exception_capture,
-        terminal_function_call_truncation, terminal_request_refusal,
+        terminal_function_call_truncation, terminal_media_binding_failure, terminal_request_refusal,
     )
     capture = terminal_exception_capture(value)
     existing = session.get('failure')
@@ -345,6 +357,12 @@ def terminal_exception_failure(session, value):
             # Preserve the native terminal classification separately from the
             # host's certified cause. Do not rewrite the native generation.
             'errorType': existing['errorType'],
+            'nativeFailure': {key: existing[key] for key in
+                              ('category', 'errorType', 'stage', 'retryable') if key in existing}}
+    if (existing.get('category') in {'invalid_request', 'unknown'}
+            and capture['errorType'] in {'InvalidRequestError', 'ValueError'}
+            and terminal_media_binding_failure(capture['exceptionChain'])):
+        detail = {**_media_binding_failure_details(existing['errorType']),
             'nativeFailure': {key: existing[key] for key in
                               ('category', 'errorType', 'stage', 'retryable') if key in existing}}
     if refusal and existing.get('category') == 'unknown':

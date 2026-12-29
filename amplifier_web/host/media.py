@@ -610,6 +610,10 @@ def _effective_model(provider, request, options):
     return options.get("model") or request.model or getattr(actual, "default_model", None)
 
 
+class MediaBindingInvalidated(ValueError):
+    """Pre-transport media capability, receipt, support or asset binding changed."""
+
+
 class HostMediaProjection:
     """One private counted candidate; no hydrated data in canonical messages."""
     def __init__(self, coordinator, provider, source, options, prepared, lifetime, support, model, support_probe):
@@ -646,15 +650,17 @@ class HostMediaProjection:
         if (self.prepared is None or self.source != self.snapshot
                 or self.canonical is not None and self.canonical != self.canonical_snapshot
                 or not same_chain(self.chain, self.provider)
-                or self.coordinator.get_capability(NAMESPACE) is not self.capability
-                or self.capability.enabled is not True or self._binding() != self.binding
+                or self._binding() != self.binding
                 or self.model != _effective_model(self.provider, self.source, self.options)
-                or self.support_owner != self._support_owner()
-                or self.support != self.support_probe(self.provider, self.snapshot, self.model, self.options)
-                or self.lifetime[1]() is not True):
+                or self.support_owner != self._support_owner()):
             raise ValueError("Prepared media source/provider/construction changed")
+        if (self.coordinator.get_capability(NAMESPACE) is not self.capability
+                or self.capability.enabled is not True
+                or self.lifetime[1]() is not True
+                or self.support != self.support_probe(self.provider, self.snapshot, self.model, self.options)):
+            raise MediaBindingInvalidated("Prepared media source/provider/construction changed")
         if self.capability.enabled is not True:
-            raise ValueError("Media admission changed during validation")
+            raise MediaBindingInvalidated("Media admission changed during validation")
         return True
 
     def bind_canonical(self, request):
@@ -662,7 +668,18 @@ class HostMediaProjection:
 
     def validate(self):
         self.validate_binding()
-        self.prepared.validate(request_options=self.options)
+        try:
+            self.prepared.validate(request_options=self.options)
+        except Exception as exc:
+            from amplifier_foundation.session.media import MediaRefusal
+            if (isinstance(exc, MediaRefusal)
+                    and str(exc) not in {
+                        "canonical media request changed",
+                        "private media projection changed",
+                        "media request options changed",
+                    }):
+                raise MediaBindingInvalidated(str(exc)) from exc
+            raise
 
     def release(self):
         if self.prepared is None:
