@@ -160,33 +160,6 @@ class WorkingExecution:
             return None
         return self._complete(detach_current=True, collections=('turns',), borrow_stored=True)
 
-    def _native_activity_v3_has_native_history_nodes(self, *, check_nodes: bool = True):
-        """Check whether any live/stored v3 node has truthy `nativeHistory`, enforcing ReadBudget."""
-        if self.reference.get('executionProjection') != 3:
-            return None
-        from . import execution_store
-        import sqlite3
-
-        if check_nodes and any(row.get('nativeHistory') for row in self.current['nodes']):
-            return True
-        try:
-            overridden = {records.key('nodes', row) for row in self.current['nodes']} if check_nodes else set()
-        except ValueError:
-            return None
-        deleted = self.admitted['nodes'] - overridden if check_nodes else set()
-        try:
-            return execution_store.has_native_history_nodes(
-                self.db,
-                self.reference,
-                owner=self.owner,
-                budget=self._v3_budget(),
-                overridden=overridden,
-                deleted=deleted,
-                check_nodes=check_nodes,
-            )
-        except sqlite3.Error:
-            return None
-
     def admission_check(self, session, call_id, *, need_usage_metrics: bool):
         """Fast SQLite v3 duplicate-ID + in-flight check for capacity.admission().
 
@@ -510,7 +483,6 @@ class WorkingExecution:
                 if not records.is_active(row) and changes['turns'][records.key('turns', row)] is None:
                     preserves_usage = False
             projected_retired = {}
-            dropped_llm = False
             for row in self.current['nodes']:
                 turn = row.get('turnId')
                 if turn and turn not in turns and records.read_record(
@@ -530,8 +502,6 @@ class WorkingExecution:
                         projected_retired[identity] = receipt
                         receipts[(receipt.get('sessionId'), receipt['id'])] = receipt
                 nodes = _stored_nodes([row], turns, receipts)
-                if not nodes and row.get('kind') == 'llm':
-                    dropped_llm = True
                 changes['nodes'][records.key('nodes', row)] = nodes[0] if nodes else None
                 if preserves_usage and not records.is_active(row):
                     try:
@@ -559,17 +529,6 @@ class WorkingExecution:
                         self.db, self.owner, stored_execution(self._stored(detach=False)), _force_v2=True
                     )
                 selected = records.replace_records(self.db, v2_ref, changes, fields=fields, owner=self.owner)
-            if dropped_llm and 'aggregateUsage' in fields:
-                from .execution import rollup
-                stored_nodes = records.read_collection(self.db, selected, 'nodes', owner=self.owner)
-                fields = {**fields, 'aggregateUsage': rollup([r for r in stored_nodes if r.get('kind') == 'llm'])}
-                selected = records.replace_records(
-                    self.db,
-                    selected,
-                    {kind: {} for kind in records.COLLECTIONS},
-                    fields=fields,
-                    owner=self.owner,
-                )
             if used_savepoint:
                 self.db.execute('RELEASE SAVEPOINT v3_stage')
                 used_savepoint = False

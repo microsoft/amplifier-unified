@@ -805,11 +805,11 @@ class ExecutionPreparation:
         retired_live_pairs: set[tuple] | None = None,
     ) -> tuple[
         dict[str, dict | None], dict[str, dict], bool,
-        tuple[tuple[str, ...], ...], tuple[frozenset[tuple], ...], bool, bool,
+        tuple[tuple[str, ...], ...], tuple[frozenset[tuple], ...], bool,
     ] | None:
         """Plan a localized tail 1-4 chunk nodes delta without mutating SQLite."""
         from . import execution_store
-        from .session_projection import _stored_nodes_with_dropped, accounting_projection
+        from .session_projection import _stored_nodes, accounting_projection
 
         cs = prev.chunk_state
         old_n, new_n = cs.node_chunk_digests, parts.node_chunk_digests
@@ -889,7 +889,7 @@ class ExecutionPreparation:
         if old_dirty_live - dirty_live_keys:
             return None
 
-        stored_tail, dropped_llm = _stored_nodes_with_dropped(dirty_raw, cs.turn_ids, receipts_map)
+        stored_tail = _stored_nodes(dirty_raw, cs.turn_ids, receipts_map)
         try:
             new_tail_ids = [execution_store._key('nodes', r) for r in stored_tail]
         except (ValueError, KeyError, TypeError):
@@ -951,7 +951,6 @@ class ExecutionPreparation:
             cs.node_chunk_ids[:first_dirty] + tuple(tail_chunk_ids),
             cs.node_chunk_live_keys[:first_dirty] + tuple(tail_chunk_live_keys),
             lossless_nodes,
-            dropped_llm,
         )
 
     def _try_incremental_sqlite_update(
@@ -968,8 +967,6 @@ class ExecutionPreparation:
             if parts.fields_digest != cs.fields_digest
             else None
         )
-        if not prev.lossless and fields_arg is not None and 'aggregateUsage' in fields_arg:
-            return None
         nodes_changed = parts.node_chunk_digests != cs.node_chunk_digests
         retired_changed = parts.retired_digest != cs.retired_digest
         if not nodes_changed and not retired_changed:
@@ -1009,7 +1006,6 @@ class ExecutionPreparation:
         new_node_chunk_ids = cs.node_chunk_ids
         new_node_chunk_live = cs.node_chunk_live_keys
         lossless_nodes = True
-        dropped_llm = False
         if nodes_changed:
             nodes_plan = self._plan_incremental_nodes_update(
                 db, identity, tree, prev, parts,
@@ -1026,7 +1022,6 @@ class ExecutionPreparation:
                 new_node_chunk_ids,
                 new_node_chunk_live,
                 lossless_nodes,
-                dropped_llm,
             ) = nodes_plan
 
         changes: dict[str, dict] = {}
@@ -1040,22 +1035,6 @@ class ExecutionPreparation:
         ref = execution_store.replace_records(
             db, prev.reference, changes, fields=fields_arg, owner=(identity,)
         )
-        stored_fields_digest = parts.fields_digest
-        if dropped_llm and 'aggregateUsage' in tree:
-            from .execution import rollup
-            stored_nodes = execution_store.read_collection(db, ref, 'nodes', owner=(identity,))
-            recomputed = rollup([r for r in stored_nodes if r.get('kind') == 'llm'])
-            if recomputed != tree['aggregateUsage']:
-                updated_fields = {
-                    **(
-                        fields_arg
-                        if fields_arg is not None
-                        else {k: v for k, v in tree.items() if k not in ('nodes', 'turns', 'retiredUsageNodes', 'plan')}
-                    ),
-                    'aggregateUsage': recomputed,
-                }
-                ref = execution_store.replace_records(db, ref, {}, fields=updated_fields, owner=(identity,))
-                stored_fields_digest = b''
         gen = execution_store.current_generation(db, ref, owner=(identity,))
         canonical_retired = (
             (lossless_retired if retired_changed else cs.canonical_retired)
@@ -1069,7 +1048,7 @@ class ExecutionPreparation:
             retired_digest=parts.retired_digest if retired_changed else cs.retired_digest,
             retired_chunk_digests=parts.retired_chunk_digests if retired_changed else cs.retired_chunk_digests,
             retired_chunk_ids=new_retired_chunk_ids,
-            fields_digest=stored_fields_digest,
+            fields_digest=parts.fields_digest,
             live_node_receipt_keys=(
                 (frozenset().union(*new_node_chunk_live) if new_node_chunk_live else frozenset())
                 if nodes_changed

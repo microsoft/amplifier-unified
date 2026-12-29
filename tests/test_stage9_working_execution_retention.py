@@ -1881,103 +1881,9 @@ async def test_capacity_admission_v3_fast_path_skips_materialize_and_preserves_e
         await app.close()
 
 
-def test_native_activity_v3_short_circuit_skips_rollup_when_aggregate_usage_present(monkeypatch):
-    """v3 native_activity skips read_native_activity_nodes() when aggregateUsage is already present."""
-    from amplifier_web.execution import rollup
-
-    sid = 'sess-na-short'
-    db = sqlite3.connect(':memory:')
-    execution_store.initialize(db)
-    tree = _make_v3_tree(sid, num_nodes=140, num_retired=140)
-    tree['aggregateUsage'] = rollup([r for r in tree['nodes'] if r.get('kind') == 'llm'])
-    ref = execution_store.import_tree(db, (sid,), tree)
-    db.commit()
-
-    session = ColdRecord(
-        {
-            'id': sid,
-            'messages': [{'id': 'web-msg-0', 'nativeIndex': 0, 'role': 'user', 'text': 'hi'}],
-            MARKER: {'execution': copy.deepcopy(ref)},
-        },
-        db=db,
-    )
-    activity = {
-        'nodes': [{'id': 'native-tool', 'kind': 'tool', 'turnId': 'native-turn', 'phase': 'completed'}],
-        'turns': [{
-            'id': 'native-turn', 'nativeHistory': True, 'nativeIndex': 0,
-            'anchorMessageId': 'native-only', 'phase': 'completed',
-        }],
-        'diagnostics': ['shadowed-short'],
-    }
-    expected = {
-        'id': sid,
-        'execution': execution_working_set.snapshot(session),
-        'messages': copy.deepcopy(session['messages']),
-    }
-    native_activity.apply_activity(expected, activity)
-
-    owner = execution_working_set.working(session)
-    with monkeypatch.context() as guard:
-        guard.setattr(
-            execution_store,
-            'materialize',
-            lambda *_a, **_kw: pytest.fail('v3 short-circuit unexpectedly called materialize'),
-        )
-        guard.setattr(
-            execution_store,
-            'read_native_activity_nodes',
-            lambda *_a, **_kw: pytest.fail('v3 short-circuit unexpectedly called read_native_activity_nodes'),
-        )
-        native_activity.apply_activity(session, activity, append=False)
-        assert not dict.__contains__(session, 'execution')
-        assert getattr(session, '_working_execution', None) is owner
-        assert session['historyActivity'] == expected['historyActivity']
-        assert owner.current['aggregateUsage'] == expected['execution']['aggregateUsage']
-
-        # append=True skips even scanning execution_rows for nativeHistory nodes.
-        seen_check_nodes = []
-        orig_has_nh = execution_store.has_native_history_nodes
-
-        def spy_has_nh(*args, **kwargs):
-            seen_check_nodes.append(kwargs.get('check_nodes', True))
-            return orig_has_nh(*args, **kwargs)
-
-        guard.setattr(execution_store, 'has_native_history_nodes', spy_has_nh)
-        native_activity.apply_activity(session, activity, append=True)
-        assert seen_check_nodes == [False]
-
-    # Stored truthy non-boolean nativeHistory node ([1]) still forces full fallback on append=False.
-    tree_nh = _make_v3_tree('sess-na-short-nh', num_nodes=20, num_retired=10)
-    tree_nh['nodes'].append({'id': 'nh-list', 'kind': 'tool', 'turnId': 'turn-0', 'phase': 'completed', 'nativeHistory': [1]})
-    tree_nh['aggregateUsage'] = rollup([r for r in tree_nh['nodes'] if r.get('kind') == 'llm'])
-    ref_nh = execution_store.import_tree(db, ('sess-na-short-nh',), tree_nh)
-    db.commit()
-    sess_nh = ColdRecord({'id': 'sess-na-short-nh', 'messages': [], MARKER: {'execution': copy.deepcopy(ref_nh)}}, db=db)
-    exp_nh = {'id': 'sess-na-short-nh', 'execution': execution_working_set.snapshot(sess_nh), 'messages': []}
-    native_activity.apply_activity(exp_nh, {'nodes': [], 'turns': []}, append=False)
-    native_activity.apply_activity(sess_nh, {'nodes': [], 'turns': []}, append=False)
-    assert execution_working_set.snapshot(sess_nh) == exp_nh['execution']
-    assert not any(r.get('id') == 'nh-list' for r in execution_working_set.snapshot(sess_nh)['nodes'])
-
-    # Oversized execution_meta.fields still enforces ReadBudget on both append=False and append=True.
-    big_tree = {**tree, 'oversizedField': 'x' * (4 * 1024 * 1024)}
-    big_ref = execution_store.import_tree(db, ('sess-na-short-big',), big_tree)
-    big_gen = execution_store.current_generation(db, big_ref, owner=('sess-na-short-big',))
-    db.commit()
-    for append_flag in (False, True):
-        big_sess = ColdRecord(
-            {'id': 'sess-na-short-big', 'messages': [], MARKER: {'execution': copy.deepcopy(big_ref)}},
-            db=db,
-        )
-        big_sess._sqlite_generation = big_gen
-        with pytest.raises(ValueError, match='byte budget'):
-            native_activity.apply_activity(big_sess, {'nodes': [], 'turns': []}, append=append_flag)
-    db.close()
-
-
-def test_stage11_review_edge_cases_projected_aggregate_oversized_counterpart_and_falsy_sid():
-    """Verify B1 (dropped-llm aggregate recompute), B2 (oversized counterpart), B3 (falsy sid), and LIVE subset."""
-    from amplifier_web import capacity, execution, session_projection
+def test_capacity_admission_v3_edge_cases_oversized_counterpart_falsy_sid_and_live_subset():
+    """Verify oversized retired counterpart under generation fence, falsy sessionId fallback, and LIVE subset."""
+    from amplifier_web import capacity, execution
 
     # Invariant: capacity.LIVE must remain a subset of execution.LIVE_PHASES for active=1 partial index soundness.
     assert capacity.LIVE <= execution.LIVE_PHASES
@@ -1985,56 +1891,7 @@ def test_stage11_review_edge_cases_projected_aggregate_oversized_counterpart_and
     db = sqlite3.connect(':memory:')
     execution_store.initialize(db)
 
-    # B1a: stored_execution() dropping a nativeHistory LLM node recomputes aggregateUsage cleanly.
-    sid_b1a = 'sess-b1-nh'
-    nh_node = {
-        'id': 'nh-llm-1', 'kind': 'llm', 'turnId': 'turn-0', 'sessionId': sid_b1a, 'rootSessionId': sid_b1a,
-        'phase': 'completed', 'nativeHistory': True, 'endedAt': 10.0,
-        'usage': {'inputTokens': 123, 'outputTokens': 0, 'totalTokens': 123},
-    }
-    raw_tree = {
-        'nodes': [nh_node],
-        'turns': [{'id': 'turn-0', 'phase': 'completed', 'anchorMessageId': None}],
-        'retiredUsageNodes': [],
-        'aggregateUsage': execution.rollup([nh_node]),
-    }
-    assert raw_tree['aggregateUsage']['inputTokens'] == 123
-    projected = session_projection.stored_execution(raw_tree)
-    assert projected['nodes'] == []
-    assert projected['aggregateUsage']['inputTokens'] == 0
-    ref_b1a = execution_store.import_tree(db, (sid_b1a,), projected)
-    db.commit()
-    for append_flag in (False, True):
-        sess = ColdRecord({'id': sid_b1a, 'messages': [], MARKER: {'execution': copy.deepcopy(ref_b1a)}}, db=db)
-        native_activity.apply_activity(sess, {'nodes': [], 'turns': []}, append=append_flag)
-        assert execution_working_set.snapshot(sess)['aggregateUsage']['inputTokens'] == 0
-
-    # B1b: WorkingExecution.stage() dropping a liveObservation LLM node without producerId also updates stored aggregateUsage.
-    sid_b1b = 'sess-b1-obs'
-    base_tree = _make_v3_tree(sid_b1b, num_nodes=5, num_retired=5)
-    base_tree['aggregateUsage'] = execution.rollup([r for r in base_tree['nodes'] if r.get('kind') == 'llm'])
-    base_tokens = base_tree['aggregateUsage']['inputTokens']
-    ref_b1b = execution_store.import_tree(db, (sid_b1b,), base_tree)
-    db.commit()
-    sess_obs = ColdRecord({'id': sid_b1b, 'messages': [], MARKER: {'execution': copy.deepcopy(ref_b1b)}}, db=db)
-    owner_obs = execution_working_set.working(sess_obs)
-    unqualified_llm = {
-        'id': 'obs-llm-noproducer', 'kind': 'llm', 'turnId': 'turn-0', 'sessionId': sid_b1b, 'rootSessionId': sid_b1b,
-        'phase': 'running', 'liveObservation': True,
-        'usage': {'inputTokens': 500, 'outputTokens': 0, 'totalTokens': 500},
-    }
-    owner_obs.current['nodes'].append(unqualified_llm)
-    owner_obs.current['aggregateUsage'] = execution.rollup(
-        [r for r in base_tree['nodes'] if r.get('kind') == 'llm'] + [unqualified_llm]
-    )
-    assert owner_obs.current['aggregateUsage']['inputTokens'] == base_tokens + 500
-    staged_ref = owner_obs.stage()
-    db.commit()
-    reloaded = ColdRecord({'id': sid_b1b, 'messages': [], MARKER: {'execution': copy.deepcopy(staged_ref)}}, db=db)
-    native_activity.apply_activity(reloaded, {'nodes': [], 'turns': []}, append=False)
-    assert execution_working_set.snapshot(reloaded)['aggregateUsage']['inputTokens'] == base_tokens
-
-    # B2: Oversized (4.2 MB) inactive higher-revision retired counterpart must not raise byte-budget error under _expected_generation.
+    # Oversized (4.2 MB) inactive higher-revision retired counterpart must not raise byte-budget error under _expected_generation.
     sid_b2 = 'sess-b2-big'
     tree_b2 = {
         'nodes': [{
@@ -2056,7 +1913,7 @@ def test_stage11_review_edge_cases_projected_aggregate_oversized_counterpart_and
     dup_b2, inf_b2 = owner_b2.admission_check(sess_b2, 'new-call', need_usage_metrics=False)
     assert dup_b2 is False and inf_b2 == []
 
-    # B3: Falsy sessionId ('' or None) on a live admitted llm node falls back (returns None) so usage_snapshot() counts it.
+    # Falsy sessionId ('' or None) on a live admitted llm node falls back (returns None) so usage_snapshot() counts it.
     for idx, bad_sid in enumerate(('', None)):
         sid_b3 = f'sess-b3-{idx}'
         tree_b3 = {

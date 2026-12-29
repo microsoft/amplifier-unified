@@ -993,34 +993,6 @@ def read_active_admission_rows(
     return out
 
 
-def has_native_history_nodes(
-    db,
-    reference,
-    *,
-    owner=None,
-    budget: ReadBudget | None = None,
-    overridden=(),
-    deleted=(),
-    check_nodes: bool = True,
-) -> bool:
-    """Return True if any non-overridden, non-deleted stored node has truthy `nativeHistory`."""
-    sid, meta = _verify_header(db, reference, owner=owner, budget=budget)
-    if budget is not None:
-        _read_fields_checked(db, sid, meta[12], budget=budget)
-    if not check_nodes:
-        return False
-    for ident, text in db.execute(
-        "SELECT identity, value FROM execution_rows "
-        "WHERE session_id=? AND kind='nodes' AND instr(value, 'nativeHistory') > 0",
-        (sid,),
-    ):
-        if ident in overridden or ident in deleted:
-            continue
-        if json.loads(text).get('nativeHistory'):
-            return True
-    return False
-
-
 def read_active(db, reference, *, owner=None, budget: ReadBudget | None = None) -> dict:
     sid, meta = _verify_header(db, reference, owner=owner, budget=budget)
     result = _read_fields_checked(db, sid, meta[12], budget=budget)

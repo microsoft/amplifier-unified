@@ -102,30 +102,20 @@ def apply_activity(session, activity, *, append=False):
         turns_only = owner._native_activity_v3_turns()
         if turns_only is not None:
             selected, allowed = _selection(session, turns_only, activity)
-            if not allowed and (append or not any(row.get('nativeHistory') for row in turns_only['turns'])):
-                if 'aggregateUsage' in owner.current:
-                    has_nh = owner._native_activity_v3_has_native_history_nodes(check_nodes=not append)
-                    if has_nh is False:
-                        session['historyActivity'] = {
-                            key: value for key, value in selected.items() if key not in {'nodes', 'turns'}
-                        }
-                        return
-                else:
-                    aggregate = owner._native_activity_v3_rollup()
-                    if aggregate is not None:
-                        owner.current['aggregateUsage'] = aggregate
-                        session['historyActivity'] = {
-                            key: value for key, value in selected.items() if key not in {'nodes', 'turns'}
-                        }
-                        return
+            if not allowed and not any(row.get('nativeHistory') for row in turns_only['turns']):
+                aggregate = owner._native_activity_v3_rollup()
+                if aggregate is not None:
+                    owner.current['aggregateUsage'] = aggregate
+                    session['historyActivity'] = {
+                        key: value for key, value in selected.items() if key not in {'nodes', 'turns'}
+                    }
+                    return
         else:
             original = owner._native_activity_input()
             selected, allowed = _selection(session, original, activity)
-            if not allowed and (append or not any(row.get('nativeHistory') for kind in ('nodes', 'turns') for row in original[kind])):
-                recompute = 'aggregateUsage' not in original
-                _finish_activity(session, original, selected, recompute_usage=recompute)
-                if recompute:
-                    owner.current['aggregateUsage'] = original['aggregateUsage']
+            if not allowed and not any(row.get('nativeHistory') for kind in ('nodes', 'turns') for row in original[kind]):
+                _finish_activity(session, original, selected)
+                owner.current['aggregateUsage'] = original['aggregateUsage']
                 return
         # Real native display additions or topology repairs retain the existing
         # complete mutable contract, including current borrowed aliases/order.
@@ -135,23 +125,18 @@ def apply_activity(session, activity, *, append=False):
 def _apply_activity(session, activity, *, append=False):
     from .execution import ingest, rollup
     tree = session.setdefault('execution', {'nodes': [], 'turns': [], 'currentTurnId': None})
-    changed = False
     if not append:
         for key in ('nodes', 'turns'):
-            before = len(tree[key])
             tree[key] = [row for row in tree[key] if not row.get('nativeHistory')]
-            changed |= len(tree[key]) != before
     activity, allowed = _selection(session, tree, activity)
     for turn in activity['turns']:
         if turn['id'] in allowed and not any(row['id'] == turn['id'] for row in tree['turns']):
             tree['turns'].append({**turn, 'aggregateUsage': rollup([])})
-            changed = True
     for node in activity['nodes']:
         if node['turnId'] in allowed:
             ingest(session, node)
             next(row for row in tree['nodes'] if row['id'] == node['id'])['nativeHistory'] = True
-            changed = True
-    _finish_activity(session, tree, activity, recompute_usage=changed or 'aggregateUsage' not in tree)
+    _finish_activity(session, tree, activity)
 
 
 def _selection(session, tree, activity):
@@ -163,8 +148,7 @@ def _selection(session, tree, activity):
     return activity, allowed
 
 
-def _finish_activity(session, tree, activity, *, recompute_usage=True):
-    if recompute_usage:
-        from .execution import rollup
-        tree['aggregateUsage'] = rollup([row for row in tree['nodes'] if row.get('kind') == 'llm'])
+def _finish_activity(session, tree, activity):
+    from .execution import rollup
+    tree['aggregateUsage'] = rollup([row for row in tree['nodes'] if row.get('kind') == 'llm'])
     session['historyActivity'] = {key: value for key, value in activity.items() if key not in {'nodes', 'turns'}}
