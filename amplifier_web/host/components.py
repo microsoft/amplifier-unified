@@ -208,25 +208,34 @@ def _normalized_local_path(source, *, reject_traversal=False):
     return Path(os.path.normpath(path))
 
 
+def _packaged_source_root_rel(parts):
+    if (len(parts) >= 3 and parts[0] == 'runtime' and parts[1] == 'sources'
+            and re.fullmatch(r'[a-f0-9]{24}', parts[2])):
+        return f'runtime/sources/{parts[2]}'
+    if len(parts) >= 2 and parts[0] == 'runtime' and re.fullmatch(r'[a-f0-9]{8}', parts[1]):
+        return f'runtime/{parts[1]}'
+    return None
+
+
 def _packaged_source_descriptor(path, home, consumer_payload, consumer_sha):
-    if consumer_payload is not None:
-        consumer_sources = consumer_payload / 'runtime' / 'sources'
-        if path.is_relative_to(consumer_sources):
-            rel = path.relative_to(consumer_sources).parts
-            if rel and re.fullmatch(r'[a-f0-9]{24}', rel[0]):
-                return consumer_payload, consumer_payload, rel[0], consumer_sha, None
+    if consumer_payload is not None and path.is_relative_to(consumer_payload):
+        root_rel = _packaged_source_root_rel(path.relative_to(consumer_payload).parts)
+        if root_rel is not None:
+            return consumer_payload, consumer_payload, root_rel, consumer_sha, None
     parts = path.relative_to(home).parts if path.is_relative_to(home) else ()
-    if (len(parts) >= 8 and parts[:2] == ('updates', 'applications')
+    if (len(parts) >= 7 and parts[:2] == ('updates', 'applications')
             and re.fullmatch(r'[a-f0-9]{40}', parts[2])
             and re.fullmatch(r'[a-f0-9]{32}', parts[3])
-            and parts[4:7] == ('payload', 'runtime', 'sources')
-            and re.fullmatch(r'[a-f0-9]{24}', parts[7])):
-        return home.joinpath(*parts[:5]), home, parts[7], None, (parts[2], parts[3])
-    if (len(parts) >= 7 and parts[:2] == ('updates', 'a')
+            and parts[4] == 'payload'):
+        root_rel = _packaged_source_root_rel(parts[5:])
+        if root_rel is not None:
+            return home.joinpath(*parts[:5]), home, root_rel, None, (parts[2], parts[3])
+    if (len(parts) >= 6 and parts[:2] == ('updates', 'a')
             and re.fullmatch(r'[a-f0-9]{32}', parts[2])
-            and parts[3:6] == ('payload', 'runtime', 'sources')
-            and re.fullmatch(r'[a-f0-9]{24}', parts[6])):
-        return home.joinpath(*parts[:4]), home, parts[6], None, (None, parts[2])
+            and parts[3] == 'payload'):
+        root_rel = _packaged_source_root_rel(parts[4:])
+        if root_rel is not None:
+            return home.joinpath(*parts[:4]), home, root_rel, None, (None, parts[2])
     return None
 
 
@@ -276,7 +285,7 @@ def _packaged_portable_source(path, descriptor, payloads, verified_paths, home):
     if path in verified_paths:
         return verified_paths[path]
     verified_paths[path] = None
-    payload, owner, source_id, expected_sha, generation_identity = descriptor
+    payload, owner, root_rel, expected_sha, generation_identity = descriptor
     if payload not in payloads:
         payloads[payload] = None
         payloads[payload] = _load_packaged_payload(payload, owner, expected_sha, generation_identity, home)
@@ -292,7 +301,6 @@ def _packaged_portable_source(path, descriptor, payloads, verified_paths, home):
         raise ValueError('A staged source uses a directory junction.')
     if not io_path.exists():
         return None
-    root_rel = f'runtime/sources/{source_id}'
     uri = roots_by_rel.get(root_rel)
     if uri is None:
         return None

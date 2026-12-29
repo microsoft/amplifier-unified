@@ -2098,3 +2098,113 @@ def test_windows_long_paths_off_packaged_module_import_and_core_validation(tmp_p
 
     asyncio.run(exercise_case("c38", require_init_over_limit=False))
     asyncio.run(exercise_case("c59", require_init_over_limit=True))
+
+
+@pytest.mark.parametrize("root_rel", [
+    "runtime/sources/" + "b" * 24,  # legacy v0.145.x 24-hex layout
+    "runtime/" + "a1b2c3d4",        # compact 8-hex Windows-budgeted layout
+])
+def test_consumer_runtime_accepts_both_legacy_24_hex_and_compact_8_hex_roots(tmp_path, root_rel):
+    """Both legacy runtime/sources/<24> and compact runtime/<8> roots load and admit cleanly."""
+    from amplifier_web.consumer_runtime import _load_runtime_for_worker
+
+    payload, uri = bundle(tmp_path)
+    sources = json.loads((payload / "runtime/sources.json").read_text())
+    old_root = payload / sources["sources"][0]["root"]
+    new_root = payload / root_rel
+    if new_root != old_root:
+        new_root.parent.mkdir(parents=True, exist_ok=True)
+        old_root.rename(new_root)
+        sources["sources"][0]["root"] = root_rel
+        (payload / "runtime/sources.json").write_text(json.dumps(sources))
+        reseal(payload)
+
+    digest = manifest_digest(payload)
+    for loader in (load_runtime, _load_runtime_for_worker):
+        runtime = loader(payload, expected_sha256=digest)
+        admitted = runtime.admit(uri, base_path=tmp_path, purpose="package")
+        assert admitted.active_path == new_root
+        assert admitted.source_root == new_root
+
+
+@pytest.mark.parametrize("bad_root", [
+    "runtime/sources/" + "b" * 12,
+    "runtime/sources/" + "b" * 23,
+    "runtime/sources/" + "B" * 24,
+    "runtime/" + "a" * 7,
+    "runtime/" + "a" * 9,
+    "runtime/" + "A" * 8,
+    "runtime/sandbox",
+    "runtime/sources/../" + "a" * 8,
+    "other/" + "a" * 8,
+])
+def test_consumer_runtime_rejects_invalid_or_traversal_source_roots(tmp_path, bad_root):
+    payload, _uri = bundle(tmp_path)
+    sources = json.loads((payload / "runtime/sources.json").read_text())
+    sources["sources"][0]["root"] = bad_root
+    (payload / "runtime/sources.json").write_text(json.dumps(sources))
+    reseal(payload)
+
+    with pytest.raises(ValueError, match="Invalid|Duplicate or invalid"):
+        load_runtime(payload, expected_sha256=manifest_digest(payload))
+
+
+@pytest.mark.parametrize("layout", ["env", "applications", "compact"])
+def test_portable_module_sources_supports_compact_8_hex_runtime_root(tmp_path, monkeypatch, layout):
+    """Portable source conversion and GC detection support compact runtime/<8 hex> roots."""
+    import shutil
+    from amplifier_web.host.components import _is_garbage_collected_packaged_source, portable_module_sources
+
+    home = tmp_path / "app home"
+    home.mkdir()
+    rev, gen = "a" * 40, "1" * 32
+    if layout == "env":
+        payload_dir = tmp_path / "standalone payload"
+    elif layout == "applications":
+        payload_dir = home / "updates/applications" / rev / gen / "payload"
+    else:
+        payload_dir = home / "updates/a" / gen / "payload"
+
+    payload, root, mod_dir, host_pkg, sha, uri = _packaged_sub_module_payload(
+        payload_dir, revision=rev, source_id="b" * 24
+    )
+    # Relocate source from legacy runtime/sources/<24> to compact runtime/<8>.
+    compact_root = payload / "runtime/a1b2c3d4"
+    root.rename(compact_root)
+    mod_dir = compact_root / "modules/tool-demo"
+    sources = json.loads((payload / "runtime/sources.json").read_text())
+    sources["sources"][0]["root"] = "runtime/a1b2c3d4"
+    (payload / "runtime/sources.json").write_text(json.dumps(sources))
+    reseal(payload)
+    sha = manifest_digest(payload)
+
+    if layout == "env":
+        monkeypatch.setenv("AMPLIFIER_CONSUMER_BUNDLE", str(payload))
+        monkeypatch.setenv("AMPLIFIER_CONSUMER_BUNDLE_SHA256", sha)
+    else:
+        monkeypatch.delenv("AMPLIFIER_CONSUMER_BUNDLE", raising=False)
+        monkeypatch.delenv("AMPLIFIER_CONSUMER_BUNDLE_SHA256", raising=False)
+        _write_validated(payload.parent, revision=rev, generation=gen, manifest_sha=sha)
+
+    plan = {
+        "tools": [
+            {"module": "tool-demo", "source": str(mod_dir)},
+            {"module": "tool-root", "source": str(compact_root)},
+            {"module": "tool-host", "source": str(host_pkg)},
+        ],
+    }
+    converted = portable_module_sources(plan, home)
+    assert converted["tools"][0]["source"] == uri + "#subdirectory=modules/tool-demo"
+    assert converted["tools"][1]["source"] == uri
+    assert converted["tools"][2]["source"] == str(host_pkg)
+
+    # Reject non-hex sibling under runtime/ (e.g., runtime/sandbox).
+    sandbox_mod = payload / "runtime/sandbox/bin"
+    sandbox_mod.mkdir(parents=True)
+    sandbox_plan = {"tools": [{"module": "sandbox-bin", "source": str(sandbox_mod)}]}
+    assert portable_module_sources(sandbox_plan, home) == sandbox_plan
+
+    if layout != "env":
+        assert not _is_garbage_collected_packaged_source(mod_dir, home)
+        shutil.rmtree(payload)
+        assert _is_garbage_collected_packaged_source(mod_dir, home)
