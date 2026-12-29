@@ -606,8 +606,9 @@ def extract_recent_conversation(messages, max_exchanges=8, max_chars=48_000):
 
 
 _BIDI_UNSAFE = frozenset(
-    '\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u2028\u2029'
+    '\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u2028\u2029'
 )
+_ALLOWED_FORMAT_CHARS = frozenset('\u200c\u200d')
 
 
 def build_suggestion_prompt(excerpt, *, declined=None):
@@ -656,12 +657,12 @@ def parse_suggestion_response(text, *, multiline=False):
     if fenced:
         raw = fenced.group(1).strip()
     try:
-        value = json.loads(raw)
+        value = json.loads(raw, strict=False)
     except json.JSONDecodeError:
         start, end = raw.find('{'), raw.rfind('}')
         if start == -1 or end <= start:
             raise ValueError('Malformed suggestion response') from None
-        value = json.loads(raw[start:end + 1])
+        value = json.loads(raw[start:end + 1], strict=False)
     if not isinstance(value, dict) or 'suggestion' not in value:
         raise ValueError('Malformed suggestion response')
     suggestion = value['suggestion']
@@ -673,7 +674,11 @@ def parse_suggestion_response(text, *, multiline=False):
         normalized = suggestion.replace('\r\n', '\n').replace('\r', '\n')
         cleaned = ''.join(
             c for c in normalized
-            if c not in _BIDI_UNSAFE and (c in '\n\t' or unicodedata.category(c) not in {'Cc', 'Cs'})
+            if c not in _BIDI_UNSAFE and (
+                c in '\n\t'
+                or c in _ALLOWED_FORMAT_CHARS
+                or unicodedata.category(c) not in {'Cc', 'Cf', 'Cs'}
+            )
         ).strip()
     else:
         cleaned = ' '.join(

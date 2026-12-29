@@ -530,10 +530,23 @@ def test_chat_helpers_handles_single_arg_provider_rows_and_acl_errors(tmp_path, 
 def test_parse_suggestion_response_multiline_preserves_markdown_and_emoji_zwj_while_stripping_unsafe():
     from amplifier_web.chat_helpers import build_draft_assist_prompt, build_suggestion_prompt
 
-    raw = json.dumps({'suggestion': 'Line 1\r\n\r\n- Bullet 👨‍👩‍👧‍👦\n\tindented\x00\u202eoverride\u2066iso\u200elrm'})
+    # Strips C0/C1 controls, U+061C (ALM), zero-width/format chars (U+200B, U+2060, U+FEFF, U+00AD),
+    # bidi overrides/isolates, and Unicode tag characters (U+E0001-U+E007F), while keeping \n, \t,
+    # ZWNJ/ZWJ emoji sequences, and variation selectors (U+FE0F).
+    hidden_tags = '\U000e0001\U000e0041\U000e007f'
+    raw = json.dumps({
+        'suggestion': (
+            'Line 1\r\n\r\n- Bullet 👨‍👩‍👧‍👦 ✨\ufe0f\n\tindented'
+            '\x00\u061c\u200b\u2060\ufeff\u00ad\u202eoverride\u2066iso\u200elrm' + hidden_tags
+        ),
+    })
     parsed = parse_suggestion_response(raw, multiline=True)
-    assert parsed == 'Line 1\n\n- Bullet 👨‍👩‍👧‍👦\n\tindentedoverrideisolrm'
+    assert parsed == 'Line 1\n\n- Bullet 👨‍👩‍👧‍👦 ✨\ufe0f\n\tindentedoverrideisolrm'
     assert parse_suggestion_response(json.dumps({'suggestion': '   \n\t  '}), multiline=True) is None
+
+    # Literal unescaped newlines inside JSON strings (common from fast models in multiline mode) parse cleanly.
+    literal_nl_json = '{"suggestion": "Paragraph 1\n\n- Item A\n- Item B"}'
+    assert parse_suggestion_response(literal_nl_json, multiline=True) == 'Paragraph 1\n\n- Item A\n- Item B'
 
     # JSON framing safely escapes closing tags and quotes inside pasted drafts/context.
     framed = build_draft_assist_prompt(
@@ -628,6 +641,7 @@ async def test_ghost_declined_retry_preserves_cache_on_empty_and_guards_pending_
         outcomes = [
             {'text': json.dumps({'suggestion': 'Deploy now'})},
             {'text': json.dumps({'suggestion': 'Add regression tests first'})},
+            {'text': json.dumps({'suggestion': 'Deploy now'})},
             {'text': json.dumps({'suggestion': None})},
         ]
         gate = asyncio.Event()
@@ -682,6 +696,19 @@ async def test_ghost_declined_retry_preserves_cache_on_empty_and_guards_pending_
         assert s2['status'] == 'ready'
         assert s2['suggestion'] == 'Add regression tests first'
         assert 'Deploy now' in prompts_seen[1]
+
+        # Declined retry repeating an already-declined suggestion must NOT overwrite cached "Add regression tests first".
+        r_repeat = (await service.dispatch('session.suggestion.request', {
+            'sessionId': sid,
+            'requestId': 'retry-repeat',
+            'expectedLastMessageId': last_msg['id'],
+            'manual': True,
+            'declined': ['Deploy now', 'Add regression tests first'],
+        }))['result']
+        assert r_repeat['status'] == 'pending'
+        await asyncio.gather(*tuple(service.prompt_suggestions.jobs))
+        row_after_repeat = service.db.execute('SELECT suggestion FROM suggestion_cache WHERE session_id=?', (sid,)).fetchone()
+        assert row_after_repeat is not None and row_after_repeat[0] == 'Add regression tests first'
 
         # Declined retry returning null (empty) must NOT clobber the cached ready suggestion.
         r3 = (await service.dispatch('session.suggestion.request', {
@@ -755,14 +782,24 @@ async def test_state3_draft_assist_turn0_busy_survival_client_isolation_and_limi
             assert foreign_status['status'] == 'disabled'
             foreign_cancel = (await service.dispatch('session.suggestion.cancel', {'requestId': 'turn0-a'}))['result']
             assert foreign_cancel['status'] == 'idle'
-            assert service.prompt_suggestions.draft_records['turn0-a']['status'] == 'pending'
+            assert service.prompt_suggestions.draft_records[(('user-a', None), 'turn0-a')]['status'] == 'pending'
 
-            # Busy session draft request succeeds and survives observe_message() when turn finishes!
+            # Even reusing the same requestId under a different owner stays isolated and never clobbers user-a.
+            r_same_id = (await service.dispatch('session.suggestion.request', {
+                'requestId': 'turn0-a',
+                'manual': True,
+                'draft': 'user b own turn 0 draft',
+            }))['result']
+            assert r_same_id['status'] == 'pending'
+            assert service.prompt_suggestions.draft_records[(('user-a', None), 'turn0-a')]['status'] == 'pending'
+
+            # Busy session draft request succeeds (stripping any lone surrogates) and survives observe_message().
             r_busy = (await service.dispatch('session.suggestion.request', {
                 'sessionId': sid,
                 'requestId': 'busy-b',
                 'manual': True,
-                'draft': 'also add unit tests',
+                'draft': 'also add unit tests \ud83d',
+                'declined': ['old alt \ud83d'],
             }))['result']
             assert r_busy['status'] == 'pending'
         finally:
@@ -770,7 +807,7 @@ async def test_state3_draft_assist_turn0_busy_survival_client_isolation_and_limi
 
         # Simulate assistant reply landing while busy-b draft assist is still running.
         service.prompt_suggestions.observe_message(service._session(), {'role': 'assistant', 'text': 'Done!'})
-        assert service.prompt_suggestions.draft_records['busy-b']['status'] == 'pending'
+        assert service.prompt_suggestions.draft_records[(('user-b', None), 'busy-b')]['status'] == 'pending'
 
         gate.set()
         await asyncio.gather(*tuple(service.prompt_suggestions.jobs))
@@ -798,7 +835,12 @@ async def test_state3_draft_assist_turn0_busy_survival_client_isolation_and_limi
         rows = service.db.execute('SELECT * FROM suggestion_cache').fetchall()
         assert rows == []
 
-        # Global invalidate() clears all draft records.
+        # Session-scoped invalidate clears only that session's draft record, preserving Turn 0 records.
+        service.prompt_suggestions.invalidate(session_id=sid)
+        assert (('user-b', None), 'busy-b') not in service.prompt_suggestions.draft_records
+        assert (('user-a', None), 'turn0-a') in service.prompt_suggestions.draft_records
+
+        # Global invalidate() clears all remaining draft records.
         service.prompt_suggestions.invalidate()
         assert service.prompt_suggestions.draft_records == {}
     finally:

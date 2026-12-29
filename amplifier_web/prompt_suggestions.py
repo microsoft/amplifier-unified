@@ -93,6 +93,14 @@ def _wire(record):
     }
 
 
+def _strip_surrogates(text):
+    return ''.join(c for c in text if not (0xD800 <= ord(c) <= 0xDFFF))
+
+
+def _norm_suggestion(text):
+    return ' '.join(text.split()).lower()
+
+
 def _clean_declined(raw):
     if not isinstance(raw, list):
         return []
@@ -101,10 +109,10 @@ def _clean_declined(raw):
     for item in raw:
         if not isinstance(item, str):
             continue
-        text = item.strip()[:MAX_DECLINED_ITEM_CHARS]
+        text = _strip_surrogates(item).strip()[:MAX_DECLINED_ITEM_CHARS]
         if not text:
             continue
-        norm = ' '.join(text.split()).lower()
+        norm = _norm_suggestion(text)
         if norm in seen:
             continue
         seen.add(norm)
@@ -177,11 +185,11 @@ class PromptSuggestions:
     def _lookup_draft_record(self, request_id, sid, owner):
         if not request_id:
             return None
-        record = self.draft_records.get(request_id)
-        if record is None:
+        key = (owner, request_id)
+        record = self.draft_records.get(key)
+        if record is None or record.get('sessionId') != sid:
             return None
-        if record.get('owner') != owner or record.get('sessionId') != sid:
-            return None
+        self.draft_records.move_to_end(key)
         return record
 
     def _default_workspace(self):
@@ -332,7 +340,7 @@ class PromptSuggestions:
 
             manual = bool(args.get('manual', False))
             raw_draft = args.get('draft') if manual else None
-            draft = raw_draft.strip() if isinstance(raw_draft, str) else ''
+            draft = _strip_surrogates(raw_draft).strip() if isinstance(raw_draft, str) else ''
             declined = _clean_declined(args.get('declined')) if manual else []
 
             # Path A: Explicit State 3 draft assistance (allowed when auto-suggest is off,
@@ -365,6 +373,7 @@ class PromptSuggestions:
                         existing.update(status='idle', suggestion=None, error=None, updatedAt=time.monotonic())
 
                 prompt = build_draft_assist_prompt(draft, excerpt=excerpt, declined=declined)
+                draft_key = (owner, req_id)
                 record = {
                     'sessionId': sid,
                     'requestId': req_id,
@@ -376,10 +385,10 @@ class PromptSuggestions:
                     'owner': owner,
                     'updatedAt': time.monotonic(),
                 }
-                task = asyncio.create_task(self._run_draft(record, workspace, prompt, cfg))
+                task = asyncio.create_task(self._run_draft(draft_key, record, workspace, prompt, cfg))
                 record['task'] = task
-                self.draft_records[req_id] = record
-                self.draft_records.move_to_end(req_id)
+                self.draft_records[draft_key] = record
+                self.draft_records.move_to_end(draft_key)
                 self._prune_draft_records()
                 self.jobs.add(task)
                 task.add_done_callback(self._done)
@@ -445,6 +454,10 @@ class PromptSuggestions:
             ).fetchone()
             if cached is not None and cached[0] == source_key:
                 if (not manual) or (not declined and cached[1]):
+                    if existing is not None:
+                        old_task = existing.get('task')
+                        if old_task and not old_task.done():
+                            old_task.cancel()
                     record = {
                         'sessionId': sid,
                         'requestId': req_id,
@@ -459,8 +472,6 @@ class PromptSuggestions:
                     return _wire(record)
 
             if existing is not None:
-                if existing['status'] == 'pending' and existing['sourceKey'] == source_key and not manual:
-                    return _wire(existing)
                 old_task = existing.get('task')
                 if old_task and not old_task.done():
                     old_task.cancel()
@@ -475,6 +486,7 @@ class PromptSuggestions:
                 'reused': False,
                 'manual': manual,
                 'hasDeclined': bool(declined),
+                'declinedNorms': frozenset(_norm_suggestion(item) for item in declined),
             }
             workspace = session.get('workspace') or str(self.service.data_dir)
             prompt = build_suggestion_prompt(excerpt, declined=declined)
@@ -503,9 +515,13 @@ class PromptSuggestions:
                     suggestion=suggestion,
                     error=None,
                 )
-                # On a declined-list retry that yields empty, preserve any existing
-                # non-empty cached suggestion rather than clobbering it with NULL.
-                if suggestion is not None or not record.get('hasDeclined'):
+                # On a declined-list retry that yields empty OR repeats a declined alternative,
+                # preserve the last usable cached suggestion instead of clobbering it.
+                repeated = (
+                    suggestion is not None
+                    and _norm_suggestion(suggestion) in record.get('declinedNorms', ())
+                )
+                if not repeated and (suggestion is not None or not record.get('hasDeclined')):
                     with self.service.db:
                         self.service.db.execute(
                             'INSERT OR REPLACE INTO suggestion_cache (session_id, source_key, suggestion, updated_at) '
@@ -519,13 +535,12 @@ class PromptSuggestions:
             if record['status'] == 'pending':
                 record.update(status='failed', suggestion=None, error=str(exc) or type(exc).__name__)
 
-    async def _run_draft(self, record, workspace, prompt, cfg):
-        req_id = record['requestId']
+    async def _run_draft(self, draft_key, record, workspace, prompt, cfg):
         try:
             result = await self._complete_draft(workspace, prompt, cfg)
             suggestion = parse_suggestion_response(result.get('text', ''), multiline=True)
             async with self.service.lock:
-                if self.draft_records.get(req_id) is not record or record['status'] != 'pending':
+                if self.draft_records.get(draft_key) is not record or record['status'] != 'pending':
                     return
                 record.update(
                     status='ready' if suggestion else 'empty',
