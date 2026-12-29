@@ -426,7 +426,8 @@ class ExternalConversations:
             return
         if (action == 'call.start' or action == 'worker.spawn'
                 or action.startswith('worker.') and args.get('sessionId') == session['id']
-                or action in {'runtime.control', 'configuration.inspect', 'configuration.apply',
+                or action in {'runtime.control', 'context.recovery.request', 'context.recovery.status',
+                              'configuration.inspect', 'configuration.apply',
                               'bundle.switch', 'bundle.preview', 'bundle.fork', 'bundle.save', 'bundle.export'}
                 or action in {'conversation.configure', 'message.edit',
                               'session.fork', 'session.recover', 'session.takeover', 'history.export'}

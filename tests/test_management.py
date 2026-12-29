@@ -17,11 +17,14 @@ async def test_recovery_status_projection_identifies_its_own_read_command(app):
     from unittest.mock import AsyncMock
     session = app._session()
     app.management.ensure_runtime = AsyncMock()
-    app.runtime.control = AsyncMock(return_value={'state': 'refused', 'readCommandId': 'untrusted'})
+    app.runtime.context_recovery_status = AsyncMock(return_value={
+        'status': 'observed', 'result': {'state': 'refused', 'readCommandId': 'untrusted'}})
     args = {'sessionId': session['id'], 'operation': 'context.recovery.status', 'args': {}}
     await app.management.perform('runtime.control', args, command_id='issued-read')
     assert app.state['runtimeControl'][session['id']]['context.recovery.status'] == {
-        'state': 'refused', 'readCommandId': 'issued-read'}
+        'state': 'refused', 'readCommandId': 'issued-read', 'workerActive': True,
+        'available': True, 'status': 'observed', 'source': 'mounted_worker'}
+    app.management.ensure_runtime.assert_not_called()
 
 
 @pytest.mark.parametrize('forged', [False, True])

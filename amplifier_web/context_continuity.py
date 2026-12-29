@@ -23,6 +23,56 @@ _REFUSAL_CODES = {
 }
 
 
+def definitions(schema, string):
+    return {
+        "context.recovery.request": (
+            "Explicitly arm bounded idle-boundary context recovery for this conversation after a "
+            "compaction or context-budget failure. Refuses while a generation is active or if the "
+            "target was stopped or reconfigured after admission; never rewrites original history or "
+            "replays completed work. Follow with context.recovery.status to inspect progress.",
+            schema({
+                "sessionId": string(200),
+                "targetBytes": {"type": "integer", "minimum": 1, "maximum": 50_000_000},
+            }, ["sessionId"]),
+        ),
+        "context.recovery.status": (
+            "Read explicit context recovery state and verification metrics for this conversation. "
+            "Read-only: never arms recovery, starts a runtime or turn, or replays completed work. "
+            "Without a current worker it returns the saved record with workerActive=false.",
+            schema({
+                "sessionId": string(200),
+                "cacheMoveFromGeneration": string(200),
+            }, ["sessionId"]),
+        ),
+    }
+
+
+def saved_recovery_status(home, identity):
+    """Content-free projection of the saved recovery record. Reads only."""
+    try:
+        if not identity or Path(identity).name != identity or identity in {".", ".."}:
+            raise ValueError()
+        journal = json.loads((Path(home) / "sessions" / identity / "context-recovery.json").read_text(encoding="utf-8"))
+        attempts = journal["attempts"]
+        current = journal.get("current")
+        record = attempts[current] if current is not None else {}
+        result = {"state": "none", "attempts": len(attempts)}
+        result.update({key: record[key] for key in ("commandId", "state", "code", "kind", "outcome")
+                       if isinstance(record.get(key), str) and len(record[key]) <= 200})
+        messages = (record.get("sourceRevision") or {}).get("messages")
+        for key, value in (("sourceMessages", messages), ("completedParts", record.get("completedParts"))):
+            if type(value) is int:
+                result[key] = value
+        if record:
+            result["verification"] = {key: value for key, value in (record.get("verification") or {}).items()
+                                      if key in {"before", "after", "limit", "throughMessage"} and type(value) is int}
+        return result
+    except FileNotFoundError:
+        return {"state": "none", "attempts": 0}
+    except (ValueError, OSError, TypeError, AttributeError, KeyError):
+        return {"state": "unavailable", "code": "recovery_journal_unavailable"}
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()).hexdigest()
 

@@ -2006,8 +2006,9 @@ class RuntimeManager:
     async def _admit(self, sid, op, args, *, passive=False):
         if self._closed:
             raise RuntimeHostClosingError()
-        if passive and (op != 'dependencies' or args != {'contextMaintenance': True}):
-            raise ValueError('Passive admission is limited to context maintenance metadata.')
+        if passive and not (op == 'dependencies' and args == {'contextMaintenance': True}
+                            or op == 'control' and args.get('operation') == 'context.recovery.status'):
+            raise ValueError('Passive admission is limited to context maintenance and recovery metadata.')
         # Handoff holds this same admission lock while releasing its writer.
         # The host fence persists until the durable execution-state commit, so
         # queued controls cannot resurrect the old checkout in the gap.
@@ -2881,7 +2882,18 @@ class RuntimeManager:
 
     async def context_maintenance(self, session_id):
         """Read one existing worker; do not enter lifecycle admission or execution."""
-        from .context_maintenance import TIMEOUT, unavailable
+        from .context_maintenance import unavailable
+        status, result = await self._observe_ready_worker(session_id, 'dependencies', {'contextMaintenance': True})
+        return result if status == 'observed' else unavailable(status)
+
+    async def context_recovery_status(self, session_id, arguments):
+        """Read recovery state without starting, retiring or replacing a worker."""
+        status, result = await self._observe_ready_worker(session_id, 'control',
+            {'operation': 'context.recovery.status', 'arguments': arguments})
+        return {'status': status, **({'result': result} if status == 'observed' else {})}
+
+    async def _observe_ready_worker(self, session_id, op, args):
+        from .context_maintenance import TIMEOUT
         row = self.workers.get(session_id)
         def ready():
             return (row is not None and self.workers.get(session_id) is row and not self._closed
@@ -2889,7 +2901,7 @@ class RuntimeManager:
                     and not row['ready'].cancelled() and row['ready'].exception() is None
                     and not any(row.get(key) for key in ('closing', 'yielding', 'yielded', 'stop_task', 'retirement_task')))
         if not ready():
-            return unavailable()
+            return 'no_ready_worker', None
         pending = None
         try:
             async with asyncio.timeout(TIMEOUT):
@@ -2897,14 +2909,14 @@ class RuntimeManager:
                 # takes only the same lock, never its lifecycle side effects.
                 async with self._locks.setdefault(session_id, asyncio.Lock()):
                     if not ready():
-                        return unavailable('worker_changed')
-                    pending = await self._admit(session_id, 'dependencies', {'contextMaintenance': True}, passive=True)
-                result = await self._reply(*pending, op='dependencies', args={})
-            return result if ready() else unavailable('worker_changed')
+                        return 'worker_changed', None
+                    pending = await self._admit(session_id, op, args, passive=True)
+                result = await self._reply(*pending, op=op, args=args)
+            return ('observed', result) if ready() else ('worker_changed', None)
         except TimeoutError:
-            return unavailable('inspection_timeout')
+            return 'inspection_timeout', None
         except (RuntimeError, ValueError, OSError):
-            return unavailable('observation_failed')
+            return 'observation_failed', None
         finally:
             if pending is not None:
                 # Unlike an effectful command, this read owns no generation or

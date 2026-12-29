@@ -759,12 +759,17 @@ class Management:
                 raise ValueError('Choose an existing workspace before changing project or local settings.')
         return {**session, 'workspace': session.get('workspace') or self.service.state['settings'].get('workspace') or self.service.default_workspace}
 
+    @classmethod
+    def session_state_idle(cls, session):
+        """The part of configuration_idle that a saved session snapshot can answer."""
+        return (not cls.unresolved_configuration(session) and session.get('status') in {'idle','ready','stopped','interrupted','error'} and not session.get('configurationBusy') and not any(w.get('status') in {'running','working','starting','queued'} or w.get('persistent') and w.get('status')=='idle' for w in session.get('workers',[])))
+
     def configuration_idle(self,session):
         submitting = self.service.db.execute("""SELECT 1 FROM commands
             WHERE json_extract(receipt,'$.commandAction')='coordination.send'
             AND json_extract(receipt,'$.target.sessionId')=?
             AND json_extract(receipt,'$.delivery')='submitting' LIMIT 1""", (session['id'],)).fetchone()
-        return not submitting and not self.unresolved_configuration(session) and session['status'] in {'idle','ready','stopped','interrupted','error'} and not session.get('configurationBusy') and not any(w.get('status') in {'running','working','starting','queued'} or w.get('persistent') and w.get('status')=='idle' for w in session.get('workers',[]))
+        return not submitting and self.session_state_idle(session)
 
     @staticmethod
     def unresolved_configuration(session):
@@ -1189,6 +1194,30 @@ class Management:
         await self.service.runtime.start(session,self.service.on_runtime_event,
             **({'guard': restart_guard} if restart_guard is not None else {}),
             **({'preserve_configuration': True} if preserve_configuration else {}))
+
+    async def observe_context_recovery(self, session, args):
+        """Passive recovery status: never prepares, starts or replaces a runtime."""
+        current = self.service._session(session['id'], hydrate=False)
+        if self.unresolved_configuration(current):
+            reason = 'configuration_unresolved'
+        elif current.get('configurationPending'):
+            reason = 'configuration_pending'
+        else:
+            reader = getattr(self.service.runtime, 'context_recovery_status', None)
+            observed = await reader(session['id'], args) if callable(reader) else {'status': 'no_ready_worker'}
+            if observed['status'] == 'observed':
+                return {**observed['result'], 'workerActive': True, 'available': True,
+                        'status': 'observed', 'source': 'mounted_worker'}
+            reason = observed['status']
+        from .context_continuity import saved_recovery_status
+        saved = await asyncio.to_thread(saved_recovery_status, self.service.data_dir,
+            session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id'])
+        # An unfinished record with no worker at all cannot still be running.
+        if (saved['state'] in {'running', 'installing'}
+                and session['id'] not in getattr(self.service.runtime, 'workers', {})):
+            saved.update(state='unknown', code='recovery_interrupted')
+        return {**saved, 'workerActive': False, 'available': False,
+                'status': reason, 'source': 'saved_record'}
 
     async def recover_provider_catalog(self, session, operation, args):
         if operation not in {'configuration.providers', 'configuration.providerModels'}:
@@ -1657,6 +1686,17 @@ class Management:
                     self.check_configuration_operation(self.service._session(session['id']),
                         self.configuration_record(session['id'], configuration_operation))
             operation_guard()
+            # Only the host marks a person's read for preparation (see
+            # AppService dispatch). Without that mark, status is passive.
+            if (args['operation'] == 'context.recovery.status'
+                    and not (source or {}).get('prepareRecoveryStatus')):
+                result = await self.observe_context_recovery(session, args.get('args', {}))
+                if command_id:
+                    result = {**result, 'readCommandId': command_id}
+                async with self.service.lock:
+                    self.service.state.setdefault('runtimeControl', {}).setdefault(session['id'], {})[args['operation']] = result
+                    self.service._publish_progress(session_ids={session['id']}, record_only=True)
+                return
             if args['operation']=='configuration.catalog':
                 from .conversation_models import request_browse
                 await request_browse(self,session,refresh=args.get('args',{}).get('refresh',False),
@@ -1801,6 +1841,8 @@ class Management:
                             self.configuration_transition(self.service._session(session['id']), configuration_operation,
                                 stage='readback', effect='mounted')
                             self.service._publish_changes(sessions={session['id']})
+                if args['operation'] == 'context.recovery.request' and command_id:
+                    result = {**result, 'commandId': command_id}
                 if args['operation'] == 'context.recovery.status' and command_id:
                     result = {**result, 'readCommandId': command_id}
                 refreshed={}

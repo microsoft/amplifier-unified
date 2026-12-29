@@ -2,18 +2,32 @@
 from __future__ import annotations
 
 
-def domain_receipt(result, *, action, session_id, revision):
+def _pointer(value):
+    return value.replace('~', '~0').replace('/', '~1')
+
+
+def _recovery_paths(action, operation, session_id):
+    """Where a context recovery result is read back, for either public form."""
+    name = operation if action == 'runtime.control' else action
+    if not session_id or name not in ('context.recovery.request', 'context.recovery.status'):
+        return []
+    return ['/runtimeControl/' + _pointer(session_id) + '/' + _pointer(name)]
+
+
+def domain_receipt(result, *, action, session_id, revision, operation=None):
     """Add the established compact domain context without reading app state."""
     access = {
         'note': 'The domain receipt preserves admission and the full action result when available. A pending operation is not completion. Use get_state with a JSON Pointer for saved results or other state.',
     }
     if action.startswith('permissions.') and result.get('operationId'):
         access['resultPaths'] = ['/permissions', '/managementResults/' + result['operationId']]
+    elif result.get('operationId') and (paths := _recovery_paths(action, operation, session_id)):
+        access['resultPaths'] = ['/managementResults/' + _pointer(result['operationId']), *paths]
     return {**result, 'state': {
         'revision': revision, 'sessionId': session_id, '_stateAccess': access}}
 
 
-def compact_receipt(result, *, action, session_id, revision, client_id=None, command_id=None):
+def compact_receipt(result, *, action, session_id, revision, client_id=None, command_id=None, operation=None):
     """Keep domain evidence intact; omit the unrelated application overview.
 
     Admission is not completion. Readbacks are requests for current state, not
@@ -23,10 +37,11 @@ def compact_receipt(result, *, action, session_id, revision, client_id=None, com
     paths = []
     operation_id = result.get('operationId')
     management_action = action.startswith(('permissions.', 'providers.', 'configuration.',
-                                          'bundles.', 'modules.', 'sources.', 'locations.'))
+                                          'bundles.', 'modules.', 'sources.', 'locations.',
+                                          'context.recovery.')) or action == 'runtime.control'
     if management_action and isinstance(operation_id, str) and operation_id:
-        pointer = operation_id.replace('~', '~0').replace('/', '~1')
-        paths.append('/managementResults/' + pointer)
+        paths.append('/managementResults/' + _pointer(operation_id))
+        paths.extend(_recovery_paths(action, operation, session_id))
     if action == 'settings.connection.select':
         domain = result.get('result')
         check = domain.get('credentialCheck') if isinstance(domain, dict) else None
