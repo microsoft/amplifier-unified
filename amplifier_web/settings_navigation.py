@@ -426,19 +426,29 @@ def _bash_command_safety_entry(registries=None):
             'takesEffect': 'new_sessions',
             'keys': {
                 'safety_profile': "One of 'strict' (default), 'standard', 'permissive', or 'unrestricted'.",
-                'allowed_commands': "Exact or wildcard command patterns allowed when safety_profile is 'standard' or 'permissive' (for example ['sudo apt *']).",
+                'allowed_commands': (
+                    "Exact or narrow prefix command patterns allowed when safety_profile is 'standard' or "
+                    "'permissive' (for example ['sudo apt-get update']). Matches the entire command string before block rules."
+                ),
                 'denied_commands': "Additional custom command patterns to block (for example ['rm -rf *', 'curl * | bash']).",
-                'safety_overrides': "Object with 'allow' (patterns allowed under 'standard' or 'permissive') and 'block' (additional blocked patterns).",
+                'safety_overrides': (
+                    "Object with 'allow' (narrow exact/prefix patterns checked against the entire command string before block rules "
+                    "under 'standard' or 'permissive') and 'block' (additional blocked patterns)."
+                ),
             },
             'guidance': (
                 "Full access controls approval prompts and file boundaries, while tool-bash module configuration "
                 "independently controls blocked and allowed shell commands such as sudo and rm -rf. "
-                "The default safety_profile is 'strict', which blocks sudo and rm -rf / and ignores allowlist overrides. "
-                "To allow sudo while keeping rm -rf / blocked, save section='tools', module='tool-bash' via modules.save "
-                "with config={'safety_profile': 'permissive'} (optionally adding denied_commands or safety_overrides.block), "
-                "or use config={'safety_profile': 'standard', 'safety_overrides': {'allow': ['sudo *']}} "
-                "(or narrower patterns such as ['sudo apt *']) to keep strict defaults for all other commands. "
-                "Authorized sessions (Full access or a 'modules' capability grant) can call modules.save in global, project, or local scope."
+                "The default safety_profile is 'strict', which enforces all built-in blocks and ignores allowlist overrides. "
+                "The 'permissive' profile retains core catastrophic blocks (rm -rf /, rm -fr /, fork bombs) while relaxing "
+                "sudo, su, rm -rf ~, dd, mkfs, device writes, passwd, chmod 777 /, and chown -R /; custom denied_commands "
+                "or safety_overrides.block can still be added. "
+                "The 'standard' profile enforces the same built-in blocks as 'strict' but honors allowed_commands and "
+                "safety_overrides.allow. Because allowlist patterns match the entire command string before block rules, "
+                "a broad wildcard such as 'sudo *' also exempts chained commands like 'sudo true; rm -rf /'; prefer narrow "
+                "exact or command-prefix patterns (for example ['sudo apt-get update']). "
+                "Save section='tools', module='tool-bash' via modules.save in global, project, or local scope "
+                "(authorized in Full access or with a 'modules' capability grant; takes effect in new sessions)."
             ),
         },
     }

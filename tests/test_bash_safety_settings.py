@@ -108,6 +108,16 @@ async def test_settings_catalog_exposes_actionable_bash_safety_entry(managed_app
     assert 'Full access' in cfg['guidance']
     assert 'strict' in cfg['guidance']
     assert 'permissive' in cfg['guidance']
+    assert 'keep strict defaults for all other commands' not in cfg['guidance']
+    assert 'entire command string before block rules' in cfg['guidance']
+    assert 'sudo true; rm -rf /' in cfg['guidance']
+    assert 'narrow' in cfg['guidance']
+    assert 'entire command string before block rules' in cfg['keys']['allowed_commands']
+    assert 'entire command string before block rules' in cfg['keys']['safety_overrides']
+    for relaxed in ('rm -rf /', 'rm -fr /', 'fork bombs', 'sudo, su,', 'rm -rf ~', 'dd,', 'mkfs', 'device writes', 'passwd', 'chmod 777 /', 'chown -R /'):
+        assert relaxed in cfg['guidance']
+    assert 'denied_commands' in cfg['guidance']
+    assert 'safety_overrides.block' in cfg['guidance']
 
 
 def test_settings_catalog_fallback_also_exposes_bash_safety_entry(tmp_path, monkeypatch):
