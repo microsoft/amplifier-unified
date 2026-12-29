@@ -8,10 +8,11 @@ import uuid
 
 from acp import RequestError, run_agent
 from acp.schema import (AgentCapabilities, AgentMessageChunk, AgentThoughtChunk, ContentToolCallContent, Cost,
-                        InitializeResponse, NewSessionResponse, PromptResponse, ResumeSessionResponse,
-                        SessionAdditionalDirectoriesCapabilities, SessionCapabilities, SessionResumeCapabilities,
-                        SessionUpdateCompactionUpdate, TextContentBlock, ToolCallProgress, ToolCallStart,
-                        ToolCallUpdate, PermissionOption, PromptCapabilities, Usage, UsageUpdate)
+                        FileEditToolCallContent, InitializeResponse, NewSessionResponse, PromptResponse,
+                        ResumeSessionResponse, SessionAdditionalDirectoriesCapabilities, SessionCapabilities,
+                        SessionResumeCapabilities, SessionUpdateCompactionUpdate, TextContentBlock, ToolCallLocation,
+                        ToolCallProgress, ToolCallStart, ToolCallUpdate, PermissionOption, PromptCapabilities,
+                        Usage, UsageUpdate)
 
 
 class Fixture:
@@ -165,13 +166,52 @@ class Fixture:
                 options.insert(0, PermissionOption(option_id='remember-this', name='Always allow matching request', kind='allow_always'))
             if text == 'permission-always-only':
                 options = options[:1]
-            request = asyncio.create_task(self.client.request_permission(session_id=session_id,
-                tool_call=ToolCallUpdate(tool_call_id='synthetic', title='Synthetic permission',
+            if text == 'permission-multiline-rich':
+                long_command = '\n'.join(f'echo "step {i:02d} -- checking deployment target /srv/app/release-{i:02d}"' for i in range(1, 25))
+                tool_call = ToolCallUpdate(
+                    tool_call_id='synthetic-rich',
+                    title='Run shell command: echo "step 01..."',
+                    kind='execute',
+                    raw_input={'command': long_command, 'cwd': str(self.home)},
+                    content=[
+                        ContentToolCallContent(type='content', content=TextContentBlock(
+                            text='Execute multi-step deployment script:\n' + long_command)),
+                        FileEditToolCallContent(type='diff', path=str(self.home / 'deploy.sh'),
+                            old_text='echo old', new_text='echo new'),
+                    ],
+                    locations=[ToolCallLocation(path=str(self.home / 'deploy.sh'), line=12)],
+                )
+            elif text == 'permission-inherit-start':
+                full_script = '\n'.join(f'line_{i}=value_{i}' for i in range(1, 16))
+                await self.client.session_update(session_id=session_id,
+                    update=ToolCallStart(tool_call_id='synthetic-inherit', title='Run deployment script',
+                        kind='execute', status='pending',
+                        raw_input={'command': full_script, 'scope': 'workspace'},
+                        locations=[ToolCallLocation(path=str(self.home / 'run.sh'), line=4)]))
+                tool_call = ToolCallUpdate(tool_call_id='synthetic-inherit',
+                    title='Run deployment script: line_1=value_1...')
+            elif text == 'permission-upstream-truncated':
+                tool_call = ToolCallUpdate(tool_call_id='synthetic-upstream',
+                    title='Run bash command: git commit -m "Refactor approval card...')
+            elif text == 'permission-meta-truncated':
+                tool_call = ToolCallUpdate(tool_call_id='synthetic-meta',
+                    title='Run bash command',
+                    raw_input={'command': 'echo partial'},
+                    field_meta={'truncated': True})
+            elif text == 'permission-host-oversized':
+                huge = 'A' * 70000
+                tool_call = ToolCallUpdate(tool_call_id='synthetic-huge',
+                    title='Run oversized command',
+                    raw_input={'command': huge})
+            else:
+                tool_call = ToolCallUpdate(tool_call_id='synthetic', title='Synthetic permission',
                     raw_input={'path': str(self.home / 'reviewed.txt')},
                     field_meta={'com.microsoft.amplifier.approval-policy': {
                         'version': 1, 'producer': 'fixture/v1', 'key': 'a' * 64,
                         'allowOptionId': 'allow-this', 'description': 'Write the same reviewed file.',
-                        'authorityLifetime': 'invalid' if text == 'permission-invalid-lifetime' else 'request'}}), options=options))
+                        'authorityLifetime': 'invalid' if text == 'permission-invalid-lifetime' else 'request'}})
+            request = asyncio.create_task(self.client.request_permission(session_id=session_id,
+                tool_call=tool_call, options=options))
             cancelled = asyncio.create_task(self.cancelled.wait())
             try:
                 if text in {'permission-withdraw', 'permission-changed', 'permission-cancel-request'}:

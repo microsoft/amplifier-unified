@@ -352,3 +352,71 @@ async def test_committed_choice_survives_notification_or_caller_failure(
     finally:
         release.set()
         await asyncio.gather(caller, return_exceptions=True)
+
+
+async def test_multiline_rich_permission_preserves_content_locations_and_details_through_projection(app_factory, tmp_path):
+    from amplifier_web.browser_detail import project
+
+    app = app_factory()
+    session = await create(app, tmp_path)
+    card = await offer(app, session, 'permission-multiline-rich')
+    assert not card.get('truncated') and not card.get('upstreamTruncated')
+    assert 'truncation' not in card
+    assert 'Execute multi-step deployment script:' in card['prompt']
+    assert 'step 24 -- checking deployment target /srv/app/release-24' in card['prompt']
+    assert '--- before\necho old\n+++ after\necho new' in card['prompt']
+    assert card['details']['command'].count('\n') == 23
+    assert 'step 24 -- checking deployment target /srv/app/release-24' in card['details']['command']
+    assert card['locations'] == [f"{tmp_path / 'peer/deploy.sh'}:12"]
+    projected = project(session)
+    projected_card = projected['approvals'][-1]
+    assert projected_card['prompt'] == card['prompt']
+    assert projected_card['details'] == card['details']
+    assert projected_card['locations'] == card['locations']
+    await app.dispatch('approval.respond', choice(session, card, 'allow-this'))
+    await until(lambda: session['id'] not in app.external_conversations.turns)
+
+
+async def test_permission_inherits_omitted_raw_input_and_locations_from_prior_tool_call(app_factory, tmp_path):
+    app = app_factory()
+    session = await create(app, tmp_path)
+    card = await offer(app, session, 'permission-inherit-start')
+    assert not card.get('truncated') and not card.get('upstreamTruncated')
+    assert card['details']['scope'] == 'workspace'
+    assert 'line_1=value_1' in card['details']['command']
+    assert 'line_15=value_15' in card['details']['command']
+    assert card['locations'] == [f"{tmp_path / 'peer/run.sh'}:4"]
+    await app.dispatch('approval.respond', choice(session, card, 'deny-this'))
+    await until(lambda: session['id'] not in app.external_conversations.turns)
+
+
+@pytest.mark.parametrize('scenario', ['permission-upstream-truncated', 'permission-meta-truncated'])
+async def test_upstream_truncated_permission_records_explicit_unavailability_metadata(app_factory, tmp_path, scenario):
+    app = app_factory()
+    session = await create(app, tmp_path)
+    card = await offer(app, session, scenario)
+    assert card['truncated'] is True
+    assert card['upstreamTruncated'] is True
+    assert card['truncation']['source'] == 'upstream'
+    assert card['truncation']['originalUnavailable'] is True
+    assert 'unavailable' in card['truncation']['reason'].casefold()
+    await app.dispatch('approval.respond', choice(session, card, 'deny-this'))
+    await until(lambda: session['id'] not in app.external_conversations.turns)
+
+
+async def test_host_bounds_oversized_approval_payload_with_explicit_truncation_metadata(app_factory, tmp_path):
+    from amplifier_web.external_approvals import MAX_APPROVAL_TEXT_CHARS
+
+    app = app_factory()
+    session = await create(app, tmp_path)
+    card = await offer(app, session, 'permission-host-oversized')
+    assert card['truncated'] is True
+    assert not card.get('upstreamTruncated')
+    assert card['truncation']['source'] == 'host'
+    assert card['truncation']['originalUnavailable'] is True
+    assert card['truncation']['fields'] == ['details']
+    assert card['truncation']['originalChars'] > MAX_APPROVAL_TEXT_CHARS
+    assert card['truncation']['shownChars'] == MAX_APPROVAL_TEXT_CHARS
+    assert isinstance(card['details'], str) and len(card['details']) == MAX_APPROVAL_TEXT_CHARS
+    await app.dispatch('approval.respond', choice(session, card, 'deny-this'))
+    await until(lambda: session['id'] not in app.external_conversations.turns)

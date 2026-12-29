@@ -9,18 +9,203 @@ import logging
 import time
 import unicodedata
 import uuid
+import weakref
 
 from .approval_policy import NAMESPACE
 from .errors import AppError
 
 
 CANCELLED = {'outcome': {'outcome': 'cancelled'}}
+MAX_APPROVAL_TEXT_CHARS = 65536
+_OBSERVED_TOOL_LIMIT = 64
+_TOOL_INHERIT_FIELDS = ('title', 'name', 'kind', 'rawInput', 'content', 'locations')
+
+
+def _format_content_item(item):
+    if not isinstance(item, dict):
+        return None
+    item_type = item.get('type')
+    if item_type == 'content' and isinstance(item.get('content'), dict):
+        inner = item['content']
+        inner_type = inner.get('type')
+        if inner_type == 'text' and isinstance(inner.get('text'), str) and inner['text']:
+            return inner['text']
+        if inner_type in {'image', 'audio'}:
+            return f"[{inner_type}: {inner.get('mimeType') or 'binary'}]"
+        return None
+    if item_type == 'text' and isinstance(item.get('text'), str) and item['text']:
+        return item['text']
+    if item_type == 'diff' and isinstance(item.get('path'), str) and item['path']:
+        lines = [f"Diff: {item['path']}"]
+        if isinstance(item.get('oldText'), str) and item['oldText']:
+            lines.append('--- before\n' + item['oldText'])
+        if isinstance(item.get('newText'), str):
+            lines.append('+++ after\n' + item['newText'])
+        return '\n'.join(lines)
+    if item_type == 'terminal' and isinstance(item.get('terminalId'), str) and item['terminalId']:
+        return f"Terminal: {item['terminalId']}"
+    return None
+
+
+def _extract_content_text(content):
+    """Extract readable text/diff/terminal details from ACP ToolCallUpdate.content."""
+    if not isinstance(content, list):
+        return None
+    parts = [part for item in content if (part := _format_content_item(item))]
+    return '\n\n'.join(parts) if parts else None
+
+
+def _extract_locations(locations):
+    if not isinstance(locations, list):
+        return []
+    result = []
+    seen = set()
+    for item in locations:
+        if not isinstance(item, dict):
+            continue
+        path = item.get('path')
+        if not isinstance(path, str) or not path.strip():
+            continue
+        line = item.get('line')
+        entry = f"{path.strip()}:{line}" if type(line) is int and line >= 0 else path.strip()
+        if entry not in seen:
+            seen.add(entry)
+            result.append(entry)
+    return result
+
+
+def _meta_claims_truncated(meta, depth=0):
+    if depth >= 4 or not isinstance(meta, dict):
+        return False
+    for key in ('truncated', 'promptTruncated', 'isTruncated'):
+        if meta.get(key) is True:
+            return True
+    return any(_meta_claims_truncated(value, depth + 1) for value in meta.values() if isinstance(value, dict))
+
+
+def _looks_truncated_title(title):
+    if not isinstance(title, str):
+        return False
+    stripped = title.strip()
+    if not stripped:
+        return False
+    lowered = stripped.casefold()
+    return (stripped.endswith('...') or stripped.endswith('\u2026')
+            or '[truncated]' in lowered or '(truncated)' in lowered)
+
+
+def _bound_text(text, limit=MAX_APPROVAL_TEXT_CHARS):
+    if len(text) <= limit:
+        return text, False, len(text)
+    return text[:limit], True, len(text)
+
+
+def _bound_details(value, limit=MAX_APPROVAL_TEXT_CHARS):
+    if isinstance(value, str):
+        return _bound_text(value, limit)
+    try:
+        rendered = json.dumps(value, ensure_ascii=False, indent=2, default=str)
+    except (TypeError, ValueError):
+        rendered = str(value)
+    if len(rendered) <= limit:
+        return value, False, len(rendered)
+    return rendered[:limit], True, len(rendered)
+
+
+def _build_card(identity, agent_id, binding, tool, choices, prior=None):
+    if isinstance(prior, dict):
+        for key in _TOOL_INHERIT_FIELDS:
+            if key not in tool and key in prior:
+                tool[key] = copy.deepcopy(prior[key])
+    content_text = _extract_content_text(tool.get('content'))
+    locations = _extract_locations(tool.get('locations'))
+    prompt_raw = content_text or tool.get('title') or 'Review this agent’s requested action.'
+    prompt_shown, prompt_truncated, prompt_orig = _bound_text(prompt_raw)
+    details_present = 'rawInput' in tool
+    details_shown, details_truncated, details_orig = (
+        _bound_details(tool['rawInput']) if details_present else (None, False, 0)
+    )
+    tool_for_card = tool
+    if prompt_truncated or details_truncated:
+        tool_for_card = copy.deepcopy(tool)
+        if details_truncated:
+            tool_for_card['rawInput'] = details_shown
+        if prompt_truncated and 'content' in tool_for_card:
+            tool_for_card['content'] = [{'type': 'content', 'content': {'type': 'text', 'text': prompt_shown}}]
+    card = {'id': identity, 'source': 'external', 'status': 'pending',
+            'agentId': agent_id, 'agentLabel': binding['label'],
+            'title': tool.get('title') or 'Permission requested',
+            'prompt': prompt_shown,
+            'options': choices, 'toolCall': tool_for_card, 'createdAt': time.time()}
+    if details_present:
+        card['details'] = details_shown
+    if locations:
+        card['locations'] = locations
+    _apply_truncation_metadata(card, binding['label'], tool, content_text, details_present,
+                               prompt_truncated, prompt_orig, details_truncated, details_orig)
+    return card
+
+
+def _apply_truncation_metadata(card, agent_label, tool, content_text, details_present,
+                               prompt_truncated, prompt_orig, details_truncated, details_orig):
+    if prompt_truncated or details_truncated:
+        fields = [*( ['prompt'] if prompt_truncated else []),
+                  *( ['details'] if details_truncated else [])]
+        card['truncated'] = True
+        card['truncation'] = {
+            'source': 'host',
+            'originalUnavailable': True,
+            'reason': ('This approval request exceeded the host display limit and was '
+                       'truncated before reaching the client. The complete original text is unavailable.'),
+            'fields': fields,
+            'originalChars': max(prompt_orig if prompt_truncated else 0,
+                                 details_orig if details_truncated else 0),
+            'shownChars': MAX_APPROVAL_TEXT_CHARS,
+        }
+        return
+    has_rich_body = bool(content_text) or (
+        details_present and tool['rawInput'] not in (None, '', {}, [])
+    )
+    if (_meta_claims_truncated(tool.get('_meta'))
+            or (not has_rich_body and _looks_truncated_title(tool.get('title')))):
+        card['truncated'] = True
+        card['upstreamTruncated'] = True
+        card['truncation'] = {
+            'source': 'upstream',
+            'originalUnavailable': True,
+            'reason': (f"{agent_label} sent an already-truncated request without full details; "
+                       'the complete original text is unavailable to Amplifier.'),
+        }
+
+
+def _apply_policy_metadata(card, tool, choices, initialization_metadata):
+    metadata = tool.get('_meta')
+    scope = metadata.get(NAMESPACE) if isinstance(metadata, dict) else None
+    scope = scope if isinstance(scope, dict) else {}
+    description = scope.get('description')
+    profile = initialization_metadata.get(NAMESPACE)
+    profile = profile if isinstance(profile, dict) else {}
+    if (type(profile.get('version')) is int and profile['version'] == 1
+            and profile.get('owner') == 'instance' and profile.get('reusableRequests') is True
+            and profile.get('producer') == scope.get('producer')
+            and type(scope.get('version')) is int and scope['version'] == 1
+            and isinstance(scope.get('producer'), str) and scope['producer']
+            and isinstance(scope.get('key'), str) and len(scope['key']) == 64
+            and all(c in '0123456789abcdef' for c in scope['key'])
+            and scope.get('authorityLifetime') in {'request', 'conversation'}
+            and any(row['optionId'] == scope.get('allowOptionId') and row['kind'] == 'allow_once' for row in choices)
+            and isinstance(description, str)
+            and len(description.encode('utf-8', errors='replace')) <= 512
+            and not any(unicodedata.category(c) == 'Cc' for c in description)):
+        card['policyDescription'] = description
+        card['authorityLifetime'] = scope['authorityLifetime']
 
 
 class ExternalApprovals:
     def __init__(self, owner):
         self.owner, self.service = owner, owner.service
         self.pending = {}
+        self._observed_tools = {}
 
     def _current(self, session, agent_id, turn, remote):
         from .shared_conversation import is_shared
@@ -72,34 +257,9 @@ class ExternalApprovals:
                     if once:
                         return {'outcome': {'outcome': 'selected', 'optionId': once['optionId']}}
                 binding, _, _ = self.owner.selected(session, agent_id)
-                card = {'id': identity, 'source': 'external', 'status': 'pending',
-                        'agentId': agent_id, 'agentLabel': binding['label'],
-                        'title': tool.get('title') or 'Permission requested',
-                        'prompt': tool.get('title') or 'Review this agent’s requested action.',
-                        'options': choices, 'toolCall': tool, 'createdAt': time.time()}
-                if 'rawInput' in tool:
-                    card['details'] = tool['rawInput']
-                metadata = tool.get('_meta')
-                scope = metadata.get(NAMESPACE) if isinstance(metadata, dict) else None
-                scope = scope if isinstance(scope, dict) else {}
-                description = scope.get('description')
-                profile = turn.participant.initialization_metadata.get(NAMESPACE)
-                profile = profile if isinstance(profile, dict) else {}
-                if (type(profile.get('version')) is int and profile['version'] == 1
-                        and profile.get('owner') == 'instance' and profile.get('reusableRequests') is True
-                        and profile.get('producer') == scope.get('producer')
-                        and type(scope.get('version')) is int and scope['version'] == 1
-                        and isinstance(scope.get('producer'), str) and scope['producer']
-                        and isinstance(scope.get('key'), str) and len(scope['key']) == 64
-                        and all(c in '0123456789abcdef' for c in scope['key'])
-                        and scope.get('authorityLifetime') in {'request', 'conversation'}
-                        and any(row['optionId'] == scope.get('allowOptionId') and row['kind'] == 'allow_once' for row in choices)
-                        and isinstance(description, str)
-                        and len(description.encode('utf-8', errors='replace')) <= 512
-                        and not any(unicodedata.category(c) == 'Cc' for c in description)):
-                    card['policyDescription'] = description
-                    if scope.get('authorityLifetime') in {'request', 'conversation'}:
-                        card['authorityLifetime'] = scope['authorityLifetime']
+                prior = self._observed_tools.get(id(turn), {}).get(tool.get('toolCallId'))
+                card = _build_card(identity, agent_id, binding, tool, choices, prior)
+                _apply_policy_metadata(card, tool, choices, turn.participant.initialization_metadata)
                 card['requestHash'] = hashlib.sha256(json.dumps(
                     {'card': card, 'sessionId': sid, 'remoteSessionId': remote,
                      'inputId': turn.input_id, 'revision': turn.revision},
@@ -272,6 +432,19 @@ class ExternalApprovals:
                           for key in ('rawInput', 'name', 'kind', 'locations', '_meta', 'title', 'content'))
             if changed or update.get('status') in {'completed', 'failed'}:
                 self.expire(session, turn=turn, tool_call_id=identity)
+        if isinstance(identity, str) and identity:
+            turn_key = id(turn)
+            bucket = self._observed_tools.get(turn_key)
+            if bucket is None:
+                bucket = {}
+                self._observed_tools[turn_key] = bucket
+                weakref.finalize(turn, self._observed_tools.pop, turn_key, None)
+            if identity not in bucket and len(bucket) >= _OBSERVED_TOOL_LIMIT:
+                bucket.pop(next(iter(bucket)))
+            record = bucket.setdefault(identity, {})
+            for key in _TOOL_INHERIT_FIELDS:
+                if key in update and update[key] is not None:
+                    record[key] = copy.deepcopy(update[key])
 
     @staticmethod
     def restore(session):
