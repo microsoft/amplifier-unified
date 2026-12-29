@@ -15,7 +15,7 @@ from .errors import AppError
 
 DEFAULTS = {'revision': 0, 'enabled': True, 'keepDays': 7, 'maxUnusedBytes': 10 * 1024**3,
             'workspaceArchiveKeepDays': 7, 'operationOutputKeepDays': 30,
-            'providerPayloadKeepHours': 12}
+            'providerPayloadKeepHours': 12, 'historyRevisionKeepDays': 7, 'clientViewKeepDays': 30}
 LEGACY_SAVED_DEFAULTS = {**DEFAULTS, 'workspaceArchiveKeepDays': None, 'operationOutputKeepDays': None}
 POLICY = 'storage-cleanup-policy'
 OBSERVATION = 'storage-cleanup-observation'
@@ -33,6 +33,8 @@ def definitions(schema, string):
             'workspaceArchiveKeepDays': {'type': ['integer', 'null'], 'minimum': 1, 'maximum': 3650},
             'operationOutputKeepDays': {'type': ['integer', 'null'], 'minimum': 1, 'maximum': 3650},
             'providerPayloadKeepHours': {'type': ['integer', 'null'], 'minimum': 1, 'maximum': 8760},
+            'historyRevisionKeepDays': {'type': ['integer', 'null'], 'minimum': 1, 'maximum': 3650},
+            'clientViewKeepDays': {'type': ['integer', 'null'], 'minimum': 1, 'maximum': 3650},
         }, ['expectedRevision', 'enabled', 'keepDays', 'maxUnusedBytes'])),
         'storage.cleanup.applyPreset': ('Enable standing automatic cleanup for future temporary queued-test workspace copies (seven days) or settled operation output (30 days). Preserves other retention choices and existing promises. Available to the user and Full callers.', schema({
             'expectedRevision': {'type': 'integer', 'minimum': 0},
@@ -75,8 +77,8 @@ def read(app):
                 'scope': 'Unreferenced artifact files are collected separately while the app runs, after complete retained-reference validation. The cleanup policy run does not force this collector.',
                 'measurementNote': 'Completed-pass bytes describe successful file unlinks, not filesystem free space or a current reclaimable-size estimate. Counts reset when the app restarts; missing or incomplete results are not proof of zero work.',
             },
-            'scope': 'All workspaces on this Amplifier installation. Unused code and dependencies, explicitly temporary retired test workspace copies, settled operation output, and expired diagnostic provider recordings (12 hours by default, including one-shot pruning of legacy inline data.raw captures via Context Intelligence prune) are eligible.',
-            'preserved': 'Chats, structured transcripts and event metadata, working folders, saved test sources/results and outputs, request identities, current and rollback versions, uncertain work and unresolved task references are kept.'}
+            'scope': 'All workspaces on this Amplifier installation. Unused code and dependencies, explicitly temporary retired test workspace copies, settled operation output, disconnected client view state (30 days by default), settled history-revision bodies (7 days by default), and expired diagnostic provider recordings (12 hours by default, including one-shot pruning of legacy inline data.raw captures via Context Intelligence prune) are eligible.',
+            'preserved': 'Chats, structured transcripts and event metadata, working folders, saved test sources/results and outputs, request identities, no-replay edit receipts, current and rollback versions, uncertain work and unresolved task references are kept.'}
 
 
 def request_maintenance(app):
@@ -420,14 +422,34 @@ async def run(app, identity, *, expected_revision=None, automatic=False, authori
                     and settings.get('operationOutputKeepDays') is not None and policy(app) == settings):
                 result['operationOutput'] = await app.operations.expire_outputs(settings, after=operation_cursor, authority=authority)
                 result['operationOutputCursor'] = result['operationOutput']['nextCursor']
+            clients = getattr(app, 'clients', None)
+            client_days = settings.get('clientViewKeepDays', DEFAULTS['clientViewKeepDays'])
+            if (result['status'] == 'running' and clients is not None
+                    and hasattr(clients, 'prune_stale') and client_days is not None
+                    and policy(app) == settings):
+                async with app.lock:
+                    try:
+                        check(app, authority)
+                    except ValueError as exc:
+                        result.update(status='interrupted', detail=str(exc))
+                        raise
+                    if policy(app) == settings:
+                        # Report pruned SQLite client_views separately from removedFileBytes.
+                        result['clientViews'] = clients.prune_stale(max_age_days=client_days)
             if (result['status'] == 'running' and policy(app) == settings
                     and not update_retention.maintenance_blocked(app.update_manager)
                     and getattr(app, 'data_dir', None) is not None):
+                try:
+                    check(app, authority)
+                except ValueError as exc:
+                    result.update(status='interrupted', detail=str(exc))
+                    raise
                 from . import app_housekeeping
                 housekeeping = await app_housekeeping.run(
                     app,
                     budget_seconds=6.0 if not automatic else 4.0,
                     provider_payload_keep_hours=settings.get('providerPayloadKeepHours', DEFAULTS['providerPayloadKeepHours']),
+                    history_revision_keep_days=settings.get('historyRevisionKeepDays', DEFAULTS['historyRevisionKeepDays']),
                 )
                 result['housekeeping'] = housekeeping
                 result['removedFileBytes'] += housekeeping.get('reclaimedBytes', 0)
@@ -500,11 +522,15 @@ async def dispatch(app, action, args, origin, command_id, caller_session_id=None
             days = 7 if args['preset'] == 'temporary-test-workspaces' else current['workspaceArchiveKeepDays']
             operation_days = 30 if args['preset'] == 'temporary-operation-output' else current['operationOutputKeepDays']
             payload_hours = current.get('providerPayloadKeepHours', DEFAULTS['providerPayloadKeepHours'])
+            revision_days = current.get('historyRevisionKeepDays', DEFAULTS['historyRevisionKeepDays'])
+            client_days = current.get('clientViewKeepDays', DEFAULTS['clientViewKeepDays'])
         else:
             value = {name: args[name] for name in ('enabled', 'keepDays', 'maxUnusedBytes')}
             days = args.get('workspaceArchiveKeepDays', current.get('workspaceArchiveKeepDays'))
             operation_days = args.get('operationOutputKeepDays', current.get('operationOutputKeepDays'))
             payload_hours = args.get('providerPayloadKeepHours', current.get('providerPayloadKeepHours', DEFAULTS['providerPayloadKeepHours']))
+            revision_days = args.get('historyRevisionKeepDays', current.get('historyRevisionKeepDays', DEFAULTS['historyRevisionKeepDays']))
+            client_days = args.get('clientViewKeepDays', current.get('clientViewKeepDays', DEFAULTS['clientViewKeepDays']))
         if (type(value['enabled']) is not bool or type(value['keepDays']) is not int or not 0 <= value['keepDays'] <= 3650
                 or type(value['maxUnusedBytes']) is not int or not 0 <= value['maxUnusedBytes'] <= 2**53-1):
             raise AppError('Choose valid cleanup settings.', 400)
@@ -517,6 +543,12 @@ async def dispatch(app, action, args, origin, command_id, caller_session_id=None
         if payload_hours is not None and (type(payload_hours) is not int or not 1 <= payload_hours <= 8760):
             raise AppError('Choose provider payload retention between 1 and 8760 hours, or disable it.', 400)
         value['providerPayloadKeepHours'] = payload_hours
+        if revision_days is not None and (type(revision_days) is not int or not 1 <= revision_days <= 3650):
+            raise AppError('Choose history revision retention between 1 and 3650 days, or disable it.', 400)
+        value['historyRevisionKeepDays'] = revision_days
+        if client_days is not None and (type(client_days) is not int or not 1 <= client_days <= 3650):
+            raise AppError('Choose disconnected client view retention between 1 and 3650 days, or disable it.', 400)
+        value['clientViewKeepDays'] = client_days
         value['revision'] = current['revision'] + 1
         receipt = {'accepted': True, 'commandAction': action, 'result': {**read(app), 'policy': value}}
         if authority is not None:

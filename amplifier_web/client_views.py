@@ -6,14 +6,21 @@ task-local: an awaited action cannot borrow another browser's current selection.
 from __future__ import annotations
 
 import copy
-from collections.abc import MutableMapping
-from contextlib import contextmanager
-from contextvars import ContextVar
+import hashlib
 import ipaddress
 import json
+import math
 import re
 import time
 import uuid
+from collections import Counter
+from collections.abc import MutableMapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+
+def _json_digest(encoded: str) -> bytes:
+    return hashlib.sha256(encoded.encode('utf-8')).digest()
 
 
 LOCAL_KEYS = frozenset({"view", "selectedSessionId", "selectedWorkspaceId", "canvas", "canvasTabs", "deviceCommands"})
@@ -83,17 +90,48 @@ class ClientViews:
         self.records = {}
         self.saved = {}
         self.dirty = set()
-        self.saved_raw = {}
-        self._pending_raw = {}
+        self.saved_raw_digest = {}
+        self._pending_raw_digest = {}
         self.startup_selections = {}
         self.transport_meta = {}
+        self._bound_counts = Counter()
+        self._last_activity = {}
+        self._started_at = time.monotonic()
+        self._activity_baseline = None
         service.db.execute("CREATE TABLE IF NOT EXISTS client_views (id TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        for identity, value in service.db.execute("SELECT id,value FROM client_views"):
+        service.db.execute("CREATE TABLE IF NOT EXISTS client_views_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        existing_rows = service.db.execute("SELECT id,value FROM client_views").fetchall()
+        baseline_row = service.db.execute(
+            "SELECT value FROM client_views_meta WHERE key='activity_baseline'"
+        ).fetchone()
+        if baseline_row is not None:
+            try:
+                parsed_base = float(baseline_row[0])
+                if math.isfinite(parsed_base):
+                    self._activity_baseline = parsed_base
+            except (TypeError, ValueError):
+                pass
+        elif existing_rows:
+            # Existing pre-upgrade rows stored creation time rather than last use.
+            # Establish a one-time baseline so recently used pre-upgrade clients
+            # are never pruned immediately on upgrade.
+            self._activity_baseline = time.time()
+            was_in_tx = service.db.in_transaction
+            try:
+                service.db.execute(
+                    "INSERT OR IGNORE INTO client_views_meta VALUES ('activity_baseline', ?)",
+                    (repr(self._activity_baseline),),
+                )
+                if not was_in_tx:
+                    service.db.commit()
+            except Exception:
+                pass
+        for identity, value in existing_rows:
             self.records[identity] = json.loads(value)
             self.records[identity]["canvasTabs"] = self.records[identity].get("canvasTabs") or {}
             _sanitize_nav_status_collapsed(self.records[identity].get("view"))
             self.saved[identity] = value
-            self.saved_raw[identity] = json.dumps(self.records[identity])
+            self.saved_raw_digest[identity] = _json_digest(json.dumps(self.records[identity]))
             self.startup_selections[identity] = (
                 self.records[identity].get('selectedSessionId'),
                 self.records[identity].get('selectedWorkspaceId'))
@@ -128,10 +166,11 @@ class ClientViews:
         """
         if not isinstance(identity, str) or identity not in self.records:
             return
+        from urllib.parse import urlsplit
+
         from .browser_entry import _on_this_computer, loopback_host
         from .deployment import canonical_host, is_loopback
         from .setup_page import detect_platform
-        from urllib.parse import urlsplit
 
         meta = {}
         if request is not None:
@@ -253,7 +292,7 @@ class ClientViews:
                     record["view"]["panel"] = None
             if device is not None:
                 record['deviceOwner'] = device
-            record.update(kind=kind, updatedAt=time.time(), deviceCommands=[])
+            record.update(kind=kind, updatedAt=time.time(), activityTracked=True, deviceCommands=[])
             # A new document may restore its editor and preferences, but not an
             # uncommitted appearance preview or a collapsed Unread status section.
             record["view"]["themePreview"] = False
@@ -295,6 +334,13 @@ class ClientViews:
                     shell.update(preview=None, reported=None)
                     shell.pop('preferenceCommand', None)
                     self.service.shell.put("client", identity, shell)
+        else:
+            self._last_activity[identity] = time.time()
+            # Refresh persisted updatedAt when an existing client reattaches so
+            # 30-day inactivity expiry measures last use, not creation age.
+            self.records[identity]['updatedAt'] = self._last_activity[identity]
+            self.records[identity]['activityTracked'] = True
+            self.dirty.add(identity)
         # Retire the saved modal route on upgrade. Do not auto-open a new
         # Canvas document over a retained viewer or its edits; the existing
         # Overview/Chat info entry opens the inspector when requested.
@@ -305,8 +351,8 @@ class ClientViews:
         if 'navAge' not in view:
             # Import only the former builtin list choice, once. Prefer the list
             # being viewed; retain all other filters and custom module state.
-            from .shell_components import resolved
             from .chat_navigation import AGE_SECONDS, DEFAULT_AGE
+            from .shell_components import resolved
             shell = (self.service.shell.get('client', identity)
                      or (self.service.shell.get('client', resume) if resume else None) or {})
             composition = shell.get('composition', {'instances': []})
@@ -425,12 +471,24 @@ class ClientViews:
             if identity not in self.records:
                 from .errors import AppError
                 raise AppError("Attach this client before using the session service.", 409, code="client_not_attached")
-            self.reconcile(identity)
+            self._bound_counts[identity] += 1
+            self._last_activity[identity] = time.time()
+            try:
+                self.reconcile(identity)
+            except BaseException:
+                self._bound_counts[identity] -= 1
+                if self._bound_counts[identity] <= 0:
+                    self._bound_counts.pop(identity, None)
+                raise
         token = self.current.set(identity)
         try:
             yield
         finally:
             self.current.reset(token)
+            if identity is not None:
+                self._bound_counts[identity] -= 1
+                if self._bound_counts[identity] <= 0:
+                    self._bound_counts.pop(identity, None)
 
     def state(self, shared):
         identity = self.current.get()
@@ -697,7 +755,18 @@ class ClientViews:
         for identity in pending:
             self.remember_canvas(self.records[identity])
             self.selection_revision(identity)
-            self._pending_raw[identity] = json.dumps(self.records[identity])
+            raw_before = json.dumps(self.records[identity])
+            raw_digest = _json_digest(raw_before)
+            if self.saved_raw_digest.get(identity) != raw_digest:
+                # Refresh persisted updatedAt ONLY when the client record genuinely
+                # changed so 30-day inactivity tracks last use without churning SQLite
+                # on false-dirty reads.
+                now_ts = time.time()
+                self.records[identity]['updatedAt'] = now_ts
+                self.records[identity]['activityTracked'] = True
+                self._last_activity[identity] = now_ts
+                raw_digest = _json_digest(json.dumps(self.records[identity]))
+            self._pending_raw_digest[identity] = raw_digest
             value = copy.deepcopy(self.records[identity])
             # The artifact store already owns large bodies. A presentation
             # record keeps only the currently selected artifact and controls.
@@ -723,7 +792,7 @@ class ClientViews:
     def has_unsaved_changes(self):
         """True only if any dirty client record actually differs from its last acknowledged save.
 
-        Compares raw record JSON against saved_raw (so clients with Canvas
+        Compares raw record JSON digest against saved_raw_digest (so clients with Canvas
         documents whose bodies are externalized to contentResource in saved[]
         still match like-for-like) and prunes false-dirty read entries.
         """
@@ -734,10 +803,11 @@ class ClientViews:
             if record is None:
                 self.dirty.discard(identity)
                 continue
-            baseline = self.saved_raw.get(identity)
-            if baseline is None:
-                baseline = self.saved.get(identity)
-            if baseline is not None and json.dumps(record) == baseline:
+            baseline_digest = self.saved_raw_digest.get(identity)
+            if baseline_digest is None:
+                saved = self.saved.get(identity)
+                baseline_digest = _json_digest(saved) if saved is not None else None
+            if baseline_digest is not None and _json_digest(json.dumps(record)) == baseline_digest:
                 self.dirty.discard(identity)
                 continue
             return True
@@ -746,9 +816,138 @@ class ClientViews:
     def acknowledge(self, written):
         self.saved.update(written)
         for identity in written:
-            raw = self._pending_raw.pop(identity, None)
-            if raw is not None:
-                self.saved_raw[identity] = raw
+            digest = self._pending_raw_digest.pop(identity, None)
+            if digest is not None:
+                self.saved_raw_digest[identity] = digest
             elif identity in self.records:
-                self.saved_raw[identity] = json.dumps(self.records[identity])
+                self.saved_raw_digest[identity] = _json_digest(json.dumps(self.records[identity]))
         self.dirty.difference_update(written)
+
+    def prune_stale(self, *, max_age_days=30, now=None, startup_grace_seconds=300):
+        """Prune disconnected client_views untouched for more than `max_age_days`.
+
+        Caller must hold `service.lock`. Never prunes connected clients (SSE or
+        ink-overlay streams), in-flight bound clients, dirty clients, clients with
+        pending question attachments (or pointing to a custodian with pending
+        question attachments), transitive `questionAttachmentClientId` custodians
+        of retained clients, clients missing a valid numeric timestamp, or the
+        final remaining client record (preventing legacy pre-client fallback).
+        """
+        if max_age_days is None or max_age_days < 0:
+            return {'removed': 0, 'reclaimedBytes': 0}
+        if startup_grace_seconds and (time.monotonic() - self._started_at) < startup_grace_seconds:
+            return {'removed': 0, 'reclaimedBytes': 0}
+        db = getattr(self.service, 'db', None)
+        if db is None or db.in_transaction or len(self.records) <= 1:
+            return {'removed': 0, 'reclaimedBytes': 0}
+        now = time.time() if now is None else now
+        cutoff = now - max_age_days * 86400
+
+        connected = set(getattr(self.service, 'queue_clients', {}).values())
+        ink = getattr(self.service, 'ink_overlay', None)
+        ink_subs = getattr(ink, '_subscribers', None) if ink is not None else None
+        if isinstance(ink_subs, dict):
+            for key, sub in ink_subs.items():
+                if isinstance(sub, dict) and isinstance(sub.get('client_id'), str):
+                    connected.add(sub['client_id'])
+                elif isinstance(key, str):
+                    connected.add(key)
+        connected.update(self._bound_counts.keys())
+        current = self.current.get()
+        if current is not None:
+            connected.add(current)
+
+        def _activity_ts(identity, record):
+            ts = record.get('updatedAt')
+            if ts is None:
+                ts = record.get('lastSeen')
+            if ts is None:
+                ts = record.get('createdAt')
+            if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
+                return None
+            # Pre-upgrade records (without activityTracked=True) only recorded
+            # creation time, not last use. Bound their age by the upgrade baseline.
+            if record.get('activityTracked') is not True and self._activity_baseline is not None:
+                ts = max(ts, self._activity_baseline)
+            mem = self._last_activity.get(identity)
+            if isinstance(mem, (int, float)) and math.isfinite(mem) and mem > ts:
+                return mem
+            return ts
+
+        custodians_with_qattach = {
+            cid for cid, rec in self.records.items()
+            if isinstance(rec, dict) and rec.get('questionAttachments')
+        }
+
+        retained = set()
+        candidates = []  # (activity_ts, identity)
+        for identity, record in list(self.records.items()):
+            if identity in connected or identity in self.dirty:
+                retained.add(identity)
+                continue
+            if not isinstance(record, dict) or identity in custodians_with_qattach:
+                retained.add(identity)
+                continue
+            custodian = record.get('questionAttachmentClientId')
+            if isinstance(custodian, str) and custodian in custodians_with_qattach:
+                retained.add(identity)
+                continue
+            ts = _activity_ts(identity, record)
+            if ts is None or ts > cutoff:
+                retained.add(identity)
+                continue
+            candidates.append((ts, identity))
+
+        if not candidates:
+            return {'removed': 0, 'reclaimedBytes': 0}
+
+        # Never empty client_views: keep at least the single most recently active
+        # client record so legacy pre-client heuristics never reopen after cleanup.
+        if not retained:
+            candidates.sort(key=lambda item: (item[0], item[1]))
+            _, newest = candidates.pop()
+            retained.add(newest)
+
+        # Protect transitive questionAttachmentClientId custodians referenced by any retained client.
+        queue = list(retained)
+        while queue:
+            cid = queue.pop()
+            rec = self.records.get(cid)
+            custodian = rec.get('questionAttachmentClientId') if isinstance(rec, dict) else None
+            if isinstance(custodian, str) and custodian in self.records and custodian not in retained:
+                retained.add(custodian)
+                queue.append(custodian)
+
+        expired = [cid for _ts, cid in candidates if cid not in retained]
+        if not expired:
+            return {'removed': 0, 'reclaimedBytes': 0}
+
+        reclaimed = 0
+        try:
+            for cid in expired:
+                saved = self.saved.get(cid)
+                reclaimed += len(saved.encode('utf-8')) if isinstance(saved, str) else 0
+                db.execute("DELETE FROM client_views WHERE id = ?", (cid,))
+            db.commit()
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            return {'removed': 0, 'reclaimedBytes': 0}
+
+        snapshots = getattr(self.service, '_client_snapshots', None)
+        snapshot_prefs = getattr(self.service, '_client_snapshot_preferences', None)
+        for cid in expired:
+            self.records.pop(cid, None)
+            self.saved.pop(cid, None)
+            self.saved_raw_digest.pop(cid, None)
+            self._pending_raw_digest.pop(cid, None)
+            self.startup_selections.pop(cid, None)
+            self.transport_meta.pop(cid, None)
+            self._last_activity.pop(cid, None)
+            if isinstance(snapshots, dict):
+                snapshots.pop(cid, None)
+            if isinstance(snapshot_prefs, dict):
+                snapshot_prefs.pop(cid, None)
+        return {'removed': len(expired), 'reclaimedBytes': reclaimed}
