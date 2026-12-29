@@ -33,7 +33,7 @@ try{
  await page.goto(base+'/');await page.waitForSelector('#amp-one');
  await expect(page.locator('.a-adaptive-home')).toBeVisible();
  await page.getByRole('button',{name:'Open navigation',exact:true}).click();
- await page.getByRole('button',{name:'Settings test',exact:true}).click();
+ await page.locator('#workspace-navigation').getByRole('button',{name:'Settings test',exact:true}).click();
  await page.waitForFunction(()=>document.title==='Settings test - '+window.amplifier.getState().instanceBranding.name);
  const initialBranding=await page.evaluate(()=>window.amplifier.getState().instanceBranding);
  assert.equal(initialBranding.colorMode,'appearance');

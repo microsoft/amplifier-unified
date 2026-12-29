@@ -632,7 +632,7 @@ try{
  await expect.poll(async()=>{
   const s=await state(),setup=s.setup||{},draft=s.view.providerEditor||{};
   const provider=(setup.providers||[]).find(row=>row.enabled!==false&&row.id===draft.id);
-  return setup.operations?.['providers.list:']?.phase==='ready'&&!!setup.providersLoadedAt&&
+  return (setup.operations?.['global\nproviders.list:']||setup.operations?.['providers.list:'])?.phase==='ready'&&!!setup.providersLoadedAt&&
    !!provider&&draft.selectionKey===provider.id&&draft.config===JSON.stringify(provider.config||{},null,2);
  }).toBe(true);
  await expect(settings.getByRole('button',{name:'Refresh providers',exact:true})).toBeEnabled();
@@ -827,10 +827,10 @@ try{
   assert.equal(measurement.text,'');assert.equal(measurement.native,true);assert.equal(measurement.insideModes,true);
   assert.equal(measurement.sameRow,true);assert.equal(measurement.contained,true);assert.equal(measurement.hit,true);
   // Current compact sidebar's authored target, not the retired full-width row.
-  // Narrow fine-pointer CSS sets height44; its inherited minimum remains36.
-  // Coarse input explicitly sets both. The actual target is checked separately.
-  assert.equal(measurement.style.minHeight,measurement.coarse?'44px':'36px');
-  assert.equal(measurement.box.width,measurement.coarse?44:32);
+  // Both narrow viewports (<=640px) and coarse pointers enforce 44px touch targets.
+  const touchSized=width<=640||measurement.coarse;
+  assert.equal(measurement.style.minHeight,touchSized?'44px':'36px');
+  assert.equal(measurement.box.width,touchSized?44:32);
   assert.equal(measurement.style.borderRadius,'7px');
   for(const key of ['paddingTop','paddingRight','paddingBottom','paddingLeft'])assert.equal(measurement.style[key],'6px');
   assert.deepEqual(measurement.icon,{width:17,height:17});
