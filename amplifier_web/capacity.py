@@ -10,7 +10,7 @@ import math
 import time
 
 from .token_usage import with_gross_tokens
-from .execution_working_set import current as current_execution, readonly as execution_snapshot, refresh_usage as refresh_session_usage
+from .execution_working_set import current as current_execution, readonly as execution_snapshot, refresh_usage as refresh_session_usage, working as working_execution
 
 METRICS = ('inputTokens', 'outputTokens', 'totalTokens', 'grossInputTokens', 'grossTotalTokens', 'reasoningTokens', 'cacheReadTokens', 'cacheWriteTokens', 'costUsd')
 LIVE = {'running', 'working', 'starting', 'queued', 'retrying', 'pending'}
@@ -365,11 +365,27 @@ async def admission(service, session_id, args, *, guard=None, queue_turn=None, o
             session['capacityProducerId'] = producer
             service._save_changes(sessions={session_id})
         policy = saved_policy(service, session_id)
-        history = execution_snapshot(session)
-        if any(prior.get('id') == row.get('id') for prior in history.get('nodes', []) + history.get('retiredUsageNodes', [])):
-            return {'allowed': False, 'state': 'paused', 'budgetRevision': policy['revision'],
-                    'reasons': ['This model-call ID was already admitted; its outcome must not be replayed']}
-        usage = usage_snapshot(session, admission_only=not policy.get('enabled'), _tree=history)
+        fast = None
+        owner = working_execution(session) if isinstance(row.get('id'), str) and row['id'] else None
+        if owner is not None:
+            fast = owner.admission_check(session, row['id'], need_usage_metrics=bool(policy.get('enabled')))
+        if fast is not None:
+            is_duplicate, in_flight = fast
+            if is_duplicate:
+                return {'allowed': False, 'state': 'paused', 'budgetRevision': policy['revision'],
+                        'reasons': ['This model-call ID was already admitted; its outcome must not be replayed']}
+            if in_flight is not None:
+                history = None
+                usage = {'metrics': {}, 'receipts': in_flight}
+            else:
+                history = execution_snapshot(session)
+                usage = usage_snapshot(session, admission_only=not policy.get('enabled'), _tree=history)
+        else:
+            history = execution_snapshot(session)
+            if any(prior.get('id') == row.get('id') for prior in history.get('nodes', []) + history.get('retiredUsageNodes', [])):
+                return {'allowed': False, 'state': 'paused', 'budgetRevision': policy['revision'],
+                        'reasons': ['This model-call ID was already admitted; its outcome must not be replayed']}
+            usage = usage_snapshot(session, admission_only=not policy.get('enabled'), _tree=history)
         result = {**evaluate(policy, usage), 'budgetRevision': policy['revision']}
         for key in ('assignmentId', 'assignmentRevision', 'assignmentReservation'):
             row.pop(key, None)  # Assignment authority is selected by the host.
@@ -396,7 +412,7 @@ async def admission(service, session_id, args, *, guard=None, queue_turn=None, o
             ingest(session, row)
             # Drop temporary local references to the execution tree before saving so
             # exclusively_owned() can promote newly-large plain trees to WorkingExecution.
-            nodes = history = usage = prior = None
+            nodes = history = usage = prior = fast = owner = None
             try:
                 service._save_changes(sessions={session_id})
             except BaseException:

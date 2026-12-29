@@ -148,11 +148,200 @@ class WorkingExecution:
         # Without a matching operation-local binding, the normal read detaches.
         return self._complete(detach_current=True, borrow_stored=True)
 
+    def _v3_budget(self):
+        if self._expected_generation is None:
+            return None
+        from . import execution_store
+        return execution_store.ReadBudget(expected_generation=self._expected_generation)
+
     def _native_activity_v3_turns(self):
         """Read only turns for v3 native-activity selection without materializing nodes."""
         if self.reference.get('executionProjection') != 3:
             return None
         return self._complete(detach_current=True, collections=('turns',), borrow_stored=True)
+
+    def _native_activity_v3_has_native_history_nodes(self, *, check_nodes: bool = True):
+        """Check whether any live/stored v3 node has truthy `nativeHistory`, enforcing ReadBudget."""
+        if self.reference.get('executionProjection') != 3:
+            return None
+        from . import execution_store
+        import sqlite3
+
+        if check_nodes and any(row.get('nativeHistory') for row in self.current['nodes']):
+            return True
+        try:
+            overridden = {records.key('nodes', row) for row in self.current['nodes']} if check_nodes else set()
+        except ValueError:
+            return None
+        deleted = self.admitted['nodes'] - overridden if check_nodes else set()
+        try:
+            return execution_store.has_native_history_nodes(
+                self.db,
+                self.reference,
+                owner=self.owner,
+                budget=self._v3_budget(),
+                overridden=overridden,
+                deleted=deleted,
+                check_nodes=check_nodes,
+            )
+        except sqlite3.Error:
+            return None
+
+    def admission_check(self, session, call_id, *, need_usage_metrics: bool):
+        """Fast SQLite v3 duplicate-ID + in-flight check for capacity.admission().
+
+        Returns ``None`` when a fallback to full ``execution_snapshot()`` is needed,
+        otherwise ``(is_duplicate, in_flight_receipts_or_none)``.
+        """
+        if self.reference.get('executionProjection') != 3:
+            return None
+        if not isinstance(call_id, str) or not call_id:
+            return None
+        from . import execution_store
+        from .capacity import LIVE
+        import sqlite3
+
+        try:
+            cur_nodes = {records.key('nodes', r): r for r in self.current['nodes']}
+            cur_retired = {records.key('retiredUsageNodes', r): r for r in self.current['retiredUsageNodes']}
+        except ValueError:
+            return None
+        del_nodes = self.admitted['nodes'] - cur_nodes.keys()
+        del_retired = self.admitted['retiredUsageNodes'] - cur_retired.keys()
+        budget = self._v3_budget()
+
+        # 1. Duplicate call-ID check across resident overlay + SQLite v3 indexes.
+        in_overlay = any(r.get('id') == call_id for r in self.current['nodes']) or any(
+            r.get('id') == call_id for r in self.current['retiredUsageNodes']
+        )
+        if in_overlay and budget is None:
+            return True, None
+        try:
+            if execution_store.has_call_id(
+                self.db,
+                self.reference,
+                call_id,
+                owner=self.owner,
+                budget=budget,
+                deleted_nodes=del_nodes,
+                deleted_retired=del_retired,
+            ) or in_overlay:
+                return True, None
+        except sqlite3.Error:
+            return None
+
+        if need_usage_metrics:
+            return False, None
+
+        # 2. Budget disabled: only `inFlightCalls` matters. Because capacity.LIVE is
+        #    a strict subset of execution.LIVE_PHASES, every LIVE row has active=1 in
+        #    SQLite (or sits in self.current).
+        try:
+            stored_active = execution_store.read_active_admission_rows(
+                self.db, self.reference, owner=self.owner, budget=budget,
+            )
+        except sqlite3.Error:
+            return None
+
+        active_rows = {'nodes': [], 'retiredUsageNodes': []}
+        for kind, cur_map, del_set in (
+            ('nodes', cur_nodes, del_nodes),
+            ('retiredUsageNodes', cur_retired, del_retired),
+        ):
+            for ident, row in stored_active[kind]:
+                if ident in cur_map or ident in del_set:
+                    continue
+                active_rows[kind].append(row)
+            active_rows[kind].extend(self.current[kind])
+
+        root = session['id']
+        combined_active = active_rows['nodes'] + active_rows['retiredUsageNodes']
+        known_descendants = {root}
+        for row in combined_active:
+            if row.get('rootSessionId') != root:
+                continue
+            if row.get('kind') == 'worker' or (row.get('kind') == 'llm' and row.get('admittedAt')):
+                if row.get('sessionId'):
+                    known_descendants.add(row['sessionId'])
+
+        live_pairs = {}
+        for row in combined_active:
+            if (
+                row.get('kind') == 'llm'
+                and row.get('rootSessionId') == root
+                and row.get('id')
+                and row.get('phase') in LIVE
+                and not row.get('endedAt')
+            ):
+                cand_sid = row.get('sessionId')
+                if not cand_sid:
+                    continue
+                if cand_sid not in known_descendants:
+                    # An inactive historical worker/admitted-llm or cold workers row
+                    # could authorize this child session; fall back for exact parity.
+                    return None
+                live_pairs[(cand_sid, row['id'])] = None
+
+        if not live_pairs:
+            return False, []
+
+        # Resolve exact winning revision across BOTH `nodes` and `retiredUsageNodes`
+        # (including inactive/completed counterparts!) for each live candidate pair.
+        in_flight = []
+        for cand_sid, cand_id in live_pairs:
+            matched = []
+            node_ident = json.dumps([cand_id], ensure_ascii=False, separators=(',', ':'))
+            if node_ident in cur_nodes:
+                cand = cur_nodes[node_ident]
+            elif node_ident in del_nodes:
+                cand = None
+            else:
+                try:
+                    cand = execution_store.read_record(
+                        self.db, self.reference, 'nodes', node_ident, owner=self.owner, budget=budget,
+                    )
+                except sqlite3.Error:
+                    return None
+            if (
+                cand is not None
+                and cand.get('kind') == 'llm'
+                and cand.get('rootSessionId') == root
+                and cand.get('sessionId') == cand_sid
+            ):
+                matched.append(cand)
+
+            ret_ident = json.dumps([cand_sid, cand_id], ensure_ascii=False, separators=(',', ':'))
+            if ret_ident in cur_retired:
+                cand = cur_retired[ret_ident]
+            elif ret_ident in del_retired:
+                cand = None
+            else:
+                try:
+                    cand = execution_store.read_record(
+                        self.db, self.reference, 'retiredUsageNodes', ret_ident, owner=self.owner, budget=budget,
+                    )
+                except sqlite3.Error:
+                    return None
+            if (
+                cand is not None
+                and cand.get('kind') == 'llm'
+                and cand.get('rootSessionId') == root
+                and cand.get('sessionId') == cand_sid
+            ):
+                matched.append(cand)
+
+            best = None
+            for cand in matched:
+                if best is None or not (
+                    (cand.get('revision', 0), bool(cand.get('endedAt')))
+                    < (best.get('revision', 0), bool(best.get('endedAt')))
+                ):
+                    best = cand
+            if best is not None and best.get('phase') in LIVE and not best.get('endedAt'):
+                # Return a detached minimal receipt dict so we never retain an alias
+                # into self.current across service._save_changes().
+                in_flight.append({'phase': best.get('phase'), 'endedAt': best.get('endedAt')})
+        return False, in_flight
 
     def _native_activity_v3_rollup(self):
         """Return exact llm rollup if no v3 node has nativeHistory, else None."""

@@ -940,6 +940,87 @@ def has_any_identities(
     return False
 
 
+def has_call_id(
+    db,
+    reference,
+    call_id: str,
+    *,
+    owner=None,
+    budget: ReadBudget | None = None,
+    deleted_nodes=(),
+    deleted_retired=(),
+) -> bool:
+    """Return True if `call_id` exists in stored `nodes` or `retiredUsageNodes`."""
+    sid, meta = _verify_header(db, reference, owner=owner, budget=budget)
+    if budget is not None:
+        _read_fields_checked(db, sid, meta[12], budget=budget)
+    node_identity = json.dumps([call_id], ensure_ascii=False, separators=(',', ':'))
+    if node_identity not in deleted_nodes:
+        hit = db.execute(
+            "SELECT 1 FROM execution_rows WHERE session_id=? AND kind='nodes' AND identity=? LIMIT 1",
+            (sid, node_identity),
+        ).fetchone()
+        if hit is not None:
+            return True
+    retired_suffix = ',' + json.dumps(call_id, ensure_ascii=False, separators=(',', ':')) + ']'
+    for (ident,) in db.execute(
+        "SELECT identity FROM execution_rows "
+        "WHERE session_id=? AND kind='retiredUsageNodes' AND instr(identity, ?) > 0",
+        (sid, retired_suffix),
+    ):
+        if ident in deleted_retired:
+            continue
+        parsed = json.loads(ident)
+        if isinstance(parsed, list) and len(parsed) == 2 and parsed[1] == call_id:
+            return True
+    return False
+
+
+def read_active_admission_rows(
+    db, reference, *, owner=None, budget: ReadBudget | None = None,
+) -> dict[str, list[tuple[str, dict]]]:
+    """Read active (`active=1`) nodes and retiredUsageNodes via the partial index."""
+    sid, meta = _verify_header(db, reference, owner=owner, budget=budget)
+    if budget is not None:
+        _read_fields_checked(db, sid, meta[12], budget=budget)
+    out: dict[str, list[tuple[str, dict]]] = {'nodes': [], 'retiredUsageNodes': []}
+    for kind, ident, text in db.execute(
+        "SELECT kind, identity, value FROM execution_rows "
+        "WHERE session_id=? AND kind IN ('nodes', 'retiredUsageNodes') AND active=1 ORDER BY seq",
+        (sid,),
+    ):
+        out[kind].append((ident, json.loads(text)))
+    return out
+
+
+def has_native_history_nodes(
+    db,
+    reference,
+    *,
+    owner=None,
+    budget: ReadBudget | None = None,
+    overridden=(),
+    deleted=(),
+    check_nodes: bool = True,
+) -> bool:
+    """Return True if any non-overridden, non-deleted stored node has truthy `nativeHistory`."""
+    sid, meta = _verify_header(db, reference, owner=owner, budget=budget)
+    if budget is not None:
+        _read_fields_checked(db, sid, meta[12], budget=budget)
+    if not check_nodes:
+        return False
+    for ident, text in db.execute(
+        "SELECT identity, value FROM execution_rows "
+        "WHERE session_id=? AND kind='nodes' AND instr(value, 'nativeHistory') > 0",
+        (sid,),
+    ):
+        if ident in overridden or ident in deleted:
+            continue
+        if json.loads(text).get('nativeHistory'):
+            return True
+    return False
+
+
 def read_active(db, reference, *, owner=None, budget: ReadBudget | None = None) -> dict:
     sid, meta = _verify_header(db, reference, owner=owner, budget=budget)
     result = _read_fields_checked(db, sid, meta[12], budget=budget)
