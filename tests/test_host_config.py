@@ -368,6 +368,8 @@ class HostSettingsTests(unittest.TestCase):
                     'apiToken': 'camel-api-secret',
                     'tokens': 'plural-tokens-secret',
                     'token_value': 'token-value-secret',
+                    'cached_auth_tokens': 'cached-auth-tokens-secret',
+                    'input_session_tokens': 'input-session-tokens-secret',
                     'max_tokens': 100000,
                     'max_output_tokens': 4096,
                     'max_input_tokens': 64000,
@@ -386,6 +388,7 @@ class HostSettingsTests(unittest.TestCase):
             'bearer-secret', 'session-secret', 'client-secret',
             'camel-access-secret', 'camel-refresh-secret', 'camel-auth-secret',
             'camel-api-secret', 'plural-tokens-secret', 'token-value-secret',
+            'cached-auth-tokens-secret', 'input-session-tokens-secret',
         ):
             self.assertNotIn(secret, serialized)
         self.assertEqual(value['tools'][0]['config']['visibility']['visibility_token_budget'], 2500)
@@ -395,6 +398,7 @@ class HostSettingsTests(unittest.TestCase):
         for secret_key in (
             'token', 'auth_token', 'access_token', 'bearer_token', 'session_token', 'client_token',
             'accessToken', 'refreshToken', 'authToken', 'apiToken', 'tokens', 'token_value',
+            'cached_auth_tokens', 'input_session_tokens',
         ):
             self.assertEqual(cfg[secret_key], '[REDACTED]', secret_key)
         self.assertEqual(cfg['max_tokens'], 100000)

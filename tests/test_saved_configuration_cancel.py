@@ -438,3 +438,53 @@ async def test_user_stop_and_cancel_records_uncertain_receipt_on_cancelled_error
     assert fresh['accepted'] is True
     assert fresh['result']['state']['phase'] == 'cancelled'
     assert fresh['result']['stopOutcome'] == {'attempted': True, 'stopped': True}
+
+
+async def test_user_stop_and_cancel_releases_reservations_on_pending_receipt_db_error(process_boundary, monkeypatch):
+    import sqlite3
+    b = process_boundary
+    original = await saved_readback_mismatch(b)
+    stops = []
+    real_stop = b.runtime.stop
+    real_db = b.app.db
+    fail_insert = True
+
+    class FailingPendingDb:
+        def execute(self, sql, *args, **kwargs):
+            if fail_insert and 'INSERT INTO commands' in sql:
+                raise sqlite3.OperationalError('database is locked')
+            return real_db.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(real_db, name)
+
+    async def spy_stop(sid, **kwargs):
+        stops.append((sid, kwargs))
+        return await real_stop(sid, **kwargs)
+
+    monkeypatch.setattr(b.runtime, 'stop', spy_stop)
+    monkeypatch.setattr(b.app, 'db', FailingPendingDb())
+    args = {
+        'sessionId': b.owner['id'], 'operationId': original['id'],
+        'expectedRevision': original['revision'], 'stopIdleWorker': True,
+    }
+    with pytest.raises(sqlite3.OperationalError, match='database is locked'):
+        await b.app.dispatch('configuration.operation.cancel', args, command_id='db-err-stop-cancel')
+
+    assert not stops
+    assert b.owner['id'] in b.runtime.workers
+    assert operation(b) == original
+    assert b.owner['configurationBusy']
+    assert not b.app._active_stop_cancels
+    assert not b.app._active_stop_cancel_commands
+
+    # Once DB recovers, retrying the same command_id succeeds cleanly.
+    fail_insert = False
+    recovered = await b.app.dispatch('configuration.operation.cancel', args, command_id='db-err-stop-cancel')
+    assert recovered['accepted'] is True
+    assert recovered['result']['state']['phase'] == 'cancelled'
+    assert recovered['result']['stopOutcome'] == {'attempted': True, 'stopped': True}
+    assert len(stops) == 1
+    assert b.owner['id'] not in b.runtime.workers
+    assert not b.app._active_stop_cancels
+    assert not b.app._active_stop_cancel_commands

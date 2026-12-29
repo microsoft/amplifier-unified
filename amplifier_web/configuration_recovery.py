@@ -428,9 +428,7 @@ def check_saved_effect(management, session, record, attempt=None, observed=None)
     saved = json.loads(path.read_text())
     checkpoint("saved_comparison")
     matches = management.configuration_readback_matches(
-        record['request']['config'], saved, home=management.service.data_dir,
-        execution_workspace=session.get('workingDirectory') or session.get('workspace'),
-        history_workspace=session.get('workspace'))
+        record['request']['config'], saved, home=management.service.data_dir)
     saved_comparison(matches)
     if not matches:
         raise PredicateFailure("saved_comparison", 'The saved configuration changed after application; its operation remains unresolved.')
@@ -580,17 +578,25 @@ async def stop_and_cancel(service, args, origin, caller, command_id, fingerprint
     def _write_command_receipt(payload):
         if not command_id:
             return
-        existing = service.db.execute(
-            'SELECT fingerprint,receipt FROM commands WHERE id=?', (command_id,)).fetchone()
-        if existing is None:
-            service.db.execute(
-                'INSERT INTO commands VALUES(?,?,?)', (command_id, fingerprint, json.dumps(payload)))
-        elif existing[0] == fingerprint:
-            service.db.execute(
-                'UPDATE commands SET receipt=? WHERE id=?', (json.dumps(payload), command_id))
-        else:
-            raise AppError('This command ID was already used with different contents.', 409)
-        service.db.commit()
+        try:
+            existing = service.db.execute(
+                'SELECT fingerprint,receipt FROM commands WHERE id=?', (command_id,)).fetchone()
+            if existing is None:
+                service.db.execute(
+                    'INSERT INTO commands VALUES(?,?,?)', (command_id, fingerprint, json.dumps(payload)))
+            elif existing[0] == fingerprint:
+                service.db.execute(
+                    'UPDATE commands SET receipt=? WHERE id=?', (json.dumps(payload), command_id))
+            else:
+                raise AppError('This command ID was already used with different contents.', 409)
+            service.db.commit()
+        except Exception:
+            if getattr(service.db, 'in_transaction', False):
+                try:
+                    service.db.rollback()
+                except Exception:
+                    pass
+            raise
 
     def _record_pending():
         pending = {
@@ -663,63 +669,57 @@ async def stop_and_cancel(service, args, origin, caller, command_id, fingerprint
     op_key = None
     reserved_op = False
     reserved_cmd = False
-    async with service.lock:
-        if expected_revision is not None and getattr(service, '_progress_dirty', False):
-            service._commit_pending_progress()
-        if command_id:
-            if command_id in active_commands:
-                if active_commands[command_id] != fingerprint:
-                    raise AppError('This command ID was already used with different contents.', 409)
-                raise AppError('This configuration stop-and-cancel command is already in progress.', 409)
-            previous = service.db.execute('SELECT fingerprint,receipt FROM commands WHERE id=?', (command_id,)).fetchone()
-            if previous:
-                if previous[0] != fingerprint:
-                    raise AppError('This command ID was already used with different contents.', 409)
-                if include_state and getattr(service, '_progress_dirty', False):
-                    service._commit_pending_progress()
-                return {**json.loads(previous[1]), **({'state': service.browser_state()} if include_state else {}), 'duplicate': True}
-        if admission_check is not None:
-            admission_check()
-        if expected_revision is not None and expected_revision != service.state['revision']:
-            raise AppError('The app changed. Refresh its state and retry.', 409)
-        try:
-            session = service._session(args['sessionId'])
-            sid = session['id']
-            op_key = (sid, args['operationId'])
-            if op_key in active_ops:
-                raise ValueError('A stop-and-cancel operation is already in progress for this configuration operation.')
-            record = management.configuration_record(sid, args['operationId'])
-            _check_cancellation_predicates(management, session, record, args, None, origin=origin)
-            busy, running = _worker_activity(service.runtime, sid)
-            if busy:
-                raise ValueError('Wait for this chat and its workers to settle before continuing.')
-            if not running:
-                stop_outcome = {'attempted': False, 'workerAlreadyStopped': True, 'stopped': True}
-                result = cancel(management, session, record, args, None, origin, caller)
-                return _record_acceptance(result, stop_outcome)
-            if session.get('status') not in {'idle', 'ready', 'error'} or not callable(getattr(service.runtime, 'stop', None)):
-                raise ValueError('Only an idle worker can be stopped to cancel a pending configuration operation.')
-            active_ops.add(op_key)
-            reserved_op = True
-            if command_id:
-                active_commands[command_id] = fingerprint
-                reserved_cmd = True
-                _record_pending()
-            stop_needed = True
-        except (ValueError, OSError, KeyError, TypeError, RuntimeError, AppError) as exc:
-            if reserved_op:
-                active_ops.discard(op_key)
-                reserved_op = False
-            if reserved_cmd:
-                active_commands.pop(command_id, None)
-                reserved_cmd = False
-            message = ('Configuration recovery refused: ' + str(exc) if isinstance(exc, (ValueError, RuntimeError, AppError))
-                else 'Configuration recovery could not verify authority or retained evidence. Nothing was retried.')
-            status = exc.status if isinstance(exc, AppError) else 409
-            _record_rejection(status, message, category='recovery_refused')
-            raise AppError(message, status) from None
-
     try:
+        async with service.lock:
+            if expected_revision is not None and getattr(service, '_progress_dirty', False):
+                service._commit_pending_progress()
+            if command_id:
+                if command_id in active_commands:
+                    if active_commands[command_id] != fingerprint:
+                        raise AppError('This command ID was already used with different contents.', 409)
+                    raise AppError('This configuration stop-and-cancel command is already in progress.', 409)
+                previous = service.db.execute('SELECT fingerprint,receipt FROM commands WHERE id=?', (command_id,)).fetchone()
+                if previous:
+                    if previous[0] != fingerprint:
+                        raise AppError('This command ID was already used with different contents.', 409)
+                    if include_state and getattr(service, '_progress_dirty', False):
+                        service._commit_pending_progress()
+                    return {**json.loads(previous[1]), **({'state': service.browser_state()} if include_state else {}), 'duplicate': True}
+            if admission_check is not None:
+                admission_check()
+            if expected_revision is not None and expected_revision != service.state['revision']:
+                raise AppError('The app changed. Refresh its state and retry.', 409)
+            try:
+                session = service._session(args['sessionId'])
+                sid = session['id']
+                op_key = (sid, args['operationId'])
+                if op_key in active_ops:
+                    raise ValueError('A stop-and-cancel operation is already in progress for this configuration operation.')
+                record = management.configuration_record(sid, args['operationId'])
+                _check_cancellation_predicates(management, session, record, args, None, origin=origin)
+                busy, running = _worker_activity(service.runtime, sid)
+                if busy:
+                    raise ValueError('Wait for this chat and its workers to settle before continuing.')
+                if not running:
+                    stop_outcome = {'attempted': False, 'workerAlreadyStopped': True, 'stopped': True}
+                    result = cancel(management, session, record, args, None, origin, caller)
+                    return _record_acceptance(result, stop_outcome)
+                if session.get('status') not in {'idle', 'ready', 'error'} or not callable(getattr(service.runtime, 'stop', None)):
+                    raise ValueError('Only an idle worker can be stopped to cancel a pending configuration operation.')
+                active_ops.add(op_key)
+                reserved_op = True
+                if command_id:
+                    active_commands[command_id] = fingerprint
+                    reserved_cmd = True
+                    _record_pending()
+                stop_needed = True
+            except (ValueError, OSError, KeyError, TypeError, RuntimeError, AppError) as exc:
+                message = ('Configuration recovery refused: ' + str(exc) if isinstance(exc, (ValueError, RuntimeError, AppError))
+                    else 'Configuration recovery could not verify authority or retained evidence. Nothing was retried.')
+                status = exc.status if isinstance(exc, AppError) else 409
+                _record_rejection(status, message, category='recovery_refused')
+                raise AppError(message, status) from None
+
         # Phase 2 (Effect 1): Stop the exact idle native worker outside service.lock.
         if stop_needed:
             try:

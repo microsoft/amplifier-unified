@@ -31,6 +31,7 @@ _NON_SECRET_TOKEN_KEYS = frozenset({
     "max_tokens",
     "max_output_tokens",
     "max_input_tokens",
+    "summary_max_output_tokens",
     "context_tokens",
     "context_window_tokens",
     "prompt_tokens",
@@ -40,34 +41,25 @@ _NON_SECRET_TOKEN_KEYS = frozenset({
     "total_tokens",
     "cache_tokens",
     "cached_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
     "thinking_tokens",
     "reasoning_tokens",
+    "thought_tokens",
+    "estimated_input_tokens",
+    "input_limit_tokens",
+    "measured_input_tokens",
+    "semantic_input_tokens",
+    "context_input_tokens",
+    "native_input_tokens",
 })
 _NON_SECRET_TOKEN_SUFFIXES = (
     "_token_budget",
     "_token_limit",
     "_token_count",
     "_token_meter",
-)
-_NON_SECRET_TOKENS_PREFIXES = (
-    "max_",
-    "min_",
-    "input_",
-    "output_",
-    "context_",
-    "prompt_",
-    "completion_",
-    "thinking_",
-    "reasoning_",
-    "budget_",
-    "target_",
-    "reserve_",
-    "soft_",
-    "hard_",
-    "total_",
-    "cache_",
-    "cached_",
-    "estimated_",
 )
 
 
@@ -79,8 +71,6 @@ def _redact_key(key, *, module=None):
     if "token" not in normalized:
         return False
     if normalized in _NON_SECRET_TOKEN_KEYS or normalized.endswith(_NON_SECRET_TOKEN_SUFFIXES):
-        return False
-    if normalized.endswith("_tokens") and normalized.startswith(_NON_SECRET_TOKENS_PREFIXES):
         return False
     return True
 
