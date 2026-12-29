@@ -55,6 +55,35 @@ def _is_certified_function_call_truncation(error):
     return False
 
 
+def _is_certified_media_binding_error(error):
+    """Certify host media binding errors and OpenAI private-media refusals."""
+    import sys
+    host_media = sys.modules.get('amplifier_web.host.media')
+    certified_host = getattr(host_media, 'MediaBindingInvalidated', None) if host_media is not None else None
+    if isinstance(certified_host, type) and type(error) is certified_host:
+        return True
+    llm_errors = sys.modules.get('amplifier_core.llm_errors')
+    invalid_request = getattr(llm_errors, 'InvalidRequestError', None) if llm_errors is not None else None
+    if not (isinstance(invalid_request, type) and type(error) is invalid_request):
+        return False
+    media_mod = sys.modules.get('amplifier_module_provider_openai._media_request')
+    if media_mod is None:
+        return False
+    media_file = getattr(media_mod, '__file__', None)
+    if not isinstance(media_file, str) or not media_file:
+        return False
+    tb = error.__traceback__
+    depth = 0
+    while tb is not None and depth < 64:
+        frame = tb.tb_frame
+        if (frame.f_globals.get('__name__') == 'amplifier_module_provider_openai._media_request'
+                and frame.f_code.co_filename == media_file):
+            return True
+        tb = tb.tb_next
+        depth += 1
+    return False
+
+
 def exception_chain(error):
     import traceback
     chain, seen = [], set()
@@ -76,6 +105,8 @@ def exception_chain(error):
                                   **({'cause': error.cause} if error.cause else {})}
         if _is_certified_function_call_truncation(error):
             item['providerFailure'] = {'code': 'function_call_truncated'}
+        elif _is_certified_media_binding_error(error):
+            item['providerFailure'] = {'code': 'media_binding_changed'}
         if type(error).__name__ == 'ContextRecoveryError':
             from .context_continuity import ContextRecoveryError
             if type(error) is ContextRecoveryError:
@@ -129,6 +160,9 @@ def public_exception_chain(value):
         if (kind == 'FunctionCallTruncationError'
                 and item.get('providerFailure') == {'code': 'function_call_truncated'}):
             row['providerFailure'] = {'code': 'function_call_truncated'}
+        elif (kind in {'InvalidRequestError', 'MediaBindingInvalidated'}
+              and item.get('providerFailure') == {'code': 'media_binding_changed'}):
+            row['providerFailure'] = {'code': 'media_binding_changed'}
         if kind == 'ContextRecoveryError':
             row.update(_context_recovery_fields(item.get('contextRecoveryCode'), item.get('contextRecoveryReason')))
         if kind == 'CompactionError':
@@ -157,11 +191,12 @@ def terminal_exception_capture(value):
     # Provider-local subtypes are likewise reduced to the native LLMError base.
     # A type name alone cannot explain that terminal.
     provider_truncation = kind == 'LLMError' and terminal_function_call_truncation(chain)
+    media_binding = kind in {'ValueError', 'InvalidRequestError'} and terminal_media_binding_failure(chain)
     context_recovery = kind == 'RuntimeError' and terminal_context_recovery(chain)
     if (not identity(generation) or not isinstance(inputs, list) or not 1 <= len(inputs) <= 128
             or not all(identity(item) for item in inputs)
             or not isinstance(kind, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_.]{0,99}', kind)
-            or not chain or not (local_refit or provider_truncation or context_recovery
+            or not chain or not (local_refit or provider_truncation or media_binding or context_recovery
                                  or any(item['errorType'] == kind for item in chain))):
         return None
     result = {'generationId': generation, 'inputIds': list(inputs),
@@ -226,6 +261,14 @@ def terminal_function_call_truncation(chain):
     return bool(len(chain) > index
         and chain[index]['errorType'] == 'FunctionCallTruncationError'
         and chain[index].get('providerFailure') == {'code': 'function_call_truncated'})
+
+
+def terminal_media_binding_failure(chain):
+    """Only the certified immediate cause, never an earlier handled exception."""
+    index = 1 if chain and chain[0]['errorType'] == 'ManagerTurnError' else 0
+    return bool(len(chain) > index
+        and chain[index]['errorType'] in {'InvalidRequestError', 'MediaBindingInvalidated'}
+        and chain[index].get('providerFailure') == {'code': 'media_binding_changed'})
 
 
 def callback_rejection_detail(row):

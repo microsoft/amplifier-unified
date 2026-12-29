@@ -367,17 +367,32 @@ def append_event(workspace, identity, event, data):
     record = {'event': event, 'workspace': project,
               'timestamp': data['timestamp'], 'data': data}
     raw = (json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(',', ':')) + '\n').encode()
+    terminal_status = None
+    if event == 'runtime:ended' and data.get('status') in {'interrupted', 'error', 'failed'}:
+        terminal_status = 'interrupted' if data['status'] == 'interrupted' else 'failed'
     with FileLock(str(directory / '.unified-append.lock')):
         metadata = directory / 'metadata.json'
         if metadata.exists():
-            validate_capture(directory)
+            meta = validate_capture(directory)
+            if terminal_status is not None and meta.get('status') in {None, '', 'running', 'completed'}:
+                # runtime:ended is emitted only after confirmed worker exit, so no live
+                # capture hook races this update. Preserve all existing metadata fields
+                # while preventing an earlier completed turn from masking interruption.
+                SessionStore._atomic(metadata, json.dumps({
+                    **meta, 'status': terminal_status,
+                    'last_event_at': data['timestamp'], 'ended_at': data['timestamp'],
+                }))
         else:
-            SessionStore._atomic(metadata, json.dumps({
+            initial = {
                 'format': 'context-intelligence', 'version': '1.0.0',
                 'session_id': identity, 'workspace': project,
                 'working_dir': str(workspace), 'parent_id': data.get('parent_id', ''),
-                'started_at': data['timestamp'], 'last_event_at': data['timestamp'], 'status': 'running',
-            }))
+                'started_at': data['timestamp'], 'last_event_at': data['timestamp'],
+                'status': terminal_status or 'running',
+            }
+            if terminal_status is not None:
+                initial['ended_at'] = data['timestamp']
+            SessionStore._atomic(metadata, json.dumps(initial))
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
             if os.write(fd, raw) != len(raw):
