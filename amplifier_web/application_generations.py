@@ -121,7 +121,7 @@ def _pointer_lock(home):
     if os.name == "nt":
         from .windows_files import directory
         with directory(folder, owned_root=home, create=True):
-            with FileLock(folder / 'application-active.lock', timeout=0, mode=0o600):
+            with FileLock(folder / 'application-active.lock', timeout=0, mode=0o600, preserve_lock_file=True):
                 yield
     else:
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)

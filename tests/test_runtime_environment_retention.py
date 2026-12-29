@@ -460,3 +460,23 @@ async def test_populated_metadata_does_no_reads_or_probes_under_admission(app, m
     # guard above prevents reintroducing full reads/probes in the critical path.
     with capsys.disabled():
         print('RUNTIME_RETENTION_TIMING=' + json.dumps({'savedConfigurations': 6155, 'admissionMs': durations}))
+
+
+def test_windows_runtime_reference_pattern_matches_equivalent_path_spellings():
+    from amplifier_web import runtime_environment_retention as environments
+
+    root = r'C:\Users\Owner\AppData\Local\Amplifier\app\runtime'
+    pattern = environments._runtime_reference_pattern(root, windows=True)
+    p1 = 'q-' + 'a' * 32
+    p2 = 'q-' + 'b' * 32 + '-12345678'
+    p3 = 'c' * 16
+    p4 = 'prepare-' + 'd' * 32
+    samples = '\n'.join([
+        rf'{root}\{p1}\.venv\Scripts\python.exe',
+        rf'c:\users\owner\appdata\local\amplifier\app\runtime\{p2}\.venv\Scripts\python.exe',
+        f'C:/Users/Owner/AppData/Local/Amplifier/app/runtime/{p3}/.venv/Scripts/python.exe',
+        json.dumps({'python': rf'{root}\{p4}\.venv\Scripts\python.exe'}),
+        rf'C:\Other\runtime\{"e" * 16}\.venv\Scripts\python.exe',
+    ])
+    matched = {m[1].lower() for m in pattern.finditer(samples)}
+    assert matched == {p1, p2, p3, p4}

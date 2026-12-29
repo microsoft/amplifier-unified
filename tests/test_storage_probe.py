@@ -268,3 +268,74 @@ async def test_remove_retired_forwards_measure_seconds_and_unseals_readonly_file
     assert len(measure_calls) == 1
     assert measure_calls[0][0]['seconds'] == 90
     assert measure_calls[0][1] == 120
+
+
+@pytest.mark.parametrize('with_trailer', [True, False])
+async def test_probe_failure_drains_oversized_stderr_with_bounded_tail(monkeypatch, with_trailer):
+    create = asyncio.create_subprocess_exec
+    trailer = (
+        'sys.stderr.write("AMPLIFIER_STORAGE_PROBE_ERROR:" + json.dumps('
+        '{"stage": "process-text", "errorType": "OSError", "winerror": 31}) + "\\n"); '
+        if with_trailer else ''
+    )
+    script = (
+        'import json, sys; '
+        'chunk = ("private-noise-" + "x" * 16370 + "\\n"); '
+        '[sys.stderr.write(chunk) for _ in range(140)]; '
+        + trailer
+        + 'sys.stderr.flush(); raise SystemExit(2)'
+    )
+
+    async def start(*args, **kwargs):
+        return await create(sys.executable, '-c', script, **kwargs)
+
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', start)
+    with pytest.raises(retention.ProbeFailure) as error:
+        await retention._probe('application-references', {}, timeout=10)
+    exc = error.value
+    assert str(exc) == 'Storage inspection could not be verified'
+    assert exc.reason == 'process-failed'
+    assert exc.returncode == 2
+    if with_trailer:
+        assert exc.detail == {'stage': 'process-text', 'errorType': 'OSError', 'winerror': 31}
+    else:
+        assert exc.detail is None
+    assert 'private-noise' not in exc.diagnostic_summary()
+
+
+def test_parse_probe_error_handles_deeply_nested_and_malformed_stderr():
+    deeply_nested = b'AMPLIFIER_STORAGE_PROBE_ERROR:' + (b'[' * 1500) + (b']' * 1500) + b'\n'
+    assert retention._parse_probe_error(deeply_nested) is None
+    assert retention._parse_probe_error(b'AMPLIFIER_STORAGE_PROBE_ERROR:\xff\xfe\n') is None
+    assert retention._parse_probe_error(b'AMPLIFIER_STORAGE_PROBE_ERROR:{"errorType":"' + (b'a' * 5000) + b'"}\n') is None
+    assert retention._parse_probe_error(b'AMPLIFIER_STORAGE_PROBE_ERROR:not-json\n') is None
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX chmod/hardlink permission check')
+def test_remove_tree_skips_chmod_on_hardlinked_and_symlinked_files(tmp_path):
+    import stat
+
+    external_dir = tmp_path / 'external'
+    external_dir.mkdir()
+    external_ro = external_dir / 'shared.txt'
+    external_ro.write_text('shared')
+    external_ro.chmod(0o444)
+
+    symlink_target = external_dir / 'target.txt'
+    symlink_target.write_text('keep')
+    symlink_target.chmod(0o444)
+
+    detached = tmp_path / 'detached'
+    sub = detached / 'sub'
+    sub.mkdir(parents=True)
+    standalone_ro = sub / 'standalone.txt'
+    standalone_ro.write_text('drop')
+    standalone_ro.chmod(0o444)
+    os.link(external_ro, sub / 'hardlink.txt')
+    (sub / 'link.txt').symlink_to(symlink_target)
+    sub.chmod(0o555)
+
+    retention._remove_tree(detached)
+    assert not detached.exists()
+    assert stat.S_IMODE(external_ro.stat().st_mode) == 0o444
+    assert stat.S_IMODE(symlink_target.stat().st_mode) == 0o444

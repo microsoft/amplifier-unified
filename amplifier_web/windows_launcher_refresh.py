@@ -557,7 +557,11 @@ def try_lock(home):
             stack.enter_context(directory(folder, owned_root=home, create=True))
         else:
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        lock = FileLock(folder / LOCK, timeout=0, mode=0o600)
+        # Keep the lock file in place on Windows so acquiring/releasing the lock
+        # does not delete and recreate it inside config/services/ (which would
+        # mutate the directory witness during application retention admission).
+        lock_options = {"preserve_lock_file": True} if _WINDOWS else {}
+        lock = FileLock(folder / LOCK, timeout=0, mode=0o600, **lock_options)
         try:
             lock.acquire()
         except Timeout:

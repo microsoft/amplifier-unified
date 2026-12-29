@@ -509,27 +509,42 @@ def _launcher_backup_witnesses(home, refresh):
 def _unrecorded_windows_backups(home, store, current, seen, suffix, refresh):
     """Discover self-verified orphaned `launcher-<version>-<8hex>` backups in `store`.
 
-    Never considers `launcher-not-used*`, active launchers, symlinks/reparse points,
-    out-of-store paths, or incomplete/modified directories; any unverified sibling
-    is silently retained so it can never block or weaken cleanup.
+    Ownership criterion:
+    - Direct child of the verified installation `store` matching
+      `launcher-<semver>-<8hex>(?:-(?:[2-9]|[1-9][0-9]+))?` (never `launcher-not-used*`).
+    - Real non-symlink, non-reparse directory whose resolved path equals its absolute path.
+    - Disjoint from the active bootstrap, running runtime, and active app generation.
+    - Embedded `launcher_facts(prefix)` matches its own folder name `<version>-<digest[:8]>`,
+      and (when packaged) `bundle.json` declares `product == 'amplifier-unified'` matching
+      `facts['version']` and `facts['revision']`.
+
+    Yielding a candidate grants no deletion authority on its own: `reclaim()` still runs
+    full `application-references`, `application-payload` (`validate_bundle` /
+    `inspect_environment`), `application-processes`, admission locks, and retirement
+    verification. Any OSError or verification mismatch on one sibling skips only that
+    sibling so it can never abort cleanup of other valid backups.
     """
-    if not store.is_dir() or _is_reparse_or_link(store):
+    try:
+        if not store.is_dir() or _is_reparse_or_link(store):
+            return
+        entries = sorted(store.iterdir(), key=lambda p: p.name)
+    except OSError:
         return
     name_re = re.compile(r'launcher-\d+\.\d+\.\d+-[a-f0-9]{8}' + suffix)
     active_paths = [Path(current['bootstrap']), Path(current['runtime'])]
     if current.get('active'):
         active_paths.extend((Path(current['active']['folder']), Path(current['active']['prefix'])))
     witnesses = _launcher_backup_witnesses(home, refresh)
-    for entry in sorted(store.iterdir(), key=lambda p: p.name):
+    for entry in entries:
         if os.path.normcase(str(entry)) in seen:
             continue
-        if (not name_re.fullmatch(entry.name) or _is_reparse_or_link(entry)
-                or not entry.is_dir() or entry.parent != store
-                or entry.resolve() != entry.absolute()):
-            continue
-        if any(active.is_relative_to(entry) for active in active_paths):
-            continue
         try:
+            if (not name_re.fullmatch(entry.name) or _is_reparse_or_link(entry)
+                    or not entry.is_dir() or entry.parent != store
+                    or entry.resolve() != entry.absolute()):
+                continue
+            if any(active.is_relative_to(entry) for active in active_paths):
+                continue
             packaged = (entry / 'bundle.json').is_file()
             prefix = entry / 'python' if packaged else entry
             facts = refresh.launcher_facts(prefix)
@@ -827,6 +842,10 @@ async def reclaim(manager):
                             if attempt == 0:
                                 stale_snapshot = True
                             else:
+                                LOG.warning(
+                                    'Application retention retained %s: reference snapshot changed during admission',
+                                    item.get('path'),
+                                )
                                 result['retained'] += 1
                                 break
                         if not stale_snapshot:

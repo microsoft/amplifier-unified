@@ -1283,3 +1283,127 @@ def test_windows_unrecorded_stale_launchers_discovered_safely_and_unsafe_entries
     refresh.write_json(manager.home, refresh.JOURNAL, {'schema': 1, 'done': False, 'previous': str(stale_pkg_final)})
     with pytest.raises(ValueError, match='not settled'):
         list(applications._windows_backups(manager.home, current))
+
+
+def _packaged_launcher_backup(store, version, revision, *, target='windows-x86_64', extra_file=None, mutate_after=False):
+    stage = store / f'staging-{version}-{revision[:8]}'
+    py_rel = 'python/python.exe' if target.startswith('windows-') else 'python/bin/python3.13'
+    py_path = stage / py_rel
+    py_path.parent.mkdir(parents=True)
+    py_path.write_bytes(b'owned launcher interpreter fixture')
+    py_path.chmod(0o755)
+    site_rel = 'python/Lib/site-packages' if target.startswith('windows-') else 'python/lib/python3.13/site-packages'
+    dist_rel = f'{site_rel}/amplifier_unified-{version}.dist-info'
+    meta_path = stage / dist_rel / 'METADATA'
+    meta_path.parent.mkdir(parents=True)
+    meta_path.write_text(f'Name: amplifier-unified\nVersion: {version}\n')
+    rev_path = stage / site_rel / 'amplifier_web/release-source.json'
+    rev_path.parent.mkdir(parents=True)
+    rev_path.write_text(json.dumps({'revision': revision}))
+    files = []
+    for rel in (py_rel, f'{dist_rel}/METADATA', f'{site_rel}/amplifier_web/release-source.json'):
+        p = stage / rel
+        raw = p.read_bytes()
+        mode = 0o755 if rel == py_rel else 0o644
+        p.chmod(mode)
+        files.append({'path': rel, 'size': len(raw), 'mode': mode, 'sha256': hashlib.sha256(raw).hexdigest()})
+    bundle_doc = {
+        'schema_version': 1, 'product': 'amplifier-unified', 'version': version,
+        'source': revision, 'target': target, 'python': py_rel, 'files': files,
+    }
+    (stage / 'bundle.json').write_text(json.dumps(bundle_doc))
+    identity = generations.bootstrap_identity(stage / 'python')
+    final = store / f"launcher-{version}-{identity['digest'][:8]}"
+    stage.rename(final)
+    if extra_file:
+        (final / extra_file).write_text('untracked user file')
+    if mutate_after:
+        (final / py_rel).write_bytes(b'tampered launcher bytes!')
+    return final
+
+
+async def test_unrecorded_stale_launcher_full_reclaim_lifecycle_and_safety_boundaries(app_manager, monkeypatch, tmp_path):
+    from amplifier_web import windows_launcher_refresh as refresh
+
+    manager, current, _ = app_manager
+    store = tmp_path / 'installation'
+    active_host = store / 'host'
+    active_python = active_host / 'python'
+    uv_environment(active_python)
+    current['bootstrap'] = str(active_python)
+    current['runtime'] = str(active_host)
+    target = 'linux-aarch64' if os.name != 'nt' else 'windows-x86_64'
+
+    # 1. Valid unrecorded stale launcher -> discovered, qualified, retired, removed.
+    valid_orphan = _packaged_launcher_backup(store, '0.145.23', 'a' * 40, target=target)
+    # 2. Modified file inside unrecorded launcher -> retained by validate_bundle.
+    modified_orphan = _packaged_launcher_backup(store, '0.145.24', 'b' * 40, target=target, mutate_after=True)
+    # 3. Extra untracked file inside unrecorded launcher -> retained by validate_bundle.
+    untracked_orphan = _packaged_launcher_backup(store, '0.145.25', 'c' * 40, target=target, extra_file='notes.txt')
+    # 4. Process-referenced unrecorded launcher -> retained by application-references.
+    proc_ref_orphan = _packaged_launcher_backup(store, '0.145.26', 'd' * 40, target=target)
+    # 5. Settings-referenced unrecorded launcher -> retained by application-references.
+    cfg_ref_orphan = _packaged_launcher_backup(store, '0.145.27', 'e' * 40, target=target)
+    # 6. Unrelated directory in store -> never discovered or touched.
+    unrelated = store / 'user-notes'
+    unrelated.mkdir()
+    (unrelated / 'keep.txt').write_text('keep')
+
+    (manager.home / 'config/services').mkdir(parents=True)
+    shared = tmp_path / 'shared'
+    shared.mkdir(exist_ok=True)
+    (shared / 'settings.yaml').write_text(f'tools:\n  - module: pinned\n    source: {cfg_ref_orphan}\n')
+
+    service = SimpleNamespace(launcher=active_python)
+    monkeypatch.setattr(refresh, 'TaskService', lambda home: service)
+    monkeypatch.setattr(refresh, '_WINDOWS', False)
+    monkeypatch.setattr(applications, 'process_text', lambda: str(proc_ref_orphan / 'python/bin/python3.13'))
+    monkeypatch.setattr(
+        applications, 'candidates',
+        lambda mgr, cur: sorted(
+            {row['path']: row for row in applications._windows_backups(Path(mgr.home), cur) if Path(row['path']).exists()}.values(),
+            key=lambda row: row['path'],
+        ),
+    )
+
+    # Drain across two batches (5 launcher candidates > MAX_CANDIDATES=4).
+    first = await applications.reclaim(manager)
+    second = await applications.reclaim(manager)
+    assert first['removed'] + second['removed'] == 1
+    assert not valid_orphan.exists()
+    assert modified_orphan.exists()
+    assert untracked_orphan.exists()
+    assert proc_ref_orphan.exists()
+    assert cfg_ref_orphan.exists()
+    assert (unrelated / 'keep.txt').read_text() == 'keep'
+    assert active_python.exists()
+    assert not list((manager.directory / 'retired').iterdir())
+
+
+async def test_reclaim_logs_warning_when_reference_snapshot_remains_stale(app_manager, monkeypatch, caplog):
+    import logging
+
+    manager, _, _ = app_manager
+    folder = packaged(manager, 'a')
+    unrelated = manager.home / 'sessions/busy'
+    unrelated.mkdir(parents=True)
+    state_file = unrelated / 'control-state.json'
+    state_file.write_text(json.dumps({'version': 1}))
+
+    original = retention._probe
+    counter = 0
+
+    async def always_mutate(action, value, **kwargs):
+        nonlocal counter
+        res = await original(action, value, **kwargs)
+        if action == 'application-processes':
+            counter += 1
+            state_file.write_text(json.dumps({'version': 1, 'tick': counter}))
+        return res
+
+    monkeypatch.setattr(retention, '_probe', always_mutate)
+    with caplog.at_level(logging.WARNING, logger='amplifier_web.application_retention'):
+        result = await applications.reclaim(manager)
+    assert result == {'removed': 0, 'retained': 1}
+    assert (folder / 'payload').exists()
+    assert any('reference snapshot changed during admission' in rec.getMessage() for rec in caplog.records)
