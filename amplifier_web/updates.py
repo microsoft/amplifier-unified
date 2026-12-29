@@ -1823,6 +1823,10 @@ class UpdateManager:
                 await smart_tools.expire_results()
             from .storage_cleanup import run
             storage = await run(self.service, uuid.uuid4().hex, automatic=True)
+            if isinstance(storage.get('housekeeping'), dict) and storage['housekeeping'].get('moreWork'):
+                # Drain an existing housekeeping backlog in bounded slices every 60s
+                # instead of waiting a full hour between slices.
+                self._storage_last_pass = time.time() - 3540
             await self.publish(storage={**storage, 'durationMs': round((time.monotonic() - started) * 1000)})
         except Exception:
             await self.publish(storage={'reason': 'Storage reclamation was deferred; existing files were kept.'})

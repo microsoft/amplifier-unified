@@ -39,7 +39,9 @@ async def test_large_capture_preserves_tail_and_secret_redaction_with_bounded_pr
     raw = {'messages': ['é' * 1_500_000, 'AFTER OLD LIMIT'], 'api_key': 'never-save-me'}
     data = await capture(tmp_path, event, raw, raw_key)
     info = data['provider_payloads'][raw_key]
-    assert data['request_capture']['truncated'] is True
+    assert raw_key not in data, 'Raw wire body must be externalized out of inline events.jsonl'
+    assert data['request_capture']['externalized'] is True
+    assert data['request_capture']['truncated'] is False
     assert info['truncated'] is False
     assert set(data['provider_payloads']) == {raw_key}
     node = index(tmp_path, event, data)
@@ -66,6 +68,7 @@ async def test_capture_io_failure_keeps_safe_preview_and_call_alive(tmp_path, mo
     monkeypatch.setattr('amplifier_web.provider_payloads.save', unavailable)
     data = await capture(tmp_path, 'llm:request', {'input': 'x' * 1_100_000, 'api_key': 'private'})
     assert data['request_capture']['truncated']
+    assert data['request_capture']['limit_chars'] == 4096
     assert data['provider_payload_unavailable']
     assert 'provider_payloads' not in data
     assert 'private' not in json.dumps(data)
@@ -75,11 +78,11 @@ def test_archive_limit_is_honest_and_temporary_files_are_removed(tmp_path, monke
     monkeypatch.setattr('amplifier_web.provider_payloads.MAX_CHARS', 300)
     info = save(tmp_path, {'input': 'x' * 1000})
     assert info['truncated']
-    assert len(list((tmp_path / DIRECTORY).iterdir())) == 1
+    assert len([p for p in (tmp_path / DIRECTORY).iterdir() if p.name != '.provider-payloads.lock']) == 1
     monkeypatch.setattr('amplifier_web.provider_payloads.MAX_BYTES', 1)
     with pytest.raises(ValueError, match='storage limit'):
         save(tmp_path, {'input': 'x' * 1000})
-    assert len(list((tmp_path / DIRECTORY).iterdir())) == 1
+    assert len([p for p in (tmp_path / DIRECTORY).iterdir() if p.name != '.provider-payloads.lock']) == 1
 
 
 async def test_download_is_authenticated_exact_and_attributed_to_child(aiohttp_client, tmp_path):
@@ -108,6 +111,7 @@ async def test_download_is_authenticated_exact_and_attributed_to_child(aiohttp_c
     assert len(result['payload']['input']) == 1_100_000
     for changes in ({'sessionId': 'unrelated'}, {'digest': 'b' * 64}, {'id': 'other'}, {'field': '../../secret'}):
         assert (await client.get(url, params={**args, **changes})).status == 400
+    assert (await client.get(url, params={k: v for k, v in args.items() if k != 'digest'})).status == 400
     reference = node['_eventFields']['request']
     (tmp_path / DIRECTORY / (info['sha256'] + '.json')).unlink()
     with pytest.raises(ValueError, match='unavailable'):

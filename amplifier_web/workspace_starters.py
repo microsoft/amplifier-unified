@@ -66,7 +66,7 @@ Record externally created resources (containers, previews, cloud resources) usin
 AMPLIFIER_DEVELOPMENT_INSTRUCTIONS = DEVELOPMENT_INSTRUCTIONS + """
 ## Wire-first diagnostics for Amplifier harness and provider work
 
-When diagnosing model behavior, caching, compaction, thinking/reasoning drops, tool schemas, or prompt issues, inspect the actual serialized wire requests and responses before editing prompts or guessing causes. Check raw `llm:request` and `llm:response` captures under `~/.amplifier/projects/*/sessions/*/context-intelligence/events.jsonl` and trace the provider module's exact request-assembly code (`provider-openai`, `provider-anthropic`, `provider-gemini`, etc.) against current vendor documentation first. Fix wire/harness defects structurally at the provider or host boundary rather than papering over them with extra prompt prose.
+When diagnosing model behavior, caching, compaction, thinking/reasoning drops, tool schemas, or prompt issues, inspect the actual serialized wire requests and responses before editing prompts or guessing causes. Check `llm:request` and `llm:response` events under `~/.amplifier/projects/*/sessions/*/context-intelligence/events.jsonl` and resolve their `data.provider_payloads` pointers to sibling `provider-payloads/<sha256>.json` files (retained for 12 hours by default), then trace the provider module's exact request-assembly code (`provider-openai`, `provider-anthropic`, `provider-gemini`, etc.) against current vendor documentation first. Fix wire/harness defects structurally at the provider or host boundary rather than papering over them with extra prompt prose.
 """
 
 SCRATCH_TEMPLATE = """# Current workspace context

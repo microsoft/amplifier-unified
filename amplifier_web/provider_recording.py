@@ -119,6 +119,54 @@ def redact_request(value, *, limit=MAX_CAPTURE_CHARS):
     return result, truncated
 
 
+_REQUEST_INFO_SCALARS = (
+    'message_count', 'has_instructions', 'has_system', 'reasoning_enabled',
+    'thinking_enabled', 'thinking_budget', 'thinking_display', 'background_mode',
+    'stream', 'max_tokens', 'max_output_tokens', 'temperature', 'top_p',
+    'parallel_tool_calls', 'tool_choice', 'purpose',
+)
+
+
+def _redact_scalar(value, *, max_len=512):
+    if isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        safe, _ = redact_request(value, limit=max_len)
+        return safe[:max_len] if isinstance(safe, str) else None
+    return None
+
+
+def _preserve_request_scalars(event, result, raw_value):
+    """Preserve tiny redacted scalar request options on llm:request before popping raw."""
+    if event != 'llm:request' or not isinstance(raw_value, dict):
+        return
+    for name in _REQUEST_INFO_SCALARS:
+        if name not in result and name in raw_value:
+            val = raw_value[name]
+            if isinstance(val, (bool, int, float)) or (isinstance(val, str) and len(val) <= 512):
+                safe = _redact_scalar(val, max_len=512)
+                if safe is not None:
+                    result[name] = safe
+    if 'message_count' not in result:
+        msgs = raw_value.get('messages', raw_value.get('input'))
+        if isinstance(msgs, list):
+            result['message_count'] = len(msgs)
+    if 'tool_count' not in result and isinstance(raw_value.get('tools'), list):
+        result['tool_count'] = len(raw_value['tools'])
+    if 'reasoning_effort' not in result and isinstance(raw_value.get('reasoning'), dict):
+        effort = raw_value['reasoning'].get('effort')
+        if isinstance(effort, str):
+            safe = _redact_scalar(effort, max_len=100)
+            if safe is not None:
+                result['reasoning_effort'] = safe
+    if 'thinking_display' not in result and isinstance(raw_value.get('thinking'), dict):
+        display = raw_value['thinking'].get('display')
+        if isinstance(display, str):
+            safe = _redact_scalar(display, max_len=100)
+            if safe is not None:
+                result['thinking_display'] = safe
+
+
 def install_request_redaction(coordinator, *, directory=None):
     """Sanitize diagnostic copies ahead of CI's priority-100 logging hook."""
     from amplifier_core import HookResult
@@ -156,31 +204,58 @@ def install_request_redaction(coordinator, *, directory=None):
         call = CURRENT_CALL.get()
         if isinstance(call, str) and call.startswith('llm:') and len(call) <= 512:
             result['unified_call_id'] = call
+        # A provider cannot supply trusted host file references, even on
+        # metadata-only events with no inline raw body.
+        result.pop('provider_payloads', None)
         fields = [key for key in ('raw', 'raw_request', 'raw_response') if key in data]
         if not fields:
             return HookResult(action='modify', data=result)
-        # A provider cannot supply trusted host file references.
-        result.pop('provider_payloads', None)
         truncated = False
+        externalized = False
+        fallback_used = False
+        capture_limit = MAX_CAPTURE_CHARS
         for key in fields:
+            if directory is not None:
+                # Externalize raw wire bodies to private TTL-managed files beside
+                # events.jsonl so append-only event logs stay compact and raw wire
+                # payloads can expire independently after the retention window.
+                try:
+                    _preserve_request_scalars(event, result, data[key])
+                except Exception:
+                    pass
+                result.pop(key, None)
+                from .provider_payloads import MAX_CHARS as PAYLOAD_MAX_CHARS, save
+                try:
+                    saved = await asyncio.to_thread(save, directory, data[key])
+                    result.setdefault('provider_payloads', {})[key] = saved
+                    externalized = True
+                    if not fallback_used:
+                        capture_limit = PAYLOAD_MAX_CHARS
+                    truncated = truncated or bool(saved.get('truncated'))
+                    continue
+                except Exception:
+                    # Preserve a small safe redacted preview and the real provider
+                    # operation when diagnostic storage fails.
+                    result['provider_payload_unavailable'] = True
+                    truncated = True
+                    fallback_used = True
+                    capture_limit = 4096
+                    try:
+                        result[key], _ = redact_request(data[key], limit=4096)
+                    except Exception:
+                        result[key] = '[capture unavailable]'
+                    continue
             try:
                 result[key], limited = redact_request(data[key])
-                if limited and directory is not None:
-                    from .provider_payloads import save
-                    try:
-                        saved = await asyncio.to_thread(save, directory, data[key])
-                        result.setdefault('provider_payloads', {})[key] = saved
-                    except Exception:
-                        # Preserve the bounded redacted log copy and the real
-                        # provider operation when diagnostic storage fails.
-                        result['provider_payload_unavailable'] = True
             except Exception:
                 # A diagnostic failure must never pass the unsanitized copy
                 # to later loggers or interrupt the actual provider call.
                 result[key], limited = '[capture unavailable]', True
             truncated = truncated or limited
-        result['request_capture'] = {'redacted': True, 'truncated': truncated,
-                                     'limit_chars': MAX_CAPTURE_CHARS}
+        capture = {'redacted': True, 'truncated': truncated, 'limit_chars': capture_limit}
+        if externalized:
+            capture['externalized'] = True
+        result['request_capture'] = capture
         return HookResult(action='modify', data=result)
     for event in ('llm:request', 'llm:response', 'llm:error',
                   'provider:token_count', 'provider:token_count:raw'):

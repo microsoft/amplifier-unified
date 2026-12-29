@@ -216,13 +216,19 @@ def _observation(event, raw, offset, path, identity):
         duration = data.get('duration_ms')
         if at is not None and type(duration) in (int, float) and 0 <= duration < 2**53:
             row.update(startedAt=at - duration / 1000, endedAt=at)
+    from .provider_payloads import metadata as payload_metadata
+    provider_files = data.get('provider_payloads')
     for field, keys in {
         'input': ('tool_input', 'arguments', 'input', 'prompt'),
         'output': ('result', 'tool_result'), 'error': ('error', 'error_message'),
         'request': ('raw', 'raw_request') if name == 'llm:request' else (),
         'response': ('raw', 'raw_response') if name == 'llm:response' else (),
     }.items():
-        key = next((key for key in keys if key in data), None)
+        if field in {'request', 'response'}:
+            key = next((key for key in keys if key in data or (
+                isinstance(provider_files, dict) and payload_metadata(provider_files.get(key)) is not None)), None)
+        else:
+            key = next((key for key in keys if key in data), None)
         if key is None:
             continue
         row['_eventFields'][field] = {**reference, 'key': key}
@@ -237,9 +243,7 @@ def _observation(event, raw, offset, path, identity):
                     or name == 'limit_chars' and type(value) is int}
                 if capture:
                     row[field + 'Capture'] = capture
-            from .provider_payloads import metadata
-            files = data.get('provider_payloads')
-            recording = metadata(files.get(key)) if isinstance(files, dict) else None
+            recording = payload_metadata(provider_files.get(key)) if isinstance(provider_files, dict) else None
             if recording:
                 row[field + 'Recording'] = recording
         if field not in {'request', 'response'}:
@@ -472,7 +476,28 @@ def read_field(session, reference, *, offset=0, limit=4096, check_budget=None):
         event = _bounded_json(raw, guard)
         if not isinstance(event, dict) or not isinstance(event.get('data'), dict):
             raise ValueError('Invalid canonical event field')
-        value = event['data'][reference['key']]
+        if reference['key'] in event['data']:
+            value = event['data'][reference['key']]
+        elif reference['key'] in {'raw', 'raw_request', 'raw_response'}:
+            from .provider_payloads import DETAIL_READ_MAX_BYTES, metadata as payload_metadata, open_record_from_data
+            pfiles = event['data'].get('provider_payloads')
+            pinfo = payload_metadata(pfiles.get(reference['key'])) if isinstance(pfiles, dict) else None
+            if not pinfo:
+                raise ValueError('The provider recording is unavailable on this host.')
+            guard()
+            with open_record_from_data(path, event['data'], reference['key'], pinfo['sha256'])[0] as payload_stream:
+                guard()
+                if pinfo['bytes'] > DETAIL_READ_MAX_BYTES:
+                    preview = payload_stream.read(DETAIL_READ_MAX_BYTES).decode('utf-8', errors='replace')
+                    value = (
+                        preview
+                        + f'\n... [truncated inline preview at {DETAIL_READ_MAX_BYTES:,} bytes of '
+                        + f'{pinfo["bytes"]:,}; download the full recording instead]'
+                    )
+                else:
+                    value = _bounded_json(payload_stream.read(DETAIL_READ_MAX_BYTES + 1), guard)
+        else:
+            raise ValueError('Invalid canonical event field')
         if 'delegateField' in reference:
             from .delegate_exchange import exchange_fields, select, tool_name
             data = event['data']

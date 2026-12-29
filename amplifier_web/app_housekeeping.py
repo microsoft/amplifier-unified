@@ -640,13 +640,22 @@ def run_sync(
     known_session_ids: set[str] | None = None,
     active_session_ids: set[str] | None = None,
     process_text: str | None = None,
+    provider_payload_keep_hours: int | None = 12,
     budget_seconds: float = 4.0,
 ) -> dict[str, object]:
     """Run one bounded, fail-closed housekeeping sweep over app-owned disposable waste."""
+    from .provider_payload_housekeeping import (
+        _resolve_projects_root,
+        prune_provider_payloads,
+        strip_aged_inline_provider_payloads,
+    )
     from .session_files import amplifier_home
     home = Path(home)
     shared = Path(shared_home) if shared_home is not None else amplifier_home()
-    deadline = time.monotonic() + max(0.5, budget_seconds)
+    projects_root = _resolve_projects_root(shared_home)
+    now_mono = time.monotonic()
+    total_budget = max(0.5, budget_seconds)
+    deadline = now_mono + total_budget
     results = {
         'failedReleases': prune_failed_releases(
             home, protected_releases, process_text=process_text, deadline=deadline
@@ -662,16 +671,27 @@ def run_sync(
             home, shared, protected_releases=protected_releases, deadline=deadline
         ),
     }
+    remaining = max(0.25, deadline - time.monotonic())
+    results['providerPayloads'] = prune_provider_payloads(
+        projects_root, home=home, max_age_hours=provider_payload_keep_hours,
+        deadline=time.monotonic() + remaining * 0.5,
+    )
+    results['agedInlineProviderPayloads'] = strip_aged_inline_provider_payloads(
+        home, projects_root, active_session_ids,
+        max_age_hours=provider_payload_keep_hours, deadline=deadline,
+    )
     sqlite_checked = maintain_sqlite(home)
+    more_work = any(bool(item.get('moreWork')) for item in results.values())
     return {
-        'removed': sum(item['removed'] for item in results.values()),
-        'reclaimedBytes': sum(item['reclaimedBytes'] for item in results.values()),
+        'removed': sum(int(item['removed']) for item in results.values()),
+        'reclaimedBytes': sum(int(item['reclaimedBytes']) for item in results.values()),
         'sqliteChecked': sqlite_checked,
+        'moreWork': more_work,
         'categories': results,
     }
 
 
-async def run(app, *, budget_seconds: float = 4.0) -> dict[str, object]:
+async def run(app, *, budget_seconds: float = 4.0, provider_payload_keep_hours: int | None = 12) -> dict[str, object]:
     """Async off-loop entry point invoked under storage_cleanup.lock(app)."""
     import asyncio
     from . import application_generations as generations
@@ -745,5 +765,6 @@ async def run(app, *, budget_seconds: float = 4.0) -> dict[str, object]:
         known_session_ids=known_session_ids,
         active_session_ids=active_session_ids,
         process_text=procs,
+        provider_payload_keep_hours=provider_payload_keep_hours,
         budget_seconds=budget_seconds,
     )
