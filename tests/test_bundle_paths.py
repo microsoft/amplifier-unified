@@ -90,3 +90,24 @@ def test_real_local_bundle_with_display_casing_keeps_precedence(configured):
     local.mkdir()
     (local / 'bundle.yaml').write_text('bundle:\n  name: local\n')
     assert canonical_bundle_reference(configured, 'Work') == 'Work'
+
+
+def test_file_uri_with_spaces_percent_hash_and_unicode_resolves_and_preserves_fragments(tmp_path):
+    from amplifier_web.host.bundle_paths import configured_bundle_reference
+
+    root = tmp_path / 'Library' / 'Application Support' / 'Amplifier Host' / '100%20done' / 'part#1' / 'café'
+    root.mkdir(parents=True)
+    (root / 'bundle.yaml').write_text('bundle:\n  name: spaced\n', encoding='utf-8')
+    config = HostConfig(tmp_path / 'app', tmp_path, {}, tmp_path / 'registry')
+
+    assert local_bundle_path(config, root.as_uri()) == root
+    with_fragment = root.as_uri() + '#subdirectory=behaviors/unified-shell.yaml'
+    assert local_bundle_path(config, with_fragment) is None
+    assert configured_bundle_reference(config, with_fragment, lambda _: None) == with_fragment
+
+
+@pytest.mark.parametrize('uri', ['file:///a%00b', 'file:///a\x00b'])
+def test_file_uri_path_rejects_null_bytes(uri):
+    from amplifier_web.host.bundle_paths import file_uri_path
+
+    assert file_uri_path(uri) is None

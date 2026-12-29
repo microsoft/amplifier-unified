@@ -45,6 +45,15 @@ def direct_child(row, parent):
             else row.get('workspace') == parent.get('workspace'))
 
 
+def _has_attention(row: dict[str, Any]) -> bool:
+    if any(row.get(key) for key in ('questions', 'completion', 'manualUnread', 'error', 'approvals')):
+        return True
+    return any(
+        isinstance(item, dict) and item.get('status') == 'pending'
+        for item in (row.get('secretRequests') or ())
+    )
+
+
 class SessionIndex:
     """Shared catalog facts for one saved generation; no client drafts or views."""
     def __init__(self, state, *, directory=None):
@@ -67,7 +76,7 @@ class SessionIndex:
             self.by_id[identity] = row
             self.positions[identity] = position
             self._membership[identity] = (row.get('parentId'), row.get('nativeParentId'), is_top_level(row))
-            if any(row.get(key) for key in ('questions', 'completion', 'manualUnread', 'error', 'approvals')):
+            if _has_attention(row):
                 self.attention_ids.add(identity)
             if navigation_busy(row):
                 self.active.add(identity)
@@ -124,7 +133,7 @@ class SessionIndex:
             if navigation_busy(row):
                 self.active.add(identity)
             self.attention_ids.discard(identity)
-            if any(row.get(key) for key in ('questions', 'completion', 'manualUnread', 'error', 'approvals')):
+            if _has_attention(row):
                 self.attention_ids.add(identity)
         if roots_changed:
             self.roots.sort(key=lambda row: self.positions[row['id']])

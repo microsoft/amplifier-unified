@@ -1174,3 +1174,405 @@ def incomplete(c):
     return (status['status'], status['title'], status['detail'], status['actionRequired']) == (
         'unverified', 'Component verification is incomplete', INCOMPLETE, True)
 
+
+@pytest.mark.parametrize('extras', [[], ['decisions-openai']])
+@pytest.mark.parametrize('packaged', [True, False])
+def test_stale_candidate_probe_failure_for_already_running_revision_is_not_live_failure(extras, packaged):
+    """#2800: pre-migration/pre-upgrade candidate-probe failure for the already-running revision."""
+    revision = 'e303ad3e' + '0' * 32
+    failure = {
+        'id': '1' * 32, 'attemptId': '2' * 32, 'revision': revision,
+        'kind': 'application', 'phase': 'candidate-probe', 'status': 'failed',
+        'errorType': 'ValueError', 'at': 10, 'applicationExtras': extras,
+    }
+    state = {
+        'phase': 'error',
+        'error': 'Application update failed during candidate probe. The running host was retained.',
+        'available': 0, 'items': [],
+        'sequence': {'stage': 'complete', 'install': False},
+        'application': {
+            'status': 'current', 'current': '0.142.2', 'latest': '0.142.2',
+            'revision': revision, 'runningRevision': revision,
+        },
+        'diagnostics': {
+            'attemptId': '2' * 32, 'kind': 'application', 'revision': revision,
+            'batch': {'attemptId': '2' * 32, 'kind': 'application', 'applicationExtras': extras},
+            'lastFailure': failure,
+        },
+    }
+    evidence = (
+        {'packagedRuntime': {'bundleSha256': 'a' * 64, 'packageCount': 10}}
+        if packaged
+        else {'generation': '4' * 32, 'startedAt': 20, 'verifiedAt': 21, 'packages': set()}
+    )
+    before = copy.deepcopy(state)
+    value = health.current(state, evidence)
+    assert value['status'] == 'current'
+    assert value['actionRequired'] is False
+    assert value['title'] != 'Update could not finish'
+    assert 'selectedFailure' not in value
+    assert state == before
+    assert state['diagnostics']['lastFailure'] == failure
+
+
+def test_stale_candidate_probe_failure_for_older_revision_is_not_live_failure():
+    """#2800: historical candidate-probe failure targeting a strictly older version."""
+    older_rev = 'a' * 40
+    running_rev = 'b' * 40
+    failure = {
+        'id': '1' * 32, 'attemptId': '2' * 32, 'revision': older_rev,
+        'expectedVersion': '0.141.9',
+        'kind': 'application', 'phase': 'candidate-probe', 'status': 'failed',
+        'errorType': 'ValueError', 'at': 10, 'applicationExtras': ['decisions-openai'],
+    }
+    state = {
+        'phase': 'error',
+        'error': 'Application update failed during candidate probe. The running host was retained.',
+        'available': 0, 'items': [],
+        'sequence': {'stage': 'complete', 'install': False},
+        'application': {
+            'status': 'current', 'current': '0.142.2', 'latest': '0.142.2',
+            'revision': running_rev, 'runningRevision': running_rev,
+        },
+        'diagnostics': {
+            'attemptId': '2' * 32, 'kind': 'application', 'revision': older_rev,
+            'batch': {'attemptId': '2' * 32, 'kind': 'application', 'applicationExtras': ['decisions-openai']},
+            'lastFailure': failure,
+        },
+    }
+    evidence = {'packagedRuntime': {'bundleSha256': 'a' * 64, 'packageCount': 10}}
+    before = copy.deepcopy(state)
+    value = health.current(state, evidence)
+    assert value['status'] == 'current'
+    assert value['actionRequired'] is False
+    assert value['title'] != 'Update could not finish'
+    assert 'selectedFailure' not in value
+    assert state == before
+
+
+@pytest.mark.parametrize('phase', ['replacement-artifact', 'host-dependency-extras', 'host-components-record', 'candidate-dependencies'])
+def test_replacement_artifact_and_feature_phases_are_never_superseded(phase):
+    """#2800: replacement-* and feature-only phases must never be superseded."""
+    revision = 'e303ad3e' + '0' * 32
+    failure = {
+        'id': '1' * 32, 'attemptId': '2' * 32, 'revision': revision,
+        'expectedVersion': '0.141.0',
+        'kind': 'application', 'phase': phase, 'status': 'failed',
+        'errorType': 'ValueError', 'at': 10, 'applicationExtras': [],
+    }
+    state = {
+        'phase': 'error',
+        'error': f'Application update failed during {phase.replace("-", " ")}. The running host was retained.',
+        'available': 0, 'items': [],
+        'sequence': {'stage': 'complete', 'install': False},
+        'application': {
+            'status': 'current', 'current': '0.142.2', 'latest': '0.142.2',
+            'revision': revision, 'runningRevision': revision,
+        },
+        'diagnostics': {
+            'attemptId': '2' * 32, 'kind': 'application', 'revision': revision,
+            'batch': {'attemptId': '2' * 32, 'kind': 'application', 'applicationExtras': []},
+            'lastFailure': failure,
+        },
+    }
+    evidence = {'packagedRuntime': {'bundleSha256': 'a' * 64, 'packageCount': 10}}
+    assert health.superseded_application_failure(state, failure, evidence=evidence, packaged=True) is False
+    value = health.current(state, evidence)
+    assert value['status'] == 'action-required'
+    assert value['actionRequired'] is True
+    assert value['title'] == 'Update could not finish'
+
+
+def test_same_revision_never_overrides_known_newer_expected_version():
+    """#2800: version ordering takes precedence over revision equality."""
+    revision = 'b' * 40
+    failure = {
+        'id': '1' * 32, 'attemptId': '2' * 32, 'revision': revision,
+        'expectedVersion': '1.1.0',
+        'kind': 'application', 'phase': 'candidate-probe', 'status': 'failed',
+        'errorType': 'ValueError', 'at': 10, 'applicationExtras': [],
+    }
+    state = {
+        'phase': 'error',
+        'error': 'Application update failed during candidate probe. The running host was retained.',
+        'available': 0, 'items': [],
+        'sequence': {'stage': 'complete', 'install': False},
+        'application': {
+            'status': 'current', 'current': '1.0.0', 'latest': '1.0.0',
+            'revision': revision, 'runningRevision': revision,
+        },
+        'diagnostics': {
+            'attemptId': '2' * 32, 'kind': 'application', 'revision': revision,
+            'batch': {'attemptId': '2' * 32, 'kind': 'application', 'applicationExtras': []},
+            'lastFailure': failure,
+        },
+    }
+    evidence = {'packagedRuntime': {'bundleSha256': 'a' * 64, 'packageCount': 10}}
+    assert health.superseded_application_failure(state, failure, evidence=evidence, packaged=True) is False
+    value = health.current(state, evidence)
+    assert value['status'] == 'action-required'
+    assert value['actionRequired'] is True
+    assert value['title'] == 'Update could not finish'
+
+
+@pytest.mark.parametrize('expected_version', [None, 'unknown', '1.0.0-rc1'])
+def test_unknown_expected_version_on_different_revision_is_not_superseded(expected_version):
+    """#2800: different revisions without strictly older version proof must not supersede."""
+    failed_rev = 'a' * 40
+    running_rev = 'b' * 40
+    failure = {
+        'id': '1' * 32, 'attemptId': '2' * 32, 'revision': failed_rev,
+        'kind': 'application', 'phase': 'candidate-probe', 'status': 'failed',
+        'errorType': 'ValueError', 'at': 10, 'applicationExtras': [],
+    }
+    if expected_version is not None:
+        failure['expectedVersion'] = expected_version
+    state = {
+        'phase': 'error',
+        'error': 'Application update failed during candidate probe. The running host was retained.',
+        'available': 0, 'items': [],
+        'sequence': {'stage': 'complete', 'install': False},
+        'application': {
+            'status': 'current', 'current': '1.0.0', 'latest': '1.0.0',
+            'revision': running_rev, 'runningRevision': running_rev,
+        },
+        'diagnostics': {
+            'attemptId': '2' * 32, 'kind': 'application', 'revision': failed_rev,
+            'batch': {'attemptId': '2' * 32, 'kind': 'application', 'applicationExtras': []},
+            'lastFailure': failure,
+        },
+    }
+    evidence = {'packagedRuntime': {'bundleSha256': 'a' * 64, 'packageCount': 10}}
+    assert health.superseded_application_failure(state, failure, evidence=evidence, packaged=True) is False
+    value = health.current(state, evidence)
+    assert value['status'] == 'action-required'
+    assert value['actionRequired'] is True
+    assert value['title'] == 'Update could not finish'
+
+
+@pytest.mark.parametrize('packaged', [True, False])
+@pytest.mark.parametrize('extras', [[], ['decisions-openai']])
+def test_feature_results_phase_error_on_same_revision_is_not_superseded(packaged, extras):
+    """#2800: app_features.record stores outcomes under 'phase'; phase='error' must not be superseded."""
+    revision = 'e303ad3e' + '0' * 32
+    failure = {
+        'id': '1' * 32, 'attemptId': '2' * 32, 'revision': revision,
+        'expectedVersion': '0.142.2',
+        'kind': 'application', 'phase': 'candidate-probe', 'status': 'failed',
+        'errorType': 'ValueError', 'at': 10, 'applicationExtras': extras,
+    }
+    state = {
+        'phase': 'error',
+        'error': 'Application update failed during candidate probe. The running host was retained.',
+        'available': 0, 'items': [],
+        'sequence': {'stage': 'complete', 'install': False},
+        'featureResults': {
+            'req-1': {'requestId': 'req-1', 'feature': 'decisions-openai', 'phase': 'error'},
+        },
+        'application': {
+            'status': 'current', 'current': '0.142.2', 'latest': '0.142.2',
+            'revision': revision, 'runningRevision': revision,
+        },
+        'diagnostics': {
+            'attemptId': '2' * 32, 'kind': 'application', 'revision': revision,
+            'batch': {'attemptId': '2' * 32, 'kind': 'application', 'applicationExtras': extras},
+            'lastFailure': failure,
+        },
+    }
+    evidence = (
+        {'packagedRuntime': {'bundleSha256': 'a' * 64, 'packageCount': 10}}
+        if packaged
+        else {'generation': '4' * 32, 'startedAt': 20, 'verifiedAt': 21, 'packages': set()}
+    )
+    assert health.superseded_application_failure(state, failure, evidence=evidence, packaged=packaged) is False
+    value = health.current(state, evidence)
+    assert value['status'] == 'action-required'
+    assert value['actionRequired'] is True
+    assert value['title'] == 'Update could not finish'
+
+
+@pytest.mark.parametrize('offer_mode', ['status-update', 'app-available'])
+def test_packaged_same_revision_active_update_offer_is_not_superseded(offer_mode):
+    """#2800: a live same-revision update offer (e.g. different runtime bytes) must not be superseded."""
+    revision = 'e303ad3e' + '0' * 32
+    failure = {
+        'id': '1' * 32, 'attemptId': '2' * 32, 'revision': revision,
+        'expectedVersion': '0.142.2',
+        'kind': 'application', 'phase': 'candidate-probe', 'status': 'failed',
+        'errorType': 'ValueError', 'at': 10, 'applicationExtras': [],
+    }
+    state = {
+        'phase': 'error',
+        'error': 'Application update failed during candidate probe. The running host was retained.',
+        'available': 1 if offer_mode == 'app-available' else 0,
+        'appAvailable': offer_mode == 'app-available',
+        'items': [],
+        'sequence': {'stage': 'application', 'install': False},
+        'application': {
+            'status': 'update' if offer_mode == 'status-update' else 'current',
+            'current': '0.142.2', 'latest': '0.142.2',
+            'revision': revision, 'runningRevision': revision,
+        },
+        'diagnostics': {
+            'attemptId': '2' * 32, 'kind': 'application', 'revision': revision,
+            'batch': {'attemptId': '2' * 32, 'kind': 'application', 'applicationExtras': []},
+            'lastFailure': failure,
+        },
+    }
+    evidence = {'packagedRuntime': {'bundleSha256': 'a' * 64, 'packageCount': 10}}
+    assert health.superseded_application_failure(state, failure, evidence=evidence, packaged=True) is False
+    value = health.current(state, evidence)
+    assert value['status'] == 'action-required'
+    assert value['actionRequired'] is True
+    assert value['title'] == 'Update could not finish'
+
+
+async def test_stage_failure_records_expected_version_before_journaling(tmp_path, monkeypatch):
+    """#2800: expectedVersion must be present on both in-memory lastFailure and the JSONL journal."""
+    from amplifier_web import app_updates
+    from amplifier_web.service import AppService
+    from amplifier_web.updates import UpdateManager
+    from test_service import Runtime
+
+    service = AppService(tmp_path, Runtime(), workspace=tmp_path)
+    manager = UpdateManager(service)
+    service.update_manager = manager
+    revision = 'b' * 40
+    service.state['updates']['application'] = {
+        'status': 'update', 'current': '0.142.2', 'latest': '0.143.0',
+        'revision': revision, 'runningRevision': 'a' * 40, 'canInstall': True,
+    }
+
+    async def failing_stage(mgr, *, selected=None, extras):
+        async def boom():
+            raise RuntimeError('synthetic probe failure')
+        await mgr.diagnostics.run('candidate-probe', boom)
+
+    monkeypatch.setattr(app_updates, '_stage', failing_stage)
+    monkeypatch.setattr(app_updates, 'installed_extras', lambda: [])
+    try:
+        with pytest.raises(RuntimeError, match='synthetic probe failure'):
+            await app_updates.stage(manager)
+        last_failure = manager.diagnostics.state['lastFailure']
+        assert last_failure['phase'] == 'candidate-probe'
+        assert last_failure['expectedVersion'] == '0.143.0'
+        journal_lines = [
+            json.loads(line)
+            for line in manager.diagnostics.path.read_text(encoding='utf-8').splitlines()
+            if line.strip()
+        ]
+        failed_entries = [row for row in journal_lines if row.get('status') == 'failed']
+        assert len(failed_entries) == 1
+        assert failed_entries[0]['id'] == last_failure['id']
+        assert failed_entries[0]['expectedVersion'] == '0.143.0'
+        assert failed_entries[0] == last_failure
+    finally:
+        await service.close()
+
+
+def test_genuine_candidate_probe_failure_for_newer_revision_still_shows_warning():
+    """#2800: genuine failed attempt targeting a newer release keeps the live failure warning."""
+    running_rev = 'b' * 40
+    newer_rev = 'c' * 40
+    failure = {
+        'id': '1' * 32, 'attemptId': '2' * 32, 'revision': newer_rev,
+        'expectedVersion': '0.143.0',
+        'kind': 'application', 'phase': 'candidate-probe', 'status': 'failed',
+        'errorType': 'ValueError', 'at': 10, 'applicationExtras': [],
+    }
+    state = {
+        'phase': 'error',
+        'error': 'Application update failed during candidate probe. The running host was retained.',
+        'available': 1, 'appAvailable': True, 'items': [],
+        'sequence': {'stage': 'application', 'install': False},
+        'application': {
+            'status': 'update', 'current': '0.142.2', 'latest': '0.143.0',
+            'revision': newer_rev, 'runningRevision': running_rev,
+        },
+        'diagnostics': {
+            'attemptId': '2' * 32, 'kind': 'application', 'revision': newer_rev,
+            'batch': {'attemptId': '2' * 32, 'kind': 'application', 'applicationExtras': []},
+            'lastFailure': failure,
+        },
+    }
+    evidence = {'packagedRuntime': {'bundleSha256': 'a' * 64, 'packageCount': 10}}
+    value = health.current(state, evidence)
+    assert value['status'] == 'action-required'
+    assert value['title'] == 'Update could not finish'
+    assert value['actionRequired'] is True
+    assert value['failureAttemptId'] == failure['attemptId']
+
+
+@pytest.mark.parametrize('scenario', ['same-running-revision', 'older-version', 'newer-version'])
+def test_update_manager_startup_reconciles_superseded_candidate_failure_only(tmp_path, monkeypatch, scenario):
+    """#2800: UpdateManager startup clears stale candidate-probe error while preserving history and live errors."""
+    import amplifier_web
+    from amplifier_web import update_readiness
+    from amplifier_web.updates import UpdateManager
+
+    running_rev = 'e303ad3e' + '0' * 32
+    older_rev = 'a' * 40
+    newer_rev = 'c' * 40
+    monkeypatch.setattr(update_readiness, 'running_identity', lambda: {
+        'version': amplifier_web.__version__,
+        'revision': running_rev,
+        'instanceId': 'host-test',
+    })
+
+    if scenario == 'same-running-revision':
+        failed_rev, target_ver = running_rev, amplifier_web.__version__
+    elif scenario == 'older-version':
+        failed_rev, target_ver = older_rev, '0.1.0'
+    else:
+        failed_rev, target_ver = newer_rev, '99.0.0'
+
+    failure = {
+        'id': '1' * 32, 'attemptId': '2' * 32, 'revision': failed_rev,
+        'expectedVersion': target_ver,
+        'kind': 'application', 'phase': 'candidate-probe', 'status': 'failed',
+        'errorType': 'ValueError', 'at': 10, 'applicationExtras': ['decisions-openai'],
+    }
+    persisted = {
+        'phase': 'error',
+        'error': 'Application update failed during candidate probe. The running host was retained.',
+        'lastCheck': 100.0,
+        'available': 0,
+        'items': [],
+        'sequence': {'stage': 'complete', 'install': False},
+        'application': {
+            'status': 'update', 'current': '0.1.0', 'latest': target_ver,
+            'revision': failed_rev, 'runningRevision': older_rev,
+        },
+        'diagnostics': {
+            'attemptId': '2' * 32, 'kind': 'application', 'revision': failed_rev,
+            'batch': {'attemptId': '2' * 32, 'kind': 'application', 'applicationExtras': ['decisions-openai']},
+            'lastFailure': failure,
+            'events': [failure],
+        },
+    }
+    service = SimpleNamespace(
+        data_dir=tmp_path,
+        instance_id='host-test',
+        closed=False,
+        runtime=SimpleNamespace(workers={}),
+        state={'updates': persisted, 'configurationRevision': 1},
+        _save_changes=lambda **kw: None,
+    )
+    UpdateManager(service)
+    state = service.state['updates']
+    # Immutable diagnostic history is always preserved.
+    assert state['diagnostics']['lastFailure'] == failure
+    assert failure in state['diagnostics']['events']
+    if scenario in {'same-running-revision', 'older-version'}:
+        assert state['phase'] != 'error'
+        assert state['error'] is None
+        assert state['currentStatus']['title'] != 'Update could not finish'
+        assert state['currentStatus']['actionRequired'] is False or state['currentStatus']['status'] == 'unverified'
+    else:
+        assert state['phase'] == 'error'
+        assert state['error'] is not None
+        assert state['currentStatus']['status'] == 'action-required'
+        assert state['currentStatus']['title'] == 'Update could not finish'
+        assert state['currentStatus']['actionRequired'] is True
+
+

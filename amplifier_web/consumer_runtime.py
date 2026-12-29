@@ -32,6 +32,10 @@ from .consumer_bundles import (
 
 _WINDOWS_MAX_PATH = 260
 _WINDOWS_DIR_MAX_PATH = 248
+# Accept both compact 8-hex (`runtime/<8 hex>`) and legacy 24-hex
+# (`runtime/sources/<24 hex>`) packaged source roots so existing installed
+# runtimes continue verifying alongside compact Windows-budgeted releases.
+_PACKAGED_SOURCE_ROOT_RE = re.compile(r"runtime/(?:sources/[a-f0-9]{24}|[a-f0-9]{8})")
 
 
 def _windows_path_length(value: str) -> int:
@@ -553,7 +557,7 @@ def _from_verified_manifest(folder, manifest, expected_sha256, *, check_cancelle
             raise ValueError("Invalid runtime source binding")
         base, suffix = source_identity(row["uri"])
         root = str(_path(row["root"]))
-        if (suffix or base in identities or root in roots or not re.fullmatch(r"runtime/sources/[a-f0-9]{24}", root)
+        if (suffix or base in identities or root in roots or not _PACKAGED_SOURCE_ROOT_RE.fullmatch(root)
                 or not re.fullmatch(r"[a-f0-9]{40}", row["revision"])):
             raise ValueError("Duplicate or invalid runtime source identity")
         authored_path = urlsplit(base[4:]).path

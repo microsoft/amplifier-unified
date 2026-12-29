@@ -698,7 +698,29 @@ class UpdateManager:
         state.pop('pendingRollback', None)
         from .update_diagnostics import UpdateDiagnostics
         self.diagnostics=UpdateDiagnostics(self)
-        from .update_health import activation, publish as publish_health
+        from .update_health import activation, publish as publish_health, superseded_application_failure
+        if state.get('phase') == 'error' and not restart_repair and not replacement_pending(state) and not restarted:
+            diagnostics_state = self.diagnostics.state
+            failure = diagnostics_state.get('lastFailure') or {}
+            attempt = (diagnostics_state.get('batch') or {}).get('attemptId') or diagnostics_state.get('attemptId')
+            check_started = state.get('lastAttempt')
+            matched_failure = failure
+            if (attempt and failure.get('attemptId') != attempt
+                    or type(check_started) in (int, float) and (
+                        type(failure.get('at')) not in (int, float) or failure['at'] < check_started)):
+                matched_failure = {}
+            is_packaged = False
+            try:
+                from .consumer_updates import running_runtime
+                is_packaged = running_runtime(self.home) is not None
+            except Exception:
+                is_packaged = False
+            if superseded_application_failure(state, matched_failure, packaged=is_packaged):
+                # Keep immutable diagnostic history intact, but clear the stale
+                # live error state now that the running host matches or supersedes
+                # that historical pre-replacement staging attempt.
+                state['phase'] = 'checked' if state.get('lastCheck') is not None else 'idle'
+                state['error'] = None
         self._active_update_evidence = {}
         self._update_health_initial = True
         self._host_started = time.time()  # See check_due.

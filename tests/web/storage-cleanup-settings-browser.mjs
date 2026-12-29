@@ -136,7 +136,7 @@ try{
  await expect(section.getByLabel('Keep temporary test workspaces for days',{exact:true})).toHaveValue('7');
  await days.fill('3');await size.fill('0');await save.click();
  await expect(section.getByRole('status').filter({hasText:'Cleanup settings saved.'})).toBeVisible();
- assert.deepEqual((await observe()).policy,{revision:1,enabled:true,keepDays:3,maxUnusedBytes:0,workspaceArchiveKeepDays:7,operationOutputKeepDays:30});
+ assert.deepEqual((await observe()).policy,{revision:1,enabled:true,keepDays:3,maxUnusedBytes:0,workspaceArchiveKeepDays:7,operationOutputKeepDays:30,providerPayloadKeepHours:12,historyRevisionKeepDays:7,clientViewKeepDays:30});
  await section.getByText('Advanced retention',{exact:true}).click();
  await days.fill('4');
  const other=await context.newPage();await other.goto(base);await other.waitForSelector('#amp-one');

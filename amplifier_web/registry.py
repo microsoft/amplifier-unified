@@ -18,7 +18,9 @@ def source_uri(value,workspace):
     value=value.strip()
     if value.startswith(('https://','git+https://')):return validate_uri(value)
     if value.startswith(('file://','/','./','../','~')):
-        path=Path(value.removeprefix('file://')).expanduser()
+        from .host.bundle_paths import file_uri_path
+        path = file_uri_path(value) if value.startswith('file://') else Path(value).expanduser()
+        if path is None:raise ValueError('The local source does not exist.')
         if not path.is_absolute():path=Path(workspace)/path
         path=path.resolve()
         if not path.exists():raise ValueError('The local source does not exist.')

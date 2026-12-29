@@ -1,8 +1,24 @@
 """Read-only local bundle lookup shared by preparation and source inventory."""
 from pathlib import Path
 import re
+from urllib.parse import unquote
 
 from ..session_files import amplifier_home
+
+
+def file_uri_path(reference):
+    """Decode an explicit fragment-free file:// URI path once, or return None."""
+    if not isinstance(reference, str) or not reference.startswith('file://') or '#' in reference:
+        return None
+    raw = reference[7:]
+    if raw.lower().startswith('localhost/'):
+        raw = raw[len('localhost'):]
+    raw = unquote(raw)
+    if '\x00' in raw:
+        return None
+    if re.match(r'^/[A-Za-z]:[\\/]', raw):
+        raw = raw[1:]
+    return Path(raw).expanduser()
 
 
 class AmbiguousBundleReferenceError(ValueError):
@@ -44,7 +60,12 @@ def canonical_bundle_reference(config, reference):
 def local_bundle_path(config, reference):
     if reference.startswith(('git+', 'https://', 'http://', 'ssh://')):
         return None
-    candidate = Path(reference.removeprefix('file://')).expanduser()
+    if reference.startswith('file://'):
+        candidate = file_uri_path(reference)
+        if candidate is None:
+            return None
+    else:
+        candidate = Path(reference).expanduser()
     absolute = candidate.is_absolute()
     if not absolute:
         candidate = config.workspace / candidate
