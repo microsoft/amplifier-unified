@@ -17,6 +17,8 @@ from pathlib import Path
 
 from . import windows_consumer_paths as locations
 import re
+import stat
+import struct
 import subprocess
 import sys
 import time
@@ -142,6 +144,40 @@ def shell_link():
                         raise OSError("The Windows shortcut icon could not be verified.")
                     return target.value, args.value, icon.value, index.value
                 return target.value, args.value
+            def details(self, path):
+                if call(persist, 5, C.c_long, [W.LPCWSTR, W.DWORD], str(path), 0) != 0:
+                    raise OSError("The Windows shortcut could not be read.")
+                target = C.create_unicode_buffer(32768)
+                args = C.create_unicode_buffer(32768)
+                cwd = C.create_unicode_buffer(32768)
+                description = C.create_unicode_buffer(32768)
+                icon, index = C.create_unicode_buffer(32768), C.c_int()
+                hotkey, show = W.WORD(), C.c_int()
+                if call(pointer, 3, C.c_long, [W.LPWSTR, C.c_int, C.c_void_p, W.DWORD], target, len(target), None, 4) != 0:
+                    raise OSError("The Windows shortcut target could not be verified.")
+                if call(pointer, 10, C.c_long, [W.LPWSTR, C.c_int], args, len(args)) != 0:
+                    raise OSError("The Windows shortcut arguments could not be verified.")
+                if call(pointer, 8, C.c_long, [W.LPWSTR, C.c_int], cwd, len(cwd)) != 0:
+                    raise OSError("The Windows shortcut working directory could not be verified.")
+                if call(pointer, 6, C.c_long, [W.LPWSTR, C.c_int], description, len(description)) != 0:
+                    raise OSError("The Windows shortcut description could not be verified.")
+                if call(pointer, 16, C.c_long, [W.LPWSTR, C.c_int, C.POINTER(C.c_int)],
+                        icon, len(icon), C.byref(index)) != 0:
+                    raise OSError("The Windows shortcut icon could not be verified.")
+                if call(pointer, 12, C.c_long, [C.POINTER(W.WORD)], C.byref(hotkey)) != 0:
+                    raise OSError("The Windows shortcut hotkey could not be verified.")
+                if call(pointer, 14, C.c_long, [C.POINTER(C.c_int)], C.byref(show)) != 0:
+                    raise OSError("The Windows shortcut window mode could not be verified.")
+                return {
+                    "target": target.value,
+                    "args": args.value,
+                    "cwd": cwd.value,
+                    "description": description.value,
+                    "icon": icon.value,
+                    "iconIndex": index.value,
+                    "hotkey": hotkey.value,
+                    "show": show.value,
+                }
         yield Link()
     finally:
         if persist: call(persist, 2, W.ULONG, [])
@@ -726,6 +762,167 @@ def _held(code):
     return attempt
 
 
+_SHLLINK_CLSID = uuid.UUID("00021401-0000-0000-c000-000000000046").bytes_le
+_SHLLINK_FORBIDDEN_FLAGS = (
+    0x00000400  # RunInSeparateProcess
+    | 0x00001000  # HasDarwinID
+    | 0x00002000  # RunAsUser (Run as administrator)
+    | 0x00020000  # RunWithShimLayer (Compatibility shim)
+)
+_SHLLINK_FORBIDDEN_EXTRA = frozenset({
+    0xA0000002,  # ConsoleDataBlock
+    0xA0000004,  # ConsoleFEDataBlock
+    0xA0000006,  # DarwinDataBlock
+    0xA0000008,  # ShimDataBlock
+})
+
+
+def _valid_drifted_shortcut_bytes(raw: bytes) -> bool:
+    """True only for a structurally intact MS-SHLLINK file with no trailing or customized bytes.
+
+    Accepts legitimate Windows OS metadata refreshes (target timestamps/size,
+    LinkTargetIDList PIDL metadata, LinkInfo, TrackerDataBlock,
+    PropertyStoreDataBlock, KnownFolderDataBlock, etc.) while rejecting
+    non-shortcut files, truncated/trailing bytes, elevation/shim/hotkey/window
+    customizations, and console/Darwin extra blocks.
+    """
+    if not isinstance(raw, bytes) or len(raw) < 76:
+        return False
+    header_size = struct.unpack_from("<I", raw, 0)[0]
+    if header_size != 0x4C or raw[4:20] != _SHLLINK_CLSID:
+        return False
+    link_flags = struct.unpack_from("<I", raw, 20)[0]
+    if link_flags & _SHLLINK_FORBIDDEN_FLAGS:
+        return False
+    icon_index, show_cmd, hotkey, res1, res2, res3 = struct.unpack_from("<iIHHII", raw, 56)
+    if icon_index != 0 or show_cmd != 1 or hotkey != 0 or (res1, res2, res3) != (0, 0, 0):
+        return False
+    pos = 76
+    total = len(raw)
+    # Optional LinkTargetIDList (HasLinkTargetIDList = 0x01).
+    if link_flags & 0x01:
+        if pos + 2 > total:
+            return False
+        idlist_size = struct.unpack_from("<H", raw, pos)[0]
+        pos += 2
+        end = pos + idlist_size
+        if idlist_size < 2 or end > total:
+            return False
+        inner = pos
+        terminated = False
+        while inner + 2 <= end:
+            item_size = struct.unpack_from("<H", raw, inner)[0]
+            if item_size == 0:
+                inner += 2
+                terminated = True
+                break
+            if item_size < 2 or inner + item_size > end:
+                return False
+            inner += item_size
+        if not terminated or inner != end:
+            return False
+        pos = end
+    # Optional LinkInfo (HasLinkInfo = 0x02).
+    if link_flags & 0x02:
+        if pos + 8 > total:
+            return False
+        link_info_size, link_info_header_size = struct.unpack_from("<II", raw, pos)
+        if link_info_size < 28 or link_info_header_size < 28 or link_info_header_size > link_info_size:
+            return False
+        if pos + link_info_size > total:
+            return False
+        pos += link_info_size
+    # Optional StringData in exact MS-SHLLINK order:
+    # HasName (0x04), HasRelativePath (0x08), HasWorkingDir (0x10),
+    # HasArguments (0x20), HasIconLocation (0x40).
+    char_width = 2 if (link_flags & 0x80) else 1
+    for bit in (0x04, 0x08, 0x10, 0x20, 0x40):
+        if link_flags & bit:
+            if pos + 2 > total:
+                return False
+            count = struct.unpack_from("<H", raw, pos)[0]
+            pos += 2
+            byte_len = count * char_width
+            if pos + byte_len > total:
+                return False
+            pos += byte_len
+    # ExtraData blocks ending with a 4-byte TerminalBlock (< 4) at exact EOF.
+    terminated = False
+    while pos + 4 <= total:
+        block_size = struct.unpack_from("<I", raw, pos)[0]
+        if block_size < 4:
+            pos += 4
+            terminated = True
+            break
+        if block_size < 8 or pos + block_size > total:
+            return False
+        signature = struct.unpack_from("<I", raw, pos + 4)[0]
+        if signature in _SHLLINK_FORBIDDEN_EXTRA:
+            return False
+        pos += block_size
+    return terminated and pos == total
+
+
+def _expected_shortcut_binding(root, row, python, args, *, legacy):
+    icon = (str(_icon(root, python)), 0) if "DisplayIcon" in row["registry"] else ("", 0)
+    descriptions = (
+        ("Amplifier Unified - your Windows account", "Amplifier - your Windows account")
+        if legacy else ("Amplifier - your Windows account",)
+    )
+    return {
+        "target": str(python),
+        "args": args,
+        "cwd": str(locations.paths(root)["workspace"]),
+        "descriptions": descriptions,
+        "icon": icon[0],
+        "iconIndex": icon[1],
+        "hotkey": 0,
+        "show": 1,
+    }
+
+
+def _verify_drifted_shortcut(path, raw, expected):
+    if not _valid_drifted_shortcut_bytes(raw):
+        raise ValueError("Owned private file changed; removal refused.")
+    with shell_link() as link:
+        actual = link.details(path)
+    if (actual.get("target") != expected["target"]
+            or actual.get("args") != expected["args"]
+            or actual.get("cwd") != expected["cwd"]
+            or actual.get("description") not in expected["descriptions"]
+            or actual.get("icon") != expected["icon"]
+            or actual.get("iconIndex") != expected["iconIndex"]
+            or actual.get("hotkey") != expected["hotkey"]
+            or actual.get("show") != expected["show"]):
+        raise ValueError("A Windows shortcut binding changed; removal refused.")
+
+
+def _prepare_shortcut_removal(owned, stack, root, row, path, name, python, args, *, legacy):
+    with shell_link() as link:
+        if link.read(path) != (str(python), args):
+            raise ValueError("A Windows shortcut target changed; no entries were removed.")
+    # Fast path: COM can open without DELETE sharing. Close it first, then pin
+    # the exact audited install-time bytes: a change between those reads falls
+    # through to handle-pinned drift verification below.
+    try:
+        return stack.enter_context(owned.removal_private(name, row["links"][name]))
+    except ValueError as mismatch:
+        if "Owned private file changed" not in str(mismatch):
+            raise
+    # Drift path: live bytes differ from the install-time SHA-256 (e.g. Windows
+    # Explorer/Start Menu/link-tracking refreshed non-binding .lnk metadata).
+    # Pin read-only with full NTFS identity so no write or replacement can race
+    # with structural + COM binding verification, then re-pin for deletion bound
+    # to BOTH the verified live SHA-256 and exact file identity.
+    with owned.pin_private(name, limit=65536, with_identity=True) as (raw, pinned_identity):
+        expected = _expected_shortcut_binding(root, row, python, args, legacy=legacy)
+        _verify_drifted_shortcut(path, raw, expected)
+        live_digest = hashlib.sha256(raw).hexdigest()
+    return stack.enter_context(
+        owned.removal_private(name, live_digest, expected_identity=pinned_identity)
+    )
+
+
 @contextmanager
 def removal(root, *, progress=None):
     """Prepare removal of this installation's own entries; `finish` removes them.
@@ -733,9 +930,14 @@ def removal(root, *, progress=None):
     Entering changes nothing. It checks and pins every entry that still exists,
     so the caller can stop the app first and remove the entries last. An entry
     that an earlier, interrupted removal already took away is skipped: a second
-    uninstall completes. An entry that differs from setup's record refuses.
-    A shortcut that another program has open is tried again, in the pin and in
-    the delete, with waits of HOLD_SECONDS in all for each (`_held`).
+    uninstall completes. An entry that differs from setup's record refuses,
+    except a private Start-menu `.lnk` whose bytes drifted only in non-binding
+    Windows metadata while its intact MS-SHLLINK structure and COM binding
+    (target, arguments, working directory, description, icon, hotkey and window
+    mode) remain exact under a read-only pin re-bound by NTFS identity to the
+    removal handle. A shortcut that another program has open is tried again, in
+    the pin and in the delete, with waits of HOLD_SECONDS in all for each
+    (`_held`).
 
     `progress(name)` names the step that is about to run: `apps-entry`,
     `shortcuts`, `receipt`. `finish` releases the pins itself, so the entries
@@ -747,7 +949,8 @@ def removal(root, *, progress=None):
     root = address(root)
     row = _entry_record(root)
     folder = Path(row["folder"])
-    python, links = entries(root, legacy="Amplifier Unified.lnk" in row["links"])
+    legacy = "Amplifier Unified.lnk" in row["links"]
+    python, links = entries(root, legacy=legacy)
     result = {"shortcutsRemoved": True, "installedAppEntryRemoved": True, "userDataRetained": True}
     if row["status"] == "removed":
         # A completed earlier removal. A second removal changes nothing.
@@ -762,15 +965,17 @@ def removal(root, *, progress=None):
         # Keep ALL verified handles (deny WRITE/DELETE sharing) through effects.
         pin = _held(32)
         for name, args in links.items() if owned else ():
-            if not (folder / name).exists():
+            path = folder / name
+            try:
+                entry_stat = os.lstat(path)
+            except FileNotFoundError:
                 continue
-            with shell_link() as link:
-                if link.read(folder / name) != (str(python), args):
-                    raise ValueError("A Windows shortcut target changed; no entries were removed.")
-            # COM can open without DELETE sharing. Close it first, then pin the
-            # exact audited bytes: a change between those reads is refused.
-            # Each further attempt reads and compares the bytes again.
-            removers.append(pin(lambda: stack.enter_context(owned.removal_private(name, row["links"][name]))))
+            if (stat.S_ISLNK(entry_stat.st_mode)
+                    or getattr(entry_stat, "st_reparse_tag", 0)
+                    or not stat.S_ISREG(entry_stat.st_mode)):
+                raise PermissionError("private-file path is a reparse point, hardlink, or wrong type")
+            removers.append(pin(lambda name=name, args=args, path=path: _prepare_shortcut_removal(
+                owned, stack, root, row, path, name, python, args, legacy=legacy)))
         try:
             commit = stack.enter_context(registry_change(root, row["registry"], remove=True))
         except FileNotFoundError:
