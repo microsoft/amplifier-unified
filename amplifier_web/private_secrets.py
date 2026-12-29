@@ -428,10 +428,28 @@ class PrivateSecretStore:
             raise AppError("Select or specify a conversation first.", 400)
         return session_id
 
+    def _resident_session(self, session_id: str) -> dict[str, Any] | None:
+        state = getattr(self.app, "_state", None)
+        if not isinstance(state, dict):
+            state = getattr(self.app, "state", None)
+        if not isinstance(state, dict):
+            return None
+        return next(
+            (
+                row
+                for row in state.get("sessions", [])
+                if isinstance(row, dict) and row.get("id") == session_id
+            ),
+            None,
+        )
+
     def _sync_session(self, session_id: str) -> None:
-        try:
-            session = self.app._session(session_id, hydrate=False, allow_deleting=True)
-        except AppError:
+        # Update only an already-resident session row. Never call app._session()
+        # here: _session() re-admits rows from SQLite directory and would
+        # resurrect a session removed from _state['sessions'] during
+        # forget_session_records() / deletion before _save() commits.
+        session = self._resident_session(session_id)
+        if session is None:
             return
         session["secretRequests"] = self.public_requests_for_session(session_id)
 
@@ -749,16 +767,24 @@ class PrivateSecretStore:
             now = time.time()
 
             async with self.app.lock:
-                session_alive = True
-                try:
-                    self.app._session(session_id, hydrate=False)
-                except AppError:
-                    session_alive = False
                 current = self._requests.get(request_id)
-                if not session_alive or current is not record or current.get("status") != "submitting":
+                if current is not record or current.get("status") != "submitting":
                     status_label = current.get("status") if current is not None else "removed"
                     raise AppError(
                         f"This secret request is no longer pending ({status_label}).", 409
+                    )
+                session_alive = (
+                    session_id not in getattr(self.app, "_forgotten_session_ids", ())
+                    and session_id not in getattr(self.app, "_deleted_session_ids", ())
+                )
+                if session_alive:
+                    try:
+                        self.app._session(session_id, hydrate=False)
+                    except AppError:
+                        session_alive = False
+                if not session_alive:
+                    raise AppError(
+                        "This secret request is no longer pending (removed).", 409
                     )
 
                 if retention == "session":

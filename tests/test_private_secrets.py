@@ -1242,3 +1242,38 @@ async def test_all_setup_provider_env_vars_rejected(
         )
     assert exc_info.value.status == 400
     assert "built-in AI provider credentials" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_forget_session_records_does_not_resurrect_removed_session(
+    aiohttp_client, tmp_path: Path
+):
+    app, _, _, _ = await _make_client(aiohttp_client, tmp_path)
+    service: AppService = app["service"]
+    sid = await _create_session(service, "ForgetNoResurrect")
+
+    req = await service.dispatch(
+        "secrets.request",
+        {
+            "service": "TempService",
+            "purpose": "Verify forget_session_records does not re-admit deleted session",
+            "authorizedEffect": "None",
+            "scope": "session",
+            "retention": "session",
+            "envVar": "TEMP_SERVICE_TOKEN",
+        },
+        origin="agent",
+        caller_session_id=sid,
+    )
+    assert req["accepted"] is True
+    assert service.private_secrets.public_requests_for_session(sid)
+
+    service._state["sessions"] = [s for s in service._state["sessions"] if s["id"] != sid]
+    service.forget_session_records({sid})
+
+    assert all(s["id"] != sid for s in service._state["sessions"])
+    assert service.private_secrets.public_requests_for_session(sid) == []
+
+    service._save()
+    assert all(s["id"] != sid for s in service._state["sessions"])
+    assert service.directory.resolve(sid) is None
