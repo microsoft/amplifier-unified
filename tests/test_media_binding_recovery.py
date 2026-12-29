@@ -39,6 +39,7 @@ from amplifier_web.support_diagnostics import (
 from amplifier_web.surface_delivery import SurfaceProvider
 from test_coordination_delivery import Previous, available_requirements, empty_discovery
 from test_media_revalidation_refit import (
+    _DetachedRevalidateDelivery,
     _ValidatingProvider,
     _assert_media_scope_clean,
     _dispatch,
@@ -748,6 +749,158 @@ async def test_provisional_work_is_discarded_on_cache_eviction_and_kept_when_com
         assert chunks == ["done"]
         assert discarded == []
         assert any(row is stream_binding for row in rig.delivery.requests.values())
+        assert not rig.surface.prepared and not rig.surface._media
+        _assert_media_scope_clean(rig)
+    finally:
+        await rig.current.session.cleanup()
+
+
+async def _build_bare_surface_refit_rig(tmp_path, *, mode="changed_once"):
+    provider = _MarkedValidatingProvider(validate_capability=True)
+    current = await root(tmp_path, provider=provider)
+    req, raw_bytes = await _stage_tool_image(current, tmp_path)
+
+    state = SimpleNamespace(revalidations=0, refits=0, accepted_refits=0, prepares=0)
+    scope = dict(
+        rootSessionId="owner-1",
+        runtimeSessionId="owner-1",
+        generationId="generation-1",
+        inputIds=["input-1"],
+        inputCoverage="complete",
+        stopRevision=0,
+    )
+    required = available_requirements()
+
+    async def bridge(operation, args):
+        if operation == "coordination.current":
+            return {"work": {"available": True, "required": required, "discovery": empty_discovery()}}
+        assert operation == "work.invocation.revalidate"
+        return {"current": True, "effectAuthorized": False, "required": required}
+
+    delivery = _DetachedRevalidateDelivery(
+        Previous(), bridge, origin_scope=lambda: copy.deepcopy(scope), mode=mode, state=state
+    )
+    surface = SurfaceProvider(provider, delivery, coordinator=current.coordinator)
+
+    async def refit(value, error, options, *, streaming):
+        state.refits += 1
+        decision = await surface.refit_request(
+            value, error=error, context_estimate=20, request_options=options
+        )
+        if decision is not None:
+            state.accepted_refits += 1
+        return decision is not None
+
+    return SimpleNamespace(
+        current=current,
+        provider=provider,
+        delivery=delivery,
+        surface=surface,
+        loop_provider=RefitProvider(surface, refit),
+        request=req,
+        raw_bytes=raw_bytes,
+        state=state,
+        scope=scope,
+    )
+
+
+async def test_bare_surface_provider_streaming_refit_preserves_refit_candidate_on_old_stream_close(
+    tmp_path,
+):
+    """Bare SurfaceProvider + RefitProvider streaming refit must not clobber the refit candidate."""
+    rig = await _build_bare_surface_refit_rig(tmp_path, mode="changed_once")
+    discarded = _track_discarded_work(rig.delivery)
+    options = {"temperature": 0.3}
+    try:
+        # 1) Media request: revalidation alters content once -> old candidate discarded once,
+        # refit candidate survives the refused stream's aclose() and completes cleanly.
+        await rig.surface.request_budget(rig.request, context_estimate=20, request_options=options)
+        old_binding = rig.surface.prepared[-1][3]
+        assert len(rig.provider.measured) == 1
+        assert rig.surface.has_prepared_media_request(rig.request)
+
+        chunks = await _dispatch(rig.loop_provider, rig.request, stream=True)
+        assert chunks == ["done"]
+        assert rig.state.accepted_refits == 1
+        assert len(rig.provider.measured) == 2
+        assert len(rig.provider.transported) == 1
+        assert rig.provider.transported[0] is rig.provider.measured[1]
+        assert rig.provider.transported[0] is not rig.provider.measured[0]
+        assert len(discarded) == 1 and discarded[0] is old_binding
+        assert len(rig.delivery.requests) == 1
+        assert all(row is not old_binding for row in rig.delivery.requests.values())
+        assert not rig.surface.prepared and not rig.surface._media
+        _assert_media_scope_clean(rig)
+
+        # 2) Plain-text reduced refit reusing the same Work binding: old stream close still must
+        # not clobber the new refit entry or discard the reused binding.
+        discarded.clear()
+        rig.state.revalidations = 0
+        rig.state.accepted_refits = 0
+        plain_req = ChatRequest(
+            messages=[Message(role="user", content="Plain-text streaming refit")],
+            tools=rig.request.tools,
+        )
+        await rig.surface.request_budget(plain_req, context_estimate=20, request_options=options)
+        reused_binding = rig.surface.prepared[-1][3]
+        chunks = await _dispatch(rig.loop_provider, plain_req, stream=True)
+        assert chunks == ["done"]
+        assert rig.state.accepted_refits == 1
+        assert rig.provider.transported[-1] is rig.provider.measured[-1]
+        assert discarded == []
+        assert any(row is reused_binding for row in rig.delivery.requests.values())
+        assert not rig.surface.prepared and not rig.surface._media
+        _assert_media_scope_clean(rig)
+    finally:
+        await rig.current.session.cleanup()
+
+
+async def test_never_started_stream_close_does_not_clobber_newly_prepared_refit_candidate(
+    tmp_path,
+):
+    """Closing a never-started stream after revalidation + refit never clobbers the new candidate."""
+    rig = await _build_bare_surface_refit_rig(tmp_path, mode="changed_once")
+    discarded = _track_discarded_work(rig.delivery)
+    options = {"temperature": 0.3}
+    try:
+        await rig.surface.request_budget(rig.request, context_estimate=20, request_options=options)
+        old_entry = rig.surface.prepared[-1]
+        old_binding = old_entry[3]
+        never_started = rig.surface.stream(rig.request, **options)
+
+        # Simulate pre-transport revalidation altering content on the same canonical request
+        # and RefitProvider caching a replacement candidate BEFORE never_started.aclose() runs.
+        with pytest.raises(RequestFitChanged) as exc_info:
+            await anext(rig.surface.stream(rig.request, **options))
+        assert exc_info.value.reason == "content_changed"
+        assert len(discarded) == 1 and discarded[0] is old_binding
+
+        decision = await rig.surface.refit_request(
+            rig.request, error=exc_info.value, context_estimate=20, request_options=options
+        )
+        assert decision is not None
+        assert len(rig.surface.prepared) == 1
+        new_entry = rig.surface.prepared[-1]
+        new_binding = new_entry[3]
+        new_media = rig.surface._media[id(rig.request)][1]
+        assert new_entry is not old_entry and new_binding is not old_binding
+
+        # Closing the older never-started stream must leave the replacement candidate intact.
+        await never_started.aclose()
+        assert rig.surface.prepared == [new_entry]
+        assert rig.surface.has_prepared_media_request(rig.request)
+        assert rig.surface._media[id(rig.request)][1] is new_media
+        assert len(discarded) == 1 and discarded[0] is old_binding
+        assert any(row is new_binding for row in rig.delivery.requests.values())
+
+        # Streaming through RefitProvider consumes the intact refit candidate cleanly.
+        chunks = await _dispatch(rig.loop_provider, rig.request, stream=True)
+        assert chunks == ["done"]
+        assert rig.state.accepted_refits == 0
+        assert len(rig.provider.measured) == 2
+        assert rig.provider.transported == [rig.provider.measured[1]]
+        assert len(discarded) == 1 and discarded[0] is old_binding
+        assert any(row is new_binding for row in rig.delivery.requests.values())
         assert not rig.surface.prepared and not rig.surface._media
         _assert_media_scope_clean(rig)
     finally:

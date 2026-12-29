@@ -298,16 +298,25 @@ class SurfaceProvider:
             return True
         return owner is not current
 
-    def _release_media(self, canonical, *, discard_work=True):
-        row = self._media.pop(id(canonical), None)
-        if row is not None and row[0] is canonical:
-            row[1].release()
+    def _release_media(self, canonical, *, discard_work=True, expected_entry=None):
         kept, removed = [], []
         for entry in self.prepared:
-            if entry[0] is canonical and not self._foreign_foreground(entry):
+            if (entry[0] is canonical and not self._foreign_foreground(entry)
+                    and (expected_entry is None or entry is expected_entry)):
                 removed.append(entry)
             else:
                 kept.append(entry)
+        if expected_entry is not None:
+            if not removed:
+                return
+            row = self._media.get(id(canonical))
+            if row is not None and row[0] is canonical and getattr(row[1], 'request', None) is expected_entry[1]:
+                self._media.pop(id(canonical), None)
+                row[1].release()
+        else:
+            row = self._media.pop(id(canonical), None)
+            if row is not None and row[0] is canonical:
+                row[1].release()
         if removed:
             self.prepared = kept
             if discard_work:
@@ -647,8 +656,16 @@ class SurfaceProvider:
                         if ticket is not None:ticket.close()
                         self._release_media(original_request)
             def stream(request, **kwargs):
-                return _ClosingMediaStream(streamed(request, **kwargs),
-                                           lambda: self._release_media(request))
+                expected_entry = next(
+                    (row for row in self.prepared if row[0] is request and not self._foreign_foreground(row)),
+                    None,
+                )
+                return _ClosingMediaStream(
+                    streamed(request, **kwargs),
+                    (lambda: self._release_media(request, expected_entry=expected_entry))
+                    if expected_entry is not None
+                    else (lambda: None),
+                )
             return stream
         if name == 'request_budget' and callable(method):
             async def budget(request, *, request_options=None, require_measurement=False, **kwargs):
