@@ -636,6 +636,7 @@ _HISTORY_REVISION_COMPACT_MIN_BYTES = 2048
 _HISTORY_REVISION_HEADER_BYTES = 4096
 _HISTORY_REVISION_TMP_PREFIX = '.history-rev-'
 _HISTORY_REVISION_CURSOR_FILE = 'housekeeping-history-revisions-cursor.json'
+_SESSION_DONE_SENTINEL = '\U0010ffff'
 
 
 def _is_link_or_reparse(path: Path) -> bool:
@@ -745,7 +746,7 @@ def _load_rev_cursor(home: Path) -> tuple[str, str] | None:
         if isinstance(val, list) and len(val) == 2 and all(isinstance(x, str) for x in val):
             return (val[0], val[1])
         if isinstance(val, str) and val:
-            return (val, '\uffff')
+            return (val, _SESSION_DONE_SENTINEL)
         return None
     except (OSError, ValueError):
         return None
@@ -814,7 +815,7 @@ def compact_settled_history_revisions(
     protected = active_session_ids | working_edit_sessions
     start_cursor = _load_rev_cursor(home)
     last_cursor: tuple[str, str] | None = start_cursor
-    compacted, reclaimed, hit_deadline, advanced = 0, 0, False, False
+    compacted, reclaimed, hit_deadline = 0, 0, False
 
     try:
         session_names = sorted(
@@ -826,35 +827,33 @@ def compact_settled_history_revisions(
 
     try:
         for sid in session_names:
-            if start_cursor is not None and sid < start_cursor[0]:
-                continue
+            if start_cursor is not None:
+                if sid < start_cursor[0]:
+                    continue
+                if sid == start_cursor[0] and start_cursor[1] in {'\uffff', _SESSION_DONE_SENTINEL}:
+                    continue
             if time.monotonic() >= deadline:
                 hit_deadline = True
                 break
             session_dir = sessions_root / sid
             if _is_link_or_reparse(session_dir) or not session_dir.is_dir():
-                last_cursor = (sid, '\uffff')
-                advanced = True
+                last_cursor = (sid, _SESSION_DONE_SENTINEL)
                 continue
             if sid in protected:
-                last_cursor = (sid, '\uffff')
-                advanced = True
+                last_cursor = (sid, _SESSION_DONE_SENTINEL)
                 continue
             pending_pointer = session_dir / 'pending-history-edit.json'
             if os.path.lexists(pending_pointer):
-                last_cursor = (sid, '\uffff')
-                advanced = True
+                last_cursor = (sid, _SESSION_DONE_SENTINEL)
                 continue
             rev_dir = session_dir / 'history-revisions'
             if not rev_dir.is_dir() or _is_link_or_reparse(rev_dir):
-                last_cursor = (sid, '\uffff')
-                advanced = True
+                last_cursor = (sid, _SESSION_DONE_SENTINEL)
                 continue
             try:
                 entries = sorted(os.scandir(rev_dir), key=lambda e: e.name)
             except OSError:
-                last_cursor = (sid, '\uffff')
-                advanced = True
+                last_cursor = (sid, _SESSION_DONE_SENTINEL)
                 continue
             session_hit_deadline = False
             for entry in entries:
@@ -867,21 +866,18 @@ def compact_settled_history_revisions(
                     break
                 if not _HEX64_JSON.fullmatch(name):
                     last_cursor = (sid, name)
-                    advanced = True
                     continue
                 path = Path(entry.path)
                 try:
                     st = os.lstat(path)
                 except OSError:
                     last_cursor = (sid, name)
-                    advanced = True
                     continue
                 if (not stat.S_ISREG(st.st_mode)
                         or st.st_size <= _HISTORY_REVISION_COMPACT_MIN_BYTES
                         or st.st_mtime > cutoff
                         or _is_link_or_reparse(path)):
                     last_cursor = (sid, name)
-                    advanced = True
                     continue
                 initial_stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
                 tmp_path: Path | None = None
@@ -935,7 +931,6 @@ def compact_settled_history_revisions(
                     continue
                 finally:
                     last_cursor = (sid, name)
-                    advanced = True
                     if tmp_path is not None:
                         try:
                             tmp_path.unlink(missing_ok=True)
@@ -943,8 +938,7 @@ def compact_settled_history_revisions(
                             pass
             if session_hit_deadline:
                 break
-            last_cursor = (sid, '\uffff')
-            advanced = True
+            last_cursor = (sid, _SESSION_DONE_SENTINEL)
     finally:
         if hit_deadline:
             if last_cursor is not None:
@@ -952,7 +946,7 @@ def compact_settled_history_revisions(
         else:
             _save_rev_cursor(home, None)
 
-    more_work = bool(hit_deadline and (advanced or compacted > 0))
+    more_work = bool(hit_deadline and (compacted > 0 or last_cursor != start_cursor))
     return {'removed': compacted, 'reclaimedBytes': reclaimed, 'moreWork': more_work}
 
 

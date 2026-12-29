@@ -368,6 +368,36 @@ def test_compact_settled_history_revisions_intrasession_cursor_completes_all_fil
     assert all(p.stat().st_size < 300 for p in all_files)
 
 
+def test_completed_session_cursor_skips_rescanning_completed_session_directory(tmp_path, monkeypatch):
+    home = tmp_path / 'app'
+    now = 1_800_000_000.0
+    old_ts = now - 10 * 86400
+
+    f_a = _write_revision_file(
+        home / 'sessions' / 'sess-a' / 'history-revisions', 'op-a', 'committed',
+        payload_size=4000, mtime=old_ts,
+    )
+    f_b = _write_revision_file(
+        home / 'sessions' / 'sess-b' / 'history-revisions', 'op-b', 'committed',
+        payload_size=4000, mtime=old_ts,
+    )
+
+    app_housekeeping._save_rev_cursor(home, ('sess-a', app_housekeeping._SESSION_DONE_SENTINEL))
+    scanned_dirs = []
+    real_scandir = os.scandir
+
+    def spy_scandir(path):
+        scanned_dirs.append(str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, 'scandir', spy_scandir)
+    res = app_housekeeping.compact_settled_history_revisions(home, set(), set(), max_age_days=7, now=now)
+    assert res['removed'] == 1 and res['moreWork'] is False and res['reclaimedBytes'] > 6000
+    assert f_b.stat().st_size < 300
+    assert f_a.stat().st_size > 6000
+    assert not any('sess-a' in d for d in scanned_dirs)
+
+
 async def test_revoked_authority_prevents_client_view_prune_and_housekeeping(tmp_path, monkeypatch):
     manager, _, _ = manager_fixture(tmp_path, monkeypatch)
     app = manager.service
