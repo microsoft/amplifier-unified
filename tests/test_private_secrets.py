@@ -13,6 +13,7 @@ import pytest
 from test_service import Runtime
 
 import amplifier_web.private_secrets as private_secrets_mod
+import amplifier_web.setup as setup_mod
 from amplifier_web.auth import SESSION_COOKIE, new_session
 from amplifier_web.errors import AppError
 from amplifier_web.host.config import _KEY_FILE_VALUES, _read_keys, declared_shared_home
@@ -716,6 +717,9 @@ async def test_forbidden_and_provider_env_vars_and_launch_env_protection(
         "HOME",
         "USER",
         "SHELL",
+        "BASH_ENV",
+        "ENV",
+        "IFS",
         "TMPDIR",
         "PYTHONPATH",
         "PYTHONHOME",
@@ -728,14 +732,21 @@ async def test_forbidden_and_provider_env_vars_and_launch_env_protection(
         "DYLD_LIBRARY_PATH",
         "DYLD_FRAMEWORK_PATH",
         "NODE_OPTIONS",
+        "NODE_PATH",
+        "PIP_INDEX_URL",
+        "UV_INDEX_URL",
         "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
         "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "ALL_PROXY",
         "NO_PROXY",
         "GIT_SSH_COMMAND",
         "GIT_EXEC_PATH",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_ASKPASS",
         "SSH_AUTH_SOCK",
         "AMPLIFIER_HOME",
         "AMPLIFIER_WEB_HOME",
@@ -743,13 +754,18 @@ async def test_forbidden_and_provider_env_vars_and_launch_env_protection(
         "OPENAI_BASE_URL",
         "ANTHROPIC_API_KEY",
         "AZURE_OPENAI_API_KEY",
+        "AZURE_OPENAI_KEY",
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
         "GITHUB_TOKEN",
         "GH_TOKEN",
         "COPILOT_TOKEN",
         "OLLAMA_HOST",
+        "OLLAMA_API_KEY",
         "VLLM_API_KEY",
+        "CHAT_COMPLETIONS_API_KEY",
+        "LOCAL_DECISIONS_API_KEY",
+        "TYPESAFE_API_KEY",
     )
     for bad_env in forbidden_vars:
         with pytest.raises(AppError) as exc_info:
@@ -1165,3 +1181,64 @@ async def test_existing_amplifier_dir_mode_preserved_and_lock_symlink_refused(
     assert service.private_secrets._requests[req2]["status"] == "pending"
 
 
+@pytest.mark.asyncio
+async def test_all_setup_provider_env_vars_rejected(
+    aiohttp_client, tmp_path: Path, monkeypatch
+):
+    app, _, _, _ = await _make_client(aiohttp_client, tmp_path)
+    service: AppService = app["service"]
+    sid = await _create_session(service, "ProviderEnvDenylist")
+
+    all_provider_vars = [
+        env_var
+        for env_vars in setup_mod.PROVIDER_ENV.values()
+        for env_var in env_vars
+    ]
+    assert all_provider_vars, "Expected setup.PROVIDER_ENV to define built-in provider env vars"
+    assert {
+        "CHAT_COMPLETIONS_API_KEY",
+        "LOCAL_DECISIONS_API_KEY",
+        "TYPESAFE_API_KEY",
+    } <= set(all_provider_vars)
+
+    for env_var in all_provider_vars:
+        for scope, retention in (("global", "saved"), ("session", "session")):
+            with pytest.raises(AppError) as exc_info:
+                await service.dispatch(
+                    "secrets.request",
+                    {
+                        "service": "BlockedProvider",
+                        "purpose": "Verify setup.PROVIDER_ENV denylist",
+                        "authorizedEffect": "None",
+                        "scope": scope,
+                        "retention": retention,
+                        "envVar": env_var,
+                    },
+                    origin="agent",
+                    caller_session_id=sid,
+                )
+            assert exc_info.value.status == 400, f"Expected 400 for {env_var} ({retention})"
+            assert "built-in AI provider credentials" in str(exc_info.value)
+
+    # Future provider keys added to setup.PROVIDER_ENV are automatically rejected.
+    monkeypatch.setitem(
+        setup_mod.PROVIDER_ENV,
+        "provider-future-test",
+        ("FUTURE_PROVIDER_API_KEY",),
+    )
+    with pytest.raises(AppError) as exc_info:
+        await service.dispatch(
+            "secrets.request",
+            {
+                "service": "FutureProvider",
+                "purpose": "Verify dynamic PROVIDER_ENV denylist",
+                "authorizedEffect": "None",
+                "scope": "global",
+                "retention": "saved",
+                "envVar": "FUTURE_PROVIDER_API_KEY",
+            },
+            origin="agent",
+            caller_session_id=sid,
+        )
+    assert exc_info.value.status == 400
+    assert "built-in AI provider credentials" in str(exc_info.value)

@@ -34,6 +34,7 @@ from typing import Any, Iterable, Mapping
 
 from filelock import FileLock
 
+from . import setup as _setup
 from .errors import AppError
 from .host.config import (
     _KEY_ENV_LOCK,
@@ -68,6 +69,9 @@ _FORBIDDEN_ENV_VARS = frozenset({
     "HOME",
     "USER",
     "SHELL",
+    "BASH_ENV",
+    "ENV",
+    "IFS",
     "TMPDIR",
     "TEMP",
     "TMP",
@@ -80,22 +84,33 @@ _FORBIDDEN_ENV_VARS = frozenset({
     "DYLD_INSERT_LIBRARIES",
     "DYLD_LIBRARY_PATH",
     "NODE_OPTIONS",
+    "NODE_PATH",
+    "PIP_INDEX_URL",
+    "UV_INDEX_URL",
     "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
     "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "ALL_PROXY",
     "NO_PROXY",
     "GIT_SSH_COMMAND",
     "GIT_EXEC_PATH",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_ASKPASS",
     "SSH_AUTH_SOCK",
 })
 _FORBIDDEN_ENV_PREFIXES = ("AMPLIFIER_", "LD_", "DYLD_", "PYTHON")
-_PROVIDER_ENV_VARS = frozenset({
-    "GOOGLE_API_KEY",
-    "GITHUB_TOKEN",
-    "GH_TOKEN",
+_EXTRA_PROVIDER_ENV_VARS = frozenset({
+    "AZURE_OPENAI_KEY",
+    "OLLAMA_API_KEY",
+    "VLLM_API_KEY",
 })
+_PROVIDER_ENV_VARS = (
+    frozenset(name for names in _setup.PROVIDER_ENV.values() for name in names)
+    | _EXTRA_PROVIDER_ENV_VARS
+)
 _PROVIDER_ENV_PREFIXES = (
     "OPENAI_",
     "ANTHROPIC_",
@@ -185,7 +200,11 @@ def _validate_env_var(value: Any, *, required: bool) -> str | None:
             "envVar must be an uppercase environment variable name matching ^[A-Z][A-Z0-9_]{1,63}$.",
             400,
         )
-    if value in _PROVIDER_ENV_VARS or value.startswith(_PROVIDER_ENV_PREFIXES):
+    if (
+        value in _PROVIDER_ENV_VARS
+        or any(value in names for names in _setup.PROVIDER_ENV.values())
+        or value.startswith(_PROVIDER_ENV_PREFIXES)
+    ):
         raise AppError(
             f"envVar '{value}' is reserved for built-in AI provider credentials; configure it through AI Connections (providers.credentials) instead.",
             400,
