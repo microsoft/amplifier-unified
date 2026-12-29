@@ -252,7 +252,16 @@ def event_field_digest(reference):
 
 
 def read_field(reference):
-    value = read_event_data(reference)[reference['key']]
+    data = read_event_data(reference)
+    key = reference['key']
+    if key in data:
+        value = data[key]
+    elif key in {'raw', 'raw_request', 'raw_response'}:
+        from .provider_payloads import open_record_from_data
+        with open_record_from_data(reference['path'], data, key)[0] as payload_stream:
+            value = json.load(payload_stream)
+    else:
+        raise ValueError('This recorded field is no longer available.')
     if reference.get('delegateField'):
         from .delegate_exchange import select
         value = select(value, reference['delegateField'])
@@ -346,23 +355,29 @@ class EventIndex:
         return True
 
     def field(self, node, field, data, keys, reference, *, preview=True):
-        key = next((key for key in keys if key in data), None)
-        if key is None:
-            return
+        payload = None
+        if field in ('request', 'response'):
+            from .provider_payloads import metadata
+            files = data.get('provider_payloads')
+            key = next((key for key in keys if key in data or (
+                isinstance(files, dict) and metadata(files.get(key)) is not None)), None)
+            if key is None:
+                return
+            payload = metadata(files.get(key)) if isinstance(files, dict) else None
+        else:
+            key = next((key for key in keys if key in data), None)
+            if key is None:
+                return
         node.setdefault('_eventFields', {})[field] = {**reference, 'key': key}
         # A model recording is not visible until explicitly opened. Bind its
         # reference to the original event bytes and field instead of formatting
         # every raw request/response just to count/hash the unseen pretty JSON.
-        value = text(data[key]) if preview else None
-        if preview:
+        value = text(data[key]) if (preview and key in data) else None
+        if preview and value is not None:
             node[field] = value[:512]
-        if field in ('request', 'response'):
-            from .provider_payloads import metadata
-            files = data.get('provider_payloads')
-            payload = metadata(files.get(key)) if isinstance(files, dict) else None
-            if payload:
-                node[field + 'Recording'] = payload
-        if not preview:
+        if payload:
+            node[field + 'Recording'] = payload
+        if not preview or value is None:
             node[field + 'Detail'] = {'part': 'nodes', 'id': node['id'], 'field': field,
                 'digest': event_field_digest(node['_eventFields'][field]), 'digestKind': 'event-field-v1'}
         else:
@@ -513,7 +528,14 @@ class EventIndex:
                 node['requestInfo']['reasoning_effort'] = options['reasoning']['effort'][:100]
             if isinstance(options.get('thinking'), dict) and isinstance(options['thinking'].get('display'), str):
                 node['requestInfo'].setdefault('thinking_display', options['thinking']['display'][:100])
-            if raw is not None:
+            for extra_key in ('tool_count', 'reasoning_effort'):
+                if extra_key not in node['requestInfo'] and isinstance(data.get(extra_key), (str, int)):
+                    node['requestInfo'][extra_key] = data[extra_key]
+            from .provider_payloads import metadata as payload_metadata
+            pfiles = data.get('provider_payloads')
+            has_ext_req = isinstance(pfiles, dict) and any(
+                payload_metadata(pfiles.get(k)) is not None for k in ('raw', 'raw_request'))
+            if raw is not None or has_ext_req:
                 self.field(node, 'request', data, ('raw', 'raw_request'), reference, preview=False)
                 capture = data.get('request_capture', {})
                 if isinstance(capture, dict):
@@ -548,7 +570,11 @@ class EventIndex:
         node.update(provider=data.get('provider'), model=data.get('model'), endedAt=at,
                     phase='error' if name == 'llm:error' or data.get('status') == 'error' else 'completed',
                     usage=public_usage(data.get('usage')))
-        if name == 'llm:response' and data.get('raw', data.get('raw_response')) is not None:
+        from .provider_payloads import metadata as payload_metadata
+        pfiles = data.get('provider_payloads')
+        has_ext_resp = isinstance(pfiles, dict) and any(
+            payload_metadata(pfiles.get(k)) is not None for k in ('raw', 'raw_response'))
+        if name == 'llm:response' and (data.get('raw', data.get('raw_response')) is not None or has_ext_resp):
             # Keep the provider's recorded response out of summaries and state.
             # The authenticated detail endpoint reads it only when requested.
             self.field(node, 'response', data, ('raw', 'raw_response'), reference, preview=False)

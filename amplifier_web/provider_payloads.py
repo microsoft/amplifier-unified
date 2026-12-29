@@ -57,14 +57,12 @@ def metadata(value):
     return {key: value[key] for key in ('sha256', 'bytes', 'redacted', 'truncated', 'limit_chars') if key in value}
 
 
-def open_record(event_reference, expected_digest):
-    from .event_log_view import read_event_data
-    data = read_event_data(event_reference)
-    files = data.get('provider_payloads')
-    info = metadata(files.get(event_reference['key'])) if isinstance(files, dict) else None
-    if not info or info['sha256'] != expected_digest:
+def open_record_from_data(events_path, data, key, expected_digest=None):
+    files = data.get('provider_payloads') if isinstance(data, dict) else None
+    info = metadata(files.get(key)) if isinstance(files, dict) else None
+    if not info or (expected_digest is not None and info['sha256'] != expected_digest):
         raise ValueError('The provider recording changed. Refresh this conversation.')
-    directory = Path(event_reference['path']).parent / DIRECTORY
+    directory = Path(events_path).parent / DIRECTORY
     if directory.is_symlink():
         raise ValueError('The provider recording is unavailable.')
     try:
@@ -89,3 +87,9 @@ def open_record(event_reference, expected_digest):
     except BaseException:
         stream.close()
         raise
+
+
+def open_record(event_reference, expected_digest):
+    from .event_log_view import read_event_data
+    data = read_event_data(event_reference)
+    return open_record_from_data(event_reference['path'], data, event_reference['key'], expected_digest)

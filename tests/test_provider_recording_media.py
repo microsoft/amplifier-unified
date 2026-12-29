@@ -115,15 +115,21 @@ async def test_real_hook_captures_image_fingerprints_without_consuming_text_or_o
     assert json.dumps(raw).encode() == original, 'The exact body sent by the provider stays intact'
     safe = json.dumps(data)
     assert len(safe) < 3000 and encoded[:1000] not in safe
-    assert 'Useful instructions after the images' in safe
-    assert data['raw']['tools'] == raw['tools']
-    assert data['raw']['prompt_cache_key'] == 'fixture-cache'
-    assert data['raw']['max_output_tokens'] == 4096
-    assert data['request_capture']['truncated'] is False
-    assert 'provider_payloads' not in data and not (tmp_path / DIRECTORY).exists()
+    assert 'raw' not in data, 'Raw wire payload is externalized out of inline events.jsonl'
+    info = data['provider_payloads']['raw']
+    assert data['request_capture']['externalized'] is True
+    assert data['request_capture']['truncated'] is False and info['truncated'] is False
     node = index(tmp_path, 'llm:request', data)
     assert node['requestInfo']['message_count'] == 1
+    assert node['requestInfo']['max_output_tokens'] == 4096
     assert (tmp_path / 'events.jsonl').stat().st_size < 3000
+    with open_record(node['_eventFields']['request'], info['sha256'])[0] as stream:
+        recorded = json.load(stream)
+    assert 'Useful instructions after the images' in json.dumps(recorded)
+    assert encoded[:1000] not in json.dumps(recorded)
+    assert recorded['tools'] == raw['tools']
+    assert recorded['prompt_cache_key'] == 'fixture-cache'
+    assert recorded['max_output_tokens'] == 4096
 
 
 @pytest.mark.parametrize('event,field', [('llm:request', 'raw'), ('llm:response', 'raw_response')])
@@ -136,7 +142,8 @@ async def test_full_recording_and_event_copy_omit_transport_but_preserve_large_t
     original = json.dumps(raw).encode()
     data = await capture(tmp_path, event, raw, field)
     info = data['provider_payloads'][field]
-    assert data['request_capture']['truncated'] and not info['truncated']
+    assert field not in data
+    assert data['request_capture']['externalized'] is True and not info['truncated']
     node = index(tmp_path, event, data)
     reference = node['_eventFields']['request' if event == 'llm:request' else 'response']
     with open_record(reference, info['sha256'])[0] as stream:
@@ -174,7 +181,11 @@ async def test_real_ci_jsonl_writer_receives_only_sanitized_payload(tmp_path, ev
     assert record['event'] == event
     assert len(line) < 4000 and encoded[:1000] not in line
     data = record['data']
-    safe = data[field]
+    assert field not in data, 'Inline raw payload is popped when externalized'
+    info = data['provider_payloads'][field]
+    payload_path = tmp_path / 'child' / DIRECTORY / (info['sha256'] + '.json')
+    assert payload_path.is_file()
+    safe = json.loads(payload_path.read_text())
     output = safe['input'][0]['output']
     assert output[0]['image_url']['__unified_image_transport__']['sha256'] == hashlib.sha256(url.encode()).hexdigest()
     assert output[1] == raw['input'][0]['output'][1]
@@ -184,5 +195,5 @@ async def test_real_ci_jsonl_writer_receives_only_sanitized_payload(tmp_path, ev
     fingerprint = function_response['parts'][0]['inline_data']['data']['__unified_image_transport__']
     assert fingerprint['sha256'] == hashlib.sha256(encoded.encode()).hexdigest()
     assert data['request_capture']['truncated'] is False
-    assert 'provider_payloads' not in data and not (tmp_path / 'child' / DIRECTORY).exists()
+    assert data['request_capture']['externalized'] is True
     assert emitted == original

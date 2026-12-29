@@ -39,7 +39,9 @@ async def test_large_capture_preserves_tail_and_secret_redaction_with_bounded_pr
     raw = {'messages': ['é' * 1_500_000, 'AFTER OLD LIMIT'], 'api_key': 'never-save-me'}
     data = await capture(tmp_path, event, raw, raw_key)
     info = data['provider_payloads'][raw_key]
-    assert data['request_capture']['truncated'] is True
+    assert raw_key not in data, 'Raw wire body must be externalized out of inline events.jsonl'
+    assert data['request_capture']['externalized'] is True
+    assert data['request_capture']['truncated'] is False
     assert info['truncated'] is False
     assert set(data['provider_payloads']) == {raw_key}
     node = index(tmp_path, event, data)
