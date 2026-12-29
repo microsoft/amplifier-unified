@@ -144,6 +144,7 @@ def save(service, args, authority=None):
         if args.get('resetModel'):
             session.pop('pendingModelSelection', None)
             session.pop('modelConnectionKey', None)
+            session.pop('inheritedSelection', None)
             session['selection'] = None
         session.pop('bundlePreview', None)
     if selected is not None:
@@ -159,6 +160,7 @@ def save(service, args, authority=None):
                 private.pop('retainedSelection', None)
         session['modelConnectionKey'] = binding
         session['selection'] = copy.deepcopy(selected)
+        session.pop('inheritedSelection', None)
         session['pendingModelSelection'] = copy.deepcopy(selected)
         # An explicit model chosen after a bundle-default choice supersedes the
         # reset, without borrowing or renewing the original bundle authority.
@@ -197,6 +199,7 @@ def _startup_inputs(session):
         'id', 'workspace', 'workingDirectory', 'executionRevision',
         'interruptionRevision', 'nextMessageRevision', 'configurationPendingRevision',
         'runtimeSessionId', 'nativeIdentity', 'location', 'bundle', 'selection',
+        'inheritedSelection',
         'pendingModelSelection', 'modelConnectionKey', 'pendingBundleSelection',
         'pendingChoiceAuthority', 'replaceSavedSelection', 'bundleReplacement', 'forkContext',
     ) if key in session}
@@ -293,6 +296,8 @@ async def prepare(service, captured, *, frozen=False):
             session['bundleReplacement'] = {**checked, 'resetModel': pending.get('resetModel', False),
                 'replaceSavedSelection': True, 'deferred': True}
             session['bundle'] = pending['bundle']
+            # The previous bundle's inherited pin must not reach the new one.
+            session.pop('inheritedSelection', None)
             selection = checked.get('selection')
             if pending.get('resetModel'):
                 session.pop('pendingModelSelection', None)
@@ -423,6 +428,8 @@ def applied(session, payload):
         session['bundle'] = pending['bundle']
         session.pop('pendingBundleSelection', None)
         session.pop('bundlePreview', None)
+        # The mounted replacement saved its own pin beside the chat.
+        session.pop('inheritedSelection', None)
     session.pop('pendingModelSelection', None)
     session.pop('pendingChoiceAuthority', None)
     session['nextMessageStatus'] = 'applied'

@@ -1162,11 +1162,24 @@ class Worker:
             # Saved controls are the resume authority, including an explicit
             # reset. Only a user/agent selection action may replace that choice.
             selection = config.get('selection')
+            replace_saved = config.get('replaceSavedSelection') is True
+            # A bundle replacement or model reset also releases the previous
+            # bundle's inherited pin; its request carries the flags nested.
+            requested = config.get('bundleReplacement') or {}
+            release_inherited = (replace_saved or requested.get('replaceSavedSelection') is True
+                                 or requested.get('resetModel') is True)
             controls_path = self.home / 'sessions' / config['id'] / 'control-state.json'
-            if config.get('replaceSavedSelection') is not True and controls_path.exists():
+            if not replace_saved and controls_path.exists():
                 saved_controls = json.loads(controls_path.read_text())
                 if 'selection' in saved_controls:
                     selection = saved_controls['selection']
+            inherited_selection = None
+            if not selection and not release_inherited:
+                from amplifier_web.new_chat import load_inherited_selection, normalize_inherited_selection
+                inherited_selection = (
+                    load_inherited_selection(self.home, config['id'])
+                    or normalize_inherited_selection(config.get('inheritedSelection'))
+                )
             with startup_timing.phase('manager.prepare'):
                 from amplifier_web.execution_suspension import read as read_suspension, pending
                 suspended = read_suspension(self.home, config['id'])
@@ -1175,6 +1188,8 @@ class Worker:
                 self.session, self.runtime, report = await prepare_manager(workspace,
                     runtime=self.runtime, bundle=config.get("bundle") or None, ask=self.ask,
                     resume=True, application_host="Amplifier Web", selection=selection or None,
+                    inherited_selection=inherited_selection,
+                    replace_saved_selection=release_inherited,
                     report_dir=report_directory, shared_handle=self.shared_handle,
                     shared_handle_getter=lambda: self.shared_handle,
                     write_guard=self.activation_gate.check_current, resolved_root=resolved_root,
@@ -1634,6 +1649,28 @@ class Worker:
                              **({'generationId': capture['generationId']} if capture.get('generationId') else {})}
                             if capture else {})})
         self.shutdown.set()
+
+    async def replace_provider_selection(self, operation, arguments):
+        """An explicit choice replaces an inherited pin only once it is accepted."""
+        from amplifier_web.host.session import clear_inherited_selection_pin, suspend_inherited_selection_pin
+        from amplifier_web.new_chat import clear_inherited_selection
+        loop = self.session.coordinator.get("orchestrator")
+
+        def forget_saved_pin():
+            if self.home is not None:  # Always set by start(); no home means nothing saved.
+                clear_inherited_selection(self.home, self.session.session_id)
+
+        # Reset validates and applies ordinary priority selection.
+        restore = suspend_inherited_selection_pin(loop) if operation == "provider.reset" else None
+        try:
+            result = await self.controls.replace_selection(operation, arguments, forget_saved_pin)
+        except BaseException:
+            if restore:
+                restore()
+            raise
+        if operation == "provider.select":
+            clear_inherited_selection_pin(loop)
+        return result
 
     async def command(self, data):
         """Serialize admission with retirement and bind a per-work write token."""
@@ -2127,7 +2164,10 @@ class Worker:
                     from amplifier_web.bundle_selection import prepare_switch
                     result = await prepare_switch(self, arguments)
                 else:
-                    result = await self.controls.perform(data["operation"], arguments)
+                    if data["operation"] in {"provider.reset", "provider.select"}:
+                        result = await self.replace_provider_selection(data["operation"], arguments)
+                    else:
+                        result = await self.controls.perform(data["operation"], arguments)
             elif op in {"worker.steer", "worker.stop", "worker.message"}:
                 children = self.session.coordinator.get_capability("live.children")
                 wid = data["worker_id"]

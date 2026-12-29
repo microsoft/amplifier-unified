@@ -80,6 +80,43 @@ async def query(request):
             result['diagnostic']={'connection':identity,'stage':stage,'category':type(exc).__name__[:80]}
         rows.append(result)
     rows.sort(key=lambda row:row['priority'])
+    if not request.get('sessionId'):
+        from amplifier_web.new_chat import resolve_new_chat_default, validate_new_chat_default
+        try:
+            saved = resolve_new_chat_default(
+                request['home'], str(workspace), global_only=bool(request.get('globalOnly')))
+        except ValueError as exc:
+            return {'providers': rows, 'effective': None, 'defaultError': str(exc)}
+        if saved.get('effective'):
+            selected = saved['effective']
+            row = next((item for item in rows if item.get('id') == selected['instance']), None)
+            try:
+                clean, _ = validate_new_chat_default(
+                    request['home'], str(workspace), selected,
+                    global_only=bool(request.get('globalOnly')),
+                    expected_connection_key=saved.get('connectionKey'))
+            except ValueError as exc:
+                return {'providers': rows, 'effective': None, 'defaultSource': saved['source'], 'defaultError': str(exc)}
+            if row is None or 'diagnostic' in row:
+                return {
+                    'providers': rows,
+                    'effective': None,
+                    'defaultSource': saved['source'],
+                    'defaultError': (
+                        f"The configured new-chat default provider '{clean['instance']}' is unavailable. "
+                        "Update or clear the new-chat default before starting a new chat."
+                    ),
+                }
+            row_defaults = row.get('info', {}).get('defaults', {})
+            return {
+                'providers': rows,
+                'effective': {
+                    'instance': clean['instance'],
+                    'model': clean['model'],
+                    'effort': clean.get('effort') or row_defaults.get('reasoning_effort') or row.get('effort'),
+                },
+                'defaultSource': saved['source'],
+            }
     first=rows[0] if rows else {}
     defaults=first.get('info',{}).get('defaults',{})
     return {'providers':rows,'effective':{'instance':first.get('id'),'model':defaults.get('model') or defaults.get('default_model'),'effort':defaults.get('reasoning_effort') or first.get('effort')}}

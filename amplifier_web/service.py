@@ -281,6 +281,9 @@ def _register_actions(definitions):
 from .voice_settings import definitions as voice_settings_definitions
 ACTION_DEFINITIONS.update(voice_settings_definitions(schema, string))
 
+from .new_chat import definitions as new_chat_definitions
+ACTION_DEFINITIONS.update(new_chat_definitions(schema, string))
+
 from .storage_cleanup import definitions as storage_cleanup_definitions
 STORAGE_CLEANUP_ACTIONS = _register_actions(storage_cleanup_definitions(schema, string))
 
@@ -477,6 +480,7 @@ for _access, _actions in {
     },
     "peer_read": {
         "client.preferences.read",
+        "newChat.default.get",
         "maintenance.repairInfo",
         "instanceBranding.get",
         "verification.surfaces",
@@ -497,6 +501,8 @@ for _access, _actions in {
         "coordination.awareness", "coordination.intent.read",
     },
     "domain_authoritative": {
+        # Writes are admitted by configuration authority (model_defaults).
+        "newChat.default.set",
         *suggestion_definitions(schema, string),
         "providers.configureChatHelpers",
         "instanceBranding.update", "instanceBranding.reset",
@@ -961,10 +967,12 @@ class AppService:
                 return (str(path), st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
             except (FileNotFoundError, NotADirectoryError):
                 return (str(path), None)
+        from .new_chat import defaults_path as new_chat_defaults_path, describe_new_chat_defaults
         def current_stamp():
             # Managed scopes and symlink targets can change independently of
             # the files. Preserve ordered scope identity and the output path.
             return (str(Path(workspace).expanduser().resolve()), app_bundle,
+                    stamp(new_chat_defaults_path(self.data_dir)),
                     tuple((scope, stamp(path)) for scope, path in settings_paths(workspace).items()))
         stamp_value = current_stamp()
         if getattr(self, "_shared_preferences_stamp", None) == stamp_value:
@@ -981,6 +989,7 @@ class AppService:
             from .bundle_selection import defaults
             preferences = {
                 'bundleDefaults': defaults(self.data_dir, workspace, app_bundle),
+                'newChatDefaults': describe_new_chat_defaults(self.data_dir, workspace),
                 'preferredVoice': voice.get("preferred_model", "gpt-live-1"),
                 'fallbackVoice': voice.get("fallback_model", "gpt-realtime-2.1"),
                 'voiceName': voice.get('voice','marin'),
@@ -997,9 +1006,12 @@ class AppService:
             else:
                 stamp_value = None
         bundle_defaults = preferences['bundleDefaults']
+        new_chat_defaults = preferences['newChatDefaults']
         self.state["bundleDefaults"] = bundle_defaults
+        self.state["newChatDefaults"] = new_chat_defaults
         self.state["settings"].update(
             bundle=bundle_defaults["effective"],
+            newChatDefault=copy.deepcopy(new_chat_defaults.get("app")),
             preferredVoice=preferences['preferredVoice'],
             fallbackVoiceName=preferences['fallbackVoiceName'],fallbackVoice=preferences['fallbackVoice'],voiceName=preferences['voiceName'],voiceInterruptions=preferences['voiceInterruptions'],voiceLanguage=preferences['voiceLanguage'])
         self._shared_preferences_stamp = stamp_value
@@ -3962,9 +3974,39 @@ class AppService:
                             if is_managed(creation[3]):
                                 session['location'] = {'kind': 'managed'}
                         self.worktrees.require_available_path(session.get('workingDirectory') or session['workspace'])
-                        from .new_chat import initial_model
-                        initial = (None if session.get('externalAgent') else
-                                   initial_model(self.state, args, session['workspace'], session['bundle']))
+                        from .new_chat import (
+                            initial_model,
+                            initial_model_for_selection,
+                            normalize_inherited_selection,
+                            resolve_new_chat_default,
+                            validate_new_chat_default,
+                        )
+                        if (not session.get('externalAgent') and not session.get('selection')
+                                and session.get('sessionKind', 'root') == 'root'
+                                and not args.get('inheritConfiguration') and not args.get('purpose')):
+                            managed_chat = is_managed(session)
+                            resolved_default = resolve_new_chat_default(
+                                self.data_dir, session['workspace'], global_only=managed_chat)
+                            if resolved_default.get('effective'):
+                                clean_sel, conn_key = validate_new_chat_default(
+                                    self.data_dir, session['workspace'], resolved_default['effective'],
+                                    global_only=managed_chat,
+                                    expected_connection_key=resolved_default.get('connectionKey'))
+                                session['selection'] = clean_sel
+                                if conn_key:
+                                    session['modelConnectionKey'] = conn_key
+                                initial = initial_model_for_selection(
+                                    self.state, args, session['workspace'], session['bundle'], clean_sel,
+                                    home=self.data_dir, global_only=managed_chat)
+                            else:
+                                initial = initial_model(self.state, args, session['workspace'], session['bundle'])
+                                if initial:
+                                    established = normalize_inherited_selection(initial)
+                                    if established and established.get('model'):
+                                        session['inheritedSelection'] = established
+                        else:
+                            initial = (None if session.get('externalAgent') else
+                                       initial_model(self.state, args, session['workspace'], session['bundle']))
                         if initial:
                             session['initialModel'] = initial
                 except ValueError as exc:
@@ -4799,6 +4841,48 @@ class AppService:
                     SettingsStore(self.data_dir).update(workspace, 'local' if args['scope']=='workspace' else 'global', update_default)
                 self._shared_preferences_stamp = None
                 self._refresh_shared_preferences()
+            elif action in {'newChat.default.get', 'newChat.default.set'}:
+                from .managed_chats import is_managed
+                from .new_chat import public_new_chat_defaults, save_new_chat_default
+                # An omitted workspace means the caller's own, never whatever
+                # the UI currently has selected.
+                caller = (self._session(caller_session_id, hydrate=False)
+                          if origin not in {'ui', 'user'} and caller_session_id else None)
+                managed_caller = caller is not None and is_managed(caller)
+                own_workspace = caller['workspace'] if caller else self.state['settings']['workspace']
+                requested = args.get('workspace')
+                if action == 'newChat.default.get':
+                    managed_scope = is_managed(args) or (managed_caller and not requested)
+                    workspace = None if managed_scope else (requested or own_workspace)
+                    if workspace and not Path(workspace).expanduser().is_dir():
+                        raise AppError('Choose an existing workspace.')
+                    try:
+                        diagnostic_result = public_new_chat_defaults(
+                            self.data_dir, workspace, global_only=managed_scope)
+                    except ValueError as exc:
+                        raise AppError(str(exc), 409) from None
+                else:
+                    scope = args['scope']
+                    if scope == 'workspace' and managed_caller and not requested:
+                        raise AppError('This chat has no workspace. Name a workspace or set the app default.')
+                    workspace = requested or own_workspace
+                    if scope == 'workspace' and not Path(workspace).expanduser().is_dir():
+                        raise AppError('Choose an existing workspace.')
+                    self.configuration_authority.check(
+                        configuration_authority, workspace=workspace,
+                        scope='local' if scope == 'workspace' else 'global')
+                    try:
+                        diagnostic_result = save_new_chat_default(
+                            self.data_dir, scope, args['selection'],
+                            workspace=str(Path(workspace).expanduser().resolve()))
+                    except ValueError as exc:
+                        raise AppError(str(exc), 409) from None
+                    if self.management is not None:
+                        self.management.invalidate_draft_defaults()
+                    else:
+                        self.state['draftDefaults'] = {}
+                    self._shared_preferences_stamp = None
+                    self._refresh_shared_preferences()
             elif action == 'configuration.patchPlacement.bind':
                 from .patch_placement import admit
                 try:
@@ -7372,7 +7456,7 @@ class AppService:
                         revision=self.state['revision'], command_id=args.get('id'))
                 return domain_receipt(result, action=args['action'], session_id=session_id,
                                       revision=self.state['revision'])
-            if args['action'] in {'workspace.previewFile', 'workspace.environments.removal.read', 'workspace.environments.removal.list', 'assignment.brief', 'conversation.configuration', 'instanceBranding.get', 'context.maintenance.status'}:
+            if args['action'] in {'workspace.previewFile', 'workspace.environments.removal.read', 'workspace.environments.removal.list', 'assignment.brief', 'conversation.configuration', 'instanceBranding.get', 'context.maintenance.status', 'newChat.default.get'}:
                 # Do not infer nativeProject, flush progress or build a snapshot:
                 # even _session(hydrate=False) admits dormant owners. Each passive
                 # action validates its own caller scope without runtime demand.

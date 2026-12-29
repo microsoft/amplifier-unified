@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, is_dataclass
 import inspect
 import json
@@ -588,6 +588,44 @@ class RuntimeControls:
             "skills": bool(self.coordinator.get_capability("skills_discovery")),
             "tools": True, "usage": self.telemetry is not None}
 
+    @contextmanager
+    def _selection_transaction(self):
+        """Restore the live and saved model choice if a change cannot complete."""
+        loop = self.coordinator.get('orchestrator')
+        root = getattr(loop, 'root_provider', None)
+        previous = {name: getattr(self, name) for name in
+                    ('selection', 'selection_cleared', 'selection_revision', 'selection_binding',
+                     '_selection_unbound_override')}
+        # persist() writes both of these.
+        paths = (self.state_path(), self.state_path().with_name('effective-configuration.json'))
+        def read(path):
+            return path.read_bytes() if path.exists() else None
+        saved = {path: read(path) for path in paths}
+        try:
+            yield
+        except BaseException:
+            if loop is not None:
+                loop.root_provider = root
+            for name, value in previous.items():
+                setattr(self, name, value)
+            for path, content in saved.items():
+                if read(path) != content:
+                    if content is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        write_private(path, content.decode('utf-8'))
+            raise
+
+    async def replace_selection(self, operation, args, commit):
+        """Apply an explicit model choice and its dependent write together."""
+        if operation not in {'provider.select', 'provider.reset'}:
+            raise ValueError(f'Unsupported selection control: {operation}')
+        async with self.lock:
+            with self._selection_transaction():
+                result = await self._perform(operation, args)
+                commit()
+        return result
+
     async def checkpoint(self):
         self.persist()
         callback = self.coordinator.get_capability("live.checkpoint")
@@ -865,9 +903,8 @@ class RuntimeControls:
             self.require_idle()
             from .host.session import SelectedProvider
             loop = self.coordinator.get('orchestrator')
-            previous = getattr(loop, 'root_provider', None)
-            loop.root_provider = None
-            try:
+            with self._selection_transaction():
+                loop.root_provider = None
                 providers = self.coordinator.get('providers') or {}
                 if providers:
                     from .provider_isolation import require_selected
@@ -875,17 +912,18 @@ class RuntimeControls:
                 if self.max_output_tokens is not None and providers:
                     automatic = loop._select_provider(providers)
                     if automatic is not None:
-                        loop.root_provider = SelectedProvider(automatic, {'max_output_tokens': self.max_output_tokens},self.coordinator.get_capability('web.provider_transform'))
-            except Exception:
-                loop.root_provider = previous
-                raise
-            self.selection=None
-            self.selection_cleared=True
-            if not self._restoring:
-                self.selection_revision = None
-                self.selection_binding = None
-                self._selection_unbound_override = False
-            self.persist()
+                        # An inherited model pin stays one wrapper, not two.
+                        pinned = isinstance(automatic, SelectedProvider)
+                        loop.root_provider = SelectedProvider(automatic.original if pinned else automatic,
+                            {**(automatic.selection if pinned else {}), 'max_output_tokens': self.max_output_tokens},
+                            self.coordinator.get_capability('web.provider_transform'))
+                self.selection=None
+                self.selection_cleared=True
+                if not self._restoring:
+                    self.selection_revision = None
+                    self.selection_binding = None
+                    self._selection_unbound_override = False
+                self.persist()
             return {'selection':None,'scope':'main session'}
         if operation == "provider.verifyConnection":
             from .provider_catalog import require_mounted_binding
@@ -905,20 +943,21 @@ class RuntimeControls:
             require_mounted_binding(self.coordinator, args["instance"], args.get('expectedConnectionKey'))
             selected = {key:args[key] for key in ("instance","model","effort") if key in args}
             effective = {**selected, **({"max_output_tokens":self.max_output_tokens} if self.max_output_tokens else {})}
-            self.coordinator.get("orchestrator").root_provider = SelectedProvider(providers[args["instance"]], effective,self.coordinator.get_capability('web.provider_transform'))
-            confirmed_override = (self._selection_unbound_override and self.selection == selected
-                                  and args.get('expectedConnectionKey') is not None)
-            changed = self.selection != selected or (
-                self.selection_binding != args.get('expectedConnectionKey') and not confirmed_override)
-            self.selection = selected
-            self.selection_cleared = False
-            if not self._restoring and (changed or not self.selection_revision):
-                self.selection_revision = str(uuid.uuid4())
-                self.selection_binding = args.get('expectedConnectionKey')
-            if confirmed_override:
-                self.selection_binding = args['expectedConnectionKey']
-                self._selection_unbound_override = False
-            self.persist()
+            with self._selection_transaction():
+                self.coordinator.get("orchestrator").root_provider = SelectedProvider(providers[args["instance"]], effective,self.coordinator.get_capability('web.provider_transform'))
+                confirmed_override = (self._selection_unbound_override and self.selection == selected
+                                      and args.get('expectedConnectionKey') is not None)
+                changed = self.selection != selected or (
+                    self.selection_binding != args.get('expectedConnectionKey') and not confirmed_override)
+                self.selection = selected
+                self.selection_cleared = False
+                if not self._restoring and (changed or not self.selection_revision):
+                    self.selection_revision = str(uuid.uuid4())
+                    self.selection_binding = args.get('expectedConnectionKey')
+                if confirmed_override:
+                    self.selection_binding = args['expectedConnectionKey']
+                    self._selection_unbound_override = False
+                self.persist()
             return {"selection":selected,"scope":"main session"}
         if operation == "tool.invoke":
             self.require_idle()

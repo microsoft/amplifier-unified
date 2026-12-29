@@ -183,6 +183,8 @@ async def perform(management, action, args):
                 current.update(bundle=result['bundle'], configuration=result['configuration'])
                 current.pop('bundlePreview', None)
                 if args.get('resetModel'): current.pop('selection', None)
+                # The replaced worker saved what the new bundle selected.
+                current.pop('inheritedSelection', None)
                 app.state.setdefault('runtimeControl', {})[sid] = {'configuration.providers': result['providers']}
         else:
             expected = app._session(sid).get('bundlePreview', {})

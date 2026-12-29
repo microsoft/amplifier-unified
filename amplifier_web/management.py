@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import copy
 from contextlib import ExitStack
+import hashlib
 import json
 from pathlib import Path
 import time
@@ -41,6 +42,7 @@ class Management:
         self.clean_start_review=None
         self.clean_start_active=None
         self.draft_default_tasks={}
+        self.draft_defaults_epoch=0
         self.after_publication=[]
         pending_refresh=[session['id'] for session in service.state.get('sessions',[]) if session.get('configurationPending')]
         if pending_refresh:
@@ -140,11 +142,19 @@ class Management:
         return rows, enabled
 
     def _draft_defaults_fingerprint(self, workspace, bundle, managed):
+        from .new_chat import defaults_path
         from .provider_catalog import fingerprint, generation_identity
+        try:
+            new_chat_defaults = hashlib.sha256(defaults_path(self.service.data_dir).read_bytes()).hexdigest()
+        except FileNotFoundError:
+            new_chat_defaults = None
+        except OSError:
+            new_chat_defaults = 'unreadable'
         scopes = ((self.settings.read(workspace, 'global'),) if managed else
                   (self.settings.read(workspace, 'global'), self.settings.read(workspace, 'project'), self.settings.read(workspace, 'local')))
         return fingerprint([
-            'draft-defaults-v1',
+            'draft-defaults-v2',
+            new_chat_defaults,
             generation_identity(self.service.data_dir),
             bool(managed),
             bundle or '',
@@ -1189,6 +1199,9 @@ class Management:
             session['bundle'] = bundle_replacement['bundle']
             if bundle_replacement.get('resetModel'):
                 session.pop('selection', None)
+            if bundle_replacement.get('resetModel') or bundle_replacement.get('replaceSavedSelection'):
+                # The previous bundle's inherited pin must not reach the new one.
+                session.pop('inheritedSelection', None)
         from .configuration_authority import check_current
         check_current()
         await self.service.runtime.start(session,self.service.on_runtime_event,
@@ -1246,6 +1259,89 @@ class Management:
             controls[operation] = result
             self.service._publish_progress(session_ids={session['id']}, record_only=True)
         return True
+
+    def _priority_chat_selection(self, workspace, managed):
+        """The connection an unpinned chat resolves under the current order."""
+        from .new_chat import normalize_inherited_selection
+        from .setup import SetupManager
+        rows = SetupManager(self.service.data_dir, global_only=managed,
+                            allow_missing_workspace=True).provider_rows(workspace, ordinary_only=True)
+        top = next((row for row in rows if row.get('enabled')
+                    and (row.get('config') or {}).get('chat_enabled') is not False), None)
+        if top is None:
+            return None
+        config = top.get('config') or {}
+        return normalize_inherited_selection({'instance': top.get('id'),
+            'model': config.get('default_model') or config.get('model'),
+            'effort': config.get('reasoning_effort')})
+
+    async def _preserve_inherited_before_reorder(self):
+        """Durably pin every existing unpinned chat BEFORE priority changes.
+
+        Fails closed: any resident chat whose current provider cannot be both
+        resolved and confirmed on disk aborts the reorder, so the new order is
+        never visible to it. Chats that are not resident derive the same pin
+        from their saved record when next used.
+        """
+        from .managed_chats import is_managed
+        from .new_chat import (history_from_other_bundle, inherited_candidate, inherited_selection_path,
+                               load_inherited_selection, native_identity,
+                               normalize_inherited_selection, save_inherited_selection)
+        home = self.service.data_dir
+        async with self.service.lock:
+            updated, ordered = set(), {}
+            for session in self.service.state.get('sessions', []):
+                if (session.get('externalAgent') or session.get('deleting') or session.get('_deleting')
+                        or session.get('sessionKind', 'root') != 'root'
+                        or session.get('selection') or session.get('pendingModelSelection')):
+                    continue
+                problem = cause = None
+                failed = 'its current provider could not be resolved'
+                try:
+                    identity = native_identity(session)
+                    # A queued bundle change (resetModel included) can still be
+                    # abandoned, so keep what the chat is using now. Applying
+                    # the change releases the pin.
+                    established = inherited_candidate(home, {**session, 'pendingBundleSelection': None})
+                    if (established is None and inherited_selection_path(home, identity).exists()
+                            and load_inherited_selection(home, identity) is None):
+                        problem = 'its saved connection record is unreadable'
+                    else:
+                        if (established is None and 'selection' not in session
+                                and not history_from_other_bundle(session)):
+                            established = normalize_inherited_selection(session.get('initialModel'))
+                        if established is None:
+                            scope = (session.get('workspace') or '', is_managed(session))
+                            if scope not in ordered:
+                                ordered[scope] = self._priority_chat_selection(*scope)
+                            established = ordered[scope]
+                        failed = 'its provider could not be saved'
+                        if not established:
+                            problem = 'no enabled chat connection is available for it'
+                        # An in-memory pin is only durable once disk agrees,
+                        # so read back what a save actually left there.
+                        elif load_inherited_selection(home, identity) != established:
+                            save_inherited_selection(home, identity, established)
+                            if load_inherited_selection(home, identity) != established:
+                                problem = failed
+                except Exception as exc:
+                    # Exception text can quote settings content; name the type only.
+                    detail = (exc.strerror if isinstance(exc, OSError) else None) or type(exc).__name__
+                    problem, cause = f'{failed} ({detail})', exc
+                if problem:
+                    name = session.get('title') or session.get('id')
+                    raise ValueError(f'Could not preserve the provider used by chat "{name}": {problem}. '
+                                     'The connection order was not changed.') from cause
+                if session.get('inheritedSelection') != established:
+                    session['inheritedSelection'] = dict(established)
+                    updated.add(session['id'])
+            if updated:
+                self.service._publish_changes(sessions=updated)
+
+    def invalidate_draft_defaults(self):
+        """Drop draft defaults and retire in-flight probes without refreshing chats."""
+        self.draft_defaults_epoch += 1
+        self.service.state['draftDefaults'] = {}
 
     async def invalidate_configuration(self,*,publish=True,warm=True,session_ids=None,write_policy_epochs=None):
         from .setup import SetupManager
@@ -1344,7 +1440,8 @@ class Management:
                 raise ValueError('Choose a workspace or a chat without a workspace.')
             key=json.dumps(['' if managed else workspace,args.get('bundle') or '']+(['managed'] if managed else []),separators=(',',':'),ensure_ascii=False)
             revision = self.service.state.get('configurationRevision', 0)
-            identity=(key,revision)
+            epoch = self.draft_defaults_epoch
+            identity=(key,revision,epoch)
             task=self.draft_default_tasks.get(identity)
             if task is None:
                 async def load():
@@ -1354,14 +1451,17 @@ class Management:
                     except Exception:
                         result={'phase':'error','error':'Could not resolve this bundle’s model. Retry model settings or choose a provider.'}
                     async with self.service.lock:
-                        if revision != self.service.state.get('configurationRevision', 0):
+                        if (revision != self.service.state.get('configurationRevision', 0)
+                                or epoch != self.draft_defaults_epoch):
                             return
                         entries=self.service.state.setdefault('draftDefaults',{})
                         entries[key]=result
                         while len(entries)>32:entries.pop(next(iter(entries)))
                         self.service._publish_changes(globals={'draftDefaults'})
-                    if result.get('phase')=='ready':
-                        self._save_draft_defaults_cache(key,workspace,args.get('bundle'),managed,result)
+                        # Under the same lock as the check: a later default change
+                        # cannot stamp this result with its new fingerprint.
+                        if result.get('phase')=='ready':
+                            self._save_draft_defaults_cache(key,workspace,args.get('bundle'),managed,result)
                 # Multiple clients/retries share an in-flight probe, but never
                 # share across workspace, bundle, location or settings revision.
                 task=asyncio.create_task(load())
@@ -1430,6 +1530,8 @@ class Management:
                         entry.update(refreshing=True, phase='ready' if entry.get('loadedAt') is not None else 'working')
                         if publish_catalogs(self, {probe_key: entry}):
                             self.service._publish_changes(globals={'modelCatalogs'})
+            if action in {'providers.reorder', 'providers.move'}:
+                await self._preserve_inherited_before_reorder()
             try:
                 result=await manager.perform(action,{**args,'workspace':session['workspace']})
             except Exception:
@@ -1858,7 +1960,11 @@ class Management:
                         current.pop('nextMessageImpact', None)
                     if args['operation'] in {'provider.select', 'provider.reset'}:
                         current=self.service._session(session['id'])
+                        from .new_chat import clear_inherited_selection
+                        runtime_id = current.get('runtimeSessionId') or current.get('nativeIdentity') or current['id']
+                        clear_inherited_selection(self.service.data_dir, runtime_id)
                         current['selection'] = copy.deepcopy(result['selection'])
+                        current.pop('inheritedSelection', None)
                         selected=result['selection']
                         mounted=next((row for row in refreshed.get('configuration.providers',{}).get('providers',[])
                             if selected and row['id']==selected['instance']),{})
