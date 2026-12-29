@@ -8,10 +8,11 @@ import uuid
 
 from acp import RequestError, run_agent
 from acp.schema import (AgentCapabilities, AgentMessageChunk, AgentThoughtChunk, ContentToolCallContent, Cost,
-                        InitializeResponse, NewSessionResponse, PromptResponse, ResumeSessionResponse,
-                        SessionAdditionalDirectoriesCapabilities, SessionCapabilities, SessionResumeCapabilities,
-                        SessionUpdateCompactionUpdate, TextContentBlock, ToolCallProgress, ToolCallStart,
-                        ToolCallUpdate, PermissionOption, PromptCapabilities, Usage, UsageUpdate)
+                        FileEditToolCallContent, InitializeResponse, NewSessionResponse, PromptResponse,
+                        ResumeSessionResponse, SessionAdditionalDirectoriesCapabilities, SessionCapabilities,
+                        SessionResumeCapabilities, SessionUpdateCompactionUpdate, TextContentBlock,
+                        ToolCallLocation, ToolCallProgress, ToolCallStart, ToolCallUpdate, PermissionOption,
+                        PromptCapabilities, Usage, UsageUpdate)
 
 
 class Fixture:
@@ -165,13 +166,25 @@ class Fixture:
                 options.insert(0, PermissionOption(option_id='remember-this', name='Always allow matching request', kind='allow_always'))
             if text == 'permission-always-only':
                 options = options[:1]
-            request = asyncio.create_task(self.client.request_permission(session_id=session_id,
-                tool_call=ToolCallUpdate(tool_call_id='synthetic', title='Synthetic permission',
-                    raw_input={'path': str(self.home / 'reviewed.txt')},
-                    field_meta={'com.microsoft.amplifier.approval-policy': {
-                        'version': 1, 'producer': 'fixture/v1', 'key': 'a' * 64,
-                        'allowOptionId': 'allow-this', 'description': 'Write the same reviewed file.',
-                        'authorityLifetime': 'invalid' if text == 'permission-invalid-lifetime' else 'request'}}), options=options))
+            spec_path = self.home / 'permission_spec.json'
+            if text == 'permission-custom' and spec_path.exists():
+                spec = json.loads(spec_path.read_text(encoding='utf-8'))
+                tool_call = ToolCallUpdate.model_validate(spec['toolCall'])
+                request_meta = spec.get('requestMeta')
+                if isinstance(request_meta, dict):
+                    request = asyncio.create_task(self.client.request_permission(
+                        session_id=session_id, tool_call=tool_call, options=options, **request_meta))
+                else:
+                    request = asyncio.create_task(self.client.request_permission(
+                        session_id=session_id, tool_call=tool_call, options=options))
+            else:
+                request = asyncio.create_task(self.client.request_permission(session_id=session_id,
+                    tool_call=ToolCallUpdate(tool_call_id='synthetic', title='Synthetic permission',
+                        raw_input={'path': str(self.home / 'reviewed.txt')},
+                        field_meta={'com.microsoft.amplifier.approval-policy': {
+                            'version': 1, 'producer': 'fixture/v1', 'key': 'a' * 64,
+                            'allowOptionId': 'allow-this', 'description': 'Write the same reviewed file.',
+                            'authorityLifetime': 'invalid' if text == 'permission-invalid-lifetime' else 'request'}}), options=options))
             cancelled = asyncio.create_task(self.cancelled.wait())
             try:
                 if text in {'permission-withdraw', 'permission-changed', 'permission-cancel-request'}:

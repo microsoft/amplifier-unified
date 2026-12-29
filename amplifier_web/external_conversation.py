@@ -503,7 +503,7 @@ class ExternalConversations:
             if participant is None:
                 participant = ACPParticipant(selected, source['cwd'], project=source.get('projectDirectory'),
                     update=lambda update: self._update(sid, binding['id'], update),
-                    permission=lambda tool, options: self._permission(sid, binding['id'], options, tool))
+                    permission=lambda tool, options, request_meta=None: self._permission(sid, binding['id'], options, tool, request_meta))
                 self.participants[key] = participant
                 self.watch_retirement(sid, binding['id'], participant)
             else:
@@ -532,7 +532,7 @@ class ExternalConversations:
         if participant is None:
             participant = ACPParticipant(selected, source['cwd'], project=source.get('projectDirectory'),
                 update=lambda update: self._update(sid, binding['id'], update),
-                permission=lambda tool, options: self._permission(sid, binding['id'], options, tool))
+                permission=lambda tool, options, request_meta=None: self._permission(sid, binding['id'], options, tool, request_meta))
             self.participants[key] = participant
             self.watch_retirement(sid, binding['id'], participant)
         else:
@@ -736,7 +736,7 @@ class ExternalConversations:
             if participant is None:
                 participant = ACPParticipant(endpoint, source['cwd'], project=source.get('projectDirectory'),
                     update=lambda update: room._update(sid, identity, update),
-                    permission=lambda tool, options: room._permission(sid, identity, options, tool))
+                    permission=lambda tool, options, request_meta=None: room._permission(sid, identity, options, tool, request_meta))
                 self.participants[key] = participant
                 self.watch_retirement(sid, identity, participant)
             else:
@@ -1112,11 +1112,11 @@ class ExternalConversations:
         ingest(session, event)
         turn.llm_nodes_ingested = True
 
-    async def _permission(self, sid, identity, options, tool=None):
+    async def _permission(self, sid, identity, options, tool=None, request_meta=None):
         turn = self.turns.get(sid)
         if turn is None or tool is None:
             return {'outcome': {'outcome': 'cancelled'}}
-        return await self.approvals.request(sid, identity, turn, tool, options)
+        return await self.approvals.request(sid, identity, turn, tool, options, request_meta=request_meta)
 
     def _record_completion(self, session, message, input_ids):
         if not message.get('text', '').strip():

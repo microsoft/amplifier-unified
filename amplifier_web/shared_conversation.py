@@ -163,7 +163,7 @@ class SharedConversations:
             if participant is None:
                 participant = ACPParticipant(selected, source_binding['cwd'], project=source_binding.get('projectDirectory'),
                     update=lambda update, agent=delivery['agentId']: self._update(sid, agent, update),
-                    permission=lambda tool, options, agent=delivery['agentId']: self._permission(sid, agent, options, tool))
+                    permission=lambda tool, options, request_meta=None, agent=delivery['agentId']: self._permission(sid, agent, options, tool, request_meta))
                 self.owner.participants[key] = participant
                 self.owner.watch_retirement(sid, delivery['agentId'], participant)
             else:
@@ -467,11 +467,11 @@ class SharedConversations:
                 self.service._publish_progress(session_ids={sid}, record_only=True)
             # Tools and private thoughts are never public room posts.
 
-    async def _permission(self, sid, identity, options, tool=None):
+    async def _permission(self, sid, identity, options, tool=None, request_meta=None):
         turn = self.turns.get((sid, identity))
         if turn is None or tool is None:
             return {'outcome': {'outcome': 'cancelled'}}
-        return await self.owner.approvals.request(sid, identity, turn, tool, options)
+        return await self.owner.approvals.request(sid, identity, turn, tool, options, request_meta=request_meta)
 
     def restore(self, session):
         for delivery in self.room(session)['deliveries']:
