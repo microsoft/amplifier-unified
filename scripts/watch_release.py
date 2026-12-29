@@ -19,6 +19,14 @@ import time
 import tomllib
 from typing import Callable, Iterable
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from amplifier_web import consumer_composition as composition  # noqa: E402
+from amplifier_web import release_channels as channels  # noqa: E402
+from scripts import release_composition_status as composition_status  # noqa: E402
+
 
 DEFAULT_REPO = 'microsoft/amplifier-unified'
 DEFAULT_DECLARED_TARGETS = (
@@ -37,7 +45,6 @@ RELEASE_WORKFLOWS = (
     ('deliver', 'release-delivery.yml'),
 )
 VERSION_RE = re.compile(r'^v?([0-9]+\.[0-9]+\.[0-9]+)$')
-DOWNLOAD_TAG_RE = re.compile(r'/releases/download/([^/]+)/[^/]+$')
 
 
 def _default_declared_targets() -> tuple[str, ...]:
@@ -216,25 +223,40 @@ def _find_matching_run(runs: list[dict], *, tag: str, version: str, tag_sha: str
     return None
 
 
-def _extract_target_tag(row: object) -> str | None:
-    if not isinstance(row, dict):
+def _extract_target_tag(
+    row: object,
+    *,
+    expected_target: str | None = None,
+    repo: str = DEFAULT_REPO,
+) -> str | None:
+    try:
+        item = composition.validate_artifact(row)
+    except ValueError:
         return None
-    url = row.get('url')
-    if not isinstance(url, str):
+    if item['size'] > channels.MAX_METADATA:
         return None
-    match = DOWNLOAD_TAG_RE.search(url)
-    return match.group(1) if match else None
+    expected_prefix = f'https://github.com/{repo}/releases/download/'
+    if not item['url'].startswith(expected_prefix):
+        return None
+    try:
+        parsed = composition_status.parse_recipe_url(item['url'], expected_target=expected_target)
+    except ValueError:
+        return None
+    return parsed['tag']
 
 
-def _extract_channel_tags(entries: object) -> tuple[list[str], list[str]]:
+def _extract_channel_tags(entries: object, *, repo: str = DEFAULT_REPO) -> tuple[list[str], list[str]]:
     if not isinstance(entries, dict):
         return [], []
     tags: set[str] = set()
     malformed: list[str] = []
     for target_name, row in sorted(entries.items()):
-        extracted = _extract_target_tag(row)
-        if extracted is None:
+        if not isinstance(target_name, str) or not target_name:
             malformed.append(str(target_name))
+            continue
+        extracted = _extract_target_tag(row, expected_target=target_name, repo=repo)
+        if extracted is None:
+            malformed.append(target_name)
         else:
             tags.add(extracted)
     return sorted(tags), malformed
@@ -246,6 +268,7 @@ def _check_channels_version(
     *,
     channel: str = 'experimental',
     expected_targets: Iterable[str] | None = None,
+    repo: str = DEFAULT_REPO,
 ) -> dict:
     declared = tuple(sorted(set(expected_targets))) if expected_targets is not None else _default_declared_targets()
     try:
@@ -281,10 +304,10 @@ def _check_channels_version(
             'missingTargets': list(declared),
             'malformedTargets': [],
         }
-    tags, malformed = _extract_channel_tags(selected)
+    tags, malformed = _extract_channel_tags(selected, repo=repo)
     missing = sorted(set(declared) - set(selected))
     channel_tags = {
-        name: _extract_channel_tags(entries)[0]
+        name: _extract_channel_tags(entries, repo=repo)[0]
         for name, entries in sorted(channels_map.items())
         if isinstance(entries, dict)
     }
@@ -370,7 +393,13 @@ def watch_release(
                 summary = {'event': 'completed', 'ok': True, 'version': ver, 'tag': tag, 'stages': stages}
                 emit(summary)
                 return summary
-            channels_info = _check_channels_version(call, tag, channel=channel, expected_targets=expected_targets)
+            channels_info = _check_channels_version(
+                call,
+                tag,
+                channel=channel,
+                expected_targets=expected_targets,
+                repo=repo,
+            )
             if channels_info['verified'] is True:
                 summary = {
                     'event': 'completed',
