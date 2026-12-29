@@ -936,7 +936,10 @@ def test_temporary_and_sibling_names_are_the_ones_the_code_writes():
     assert "identity + '.json'" in source('amplifier_web/provider_payloads.py')
     # Temporary files that tempfile names: a short prefix plus eight characters.
     assert 'tempfile.mkstemp(prefix=".checkpoint-", dir=path.parent)' in source('amplifier_web/host/storage.py')
-    assert 'tempfile.NamedTemporaryFile(dir=directory, delete=False)' in source('amplifier_web/provider_payloads.py')
+    assert 'prefix=TEMP_PREFIX, suffix=TEMP_SUFFIX, delete=False' in source('amplifier_web/provider_payloads.py')
+    from amplifier_web import provider_payloads
+    assert len(provider_payloads.TEMP_PREFIX) + 8 + len(provider_payloads.TEMP_SUFFIX) < len(HEX64) + len('.json')
+    assert len(provider_payloads.LOCK_NAME) < len(HEX64) + len('.json')
     assert len(uuid.uuid4().hex) == len(HEX32)
     # Amplifier Foundation at the locked revision.
     from amplifier_foundation.session import _windows_history, _windows_ownership, jsonl, metadata

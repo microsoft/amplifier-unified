@@ -75,7 +75,7 @@ def read(app):
                 'scope': 'Unreferenced artifact files are collected separately while the app runs, after complete retained-reference validation. The cleanup policy run does not force this collector.',
                 'measurementNote': 'Completed-pass bytes describe successful file unlinks, not filesystem free space or a current reclaimable-size estimate. Counts reset when the app restarts; missing or incomplete results are not proof of zero work.',
             },
-            'scope': 'All workspaces on this Amplifier installation. Unused code and dependencies, explicitly temporary retired test workspace copies, settled operation output, and expired diagnostic provider recordings (12 hours by default, including aged inline raw captures via Context Intelligence prune) are eligible.',
+            'scope': 'All workspaces on this Amplifier installation. Unused code and dependencies, explicitly temporary retired test workspace copies, settled operation output, and expired diagnostic provider recordings (12 hours by default, including one-shot pruning of legacy inline data.raw captures via Context Intelligence prune) are eligible.',
             'preserved': 'Chats, structured transcripts and event metadata, working folders, saved test sources/results and outputs, request identities, current and rollback versions, uncertain work and unresolved task references are kept.'}
 
 

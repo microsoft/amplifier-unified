@@ -68,6 +68,7 @@ async def test_capture_io_failure_keeps_safe_preview_and_call_alive(tmp_path, mo
     monkeypatch.setattr('amplifier_web.provider_payloads.save', unavailable)
     data = await capture(tmp_path, 'llm:request', {'input': 'x' * 1_100_000, 'api_key': 'private'})
     assert data['request_capture']['truncated']
+    assert data['request_capture']['limit_chars'] == 4096
     assert data['provider_payload_unavailable']
     assert 'provider_payloads' not in data
     assert 'private' not in json.dumps(data)

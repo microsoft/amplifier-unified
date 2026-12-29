@@ -236,6 +236,7 @@ def install_request_redaction(coordinator, *, directory=None):
                     # operation when diagnostic storage fails.
                     result['provider_payload_unavailable'] = True
                     truncated = True
+                    capture_limit = 4096
                     try:
                         result[key], _ = redact_request(data[key], limit=4096)
                     except Exception:

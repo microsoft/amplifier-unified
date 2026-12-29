@@ -87,15 +87,20 @@ Copies are private (files mode 600, directory mode 700), owned by native session
 storage, and expire automatically after **12 hours** by default
 (`providerPayloadKeepHours: 12` in Storage cleanup settings, enabled by default
 for both new and existing installations; configurable from 1 to 8,760 hours or
-`null` to disable). On POSIX, automatic housekeeping also invokes
-`context_intelligence.prune` (with `include_responses=True`, execution-lock
-fencing, deny-replay receipts, `.unified-append.lock`, and exclusion of logs
-currently referenced in `diagnostics/events.sqlite3`) to prune aged inline raw
-wire bodies from inactive legacy root `events.jsonl` files while preserving
-structured events, usage, tool calls, and `transcript.jsonl`. Existing bundle
-exporters and session-export formats contain only event metadata, not these
-separate diagnostic files. Use the model call's download for a portable copy
-within the retention window, and treat it as private conversation data.
+`null` to disable). On POSIX, automatic housekeeping also performs a one-shot
+`context_intelligence.prune` pass (`include_responses=True`, `repeat_pruned=False`,
+execution-lock fencing, deny-replay receipt, `.unified-append.lock`, and
+exclusion of logs referenced in `diagnostics/events.sqlite3`) over inactive
+legacy root `events.jsonl` files. That one-shot pass prunes legacy inline
+`data.raw` fields on `llm:request` and `llm:response` (all first-party providers;
+legacy inline `raw_request`/`raw_response` aliases from older LiteLLM captures
+are not rewritten by the current Context Intelligence pruner, while all new
+captures externalize `raw`, `raw_request`, and `raw_response` alike to
+`provider-payloads/`). Structured events, usage, tool calls, and `transcript.jsonl`
+remain intact. Existing bundle exporters and session-export formats contain only
+event metadata, not these separate diagnostic files. Use the model call's
+download for a portable copy within the retention window, and treat it as private
+conversation data.
 
 Some provider raw flags also enable response recording. The same redaction,
 externalization, download limits, and automatic expiry apply to those raw

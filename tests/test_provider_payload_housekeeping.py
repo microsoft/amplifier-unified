@@ -2,23 +2,27 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime, timedelta
 import json
 import os
-from pathlib import Path
 import sqlite3
-import time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
 from amplifier_core import HookRegistry, HookResult
 from amplifier_foundation.session.shared_state import SharedSessionStore
 from filelock import FileLock
-import pytest
 from test_provider_payloads import capture, index
 from test_update_retention import manager_fixture
 
-from amplifier_web import event_log_view, event_window, provider_payloads, storage_cleanup
+from amplifier_web import (
+    event_log_view,
+    event_window,
+    provider_payloads,
+    storage_cleanup,
+)
 from amplifier_web.provider_payload_housekeeping import (
     DEFAULT_KEEP_HOURS,
     prune_provider_payloads,
@@ -240,7 +244,7 @@ def test_prune_provider_payloads_enforces_owned_names_locks_symlinks_and_cursor(
 
 
 @pytest.mark.skipif(os.name == 'nt', reason='context_intelligence.prune inactive_only requires POSIX execution locks')
-def test_strip_aged_inline_delegates_to_ci_prune_and_protects_diagnostics_and_locks(tmp_path):
+def test_strip_aged_inline_delegates_to_ci_prune_and_protects_diagnostics_and_locks(tmp_path, monkeypatch):
     home = tmp_path / 'app'
     home.mkdir()
     projects = tmp_path / 'projects'
@@ -258,11 +262,15 @@ def test_strip_aged_inline_delegates_to_ci_prune_and_protects_diagnostics_and_lo
     ev_locked = _create_inactive_root_fixture(projects, state_root, workspace, '33333333-3333-4333-8333-333333333333')
     # 4. Aged session in active_session_ids -> MUST be skipped.
     ev_active = _create_inactive_root_fixture(projects, state_root, workspace, '44444444-4444-4444-8444-444444444444')
-    # 5. Stale orphaned .events-strip-*.tmp file -> cleaned up.
-    orphan = ev_ok.parent / '.events-strip-old.tmp'
-    orphan.write_bytes(b'orphan')
-    old_ts = time.time() - 7200
-    os.utime(orphan, (old_ts, old_ts))
+    # 5. Clean aged session with NO raw fields -> scanned once, then cached so pass 2 never calls prune_file.
+    ev_clean = _create_inactive_root_fixture(projects, state_root, workspace, '55555555-5555-4555-8555-555555555555')
+    old_dt = datetime.now(UTC) - timedelta(days=3)
+    old_ts = old_dt.timestamp()
+    ev_clean.write_text(json.dumps({
+        'event': 'tool:post', 'workspace': 'w', 'timestamp': old_dt.isoformat(),
+        'data': {'tool_name': 'read_file', 'result': 'clean'},
+    }) + '\n', encoding='utf-8')
+    os.utime(ev_clean, (old_ts, old_ts))
 
     # Populate diagnostics/events.sqlite3 referencing ev_diag.
     diag_dir = home / 'diagnostics'
@@ -283,7 +291,6 @@ def test_strip_aged_inline_delegates_to_ci_prune_and_protects_diagnostics_and_lo
 
     assert res['removed'] == 1
     assert res['reclaimedBytes'] > 20_000
-    assert not orphan.exists()
 
     # ev_ok was pruned via context_intelligence.prune (both request & response raw stripped, usage intact).
     ok_lines = [json.loads(line) for line in ev_ok.read_text(encoding='utf-8').splitlines()]
@@ -295,6 +302,67 @@ def test_strip_aged_inline_delegates_to_ci_prune_and_protects_diagnostics_and_lo
     assert 'R' * 100 in ev_diag.read_text(encoding='utf-8')
     assert 'R' * 100 in ev_locked.read_text(encoding='utf-8')
     assert 'R' * 100 in ev_active.read_text(encoding='utf-8')
+
+    # Pass 2: ev_ok (has prune receipt) and ev_clean (cached clean stamp) must NOT invoke prune_file again.
+    called: list[Path] = []
+    import context_intelligence.prune as ci_prune
+    orig_prune = ci_prune.prune_file
+
+    def spy_prune(path, req, **kw):
+        called.append(path)
+        return orig_prune(path, req, **kw)
+
+    monkeypatch.setattr(ci_prune, 'prune_file', spy_prune)
+    with FileLock(str(ev_locked.parent / '.unified-append.lock')):
+        res2 = strip_aged_inline_provider_payloads(
+            home, projects, {'44444444-4444-4444-8444-444444444444'},
+            max_age_hours=12, state_root=state_root,
+        )
+    assert res2['removed'] == 0
+    assert called == [], f'Clean and already-pruned logs must be skipped without calling prune_file: {called}'
+
+
+def test_prefix_sibling_projects_are_not_skipped_across_cursor_resume(tmp_path, monkeypatch):
+    home = tmp_path / 'app'
+    home.mkdir()
+    projects = tmp_path / 'projects'
+    now = 1_800_000_000.0
+    expired_paths: dict[str, Path] = {}
+    for slug in ('-work', '-work-sub', '-z'):
+        ci = _write_session_ci(projects, slug, 's1')
+        info = save(ci, {'slug': slug, 'data': 'X' * 100})
+        p = ci / DIRECTORY / (info['sha256'] + '.json')
+        os.utime(p, (now - 24 * 3600, now - 24 * 3600))
+        expired_paths[slug] = p
+
+    # Force a deadline stop right after the first project (-work/s1) completes.
+    from amplifier_web import provider_payload_housekeeping as pph
+    real_prune_dir = pph._prune_payloads_dir
+    calls = 0
+    fake_now = [100.0]
+    monkeypatch.setattr(pph.time, 'monotonic', lambda: fake_now[0])
+
+    def stop_after_one(payloads_dir, cutoff, tmp_cutoff, deadline):
+        nonlocal calls
+        calls += 1
+        out = real_prune_dir(payloads_dir, cutoff, tmp_cutoff, deadline)
+        if calls == 1:
+            fake_now[0] = deadline + 1.0
+        return out
+
+    monkeypatch.setattr(pph, '_prune_payloads_dir', stop_after_one)
+
+    r1 = prune_provider_payloads(projects, home=home, max_age_hours=12, now=now, deadline=105.0)
+    assert r1['removed'] == 1 and r1['moreWork'] is True
+    assert not expired_paths['-work'].exists()
+    assert expired_paths['-work-sub'].exists() and expired_paths['-z'].exists()
+
+    # Pass 2 resumes after ('-work', 's1') and MUST visit '-work-sub' as well as '-z'.
+    fake_now[0] = 200.0
+    r2 = prune_provider_payloads(projects, home=home, max_age_hours=12, now=now, deadline=205.0)
+    assert r2['removed'] == 2 and r2['moreWork'] is False
+    assert not expired_paths['-work-sub'].exists()
+    assert not expired_paths['-z'].exists()
 
 
 async def test_storage_cleanup_provider_payload_keep_hours_defaults_save_and_preset(tmp_path, monkeypatch):
