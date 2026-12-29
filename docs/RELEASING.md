@@ -79,12 +79,17 @@ application releases that reuse compatible public runtimes.
    ```
 
    This tracks all three post-merge workflows (emitting JSON only on state
-   transitions) and confirms `release-channels/channels.json` reflects `vX.Y.Z`:
+   transitions) and confirms `release-channels/channels.json` reflects `vX.Y.Z`
+   on `experimental` (pass `--channel preview` or `--channel recommended` when
+   watching a multi-channel promotion):
    - **Publish application release** (`release.yml`) — tags and uploads immutable assets.
    - **Release smoke and nightly verification** (`post-release.yml`) — verifies installed packages.
-   - **Deliver application release** (`release-delivery.yml`) — composes and smoke-tests all six platforms, then promotes **Experimental**, **Preview**, and **Recommended** on `release-channels/channels.json`.
+   - **Deliver application release** (`release-delivery.yml`) — composes and smoke-tests all six platforms, then promotes **Experimental** on `release-channels/channels.json` by default. Promote **Preview** and **Recommended** via `scripts/promote_release_channel.py` (or pass `-f channels=experimental,preview,recommended` on `workflow_dispatch` for an explicit multi-channel promotion; legacy old-reader advertisement runs when **Recommended** is promoted).
 
-   (`watch_release.py` also supports `pr <PR_NUMBER>` and `run <RUN_ID>`.)
+   (`watch_release.py` also supports `pr <PR_NUMBER>` and `run <RUN_ID>`. To inspect
+   current channel versions across Unified, native shells in `shells.json`, and
+   `components/web-client.source.json` drift or commit containment, run
+   `python scripts/release_composition_status.py`.)
 
    A release is complete only when **Deliver application release** succeeds and
    writes its `delivery-completion.json` receipt.

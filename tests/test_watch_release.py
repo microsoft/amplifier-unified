@@ -64,10 +64,16 @@ def test_watch_release_tracks_three_stage_chain_and_verifies_channels_json():
     tick = {'n': 0}
     channels_doc = {
         'channels': {
-            'recommended': {
+            'experimental': {
                 'linux-x86_64': {'url': 'https://github.com/microsoft/amplifier-unified/releases/download/v0.145.10/r.json'},
                 'darwin-aarch64': {'url': 'https://github.com/microsoft/amplifier-unified/releases/download/v0.145.10/r2.json'},
-            }
+            },
+            'preview': {
+                'linux-x86_64': {'url': 'https://github.com/microsoft/amplifier-unified/releases/download/v0.145.9/r.json'},
+            },
+            'recommended': {
+                'linux-x86_64': {'url': 'https://github.com/microsoft/amplifier-unified/releases/download/v0.145.9/r.json'},
+            },
         }
     }
 
@@ -93,5 +99,14 @@ def test_watch_release_tracks_three_stage_chain_and_verifies_channels_json():
     assert res['ok'] is True
     assert res['tag'] == 'v0.145.10'
     assert res['channels']['verified'] is True
-    assert res['channels']['recommendedTags'] == ['v0.145.10']
+    assert res['channels']['channel'] == 'experimental'
+    assert res['channels']['tags'] == ['v0.145.10']
+    assert res['channels']['recommendedTags'] == ['v0.145.9']
+    assert res['channels']['channelTags']['experimental'] == ['v0.145.10']
     assert res['stages']['deliver']['runId'] == 3
+
+    # Explicit channel check against recommended reports verified=False while v0.145.10 is only in experimental.
+    rec = wr.watch_release('0.145.10', channel='recommended', interval=1.0, timeout=60.0, api=fake_api, sleep=lambda _: None, emit=lambda _: None)
+    assert rec['channels']['channel'] == 'recommended'
+    assert rec['channels']['verified'] is False
+    assert rec['channels']['tags'] == ['v0.145.9']

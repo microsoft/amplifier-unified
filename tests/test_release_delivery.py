@@ -447,13 +447,32 @@ def test_runtime_reuse_still_refuses_changed_application_contract(selected, tmp_
             runtime_input_sha256=selected.plan['targets']['linux-x86_64']['runtimeInputSha256'], sequence=6)
 
 
-def test_all_channels_move_together_only_with_exact_complete_native_smoke(selected, tmp_path):
+def test_default_promotion_advances_experimental_only_with_exact_complete_native_smoke(selected, tmp_path):
     rows = new_selections(selected, tmp_path)
     original = copy.deepcopy(selected.snapshot['catalog'])
     next_catalog = delivery.promoted_catalog(selected.plan, rows)
     assert selected.snapshot['catalog'] == original
-    assert all(entries == {target: row['artifact'] for target, row in rows.items()}
-               for entries in next_catalog['channels'].values())
+    expected_new = {target: row['artifact'] for target, row in rows.items()}
+    assert next_catalog['channels']['experimental'] == expected_new
+    assert next_catalog['channels']['preview'] == original['channels']['preview']
+    assert next_catalog['channels']['recommended'] == original['channels']['recommended']
+
+    # Explicit multi-channel override advances all requested channels together.
+    all_channels = delivery.promoted_catalog(
+        selected.plan, rows, target_channels='experimental,preview,recommended'
+    )
+    assert all(entries == expected_new for entries in all_channels['channels'].values())
+
+    # Invalid or duplicate channel selections fail closed.
+    with pytest.raises(ValueError, match='Recommended, Preview or Experimental'):
+        delivery.parse_channels('canary')
+    with pytest.raises(ValueError, match='Duplicate release channel'):
+        delivery.parse_channels('experimental,experimental')
+    with pytest.raises(ValueError, match='at least one release channel'):
+        delivery.parse_channels([])
+    assert delivery.parse_channels('') == ('experimental',)
+    assert delivery.parse_channels(None) == ('experimental',)
+
     with pytest.raises(ValueError, match='every declared target'):
         delivery.promoted_catalog(selected.plan, {'linux-x86_64': rows['linux-x86_64']})
     rows['linux-aarch64']['smoke']['recipeSha256'] = '0' * 64
@@ -668,9 +687,81 @@ def test_completion_does_not_claim_legacy_or_wheel_success_from_channel_promotio
     with pytest.raises(ValueError, match='remains open'):
         delivery.complete(value, {**bridge, 'advertised': False}, tmp_path / 'no.json')
     with pytest.raises(ValueError, match='remains open'):
+        delivery.complete(value, None, tmp_path / 'no-bridge.json')
+    with pytest.raises(ValueError, match='remains open'):
         delivery.complete({**value, 'installedPackageSmoke': {'status': 'failed'}}, bridge, tmp_path / 'no.json')
     result = delivery.complete(value, bridge, tmp_path / 'complete.json')
     assert result['status'] == 'delivered' and result['legacyAdvertisement'] == bridge
+
+    # Explicit recommended promotion still requires a verified legacy bridge.
+    rec_value = {**value, 'promotedChannels': ['experimental', 'preview', 'recommended']}
+    with pytest.raises(ValueError, match='remains open'):
+        delivery.complete(rec_value, None, tmp_path / 'rec-no-bridge.json')
+    rec_done = delivery.complete(rec_value, bridge, tmp_path / 'rec-complete.json')
+    assert rec_done['status'] == 'delivered' and rec_done['legacyAdvertisement'] == bridge
+
+    # Staged experimental-only delivery defers legacy advertisement cleanly until recommended.
+    exp_value = {**value, 'promotedChannels': ['experimental']}
+    with pytest.raises(ValueError, match='remains open'):
+        delivery.complete({**exp_value, 'installedPackageSmoke': {'status': 'failed'}}, None, tmp_path / 'exp-fail.json')
+    with pytest.raises(ValueError, match='cannot record a legacy recommended advertisement'):
+        delivery.complete(exp_value, bridge, tmp_path / 'exp-bad-bridge.json')
+    exp_done = delivery.complete(exp_value, None, tmp_path / 'exp-complete.json')
+    assert exp_done['status'] == 'delivered'
+    assert exp_done['legacyAdvertisement'] == {
+        'advertised': False,
+        'status': 'deferred-until-recommended',
+        'promotedChannels': ['experimental'],
+    }
+
+
+def test_promote_cli_defaults_to_experimental_and_honors_explicit_channels(selected, tmp_path, monkeypatch):
+    rows = new_selections(selected, tmp_path / 'rows')
+    plan_path = tmp_path / 'plan.json'
+    plan_path.write_bytes(delivery.encoded(selected.plan))
+    monkeypatch.setenv('GITHUB_RUN_ID', '200')
+    monkeypatch.setenv('GITHUB_RUN_ATTEMPT', '1')
+    monkeypatch.setenv('GITHUB_SHA', 'e' * 40)
+    monkeypatch.setattr(delivery, 'trusted_tools', lambda: 'e' * 40)
+    monkeypatch.setattr(delivery, 'target_results', lambda plan, folder: rows)
+    monkeypatch.setattr(delivery.smoke_owner, 'public_recipe', lambda item, target, read: rows[target]['recipe'])
+    monkeypatch.setattr(delivery, 'await_installed_smoke', lambda plan: {'status': 'passed', 'runId': 501})
+    published_calls = []
+
+    def fake_publish(plan, desired, *, api=None, target_channels=None):
+        published_calls.append((target_channels, copy.deepcopy(desired)))
+        return 'f' * 40
+
+    monkeypatch.setattr(delivery, 'publish_catalog', fake_publish)
+    monkeypatch.setattr(delivery, 'public_readback', lambda desired: {
+        'url': delivery.channels.CATALOG_URL, 'sha256': delivery.digest(delivery.encoded(desired)), 'catalog': desired,
+    })
+
+    # 1. Default CLI invocation promotes experimental only and sets includes_recommended=false.
+    out_exp = tmp_path / 'exp-out' / 'delivery.json'
+    gh_out_exp = tmp_path / 'gh-exp.out'
+    monkeypatch.delenv('DELIVERY_CHANNELS', raising=False)
+    delivery.main(['promote', '--plan', str(plan_path), '--evidence', str(tmp_path),
+                   '--output', str(out_exp), '--github-output', str(gh_out_exp)])
+    exp_result = delivery.read_json(out_exp)
+    assert exp_result['promotedChannels'] == ['experimental']
+    assert exp_result['legacyAdvertisement'] == 'deferred-until-recommended'
+    assert published_calls[-1][0] == ('experimental',)
+    assert 'promoted_channels=experimental\n' in gh_out_exp.read_text()
+    assert 'includes_recommended=false\n' in gh_out_exp.read_text()
+
+    # 2. Explicit DELIVERY_CHANNELS override promotes all requested channels and sets includes_recommended=true.
+    out_all = tmp_path / 'all-out' / 'delivery.json'
+    gh_out_all = tmp_path / 'gh-all.out'
+    monkeypatch.setenv('DELIVERY_CHANNELS', 'experimental,preview,recommended')
+    delivery.main(['promote', '--plan', str(plan_path), '--evidence', str(tmp_path),
+                   '--output', str(out_all), '--github-output', str(gh_out_all)])
+    all_result = delivery.read_json(out_all)
+    assert all_result['promotedChannels'] == ['experimental', 'preview', 'recommended']
+    assert all_result['legacyAdvertisement'] == 'pending'
+    assert published_calls[-1][0] == ('experimental', 'preview', 'recommended')
+    assert 'promoted_channels=experimental,preview,recommended\n' in gh_out_all.read_text()
+    assert 'includes_recommended=true\n' in gh_out_all.read_text()
 
 
 def test_workflow_runs_hosted_native_matrix_and_keeps_probe_step_token_free():
@@ -679,6 +770,7 @@ def test_workflow_runs_hosted_native_matrix_and_keeps_probe_step_token_free():
     triggers = workflow.get('on', workflow.get(True))
     assert triggers['workflow_run']['workflows'] == ['Publish application release']
     assert triggers['workflow_dispatch']['inputs']['publication_run_id']['required']
+    assert triggers['workflow_dispatch']['inputs']['channels']['required'] is False
     assert workflow['concurrency']['cancel-in-progress'] is False
     jobs = workflow['jobs']
     native = jobs['deliver']
@@ -702,12 +794,18 @@ def test_workflow_runs_hosted_native_matrix_and_keeps_probe_step_token_free():
             assert checkouts[1]['with']['ref'] == '${{ needs.resolve.outputs.revision }}'
             assert checkouts[1]['with']['path'] == 'release-source'
     assert jobs['promote']['needs'] == ['resolve', 'plan', 'deliver']
-    commands = [step['run'] for step in jobs['promote']['steps'] if 'run' in step]
+    run_steps = [step for step in jobs['promote']['steps'] if 'run' in step]
+    commands = [step['run'] for step in run_steps]
     assert 'release_delivery.py promote' in commands[0]
+    assert run_steps[0].get('id') == 'promote'
+    assert 'DELIVERY_CHANNELS' in run_steps[0]['env']
+    assert '--github-output "$GITHUB_OUTPUT"' in commands[0]
     assert 'advertise-composed' in commands[1]
+    assert run_steps[1].get('if') == "steps.promote.outputs.includes_recommended == 'true'"
     assert 'cd "$GITHUB_WORKSPACE/release-source"' in commands[1]
     assert '"$GITHUB_WORKSPACE/scripts/release.py"' in commands[1]
     assert 'release_delivery.py complete' in commands[2]
+    assert 'INCLUDES_RECOMMENDED' in run_steps[2]['env']
     assert all('self-hosted' not in str(job) for job in jobs.values())
     assert triggers['workflow_dispatch']['inputs']['native_candidates']['required'] is False
     plan_step = next(step for step in jobs['plan']['steps'] if 'release_delivery.py plan' in step.get('run', ''))

@@ -52,6 +52,29 @@ NATIVE_PRODUCERS = {
     'windows-x86_64': (REPOSITORY, '.github/workflows/consumer-host-candidates.yml', 'consumer-host-windows-x86_64'),
 }
 RUNTIME_POLICIES = {'retain-compatible-recommended', 'selected-native-candidates'}
+DEFAULT_PROMOTION_CHANNELS = ('experimental',)
+
+
+def parse_channels(value=None):
+    """Parse target promotion channels strictly; empty/None defaults to experimental only."""
+    if value is None:
+        return DEFAULT_PROMOTION_CHANNELS
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return DEFAULT_PROMOTION_CHANNELS
+        items = [part.strip() for part in raw.split(',')]
+    else:
+        items = list(value)
+    if not items:
+        raise ValueError('Select at least one release channel to promote.')
+    parsed = []
+    for item in items:
+        chosen = channels.channel(item)
+        if chosen in parsed:
+            raise ValueError('Duplicate release channel selection: ' + chosen)
+        parsed.append(chosen)
+    return tuple(parsed)
 
 
 def encoded(value):
@@ -854,19 +877,38 @@ def target_results(plan, folder):
     return selected
 
 
-def promoted_catalog(plan, selections):
+def _check_public_smoke(row, recipe):
+    smoke = row.get('smoke')
+    artifact = row.get('artifact')
+    if (not isinstance(smoke, dict) or smoke.get('schemaVersion') != 1
+            or smoke.get('scope') != 'public-composed-package' or smoke.get('status') != 'passed'
+            or not isinstance(artifact, dict) or smoke.get('recipeSha256') != artifact.get('sha256')
+            or smoke.get('target') != recipe['target'] or smoke.get('version') != recipe['version']
+            or smoke.get('revision') != recipe['revision']):
+        raise ValueError('Promotion needs the passed public-package smoke result for this exact recipe.')
+
+
+def promoted_catalog(plan, selections, *, target_channels=DEFAULT_PROMOTION_CHANNELS):
     if set(selections) != set(plan['targets']):
         raise ValueError('Promotion requires every declared target together.')
+    selected_channels = parse_channels(target_channels)
     result = plan['catalogBefore']['catalog']
     for target in sorted(selections):
         row = selections[target]
-        bound_recipe(plan, target, row['recipe'])
-        for chosen in channels.CHANNELS:
-            result = promotion.promote(result, row, chosen, smoke=row['smoke'], recommend=True)
+        recipe = bound_recipe(plan, target, row['recipe'])
+        _check_public_smoke(row, recipe)
+        for chosen in selected_channels:
+            result = promotion.promote(
+                result,
+                row,
+                chosen,
+                smoke=row['smoke'],
+                recommend=(chosen == 'recommended'),
+            )
     return result
 
 
-def publish_catalog(plan, desired, *, api=checks.gh):
+def publish_catalog(plan, desired, *, api=checks.gh, target_channels=None):
     """One fast-forward Git update; uncertain writes are read, never replayed.
 
     Uses per-file CAS on `channels.json` so concurrent commits to disjoint files
@@ -875,12 +917,14 @@ def publish_catalog(plan, desired, *, api=checks.gh):
     """
     import release_channels_branch as branch_writer
     before = plan['catalogBefore']
+    selected_channels = parse_channels(target_channels) if target_channels is not None else None
+    channel_suffix = f' to {", ".join(selected_channels)}' if selected_channels is not None else ''
     return branch_writer.commit_files(
         REPOSITORY,
         BRANCH,
         {'channels.json': encoded(desired)},
         expected_sha256={'channels.json': before['sha256']},
-        message=f'Deliver Amplifier {plan["version"]} on all declared platforms',
+        message=f'Deliver Amplifier {plan["version"]}{channel_suffix} on all declared platforms',
         api=api,
         use_blobs=False,
     )
@@ -978,47 +1022,83 @@ def await_installed_smoke(plan, *, timeout=900):
         time.sleep(15)
 
 
-def promote(plan, folder, output):
+def promote(plan, folder, output, *, target_channels=DEFAULT_PROMOTION_CHANNELS):
+    selected_channels = parse_channels(target_channels)
     selections = target_results(plan, folder)
     for target, selected in selections.items():
         if smoke_owner.public_recipe(selected['artifact'], target, channels.read_public) != selected['recipe']:
             raise ValueError('Public recipe changed since its native smoke.')
-    desired = promoted_catalog(plan, selections)
+    desired = promoted_catalog(plan, selections, target_channels=selected_channels)
     installed = await_installed_smoke(plan)
     write(Path(output).with_name('installed-package-smoke.json'), installed)
-    commit = publish_catalog(plan, desired)
+    commit = publish_catalog(plan, desired, target_channels=selected_channels)
     # This finite write survives a propagation timeout; it never says delivered.
     write(Path(output).with_name('channel-write.json'), {'status': 'committed', 'commit': commit,
-        'publisher': plan['publisher'], 'version': plan['version'], 'revision': plan['revision']})
+        'publisher': plan['publisher'], 'version': plan['version'], 'revision': plan['revision'],
+        'promotedChannels': list(selected_channels)})
     observed = public_readback(desired)
+    includes_recommended = 'recommended' in selected_channels
     result = {'schemaVersion': 1, 'kind': 'hosted-application-delivery-result',
         'status': 'channels-promoted', 'publisher': plan['publisher'],
         'version': plan['version'], 'revision': plan['revision'], 'tag': plan['tag'],
         'sequence': plan['sequence'], 'planSha256': digest(encoded(plan)),
+        'promotedChannels': list(selected_channels),
         'delivery': {'id': checks.positive_id(os.environ['GITHUB_RUN_ID']),
                      'attempt': checks.positive_id(os.environ['GITHUB_RUN_ATTEMPT']),
                      'revision': os.environ['GITHUB_SHA']},
         'catalogCommit': commit, 'publicReadback': observed, 'targets': selections,
-        'legacyAdvertisement': 'pending', 'installedPackageSmoke': installed}
+        'legacyAdvertisement': 'pending' if includes_recommended else 'deferred-until-recommended',
+        'installedPackageSmoke': installed}
     write(output, result)
     return result
 
 
 def complete(delivery, bridge, output):
-    if (delivery.get('status') != 'channels-promoted' or bridge.get('advertised') is not True
-            or bridge.get('tag') != delivery.get('tag') or bridge.get('source') != delivery.get('revision')
-            or bridge.get('packageAssetsUnchanged') is not True or bridge.get('provenance') != 'hosted-composition'
-            or set(bridge.get('targets', [])) != set(delivery.get('targets', {}))
+    promoted_channels = (
+        parse_channels(delivery['promotedChannels'])
+        if 'promotedChannels' in delivery else None
+    )
+    requires_legacy = promoted_channels is None or 'recommended' in promoted_channels
+    if (delivery.get('status') != 'channels-promoted'
+            or not isinstance(delivery.get('targets'), dict) or not delivery['targets']
             or delivery.get('installedPackageSmoke', {}).get('status') != 'passed'):
         raise ValueError('Delivery remains open until all platform, wheel, channel and legacy gates pass.')
-    result = {**delivery, 'status': 'delivered', 'legacyAdvertisement': bridge}
+    if requires_legacy:
+        if (not isinstance(bridge, dict) or bridge.get('advertised') is not True
+                or bridge.get('tag') != delivery.get('tag') or bridge.get('source') != delivery.get('revision')
+                or bridge.get('packageAssetsUnchanged') is not True or bridge.get('provenance') != 'hosted-composition'
+                or set(bridge.get('targets', [])) != set(delivery.get('targets', {}))):
+            raise ValueError('Delivery remains open until all platform, wheel, channel and legacy gates pass.')
+        legacy_record = bridge
+    else:
+        deferred = {
+            'advertised': False,
+            'status': 'deferred-until-recommended',
+            'promotedChannels': list(promoted_channels),
+        }
+        if bridge is None or bridge == deferred:
+            legacy_record = deferred
+        else:
+            raise ValueError('Staged non-recommended delivery cannot record a legacy recommended advertisement.')
+    result = {**delivery, 'status': 'delivered', 'legacyAdvertisement': legacy_record}
     write(output, result)
     summary = os.environ.get('GITHUB_STEP_SUMMARY')
     if summary:
+        channel_list = ', '.join(promoted_channels) if promoted_channels is not None else ', '.join(channels.CHANNELS)
+        if requires_legacy:
+            detail = (
+                f'The original application smoke, every declared native package, ordinary channel '
+                f'readback ({channel_list}) and legacy availability passed. Compatible public runtimes were reused.'
+            )
+        else:
+            detail = (
+                f'The original application smoke, every declared native package, and ordinary channel '
+                f'readback passed for **{channel_list}**. Preview/Recommended promotion and legacy '
+                'advertisement remain separate staged steps.'
+            )
         with Path(summary).open('a') as stream:
             stream.write(f'## Amplifier {result["version"]} delivered\n\n'
-                'The original application smoke, every declared native package, ordinary channel '
-                'readback and legacy availability passed. Compatible public runtimes were reused.\n\n'
+                f'{detail}\n\n'
                 'Installer journeys, broad nightly verification and live device adoption remain '
                 'separate operations. No personal machine was used.\n\n'
                 f'[Public release](https://github.com/{REPOSITORY}/releases/tag/{result["tag"]})\n')
@@ -1049,9 +1129,12 @@ def main(argv=None):
     promoted.add_argument('--plan', type=Path, required=True)
     promoted.add_argument('--evidence', type=Path, required=True)
     promoted.add_argument('--output', type=Path, required=True)
+    promoted.add_argument('--channels', default=None,
+                          help='Comma-separated release channels to promote (default: experimental, or DELIVERY_CHANNELS)')
+    promoted.add_argument('--github-output', type=Path, default=None)
     completed = commands.add_parser('complete')
     completed.add_argument('--delivery', type=Path, required=True)
-    completed.add_argument('--bridge', type=Path, required=True)
+    completed.add_argument('--bridge', type=Path, default=None)
     completed.add_argument('--output', type=Path, required=True)
     args = parser.parse_args(argv)
     trusted_tools()
@@ -1092,9 +1175,16 @@ def main(argv=None):
     elif args.operation == 'smoke':
         result = qualify_target(read_json(args.plan), args.target, args.output)
     elif args.operation == 'complete':
-        result = complete(read_json(args.delivery), read_json(args.bridge), args.output)
+        bridge = read_json(args.bridge) if args.bridge is not None else None
+        result = complete(read_json(args.delivery), bridge, args.output)
     else:
-        result = promote(read_json(args.plan), args.evidence, args.output)
+        raw_channels = args.channels if args.channels is not None else os.environ.get('DELIVERY_CHANNELS')
+        result = promote(read_json(args.plan), args.evidence, args.output, target_channels=raw_channels)
+        if args.github_output is not None:
+            promoted_list = result['promotedChannels']
+            with args.github_output.open('a') as output:
+                output.write('promoted_channels=' + ','.join(promoted_list) + '\n')
+                output.write('includes_recommended=' + ('true' if 'recommended' in promoted_list else 'false') + '\n')
     print(json.dumps(result, sort_keys=True))
 
 

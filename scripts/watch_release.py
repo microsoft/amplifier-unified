@@ -192,23 +192,38 @@ def _find_matching_run(runs: list[dict], *, tag: str, version: str, tag_sha: str
     return None
 
 
-def _check_channels_version(call: Callable[[str], dict], tag: str) -> dict:
+def _extract_channel_tags(entries: object) -> list[str]:
+    if not isinstance(entries, dict):
+        return []
+    return sorted({
+        url.split('/download/', 1)[1].split('/', 1)[0]
+        for row in entries.values()
+        if isinstance(row, dict) and isinstance((url := row.get('url')), str) and '/download/' in url
+    })
+
+
+def _check_channels_version(call: Callable[[str], dict], tag: str, *, channel: str = 'experimental') -> dict:
     try:
         payload = call('contents/channels.json?ref=release-channels')
         raw = base64.b64decode(payload['content'])
         data = json.loads(raw.decode('utf-8'))
     except Exception as exc:  # noqa: BLE001 - report readback status cleanly
-        return {'verified': False, 'error': str(exc)}
-    recommended = (data.get('channels') or {}).get('recommended') or {}
-    tags = sorted({
-        url.split('/download/', 1)[1].split('/', 1)[0]
-        for row in recommended.values()
-        if isinstance(row, dict) and isinstance((url := row.get('url')), str) and '/download/' in url
-    })
+        return {'verified': False, 'channel': channel, 'error': str(exc)}
+    channels_map = data.get('channels') or {}
+    selected = channels_map.get(channel) or {}
+    tags = _extract_channel_tags(selected)
+    channel_tags = {
+        name: _extract_channel_tags(entries)
+        for name, entries in sorted(channels_map.items())
+        if isinstance(entries, dict)
+    }
     return {
         'verified': bool(tags) and tags == [tag],
-        'recommendedTags': tags,
-        'targetCount': len(recommended),
+        'channel': channel,
+        'tags': tags,
+        'channelTags': channel_tags,
+        'recommendedTags': channel_tags.get('recommended', []),
+        'targetCount': len(selected),
     }
 
 
@@ -219,6 +234,7 @@ def watch_release(
     interval: float = 20.0,
     timeout: float = 3600.0,
     verify_channels: bool = True,
+    channel: str = 'experimental',
     api: Callable[[str], dict] | None = None,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
@@ -270,7 +286,7 @@ def watch_release(
             return summary
 
         if all(info['status'] == 'completed' and info['conclusion'] in PASSING_CONCLUSIONS for info in stages.values()):
-            channels_info = _check_channels_version(call, tag) if verify_channels else None
+            channels_info = _check_channels_version(call, tag, channel=channel) if verify_channels else None
             summary = {
                 'event': 'completed',
                 'ok': True,
@@ -307,6 +323,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p_rel = sub.add_parser('release', parents=[common], help='Watch publish -> smoke -> deliver -> channels.json for a version')
     p_rel.add_argument('version', help='Stable release version (e.g. 0.145.10 or v0.145.10)')
+    p_rel.add_argument('--channel', choices=('experimental', 'preview', 'recommended'), default='experimental',
+                       help='Channel to verify in release-channels/channels.json (default: experimental)')
     p_rel.add_argument('--no-channels-check', action='store_true', help='Skip reading release-channels/channels.json')
 
     args = parser.parse_args(argv)
@@ -321,6 +339,7 @@ def main(argv: list[str] | None = None) -> int:
             interval=args.interval,
             timeout=args.timeout,
             verify_channels=not args.no_channels_check,
+            channel=args.channel,
         )
     return 0 if res.get('ok') is True else 1
 
