@@ -13,7 +13,96 @@ import re
 from .host.components import declarations
 
 
-def _normalized(value, aliases):
+_FILE_POLICY_MODULES = frozenset({'tool-filesystem', 'tool-apply-patch', 'tool-image'})
+_FILE_POLICY_KEYS = ('allowed_write_paths', 'denied_write_paths', 'allowed_read_paths', 'denied_read_paths')
+_SEARCH_POLICY_KEYS = ('allowed_paths', 'denied_paths')
+
+
+def _resolve_policy_paths(values, execution_root, history_root):
+    """Match _apply_host_policy path resolution without masking type/membership diffs."""
+    if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+        return values
+    from .host.config import MissingConfiguredEnvironment, expand_environment
+    try:
+        expanded = expand_environment(values)
+    except MissingConfiguredEnvironment:
+        return values
+    if not isinstance(expanded, list) or any(not isinstance(value, str) for value in expanded):
+        return values
+    result = []
+    for value in expanded:
+        try:
+            path = Path(value).expanduser()
+            if path.is_absolute():
+                path = path.resolve()
+            elif execution_root is not None:
+                path = (execution_root / path).resolve()
+            else:
+                return values
+            if (execution_root is not None and history_root is not None
+                    and execution_root != history_root
+                    and path.is_relative_to(history_root)
+                    and not path.is_relative_to(execution_root)):
+                path = execution_root / path.relative_to(history_root)
+            result.append(str(path))
+        except (OSError, RuntimeError, ValueError):
+            return values
+    return list(dict.fromkeys(result))
+
+
+def _normalize_policy_paths(plan, *, execution_workspace=None, history_workspace=None):
+    """Normalize only host-projected file/search policy path lists on both sides."""
+    execution_root = None
+    history_root = None
+    try:
+        if execution_workspace:
+            execution_root = Path(execution_workspace).expanduser().resolve()
+        if history_workspace:
+            history_root = Path(history_workspace).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        execution_root = history_root = None
+
+    def normalize_target(target, keys):
+        if not isinstance(target, dict):
+            return
+        for key in keys:
+            if key in target:
+                target[key] = _resolve_policy_paths(target[key], execution_root, history_root)
+
+    def visit(node):
+        if not isinstance(node, dict):
+            return
+        for row in node.get('tools', []):
+            if not isinstance(row, dict) or not isinstance(row.get('config'), dict):
+                continue
+            module = row.get('module')
+            config = row['config']
+            if module in _FILE_POLICY_MODULES:
+                normalize_target(config, _FILE_POLICY_KEYS)
+                base = config.get('_unified_access_base')
+                if isinstance(base, list):
+                    for entry in base:
+                        normalize_target(entry, _FILE_POLICY_KEYS)
+            elif module == 'tool-search':
+                normalize_target(config, _SEARCH_POLICY_KEYS)
+                for sub in ('grep', 'glob'):
+                    normalize_target(config.get(sub), _SEARCH_POLICY_KEYS)
+                base = config.get('_unified_access_base')
+                if isinstance(base, list):
+                    for entry in base:
+                        normalize_target(entry, _SEARCH_POLICY_KEYS)
+        agents = node.get('agents')
+        if isinstance(agents, dict):
+            from .host.components import agent_roster
+            for child in agent_roster(agents).values():
+                if isinstance(child, dict):
+                    visit(child)
+
+    visit(plan)
+    return plan
+
+
+def _normalized(value, aliases, *, execution_workspace=None, history_workspace=None):
     from .runtime_controls import PLAN_KEYS, SECTIONS, public_config
 
     value = {key: copy.deepcopy(item) for key, item in public_config(value).items() if key in PLAN_KEYS}
@@ -23,18 +112,22 @@ def _normalized(value, aliases):
     for row in declarations(value):
         if row.get('source') in aliases:
             row['source'] = aliases[row['source']]
-    return value
+    return _normalize_policy_paths(
+        value, execution_workspace=execution_workspace, history_workspace=history_workspace)
 
 
-def matches(expected, actual, *, sources=None):
-    """Normalize only public redaction, default enabled rows and proven sources."""
+def matches(expected, actual, *, sources=None, execution_workspace=None, history_workspace=None):
+    """Normalize only public redaction, default enabled rows, file-policy paths and proven sources."""
     from .configuration_authority import fingerprint
 
     # Redacted public equality is not proof of the underlying secret bytes.
-    return fingerprint(_normalized(expected, sources or {})) == fingerprint(_normalized(actual, {}))
+    return (fingerprint(_normalized(expected, sources or {},
+                execution_workspace=execution_workspace, history_workspace=history_workspace))
+            == fingerprint(_normalized(actual, {},
+                execution_workspace=execution_workspace, history_workspace=history_workspace)))
 
 
-def mismatch_summary(expected, actual, *, sources=None):
+def mismatch_summary(expected, actual, *, sources=None, execution_workspace=None, history_workspace=None):
     """Fixed section/category labels only; never values, names, keys or digests.
 
     This explains failed public-plan equality, not secret equality or the cause
@@ -43,7 +136,10 @@ def mismatch_summary(expected, actual, *, sources=None):
     """
     from .configuration_authority import fingerprint
 
-    expected, actual = _normalized(expected, sources or {}), _normalized(actual, {})
+    expected = _normalized(expected, sources or {},
+        execution_workspace=execution_workspace, history_workspace=history_workspace)
+    actual = _normalized(actual, {},
+        execution_workspace=execution_workspace, history_workspace=history_workspace)
     rows = {id(row) for row in [*declarations(expected), *declarations(actual)]}
 
     def kinds(left, right):
@@ -210,8 +306,12 @@ async def inspect_loaded(management, session, expected, guard):
     inspected, same_owner = await observe_loaded(management, session, guard)
     row = getattr(management.service.runtime, 'workers', {}).get(session['id'])
     sources = source_aliases(management.service.data_dir, row or {}, expected, inspected['plan'])
-    if not matches(expected, inspected['plan'], sources=sources):
-        summary = mismatch_summary(expected, inspected['plan'], sources=sources)
+    history_workspace = session.get('workspace')
+    execution_workspace = session.get('workingDirectory') or history_workspace
+    if not matches(expected, inspected['plan'], sources=sources,
+                   execution_workspace=execution_workspace, history_workspace=history_workspace):
+        summary = mismatch_summary(expected, inspected['plan'], sources=sources,
+            execution_workspace=execution_workspace, history_workspace=history_workspace)
         raise ValueError('Saved configuration does not match loaded-plan readback. '
                          f'Its operation remains unresolved. Mismatch categories: {summary}.')
     return inspected, same_owner

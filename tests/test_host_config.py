@@ -350,6 +350,30 @@ class HostSettingsTests(unittest.TestCase):
         self.assertNotIn('private',json.dumps(value))
         self.assertEqual(value['providers'][0]['config']['default_model'],'model')
 
+    def test_redact_preserves_non_secret_token_budgets_and_masks_credentials(self):
+        value = redact({
+            'tools': [
+                {'module': 'tool-skills', 'config': {'visibility': {'enabled': True, 'visibility_token_budget': 2500}}},
+                {'module': 'tool-team-pulse', 'config': {'key': 'pulse-secret', 'url': 'https://example.invalid'}},
+                {'module': 'tool-fixture', 'config': {
+                    'token': 'bare-secret', 'auth_token': 'auth-secret', 'access_token': 'access-secret',
+                    'max_tokens': 100000, 'max_output_tokens': 4096, 'token_meter': True,
+                }},
+            ],
+        })
+        serialized = json.dumps(value)
+        for secret in ('pulse-secret', 'bare-secret', 'auth-secret', 'access-secret'):
+            self.assertNotIn(secret, serialized)
+        self.assertEqual(value['tools'][0]['config']['visibility']['visibility_token_budget'], 2500)
+        self.assertEqual(value['tools'][1]['config']['key'], '[REDACTED]')
+        self.assertEqual(value['tools'][1]['config']['url'], 'https://example.invalid')
+        self.assertEqual(value['tools'][2]['config']['token'], '[REDACTED]')
+        self.assertEqual(value['tools'][2]['config']['auth_token'], '[REDACTED]')
+        self.assertEqual(value['tools'][2]['config']['access_token'], '[REDACTED]')
+        self.assertEqual(value['tools'][2]['config']['max_tokens'], 100000)
+        self.assertEqual(value['tools'][2]['config']['max_output_tokens'], 4096)
+        self.assertIs(value['tools'][2]['config']['token_meter'], True)
+
     def test_null_yaml_configurator_overrides_and_bundle_do_not_crash_provider_loading_or_editing(self):
         from amplifier_web import bundle_defaults, bundle_selection, decision_settings, naming_backfill
         from amplifier_web.host.config import (

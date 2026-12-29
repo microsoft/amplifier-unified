@@ -11,6 +11,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import time
 import uuid
@@ -36,18 +37,25 @@ def definitions(schema, string):
             for name, description in {
                 "reconcile": "Reconcile the exact operation with its sealed native receipt at an expected revision. Never applies or warms; absent/partial evidence stays unknown.",
                 "resume": "Continue the original operation under its still-valid authority and target. Proven no effect may apply; a confirmed saved plan may only finish loaded readback or mount if its worker is absent. Exclusive idle admission; unknown or partial writes refuse. No new plan, grant or input.",
-                "cancel": "Abandon an exact settled configuration operation without applying or loading it. Requires fresh Full root authority, unchanged target/payload, proven terminal no-effect or saved-plan evidence, and exclusive stopped native ownership. Saved settings and old failure evidence remain; no input is delivered.",
             }.items()},
+        "configuration.operation.cancel": (
+            "Abandon an exact settled configuration operation without applying or loading it. Requires direct user authorization or fresh Full root authority, unchanged target/payload, proven terminal no-effect or saved-plan evidence, and exclusive stopped native ownership. User-only stopIdleWorker stops the exact idle native worker first and reports separate stop and cancel outcomes. Saved settings and old failure evidence remain; no input is delivered.",
+            schema({**properties, "expectedRevision": {"type": "integer", "minimum": 1},
+                    "stopIdleWorker": {"type": "boolean"}},
+                   ["sessionId", "operationId", "expectedRevision"])),
     }
 
 
 def caller_authority(management, args, origin, caller, *, active=False, cancellation=False):
     """Keep grant administration owner-only; recovery has a narrow target route."""
     service = management.service
-    if not cancellation and (origin in {'ui', 'user'} or args['sessionId'] == caller):
-        if origin not in {'ui', 'user'}:
-            service.configuration_authority.source(args, origin, caller,
-                active=active, allow_descendant=True)
+    if origin in {'ui', 'user'}:
+        return None
+    if args.get('stopIdleWorker'):
+        raise ValueError('Stopping an idle worker to cancel a configuration operation requires direct user authorization.')
+    if not cancellation and args['sessionId'] == caller:
+        service.configuration_authority.source(args, origin, caller,
+            active=active, allow_descendant=True)
         return None
     from .collaboration import BINDING
     if origin != 'agent' or not caller or not args.get('operationId') or '_childOrigin' in (BINDING.get() or {}):
@@ -131,6 +139,7 @@ def command_status(service, record, identity):
         'operationRevision': (receipt.get('result') or {}).get('revision'),
         'phase': (receipt.get('result') or {}).get('state', {}).get('phase'),
         'errorCategory': binding.get('errorCategory'),
+        **({'stopOutcome': binding['stopOutcome']} if isinstance(binding.get('stopOutcome'), dict) else {}),
         'reason': 'Retained command admission only; current operation and native evidence remain authoritative.'}
 
 
@@ -407,10 +416,27 @@ def check_saved_effect(management, session, record, attempt=None, observed=None)
     saved = json.loads(path.read_text())
     checkpoint("saved_comparison")
     matches = management.configuration_readback_matches(
-        record['request']['config'], saved, home=management.service.data_dir)
+        record['request']['config'], saved, home=management.service.data_dir,
+        execution_workspace=session.get('workingDirectory') or session.get('workspace'),
+        history_workspace=session.get('workspace'))
     saved_comparison(matches)
     if not matches:
         raise PredicateFailure("saved_comparison", 'The saved configuration changed after application; its operation remains unresolved.')
+
+
+def _worker_activity(runtime, sid):
+    """Passive local worker inspection; never starts, stops or acquires native leases."""
+    workers = getattr(runtime, 'workers', {})
+    locks = getattr(runtime, '_locks', {})
+    preparations = getattr(runtime, '_preparations', ())
+    closed = getattr(runtime, '_closed', False)
+    row, lock = workers.get(sid), locks.get(sid)
+    running = bool(row and (
+        row.get('process') is None
+        or row['process'].returncode is None
+        or not row.get('executionEnded')))
+    busy = bool(closed or sid in preparations or (lock and lock.locked()))
+    return busy, running
 
 
 def check_saved_cancellation(management, session, record):
@@ -432,11 +458,14 @@ def check_saved_cancellation(management, session, record):
     check_saved_effect(management, session, record)
 
 
-def check_cancellation(management, session, record, args, operator):
-    """Fresh abandonment is not authority to resume or erase uncertain effects."""
+def _check_cancellation_predicates(management, session, record, args, operator, *, origin=None):
+    """Verify exact target, revision, payload and terminal effect without acquiring leases."""
     service = management.service
-    service.configuration_authority.check(operator)
-    if not all(item.get('recoveryCancellation') for item in operator['chain'][:1]):
+    if operator is not None:
+        service.configuration_authority.check(operator)
+        if not all(item.get('recoveryCancellation') for item in operator['chain'][:1]):
+            raise ValueError('Cancellation needs its own current operator authority.')
+    elif origin not in {'ui', 'user'}:
         raise ValueError('Cancellation needs its own current operator authority.')
     pending = session.get('pendingConfiguration', {})
     task = management.pending_config_tasks.get(session['id'])
@@ -477,20 +506,25 @@ def check_cancellation(management, session, record, args, operator):
                 or any(row.get('stage') == 'dispatching' or row.get('attemptId')
                        or row.get('effect') not in {None, 'none'} for row in record['history']))):
         raise ValueError('Cancellation requires terminal no-effect or unchanged saved-plan evidence; unknown effects stay held.')
+    return 'saved_not_mounted' if effect == 'saved_not_mounted' else 'none'
+
+
+def check_cancellation(management, session, record, args, operator, *, origin=None):
+    """Fresh abandonment is not authority to resume or erase uncertain effects."""
+    effect = _check_cancellation_predicates(management, session, record, args, operator, origin=origin)
     # This observes absence; it never retires a live worker or acquires its place
     # by force. The caller holds this context through durable commit/publication.
-    return service.runtime.stopped_boundary(session), (
-        'saved_not_mounted' if effect == 'saved_not_mounted' else 'none')
+    return management.service.runtime.stopped_boundary(session), effect
 
 
 def cancel(management, session, record, args, operator, origin, caller):
     service = management.service
-    stopped, effect = check_cancellation(management, session, record, args, operator)
+    stopped, effect = check_cancellation(management, session, record, args, operator, origin=origin)
     with stopped as boundary:
         # An independent writer may finish between passive proof and acquiring
         # the lease. Re-read the canonical payload/evidence under ownership.
         record = management.configuration_record(session['id'], record['id'])
-        _, effect = check_cancellation(management, session, record, args, operator)
+        effect = _check_cancellation_predicates(management, session, record, args, operator, origin=origin)
         record['recoveryNoInput'] = True
         marker = {'generationId': (session.get('collaborationGeneration') or {}).get('id'),
                   'acceptedAt': time.time()}
@@ -504,10 +538,130 @@ def cancel(management, session, record, args, operator, origin, caller):
             recoveryRequired=False, error=None,
             detail='Unfinished configuration abandoned; saved settings and original evidence retained.',
             recovery_source={'action': 'configuration.operation.cancel', 'origin': origin,
-                             'sessionId': caller, 'boundary': boundary})
+                             'sessionId': caller if operator is not None else session['id'], 'boundary': boundary})
         management.finish_saved_cancellation(session, record)
         service._publish_changes(sessions={session['id']})
         return public(record)
+
+
+async def stop_and_cancel(service, args, origin, caller, command_id, fingerprint, *,
+                          admission_check=None, expected_revision=None, include_state=False):
+    """User-authorized two-effect workflow: stop exact idle worker, prove stopped ownership, cancel."""
+    from .errors import AppError
+
+    if origin not in {'ui', 'user'}:
+        raise AppError('Stopping an idle worker to cancel a configuration operation requires direct user authorization.', 403)
+
+    management = service.management
+    if not management:
+        raise AppError('Management service is unavailable.', 503)
+
+    def _record_rejection(status, message, *, category, stop_outcome=None):
+        if not command_id:
+            return
+        rejected = {
+            'accepted': False, 'status': status, 'error': message,
+            'configurationRecovery': {
+                'action': 'configuration.operation.cancel',
+                'sessionId': args['sessionId'],
+                'operationId': args['operationId'],
+                'expectedRevision': args['expectedRevision'],
+                'errorCategory': category,
+                **({'stopOutcome': stop_outcome} if stop_outcome is not None else {}),
+            },
+        }
+        service.db.execute('INSERT INTO commands VALUES(?,?,?)', (command_id, fingerprint, json.dumps(rejected)))
+        service.db.commit()
+
+    def _record_acceptance(result, stop_outcome):
+        result = {**result, 'stopOutcome': stop_outcome}
+        receipt = {
+            'accepted': True,
+            'commandAction': 'configuration.operation.cancel',
+            'result': result,
+            'configurationRecovery': {
+                'action': 'configuration.operation.cancel',
+                'sessionId': args['sessionId'],
+                'operationId': args['operationId'],
+                'expectedRevision': args['expectedRevision'],
+                'stopOutcome': stop_outcome,
+            },
+        }
+        if command_id:
+            service.db.execute('INSERT INTO commands VALUES(?,?,?)', (command_id, fingerprint, json.dumps(receipt)))
+            service.db.commit()
+        return {**receipt, **({'state': service.browser_state()} if include_state else {})}
+
+    # Phase 1: Validate idempotency, admission, exact operation fences, and idle state before any effect.
+    stop_needed = False
+    async with service.lock:
+        if expected_revision is not None and getattr(service, '_progress_dirty', False):
+            service._commit_pending_progress()
+        if command_id:
+            previous = service.db.execute('SELECT fingerprint,receipt FROM commands WHERE id=?', (command_id,)).fetchone()
+            if previous:
+                if previous[0] != fingerprint:
+                    raise AppError('This command ID was already used with different contents.', 409)
+                if include_state and getattr(service, '_progress_dirty', False):
+                    service._commit_pending_progress()
+                return {**json.loads(previous[1]), **({'state': service.browser_state()} if include_state else {}), 'duplicate': True}
+        if admission_check is not None:
+            admission_check()
+        if expected_revision is not None and expected_revision != service.state['revision']:
+            raise AppError('The app changed. Refresh its state and retry.', 409)
+        try:
+            session = service._session(args['sessionId'])
+            record = management.configuration_record(session['id'], args['operationId'])
+            _check_cancellation_predicates(management, session, record, args, None, origin=origin)
+            busy, running = _worker_activity(service.runtime, session['id'])
+            if busy:
+                raise ValueError('Wait for this chat and its workers to settle before continuing.')
+            if not running:
+                stop_outcome = {'attempted': False, 'workerAlreadyStopped': True, 'stopped': True}
+                result = cancel(management, session, record, args, None, origin, caller)
+                return _record_acceptance(result, stop_outcome)
+            if session.get('status') not in {'idle', 'ready', 'error'} or not callable(getattr(service.runtime, 'stop', None)):
+                raise ValueError('Only an idle worker can be stopped to cancel a pending configuration operation.')
+            stop_needed = True
+            sid = session['id']
+        except (ValueError, OSError, KeyError, TypeError, RuntimeError, AppError) as exc:
+            message = ('Configuration recovery refused: ' + str(exc) if isinstance(exc, (ValueError, RuntimeError, AppError))
+                else 'Configuration recovery could not verify authority or retained evidence. Nothing was retried.')
+            status = exc.status if isinstance(exc, AppError) else 409
+            _record_rejection(status, message, category='recovery_refused')
+            raise AppError(message, status) from None
+
+    # Phase 2 (Effect 1): Stop the exact idle native worker outside service.lock.
+    if stop_needed:
+        try:
+            await service.runtime.stop(sid, reason='configuration')
+        except Exception as exc:
+            stop_outcome = {'attempted': True, 'stopped': False}
+            message = ('Stopping the idle worker failed before cancelling the configuration operation: '
+                       f'{type(exc).__name__}. Saved settings and original evidence remain.')
+            async with service.lock:
+                _record_rejection(409, message, category='stop_failed', stop_outcome=stop_outcome)
+            raise AppError(message, 409) from None
+
+    # Phase 3 (Effect 2): Prove exclusive stopped native ownership, re-check all fences, commit cancellation.
+    stop_outcome = {'attempted': True, 'stopped': True}
+    async with service.lock:
+        try:
+            if admission_check is not None:
+                admission_check()
+            session = service._session(sid)
+            record = management.configuration_record(sid, args['operationId'])
+            result = cancel(management, session, record, args, None, origin, caller)
+            return _record_acceptance(result, stop_outcome)
+        except (ValueError, OSError, KeyError, TypeError, RuntimeError, AppError) as exc:
+            reason = (str(exc) if isinstance(exc, (ValueError, RuntimeError, AppError))
+                else 'authority or retained evidence could not be verified.')
+            status = exc.status if isinstance(exc, AppError) else 409
+            message = (f'The idle worker was stopped, but cancelling the configuration operation failed: {reason} '
+                       'Saved settings and original evidence remain.')
+            _record_rejection(status, message, category='cancel_failed_after_stop', stop_outcome=stop_outcome)
+            service._publish_changes(sessions={sid})
+            raise AppError(message, status) from None
 
 
 async def finish_saved(management, identity, operation):
@@ -651,7 +805,7 @@ def validate_recovery(management, session, record, attempt, observed, action, ar
 
 def recovery_status(management, session, record, attempt, observed, origin, operator=None, *, diagnostics=None):
     from .errors import AppError
-    status = {"canReconcile": False, "canResume": False, "canCancel": False,
+    status = {"canReconcile": False, "canResume": False, "canCancel": False, "canStopAndCancel": False,
               "reason": "This change remains held. Its original permission, target or evidence is not currently valid."}
     for verb, key in (("reconcile", "canReconcile"), ("resume", "canResume")):
         try:
@@ -667,28 +821,43 @@ def recovery_status(management, session, record, attempt, observed, origin, oper
             status[key] = True
         except (ValueError, OSError, KeyError, TypeError, AttributeError, AppError):
             pass  # Never publish raw errors, private paths, plan or authority.
-    if operator is not None and operator['chain'][0].get('recoveryCancellation'):
+    if origin in {"ui", "user"} or (operator is not None and operator['chain'][0].get('recoveryCancellation')):
         try:
-            # Constructing the context does not acquire ownership. Reads inspect
-            # only known local activity; mutation alone takes the native lease.
-            check_cancellation(management, session, record,
-                {'expectedRevision': record['revision']}, operator)
-            runtime = management.service.runtime
-            sid = session['id']
-            row, lock = runtime.workers.get(sid), runtime._locks.get(sid)
-            status['canCancel'] = not (
-                runtime._closed or sid in runtime._preparations or lock and lock.locked()
-                or row and (row['process'].returncode is None or not row.get('executionEnded')))
+            # Passive predicate + local activity check only; mutation alone takes the native lease.
+            _check_cancellation_predicates(management, session, record,
+                {'expectedRevision': record['revision']}, operator, origin=origin)
+            busy, running = _worker_activity(management.service.runtime, session['id'])
+            status['canCancel'] = not busy and not running
+            status['canStopAndCancel'] = bool(
+                origin in {'ui', 'user'} and not busy and running
+                and session.get('status') in {'idle', 'ready', 'error'}
+                and callable(getattr(management.service.runtime, 'stop', None)))
         except (ValueError, OSError, KeyError, TypeError, AttributeError, RuntimeError, AppError):
             pass
     if status["canResume"]:
-        status["reason"] = ("Settings were saved. Resume checks the loaded session, or loads the saved plan if its worker is absent; it never repeats the settings write."
-            if record['state']['effect'] == 'saved_not_mounted' else
-            "No settings write occurred. You can explicitly resume the original change; its permission will be checked again.")
+        if record['state']['effect'] == 'saved_not_mounted':
+            if status['canStopAndCancel']:
+                status["reason"] = (
+                    "Settings were saved, but loaded-session verification did not succeed. "
+                    "Resume checks the loaded session, or stop the idle worker and cancel this "
+                    "unresolved change while keeping saved settings; it never repeats the settings write."
+                )
+            elif status['canCancel']:
+                status["reason"] = (
+                    "Settings were saved. Resume checks the loaded session or loads the saved plan "
+                    "if its worker is absent, or cancel this stopped operation while keeping saved "
+                    "settings; it never repeats the settings write."
+                )
+            else:
+                status["reason"] = "Settings were saved. Resume checks the loaded session, or loads the saved plan if its worker is absent; it never repeats the settings write."
+        else:
+            status["reason"] = "No settings write occurred. You can explicitly resume the original change; its permission will be checked again."
     elif status["canReconcile"]:
         status["reason"] = "Check the saved outcome before deciding what can happen next. Checking never applies changes."
     elif status['canCancel']:
         status['reason'] = 'The stopped operation can be explicitly abandoned; saved settings and original failure evidence remain.'
+    elif status['canStopAndCancel']:
+        status['reason'] = 'The idle worker can be stopped and this unresolved operation abandoned; saved settings and original failure evidence remain.'
     elif record["state"]["phase"] in {"queued", "applying"} and record["state"].get("stage") != "interrupted":
         status["reason"] = "The original change is queued or still applying. Acceptance is not confirmation that it is mounted."
         if record['request']['source'].get('continuation'):
@@ -698,6 +867,36 @@ def recovery_status(management, session, record, attempt, observed, origin, oper
     elif record["state"]["phase"] == "ready" and record["state"]["effect"] == "mounted":
         status["reason"] = "Changes are applied to the loaded session."
     return status
+
+
+_READBACK_SECTIONS = frozenset({'providers', 'tools', 'hooks', 'session', 'agents', 'spawn', 'context', 'instruction'})
+_READBACK_CATEGORIES = frozenset({'value', 'type', 'presence', 'enabled', 'order', 'unproved_source'})
+_READBACK_MISMATCH_RE = re.compile(
+    r"^Saved configuration does not match loaded-plan readback\. "
+    r"Its operation remains unresolved\. Mismatch categories: ([a-z_(),; ]+)\.$"
+)
+
+
+def _retained_readback_mismatch(record):
+    """Extract only fixed section/category labels from a retained readback error."""
+    error = record.get('state', {}).get('error')
+    if not isinstance(error, str):
+        return None
+    match = _READBACK_MISMATCH_RE.fullmatch(error)
+    if not match:
+        return None
+    summary = match.group(1)
+    parts = [part.strip() for part in summary.split(';')]
+    if not parts or len(parts) > len(_READBACK_SECTIONS):
+        return None
+    for part in parts:
+        entry = re.fullmatch(r"([a-z]+) \(([a-z_, ]+)\)", part)
+        if not entry or entry.group(1) not in _READBACK_SECTIONS:
+            return None
+        categories = [item.strip() for item in entry.group(2).split(',')]
+        if not categories or not set(categories) <= _READBACK_CATEGORIES:
+            return None
+    return summary
 
 
 def command(management, action, args, origin, caller, *, operator=None):
@@ -742,10 +941,12 @@ def command(management, action, args, origin, caller, *, operator=None):
                     'firstFailure': held['reasonCode'] if held and not held['quiescent'] else None,
                     'savedComparison': 'not_observed'}
                 # Never use a retained presentation plan as loaded-worker proof.
+                retained_mismatch = _retained_readback_mismatch(record)
                 result["diagnostic"] = {"schemaVersion": 1, "kind": diagnostic,
                     "expectedRevision": args["expectedRevision"],
                     "recovery": detail, "appUpdateQuiescence": update_detail,
-                    "loadedComparison": "not_observed"}
+                    "loadedComparison": "not_observed",
+                    **({"retainedReadbackMismatch": retained_mismatch} if retained_mismatch else {})}
             if args.get('commandId'):
                 result['command'] = command_status(service, record, args['commandId'])
             return result

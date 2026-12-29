@@ -23,9 +23,18 @@ from ..provider_environment import iter_provider_rows, materialize_bundle_provid
 LOOP_SOURCE = "git+https://github.com/microsoft/amplifier-module-loop-live@main"
 
 
-def redact(value):
+def _redact_key(key, *, module=None):
+    from ..runtime_controls import credential_field
+    normalized = str(key).lower().replace("-", "_")
+    return (credential_field(key, module=module)
+            or normalized == "token"
+            or normalized.endswith("_token"))
+
+
+def redact(value, *, _module=None):
     if isinstance(value, dict):
-        return {key: "[REDACTED]" if any(term in key.lower() for term in ("api_key", "token", "secret", "password", "authorization", "cookie")) else redact(item)
+        return {key: "[REDACTED]" if _redact_key(key, module=_module)
+                else redact(item, _module=value.get("module") if key == "config" else None)
                 for key, item in value.items()}
     if isinstance(value, list):
         return [redact(item) for item in value]
