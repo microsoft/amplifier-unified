@@ -349,14 +349,21 @@ def _observed_work(row, turns, accounting):
     return result
 
 
-def _stored_nodes(rows, turn_ids, receipts):
+def _stored_nodes_with_dropped(rows, turn_ids, receipts):
     nodes = []
+    dropped_llm = False
     for row in rows:
         if not any(row.get(key) for key in ('nativeHistory', 'canonicalHistory', 'liveObservation')):
             nodes.append(row)  # Existing app-only data retains its original policy.
         elif (observed := _observed_work(row, turn_ids, receipts)) is not None:
             nodes.append(observed)
-    return nodes
+        elif row.get('kind') == 'llm':
+            dropped_llm = True
+    return nodes, dropped_llm
+
+
+def _stored_nodes(rows, turn_ids, receipts):
+    return _stored_nodes_with_dropped(rows, turn_ids, receipts)[0]
 
 
 def _stored_execution_fields(tree, *, _retired=None):
@@ -376,7 +383,11 @@ def _stored_execution_fields(tree, *, _retired=None):
 def stored_execution(tree, *, _retired=None):
     """Keep owned placement/receipts and legacy history, not canonical bodies."""
     fields, turn_ids, receipts = _stored_execution_fields(tree, _retired=_retired)
-    return {**fields, 'nodes': _stored_nodes(tree.get('nodes', []), turn_ids, receipts)}
+    nodes, dropped_llm = _stored_nodes_with_dropped(tree.get('nodes', []), turn_ids, receipts)
+    if dropped_llm and 'aggregateUsage' in fields:
+        from .execution import rollup
+        fields = {**fields, 'aggregateUsage': rollup([r for r in nodes if r.get('kind') == 'llm'])}
+    return {**fields, 'nodes': nodes}
 
 
 def persist(home, state, cache, *, session_ids=None, by_id=None, references=None, scoped_result=False,
