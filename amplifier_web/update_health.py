@@ -17,16 +17,17 @@ DETERMINISTIC = RUNTIME_SOURCE_REASONS - {'runtime-source-changed'} | {
     'host-component-conflict', 'missing-configured-environment', 'incompatible-conversation-loop'}
 
 # Pre-replacement application staging phases that never modify the running host.
-# Deliberately excludes `candidate-dependencies` (same-revision optional feature
-# installation) and all replacement/restart phases (`replacement-*`, `service-*`).
+# Deliberately excludes same-revision optional feature installation phases
+# (`host-dependency-extras`, `host-components-record`, `candidate-dependencies`)
+# and all replacement/restart phases (`replacement-*`, `service-*`).
 _CANDIDATE_STAGING_PHASES = frozenset({
     'stage',
-    'host-components', 'host-dependency-extras', 'host-components-record',
+    'host-components',
     'candidate-artifact', 'candidate-install', 'candidate-probe', 'candidate-version',
     'candidate-components', 'candidate-components-record', 'candidate-capabilities',
     'candidate-record', 'candidate-components-recheck',
     'target-discovery', 'restart-capability', 'activation-validation',
-    'bootstrap-artifact-compatibility', 'replacement-artifact',
+    'bootstrap-artifact-compatibility',
 })
 
 
@@ -45,7 +46,9 @@ def superseded_application_failure(state, failure, *, evidence=None, packaged=Fa
     """True when a failed pre-replacement app staging attempt is superseded by the running host.
 
     Never clears uncertain replacements, pending restarts, interrupted states,
-    same-revision optional-feature failures (`candidate-dependencies`), or genuine
+    same-revision optional-feature failures (`candidate-dependencies`, feature
+    install attempts, or `featureResults` errors), live same-revision update
+    offers, unknown candidate targets on a different revision, or genuine
     failures targeting a newer application version. Diagnostic history remains
     immutable and inspectable.
     """
@@ -56,6 +59,16 @@ def superseded_application_failure(state, failure, *, evidence=None, packaged=Fa
             or failure.get('status') != 'failed'
             or failure.get('phase') not in _CANDIDATE_STAGING_PHASES):
         return False
+    batch = (state.get('diagnostics') or {}).get('batch') or {}
+    feature_results = state.get('featureResults')
+    if (failure.get('featureSelection')
+            or (isinstance(batch, dict) and batch.get('featureSelection'))
+            or (isinstance(feature_results, dict) and any(
+                isinstance(row, dict)
+                and (row.get('phase') in {'error', 'interrupted', 'staging'} or row.get('status') == 'error')
+                for row in feature_results.values()
+            ))):
+        return False
     app = state.get('application') or {}
     running_rev = _hex40(app.get('runningRevision'))
     failed_rev = _hex40(failure.get('revision'))
@@ -63,26 +76,20 @@ def superseded_application_failure(state, failure, *, evidence=None, packaged=Fa
     failed_ver = _version_tuple(failure.get('expectedVersion'))
     if failed_ver is None and failed_rev and _hex40(app.get('revision')) == failed_rev:
         failed_ver = _version_tuple(app.get('latest'))
-    # Target version strictly older than the currently running host.
+    # Version ordering takes precedence over revision equality: never supersede
+    # a failure targeting a known newer application version.
+    if running_ver and failed_ver and running_ver < failed_ver:
+        return False
+    # Positive proof: running host version strictly exceeds the failed target version.
     if running_ver and failed_ver and failed_ver < running_ver:
         return True
-    is_packaged = bool(packaged or (evidence or {}).get('packagedRuntime'))
-    # Currently running host already matches the failed candidate revision.
-    if running_rev and failed_rev and running_rev == failed_rev:
-        if is_packaged or failure.get('applicationExtras') in (None, []):
-            return True
-        has_feature_error = any(
-            isinstance(row, dict) and row.get('status') == 'error'
-            for row in (state.get('featureResults') or {}).values()
-        )
-        if not has_feature_error:
-            return True
-    # Running host is confirmed current on its own revision, while the historical
-    # candidate targeted a different (and not newer) revision.
-    if (app.get('status') == 'current' and running_rev and failed_rev
-            and _hex40(app.get('revision')) == running_rev
-            and failed_rev != running_rev
-            and (failed_ver is None or running_ver is None or failed_ver <= running_ver)):
+    # Positive proof: running host already matches the failed candidate revision
+    # and no update for that target is still actively offered (including
+    # packaged/composed runtime-bytes updates on the same revision).
+    if (running_rev and failed_rev and running_rev == failed_rev
+            and app.get('status') != 'update'
+            and not state.get('appAvailable')
+            and not (app.get('releaseRecipe') and app.get('status') != 'current')):
         return True
     return False
 

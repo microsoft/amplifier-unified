@@ -104,3 +104,10 @@ def test_file_uri_with_spaces_percent_hash_and_unicode_resolves_and_preserves_fr
     with_fragment = root.as_uri() + '#subdirectory=behaviors/unified-shell.yaml'
     assert local_bundle_path(config, with_fragment) is None
     assert configured_bundle_reference(config, with_fragment, lambda _: None) == with_fragment
+
+
+@pytest.mark.parametrize('uri', ['file:///a%00b', 'file:///a\x00b'])
+def test_file_uri_path_rejects_null_bytes(uri):
+    from amplifier_web.host.bundle_paths import file_uri_path
+
+    assert file_uri_path(uri) is None

@@ -14,6 +14,8 @@ def file_uri_path(reference):
     if raw.lower().startswith('localhost/'):
         raw = raw[len('localhost'):]
     raw = unquote(raw)
+    if '\x00' in raw:
+        return None
     if re.match(r'^/[A-Za-z]:[\\/]', raw):
         raw = raw[1:]
     return Path(raw).expanduser()

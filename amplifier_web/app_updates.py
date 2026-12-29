@@ -685,18 +685,16 @@ async def stage(manager, *, feature=None, request_id=None):
     selected = selection(manager, feature, request_id) if feature else None
     revision = selected['hostApp']['revision'] if selected else manager.service.state['updates'].get('application',{}).get('revision')
     expected_version = selected['hostApp']['version'] if selected else manager.service.state['updates'].get('application',{}).get('latest')
-    expected_facts = ({'expectedVersion': expected_version}
-                      if isinstance(expected_version, str) and re.fullmatch(r'\d+\.\d+\.\d+', expected_version) else {})
+    expected_version = (expected_version.removeprefix('v')
+                        if isinstance(expected_version, str) and version_tuple(expected_version) else None)
     extras = validated_extras(selected['extras'] if selected else await asyncio.to_thread(installed_extras))
-    manager.diagnostics.begin('application',revision,application_extras=extras)
-    manager.diagnostics.record('stage','started',**expected_facts)
+    manager.diagnostics.begin('application',revision,application_extras=extras,expected_version=expected_version)
+    manager.diagnostics.record('stage','started')
     try:await _stage(manager, selected=selected, extras=extras)
     except asyncio.CancelledError:raise
     except Exception:
         phase=manager.diagnostics.state.get('latest',{}).get('phase','stage')
-        if manager.diagnostics.state.get('latest',{}).get('status')!='failed':manager.diagnostics.record(phase,'failed',errorType='ValueError',**expected_facts)
-        elif expected_facts and 'expectedVersion' not in (manager.diagnostics.state.get('lastFailure') or {}):
-            manager.diagnostics.state['lastFailure']['expectedVersion'] = expected_facts['expectedVersion']
+        if manager.diagnostics.state.get('latest',{}).get('status')!='failed':manager.diagnostics.record(phase,'failed',errorType='ValueError')
         from .update_command_details import guidance
         await manager.publish(phase='error',error='Application update failed during '+phase.replace('-',' ')+'. The running host was retained.'+
                               guidance(manager.diagnostics.state.get('lastFailure', {})))

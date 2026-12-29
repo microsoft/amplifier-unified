@@ -406,13 +406,19 @@ class UpdateDiagnostics:
             self.state['events'] = _bounded_events([event, *events], generation)
         return True
 
-    def begin(self,kind,revision=None,attempt_id=None,*,tier=None,components=(),application_extras=None):
+    def begin(self,kind,revision=None,attempt_id=None,*,tier=None,components=(),application_extras=None,expected_version=None):
         from .update_health import retain_preparation
         retain_preparation(self.state)
         identity=attempt_id if isinstance(attempt_id,str) and re.fullmatch(r'[a-f0-9]{32}',attempt_id) else uuid.uuid4().hex
         self.state.update(attemptId=identity,kind=kind)
         if revision and re.fullmatch(r'[a-f0-9]{32,40}',revision):self.state['revision']=revision
         else:self.state.pop('revision',None)
+        self._expected_version = (
+            expected_version.removeprefix('v')
+            if kind == 'application' and isinstance(expected_version, str)
+            and re.fullmatch(r'v?\d+\.\d+\.\d+', expected_version)
+            else None
+        )
         # Public batch names are repository/package slugs, never arguments,
         # workspaces, credential-bearing URLs or exception messages.
         names=sorted({name for name in components if isinstance(name,str) and
@@ -464,6 +470,9 @@ class UpdateDiagnostics:
         if isinstance(facts.get('commandId'),str) and re.fullmatch(r'[a-f0-9]{32}',facts['commandId']):event['commandId']=facts['commandId']
         for key in ('expectedVersion','observedVersion'):
             if isinstance(facts.get(key),str) and re.fullmatch(r'\d+\.\d+\.\d+',facts[key]):event[key]=facts[key]
+        if (event['kind'] == 'application' and 'expectedVersion' not in event
+                and isinstance(getattr(self, '_expected_version', None), str)):
+            event['expectedVersion'] = self._expected_version
         for key in ('expectedRevision','observedRevision'):
             if isinstance(facts.get(key),str) and re.fullmatch(r'[a-f0-9]{40}',facts[key]):event[key]=facts[key]
         if isinstance(facts.get('probe'),dict):
