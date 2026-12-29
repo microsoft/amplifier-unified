@@ -271,3 +271,88 @@ def test_saved_retired_builtin_stays_inert_without_rewriting_source():
     before = copy.deepcopy(settings)
     assert not any('bundle-computer-use' in uri for uri in app_behaviors(settings))
     assert settings == before
+
+
+async def test_native_chat_startup_loads_builtin_shell_from_spaced_special_install_path(tmp_path, monkeypatch):
+    """Regression test for #2800: built-in shell behavior loads when install path has spaces, %, #, and Unicode."""
+    import shutil
+    import amplifier_web.builtin_behaviors as builtin_behaviors
+    from amplifier_web.host.config import HostConfig
+    from amplifier_web.host.session import load_root_bundle
+
+    shipped = resource_root()
+    install_root = (
+        tmp_path
+        / "Library"
+        / "Application Support"
+        / "Amplifier Host"
+        / "100%20done"
+        / "part#1"
+        / "café"
+        / "bundle_data"
+    )
+    install_root.mkdir(parents=True)
+    shutil.copy2(shipped / "bundle.yaml", install_root / "bundle.yaml")
+    shutil.copytree(shipped / "behaviors", install_root / "behaviors")
+    shutil.copytree(shipped / "context", install_root / "context")
+    shutil.copytree(shipped / "skills", install_root / "skills")
+    monkeypatch.setattr(builtin_behaviors, "resource_root", lambda: install_root)
+
+    # Offline upstream skills behavior fixture under a spaced path as well.
+    upstream = tmp_path / "Library" / "Application Support" / "skills fixture"
+    (upstream / "behaviors").mkdir(parents=True)
+    (upstream / "context").mkdir()
+    (upstream / "bundle.yaml").write_text("bundle:\n  name: skills\n", encoding="utf-8")
+    (upstream / "context" / "instructions.md").write_text("Use load_skill.\n", encoding="utf-8")
+    (upstream / "behaviors" / "skills-tool.yaml").write_text(yaml.safe_dump({
+        "bundle": {"name": "skills-tool-behavior"},
+        "tools": [{"module": "tool-skills", "config": {"visibility": {"enabled": True}}}],
+        "context": {"include": ["skills:context/instructions.md"]},
+    }), encoding="utf-8")
+
+    manifest = yaml.safe_load((install_root / "behaviors" / "unified-shell.yaml").read_text(encoding="utf-8"))
+    skills_dependency = manifest["includes"][0]["bundle"]
+
+    resolved_uri = resolve_builtin_behavior(SHELL_BEHAVIOR_URI)
+    assert "Application%20Support/Amplifier%20Host" in resolved_uri
+    assert "100%2520done/part%231/caf%C3%A9" in resolved_uri
+    assert resolved_uri.endswith("#subdirectory=behaviors/unified-shell.yaml")
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    root_bundle = tmp_path / "anchors.yaml"
+    root_bundle.write_text(yaml.safe_dump({
+        "bundle": {"name": "anchors", "version": "1.0.0"},
+        "session": {"orchestrator": {"module": "loop-streaming"}},
+        "providers": [{"module": "provider-test"}],
+    }), encoding="utf-8")
+
+    config = HostConfig(
+        tmp_path / "app",
+        workspace,
+        {
+            "bundle": {
+                "app": [SHELL_BEHAVIOR_URI],
+                "added": {"anchors": str(root_bundle)},
+            },
+            "web_bundles": {"excluded": list(APPENDED_DEFAULTS)},
+            "sources": {
+                "bundles": {
+                    skills_dependency: upstream.as_uri() + "#subdirectory=behaviors/skills-tool.yaml",
+                },
+            },
+        },
+        tmp_path / "registry",
+    )
+
+    _, loaded, chosen = await load_root_bundle(config, "anchors")
+    loaded.resolve_pending_context()
+
+    assert chosen == "anchors"
+    assert Path(loaded.source_base_paths["unified"]).resolve() == install_root.resolve()
+    assert (Path(loaded.source_base_paths["unified"]) / "skills" / "amplifier-shell" / "SKILL.md").is_file()
+    assert (Path(loaded.source_base_paths["unified"]) / "skills" / "coordinate-work" / "SKILL.md").is_file()
+    assert any(
+        Path(path).resolve() == (install_root / "context" / "shell-skills.md").resolve()
+        for path in loaded.context.values()
+    )

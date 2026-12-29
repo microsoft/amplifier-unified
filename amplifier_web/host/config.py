@@ -566,7 +566,10 @@ class HostConfig:
                             sub = ""
                     fields["subdirectory"] = "/".join(v for v in (sub, suffix) if v)
                     return base + "#" + "&".join(f"{key}={value}" for key, value in fields.items())
-                path = Path(replacement.removeprefix("file://"))
+                from .bundle_paths import file_uri_path
+                path = file_uri_path(replacement) if replacement.startswith("file://") else Path(replacement)
+                if path is None:
+                    return None
                 return str((path.parent if path.is_file() else path) / suffix)
         return None
 

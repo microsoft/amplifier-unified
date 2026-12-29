@@ -684,8 +684,11 @@ async def stage(manager, *, feature=None, request_id=None):
         await asyncio.to_thread(running_runtime, manager.home)
     selected = selection(manager, feature, request_id) if feature else None
     revision = selected['hostApp']['revision'] if selected else manager.service.state['updates'].get('application',{}).get('revision')
+    expected_version = selected['hostApp']['version'] if selected else manager.service.state['updates'].get('application',{}).get('latest')
+    expected_version = (expected_version.removeprefix('v')
+                        if isinstance(expected_version, str) and version_tuple(expected_version) else None)
     extras = validated_extras(selected['extras'] if selected else await asyncio.to_thread(installed_extras))
-    manager.diagnostics.begin('application',revision,application_extras=extras)
+    manager.diagnostics.begin('application',revision,application_extras=extras,expected_version=expected_version)
     manager.diagnostics.record('stage','started')
     try:await _stage(manager, selected=selected, extras=extras)
     except asyncio.CancelledError:raise
