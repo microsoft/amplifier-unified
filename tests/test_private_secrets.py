@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sqlite3
 import stat
 from pathlib import Path
 
@@ -11,9 +12,10 @@ import pytest
 
 from test_service import Runtime
 
+import amplifier_web.private_secrets as private_secrets_mod
 from amplifier_web.auth import SESSION_COOKIE, new_session
 from amplifier_web.errors import AppError
-from amplifier_web.host.config import declared_shared_home
+from amplifier_web.host.config import _KEY_FILE_VALUES, _read_keys, declared_shared_home
 from amplifier_web.server import create_app
 from amplifier_web.service import ACTION_DEFINITIONS, ACTION_POLICIES, AppService
 
@@ -145,7 +147,8 @@ async def test_session_secret_lifecycle_sse_and_zero_leak(aiohttp_client, tmp_pa
     handle = submit_body["result"]["handle"]
     assert handle.startswith("secret:")
     assert submit_body["result"]["status"] == "submitted"
-    assert submit_body["result"]["maskedPreview"] == f"••••{CANARY_SESSION[-4:]}"
+    assert submit_body["result"]["maskedPreview"] == "••••"
+    assert CANARY_SESSION[-4:] not in submit_body["result"]["maskedPreview"]
 
     # SSE delivers opaque handle metadata, never plaintext.
     await asyncio.wait_for(sse_task, timeout=3.0)
@@ -178,6 +181,18 @@ async def test_session_secret_lifecycle_sse_and_zero_leak(aiohttp_client, tmp_pa
 
     _assert_canary_absent(
         CANARY_SESSION,
+        submit_body,
+        status_by_req,
+        status_by_handle,
+        status_list,
+        service.get_state(),
+        service.browser_state(),
+        service.session_state(sid),
+        sse_text,
+    )
+    # Zero suffix characters of the secret may appear anywhere either.
+    _assert_canary_absent(
+        CANARY_SESSION[-4:],
         submit_body,
         status_by_req,
         status_by_handle,
@@ -601,4 +616,552 @@ async def test_revoke_pending_request_and_close_purge(aiohttp_client, tmp_path: 
     with pytest.raises(AppError) as exc_info:
         service.private_secrets.resolve_handle(handle, session_id=sid)
     assert exc_info.value.status == 404
+
+
+@pytest.mark.asyncio
+async def test_saved_secret_rejects_multiline_and_round_trips_read_keys(
+    aiohttp_client, tmp_path: Path
+):
+    ws = tmp_path / "ws"
+    app, client, browser_headers, _ = await _make_client(aiohttp_client, tmp_path, ws)
+    service: AppService = app["service"]
+    sid = await _create_session(service, "RoundTrip", ws)
+
+    req_saved = (
+        await service.dispatch(
+            "secrets.request",
+            {
+                "service": "Custom API",
+                "purpose": "Authenticate API calls",
+                "authorizedEffect": "Sign API requests",
+                "scope": "workspace",
+                "retention": "saved",
+                "envVar": "CUSTOM_ROUNDTRIP_KEY",
+            },
+            origin="agent",
+            caller_session_id=sid,
+        )
+    )["result"]["requestId"]
+
+    # Every line-break variant must be rejected with 400 and leave request pending.
+    for bad_value in (
+        "line1\nline2",
+        "line1\rline2",
+        "line1\r\nline2",
+        "line1\u2028line2",
+        "line1\u2029line2",
+        "line1\x0bline2",
+        "line1\x0cline2",
+    ):
+        resp = await client.post(
+            "/api/secrets/submit",
+            json={"requestId": req_saved, "sessionId": sid, "value": bad_value},
+            headers=browser_headers,
+        )
+        assert resp.status == 400
+        body = await resp.json()
+        assert "single-line" in body.get("error", "")
+
+    # Request is still pending and accepts a complex single-line secret with quotes/spaces/special chars.
+    tricky_secret = "tok'en \"quoted\" with   spaces $VAR #hash =eq"
+    ok_resp = await client.post(
+        "/api/secrets/submit",
+        json={"requestId": req_saved, "sessionId": sid, "value": tricky_secret},
+        headers=browser_headers,
+    )
+    assert ok_resp.status == 200
+    handle = (await ok_resp.json())["result"]["handle"]
+
+    keys_path = ws / ".amplifier" / "keys.env"
+    parsed = _read_keys(keys_path)
+    assert parsed["CUSTOM_ROUNDTRIP_KEY"] == tricky_secret
+    assert service.private_secrets.resolve_handle(handle, session_id=sid, workspace=ws) == tricky_secret
+
+    # Session-only retention DOES accept multi-line values (e.g. PEM keys) in memory only.
+    req_pem = (
+        await service.dispatch(
+            "secrets.request",
+            {
+                "service": "TLS Cert",
+                "purpose": "Connect to internal gateway",
+                "authorizedEffect": "Authenticate TLS client",
+                "scope": "session",
+                "retention": "session",
+            },
+            origin="agent",
+            caller_session_id=sid,
+        )
+    )["result"]["requestId"]
+    pem_value = "-----BEGIN PRIVATE KEY-----\nMIIE_LINE_1\nMIIE_LINE_2\n-----END PRIVATE KEY-----"
+    pem_resp = await client.post(
+        "/api/secrets/submit",
+        json={"requestId": req_pem, "sessionId": sid, "value": pem_value},
+        headers=browser_headers,
+    )
+    assert pem_resp.status == 200
+    pem_handle = (await pem_resp.json())["result"]["handle"]
+    assert service.private_secrets.resolve_handle(pem_handle, session_id=sid) == pem_value
+
+
+@pytest.mark.asyncio
+async def test_forbidden_and_provider_env_vars_and_launch_env_protection(
+    aiohttp_client, tmp_path: Path, monkeypatch
+):
+    app, client, browser_headers, _ = await _make_client(aiohttp_client, tmp_path)
+    service: AppService = app["service"]
+    sid = await _create_session(service, "EnvSafety")
+
+    forbidden_vars = (
+        "PATH",
+        "HOME",
+        "USER",
+        "SHELL",
+        "TMPDIR",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHONSTARTUP",
+        "PYTHONOPTIMIZE",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FRAMEWORK_PATH",
+        "NODE_OPTIONS",
+        "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "GIT_SSH_COMMAND",
+        "GIT_EXEC_PATH",
+        "SSH_AUTH_SOCK",
+        "AMPLIFIER_HOME",
+        "AMPLIFIER_WEB_HOME",
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "ANTHROPIC_API_KEY",
+        "AZURE_OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "COPILOT_TOKEN",
+        "OLLAMA_HOST",
+        "VLLM_API_KEY",
+    )
+    for bad_env in forbidden_vars:
+        with pytest.raises(AppError) as exc_info:
+            await service.dispatch(
+                "secrets.request",
+                {
+                    "service": "Blocked",
+                    "purpose": "Test",
+                    "authorizedEffect": "Test",
+                    "scope": "global",
+                    "retention": "saved",
+                    "envVar": bad_env,
+                },
+                origin="agent",
+                caller_session_id=sid,
+            )
+        assert exc_info.value.status == 400, f"Expected 400 for {bad_env}"
+
+    # Explicit host launch-environment var must NEVER be overwritten by global keys.env writes.
+    monkeypatch.setenv("CUSTOM_LAUNCH_OVERRIDE_KEY", "explicit-launch-value")
+    _KEY_FILE_VALUES.pop("CUSTOM_LAUNCH_OVERRIDE_KEY", None)
+    req_override = (
+        await service.dispatch(
+            "secrets.request",
+            {
+                "service": "Custom",
+                "purpose": "Save key",
+                "authorizedEffect": "Use API",
+                "scope": "global",
+                "retention": "saved",
+                "envVar": "CUSTOM_LAUNCH_OVERRIDE_KEY",
+            },
+            origin="agent",
+            caller_session_id=sid,
+        )
+    )["result"]["requestId"]
+    sub = await client.post(
+        "/api/secrets/submit",
+        json={
+            "requestId": req_override,
+            "sessionId": sid,
+            "value": "saved-file-value-does-not-clobber-env",
+        },
+        headers=browser_headers,
+    )
+    assert sub.status == 200
+    assert os.environ["CUSTOM_LAUNCH_OVERRIDE_KEY"] == "explicit-launch-value"
+    assert "CUSTOM_LAUNCH_OVERRIDE_KEY" not in _KEY_FILE_VALUES
+    assert _read_keys(declared_shared_home() / "keys.env")["CUSTOM_LAUNCH_OVERRIDE_KEY"] == (
+        "saved-file-value-does-not-clobber-env"
+    )
+
+    # A key not set in launch env IS populated and tracked in _KEY_FILE_VALUES.
+    monkeypatch.delenv("CUSTOM_FRESH_GLOBAL_KEY", raising=False)
+    _KEY_FILE_VALUES.pop("CUSTOM_FRESH_GLOBAL_KEY", None)
+    req_fresh = (
+        await service.dispatch(
+            "secrets.request",
+            {
+                "service": "Custom",
+                "purpose": "Save key",
+                "authorizedEffect": "Use API",
+                "scope": "global",
+                "retention": "saved",
+                "envVar": "CUSTOM_FRESH_GLOBAL_KEY",
+            },
+            origin="agent",
+            caller_session_id=sid,
+        )
+    )["result"]["requestId"]
+    sub_fresh = await client.post(
+        "/api/secrets/submit",
+        json={"requestId": req_fresh, "sessionId": sid, "value": "fresh-key-val"},
+        headers=browser_headers,
+    )
+    assert sub_fresh.status == 200
+    assert os.environ.get("CUSTOM_FRESH_GLOBAL_KEY") == "fresh-key-val"
+    assert _KEY_FILE_VALUES.get("CUSTOM_FRESH_GLOBAL_KEY") == "fresh-key-val"
+    monkeypatch.delenv("CUSTOM_FRESH_GLOBAL_KEY", raising=False)
+    _KEY_FILE_VALUES.pop("CUSTOM_FRESH_GLOBAL_KEY", None)
+
+
+@pytest.mark.asyncio
+async def test_session_secret_zero_sqlite_persistence_and_attention_clearing(
+    aiohttp_client, tmp_path: Path
+):
+    app, client, browser_headers, _ = await _make_client(aiohttp_client, tmp_path)
+    service: AppService = app["service"]
+    sid = await _create_session(service, "AttentionAndSqlite")
+
+    assert sid not in service.projections.sessions(service.state).attention_ids
+
+    req_id = (
+        await service.dispatch(
+            "secrets.request",
+            {
+                "service": "EphemeralVault",
+                "purpose": "Run one-off check",
+                "authorizedEffect": "Authenticate host call",
+                "scope": "session",
+                "retention": "session",
+            },
+            origin="agent",
+            caller_session_id=sid,
+        )
+    )["result"]["requestId"]
+
+    # Pending secret request marks session for attention.
+    assert sid in service.projections.sessions(service.state).attention_ids
+
+    submit_resp = await client.post(
+        "/api/secrets/submit",
+        json={"requestId": req_id, "sessionId": sid, "value": CANARY_SESSION},
+        headers=browser_headers,
+    )
+    assert submit_resp.status == 200
+    handle = (await submit_resp.json())["result"]["handle"]
+
+    # Attention clears immediately after submission.
+    assert sid not in service.projections.sessions(service.state).attention_ids
+
+    # Force a full state save and inspect every SQLite table on disk: zero secretRequests persisted.
+    service._save()
+    db_files = list((tmp_path / "data").rglob("*.sqlite*")) + list((tmp_path / "data").rglob("*.db"))
+    assert db_files, "Expected SQLite state database under data_dir"
+    for db_path in db_files:
+        if db_path.name.endswith(("-wal", "-shm")):
+            continue
+        con = sqlite3.connect(str(db_path))
+        try:
+            tables = [
+                row[0]
+                for row in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            ]
+            for table in tables:
+                for row in con.execute(f'SELECT * FROM "{table}"').fetchall():
+                    blob = json.dumps(row, default=str)
+                    assert "secretRequests" not in blob
+                    assert req_id not in blob
+                    assert handle not in blob
+                    assert CANARY_SESSION not in blob
+                    assert CANARY_SESSION[-4:] not in blob
+        finally:
+            con.close()
+
+    # Decline also clears attention immediately.
+    req_decline = (
+        await service.dispatch(
+            "secrets.request",
+            {
+                "service": "DeclineCheck",
+                "purpose": "Verify decline",
+                "authorizedEffect": "None",
+                "scope": "session",
+                "retention": "session",
+            },
+            origin="agent",
+            caller_session_id=sid,
+        )
+    )["result"]["requestId"]
+    assert sid in service.projections.sessions(service.state).attention_ids
+    assert (
+        await client.post(
+            "/api/secrets/cancel",
+            json={"requestId": req_decline, "sessionId": sid},
+            headers=browser_headers,
+        )
+    ).status == 200
+    assert sid not in service.projections.sessions(service.state).attention_ids
+
+
+@pytest.mark.asyncio
+async def test_bounded_history_complete_session_cleanup_and_atomic_revoke(
+    aiohttp_client, tmp_path: Path
+):
+    ws = tmp_path / "ws"
+    app, client, browser_headers, _ = await _make_client(aiohttp_client, tmp_path, ws)
+    service: AppService = app["service"]
+    sid = await _create_session(service, "BoundedAndAtomic", ws)
+
+    # Loop 25 request -> revoke cycles; settled records must remain bounded at <= 16.
+    for i in range(25):
+        rid = (
+            await service.dispatch(
+                "secrets.request",
+                {
+                    "service": f"LoopSvc-{i}",
+                    "purpose": "Cycle test",
+                    "authorizedEffect": "None",
+                    "scope": "session",
+                    "retention": "session",
+                },
+                origin="agent",
+                caller_session_id=sid,
+            )
+        )["result"]["requestId"]
+        await service.dispatch(
+            "secrets.revoke", {"requestId": rid}, origin="agent", caller_session_id=sid
+        )
+
+    store = service.private_secrets
+    assert len(store._requests) <= private_secrets_mod.MAX_SETTLED_REQUESTS_PER_SESSION
+    sess_row = next(r for r in service.get_state()["sessions"] if r["id"] == sid)
+    assert len(sess_row["secretRequests"]) <= private_secrets_mod.MAX_SETTLED_REQUESTS_PER_SESSION
+
+    # Atomic revoke: passing BOTH handle and requestId (or neither) returns 400 with zero mutation.
+    req_active = (
+        await service.dispatch(
+            "secrets.request",
+            {
+                "service": "AtomicSvc",
+                "purpose": "Check revoke",
+                "authorizedEffect": "None",
+                "scope": "session",
+                "retention": "session",
+            },
+            origin="agent",
+            caller_session_id=sid,
+        )
+    )["result"]["requestId"]
+    handle_active = (
+        await (
+            await client.post(
+                "/api/secrets/submit",
+                json={"requestId": req_active, "sessionId": sid, "value": CANARY_SESSION},
+                headers=browser_headers,
+            )
+        ).json()
+    )["result"]["handle"]
+
+    for bad_revoke in ({}, {"handle": handle_active, "requestId": req_active}):
+        with pytest.raises(AppError) as exc_info:
+            await service.dispatch(
+                "secrets.revoke", bad_revoke, origin="agent", caller_session_id=sid
+            )
+        assert exc_info.value.status == 400
+    # Handle is still active and redeemable after refused revoke calls.
+    assert store.resolve_handle(handle_active, session_id=sid) == CANARY_SESSION
+
+    # Also submit a saved secret on this session, then delete the session:
+    # ALL in-memory bookkeeping for sid must be removed while keys.env on disk stays intact.
+    req_saved = (
+        await service.dispatch(
+            "secrets.request",
+            {
+                "service": "SavedCleanup",
+                "purpose": "Keep on disk",
+                "authorizedEffect": "Workspace token",
+                "scope": "workspace",
+                "retention": "saved",
+                "envVar": "CLEANUP_DISK_TOKEN",
+            },
+            origin="agent",
+            caller_session_id=sid,
+        )
+    )["result"]["requestId"]
+    saved_resp = await client.post(
+        "/api/secrets/submit",
+        json={"requestId": req_saved, "sessionId": sid, "value": CANARY_WORKSPACE},
+        headers=browser_headers,
+    )
+    assert saved_resp.status == 200
+
+    await service.dispatch("session.delete", {"id": sid}, origin="ui")
+    assert all(rec["sessionId"] != sid for rec in store._requests.values())
+    assert all(meta["sessionId"] != sid for meta in store._handles.values())
+    assert not store._values
+    assert not store._saved_bindings
+    assert _read_keys(ws / ".amplifier" / "keys.env")["CLEANUP_DISK_TOKEN"] == CANARY_WORKSPACE
+
+
+@pytest.mark.asyncio
+async def test_submit_cancellation_and_concurrent_revoke_safety(
+    aiohttp_client, tmp_path: Path, monkeypatch
+):
+    ws = tmp_path / "ws"
+    app, client, browser_headers, _ = await _make_client(aiohttp_client, tmp_path, ws)
+    service: AppService = app["service"]
+    sid = await _create_session(service, "AsyncConsistency", ws)
+    store = service.private_secrets
+
+    # Case A: CancelledError during async _write_saved_key must NOT wedge request in 'submitting'.
+    req1 = (
+        await service.dispatch(
+            "secrets.request",
+            {
+                "service": "CancelTest",
+                "purpose": "Test cancel",
+                "authorizedEffect": "None",
+                "scope": "workspace",
+                "retention": "saved",
+                "envVar": "CANCEL_TEST_TOKEN",
+            },
+            origin="agent",
+            caller_session_id=sid,
+        )
+    )["result"]["requestId"]
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    real_write = private_secrets_mod._write_saved_key
+
+    async def slow_to_thread(fn, *args, **kwargs):
+        started.set()
+        await release.wait()
+        return fn(*args, **kwargs)
+
+    monkeypatch.setattr(private_secrets_mod.asyncio, "to_thread", slow_to_thread)
+
+    task = asyncio.create_task(
+        store.submit(request_id=req1, session_id=sid, value="cancel-val", origin="ui")
+    )
+    await started.wait()
+    assert store._requests[req1]["status"] == "submitting"
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert store._requests[req1]["status"] == "pending"
+
+    # Case B: Concurrent revoke during in-flight submit prevents handle minting and returns 409.
+    started.clear()
+    release.clear()
+    task2 = asyncio.create_task(
+        store.submit(request_id=req1, session_id=sid, value="raced-val", origin="ui")
+    )
+    await started.wait()
+    await service.dispatch(
+        "secrets.revoke", {"requestId": req1}, origin="agent", caller_session_id=sid
+    )
+    assert store._requests[req1]["status"] == "revoked"
+    release.set()
+    with pytest.raises(AppError) as exc_info:
+        await task2
+    assert exc_info.value.status == 409
+    assert store._requests[req1]["status"] == "revoked"
+    assert store._requests[req1]["handle"] is None
+    assert not store._handles
+
+    # Restore real to_thread and verify normal submit on a fresh request works.
+    monkeypatch.setattr(private_secrets_mod.asyncio, "to_thread", asyncio.to_thread)
+    assert real_write is private_secrets_mod._write_saved_key
+
+
+@pytest.mark.asyncio
+async def test_existing_amplifier_dir_mode_preserved_and_lock_symlink_refused(
+    aiohttp_client, tmp_path: Path
+):
+    if os.name == "nt":
+        pytest.skip("POSIX permissions and symlink test")
+    ws = tmp_path / "ws"
+    amp_dir = ws / ".amplifier"
+    amp_dir.mkdir(parents=True)
+    os.chmod(amp_dir, 0o755)
+
+    app, client, browser_headers, _ = await _make_client(aiohttp_client, tmp_path, ws)
+    service: AppService = app["service"]
+    sid = await _create_session(service, "PermsAndLock", ws)
+
+    req1 = (
+        await service.dispatch(
+            "secrets.request",
+            {
+                "service": "WorkspacePerms",
+                "purpose": "Preserve dir mode",
+                "authorizedEffect": "Save workspace key",
+                "scope": "workspace",
+                "retention": "saved",
+                "envVar": "WS_PERM_KEY",
+            },
+            origin="agent",
+            caller_session_id=sid,
+        )
+    )["result"]["requestId"]
+    resp = await client.post(
+        "/api/secrets/submit",
+        json={"requestId": req1, "sessionId": sid, "value": "perm-test-secret"},
+        headers=browser_headers,
+    )
+    assert resp.status == 200
+    # Existing .amplifier directory mode MUST remain 0o755 (not chmodded to 0o700).
+    assert stat.S_IMODE(amp_dir.stat().st_mode) == 0o755
+    assert stat.S_IMODE((amp_dir / "keys.env").stat().st_mode) == 0o600
+
+    # Symlink on .lock path must be refused cleanly with 400 (even dangling).
+    lock_path = amp_dir / "keys.env.lock"
+    if lock_path.exists():
+        lock_path.unlink()
+    lock_path.symlink_to(tmp_path / "nonexistent-target")
+
+    req2 = (
+        await service.dispatch(
+            "secrets.request",
+            {
+                "service": "LockSymlink",
+                "purpose": "Reject lock symlink",
+                "authorizedEffect": "Save workspace key",
+                "scope": "workspace",
+                "retention": "saved",
+                "envVar": "WS_LOCK_KEY",
+            },
+            origin="agent",
+            caller_session_id=sid,
+        )
+    )["result"]["requestId"]
+    resp2 = await client.post(
+        "/api/secrets/submit",
+        json={"requestId": req2, "sessionId": sid, "value": "should-fail"},
+        headers=browser_headers,
+    )
+    assert resp2.status == 400
+    assert service.private_secrets._requests[req2]["status"] == "pending"
+
 

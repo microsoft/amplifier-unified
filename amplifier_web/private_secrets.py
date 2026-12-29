@@ -21,12 +21,14 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import ExitStack
+import errno
 import json
 import os
 from pathlib import Path
 import re
 import secrets as _secrets
 import shlex
+import stat
 import time
 from typing import Any, Iterable, Mapping
 
@@ -46,8 +48,63 @@ _WINDOWS = os.name == "nt"
 ENV_VAR_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 HANDLE_RE = re.compile(r"^secret:[A-Za-z0-9_-]{16,128}$")
 MAX_PENDING_PER_SESSION = 10
+MAX_SETTLED_REQUESTS_PER_SESSION = 16
 MAX_SECRET_VALUE_LENGTH = 65_536
 MAX_SUBMIT_BODY_BYTES = 131_072
+_LINE_BREAK_CHARS = (
+    "\n",
+    "\r",
+    "\x0b",
+    "\x0c",
+    "\x1c",
+    "\x1d",
+    "\x1e",
+    "\x85",
+    "\u2028",
+    "\u2029",
+)
+_FORBIDDEN_ENV_VARS = frozenset({
+    "PATH",
+    "HOME",
+    "USER",
+    "SHELL",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "PWD",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONSTARTUP",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "NODE_OPTIONS",
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH",
+    "SSH_AUTH_SOCK",
+})
+_FORBIDDEN_ENV_PREFIXES = ("AMPLIFIER_", "LD_", "DYLD_", "PYTHON")
+_PROVIDER_ENV_VARS = frozenset({
+    "GOOGLE_API_KEY",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+})
+_PROVIDER_ENV_PREFIXES = (
+    "OPENAI_",
+    "ANTHROPIC_",
+    "AZURE_OPENAI_",
+    "GEMINI_",
+    "COPILOT_",
+    "OLLAMA_",
+    "VLLM_",
+)
 
 
 def definitions(schema_fn: Any, string_fn: Any) -> dict[str, tuple[str, dict[str, Any]]]:
@@ -99,9 +156,12 @@ def definitions(schema_fn: Any, string_fn: Any) -> dict[str, tuple[str, dict[str
 
 
 def _mask_preview(value: str) -> str:
-    if len(value) >= 8:
-        return f"••••{value[-4:]}"
+    # Constant opaque mask: never expose any character or length of the secret.
     return "••••"
+
+
+def _has_line_break(value: str) -> bool:
+    return any(ch in value for ch in _LINE_BREAK_CHARS)
 
 
 def _clean_text(value: Any, *, field: str, limit: int) -> str:
@@ -125,16 +185,36 @@ def _validate_env_var(value: Any, *, required: bool) -> str | None:
             "envVar must be an uppercase environment variable name matching ^[A-Z][A-Z0-9_]{1,63}$.",
             400,
         )
+    if value in _PROVIDER_ENV_VARS or value.startswith(_PROVIDER_ENV_PREFIXES):
+        raise AppError(
+            f"envVar '{value}' is reserved for built-in AI provider credentials; configure it through AI Connections (providers.credentials) instead.",
+            400,
+        )
+    if value in _FORBIDDEN_ENV_VARS or value.startswith(_FORBIDDEN_ENV_PREFIXES):
+        raise AppError(
+            f"envVar '{value}' is a reserved system or runtime environment variable and cannot be used for private secrets.",
+            400,
+        )
     return value
 
 
-def _validate_secret_value(value: Any) -> str:
+def _validate_secret_value(value: Any, *, retention: str | None = None) -> str:
     if not isinstance(value, str) or not value:
-        raise AppError("A non-empty secret value is required.", 400)
+        raise AppError("A non-empty secret value is required.", 400, code="secret_empty")
     if len(value) > MAX_SECRET_VALUE_LENGTH:
-        raise AppError("Secret value exceeds the maximum allowed length.", 400)
+        raise AppError(
+            "Secret value exceeds the maximum allowed length.", 400, code="secret_too_large"
+        )
     if "\x00" in value:
-        raise AppError("Secret value must not contain NUL bytes.", 400)
+        raise AppError(
+            "Secret value must not contain NUL bytes.", 400, code="secret_invalid_characters"
+        )
+    if retention == "saved" and _has_line_break(value):
+        raise AppError(
+            "Saved keys.env secrets must be single-line values; use session retention for multi-line values.",
+            400,
+            code="secret_single_line_required",
+        )
     return value
 
 
@@ -199,15 +279,38 @@ def _resolve_keys_env_path(scope: str, workspace: str | None) -> tuple[Path, Pat
     raise AppError("Saved secrets require scope 'workspace' or 'global'.", 400)
 
 
+def _prepare_posix_lock(lock_path: Path) -> None:
+    """Ensure the lock path is a regular file without following symlinks."""
+    if lock_path.is_symlink():
+        raise AppError("Refusing to use a symlinked secret lock file.", 400)
+    flags = os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise AppError("Refusing to use a symlinked secret lock file.", 400) from None
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise AppError("Refusing to use a non-regular secret lock file.", 400)
+    finally:
+        os.close(fd)
+
+
 def _write_saved_key(path: Path, owned_root: Path, env_var: str, value: str, *, update_global_env: bool) -> None:
     """Atomically upsert one key in a private keys.env file (0600 / Windows private ACLs)."""
+    _validate_env_var(env_var, required=True)
+    _validate_secret_value(value, retention="saved")
     updates = {env_var: value}
     if _WINDOWS:
         validate_key_environment(updates)
-    if path.parent.exists() and path.parent.is_symlink():
+    if path.parent.is_symlink():
         raise AppError("Refusing to write to a symlinked secret directory.", 400)
-    if path.exists() and path.is_symlink():
+    if path.is_symlink():
         raise AppError("Refusing to write to a symlinked keys.env file.", 400)
+    lock_path = Path(str(path) + ".lock")
+    if lock_path.is_symlink():
+        raise AppError("Refusing to use a symlinked secret lock file.", 400)
 
     with ExitStack() as stack:
         if _WINDOWS:
@@ -219,20 +322,24 @@ def _write_saved_key(path: Path, owned_root: Path, env_var: str, value: str, *, 
             except FileExistsError:
                 pass
         else:
-            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            try:
-                os.chmod(path.parent, 0o700)
-            except OSError:
-                pass
+            if not path.parent.exists():
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                try:
+                    os.chmod(path.parent, 0o700)
+                except OSError:
+                    pass
+            _prepare_posix_lock(lock_path)
 
-        stack.enter_context(FileLock(str(path) + ".lock", timeout=10))
+        stack.enter_context(FileLock(str(lock_path), timeout=10))
         if _WINDOWS:
             try:
                 lines = pinned.read_private(path.name, limit=1024 * 1024).decode("utf-8").splitlines()
             except FileNotFoundError:
                 lines = []
         else:
-            if path.exists() and path.is_symlink():
+            if path.parent.is_symlink():
+                raise AppError("Refusing to write to a symlinked secret directory.", 400)
+            if path.is_symlink():
                 raise AppError("Refusing to write to a symlinked keys.env file.", 400)
             lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
 
@@ -250,16 +357,20 @@ def _write_saved_key(path: Path, owned_root: Path, env_var: str, value: str, *, 
             else:
                 atomic_write(path, text, private=True)
             if update_global_env:
-                _KEY_FILE_VALUES[env_var] = value
-                os.environ[env_var] = value
+                previous = _KEY_FILE_VALUES.get(env_var)
+                if env_var not in os.environ or (
+                    previous is not None and os.environ.get(env_var) == previous
+                ):
+                    os.environ[env_var] = value
+                    _KEY_FILE_VALUES[env_var] = value
 
 
 def _read_saved_key(path: Path, env_var: str) -> str | None:
     """Read one key from a private keys.env file without following symlinks."""
-    if not path.exists():
-        return None
     if path.is_symlink() or path.parent.is_symlink():
         raise AppError("Refusing to read a symlinked keys.env file.", 400)
+    if not path.exists():
+        return None
     values = _read_keys(path)
     return values.get(env_var)
 
@@ -304,6 +415,33 @@ class PrivateSecretStore:
         except AppError:
             return
         session["secretRequests"] = self.public_requests_for_session(session_id)
+
+    def _prune_settled_for_session(self, session_id: str) -> None:
+        """Retain at most MAX_SETTLED_REQUESTS_PER_SESSION recent settled records per session."""
+        settled = [
+            rec
+            for rec in self._requests.values()
+            if rec["sessionId"] == session_id and rec["status"] not in {"pending", "submitting"}
+        ]
+        if len(settled) > MAX_SETTLED_REQUESTS_PER_SESSION:
+            settled.sort(key=lambda item: (item["updatedAt"], item["createdAt"], item["id"]))
+            for victim in settled[: len(settled) - MAX_SETTLED_REQUESTS_PER_SESSION]:
+                self._requests.pop(victim["id"], None)
+                handle = victim.get("handle")
+                if handle and handle in self._handles and self._handles[handle]["status"] == "revoked":
+                    self._handles.pop(handle, None)
+
+        revoked_handles = [
+            meta
+            for meta in self._handles.values()
+            if meta["sessionId"] == session_id and meta["status"] == "revoked"
+        ]
+        if len(revoked_handles) > MAX_SETTLED_REQUESTS_PER_SESSION:
+            revoked_handles.sort(
+                key=lambda item: (item.get("revokedAt") or item["createdAt"], item["handle"])
+            )
+            for victim in revoked_handles[: len(revoked_handles) - MAX_SETTLED_REQUESTS_PER_SESSION]:
+                self._handles.pop(victim["handle"], None)
 
     def public_requests_for_session(self, session_id: str) -> list[dict[str, Any]]:
         rows = [
@@ -482,8 +620,8 @@ class PrivateSecretStore:
     ) -> dict[str, Any]:
         handle = args.get("handle")
         request_id = args.get("requestId")
-        if not handle and not request_id:
-            raise AppError("Specify either handle or requestId to revoke.", 400)
+        if bool(handle) == bool(request_id):
+            raise AppError("Specify exactly one of handle or requestId to revoke.", 400)
 
         async with self.app.lock:
             session_id = self._resolve_session_id(args, origin, caller_session_id)
@@ -506,8 +644,7 @@ class PrivateSecretStore:
                     req["status"] = "revoked"
                     req["updatedAt"] = now
                     revoked_request_id = req["id"]
-
-            if request_id:
+            else:
                 req = self._requests.get(request_id)
                 if req is None or req["sessionId"] != session_id:
                     raise AppError("Secret request not found for this conversation.", 404)
@@ -522,6 +659,7 @@ class PrivateSecretStore:
                 req["updatedAt"] = now
                 revoked_request_id = req["id"]
 
+            self._prune_settled_for_session(session_id)
             self._sync_session(session_id)
             self.app._publish_changes(sessions=(session_id,))
             return {
@@ -555,6 +693,7 @@ class PrivateSecretStore:
 
         # Phase 1: validate and claim the pending request atomically under lock.
         async with self.app.lock:
+            self.app._session(session_id, hydrate=False)
             record = self._requests.get(request_id)
             if record is None or record["sessionId"] != session_id:
                 raise AppError("Pending secret request not found for this conversation.", 404)
@@ -562,16 +701,19 @@ class PrivateSecretStore:
                 raise AppError(
                     f"This secret request is already settled ({record['status']}).", 409
                 )
-            record["status"] = "submitting"
             retention = record["retention"]
+            _validate_secret_value(secret_value, retention=retention)
+            record["status"] = "submitting"
             scope = record["scope"]
             env_var = record["envVar"]
             workspace = record.get("workspace")
 
-        # Phase 2: perform private disk persistence if retention == "saved".
+        # Phase 2 & Phase 3: persist (if saved) and finalize under BaseException guard
+        # so cancellation or failure never wedges a request in 'submitting'.
         saved_binding: tuple[Path, str] | None = None
-        if retention == "saved":
-            try:
+        finalized = False
+        try:
+            if retention == "saved":
                 keys_path, owned_root = _resolve_keys_env_path(scope, workspace)
                 await asyncio.to_thread(
                     _write_saved_key,
@@ -582,60 +724,78 @@ class PrivateSecretStore:
                     update_global_env=(scope == "global"),
                 )
                 saved_binding = (keys_path, env_var)
-            except Exception as exc:
-                async with self.app.lock:
-                    if record.get("status") == "submitting":
-                        record["status"] = "pending"
-                if isinstance(exc, AppError):
-                    raise
+
+            handle = f"secret:{_secrets.token_urlsafe(18)}"
+            masked = _mask_preview(secret_value)
+            now = time.time()
+
+            async with self.app.lock:
+                session_alive = True
+                try:
+                    self.app._session(session_id, hydrate=False)
+                except AppError:
+                    session_alive = False
+                current = self._requests.get(request_id)
+                if not session_alive or current is not record or current.get("status") != "submitting":
+                    status_label = current.get("status") if current is not None else "removed"
+                    raise AppError(
+                        f"This secret request is no longer pending ({status_label}).", 409
+                    )
+
+                if retention == "session":
+                    self._values[handle] = secret_value
+                elif saved_binding is not None:
+                    self._saved_bindings[handle] = saved_binding
+
+                meta = {
+                    "handle": handle,
+                    "requestId": request_id,
+                    "sessionId": session_id,
+                    "workspace": str(Path(workspace).expanduser().resolve()) if workspace else None,
+                    "service": record["service"],
+                    "envVar": env_var,
+                    "scope": scope,
+                    "retention": retention,
+                    "status": "active",
+                    "maskedPreview": masked,
+                    "createdAt": now,
+                    "revokedAt": None,
+                }
+                self._handles[handle] = meta
+                record["status"] = "submitted"
+                record["handle"] = handle
+                record["maskedPreview"] = masked
+                record["updatedAt"] = now
+                finalized = True
+
+                self._prune_settled_for_session(session_id)
+                self._sync_session(session_id)
+                self.app._publish_changes(sessions=(session_id,))
+                return {
+                    "requestId": request_id,
+                    "sessionId": session_id,
+                    "status": "submitted",
+                    "handle": handle,
+                    "service": record["service"],
+                    "envVar": env_var,
+                    "scope": scope,
+                    "retention": retention,
+                    "maskedPreview": masked,
+                    "storageTarget": record["storageTarget"],
+                }
+        except BaseException as exc:
+            if (
+                not finalized
+                and self._requests.get(request_id) is record
+                and record.get("status") == "submitting"
+            ):
+                record["status"] = "pending"
+                self._sync_session(session_id)
+            if isinstance(exc, AppError):
+                raise
+            if isinstance(exc, Exception):
                 raise AppError("Failed to persist the secret to keys.env.", 500) from None
-
-        # Phase 3: mint opaque handle, store raw value only for ephemeral session scope,
-        # update metadata, and publish non-sensitive state update.
-        handle = f"secret:{_secrets.token_urlsafe(18)}"
-        masked = _mask_preview(secret_value)
-        now = time.time()
-
-        async with self.app.lock:
-            if retention == "session":
-                self._values[handle] = secret_value
-            elif saved_binding is not None:
-                self._saved_bindings[handle] = saved_binding
-
-            meta = {
-                "handle": handle,
-                "requestId": request_id,
-                "sessionId": session_id,
-                "workspace": str(Path(workspace).expanduser().resolve()) if workspace else None,
-                "service": record["service"],
-                "envVar": env_var,
-                "scope": scope,
-                "retention": retention,
-                "status": "active",
-                "maskedPreview": masked,
-                "createdAt": now,
-                "revokedAt": None,
-            }
-            self._handles[handle] = meta
-            record["status"] = "submitted"
-            record["handle"] = handle
-            record["maskedPreview"] = masked
-            record["updatedAt"] = now
-
-            self._sync_session(session_id)
-            self.app._publish_changes(sessions=(session_id,))
-            return {
-                "requestId": request_id,
-                "sessionId": session_id,
-                "status": "submitted",
-                "handle": handle,
-                "service": record["service"],
-                "envVar": env_var,
-                "scope": scope,
-                "retention": retention,
-                "maskedPreview": masked,
-                "storageTarget": record["storageTarget"],
-            }
+            raise
 
     async def cancel(
         self,
@@ -670,6 +830,7 @@ class PrivateSecretStore:
             record["updatedAt"] = time.time()
             if decline_reason:
                 record["declineReason"] = decline_reason
+            self._prune_settled_for_session(session_id)
             self._sync_session(session_id)
             self.app._publish_changes(sessions=(session_id,))
             return {
@@ -762,17 +923,21 @@ class PrivateSecretStore:
         return env
 
     def end_for_session(self, session_id: str) -> int:
-        """Purge all ephemeral session secrets and pending requests for a session."""
+        """Purge all in-memory secret bookkeeping for a session.
+
+        Saved secrets remain persisted in keys.env on disk; only this session's
+        in-memory requests, handles, ephemeral values, and handle bindings are removed.
+        """
         removed = 0
         for handle, meta in list(self._handles.items()):
-            if meta["sessionId"] == session_id and meta["retention"] == "session":
+            if meta["sessionId"] == session_id:
                 self._values.pop(handle, None)
+                self._saved_bindings.pop(handle, None)
                 self._handles.pop(handle, None)
                 removed += 1
         for request_id, rec in list(self._requests.items()):
             if rec["sessionId"] == session_id:
-                if rec["status"] == "pending" or rec["retention"] == "session":
-                    self._requests.pop(request_id, None)
+                self._requests.pop(request_id, None)
         self._sync_session(session_id)
         return removed
 
@@ -801,12 +966,12 @@ def install_routes(app: Any) -> None:
 
     async def _read_bounded_json(request: web.Request) -> dict[str, Any]:
         if request.content_length is not None and request.content_length > MAX_SUBMIT_BODY_BYTES:
-            raise AppError("Request payload is too large.", 413)
+            raise AppError("Request payload is too large.", 413, code="secret_too_large")
         data = bytearray()
         async for chunk in request.content.iter_chunked(8192):
             data.extend(chunk)
             if len(data) > MAX_SUBMIT_BODY_BYTES:
-                raise AppError("Request payload is too large.", 413)
+                raise AppError("Request payload is too large.", 413, code="secret_too_large")
         try:
             payload = json.loads(data.decode("utf-8"))
         except (ValueError, UnicodeError):
