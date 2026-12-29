@@ -591,3 +591,36 @@ races, request deduplication, cancellation occupancy, strict output, public nati
 block filtering and bounded history work. Parent integration owns real installed
 provider, DTU, browser journey and independent review evidence. Passing source
 tests alone is not live model, future multi-user, browser or release qualification.
+
+## Persistent lightbulb and explicit draft assistance amendment
+
+The bundled Chat helpers surface simplifies suggestion delivery and extends it
+with a persistent interactive lightbulb control in the composer:
+
+- **Automatic vs. manual availability (Option A):** Turning off **Suggested next
+  messages** stops automatic background requests after assistant replies while
+  keeping the composer lightbulb visible and clickable for explicit on-demand
+  requests whenever a helper model is configured.
+- **Blank composer (restore or generate):** Clicking the lightbulb restores a
+  previously dismissed suggestion for the current turn from local cache without
+  calling a model, or requests a fresh suggestion on demand if none exists.
+- **Visible ghost suggestion (cycle):** Clicking the lightbulb while an
+  unaccepted ghost suggestion is showing sends `manual:true` with bounded
+  previously declined suggestions for that turn (up to 5 items, 1,000 chars each)
+  so the helper generates a different follow-up without clobbering the prior
+  usable suggestion on empty, repeated, or failed responses.
+- **Composer with user text (explicit draft assistance):** Clicking the lightbulb
+  with unsent text in the composer explicitly sends that draft (up to 6,000
+  chars, never automatically while typing) together with bounded recent public
+  conversation context when inside an existing chat (and supporting Turn 0 new
+  chats and busy chats) to generate a refined or newly drafted message. Draft
+  assistance uses a dedicated request-ID/client-scoped in-memory store separate
+  from `suggestion_cache`, allows multi-line Markdown output (normalizing line
+  endings and removing unsafe control/bidi characters while preserving emoji
+  joiners), and presents results in a non-destructive preview bar with explicit
+  acceptance (`Tab` on desktop when not in a list, `Space` on touch, or **Use**),
+  one-tap **Undo**, and **×** / `Esc` dismissal. Inline quote-bearing drafts are
+  excluded from draft replacement so attributed quote blocks are never duplicated
+  or moved.
+- **In-flight cancellation:** While any automatic or manual suggestion request is
+  pending, the lightbulb pulses and clicking it cancels the in-flight request.
