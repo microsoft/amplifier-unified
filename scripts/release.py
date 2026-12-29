@@ -903,10 +903,33 @@ def advertise_composed(root, repository, tag, revision, dist, delivery):
             or native_run.get('conclusion') not in {None, 'success'}):
         raise ValueError('The native evidence does not belong to the canonical delivery workflow')
     # The canonical main workflow may contain a later accepted repair to the
-    # delivery tools. Bind the code actually executing here to that run, while
-    # root remains the separate immutable published application checkout above.
+    # delivery tools. Bind the code actually executing here to the active
+    # canonical workflow run (either Deliver application release, or Promote
+    # release channels for a staged Recommended promotion), while root remains
+    # the separate immutable published application checkout above.
+    executing_revision = native['revision']
+    staged_promotion = record.get('promotion')
+    if staged_promotion is not None:
+        if not isinstance(staged_promotion, dict):
+            raise ValueError('Staged promotion provenance is invalid')
+        promo_id, promo_attempt = (checks.positive_id(staged_promotion.get(key)) for key in ('id', 'attempt'))
+        promo_rev = staged_promotion.get('revision')
+        promo_run = checks.gh('api', f'repos/{repository}/actions/runs/{promo_id}')
+        if (native_run.get('status') != 'completed' or native_run.get('conclusion') != 'success'
+                or promo_run.get('id') != promo_id or promo_run.get('run_attempt') != promo_attempt
+                or promo_run.get('head_sha') != promo_rev
+                or not re.fullmatch(r'[a-f0-9]{40}', str(promo_rev))
+                or promo_run.get('path') != delivery_owner.STAGED_PROMOTION_WORKFLOW
+                or promo_run.get('head_branch') != 'main'
+                or promo_run.get('event') != 'workflow_dispatch'
+                or promo_run.get('repository', {}).get('full_name') != repository
+                or promo_run.get('head_repository', {}).get('full_name') != repository
+                or promo_run.get('status') not in {'in_progress', 'completed'}
+                or promo_run.get('conclusion') not in {None, 'success'}):
+            raise ValueError('The staged promotion evidence does not belong to the canonical promotion workflow')
+        executing_revision = promo_rev
     tooling_root = Path(__file__).resolve().parents[1]
-    if run('git', 'rev-parse', 'HEAD', cwd=tooling_root) != native['revision']:
+    if run('git', 'rev-parse', 'HEAD', cwd=tooling_root) != executing_revision:
         raise ValueError('Executing delivery tools differ from the canonical main workflow source')
     jobs = checks.publisher_jobs(repository, native_run)
     pages = checks.gh('api', '--paginate', '--slurp',
@@ -943,9 +966,8 @@ def advertise_composed(root, repository, tag, revision, dist, delivery):
         facts[name] = artifact
     public_catalog_raw = channels.read_public(channels.CATALOG_URL)
     public_catalog = channels.catalog(channels.decode(public_catalog_raw))
-    if (public_catalog != record.get('publicReadback', {}).get('catalog')
-            or hashlib.sha256(public_catalog_raw).hexdigest() != record['publicReadback'].get('sha256')):
-        raise ValueError('Public channels changed after promotion; advertisement remains pending')
+    if set(public_catalog['channels']['recommended']) != targets:
+        raise ValueError('Recommended does not select this exact native-qualified recipe')
     catalog_read = lambda url: public_catalog_raw if url == channels.CATALOG_URL else channels.read_public(url)
     readiness, original_evidence = [], {}
     for target in sorted(targets):

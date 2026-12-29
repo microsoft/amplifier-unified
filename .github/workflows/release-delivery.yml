@@ -52,6 +52,7 @@ jobs:
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
+          DELIVERY_CHANNELS: ${{ github.event_name == 'workflow_dispatch' && inputs.channels || '' }}
         run: python -B scripts/release_delivery.py resolve --output "$RUNNER_TEMP/publisher.json" --github-output "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
@@ -89,6 +90,7 @@ jobs:
           ARTIFACTS_READ_TOKEN: ${{ github.event_name == 'workflow_dispatch' && inputs.native_candidates != '' && secrets.CONSUMER_ARTIFACTS_READ_TOKEN || github.token }}
           DELIVERY_IDENTITY: ${{ needs.resolve.outputs.identity }}
           DELIVERY_NATIVE_CANDIDATES: ${{ github.event_name == 'workflow_dispatch' && inputs.native_candidates || '' }}
+          DELIVERY_CHANNELS: ${{ github.event_name == 'workflow_dispatch' && inputs.channels || '' }}
         run: |
           python -B scripts/release_delivery.py plan --source-root "$GITHUB_WORKSPACE/release-source" --output "$RUNNER_TEMP/release-delivery-plan.json" --github-output "$GITHUB_OUTPUT"
           echo "artifact=delivery-plan-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"

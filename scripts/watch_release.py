@@ -11,14 +11,24 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+from pathlib import Path
 import re
 import subprocess
 import sys
 import time
-from typing import Callable
+import tomllib
+from typing import Callable, Iterable
 
 
 DEFAULT_REPO = 'microsoft/amplifier-unified'
+DEFAULT_DECLARED_TARGETS = (
+    'darwin-aarch64',
+    'darwin-x86_64',
+    'linux-aarch64',
+    'linux-x86_64',
+    'windows-aarch64',
+    'windows-x86_64',
+)
 PASSING_CONCLUSIONS = frozenset({'success', 'neutral', 'skipped'})
 FAILING_CONCLUSIONS = frozenset({'failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure', 'stale'})
 RELEASE_WORKFLOWS = (
@@ -27,6 +37,20 @@ RELEASE_WORKFLOWS = (
     ('deliver', 'release-delivery.yml'),
 )
 VERSION_RE = re.compile(r'^v?([0-9]+\.[0-9]+\.[0-9]+)$')
+DOWNLOAD_TAG_RE = re.compile(r'/releases/download/([^/]+)/[^/]+$')
+
+
+def _default_declared_targets() -> tuple[str, ...]:
+    pyproject = Path(__file__).resolve().parents[1] / 'pyproject.toml'
+    try:
+        if pyproject.is_file():
+            data = tomllib.loads(pyproject.read_text(encoding='utf-8'))
+            targets = data.get('tool', {}).get('amplifier', {}).get('release', {}).get('native_targets')
+            if isinstance(targets, list) and targets and all(isinstance(t, str) and t for t in targets):
+                return tuple(sorted(set(targets)))
+    except (OSError, tomllib.TOMLDecodeError):
+        pass
+    return DEFAULT_DECLARED_TARGETS
 
 
 def gh_api_json(path: str, *, repo: str = DEFAULT_REPO) -> dict:
@@ -192,39 +216,102 @@ def _find_matching_run(runs: list[dict], *, tag: str, version: str, tag_sha: str
     return None
 
 
-def _extract_channel_tags(entries: object) -> list[str]:
+def _extract_target_tag(row: object) -> str | None:
+    if not isinstance(row, dict):
+        return None
+    url = row.get('url')
+    if not isinstance(url, str):
+        return None
+    match = DOWNLOAD_TAG_RE.search(url)
+    return match.group(1) if match else None
+
+
+def _extract_channel_tags(entries: object) -> tuple[list[str], list[str]]:
     if not isinstance(entries, dict):
-        return []
-    return sorted({
-        url.split('/download/', 1)[1].split('/', 1)[0]
-        for row in entries.values()
-        if isinstance(row, dict) and isinstance((url := row.get('url')), str) and '/download/' in url
-    })
+        return [], []
+    tags: set[str] = set()
+    malformed: list[str] = []
+    for target_name, row in sorted(entries.items()):
+        extracted = _extract_target_tag(row)
+        if extracted is None:
+            malformed.append(str(target_name))
+        else:
+            tags.add(extracted)
+    return sorted(tags), malformed
 
 
-def _check_channels_version(call: Callable[[str], dict], tag: str, *, channel: str = 'experimental') -> dict:
+def _check_channels_version(
+    call: Callable[[str], dict],
+    tag: str,
+    *,
+    channel: str = 'experimental',
+    expected_targets: Iterable[str] | None = None,
+) -> dict:
+    declared = tuple(sorted(set(expected_targets))) if expected_targets is not None else _default_declared_targets()
     try:
         payload = call('contents/channels.json?ref=release-channels')
         raw = base64.b64decode(payload['content'])
         data = json.loads(raw.decode('utf-8'))
     except Exception as exc:  # noqa: BLE001 - report readback status cleanly
-        return {'verified': False, 'channel': channel, 'error': str(exc)}
-    channels_map = data.get('channels') or {}
-    selected = channels_map.get(channel) or {}
-    tags = _extract_channel_tags(selected)
+        return {
+            'verified': False,
+            'channel': channel,
+            'error': str(exc),
+            'expectedTargets': list(declared),
+            'missingTargets': list(declared),
+            'malformedTargets': [],
+        }
+    channels_map = data.get('channels') if isinstance(data, dict) else None
+    if not isinstance(channels_map, dict):
+        return {
+            'verified': False,
+            'channel': channel,
+            'error': 'Malformed channels.json payload: missing channels mapping',
+            'expectedTargets': list(declared),
+            'missingTargets': list(declared),
+            'malformedTargets': [],
+        }
+    selected = channels_map.get(channel)
+    if not isinstance(selected, dict):
+        return {
+            'verified': False,
+            'channel': channel,
+            'error': f'Channel {channel!r} is missing or malformed in channels.json',
+            'expectedTargets': list(declared),
+            'missingTargets': list(declared),
+            'malformedTargets': [],
+        }
+    tags, malformed = _extract_channel_tags(selected)
+    missing = sorted(set(declared) - set(selected))
     channel_tags = {
-        name: _extract_channel_tags(entries)
+        name: _extract_channel_tags(entries)[0]
         for name, entries in sorted(channels_map.items())
         if isinstance(entries, dict)
     }
+    verified = bool(selected) and not missing and not malformed and tags == [tag]
     return {
-        'verified': bool(tags) and tags == [tag],
+        'verified': verified,
         'channel': channel,
         'tags': tags,
         'channelTags': channel_tags,
         'recommendedTags': channel_tags.get('recommended', []),
         'targetCount': len(selected),
+        'expectedTargets': list(declared),
+        'missingTargets': missing,
+        'malformedTargets': malformed,
     }
+
+
+def _resolve_tag_sha(call: Callable[[str], dict], tag: str) -> str | None:
+    try:
+        ref = call(f'git/ref/tags/{tag}')
+        obj = ref.get('object') or {}
+        if obj.get('type') == 'tag' and obj.get('sha'):
+            tag_obj = call(f'git/tags/{obj["sha"]}')
+            return (tag_obj.get('object') or {}).get('sha')
+        return obj.get('sha')
+    except Exception:  # noqa: BLE001 - tag may not exist until release.yml finishes
+        return None
 
 
 def watch_release(
@@ -235,6 +322,7 @@ def watch_release(
     timeout: float = 3600.0,
     verify_channels: bool = True,
     channel: str = 'experimental',
+    expected_targets: Iterable[str] | None = None,
     api: Callable[[str], dict] | None = None,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
@@ -247,20 +335,12 @@ def watch_release(
     emit({'event': 'watching_release', 'version': ver, 'tag': tag, 'repo': repo})
 
     last_stage: dict[str, tuple[int | None, str, str | None]] = {}
+    last_channels_state: tuple | None = None
     tag_sha: str | None = None
 
     while True:
         if tag_sha is None:
-            try:
-                ref = call(f'git/ref/tags/{tag}')
-                obj = ref.get('object') or {}
-                if obj.get('type') == 'tag' and obj.get('sha'):
-                    tag_obj = call(f'git/tags/{obj["sha"]}')
-                    tag_sha = (tag_obj.get('object') or {}).get('sha')
-                else:
-                    tag_sha = obj.get('sha')
-            except Exception:  # noqa: BLE001 - tag may not exist until release.yml finishes
-                tag_sha = None
+            tag_sha = _resolve_tag_sha(call, tag)
 
         stages: dict[str, dict] = {}
         for label, workflow in RELEASE_WORKFLOWS:
@@ -286,17 +366,45 @@ def watch_release(
             return summary
 
         if all(info['status'] == 'completed' and info['conclusion'] in PASSING_CONCLUSIONS for info in stages.values()):
-            channels_info = _check_channels_version(call, tag, channel=channel) if verify_channels else None
-            summary = {
-                'event': 'completed',
-                'ok': True,
-                'version': ver,
-                'tag': tag,
-                'stages': stages,
-                **({'channels': channels_info} if channels_info is not None else {}),
-            }
-            emit(summary)
-            return summary
+            if not verify_channels:
+                summary = {'event': 'completed', 'ok': True, 'version': ver, 'tag': tag, 'stages': stages}
+                emit(summary)
+                return summary
+            channels_info = _check_channels_version(call, tag, channel=channel, expected_targets=expected_targets)
+            if channels_info['verified'] is True:
+                summary = {
+                    'event': 'completed',
+                    'ok': True,
+                    'version': ver,
+                    'tag': tag,
+                    'stages': stages,
+                    'channels': channels_info,
+                }
+                emit(summary)
+                return summary
+            ch_state = (
+                channels_info.get('verified'),
+                tuple(channels_info.get('tags') or ()),
+                tuple(channels_info.get('missingTargets') or ()),
+                tuple(channels_info.get('malformedTargets') or ()),
+                channels_info.get('error'),
+            )
+            if ch_state != last_channels_state:
+                emit({'event': 'channels_update', 'version': ver, 'tag': tag, **channels_info})
+                last_channels_state = ch_state
+            if clock() >= deadline:
+                summary = {
+                    'event': 'completed',
+                    'ok': False,
+                    'version': ver,
+                    'tag': tag,
+                    'stages': stages,
+                    'channels': channels_info,
+                }
+                emit(summary)
+                return summary
+            sleep(min(interval, max(0.0, deadline - clock())))
+            continue
 
         if clock() >= deadline:
             summary = {'event': 'timeout', 'ok': False, 'version': ver, 'tag': tag, 'stages': stages}

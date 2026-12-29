@@ -20,17 +20,23 @@ from amplifier_web import release_channels as channels
 from amplifier_web.consumer_composition import validate_artifact, validate_recipe
 
 
+def check_public_smoke(smoke, artifact, recipe):
+    """Validate that a passed public-composed-package smoke receipt binds this exact recipe."""
+    if (not isinstance(smoke, dict) or smoke.get("schemaVersion") != 1
+            or smoke.get("scope") != "public-composed-package" or smoke.get("status") != "passed"
+            or not isinstance(artifact, dict) or smoke.get("recipeSha256") != artifact.get("sha256")
+            or smoke.get("target") != recipe["target"] or smoke.get("version") != recipe["version"]
+            or smoke.get("revision") != recipe["revision"]):
+        raise ValueError("Promotion needs the passed public-package smoke result for this exact recipe.")
+
+
 def promote(current, selection, chosen, *, smoke=None, recommend=False):
     current = channels.catalog(current)
     chosen = channels.channel(chosen)
     recipe = validate_recipe(selection["recipe"])
     artifact = validate_artifact(selection["artifact"])
     if chosen in {"preview", "recommended"}:
-        if (not isinstance(smoke, dict) or smoke.get("schemaVersion") != 1
-                or smoke.get("scope") != "public-composed-package" or smoke.get("status") != "passed"
-                or smoke.get("recipeSha256") != artifact["sha256"] or smoke.get("target") != recipe["target"]
-                or smoke.get("version") != recipe["version"] or smoke.get("revision") != recipe["revision"]):
-            raise ValueError("Promotion needs the passed public-package smoke result for this exact recipe.")
+        check_public_smoke(smoke, artifact, recipe)
     if chosen == "recommended" and not recommend:
         raise ValueError("Recommended requires the release owner's explicit recommendation.")
     result = copy.deepcopy(current)

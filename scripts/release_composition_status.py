@@ -59,9 +59,39 @@ COMPONENT_BY_REPO_NAME = {
     "amplifier-unified": ("unified", "microsoft/amplifier-unified"),
     "amplifier-client-web": ("web-client", "microsoft/amplifier-client-web"),
     "amplifier-client-macos": ("shell:macos", "microsoft/amplifier-client-macos"),
-    "amplifier-client-windows": ("shell:windows", "microsoft/amplifier-client-windows"),
-    "amplifier-client-linux": ("shell:linux", "microsoft/amplifier-client-linux"),
+    "amplifier-client-windows": ("shell:windows", "bkrabach/amplifier-client-windows"),
+    "amplifier-client-linux": ("shell:linux", "bkrabach/amplifier-client-linux"),
 }
+GH_API_TIMEOUT_SECONDS = 30
+GH_HTTP_STATUS_RE = re.compile(r"\(HTTP ([1-5][0-9]{2})\)")
+GH_JSON_STATUS_RE = re.compile(r'"status"\s*:\s*"?([1-5][0-9]{2})"?')
+
+
+class GitHubAPIError(RuntimeError):
+    """Structured error from `gh api` carrying the parsed HTTP status code from stderr."""
+
+    def __init__(self, endpoint: str, stderr: str, *, status_code: int | None = None):
+        self.endpoint = endpoint
+        self.stderr = stderr
+        self.status_code = status_code
+        super().__init__(f"GitHub API request failed ({endpoint}): {stderr}")
+
+
+def _parse_gh_http_status(stderr: str) -> int | None:
+    text = stderr or ""
+    matches = GH_HTTP_STATUS_RE.findall(text)
+    if matches:
+        return int(matches[-1])
+    json_match = GH_JSON_STATUS_RE.search(text)
+    if json_match:
+        return int(json_match.group(1))
+    return None
+
+
+def _is_http_404(exc: Exception) -> bool:
+    if isinstance(exc, GitHubAPIError):
+        return exc.status_code == 404
+    return _parse_gh_http_status(str(exc)) == 404
 
 
 def _normalize_sha40(value: str, label: str) -> str:
@@ -73,14 +103,16 @@ def _normalize_sha40(value: str, label: str) -> str:
     return normalized
 
 
-def _gh_api_json(endpoint: str) -> dict:
+def _gh_api_json(endpoint: str, *, timeout: float = GH_API_TIMEOUT_SECONDS) -> dict:
     completed = subprocess.run(
         ["gh", "api", endpoint],
         capture_output=True,
         text=True,
+        timeout=timeout,
     )
     if completed.returncode != 0:
-        raise RuntimeError(f"GitHub API request failed ({endpoint}): {completed.stderr.strip()}")
+        stderr = (completed.stderr or "").strip()
+        raise GitHubAPIError(endpoint, stderr, status_code=_parse_gh_http_status(stderr))
     return json.loads(completed.stdout)
 
 
@@ -96,7 +128,7 @@ def _read_github_json(
     try:
         payload = api(endpoint)
     except RuntimeError as exc:
-        if allow_missing and ("404" in str(exc) or "Not Found" in str(exc)):
+        if allow_missing and _is_http_404(exc):
             return None
         raise
     if not isinstance(payload, dict) or not isinstance(payload.get("content"), str):
@@ -105,8 +137,8 @@ def _read_github_json(
     return json.loads(raw.decode("utf-8"))
 
 
-def parse_recipe_url(url: str) -> dict:
-    """Extract tag, version, target, and optional sequence from a canonical recipe URL."""
+def parse_recipe_url(url: str, *, expected_target: str | None = None) -> dict:
+    """Extract and validate tag, version, target, and optional sequence from a canonical recipe URL."""
     if not isinstance(url, str) or not url.startswith(composition.RELEASE_URL):
         raise ValueError(f"Recipe URL is outside the canonical release namespace: {url!r}")
     parts = url[len(composition.RELEASE_URL) :].split("/")
@@ -115,11 +147,17 @@ def parse_recipe_url(url: str) -> dict:
     tag, filename = parts
     match = RECIPE_FILENAME_RE.fullmatch(filename)
     if match is None:
-        return {"tag": tag, "version": tag[1:] if tag.startswith("v") else None, "target": None, "sequence": None}
+        raise ValueError(f"Noncanonical recipe filename in URL: {url!r}")
+    version = match.group(1)
+    target = match.group(2)
+    if tag != f"v{version}":
+        raise ValueError(f"Recipe URL tag {tag!r} disagrees with filename version {version!r}: {url!r}")
+    if expected_target is not None and target != expected_target:
+        raise ValueError(f"Recipe URL target {target!r} disagrees with catalog target {expected_target!r}: {url!r}")
     return {
         "tag": tag,
-        "version": match.group(1),
-        "target": match.group(2),
+        "version": version,
+        "target": target,
         "sequence": int(match.group(3)) if match.group(3) is not None else None,
     }
 
@@ -205,7 +243,7 @@ def github_compare_commits(
     *,
     api: Callable[[str], dict] = _gh_api_json,
 ) -> str | None:
-    """Return GitHub compare status ('identical', 'ahead', 'behind', 'diverged') or None on 404."""
+    """Return GitHub compare status ('identical', 'ahead', 'behind', 'diverged') or None on HTTP 404."""
     base_sha = _normalize_sha40(base, "base commit")
     head_sha = _normalize_sha40(head, "head commit")
     if base_sha == head_sha:
@@ -213,7 +251,7 @@ def github_compare_commits(
     try:
         payload = api(f"repos/{repo}/compare/{base_sha}...{head_sha}")
     except RuntimeError as exc:
-        if "404" in str(exc) or "Not Found" in str(exc):
+        if _is_http_404(exc):
             return None
         raise
     status = payload.get("status")
@@ -240,10 +278,43 @@ def github_is_ancestor(
     return None
 
 
+def _try_validate_web_client_source(raw_source: dict | None) -> dict | None:
+    if raw_source is None:
+        return None
+    try:
+        return validate_web_client_source(raw_source)
+    except ValueError:
+        return None
+
+
+def _resolve_target_recipe(
+    target_name: str,
+    artifact: dict,
+    parsed: dict,
+    *,
+    recipe_cache: dict[tuple[str, str, int], dict | None],
+    read_recipe: Callable[[dict], dict | None] | None,
+) -> dict | None:
+    if read_recipe is None:
+        return None
+    cache_key = (artifact["url"], artifact["sha256"], artifact["size"])
+    if cache_key not in recipe_cache:
+        recipe_cache[cache_key] = read_recipe(artifact)
+    loaded = recipe_cache[cache_key]
+    if loaded is None:
+        return None
+    recipe = composition.validate_recipe(loaded, target=target_name)
+    if recipe["version"] != parsed["version"]:
+        raise ValueError(
+            f"Recipe body version {recipe['version']!r} disagrees with URL version {parsed['version']!r}."
+        )
+    return recipe
+
+
 def _summarize_unified_channel(
     entries: dict,
     *,
-    recipe_cache: dict[tuple[str, str], dict | None],
+    recipe_cache: dict[tuple[str, str, int], dict | None],
     read_recipe: Callable[[dict], dict | None] | None,
     web_source_cache: dict[str, dict | None],
     read_web_client_source_at: Callable[[str], dict | None] | None,
@@ -255,24 +326,16 @@ def _summarize_unified_channel(
 
     for target_name in sorted(entries):
         artifact = entries[target_name]
-        parsed = parse_recipe_url(artifact["url"])
-        recipe = None
-        if read_recipe is not None:
-            cache_key = (artifact["url"], artifact["sha256"])
-            if cache_key not in recipe_cache:
-                loaded = read_recipe(artifact)
-                recipe_cache[cache_key] = (
-                    composition.validate_recipe(loaded, target=target_name) if loaded is not None else None
-                )
-            recipe = recipe_cache[cache_key]
+        parsed = parse_recipe_url(artifact["url"], expected_target=target_name)
+        recipe = _resolve_target_recipe(
+            target_name, artifact, parsed, recipe_cache=recipe_cache, read_recipe=read_recipe
+        )
         version = recipe["version"] if recipe is not None else parsed["version"]
         tag = f"v{version}" if version else parsed["tag"]
         revision = recipe["revision"] if recipe is not None else None
         sequence = recipe["sequence"] if recipe is not None else parsed["sequence"]
-        if version:
-            versions.add(version)
-        if tag:
-            tags.add(tag)
+        versions.add(version)
+        tags.add(tag)
         if revision:
             revisions.add(revision)
         targets_summary[target_name] = {
@@ -287,14 +350,14 @@ def _summarize_unified_channel(
     sorted_versions = sorted(versions)
     sorted_tags = sorted(tags)
     sorted_revisions = sorted(revisions)
+    verified_revisions = bool(targets_summary) and all(row["revision"] is not None for row in targets_summary.values())
+    provisional = bool(targets_summary) and not verified_revisions
+
     web_client_revision = None
-    if read_web_client_source_at is not None and len(sorted_tags) == 1 and len(sorted_revisions) <= 1:
-        lookup_ref = sorted_revisions[0] if sorted_revisions else sorted_tags[0]
+    if read_web_client_source_at is not None and verified_revisions and len(sorted_revisions) == 1:
+        lookup_ref = sorted_revisions[0]
         if lookup_ref not in web_source_cache:
-            raw_source = read_web_client_source_at(lookup_ref)
-            web_source_cache[lookup_ref] = (
-                validate_web_client_source(raw_source) if raw_source is not None else None
-            )
+            web_source_cache[lookup_ref] = _try_validate_web_client_source(read_web_client_source_at(lookup_ref))
         resolved_web = web_source_cache[lookup_ref]
         if resolved_web is not None:
             web_client_revision = resolved_web["pinnedRevision"]
@@ -305,6 +368,8 @@ def _summarize_unified_channel(
         "revisions": sorted_revisions,
         "targetCount": len(targets_summary),
         "consistent": bool(targets_summary) and len(sorted_versions) == 1 and len(sorted_revisions) <= 1,
+        "provisional": provisional,
+        "evidenceSource": "verified-recipe" if verified_revisions else ("provisional-url-tag" if targets_summary else "empty"),
         "webClientRevision": web_client_revision,
         "targets": targets_summary,
     }
@@ -357,7 +422,9 @@ def _summarize_web_client(
 ) -> dict | None:
     if web_client_source is None:
         return None
-    normalized = validate_web_client_source(web_client_source)
+    normalized = _try_validate_web_client_source(web_client_source)
+    if normalized is None:
+        return None
     head_sha = _normalize_sha40(client_web_head, "client-web HEAD") if client_web_head else None
     if head_sha is None:
         in_sync = None
@@ -404,7 +471,12 @@ def _check_revision_contains(
     return is_ancestor(repo, commit, revision.lower())
 
 
-def _aggregate_target_checks(target_results: dict[str, dict]) -> tuple[bool | None, str]:
+def _aggregate_target_checks(
+    target_results: dict[str, dict],
+    *,
+    query_repo: str | None = None,
+    not_found: bool = False,
+) -> tuple[bool | None, str]:
     if not target_results:
         return False, "no-targets-in-channel"
     values = [row["contained"] for row in target_results.values()]
@@ -414,6 +486,8 @@ def _aggregate_target_checks(target_results: dict[str, dict]) -> tuple[bool | No
         if any(v is True for v in values):
             return False, "contained-in-partial-targets"
         return False, "not-contained"
+    if not_found and query_repo:
+        return None, f"commit-not-found-in-{query_repo}"
     return None, "unresolved-revision-or-ancestry"
 
 
@@ -426,8 +500,11 @@ def _check_targets_group(
     include_release_repo: bool = False,
 ) -> dict:
     target_results = {}
+    not_found = False
     for target_name, row in sorted(targets.items()):
         contained = _check_revision_contains(query_repo, commit, row["revision"], is_ancestor=is_ancestor)
+        if contained is None and row["revision"] is not None and is_ancestor is not None:
+            not_found = True
         entry = {
             "contained": contained,
             "revision": row["revision"],
@@ -437,7 +514,7 @@ def _check_targets_group(
         if include_release_repo:
             entry["releaseRepository"] = row["releaseRepository"]
         target_results[target_name] = entry
-    overall, reason = _aggregate_target_checks(target_results)
+    overall, reason = _aggregate_target_checks(target_results, query_repo=query_repo, not_found=not_found)
     return {"contained": overall, "reason": reason, "targets": target_results}
 
 
@@ -450,20 +527,33 @@ def _check_channel_commit(
     is_ancestor: Callable[[str, str, str], bool | None] | None,
 ) -> dict:
     if component == "unified":
-        return _check_targets_group(
+        res = _check_targets_group(
             ch["unified"]["targets"], query_repo=query_repo, commit=commit, is_ancestor=is_ancestor
         )
+        if ch["unified"].get("provisional"):
+            res["provisional"] = True
+        return res
     if component == "web-client":
+        if ch["unified"].get("provisional"):
+            return {
+                "contained": None,
+                "provisional": True,
+                "reason": "recipes-not-resolved-provisional-tags-only",
+                "webClientRevision": None,
+                "unifiedTags": ch["unified"]["tags"],
+            }
         web_rev = ch["unified"]["webClientRevision"]
         contained = _check_revision_contains(query_repo, commit, web_rev, is_ancestor=is_ancestor)
         reason = (
             "web-client-revision-unresolved" if web_rev is None
             else "contained-in-pinned-web-client" if contained is True
             else "not-contained-in-pinned-web-client" if contained is False
+            else f"commit-not-found-in-{query_repo}" if is_ancestor is not None
             else "ancestry-unresolved"
         )
         return {
             "contained": contained,
+            "provisional": False,
             "reason": reason,
             "webClientRevision": web_rev,
             "unifiedTags": ch["unified"]["tags"],
@@ -534,7 +624,7 @@ def build_status(
         composition.validate_shells_catalog(shells_catalog) if shells_catalog is not None else None
     )
 
-    recipe_cache: dict[tuple[str, str], dict | None] = {}
+    recipe_cache: dict[tuple[str, str, int], dict | None] = {}
     web_source_cache: dict[str, dict | None] = {}
     channels_summary: dict[str, dict] = {}
     for channel_name in CHANNEL_ORDER:
@@ -636,9 +726,11 @@ def load_status(
 
     resolved_web_head = client_web_head
     if resolved_web_head is None and query_client_web_head and web_client_source is not None:
-        web_repo = validate_web_client_source(web_client_source)["repository"]
-        head_payload = api(f"repos/{web_repo}/git/ref/heads/main")
-        resolved_web_head = (head_payload.get("object") or {}).get("sha")
+        validated_web_source = _try_validate_web_client_source(web_client_source)
+        if validated_web_source is not None:
+            web_repo = validated_web_source["repository"]
+            head_payload = api(f"repos/{web_repo}/git/ref/heads/main")
+            resolved_web_head = (head_payload.get("object") or {}).get("sha")
 
     compare_fn = None
     ancestor_fn = None
@@ -673,7 +765,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="Fetch public recipes to resolve exact Unified commit revisions (default: true for GitHub, false for local files)")
     parser.add_argument("--client-web-head", default=None, help="Optional 40-char amplifier-client-web HEAD SHA for drift check")
     parser.add_argument("--query-client-web-head", action="store_true", help="Query amplifier-client-web main HEAD via GitHub API for drift check")
-    parser.add_argument("--check-repo", default=None, help="Composed repository (e.g. microsoft/amplifier-client-windows) for commit containment check")
+    parser.add_argument("--check-repo", default=None, help="Composed repository (e.g. bkrabach/amplifier-client-windows) for commit containment check")
     parser.add_argument("--check-commit", default=None, help="40-char commit SHA to check across experimental, preview, and recommended")
     args = parser.parse_args(argv)
 

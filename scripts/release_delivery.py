@@ -53,16 +53,22 @@ NATIVE_PRODUCERS = {
 }
 RUNTIME_POLICIES = {'retain-compatible-recommended', 'selected-native-candidates'}
 DEFAULT_PROMOTION_CHANNELS = ('experimental',)
+RETENTION_BASIS_CHANNELS = ('experimental', 'recommended')
+STAGED_PROMOTION_WORKFLOW = '.github/workflows/promote-release-channels.yml'
 
 
-def parse_channels(value=None):
-    """Parse target promotion channels strictly; empty/None defaults to experimental only."""
+def parse_channels(value=None, *, allow_default=True):
+    """Parse target promotion channels strictly; empty/None defaults to experimental when allow_default is True."""
     if value is None:
-        return DEFAULT_PROMOTION_CHANNELS
+        if allow_default:
+            return DEFAULT_PROMOTION_CHANNELS
+        raise ValueError('Select at least one release channel to promote.')
     if isinstance(value, str):
         raw = value.strip()
         if not raw:
-            return DEFAULT_PROMOTION_CHANNELS
+            if allow_default:
+                return DEFAULT_PROMOTION_CHANNELS
+            raise ValueError('Select at least one release channel to promote.')
         items = [part.strip() for part in raw.split(',')]
     else:
         items = list(value)
@@ -75,6 +81,16 @@ def parse_channels(value=None):
             raise ValueError('Duplicate release channel selection: ' + chosen)
         parsed.append(chosen)
     return tuple(parsed)
+
+
+def retention_basis(listing):
+    """Select the channel supplying retained runtimes: experimental first, falling back to recommended."""
+    catalog = channels.catalog(listing)
+    for name in RETENTION_BASIS_CHANNELS:
+        entries = catalog['channels'].get(name) or {}
+        if entries:
+            return name, entries
+    return RETENTION_BASIS_CHANNELS[0], {}
 
 
 def encoded(value):
@@ -470,8 +486,9 @@ def make_plan(selected, snapshot, targets, assets, *, sequences=None, read=None,
     for target, cand in native_candidates.items():
         validate_native_candidate(cand, target)
     listing = channels.catalog(snapshot['catalog'])
-    if set(listing['channels']['recommended']) != targets:
-        raise ValueError('Recommended must supply a qualified runtime for every declared target.')
+    basis_channel, basis_entries = retention_basis(listing)
+    if set(basis_entries) != targets:
+        raise ValueError(f'{basis_channel.capitalize()} must supply a qualified runtime for every declared target.')
     if (not isinstance(sequences, dict) or type(sequences.get('maximum')) is not int
             or sequences['maximum'] < 0 or not composition._sha(sequences.get('inventorySha256'))):
         raise ValueError('Freeze the published recipe inventory before allocating a sequence.')
@@ -490,7 +507,7 @@ def make_plan(selected, snapshot, targets, assets, *, sequences=None, read=None,
         if target in native_candidates:
             inputs[target] = {'nativeCandidate': native_candidates[target]}
             continue
-        chosen = listing['channels']['recommended'][target]
+        chosen = basis_entries[target]
         recipe = cache[_recipe_key(chosen, target)]
         if recipe.get('native') is not None:
             raise ValueError('This selection includes a native installer. Supply a newly bound native candidate before delivery.')
@@ -877,26 +894,15 @@ def target_results(plan, folder):
     return selected
 
 
-def _check_public_smoke(row, recipe):
-    smoke = row.get('smoke')
-    artifact = row.get('artifact')
-    if (not isinstance(smoke, dict) or smoke.get('schemaVersion') != 1
-            or smoke.get('scope') != 'public-composed-package' or smoke.get('status') != 'passed'
-            or not isinstance(artifact, dict) or smoke.get('recipeSha256') != artifact.get('sha256')
-            or smoke.get('target') != recipe['target'] or smoke.get('version') != recipe['version']
-            or smoke.get('revision') != recipe['revision']):
-        raise ValueError('Promotion needs the passed public-package smoke result for this exact recipe.')
-
-
-def promoted_catalog(plan, selections, *, target_channels=DEFAULT_PROMOTION_CHANNELS):
+def promoted_catalog(plan, selections, *, target_channels=DEFAULT_PROMOTION_CHANNELS, base_catalog=None):
     if set(selections) != set(plan['targets']):
         raise ValueError('Promotion requires every declared target together.')
     selected_channels = parse_channels(target_channels)
-    result = plan['catalogBefore']['catalog']
+    result = channels.catalog(base_catalog) if base_catalog is not None else plan['catalogBefore']['catalog']
     for target in sorted(selections):
         row = selections[target]
         recipe = bound_recipe(plan, target, row['recipe'])
-        _check_public_smoke(row, recipe)
+        promotion.check_public_smoke(row.get('smoke'), row.get('artifact'), recipe)
         for chosen in selected_channels:
             result = promotion.promote(
                 result,
@@ -908,7 +914,7 @@ def promoted_catalog(plan, selections, *, target_channels=DEFAULT_PROMOTION_CHAN
     return result
 
 
-def publish_catalog(plan, desired, *, api=checks.gh, target_channels=None):
+def publish_catalog(plan, desired, *, api=checks.gh, target_channels=None, expected_sha256=None):
     """One fast-forward Git update; uncertain writes are read, never replayed.
 
     Uses per-file CAS on `channels.json` so concurrent commits to disjoint files
@@ -916,14 +922,14 @@ def publish_catalog(plan, desired, *, api=checks.gh, target_channels=None):
     abort a host delivery, while a competing `channels.json` write still fails closed.
     """
     import release_channels_branch as branch_writer
-    before = plan['catalogBefore']
+    expected = expected_sha256 if expected_sha256 is not None else plan['catalogBefore']['sha256']
     selected_channels = parse_channels(target_channels) if target_channels is not None else None
     channel_suffix = f' to {", ".join(selected_channels)}' if selected_channels is not None else ''
     return branch_writer.commit_files(
         REPOSITORY,
         BRANCH,
         {'channels.json': encoded(desired)},
-        expected_sha256={'channels.json': before['sha256']},
+        expected_sha256={'channels.json': expected},
         message=f'Deliver Amplifier {plan["version"]}{channel_suffix} on all declared platforms',
         api=api,
         use_blobs=False,
@@ -1053,6 +1059,216 @@ def promote(plan, folder, output, *, target_channels=DEFAULT_PROMOTION_CHANNELS)
     return result
 
 
+def _download_artifact_zip(artifact_id):
+    return subprocess.check_output([
+        'gh', 'api', f'repos/{REPOSITORY}/actions/artifacts/{checks.positive_id(artifact_id)}/zip',
+    ])
+
+
+def _extract_delivery_json(raw):
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        names = archive.namelist()
+        if 'delivery.json' not in names:
+            raise ValueError('Delivery result artifact is missing delivery.json.')
+        info = archive.getinfo('delivery.json')
+        if info.is_dir() or info.file_size > MAX_PLAN_BYTES:
+            raise ValueError('Delivery result artifact entry exceeds its bound.')
+        return channels.decode(archive.read('delivery.json'), limit=MAX_PLAN_BYTES)
+
+
+def _validate_delivery_run(run):
+    return (
+        isinstance(run, dict)
+        and run.get('path') == '.github/workflows/release-delivery.yml'
+        and run.get('head_branch') == 'main'
+        and run.get('event') in {'workflow_run', 'workflow_dispatch'}
+        and run.get('status') == 'completed'
+        and run.get('conclusion') == 'success'
+        and (run.get('repository') or {}).get('full_name') == REPOSITORY
+        and (run.get('head_repository') or {}).get('full_name') == REPOSITORY
+        and bool(re.fullmatch(r'[a-f0-9]{40}', str(run.get('head_sha', ''))))
+    )
+
+
+def _load_delivery_result_artifact(run, plan, plan_sha, *, api=checks.gh, download=_download_artifact_zip, strict=False):
+    if not _validate_delivery_run(run):
+        if strict:
+            raise ValueError('Selected delivery run is not a completed successful release-delivery.yml run on main.')
+        return None
+    run_id = checks.positive_id(run.get('id'))
+    attempt = checks.positive_id(run.get('run_attempt'))
+    expected_name = f'delivery-result-{run_id}-{attempt}'
+    pages = api('api', '--paginate', '--slurp', f'repos/{REPOSITORY}/actions/runs/{run_id}/artifacts?per_page=100')
+    matches = [
+        row for page in pages for row in page.get('artifacts', [])
+        if row.get('name') == expected_name and row.get('expired') is False
+    ]
+    if len(matches) != 1:
+        if strict:
+            raise ValueError(f'Expected one non-expired {expected_name} artifact on run {run_id}, found {len(matches)}.')
+        return None
+    art = matches[0]
+    if (art.get('size_in_bytes', 0) > MAX_PLAN_BYTES
+            or (art.get('workflow_run') or {}).get('id') != run_id
+            or (art.get('workflow_run') or {}).get('head_sha') != run['head_sha']):
+        raise ValueError('Delivery result artifact provenance does not match its workflow run.')
+    raw = download(art['id'])
+    if art.get('digest') != 'sha256:' + digest(raw):
+        raise ValueError('Delivery result artifact transport digest mismatch.')
+    record = _extract_delivery_json(raw)
+    if record.get('planSha256') != plan_sha or record.get('version') != plan['version']:
+        if strict:
+            raise ValueError('Delivery result artifact belongs to a different release or frozen plan.')
+        return None
+    expected_delivery = {'id': run_id, 'attempt': attempt, 'revision': run['head_sha']}
+    if (record.get('schemaVersion') != 1 or record.get('kind') != 'hosted-application-delivery-result'
+            or record.get('status') != 'channels-promoted'
+            or any(record.get(k) != plan.get(k) for k in ('version', 'revision', 'tag', 'sequence', 'publisher'))
+            or record.get('delivery') != expected_delivery
+            or record.get('installedPackageSmoke', {}).get('status') != 'passed'
+            or not isinstance(record.get('targets'), dict)
+            or set(record['targets']) != set(plan['targets'])):
+        raise ValueError('Delivery result artifact failed provenance verification.')
+    return record
+
+
+def find_delivery_evidence(plan, plan_sha, *, delivery_run_id=None, api=checks.gh, download=_download_artifact_zip):
+    """Recover verified delivery evidence for an already-delivered release."""
+    if delivery_run_id is not None:
+        run_id = checks.positive_id(delivery_run_id)
+        run = api('api', f'repos/{REPOSITORY}/actions/runs/{run_id}')
+        return _load_delivery_result_artifact(run, plan, plan_sha, api=api, download=download, strict=True)
+    publisher = api(
+        'api',
+        f'repos/{REPOSITORY}/actions/runs/{plan["publisher"]["id"]}/attempts/{plan["publisher"]["attempt"]}',
+    )
+    created_floor = publisher.get('created_at', '')
+    for page in range(1, 6):
+        data = api('api', f'repos/{REPOSITORY}/actions/workflows/release-delivery.yml/runs'
+                          f'?status=success&branch=main&per_page=100&page={page}')
+        runs = data.get('workflow_runs', []) if isinstance(data, dict) else []
+        for run in runs:
+            if created_floor and run.get('created_at', '') < created_floor:
+                continue
+            found = _load_delivery_result_artifact(run, plan, plan_sha, api=api, download=download, strict=False)
+            if found is not None:
+                return found
+        if len(runs) < 100:
+            break
+    raise ValueError(f'No verified completed release-delivery.yml run found for {plan["tag"]}.')
+
+
+def _check_staged_monotonicity(plan, selections, current_catalog, selected_channels, *, read=channels.read_public):
+    target_ver = tuple(map(int, plan['version'].split('.')))
+    target_seq = plan['sequence']
+    recipe_cache = {}
+    for chosen in selected_channels:
+        entries = current_catalog['channels'].get(chosen, {})
+        for target, row in sorted(selections.items()):
+            existing = entries.get(target)
+            if existing is None or existing == row['artifact']:
+                continue
+            key = _recipe_key(existing, target)
+            if key not in recipe_cache:
+                recipe_cache[key] = composition.validate_recipe(
+                    channels.decode(read_asset(existing, read=read)), target=target,
+                )
+            prev = recipe_cache[key]
+            prev_ver = tuple(map(int, prev['version'].split('.')))
+            if prev_ver > target_ver or prev['sequence'] >= target_seq:
+                raise ValueError(
+                    f'Channel {chosen} ({target}) already selects {prev["version"]} '
+                    f'(sequence {prev["sequence"]}); refusing to downgrade or conflict with '
+                    f'{plan["version"]} (sequence {target_seq}).'
+                )
+
+
+def _normalize_release_version(value):
+    text = str(value or '').strip()
+    if text.startswith('v'):
+        text = text[1:]
+    return checks.stable_version(text)
+
+
+def promote_staged(
+    version,
+    target_channels,
+    output,
+    *,
+    delivery_run_id=None,
+    api=checks.gh,
+    read=channels.read_public,
+    inventory_fn=None,
+    snapshot_fn=None,
+    publish_fn=None,
+    readback_fn=None,
+    evidence_fn=None,
+):
+    """Promote an already-delivered release to selected channels using a fresh channels.json CAS."""
+    normalized_version = _normalize_release_version(version)
+    tag = 'v' + normalized_version
+    selected_channels = parse_channels(target_channels, allow_default=False)
+    get_inventory = inventory if inventory_fn is None else inventory_fn
+    get_snapshot = catalog_snapshot if snapshot_fn is None else snapshot_fn
+    do_publish = publish_catalog if publish_fn is None else publish_fn
+    do_readback = public_readback if readback_fn is None else readback_fn
+
+    assets = get_inventory(tag)
+    if PLAN not in assets:
+        raise ValueError(f'Release {tag} has no frozen {PLAN}; deliver it before staged promotion.')
+    plan_raw = read_asset(asset(assets[PLAN]), limit=MAX_PLAN_BYTES, read=read)
+    plan = validate_plan(channels.decode(plan_raw, limit=MAX_PLAN_BYTES))
+    if plan['version'] != normalized_version or plan['tag'] != tag:
+        raise ValueError(f'Frozen delivery plan on {tag} disagrees with requested version {normalized_version}.')
+    plan_sha = digest(plan_raw)
+
+    original = (
+        evidence_fn(plan, plan_sha, delivery_run_id=delivery_run_id)
+        if evidence_fn is not None
+        else find_delivery_evidence(plan, plan_sha, delivery_run_id=delivery_run_id, api=api)
+    )
+    selections = original['targets']
+    for target, selected in selections.items():
+        recipe = bound_recipe(plan, target, selected['recipe'])
+        promotion.check_public_smoke(selected.get('smoke'), selected.get('artifact'), recipe)
+        if smoke_owner.public_recipe(selected['artifact'], target, read) != recipe:
+            raise ValueError('Public recipe changed since its native smoke.')
+
+    current_snapshot = get_snapshot()
+    _check_staged_monotonicity(plan, selections, current_snapshot['catalog'], selected_channels, read=read)
+    desired = promoted_catalog(
+        plan, selections, target_channels=selected_channels, base_catalog=current_snapshot['catalog'],
+    )
+    commit = do_publish(
+        plan, desired, api=api, target_channels=selected_channels, expected_sha256=current_snapshot['sha256'],
+    )
+    write(Path(output).with_name('channel-write.json'), {
+        'status': 'committed', 'commit': commit, 'publisher': plan['publisher'],
+        'version': plan['version'], 'revision': plan['revision'],
+        'promotedChannels': list(selected_channels),
+    })
+    observed = do_readback(desired)
+    includes_recommended = 'recommended' in selected_channels
+    result = {
+        'schemaVersion': 1, 'kind': 'hosted-application-delivery-result',
+        'status': 'channels-promoted', 'publisher': plan['publisher'],
+        'version': plan['version'], 'revision': plan['revision'], 'tag': plan['tag'],
+        'sequence': plan['sequence'], 'planSha256': plan_sha,
+        'promotedChannels': list(selected_channels),
+        'delivery': original['delivery'],
+        'promotion': {
+            'id': checks.positive_id(os.environ['GITHUB_RUN_ID']),
+            'attempt': checks.positive_id(os.environ['GITHUB_RUN_ATTEMPT']),
+            'revision': os.environ['GITHUB_SHA'],
+        },
+        'catalogCommit': commit, 'publicReadback': observed, 'targets': selections,
+        'legacyAdvertisement': 'pending' if includes_recommended else 'deferred-until-recommended',
+        'installedPackageSmoke': original['installedPackageSmoke'],
+    }
+    write(output, result)
+    return result
+
+
 def complete(delivery, bridge, output):
     promoted_channels = (
         parse_channels(delivery['promotedChannels'])
@@ -1105,17 +1321,33 @@ def complete(delivery, bridge, output):
     return result
 
 
+def _write_promotion_outputs(github_output, result, *, include_release_identity=False):
+    if github_output is None:
+        return
+    promoted_list = result['promotedChannels']
+    with github_output.open('a') as output:
+        if include_release_identity:
+            output.write('version=' + result['version'] + '\n')
+            output.write('revision=' + result['revision'] + '\n')
+        output.write('promoted_channels=' + ','.join(promoted_list) + '\n')
+        output.write('includes_recommended=' + ('true' if 'recommended' in promoted_list else 'false') + '\n')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='operation', required=True)
     resolved = commands.add_parser('resolve')
     resolved.add_argument('--output', type=Path, required=True)
     resolved.add_argument('--github-output', type=Path, required=True)
+    resolved.add_argument('--channels', default=None,
+                          help='Optional comma-separated release channels to validate early (or DELIVERY_CHANNELS)')
     frozen = commands.add_parser('plan')
     frozen.add_argument('--output', type=Path, required=True)
     frozen.add_argument('--github-output', type=Path, required=True)
     frozen.add_argument('--source-root', type=Path, required=True,
                         help='Separate immutable application checkout; delivery tools stay on current main')
+    frozen.add_argument('--channels', default=None,
+                        help='Optional comma-separated release channels to validate early (or DELIVERY_CHANNELS)')
     target = commands.add_parser('target')
     target.add_argument('--target', choices=smoke_owner.RUNNERS, required=True)
     target.add_argument('--plan', type=Path, required=True)
@@ -1132,6 +1364,15 @@ def main(argv=None):
     promoted.add_argument('--channels', default=None,
                           help='Comma-separated release channels to promote (default: experimental, or DELIVERY_CHANNELS)')
     promoted.add_argument('--github-output', type=Path, default=None)
+    staged = commands.add_parser('promote-staged')
+    staged.add_argument('--version', required=True,
+                        help='Already-delivered release version to promote (e.g. 0.145.30 or v0.145.30)')
+    staged.add_argument('--channels', required=True,
+                        help='Comma-separated release channels to advance (e.g. preview or preview,recommended)')
+    staged.add_argument('--delivery-run-id', type=int, default=None,
+                        help='Optional original Deliver application release run ID (auto-discovered if omitted)')
+    staged.add_argument('--output', type=Path, required=True)
+    staged.add_argument('--github-output', type=Path, default=None)
     completed = commands.add_parser('complete')
     completed.add_argument('--delivery', type=Path, required=True)
     completed.add_argument('--bridge', type=Path, default=None)
@@ -1139,6 +1380,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     trusted_tools()
     if args.operation == 'resolve':
+        raw_channels = args.channels if args.channels is not None else os.environ.get('DELIVERY_CHANNELS')
+        parse_channels(raw_channels)
         result = identity(os.environ['GITHUB_REPOSITORY'], os.environ['GITHUB_EVENT_NAME'],
                           os.environ['GITHUB_REF'], read_json(os.environ['GITHUB_EVENT_PATH']))
         workflow_status = resolve_workflow_status(result, os.environ['GITHUB_EVENT_NAME'])
@@ -1163,6 +1406,8 @@ def main(argv=None):
                 if key in result:
                     output.write(key + '=' + result[key] + '\n')
     elif args.operation == 'plan':
+        raw_channels = args.channels if args.channels is not None else os.environ.get('DELIVERY_CHANNELS')
+        parse_channels(raw_channels)
         result = freeze_plan(
             json.loads(os.environ['DELIVERY_IDENTITY']), args.source_root, args.output,
             native_candidates_text=os.environ.get('DELIVERY_NATIVE_CANDIDATES', ''),
@@ -1177,14 +1422,15 @@ def main(argv=None):
     elif args.operation == 'complete':
         bridge = read_json(args.bridge) if args.bridge is not None else None
         result = complete(read_json(args.delivery), bridge, args.output)
+    elif args.operation == 'promote-staged':
+        result = promote_staged(
+            args.version, args.channels, args.output, delivery_run_id=args.delivery_run_id,
+        )
+        _write_promotion_outputs(args.github_output, result, include_release_identity=True)
     else:
         raw_channels = args.channels if args.channels is not None else os.environ.get('DELIVERY_CHANNELS')
         result = promote(read_json(args.plan), args.evidence, args.output, target_channels=raw_channels)
-        if args.github_output is not None:
-            promoted_list = result['promotedChannels']
-            with args.github_output.open('a') as output:
-                output.write('promoted_channels=' + ','.join(promoted_list) + '\n')
-                output.write('includes_recommended=' + ('true' if 'recommended' in promoted_list else 'false') + '\n')
+        _write_promotion_outputs(args.github_output, result)
     print(json.dumps(result, sort_keys=True))
 
 

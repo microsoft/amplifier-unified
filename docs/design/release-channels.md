@@ -36,12 +36,13 @@ For the [hosted application release](../RELEASING.md), automatic delivery
 publishes immutable compositions first, checks their exact public recipes on
 native runners, confirms the original installed-package smoke, and advances
 **Experimental** across all declared platforms in one catalog commit. It retains
-the original catalog parent and refuses a competing write. **Preview** and
-**Recommended** advance through staged promotion
-(`scripts/promote_release_channel.py`) once their qualification or soak gates
+the original catalog parent and refuses a competing write. **Preview** and **Recommended** advance through staged promotion
+(`.github/workflows/promote-release-channels.yml` /
+`scripts/release_delivery.py promote-staged` or
+`scripts/promote_release_channel.py`) once their qualification or soak gates
 pass, or via an explicit `channels` override on `workflow_dispatch` when a
 maintainer or release owner intentionally promotes multiple channels together
-(legacy old-reader advertisement runs only when **Recommended** is promoted).
+(legacy old-reader advertisement runs whenever **Recommended** is promoted).
 Runtime compatibility and installed native replacement evidence remain required
 where their inputs change.
 

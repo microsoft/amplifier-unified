@@ -484,3 +484,122 @@ def test_validation_rejects_invalid_commit_or_unknown_repo(sample_composition):
         rcs.build_status(c["channels"], check_repo="microsoft/amplifier-unified", check_commit="not-a-sha")
     with pytest.raises(ValueError, match="provided together"):
         rcs.build_status(c["channels"], check_repo="microsoft/amplifier-unified")
+
+
+def test_windows_and_linux_default_repos_and_not_found_reason(sample_composition):
+    c = sample_composition
+    assert rcs.classify_component("amplifier-client-windows") == ("shell:windows", "bkrabach/amplifier-client-windows")
+    assert rcs.classify_component("amplifier-client-linux") == ("shell:linux", "bkrabach/amplifier-client-linux")
+    assert rcs.classify_component("microsoft/amplifier-client-windows") == ("shell:windows", "microsoft/amplifier-client-windows")
+
+    # Online 404 reports explicit commit-not-found-in-<repo> reason instead of silent generic unresolved.
+    status = rcs.build_status(
+        c["channels"],
+        shells_catalog=c["shells"],
+        check_repo="microsoft/amplifier-client-windows",
+        check_commit="f" * 40,
+        is_ancestor=lambda repo, anc, desc: None,
+    )
+    exp_check = status["commitCheck"]["channels"]["experimental"]
+    assert exp_check["contained"] is None
+    assert exp_check["reason"] == "commit-not-found-in-microsoft/amplifier-client-windows"
+
+
+def test_recipe_cache_key_validates_target_and_size_on_every_lookup(sample_composition):
+    c = sample_composition
+    # Regression 1: Duplicate recipe URL across two targets must NOT bypass target validation.
+    dup_channels = json.loads(json.dumps(c["channels"]))
+    darwin_artifact = dup_channels["channels"]["experimental"]["darwin-aarch64"]
+    # Put a darwin recipe body behind a linux-x86_64 URL, or reuse exact artifact across channels/targets.
+    dup_channels["channels"]["experimental"]["linux-x86_64"] = dict(darwin_artifact)
+    with pytest.raises(ValueError, match="disagrees with catalog target"):
+        rcs.build_status(
+            dup_channels,
+            read_recipe=lambda item: c["recipes_by_url"][item["url"]][0],
+        )
+
+    # Even when URL matches target name, mismatched size must not hit a cached entry for another size.
+    size_channels = json.loads(json.dumps(c["channels"]))
+    linux_art = size_channels["channels"]["experimental"]["linux-x86_64"]
+    size_channels["channels"]["preview"]["linux-x86_64"] = {**linux_art, "size": linux_art["size"] + 1}
+    seen_sizes: list[int] = []
+
+    def tracking_reader(item: dict) -> dict:
+        if item["url"] == linux_art["url"]:
+            seen_sizes.append(item["size"])
+        return rcs.fetch_verified_recipe(item, read_public=lambda url: c["recipes_by_url"][url][1])
+
+    with pytest.raises(ValueError, match="Public recipe bytes differ"):
+        rcs.build_status(size_channels, read_recipe=tracking_reader)
+    assert seen_sizes == [linux_art["size"], linux_art["size"] + 1]
+
+
+def test_no_resolve_recipes_is_provisional_and_rejects_mismatched_url_metadata(sample_composition):
+    c = sample_composition
+    # Without recipe resolution, web-client containment must NOT report authoritative True/False from URL tags.
+    status = rcs.build_status(
+        c["channels"],
+        web_client_source=c["web_source_main"],
+        read_recipe=None,
+        read_web_client_source_at=lambda ref: c["web_sources_by_ref"].get(ref),
+        check_repo="microsoft/amplifier-client-web",
+        check_commit=c["revs"]["web_exp"],
+        is_ancestor=lambda *_: True,
+    )
+    exp = status["channels"]["experimental"]["unified"]
+    assert exp["provisional"] is True
+    assert exp["evidenceSource"] == "provisional-url-tag"
+    assert exp["webClientRevision"] is None
+    web_check = status["commitCheck"]["channels"]["experimental"]
+    assert web_check["contained"] is None
+    assert web_check["provisional"] is True
+    assert web_check["reason"] == "recipes-not-resolved-provisional-tags-only"
+
+    # Mismatched URL tag vs filename version and noncanonical filename fail closed.
+    with pytest.raises(ValueError, match="disagrees with filename version"):
+        rcs.parse_recipe_url(
+            comp.RELEASE_URL + "v0.145.31/amplifier-release-0.145.30-linux-x86_64-155.json",
+            expected_target="linux-x86_64",
+        )
+    with pytest.raises(ValueError, match="Noncanonical recipe filename"):
+        rcs.parse_recipe_url(comp.RELEASE_URL + "v0.145.31/r.json", expected_target="linux-x86_64")
+
+    # Older web-client.source.json schema degrades cleanly to unresolved instead of crashing.
+    older_schema = {"schema": 0, "kind": "legacy-web-client", "revision": "1" * 40}
+    degraded = rcs.build_status(
+        c["channels"],
+        web_client_source=older_schema,
+        read_recipe=lambda item: c["recipes_by_url"][item["url"]][0],
+        read_web_client_source_at=lambda ref: older_schema,
+    )
+    assert degraded["webClient"] is None
+    assert degraded["channels"]["experimental"]["unified"]["webClientRevision"] is None
+
+
+def test_gh_api_http_status_parsing_does_not_misclassify_403_or_429_on_sha_containing_404(monkeypatch):
+    sha_with_404 = "404" + "a" * 37
+    head_sha = "b" * 40
+    observed_timeouts: list[float] = []
+
+    for status_code, stderr_msg in (
+        (403, "gh: API rate limit exceeded (HTTP 403)"),
+        (429, "gh: You have exceeded a secondary rate limit (HTTP 429)"),
+    ):
+        def fake_run(cmd, *, capture_output, text, timeout):
+            observed_timeouts.append(timeout)
+            return type("CP", (), {"returncode": 1, "stdout": "", "stderr": stderr_msg})()
+
+        monkeypatch.setattr(rcs.subprocess, "run", fake_run)
+        with pytest.raises(rcs.GitHubAPIError) as exc_info:
+            rcs.github_compare_commits("microsoft/amplifier-unified", sha_with_404, head_sha)
+        assert exc_info.value.status_code == status_code
+        assert "404" in exc_info.value.endpoint
+
+    # Actual HTTP 404 still returns None cleanly.
+    def fake_404(cmd, *, capture_output, text, timeout):
+        observed_timeouts.append(timeout)
+        return type("CP", (), {"returncode": 1, "stdout": "", "stderr": "gh: Not Found (HTTP 404)"})()
+
+    monkeypatch.setattr(rcs.subprocess, "run", fake_404)
+    assert rcs.github_compare_commits("microsoft/amplifier-unified", sha_with_404, head_sha) is None
+    assert all(t == rcs.GH_API_TIMEOUT_SECONDS for t in observed_timeouts)
