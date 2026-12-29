@@ -420,7 +420,7 @@ source = { git = "https://github.com/microsoft/amplifier-bundle-filesystem?subdi
 [[package]]
 name = "amplifier-module-tool-bash"
 version = "1.0.0"
-source = { git = "https://github.com/microsoft/amplifier-module-tool-bash?rev=3ca72d04386d2035a4a0f163f1421fa39be8e02e#3ca72d04386d2035a4a0f163f1421fa39be8e02e" }
+source = { git = "https://github.com/microsoft/amplifier-module-tool-bash?rev=ad62fc1b338a6928af2b42c1c1c20fe80e240326#ad62fc1b338a6928af2b42c1c1c20fe80e240326" }
 dependencies = [
     { name = "tree-sitter" },
     { name = "tree-sitter-bash" },
@@ -686,7 +686,7 @@ work-media = [
     { name = "amplifier-module-hooks-routing", git = "https://github.com/microsoft/amplifier-bundle-routing-matrix?subdirectory=modules%2Fhooks-routing&rev=2d25dd3ac991790f0ac912a0eb5e5c3e14bb0dcd" },
     { name = "amplifier-module-hooks-rust-check", git = "https://github.com/microsoft/amplifier-bundle-rust-dev?subdirectory=modules%2Fhooks-rust-check&rev=2d1891fb5667811b4f44538856cf37e3bdf1c7f7" },
     { name = "amplifier-module-hooks-ts-check", git = "https://github.com/microsoft/amplifier-bundle-ts-dev?subdirectory=modules%2Fhooks-ts-check&rev=f0cf408bdc492eaa3676e4f910fe19fc2e663772" },
-    { name = "amplifier-module-tool-bash", git = "https://github.com/microsoft/amplifier-module-tool-bash?rev=3ca72d04386d2035a4a0f163f1421fa39be8e02e" },
+    { name = "amplifier-module-tool-bash", git = "https://github.com/microsoft/amplifier-module-tool-bash?rev=ad62fc1b338a6928af2b42c1c1c20fe80e240326" },
     { name = "amplifier-module-tool-context-intelligence-set-filters", git = "https://github.com/microsoft/amplifier-bundle-context-intelligence?subdirectory=modules%2Ftool-context-intelligence-set-filters&rev=main" },
     { name = "amplifier-module-tool-context-intelligence-transcript", git = "https://github.com/microsoft/amplifier-bundle-context-intelligence?subdirectory=modules%2Ftool-context-intelligence-transcript&rev=main" },
     { name = "amplifier-module-tool-mode", git = "https://github.com/microsoft/amplifier-bundle-modes?subdirectory=modules%2Ftool-mode&rev=a29ebceb72f02f4340290346d5a4fe0cf486dfec" },
