@@ -170,7 +170,7 @@ work-media = [
     # Opt-in, offline ordinary-Work composition tests mount every declared
     # module. Keep these out of the host's production dependency set.
     "amplifier-module-tool-transcript @ git+https://github.com/microsoft/amplifier-bundle-context-managed@8d6fb4f975356a83c9b5c70cf9a7f0e6dd608e85#subdirectory=modules/tool-transcript",
-    "amplifier-module-tool-bash @ git+https://github.com/microsoft/amplifier-module-tool-bash@3ca72d04386d2035a4a0f163f1421fa39be8e02e",
+    "amplifier-module-tool-bash @ git+https://github.com/microsoft/amplifier-module-tool-bash@ad62fc1b338a6928af2b42c1c1c20fe80e240326",
     "amplifier-module-tool-web @ git+https://github.com/microsoft/amplifier-module-tool-web@2a58cf71f6f941f5b5ef28d59564f5d47af5f294",
     "amplifier-module-tool-search @ git+https://github.com/microsoft/amplifier-module-tool-search@ccd11795f6bb47853cfd1761b126f3b40d95a517",
     "amplifier-module-tool-context-intelligence-transcript @ git+https://github.com/microsoft/amplifier-bundle-context-intelligence@main#subdirectory=modules/tool-context-intelligence-transcript",

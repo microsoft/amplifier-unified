@@ -224,7 +224,7 @@ jobs:
           "SHELL_BASE=$base" >> $env:GITHUB_ENV
           uv venv --python (Get-Command python).Source "$base/env"
           if ($LASTEXITCODE -ne 0) { throw 'Probe environment creation failed.' }
-          uv pip install --python "$base/env/Scripts/python.exe" --only-binary amplifier-core "amplifier-core==2.0.2" "pytest>=8,<10" "amplifier-module-tool-bash @ git+https://github.com/microsoft/amplifier-module-tool-bash@3ca72d04386d2035a4a0f163f1421fa39be8e02e"
+          uv pip install --python "$base/env/Scripts/python.exe" --only-binary amplifier-core "amplifier-core==2.0.2" "pytest>=8,<10" "amplifier-module-tool-bash @ git+https://github.com/microsoft/amplifier-module-tool-bash@ad62fc1b338a6928af2b42c1c1c20fe80e240326"
           if ($LASTEXITCODE -ne 0) { throw 'Shell tool installation failed.' }
       # Setup unpacks with its private uv-managed CPython, not the runner's Python.
       - name: Install the same kind of private Python that setup uses
