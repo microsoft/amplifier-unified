@@ -132,8 +132,9 @@ def initialize(db, *, data_dir=None):
     db.execute(f'CREATE TABLE IF NOT EXISTS history_local_rows ({columns}, '
                'startup INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(id))')
     if not has_external_table(db):
-        # Side table keeps history_local_rows's 38-column layout unchanged so
-        # older app builds remain rollback-compatible during recovery.
+        # Side table + triggers keep history_local_rows's 38-column layout
+        # unchanged so older app builds remain rollback-compatible and still
+        # keep history_local_external in sync during any rolled-back writes.
         db.execute('SAVEPOINT history_local_external_init')
         try:
             db.execute('CREATE TABLE history_local_external(id TEXT PRIMARY KEY)')
@@ -141,6 +142,28 @@ def initialize(db, *, data_dir=None):
                 'INSERT OR IGNORE INTO history_local_external(id) '
                 'SELECT id FROM history_local_rows '
                 "WHERE CASE WHEN json_valid(summary) THEN json_extract(summary, '$.externalAgent') END IS NOT NULL"
+            )
+            db.execute(
+                'CREATE TRIGGER IF NOT EXISTS history_local_external_ai '
+                'AFTER INSERT ON history_local_rows BEGIN '
+                'DELETE FROM history_local_external WHERE id=NEW.id; '
+                'INSERT INTO history_local_external(id) '
+                "SELECT NEW.id WHERE CASE WHEN json_valid(NEW.summary) THEN json_extract(NEW.summary, '$.externalAgent') END IS NOT NULL; "
+                'END'
+            )
+            db.execute(
+                'CREATE TRIGGER IF NOT EXISTS history_local_external_au '
+                'AFTER UPDATE OF summary ON history_local_rows BEGIN '
+                'DELETE FROM history_local_external WHERE id=NEW.id; '
+                'INSERT INTO history_local_external(id) '
+                "SELECT NEW.id WHERE CASE WHEN json_valid(NEW.summary) THEN json_extract(NEW.summary, '$.externalAgent') END IS NOT NULL; "
+                'END'
+            )
+            db.execute(
+                'CREATE TRIGGER IF NOT EXISTS history_local_external_ad '
+                'AFTER DELETE ON history_local_rows BEGIN '
+                'DELETE FROM history_local_external WHERE id=OLD.id; '
+                'END'
             )
             db.execute('RELEASE SAVEPOINT history_local_external_init')
         except BaseException:
@@ -731,15 +754,15 @@ class HistoryDirectory:
         """Changed legacy name writes may reset revisions; re-read only conflicts."""
         residents = {(row.get('nativeProject'), row.get('nativeIdentity') or row.get('runtimeSessionId') or row['id']): row
                      for row in state.get('sessions', ()) if not row.get('externalAgent')}
+        ext_guard = (
+            ' AND NOT EXISTS(SELECT 1 FROM history_local_external e WHERE e.id=l.id)'
+            if has_external_table(self.db) else ''
+        )
         pending = []
         for native in rows:
             key = (native['nativeProject'], native['nativeIdentity'])
             current = residents.get(key)
             observations = [(current.get('nativeNameRevision', 0), current.get('nativeNamePolicyRevision', 0), current.get('title'))] if current is not None else []
-            ext_guard = (
-                ' AND NOT EXISTS(SELECT 1 FROM history_local_external e WHERE e.id=l.id)'
-                if has_external_table(self.db) else ''
-            )
             observations.extend(self.db.execute(
                 'SELECT name_revision,name_policy_revision,title FROM history_local_rows l '
                 f'WHERE l.native_project=? AND l.native_id=?{ext_guard}', key))
@@ -827,7 +850,6 @@ class HistoryDirectory:
         membership_changed = False
         resident_ids = {item['id'] for item in state.get('sessions', ())}
         slug_cache = {}
-        has_ext = has_external_table(self.db)
         for position, row in enumerate(rows):
             prior = self.db.execute("SELECT ordinal, json_extract(summary, '$._coordinationTaskActive') FROM history_local_rows WHERE id=?", (row['id'],)).fetchone()
             if prior:
@@ -858,12 +880,7 @@ class HistoryDirectory:
                 db=self.db, slug_cache=slug_cache, return_notices=True,
             )
             current = self.db.execute('SELECT ' + ','.join(COLUMNS) + ',startup FROM history_local_rows WHERE id=?', (row['id'],)).fetchone()
-            ext_flag = bool(row.get('externalAgent'))
-            ext_changed = (
-                ext_flag != (self.db.execute('SELECT 1 FROM history_local_external WHERE id=?', (row['id'],)).fetchone() is not None)
-                if has_ext else False
-            )
-            if current == (*values, startup) and not ext_changed:
+            if current == (*values, startup):
                 continue
             membership_changed |= current is None or _membership(current) != _membership(values)
             marks = ','.join('?' for _ in range(len(COLUMNS) + 1))
@@ -871,11 +888,6 @@ class HistoryDirectory:
             from .history_directory_observations import sync as observation_sync
             observation_sync(self, row, state=state)
             self.db.execute(f'INSERT OR REPLACE INTO history_local_rows({cols}) VALUES({marks})', (*values, startup))
-            if has_ext and ext_changed:
-                if ext_flag:
-                    self.db.execute('INSERT OR IGNORE INTO history_local_external(id) VALUES(?)', (row['id'],))
-                else:
-                    self.db.execute('DELETE FROM history_local_external WHERE id=?', (row['id'],))
             self.db.execute('DELETE FROM history_directory_notices WHERE owner=?', (row['id'],))
             self.db.executemany('INSERT INTO history_directory_notices VALUES(?,?,?,?,?,?)', notice_rows)
             changed = True
@@ -884,8 +896,6 @@ class HistoryDirectory:
             from .history_directory_observations import sync as observation_sync
             observation_sync(self, identity, state=state, deleted=True)
             removed = bool(self.db.execute('DELETE FROM history_local_rows WHERE id=?', (identity,)).rowcount)
-            if has_ext:
-                self.db.execute('DELETE FROM history_local_external WHERE id=?', (identity,))
             changed |= removed
             membership_changed |= removed
             self.db.execute('DELETE FROM history_directory_notices WHERE owner=?', (identity,))

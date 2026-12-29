@@ -123,7 +123,11 @@ async def test_dormant_native_overlay_uses_current_workspace_availability(app_fa
     assert not restored.runtime.started and not restored.runtime.sent
 
 
-async def test_external_agent_rename_is_not_masked_by_colliding_native_metadata(app_factory, tmp_path):
+@pytest.mark.parametrize('native_meta', [
+    {'name': 'Stale Native Generated Title', 'name_source': 'generated', 'name_revision': 1},
+    {'name': 'Stale Native Manual Title', 'name_source': 'manual', 'name_revision': 5},
+])
+async def test_external_agent_rename_is_not_masked_by_colliding_native_metadata(app_factory, tmp_path, native_meta):
     from test_acp_participant import peer
     app = app_factory()
     app.server_config = {'externalAgents': [peer(tmp_path)]}
@@ -133,18 +137,16 @@ async def test_external_agent_rename_is_not_masked_by_colliding_native_metadata(
     }, command_id='create-ext-rename')
     sid = receipt['result']['sessionId']
     # Create a stray native session directory with the same UUID (e.g. from an earlier
-    # routing bug or external artifact) carrying a generated native name at revision 1.
+    # routing bug or external artifact) carrying a colliding native name.
     from pathlib import Path
-    native_session(Path(app.default_workspace), sid, metadata={
-        'name': 'Stale Native Generated Title',
-        'name_source': 'generated',
-        'name_revision': 1,
-    })
+    native_session(Path(app.default_workspace), sid, metadata=native_meta)
     await app.history.refresh()
     # Even if a pre-fix record already carried nativeNameRevision=1, renaming must stick.
     session = app._session(sid, hydrate=False)
     session['nativeNameRevision'] = 1
     await app.dispatch('session.rename', {'id': sid, 'title': 'Soren Chat'})
+
+    stale_title = native_meta['name']
 
     def assert_visible(service):
         resolved = service.directory.resolve(sid)
@@ -152,7 +154,7 @@ async def test_external_agent_rename_is_not_masked_by_colliding_native_metadata(
         assert resolved['autoName'] is False
         state = {**service._state, 'view': {**service._state['view'], 'navChatScope': 'all', 'navFilter': ''}}
         page = service.directory.chats(state)
-        matches = [row for row in page['items'] if row['id'] == sid or row.get('title') == 'Stale Native Generated Title']
+        matches = [row for row in page['items'] if row['id'] == sid or row.get('title') == stale_title]
         assert len(matches) == 1
         assert matches[0]['id'] == sid
         assert matches[0]['title'] == 'Soren Chat'
@@ -259,6 +261,7 @@ def test_history_local_external_side_table_migration_and_rollback_compatibility(
     db.execute('CREATE TABLE history_navigation_tasks(id TEXT PRIMARY KEY, value TEXT NOT NULL)')
     db.execute('CREATE TABLE navigation_fact_versions(version INTEGER PRIMARY KEY)')
     db.execute('INSERT INTO navigation_fact_versions VALUES(3)')
+    db.execute('CREATE TABLE managed_deletions(id TEXT PRIMARY KEY, token TEXT, phase TEXT, value TEXT)')
     from amplifier_web.history_directory_observations import initialize as obs_init
     obs_init(db)
     service = type('S', (), {'db': db, '_state': {'sessions': [], 'attentionRead': {}, 'runtimeControl': {}}})()
@@ -270,14 +273,36 @@ def test_history_local_external_side_table_migration_and_rollback_compatibility(
     assert [r[0] for r in db.execute('SELECT id FROM history_local_external ORDER BY id').fetchall()] == ['ext-1']
     assert len(db.execute('PRAGMA table_info(history_local_rows)').fetchall()) == len(history_directory.COLUMNS) + 1
 
-    # Rollback safety: an older build's positional 38-value insert into history_local_rows still succeeds.
+    # Rollback safety: an older build's positional 38-value inserts into history_local_rows
+    # succeed AND triggers keep history_local_external in sync across rollback/re-upgrade.
     db.execute(f'INSERT OR REPLACE INTO history_local_rows VALUES({marks})', row('nat-old-host', nat_summary, 0))
+    rollback_ext_summary = json.dumps({'id': 'ext-rollback', 'title': 'Rollback External', 'externalAgent': {'id': 'soren', 'label': 'Soren'}})
+    db.execute(f'INSERT OR REPLACE INTO history_local_rows VALUES({marks})', row('ext-rollback', rollback_ext_summary, 0))
+    db.commit()
+    history_directory.initialize(db)
+    assert [r[0] for r in db.execute('SELECT id FROM history_local_external ORDER BY id').fetchall()] == ['ext-1', 'ext-rollback']
 
-    # Sync adds new external chats and cleans up deleted ones.
+    # Verify the rollback-created dormant external chat keeps its local title against a colliding native manual row.
+    from amplifier_web.native_catalog import NativeCatalog
+    workspace = tmp_path / 'rollback-ws'
+    workspace.mkdir()
+    native_session(workspace, 'ext-rollback', metadata={'name': 'Colliding Native Manual', 'name_source': 'manual', 'name_revision': 5})
+    catalog = NativeCatalog(tmp_path / 'rollback-native.sqlite3', amplifier_home())
+    index = NativeHistory(amplifier_home(), cache_path=catalog.path)
+    index.scan()
+    index.close()
+    proj = project_slug(workspace)
+    db.execute('UPDATE history_local_rows SET native_project=?, native_id=?, title=? WHERE id=?',
+               (proj, 'ext-rollback', 'Rollback External', 'ext-rollback'))
+    db.commit()
+
+    # Sync adds new external chats and cleans up deleted ones via triggers.
     directory = history_directory.HistoryDirectory(service)
+    directory.bind(catalog)
+    assert directory.resolve('ext-rollback')['title'] == 'Rollback External'
     directory.sync([
         {'id': 'ext-2', 'title': 'External 2', 'workspace': str(tmp_path), 'status': 'idle',
          'sessionKind': 'root', 'externalAgent': {'id': 'soren', 'label': 'Soren'}},
-    ], service._state, deleted=('ext-1',))
+    ], service._state, deleted=('ext-1', 'ext-rollback'))
     assert [r[0] for r in db.execute('SELECT id FROM history_local_external ORDER BY id').fetchall()] == ['ext-2']
     db.close()
