@@ -18,6 +18,83 @@ async def test_settings_catalog_is_single_passive_call(app, monkeypatch):
     row = next(item for item in result['entries'] if item['id'] == 'appearance.chat-width')
     assert row['label'] == 'Chat width' and row['pageId'] == 'appearance'
     assert row['breadcrumbs'][0] == 'Settings' and result['revision']
+    assert row['readActions'] == ['client.preferences.read']
+    assert row['writeActions'] == ['client.preferences.update']
+    assert row['preferenceKeys'] == ['chatWidth', 'chatWidthPercent']
+    assert row['storage'] == 'This browser' and row['scope'] == 'This browser'
+
+
+async def test_settings_catalog_preserves_control_action_boundaries(app):
+    catalog = await app.app_bridge('get_state', {'path': '/settings/catalog'}, caller(app))
+    by_id = {item['id']: item for item in catalog['entries']}
+    # Browser-local controls are routed through the generic client.preferences.*
+    # host bridge instead of falsely inheriting page-level host actions.
+    expected_browser_controls = {
+        'appearance.chat-width': ['chatWidth', 'chatWidthPercent'],
+        'appearance.navigation-starts': ['navigationStarts'],
+        'appearance.canvas-starts': ['canvasStarts'],
+        'chat-input.enter-return-key': ['enterReturnKey'],
+        'chat-input.when-sending-a-message': ['sendScrollBehavior'],
+        'voice.dictation': ['dictationEnabled'],
+        'voice.microphone-in-the-message-box': ['microphoneInComposer'],
+    }
+    for control_id, pref_keys in expected_browser_controls.items():
+        row = by_id[control_id]
+        assert row['readActions'] == ['client.preferences.read'], control_id
+        assert row['writeActions'] == ['client.preferences.update'], control_id
+        assert row['preferenceKeys'] == pref_keys, control_id
+        assert row['storage'] == 'This browser', control_id
+        assert row['scope'] == 'This browser', control_id
+    # Read-only control under a writable page keeps empty writeActions with explicit justification.
+    preview = by_id['storage.review-unused-copies']
+    assert preview['readActions'] == ['storage.cleanup.preview']
+    assert preview['writeActions'] == []
+    assert preview['emptyActionJustifications']['write']['code'] == 'read-only-preview'
+    # Host-backed controls on the same pages still keep their own actions.
+    color = by_id['appearance.color-mode']
+    assert color['readActions'] == ['appearance.preferences.read']
+    assert color['writeActions'] == ['appearance.preferences.update']
+    plan_location = by_id['appearance.plan-location']
+    assert plan_location['readActions'] == ['appearance.preferences.read']
+    assert plan_location['writeActions'] == ['appearance.preferences.update']
+
+
+def test_settings_catalog_categories_fallback_only_when_control_omits_actions(tmp_path, monkeypatch):
+    from amplifier_web import settings_navigation as navigation
+    file = tmp_path / 'settings-catalog.json'
+    file.write_text(json.dumps({
+        'categories': [{
+            'id': 'appearance-group',
+            'title': 'Appearance',
+            'pages': [{
+                'id': 'appearance',
+                'title': 'Appearance',
+                'scope': 'Global profile',
+                'readActions': ['appearance.preferences.read'],
+                'writeActions': ['appearance.preferences.update'],
+                'sections': [{
+                    'title': 'Layout',
+                    'controls': [
+                        {'label': 'Explicit empty', 'storage': 'This browser', 'readActions': [], 'writeActions': []},
+                        {'label': 'Read only', 'readActions': ['appearance.preferences.read'], 'writeActions': []},
+                        {'label': 'Inherited defaults'},
+                    ],
+                }],
+            }],
+        }],
+    }))
+    monkeypatch.setattr(navigation, 'CATALOG_PATH', file)
+    by_id = {row['id']: row for row in navigation.catalog_entries()}
+    explicit_empty = by_id['appearance.explicit-empty']
+    assert explicit_empty['readActions'] == [] and explicit_empty['writeActions'] == []
+    assert explicit_empty['storage'] == 'This browser' and explicit_empty['scope'] == 'This browser'
+    read_only = by_id['appearance.read-only']
+    assert read_only['readActions'] == ['appearance.preferences.read']
+    assert read_only['writeActions'] == []
+    inherited = by_id['appearance.inherited-defaults']
+    assert inherited['readActions'] == ['appearance.preferences.read']
+    assert inherited['writeActions'] == ['appearance.preferences.update']
+    assert inherited['scope'] == 'Global profile' and 'storage' not in inherited
 
 
 def test_settings_catalog_tracks_client_labels_and_searches_locally(tmp_path, monkeypatch):
@@ -45,7 +122,15 @@ def test_settings_catalog_fallback_is_explicit_and_usable(tmp_path, monkeypatch,
     monkeypatch.setattr(navigation, 'CATALOG_PATH', file)
     catalog = navigation.settings_catalog('chat width')
     assert catalog['source'] == 'fallback' and catalog['total'] == 1
-    assert catalog['entries'][0]['readActions'] == ['appearance.preferences.read']
+    assert catalog['reconciliation']['stale'] is True
+    assert catalog['reconciliation']['status'] == 'fallback'
+    assert catalog['entries'][0]['readActions'] == ['client.preferences.read']
+    assert catalog['entries'][0]['writeActions'] == ['client.preferences.update']
+    assert catalog['entries'][0]['storage'] == 'This browser'
+    plan = navigation.settings_catalog('plan location')
+    assert plan['source'] == 'fallback' and plan['total'] == 1
+    assert plan['entries'][0]['readActions'] == ['appearance.preferences.read']
+    assert plan['entries'][0]['writeActions'] == ['appearance.preferences.update']
     assert navigation.resolve_breadcrumb('memory') == 'Chat options → Advanced → Memory & past work'
     for query in (False, {}, 'x' * 501):
         with pytest.raises(ValueError, match='Settings query'):

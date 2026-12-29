@@ -7,7 +7,7 @@ from pathlib import Path
 import time
 import uuid
 
-from .settings_navigation import GLOBAL_PAGES, open_canvas, settings_state
+from .settings_navigation import GLOBAL_PAGES, LEGACY_PAGE_REDIRECTS, open_canvas, settings_state
 
 ACTIONS = {'settings.open', 'settings.close', 'settings.connection.services',
            'settings.connection.start', 'settings.connection.select'}
@@ -32,7 +32,7 @@ def definitions(schema, string):
     ]}, 'scope': {'enum': ['global', 'local', 'project']}}
     return {
         'settings.open': ('Open a named global Settings page on the calling browser. Reuses the live Settings surface; does not save configuration.',
-            schema({**client, 'page': {'enum': list(GLOBAL_PAGES)}, 'surface': {'enum': ['canvas', 'dialog']}}, [])),
+            schema({**client, 'page': {'enum': [*GLOBAL_PAGES, *LEGACY_PAGE_REDIRECTS]}, 'surface': {'enum': ['canvas', 'dialog']}}, [])),
         'settings.close': ('Close visible global Settings on the calling browser; preserve other Canvas tabs and saved settings. Browser private drafts may require the user to confirm closing.', schema(client, [])),
         'settings.connection.services': ('List supported connection choices, not saved or installed providers. No configuration or browser changes.', schema()),
         'settings.connection.start': ('Open Connect AI service choices. Defaults to global Settings; explicit workspace configurationTarget opens that workspace’s settings. No connection is saved.', schema(owner, [])),
@@ -43,6 +43,7 @@ def definitions(schema, string):
 
 def _open(service, page='ai-connections', surface=None):
     from .errors import AppError
+    page = LEGACY_PAGE_REDIRECTS.get(page, page)
     state = service.state
     current = settings_state(state)['surface']
     surface = surface or (current if current != 'closed' else 'canvas' if state.get('selectedSessionId') else 'dialog')

@@ -398,6 +398,8 @@ from .portability import definitions as portability_definitions
 ACTION_DEFINITIONS.update(portability_definitions(schema, string))
 from .appearance_preferences import definitions as appearance_definitions
 ACTION_DEFINITIONS.update(appearance_definitions(schema, string))
+from .client_preferences import definitions as client_preferences_definitions, ACTIONS as CLIENT_PREFERENCE_ACTIONS
+ACTION_DEFINITIONS.update(client_preferences_definitions(schema, string))
 
 
 
@@ -467,10 +469,12 @@ for _access, _actions in {
     },
     "presentation": {
         *SETTINGS_NAVIGATION,
+        "client.preferences.update",
         "session.select", "session.pin", "session.markUnread", "session.archive", "session.restore", "session.rename",
         "workspace.archive", "workspace.restore", "canvas.visibility", "view.update", "attachment.add", "attachment.remove",
     },
     "peer_read": {
+        "client.preferences.read",
         "maintenance.repairInfo",
         "instanceBranding.get",
         "verification.surfaces",
@@ -863,6 +867,8 @@ class AppService:
         self.state['settings']['chatHelpers'] = describe_chat_helpers(self.prompt_suggestions.manager, str(self.data_dir))
         from .appearance_preferences import AppearancePreferences
         self.appearance = AppearancePreferences(self)
+        from .client_preferences import ClientPreferences
+        self.client_preferences = ClientPreferences(self)
         self._client_snapshots = {}
         from .browser_state import SnapshotCopies
         self._snapshot_copies = SnapshotCopies()
@@ -3142,6 +3148,8 @@ class AppService:
             return await self.shell.dispatch(action, args, origin, command_id)
         if action.startswith("appearance."):
             return await self.appearance.dispatch(action, args, origin, command_id)
+        if action in CLIENT_PREFERENCE_ACTIONS:
+            return await self.client_preferences.dispatch(action, args, origin, command_id)
         if action.startswith('terminal.'):
             manager = getattr(self, 'terminal_setup', None)
             if manager is None:
@@ -7407,7 +7415,7 @@ class AppService:
                     result['result'] = {**result['result'], 'sessionId': action_args['sessionId'], 'readOnly': True}
                 return result
             compact_smart_tool = args['action'].startswith('smartTools.')
-            compact_domain_receipt = args['action'] in SETTINGS_ACTIONS or args['action'].startswith(('session.handoff.', 'capability.', 'coordination.', 'worktree.', 'assignment.', 'integration.', 'workspace.', 'permissions.', 'providers.', 'configuration.', 'bundles.', 'modules.', 'sources.', 'locations.', 'outputs.', 'instanceBranding.', 'verification.')) or args['action'] == 'runtime.provenance'
+            compact_domain_receipt = args['action'] in SETTINGS_ACTIONS or args['action'] in CLIENT_PREFERENCE_ACTIONS or args['action'].startswith(('session.handoff.', 'capability.', 'coordination.', 'worktree.', 'assignment.', 'integration.', 'workspace.', 'permissions.', 'providers.', 'configuration.', 'bundles.', 'modules.', 'sources.', 'locations.', 'outputs.', 'instanceBranding.', 'verification.')) or args['action'] == 'runtime.provenance'
             task_action = action_args.get('operation') if args['action'] == 'runtime.control' else args['action']
             compact_task_receipt = (isinstance(task_action, str) and task_action in task_definitions(schema, string)
                                     or args['action'].startswith('assignment.task.'))
@@ -7480,6 +7488,27 @@ class AppService:
                     action_args['clientId'] = canvas_client
                 with self.clients.bind(canvas_client):
                     result = await self.dispatch(args["action"], action_args, origin="agent", command_id=args.get("id"), expected_revision=args.get("expectedRevision"), caller_session_id=session_id, include_state=not receipt_mode)
+            elif args['action'] in CLIENT_PREFERENCE_ACTIONS:
+                origin_client = input_origin['clientId'] if input_origin is not None else None
+                bound_client = self.clients.current.get()
+                requested_client = action_args.get('clientId', origin_client if origin_client is not None else bound_client)
+                if origin_client is not None and requested_client is not None and requested_client != origin_client:
+                    raise AppError(
+                        'Browser preference request targets a different client than the bound originating browser.',
+                        409,
+                        code='client_mismatch',
+                    )
+                if bound_client is not None and requested_client is not None and requested_client != bound_client:
+                    raise AppError(
+                        'Browser preference request targets a different client than the bound browser.',
+                        409,
+                        code='client_mismatch',
+                    )
+                if bound_client is None and requested_client is not None and requested_client in self.clients.records and self.clients.records[requested_client].get('kind') == 'web':
+                    with self.clients.bind(requested_client):
+                        result = await self.dispatch(args['action'], action_args, origin='agent', command_id=args.get('id'), expected_revision=args.get('expectedRevision'), caller_session_id=session_id, include_state=False)
+                else:
+                    result = await self.dispatch(args['action'], action_args, origin='agent', command_id=args.get('id'), expected_revision=args.get('expectedRevision'), caller_session_id=session_id, include_state=False)
             elif input_origin is not None and 'clientId' in action_args and (
                     args['action'].startswith(('canvas.views.', 'canvas.apps.', 'appearance.'))
                     or args['action'] == 'canvas.visibility'):
