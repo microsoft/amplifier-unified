@@ -223,6 +223,8 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
     ink_overlay_routes(app, streams)
     from .setup_proxy_http import setup_routes as setup_proxy_routes
     setup_proxy_routes(app)
+    from .private_secrets import install_routes as install_private_secret_routes
+    install_private_secret_routes(app)
 
     def clear_reset_access():
         # Revoke pending in-memory enrollment before it could mint a new device

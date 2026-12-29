@@ -448,6 +448,8 @@ from .setup_proxy import SetupProxyManager, definitions as setup_proxy_definitio
 SETUP_PROXY_ACTIONS = _register_actions(setup_proxy_definitions(schema, string))
 from .browser_handoff import BrowserHandoffManager, definitions as browser_handoff_definitions
 BROWSER_HANDOFF_ACTIONS = _register_actions(browser_handoff_definitions(schema, string))
+from .private_secrets import PrivateSecretStore, definitions as private_secrets_definitions
+PRIVATE_SECRETS_ACTIONS = _register_actions(private_secrets_definitions(schema, string))
 
 from .session_identity import ID_ACTIONS as SESSION_ID_ACTIONS
 # Host-owned classifications, not capabilities inferred from an action's suffix.
@@ -487,6 +489,7 @@ for _access, _actions in {
         "providerHandoff.status",
         "setupProxy.status",
         "computers.handoff.status",
+        "secrets.status",
         "settings.connection.services",
         "session.inspect", "session.titlePreview", "session.history", "session.deletePreview", "session.export",
         "session.exportDeliver", "session.sharePreview", "session.shareRead", "session.shareList",
@@ -510,6 +513,8 @@ for _access, _actions in {
         "providerHandoff.request",
         "setupProxy.request",
         "computers.handoff.request",
+        "secrets.request",
+        "secrets.revoke",
         *configuration_recovery_definitions(schema, string),
         *patch_placement_definitions(schema, string),
         "worktree.create", "worktree.attach", "worktree.handoff",
@@ -891,6 +896,7 @@ class AppService:
         self.provider_handoff = ProviderHandoffs(self)
         self.setup_proxy = SetupProxyManager(self)
         self.browser_handoff = BrowserHandoffManager(self)
+        self.private_secrets = PrivateSecretStore(self)
         from .access_mode import AccessMode
         self.access_mode = AccessMode(self)
         from .assignments import Assignments
@@ -1165,6 +1171,10 @@ class AppService:
         removed = set(identities)
         self._forgotten_session_ids = getattr(self, '_forgotten_session_ids', set()) | removed
         self._deep_verification_grants.difference_update(removed)
+        private_secrets = getattr(self, 'private_secrets', None)
+        if private_secrets is not None:
+            for sid in removed:
+                private_secrets.end_for_session(sid)
 
     @measured('state.save')
     def _save(self, *, session_ids=None, record_only=False):
@@ -3007,6 +3017,7 @@ class AppService:
                 async with self.lock:
                     self.setup_proxy.end_for_session(args['id'])
                     self.browser_handoff.end_for_session(args['id'])
+                    self.private_secrets.end_for_session(args['id'])
             return out
         if action == 'smartTools.call' and self.computers.recognized(args.get('id'), args.get('name')):
             # Reuse the durable generic operation owner but return its actual
@@ -3019,6 +3030,13 @@ class AppService:
             if callable(admission_check):
                 admission_check()
             return await self.browser_handoff.dispatch(action, args, origin, caller_session_id, command_id)
+        if action in PRIVATE_SECRETS_ACTIONS:
+            if callable(admission_check):
+                admission_check()
+            return await self.private_secrets.dispatch(
+                action, args, origin, command_id, caller_session_id,
+                include_state=include_state,
+            )
         if action.startswith('computers.'):
             return await self.computers.dispatch(action, args, origin, caller_session_id, command_id)
         if action in VERIFICATION_ACTIONS:
@@ -7530,6 +7548,10 @@ class AppService:
                 if action_args.get('sessionId', session_id) != session_id:
                     raise AppError('Provider handoff actions must target the calling conversation.', 409)
                 action_args['sessionId'] = session_id
+            if args['action'].startswith('secrets.'):
+                if action_args.get('sessionId', session_id) != session_id:
+                    raise AppError('Private secret actions must target the calling conversation.', 409)
+                action_args['sessionId'] = session_id
             if args['action'].startswith(('voice.visual.', 'computer.visual.')):
                 if action_args.get('sessionId', session_id) != session_id:
                     raise AppError('Visual capture must target the calling conversation.', 409)
@@ -7573,7 +7595,7 @@ class AppService:
                     result['result'] = {**result['result'], 'sessionId': action_args['sessionId'], 'readOnly': True}
                 return result
             compact_smart_tool = args['action'].startswith('smartTools.')
-            compact_domain_receipt = args['action'] in SETTINGS_ACTIONS or args['action'] in CLIENT_PREFERENCE_ACTIONS or args['action'].startswith(('session.handoff.', 'capability.', 'coordination.', 'worktree.', 'assignment.', 'integration.', 'workspace.', 'permissions.', 'providers.', 'configuration.', 'bundles.', 'modules.', 'sources.', 'locations.', 'outputs.', 'instanceBranding.', 'verification.', 'context.recovery.')) or args['action'] == 'runtime.provenance' or (args['action'] == 'runtime.control' and str(action_args.get('operation', '')).startswith('context.recovery.'))
+            compact_domain_receipt = args['action'] in SETTINGS_ACTIONS or args['action'] in CLIENT_PREFERENCE_ACTIONS or args['action'].startswith(('session.handoff.', 'capability.', 'coordination.', 'worktree.', 'assignment.', 'integration.', 'workspace.', 'permissions.', 'providers.', 'configuration.', 'bundles.', 'modules.', 'sources.', 'locations.', 'outputs.', 'instanceBranding.', 'verification.', 'context.recovery.', 'secrets.')) or args['action'] == 'runtime.provenance' or (args['action'] == 'runtime.control' and str(action_args.get('operation', '')).startswith('context.recovery.'))
             task_action = action_args.get('operation') if args['action'] == 'runtime.control' else args['action']
             compact_task_receipt = (isinstance(task_action, str) and task_action in task_definitions(schema, string)
                                     or args['action'].startswith('assignment.task.'))
@@ -7938,6 +7960,8 @@ class AppService:
             self.setup_proxy.close()
         if getattr(self, 'browser_handoff', None) is not None:
             self.browser_handoff.close()
+        if getattr(self, 'private_secrets', None) is not None:
+            self.private_secrets.close()
         await self.schedules.close()
         if getattr(self, '_storage_scans', None):
             await self._storage_scans.close()
