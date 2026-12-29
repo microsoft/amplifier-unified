@@ -114,7 +114,8 @@ The read does not reset retention, change policy, or delete anything.
 | Schedules | 100 terminal runs per schedule | Current schedule, active/unknown runs and command identities |
 | Saved tests | Prospective 7-day final-workspace expiry (on by default for unconfigured installs; preserves legacy saved policies) | Original source, results, legacy/manual/unknown custody |
 | Publishing and outputs | No general age expiry | Current/pinned/referenced content; unlink/remove does not imply content deletion |
-| Diagnostics | 30 days / 25,000 records by default | Native transcripts and event files are separate owners |
+| Diagnostics | 30 days / 25,000 records by default | Native transcripts and structured event metadata remain durable |
+| Diagnostic provider recordings (`provider-payloads/` & aged inline raw captures) | 12 hours by default (`providerPayloadKeepHours: 12`, on by default for new and existing installs); bounded cursor sweeps expire owned `provider-payloads/<sha256>.json` files and (on POSIX) delegate aged inactive root `events.jsonl` raw-payload pruning to `context_intelligence.prune` | Structured events, usage, tool calls, `transcript.jsonl`, active sessions, and logs referenced in `diagnostics/events.sqlite3` remain protected |
 
 Current policy, grants, Work records and unsettled effects also live in the
 `commands` table. A table-wide TTL would remove current authority or let an old
@@ -142,8 +143,10 @@ Native history, ordinary outputs and selected durable deliverables remain durabl
 Current policy, grants, Stop/execution ownership and unfinished/unknown effects
 remain under their existing owners. Legacy compact request identities remain;
 no request-epoch expiration is enabled by this policy. Diagnostics retain their
-existing controls and 30-day/25,000-record defaults; native event files are outside
-these initial batches.
+existing controls and 30-day/25,000-record defaults; diagnostic raw provider
+recordings expire on their own 12-hour default (`providerPayloadKeepHours`),
+with aged legacy inline raw captures pruned through `context_intelligence.prune`
+while structured transcripts and non-raw event metadata stay durable.
 
 Each new disposable kind records its disposition and applicable policy when
 admitted or exported. Enabling a policy affects future eligible work; applying it

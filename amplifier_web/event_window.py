@@ -479,11 +479,21 @@ def read_field(session, reference, *, offset=0, limit=4096, check_budget=None):
         if reference['key'] in event['data']:
             value = event['data'][reference['key']]
         elif reference['key'] in {'raw', 'raw_request', 'raw_response'}:
-            from .provider_payloads import open_record_from_data
-            guard()
-            with open_record_from_data(path, event['data'], reference['key'])[0] as payload_stream:
+            from .provider_payloads import DETAIL_READ_MAX_BYTES, metadata as payload_metadata, open_record_from_data
+            pfiles = event['data'].get('provider_payloads')
+            pinfo = payload_metadata(pfiles.get(reference['key'])) if isinstance(pfiles, dict) else None
+            if not pinfo:
+                raise ValueError('The provider recording is unavailable on this host.')
+            if pinfo['bytes'] > DETAIL_READ_MAX_BYTES:
+                value = (
+                    f'Recorded provider payload is {pinfo["bytes"]:,} bytes, which exceeds the '
+                    f'{DETAIL_READ_MAX_BYTES:,}-byte inline viewer limit. Download the full recording instead.'
+                )
+            else:
                 guard()
-                value = json.load(payload_stream)
+                with open_record_from_data(path, event['data'], reference['key'], pinfo['sha256'])[0] as payload_stream:
+                    guard()
+                    value = _bounded_json(payload_stream.read(DETAIL_READ_MAX_BYTES + 1), guard)
         else:
             raise ValueError('Invalid canonical event field')
         if 'delegateField' in reference:

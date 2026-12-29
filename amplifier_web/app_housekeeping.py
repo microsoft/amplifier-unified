@@ -656,7 +656,6 @@ def run_sync(
     now_mono = time.monotonic()
     total_budget = max(0.5, budget_seconds)
     deadline = now_mono + total_budget
-    payload_deadline = now_mono + max(0.5, total_budget * 0.5)
     results = {
         'failedReleases': prune_failed_releases(
             home, protected_releases, process_text=process_text, deadline=deadline
@@ -671,14 +670,16 @@ def run_sync(
         'ghostProjects': prune_ghost_qualification_projects(
             home, shared, protected_releases=protected_releases, deadline=deadline
         ),
-        'providerPayloads': prune_provider_payloads(
-            projects_root, max_age_hours=provider_payload_keep_hours, deadline=payload_deadline
-        ),
-        'agedInlineProviderPayloads': strip_aged_inline_provider_payloads(
-            home, projects_root, active_session_ids,
-            max_age_hours=provider_payload_keep_hours, deadline=deadline
-        ),
     }
+    remaining = max(0.25, deadline - time.monotonic())
+    results['providerPayloads'] = prune_provider_payloads(
+        projects_root, home=home, max_age_hours=provider_payload_keep_hours,
+        deadline=time.monotonic() + remaining * 0.5,
+    )
+    results['agedInlineProviderPayloads'] = strip_aged_inline_provider_payloads(
+        home, projects_root, active_session_ids,
+        max_age_hours=provider_payload_keep_hours, deadline=deadline,
+    )
     sqlite_checked = maintain_sqlite(home)
     more_work = any(bool(item.get('moreWork')) for item in results.values())
     return {

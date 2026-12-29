@@ -1,28 +1,96 @@
-"""Tests for externalized provider payload reads, 12h expiry, and atomic aged events.jsonl stripping."""
+"""Tests for externalized provider payload reads, redaction, 12h expiry, and CI-coordinated pruning."""
 from __future__ import annotations
 
+import asyncio
+from datetime import UTC, datetime, timedelta
 import json
 import os
 from pathlib import Path
+import sqlite3
 import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+from amplifier_core import HookRegistry, HookResult
+from amplifier_foundation.session.shared_state import SharedSessionStore
+from filelock import FileLock
 import pytest
 from test_provider_payloads import capture, index
+from test_update_retention import manager_fixture
 
-from amplifier_web import app_housekeeping, event_log_view, event_window, storage_cleanup
+from amplifier_web import event_log_view, event_window, provider_payloads, storage_cleanup
 from amplifier_web.provider_payload_housekeeping import (
     DEFAULT_KEEP_HOURS,
-    _strip_single_events_file,
     prune_provider_payloads,
     strip_aged_inline_provider_payloads,
 )
-from amplifier_web.provider_payloads import DIRECTORY, save
+from amplifier_web.provider_payloads import (
+    DIRECTORY,
+    LOCK_NAME,
+    TEMP_PREFIX,
+    TEMP_SUFFIX,
+    open_record,
+    save,
+)
+from amplifier_web.provider_recording import install_request_redaction
 
 
 def _write_session_ci(projects_root: Path, slug: str, sid: str) -> Path:
     ci = projects_root / slug / 'sessions' / sid / 'context-intelligence'
     ci.mkdir(parents=True, exist_ok=True)
     return ci
+
+
+def _create_inactive_root_fixture(
+    projects_root: Path, state_root: Path, workspace: Path, sid: str, *, age_days: int = 3,
+) -> Path:
+    """Create a real CI 1.0.0 capture + matching Foundation SharedSessionStore execution lock."""
+    canonical = str(workspace.resolve())
+    slug = canonical.replace('/', '-').replace('\\', '-').replace(':', '')
+    if not slug.startswith('-'):
+        slug = '-' + slug
+    ci = _write_session_ci(projects_root, slug, sid)
+    old_dt = datetime.now(UTC) - timedelta(days=age_days)
+    old_ts = old_dt.timestamp()
+    (ci / 'metadata.json').write_text(json.dumps({
+        'format': 'context-intelligence', 'version': '1.0.0',
+        'session_id': sid, 'workspace': 'w', 'parent_id': '',
+        'started_at': old_dt.isoformat(), 'status': 'completed',
+        'ended_at': old_dt.isoformat(), 'last_event_at': old_dt.isoformat(),
+        'working_dir': canonical,
+    }), encoding='utf-8')
+    ev = ci / 'events.jsonl'
+    ev.write_text(
+        json.dumps({
+            'event': 'llm:request', 'workspace': 'w', 'timestamp': old_dt.isoformat(),
+            'data': {'provider': 'openai', 'model': 'm1', 'raw': {'messages': ['R' * 12_000]}},
+        }) + '\n'
+        + json.dumps({
+            'event': 'llm:response', 'workspace': 'w', 'timestamp': old_dt.isoformat(),
+            'data': {'provider': 'openai', 'model': 'm1', 'usage': {'input_tokens': 11}, 'raw': {'text': 'S' * 12_000}},
+        }) + '\n',
+        encoding='utf-8',
+    )
+    (ci.parent / 'metadata.json').write_text(json.dumps({
+        'session_id': sid, 'working_dir': canonical,
+        'created': old_dt.isoformat(), 'updated': old_dt.isoformat(),
+    }), encoding='utf-8')
+    os.utime(ci.parent / 'metadata.json', (old_ts, old_ts))
+    os.utime(ci / 'metadata.json', (old_ts, old_ts))
+    os.utime(ev, (old_ts, old_ts))
+
+    store = SharedSessionStore(canonical, sid, root=state_root)
+    held = store.acquire(app='amplifier-unified')
+    held.release()
+    for p in state_root.rglob('owner.json'):
+        owner = json.loads(p.read_text(encoding='utf-8'))
+        owner['acquired_at'] = old_dt.isoformat()
+        owner['released_at'] = old_dt.isoformat()
+        p.write_text(json.dumps(owner), encoding='utf-8')
+    for p in state_root.rglob('*'):
+        if p.is_file():
+            os.utime(p, (old_ts, old_ts))
+    return ev
 
 
 @pytest.mark.parametrize('event,field,raw_key', [
@@ -38,12 +106,14 @@ async def test_externalized_payload_reads_through_event_log_view_and_event_windo
 
     node = index(ci, event, data)
     ref = node['_eventFields'][field]
-    # event_log_view.read_field resolves externalized payload transparently.
     loaded_text = event_log_view.read_field(ref)
     assert '"hello": "world"' in loaded_text
     assert 'secret-token' not in loaded_text
 
-    # event_window.read_window + read_field also resolve externalized payload transparently.
+    # open_record must still require an exact 64-hex digest (never allow None).
+    with pytest.raises(ValueError, match='changed'):
+        open_record(ref, None)
+
     session = {'id': 's', 'nativeProject': 'p', 'nativeIdentity': 's', 'workspace': str(tmp_path)}
     win = event_window.read_window(session, window_key='event-window:s:1', cursor_key=b'k' * 32)
     assert win['status'] == 'ready' and len(win['items']) == 1
@@ -62,175 +132,212 @@ async def test_externalized_payload_reads_through_event_log_view_and_event_windo
         event_window.read_field(session, item['_eventFields'][field], offset=0, limit=4096)
 
 
-def test_prune_provider_payloads_respects_12h_ttl_symlinks_and_tmp_files(tmp_path):
-    projects = tmp_path / 'projects'
-    ci = _write_session_ci(projects, '-proj', 'sess-1')
-    now = 1_800_000_000.0
+async def test_detail_read_enforces_size_budget_for_large_externalized_payloads(tmp_path, monkeypatch):
+    monkeypatch.setenv('AMPLIFIER_HOME', str(tmp_path / 'shared'))
+    monkeypatch.setattr(provider_payloads, 'DETAIL_READ_MAX_BYTES', 500)
+    ci = _write_session_ci(tmp_path / 'shared' / 'projects', 'p', 's')
+    data = await capture(ci, 'llm:request', {'body': 'Z' * 2000}, 'raw')
+    node = index(ci, 'llm:request', data)
+    ref = node['_eventFields']['request']
 
-    old_info = save(ci, {'body': 'old-' + 'x' * 500})
-    fresh_info = save(ci, {'body': 'fresh-' + 'y' * 500})
-    old_path = ci / DIRECTORY / (old_info['sha256'] + '.json')
-    fresh_path = ci / DIRECTORY / (fresh_info['sha256'] + '.json')
-    stale_tmp = ci / DIRECTORY / 'tmp_orphaned'
-    stale_tmp.write_bytes(b'partial')
+    msg = event_log_view.read_field(ref)
+    assert 'Download the full recording instead' in msg
 
-    # External target symlink must never be unlinked or followed.
-    outside = tmp_path / 'outside.json'
-    outside.write_text('keep-me')
-    link_path = ci / DIRECTORY / ('a' * 64 + '.json')
-    link_path.symlink_to(outside)
-
-    os.utime(old_path, (now - 13 * 3600, now - 13 * 3600))
-    os.utime(fresh_path, (now - 2 * 3600, now - 2 * 3600))
-    os.utime(stale_tmp, (now - 2 * 3600, now - 2 * 3600))
-
-    res = prune_provider_payloads(projects, max_age_hours=DEFAULT_KEEP_HOURS, now=now)
-    assert res['removed'] == 2
-    assert res['reclaimedBytes'] == old_info['bytes'] + len(b'partial')
-    assert not old_path.exists()
-    assert not stale_tmp.exists()
-    assert fresh_path.exists()
-    assert outside.exists() and outside.read_text() == 'keep-me'
-    assert link_path.is_symlink()
+    session = {'id': 's', 'nativeProject': 'p', 'nativeIdentity': 's', 'workspace': str(tmp_path)}
+    win = event_window.read_window(session, window_key='event-window:s:1', cursor_key=b'k' * 32)
+    page = event_window.read_field(session, win['items'][0]['_eventFields']['request'], offset=0, limit=4096)
+    assert 'Download the full recording instead' in page['text']
 
 
-def test_strip_aged_inline_provider_payloads_is_atomic_preserves_mtime_and_skips_active(tmp_path):
+async def test_preserved_request_scalars_are_redacted_and_forged_provider_payloads_always_stripped(tmp_path, monkeypatch):
+    monkeypatch.setenv('SYNTHETIC_SECRET_TOKEN', 'super-secret-value-12345')
+    hooks, capabilities, records = HookRegistry(), {}, []
+    coordinator = SimpleNamespace(
+        hooks=hooks,
+        get_capability=capabilities.get,
+        register_capability=lambda k, v: capabilities.update({k: v}),
+    )
+
+    async def record(event, data):
+        records.append(data)
+        return HookResult()
+
+    hooks.register('llm:request', record, priority=100)
+    install_request_redaction(coordinator, directory=tmp_path)
+
+    # 1. Secret in scalar wire fields must be redacted in emitted event.
+    await hooks.emit('llm:request', {
+        'provider': 'openai',
+        'raw': {
+            'purpose': 'run with super-secret-value-12345',
+            'tool_choice': 'api_key="inline-secret"',
+            'thinking': {'display': 'super-secret-value-12345'},
+            'reasoning': {'effort': 'super-secret-value-12345'},
+            'messages': [{'role': 'user', 'content': 'hi'}],
+        },
+    })
+    ev_json = json.dumps(records[0])
+    assert 'super-secret-value-12345' not in ev_json
+    assert 'inline-secret' not in ev_json
+    assert records[0]['message_count'] == 1
+
+    # 2. Metadata-only event (no raw keys) must STILL strip forged provider_payloads.
+    await hooks.emit('llm:request', {
+        'provider': 'openai',
+        'message_count': 1,
+        'provider_payloads': {'raw': {'sha256': 'a' * 64, 'bytes': 10, 'redacted': True, 'truncated': False}},
+    })
+    assert 'provider_payloads' not in records[1]
+
+
+def test_prune_provider_payloads_enforces_owned_names_locks_symlinks_and_cursor(tmp_path):
     home = tmp_path / 'app'
     home.mkdir()
     projects = tmp_path / 'projects'
+    ci1 = _write_session_ci(projects, '-proj', 'sess-1')
+    ci2 = _write_session_ci(projects, '-proj', 'sess-2')
     now = 1_800_000_000.0
-    old_mtime = now - 24 * 3600
-    fresh_mtime = now - 2 * 3600
 
-    aged_ci = _write_session_ci(projects, '-proj', 'aged-sess')
-    aged_events = aged_ci / 'events.jsonl'
-    raw_blob = 'R' * 20_000
-    lines = [
-        json.dumps({'event': 'session:start', 'workspace': 'w', 'timestamp': '2026-01-01T00:00:00Z', 'data': {'session_id': 'aged-sess'}}),
-        json.dumps({'event': 'llm:request', 'workspace': 'w', 'timestamp': '2026-01-01T00:00:01Z',
-                    'data': {'provider': 'openai', 'model': 'm1', 'raw': {'messages': [raw_blob]}, 'request_capture': {'redacted': True}}}),
-        json.dumps({'event': 'llm:response', 'workspace': 'w', 'timestamp': '2026-01-01T00:00:02Z',
-                    'data': {'provider': 'openai', 'model': 'm1', 'usage': {'input_tokens': 10}, 'raw_response': {'text': raw_blob}}}),
-        json.dumps({'event': 'tool:post', 'workspace': 'w', 'timestamp': '2026-01-01T00:00:03Z',
-                    'data': {'tool_name': 'read_file', 'result': 'keep-tool-result'}}),
-        'malformed-line-must-stay-verbatim',
-    ]
-    aged_events.write_text('\n'.join(lines) + '\n', encoding='utf-8')
-    os.utime(aged_events, (old_mtime, old_mtime))
-    before_stat = aged_events.stat()
+    old_info = save(ci1, {'body': 'old-' + 'x' * 500})
+    fresh_info = save(ci1, {'body': 'fresh-' + 'y' * 500})
+    old_path = ci1 / DIRECTORY / (old_info['sha256'] + '.json')
+    fresh_path = ci1 / DIRECTORY / (fresh_info['sha256'] + '.json')
 
-    # Active session >12h old must NOT be touched.
-    active_ci = _write_session_ci(projects, '-proj', 'active-sess')
-    active_events = active_ci / 'events.jsonl'
-    active_events.write_text(aged_events.read_text(encoding='utf-8'), encoding='utf-8')
-    os.utime(active_events, (old_mtime, old_mtime))
+    owned_tmp = ci1 / DIRECTORY / (TEMP_PREFIX + 'orphaned' + TEMP_SUFFIX)
+    owned_tmp.write_bytes(b'partial')
+    # Unowned files must NEVER be deleted even when aged.
+    unowned_json = ci1 / DIRECTORY / 'user-notes.json'
+    unowned_json.write_text('keep')
+    unowned_tmp = ci1 / DIRECTORY / 'tmp_other'
+    unowned_tmp.write_text('keep')
 
-    # Recent (<12h) session must NOT be touched.
-    fresh_ci = _write_session_ci(projects, '-proj', 'fresh-sess')
-    fresh_events = fresh_ci / 'events.jsonl'
-    fresh_events.write_text(aged_events.read_text(encoding='utf-8'), encoding='utf-8')
-    os.utime(fresh_events, (fresh_mtime, fresh_mtime))
+    outside = tmp_path / 'outside.json'
+    outside.write_text('keep-me')
+    link_path = ci1 / DIRECTORY / ('a' * 64 + '.json')
+    link_path.symlink_to(outside)
+
+    old_info2 = save(ci2, {'body': 'old2-' + 'z' * 500})
+    old_path2 = ci2 / DIRECTORY / (old_info2['sha256'] + '.json')
+
+    for p in (old_path, owned_tmp, unowned_json, unowned_tmp, old_path2):
+        os.utime(p, (now - 13 * 3600, now - 13 * 3600))
+    os.utime(fresh_path, (now - 2 * 3600, now - 2 * 3600))
+
+    # Hold lock on sess-2 so only sess-1 is pruned on pass 1.
+    with FileLock(str(ci2 / DIRECTORY / LOCK_NAME)):
+        res1 = prune_provider_payloads(projects, home=home, max_age_hours=DEFAULT_KEEP_HOURS, now=now)
+    assert res1['removed'] == 2
+    assert res1['reclaimedBytes'] == old_info['bytes'] + len(b'partial')
+    assert not old_path.exists() and not owned_tmp.exists()
+    assert fresh_path.exists() and unowned_json.exists() and unowned_tmp.exists()
+    assert outside.exists() and outside.read_text() == 'keep-me' and link_path.is_symlink()
+    assert old_path2.exists(), 'Locked directory must be skipped safely'
+
+    # After lock release, pass 2 reclaims sess-2.
+    res2 = prune_provider_payloads(projects, home=home, max_age_hours=DEFAULT_KEEP_HOURS, now=now)
+    assert res2['removed'] == 1
+    assert not old_path2.exists()
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='context_intelligence.prune inactive_only requires POSIX execution locks')
+def test_strip_aged_inline_delegates_to_ci_prune_and_protects_diagnostics_and_locks(tmp_path):
+    home = tmp_path / 'app'
+    home.mkdir()
+    projects = tmp_path / 'projects'
+    state_root = tmp_path / 'state'
+    state_root.mkdir(mode=0o700)
+
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+
+    # 1. Eligible aged inactive root session.
+    ev_ok = _create_inactive_root_fixture(projects, state_root, workspace, '11111111-1111-4111-8111-111111111111')
+    # 2. Aged session referenced by diagnostics/events.sqlite3 -> MUST be skipped.
+    ev_diag = _create_inactive_root_fixture(projects, state_root, workspace, '22222222-2222-4222-8222-222222222222')
+    # 3. Aged session with active .unified-append.lock -> MUST be skipped.
+    ev_locked = _create_inactive_root_fixture(projects, state_root, workspace, '33333333-3333-4333-8333-333333333333')
+    # 4. Aged session in active_session_ids -> MUST be skipped.
+    ev_active = _create_inactive_root_fixture(projects, state_root, workspace, '44444444-4444-4444-8444-444444444444')
+    # 5. Stale orphaned .events-strip-*.tmp file -> cleaned up.
+    orphan = ev_ok.parent / '.events-strip-old.tmp'
+    orphan.write_bytes(b'orphan')
+    old_ts = time.time() - 7200
+    os.utime(orphan, (old_ts, old_ts))
+
+    # Populate diagnostics/events.sqlite3 referencing ev_diag.
+    diag_dir = home / 'diagnostics'
+    diag_dir.mkdir()
+    with sqlite3.connect(diag_dir / 'events.sqlite3') as db:
+        db.execute('CREATE TABLE records(id TEXT PRIMARY KEY, data TEXT)')
+        db.execute('INSERT INTO records VALUES(?, ?)', ('r1', json.dumps({'$event': str(ev_diag), 'offset': 0})))
+        db.commit()
 
     # Fail-closed when active_session_ids is None.
-    assert strip_aged_inline_provider_payloads(home, projects, None, now=now)['removed'] == 0
+    assert strip_aged_inline_provider_payloads(home, projects, None, state_root=state_root)['removed'] == 0
 
-    res = strip_aged_inline_provider_payloads(home, projects, {'active-sess'}, max_age_hours=12, now=now)
+    with FileLock(str(ev_locked.parent / '.unified-append.lock')):
+        res = strip_aged_inline_provider_payloads(
+            home, projects, {'44444444-4444-4444-8444-444444444444'},
+            max_age_hours=12, state_root=state_root,
+        )
+
     assert res['removed'] == 1
-    assert res['reclaimedBytes'] > 35_000
-    assert res['moreWork'] is False
+    assert res['reclaimedBytes'] > 20_000
+    assert not orphan.exists()
 
-    # Original mtime preserved so sidebar recency does not jump.
-    after_stat = aged_events.stat()
-    assert abs(after_stat.st_mtime - before_stat.st_mtime) < 0.01
-    assert after_stat.st_size < before_stat.st_size - 35_000
-
-    # All non-raw events, usage, tool results, and malformed lines remain intact.
-    out_lines = aged_events.read_text(encoding='utf-8').splitlines()
-    assert len(out_lines) == 5
-    assert json.loads(out_lines[0])['event'] == 'session:start'
-    req = json.loads(out_lines[1])['data']
-    assert 'raw' not in req and req['model'] == 'm1' and req['request_capture']['rawStripped'] is True
-    resp = json.loads(out_lines[2])['data']
-    assert 'raw_response' not in resp and resp['usage'] == {'input_tokens': 10}
-    assert json.loads(out_lines[3])['data']['result'] == 'keep-tool-result'
-    assert out_lines[4] == 'malformed-line-must-stay-verbatim'
-
-    # Active and fresh sessions untouched.
-    assert raw_blob in active_events.read_text(encoding='utf-8')
-    assert raw_blob in fresh_events.read_text(encoding='utf-8')
-
-    # Second pass hits stamp cache and does zero rewrites.
-    res2 = strip_aged_inline_provider_payloads(home, projects, {'active-sess'}, max_age_hours=12, now=now)
-    assert res2 == {'removed': 0, 'reclaimedBytes': 0, 'moreWork': False}
+    # ev_ok was pruned via context_intelligence.prune (both request & response raw stripped, usage intact).
+    ok_lines = [json.loads(line) for line in ev_ok.read_text(encoding='utf-8').splitlines()]
+    assert len(ok_lines) == 2
+    assert 'raw' not in ok_lines[0]['data']
+    assert 'raw' not in ok_lines[1]['data']
+    assert ok_lines[1]['data']['usage'] == {'input_tokens': 11}
+    # Diagnostics-referenced, append-locked, and active sessions remain untouched.
+    assert 'R' * 100 in ev_diag.read_text(encoding='utf-8')
+    assert 'R' * 100 in ev_locked.read_text(encoding='utf-8')
+    assert 'R' * 100 in ev_active.read_text(encoding='utf-8')
 
 
-def test_storage_cleanup_defaults_enable_12h_retention_for_new_and_legacy_installs():
-    import sqlite3
-    from types import SimpleNamespace
-
-    assert storage_cleanup.DEFAULTS['providerPayloadKeepHours'] == 12
-    assert storage_cleanup.LEGACY_SAVED_DEFAULTS['providerPayloadKeepHours'] == 12
-
-    app = SimpleNamespace(db=sqlite3.connect(':memory:'))
+async def test_storage_cleanup_provider_payload_keep_hours_defaults_save_and_preset(tmp_path, monkeypatch):
+    manager, _, _ = manager_fixture(tmp_path, monkeypatch)
+    app = manager.service
+    app.data_dir = manager.home
+    app.update_manager = manager
+    app.db = sqlite3.connect(':memory:')
     app.db.execute('CREATE TABLE commands(id TEXT PRIMARY KEY, fingerprint TEXT, receipt TEXT)')
-    # Fresh installation gets 12h default.
+    app.lock = asyncio.Lock()
+    app.smart_tools = SimpleNamespace(state={'installations': [], 'servers': []})
+    app.operations = SimpleNamespace(expire_outputs=AsyncMock(return_value={'expired': 0, 'nextCursor': None}))
+    manager.wakeup = asyncio.Event()
+
+    # Fresh install defaults to 12h.
     assert storage_cleanup.policy(app)['providerPayloadKeepHours'] == 12
-    # Legacy installation with pre-existing saved policy also gets 12h default automatically.
+
+    # Legacy saved policy without key inherits 12h automatically.
     storage_cleanup.store(app, storage_cleanup.POLICY, {
         'revision': 2, 'enabled': True, 'keepDays': 7, 'maxUnusedBytes': 10 * 1024**3,
     })
     assert storage_cleanup.policy(app)['providerPayloadKeepHours'] == 12
 
+    # Save custom hours, then applyPreset preserves custom hours.
+    r1 = await storage_cleanup.dispatch(app, 'storage.cleanup.save', {
+        'expectedRevision': 2, 'enabled': True, 'keepDays': 7, 'maxUnusedBytes': 10 * 1024**3,
+        'providerPayloadKeepHours': 6,
+    }, 'ui', 'save-6h')
+    assert r1['result']['policy']['providerPayloadKeepHours'] == 6
 
-def test_app_housekeeping_run_sync_runs_both_provider_payload_sweeps(tmp_path):
-    home = tmp_path / 'app'
-    home.mkdir()
-    shared = tmp_path / 'shared'
-    ci = _write_session_ci(shared / 'projects', '-proj', 'old-sess')
-    info = save(ci, {'body': 'P' * 2000})
-    pfile = ci / DIRECTORY / (info['sha256'] + '.json')
-    old_ts = time.time() - 24 * 3600
-    os.utime(pfile, (old_ts, old_ts))
+    r2 = await storage_cleanup.dispatch(app, 'storage.cleanup.applyPreset', {
+        'expectedRevision': 3, 'preset': 'temporary-test-workspaces',
+    }, 'ui', 'preset-1')
+    assert r2['result']['policy']['providerPayloadKeepHours'] == 6
 
-    ev = ci / 'events.jsonl'
-    ev.write_text(json.dumps({
-        'event': 'llm:response', 'workspace': 'w', 'timestamp': '2026-01-01T00:00:00Z',
-        'data': {'provider': 'openai', 'model': 'm1', 'raw': {'text': 'Q' * 10_000}},
-    }) + '\n', encoding='utf-8')
-    os.utime(ev, (old_ts, old_ts))
+    # Explicit None disables provider payload expiry and survives save with omitted field.
+    r3 = await storage_cleanup.dispatch(app, 'storage.cleanup.save', {
+        'expectedRevision': 4, 'enabled': True, 'keepDays': 7, 'maxUnusedBytes': 10 * 1024**3,
+        'providerPayloadKeepHours': None,
+    }, 'ui', 'save-none')
+    assert r3['result']['policy']['providerPayloadKeepHours'] is None
 
-    summary = app_housekeeping.run_sync(
-        home, shared_home=shared, active_session_ids=set(),
-        provider_payload_keep_hours=12, budget_seconds=4.0,
-    )
-    assert summary['categories']['providerPayloads']['removed'] == 1
-    assert summary['categories']['agedInlineProviderPayloads']['removed'] == 1
-    assert not pfile.exists()
-    assert 'Q' * 100 not in ev.read_text(encoding='utf-8')
-
-
-def test_strip_single_events_file_aborts_on_toctou_append(tmp_path, monkeypatch):
-    ev = tmp_path / 'events.jsonl'
-    ev.write_text(json.dumps({
-        'event': 'llm:response', 'data': {'raw': {'text': 'X' * 5000}},
-    }) + '\n', encoding='utf-8')
-    initial_stat = os.lstat(ev)
-
-    real_fsync = os.fsync
-    appended = False
-
-    def append_during_fsync(fd):
-        nonlocal appended
-        real_fsync(fd)
-        if not appended:
-            appended = True
-            with ev.open('a', encoding='utf-8') as f:
-                f.write(json.dumps({'event': 'tool:post', 'data': {'result': 'live-append'}}) + '\n')
-
-    monkeypatch.setattr(os, 'fsync', append_during_fsync)
-    replaced, freed, _ = _strip_single_events_file(ev, initial_stat)
-    assert replaced is False and freed == 0
-    text = ev.read_text(encoding='utf-8')
-    assert 'live-append' in text
-    assert not list(tmp_path.glob('.events-strip-*'))
-
+    r4 = await storage_cleanup.dispatch(app, 'storage.cleanup.save', {
+        'expectedRevision': 5, 'enabled': True, 'keepDays': 14, 'maxUnusedBytes': 10 * 1024**3,
+    }, 'ui', 'save-omit')
+    assert r4['result']['policy']['providerPayloadKeepHours'] is None

@@ -257,8 +257,17 @@ def read_field(reference):
     if key in data:
         value = data[key]
     elif key in {'raw', 'raw_request', 'raw_response'}:
-        from .provider_payloads import open_record_from_data
-        with open_record_from_data(reference['path'], data, key)[0] as payload_stream:
+        from .provider_payloads import DETAIL_READ_MAX_BYTES, metadata as payload_metadata, open_record_from_data
+        pfiles = data.get('provider_payloads')
+        pinfo = payload_metadata(pfiles.get(key)) if isinstance(pfiles, dict) else None
+        if not pinfo:
+            raise ValueError('The provider recording is unavailable on this host.')
+        if pinfo['bytes'] > DETAIL_READ_MAX_BYTES:
+            return (
+                f'Recorded provider payload is {pinfo["bytes"]:,} bytes, which exceeds the '
+                f'{DETAIL_READ_MAX_BYTES:,}-byte inline viewer limit. Download the full recording instead.'
+            )
+        with open_record_from_data(reference['path'], data, key, pinfo['sha256'])[0] as payload_stream:
             value = json.load(payload_stream)
     else:
         raise ValueError('This recorded field is no longer available.')
@@ -528,9 +537,12 @@ class EventIndex:
                 node['requestInfo']['reasoning_effort'] = options['reasoning']['effort'][:100]
             if isinstance(options.get('thinking'), dict) and isinstance(options['thinking'].get('display'), str):
                 node['requestInfo'].setdefault('thinking_display', options['thinking']['display'][:100])
-            for extra_key in ('tool_count', 'reasoning_effort'):
-                if extra_key not in node['requestInfo'] and isinstance(data.get(extra_key), (str, int)):
-                    node['requestInfo'][extra_key] = data[extra_key]
+            if 'tool_count' not in node['requestInfo'] and type(data.get('tool_count')) is int:
+                node['requestInfo']['tool_count'] = data['tool_count']
+            if ('reasoning_effort' not in node['requestInfo']
+                    and isinstance(data.get('reasoning_effort'), str)
+                    and len(data['reasoning_effort']) <= 100):
+                node['requestInfo']['reasoning_effort'] = data['reasoning_effort']
             from .provider_payloads import metadata as payload_metadata
             pfiles = data.get('provider_payloads')
             has_ext_req = isinstance(pfiles, dict) and any(

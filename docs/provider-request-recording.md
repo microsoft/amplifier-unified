@@ -40,59 +40,70 @@ tool-result content), Gemini inline image parts, Ollama message images and OpenA
 image-generation results. Remote URLs, ordinary text containing data URLs or
 base64, tool arguments and image-shaped schema examples are not reclassified as
 image transport. Unknown adapter shapes retain the existing bounded capture
-behavior. The actual provider request, attachments and canonical transcript are
-unchanged. Historical recordings are not rewritten.
+behavior. The actual provider request, attachments and canonical transcript are unchanged.
 
 Unified scrubs recognizable credentials, including known credential environment
 values, before the community logging hook observes the diagnostic copy. It
 reads known environment credentials once per capture, rather than once per
 field or key. The next capture reads current values again, including rotations;
-no process-wide secret snapshot is retained. It limits each captured raw field
-to approximately one million characters (plus
-JSON formatting), bounds depth, and marks truncation. Redaction failure replaces
-the raw copy with a capture-unavailable marker; it does not interrupt inference
-or forward the unsanitized raw field. Neither redaction nor bounding modifies
-the actual provider request. Arbitrary private text is still private text;
-credential redaction is best effort, not a guarantee that a log is public-safe.
+no process-wide secret snapshot is retained. When a private capture directory
+is configured (normal app sessions), raw wire fields (`raw`, `raw_request`,
+`raw_response`) are externalized out of inline `events.jsonl` into private
+files beside the event log under `provider-payloads/<sha256>.json`, leaving a
+compact `provider_payloads` pointer and redacted scalar `requestInfo` metadata
+on the event line. When no capture directory is configured, the fallback inline
+path bounds each raw field to one million characters. Redaction failure
+replaces the raw copy with a capture-unavailable marker; it does not interrupt
+inference or forward the unsanitized raw field. Neither redaction nor bounding
+modifies the actual provider request. Arbitrary private text is still private
+text; credential redaction is best effort, not a guarantee that a log is
+public-safe.
 
-### Larger recordings and downloads
+### Externalized recordings, downloads, and automatic 12-hour expiry
 
-The one-million-character event preview keeps activity and conversation state
-bounded. When that preview truncates an emitted request or response, the host
-also saves a separate redacted JSON copy, with the same image fingerprints,
-beside that session's event log, in
-`provider-payloads/`. This copy permits up to 16 Mi characters (16,777,216),
-24 nesting levels and 64 MiB of encoded JSON. These are capture limits, not a
-promise that the provider exposes its complete wire payload.
+Externalizing raw wire bodies into `provider-payloads/` keeps `events.jsonl`
+compact and allows diagnostic wire bodies to expire independently of structured
+conversation history. Each saved file permits up to 16 Mi characters
+(16,777,216), 24 nesting levels and 64 MiB of encoded JSON, with the same image
+fingerprints and credential redaction. These are capture limits, not a promise
+that the provider exposes its complete wire payload.
 
-Expand a model call to download the larger recorded request or response without
-loading it into the transcript or JSON viewer. Each download identifies the
-root session, actual calling session (including delegates), call, provider,
-model, redaction and truncation. A capped recording is explicitly labelled
-**partial** and has `-partial` in its filename. Image fingerprinting is deliberate
-redaction, not size truncation; a **full** download still omits image transport. The smaller viewer and its copy
-button still show the event preview. Historical truncated events cannot gain a
-larger copy retroactively.
+Expand a model call to inspect a bounded inline view (up to 4 MiB) or download
+the full recorded request or response without loading it into the transcript.
+Each download identifies the root session, actual calling session (including
+delegates), call, provider, model, redaction and truncation. A capped recording
+is explicitly labelled **partial** and has `-partial` in its filename. Image
+fingerprinting is deliberate redaction, not size truncation; a **full**
+download still omits image transport.
 
-Downloads require normal host authentication and a matching canonical event
-reference. The host verifies the file's SHA-256 and length, then streams it in
-64 KiB chunks. Browser arguments cannot choose paths. Missing files produce an
-unavailable error; they are not reconstructed from chat history. Diagnostic I/O
-failure preserves the safe preview and does not stop inference.
+Downloads require normal host authentication, a matching canonical event
+reference, and the exact expected SHA-256 digest. The host verifies the file's
+SHA-256 and length, then streams it in 64 KiB chunks. Browser arguments cannot
+choose paths. Missing or expired files produce an unavailable error; they are
+not reconstructed from chat history. Diagnostic I/O failure preserves a small
+redacted fallback preview (4 KiB) and does not stop inference.
 
 Copies are private (files mode 600, directory mode 700), owned by native session
-storage and kept until that storage is removed. Disabling capture does not
-remove earlier copies. Existing bundle exporters and session-export formats
-may contain only the event preview, not these separate files. Use the model
-call's download for a portable copy, and treat it as private conversation data.
+storage, and expire automatically after **12 hours** by default
+(`providerPayloadKeepHours: 12` in Storage cleanup settings, enabled by default
+for both new and existing installations; configurable from 1 to 8,760 hours or
+`null` to disable). On POSIX, automatic housekeeping also invokes
+`context_intelligence.prune` (with `include_responses=True`, execution-lock
+fencing, deny-replay receipts, `.unified-append.lock`, and exclusion of logs
+currently referenced in `diagnostics/events.sqlite3`) to prune aged inline raw
+wire bodies from inactive legacy root `events.jsonl` files while preserving
+structured events, usage, tool calls, and `transcript.jsonl`. Existing bundle
+exporters and session-export formats contain only event metadata, not these
+separate diagnostic files. Use the model call's download for a portable copy
+within the retention window, and treat it as private conversation data.
 
-Some provider raw flags also enable response recording. The same redaction and
-preview/download limits apply to those raw response fields. Existing session logging and
-bundle exporters remain in control of storage and external delivery; this
-setting does not enable app forwarding or create a new destination. Shared
-event files keep their existing retention behavior and are not deleted when
-capture is disabled. The app's metadata-index retention limits do not delete
-native session logs.
+Some provider raw flags also enable response recording. The same redaction,
+externalization, download limits, and automatic expiry apply to those raw
+response fields. Existing session logging and bundle exporters remain in control
+of external delivery; this setting does not enable app forwarding or create a
+new destination. Structured transcripts and non-raw event metadata remain
+durable and are not deleted when capture is disabled or when diagnostic raw
+payloads expire.
 
 ## Adapter audit
 

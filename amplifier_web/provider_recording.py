@@ -127,15 +127,26 @@ _REQUEST_INFO_SCALARS = (
 )
 
 
+def _redact_scalar(value, *, max_len=512):
+    if isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        safe, _ = redact_request(value, limit=max_len)
+        return safe[:max_len] if isinstance(safe, str) else None
+    return None
+
+
 def _preserve_request_scalars(event, result, raw_value):
-    """Preserve tiny scalar request options on llm:request before popping raw."""
+    """Preserve tiny redacted scalar request options on llm:request before popping raw."""
     if event != 'llm:request' or not isinstance(raw_value, dict):
         return
     for name in _REQUEST_INFO_SCALARS:
         if name not in result and name in raw_value:
             val = raw_value[name]
-            if isinstance(val, (str, int, float, bool)) and (not isinstance(val, str) or len(val) <= 512):
-                result[name] = val
+            if isinstance(val, (bool, int, float)) or (isinstance(val, str) and len(val) <= 512):
+                safe = _redact_scalar(val, max_len=512)
+                if safe is not None:
+                    result[name] = safe
     if 'message_count' not in result:
         msgs = raw_value.get('messages', raw_value.get('input'))
         if isinstance(msgs, list):
@@ -145,11 +156,15 @@ def _preserve_request_scalars(event, result, raw_value):
     if 'reasoning_effort' not in result and isinstance(raw_value.get('reasoning'), dict):
         effort = raw_value['reasoning'].get('effort')
         if isinstance(effort, str):
-            result['reasoning_effort'] = effort[:100]
+            safe = _redact_scalar(effort, max_len=100)
+            if safe is not None:
+                result['reasoning_effort'] = safe
     if 'thinking_display' not in result and isinstance(raw_value.get('thinking'), dict):
         display = raw_value['thinking'].get('display')
         if isinstance(display, str):
-            result['thinking_display'] = display[:100]
+            safe = _redact_scalar(display, max_len=100)
+            if safe is not None:
+                result['thinking_display'] = safe
 
 
 def install_request_redaction(coordinator, *, directory=None):
@@ -189,11 +204,12 @@ def install_request_redaction(coordinator, *, directory=None):
         call = CURRENT_CALL.get()
         if isinstance(call, str) and call.startswith('llm:') and len(call) <= 512:
             result['unified_call_id'] = call
+        # A provider cannot supply trusted host file references, even on
+        # metadata-only events with no inline raw body.
+        result.pop('provider_payloads', None)
         fields = [key for key in ('raw', 'raw_request', 'raw_response') if key in data]
         if not fields:
             return HookResult(action='modify', data=result)
-        # A provider cannot supply trusted host file references.
-        result.pop('provider_payloads', None)
         truncated = False
         externalized = False
         capture_limit = MAX_CAPTURE_CHARS
@@ -202,7 +218,10 @@ def install_request_redaction(coordinator, *, directory=None):
                 # Externalize raw wire bodies to private TTL-managed files beside
                 # events.jsonl so append-only event logs stay compact and raw wire
                 # payloads can expire independently after the retention window.
-                _preserve_request_scalars(event, result, data[key])
+                try:
+                    _preserve_request_scalars(event, result, data[key])
+                except Exception:
+                    pass
                 result.pop(key, None)
                 from .provider_payloads import MAX_CHARS as PAYLOAD_MAX_CHARS, save
                 try:

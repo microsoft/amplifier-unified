@@ -77,11 +77,11 @@ def test_archive_limit_is_honest_and_temporary_files_are_removed(tmp_path, monke
     monkeypatch.setattr('amplifier_web.provider_payloads.MAX_CHARS', 300)
     info = save(tmp_path, {'input': 'x' * 1000})
     assert info['truncated']
-    assert len(list((tmp_path / DIRECTORY).iterdir())) == 1
+    assert len([p for p in (tmp_path / DIRECTORY).iterdir() if p.name != '.provider-payloads.lock']) == 1
     monkeypatch.setattr('amplifier_web.provider_payloads.MAX_BYTES', 1)
     with pytest.raises(ValueError, match='storage limit'):
         save(tmp_path, {'input': 'x' * 1000})
-    assert len(list((tmp_path / DIRECTORY).iterdir())) == 1
+    assert len([p for p in (tmp_path / DIRECTORY).iterdir() if p.name != '.provider-payloads.lock']) == 1
 
 
 async def test_download_is_authenticated_exact_and_attributed_to_child(aiohttp_client, tmp_path):
@@ -110,6 +110,7 @@ async def test_download_is_authenticated_exact_and_attributed_to_child(aiohttp_c
     assert len(result['payload']['input']) == 1_100_000
     for changes in ({'sessionId': 'unrelated'}, {'digest': 'b' * 64}, {'id': 'other'}, {'field': '../../secret'}):
         assert (await client.get(url, params={**args, **changes})).status == 400
+    assert (await client.get(url, params={k: v for k, v in args.items() if k != 'digest'})).status == 400
     reference = node['_eventFields']['request']
     (tmp_path / DIRECTORY / (info['sha256'] + '.json')).unlink()
     with pytest.raises(ValueError, match='unavailable'):
