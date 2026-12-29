@@ -647,13 +647,15 @@ def test_measured_application_depths_fit_under_the_longest_root():
         assert re.search(rf'\b{number}\b', design), number
 
 
-# Packaged consumer update layout on Windows:
-# - Compact (current): ``<root>\app\updates\a\<32 hex>\payload\runtime\<8 hex>\<file>``.
-# - Legacy (v0.145.x): ``<root>\app\updates\a\<32 hex>\payload\runtime\sources\<24 hex>\<file>``.
+# Packaged consumer update layout on Windows (two-step fleet rollout):
+# - Legacy / Step 1 default (v0.145.x upgrade bridge):
+#   ``<root>\app\updates\a\<32 hex>\payload\runtime\sources\<24 hex>\<file>``.
+# - Compact / Step 2 target (once hosts have the dual-format reader):
+#   ``<root>\app\updates\a\<32 hex>\payload\runtime\<8 hex>\<file>``.
 # Reclaiming 24 characters via ``runtime/<8 hex>`` keeps even the deepest live
 # module file (``session_transcript_tool.py``, 125 chars) strictly under 259
-# characters at ``MAX_ROOT`` (59), while ``PackagedRuntime.admit()`` continues
-# accepting legacy 24-hex runtimes and providing ``\\?\`` fallback when needed.
+# characters at ``MAX_ROOT`` (59), while ``PackagedRuntime.admit()`` accepts
+# both layouts and provides ``\\?\`` fallback when needed.
 PACKAGED_UPDATE_PAYLOAD_RELATIVE = f'app\\updates\\a\\{HEX32}\\payload'
 PACKAGED_UPDATE_SOURCE_PREFIX = f'{PACKAGED_UPDATE_PAYLOAD_RELATIVE}\\runtime\\{"f" * 8}'
 LEGACY_PACKAGED_UPDATE_SOURCE_PREFIX = f'{PACKAGED_UPDATE_PAYLOAD_RELATIVE}\\runtime\\sources\\{"f" * 24}'
@@ -683,8 +685,14 @@ def test_packaged_update_layout_path_budget():
     assert builder.WINDOWS_FOLDER_MAX_PATH == FOLDER_LIMIT == 247
     assert builder.WINDOWS_UPDATE_PAYLOAD_RELATIVE == PACKAGED_UPDATE_PAYLOAD_RELATIVE
     assert builder.WINDOWS_PAYLOAD_ROOT_MAX_LEN == length(PACKAGED_UPDATE_PAYLOAD_RELATIVE) == 114
-    assert builder.SOURCE_ROOT_PREFIX == 'runtime/'
-    assert builder.SOURCE_IDENTITY_LENGTH == 8
+    # Step 1 fleet rollout: writer defaults to legacy 24-hex roots so v0.145.x hosts can upgrade.
+    assert builder.DEFAULT_COMPACT_ROOTS is False
+    assert builder.LEGACY_SOURCE_ROOT_PREFIX == 'runtime/sources/'
+    assert builder.LEGACY_SOURCE_IDENTITY_LENGTH == 24
+    assert builder.COMPACT_SOURCE_ROOT_PREFIX == 'runtime/'
+    assert builder.COMPACT_SOURCE_IDENTITY_LENGTH == 8
+    assert builder.SOURCE_ROOT_PREFIX == 'runtime/sources/'
+    assert builder.SOURCE_IDENTITY_LENGTH == 24
 
     assert len(PACKAGED_NON_MODULE_DEEPEST) == 74
     assert len(PACKAGED_MODULE_DEEPEST) == MODULE_DEPTH == 125
@@ -704,12 +712,23 @@ def test_packaged_update_layout_path_budget():
     assert length(init_rel) == 242 and fits(FILE, init_rel)
 
     # Confirm the packaging helper agrees on exact worst-case file & folder lengths.
-    posix_member = 'runtime/' + 'f' * 8 + '/' + PACKAGED_MODULE_DEEPEST.replace('\\', '/')
-    assert builder.windows_packaged_path_lengths(posix_member) == (257, 230)
-    builder.check_windows_path_budget([posix_member])
+    posix_compact_member = 'runtime/' + 'f' * 8 + '/' + PACKAGED_MODULE_DEEPEST.replace('\\', '/')
+    assert builder.windows_packaged_path_lengths(posix_compact_member) == (257, 230)
+    assert builder.check_windows_path_budget([posix_compact_member], compact_roots=True) == []
 
-    # Historical legacy layout (runtime/sources/<24 hex>): exceeded MAX_PATH at 38 and 59
-    # (+24 chars longer than the compact layout).
+    # Legacy Step-1 layout (runtime/sources/<24 hex>): +24 chars longer than compact.
+    # check_windows_path_budget(..., compact_roots=False) verifies the compact projection
+    # fits (257/230 <= 259/247) and reports the temporary legacy overage cleanly.
+    posix_legacy_member = 'runtime/sources/' + 'f' * 24 + '/' + PACKAGED_MODULE_DEEPEST.replace('\\', '/')
+    assert builder.windows_packaged_path_lengths(posix_legacy_member) == (281, 254)
+    legacy_over = builder.check_windows_path_budget([posix_legacy_member], compact_roots=False)
+    assert len(legacy_over) == 1 and 'file=281/259, folder=254/247' in legacy_over[0]
+    with pytest.raises(ValueError, match='compact Windows MAX_PATH budget'):
+        builder.check_windows_path_budget(
+            ['runtime/sources/' + 'f' * 24 + '/modules/' + 'm' * 50 + '/' + 'f' * 66 + '.py'],
+            compact_roots=False,
+        )
+
     legacy_non_module_rel = f'{LEGACY_PACKAGED_UPDATE_SOURCE_PREFIX}\\{PACKAGED_NON_MODULE_DEEPEST}'
     legacy_module_rel = f'{LEGACY_PACKAGED_UPDATE_SOURCE_PREFIX}\\{PACKAGED_MODULE_DEEPEST}'
     legacy_init_rel = f'{LEGACY_PACKAGED_UPDATE_SOURCE_PREFIX}\\{PACKAGED_MODULE_INIT}'

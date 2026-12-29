@@ -103,7 +103,8 @@ def _update_selection_revision(selection: Path, uri: str, bindings: dict, revisi
     bindings[uri]["resolved_commit"] = revision
 
 
-def test_capture_sources_uses_compact_8_hex_root_and_prunes_non_runtime_trees(tmp_path):
+@pytest.mark.parametrize("compact_roots", [False, True])
+def test_capture_sources_rollout_roots_and_prunes_non_runtime_trees(tmp_path, compact_roots):
     source, selection, uri, wheel, bindings = source_input(tmp_path)
     deep_live_module = (
         "modules/tool-context-intelligence-transcript/"
@@ -148,14 +149,23 @@ def test_capture_sources_uses_compact_8_hex_root_and_prunes_non_runtime_trees(tm
     _update_selection_revision(selection, uri, bindings, revision)
 
     payload = tmp_path / "payload"
+    kwargs = {"compact_roots": True} if compact_roots else {}
     descriptor, _reqs = source_builder.capture_sources(
-        selection, payload, {"packaged-example": wheel}, bindings
+        selection, payload, {"packaged-example": wheel}, bindings, **kwargs
     )
     assert descriptor["sources"] == "runtime/sources.json"
     sources_doc = json.loads((payload / "runtime/sources.json").read_text())
     root_rel = sources_doc["sources"][0]["root"]
-    assert root_rel.startswith("runtime/") and len(root_rel) == len("runtime/") + 8
-    assert not root_rel.startswith("runtime/sources/")
+    if compact_roots:
+        assert root_rel.startswith("runtime/") and len(root_rel) == len("runtime/") + 8
+        assert not root_rel.startswith("runtime/sources/")
+        file_len, folder_len = source_builder.windows_packaged_path_lengths(f"{root_rel}/{deep_live_module}")
+        assert file_len == 257 < source_builder.WINDOWS_FILE_MAX_PATH
+        assert folder_len == 230 <= source_builder.WINDOWS_FOLDER_MAX_PATH
+    else:
+        # Step 1 default: backward-compatible runtime/sources/<24 hex> so existing
+        # v0.145.x hosts validate and upgrade cleanly to the dual-format reader.
+        assert root_rel.startswith("runtime/sources/") and len(root_rel) == len("runtime/sources/") + 24
 
     root_dir = payload / root_rel
     for rel in live_files:
@@ -163,14 +173,11 @@ def test_capture_sources_uses_compact_8_hex_root_and_prunes_non_runtime_trees(tm
     for rel in pruned_files:
         assert not (root_dir / rel).exists(), f"Non-runtime file should have been pruned: {rel}"
 
-    # Deepest live module file stays strictly under 259 chars at worst-case Windows MAX_ROOT=59.
-    file_len, folder_len = source_builder.windows_packaged_path_lengths(f"{root_rel}/{deep_live_module}")
-    assert file_len == 257 < source_builder.WINDOWS_FILE_MAX_PATH
-    assert folder_len == 230 <= source_builder.WINDOWS_FOLDER_MAX_PATH
 
-
-def test_capture_sources_detects_short_identity_collision(tmp_path, monkeypatch):
-    source_a, _sel, uri_a, wheel_a, bindings_a = source_input(tmp_path / "a" if (tmp_path / "a").mkdir() or True else tmp_path)
+@pytest.mark.parametrize("compact_roots", [False, True])
+def test_capture_sources_detects_short_identity_collision(tmp_path, monkeypatch, compact_roots):
+    (tmp_path / "a").mkdir()
+    source_a, _sel, uri_a, wheel_a, bindings_a = source_input(tmp_path / "a")
     source_b = tmp_path / "b" / "checkout"
     source_b.mkdir(parents=True)
     (source_b / "pyproject.toml").write_text('[project]\nname="packaged-second"\nversion="1.0.0"\ndependencies=[]\n')
@@ -198,16 +205,25 @@ def test_capture_sources_detects_short_identity_collision(tmp_path, monkeypatch)
     bindings = {**bindings_a, uri_b: {"resolved_commit": rev_b, "wheel_sha256": wheel_b.sha256}}
     wheels = {"packaged-example": wheel_a, "packaged-second": wheel_b}
 
-    monkeypatch.setattr(source_builder, "_source_identity_hash", lambda _base, _rev: "deadbeef")
+    def fake_hash(base, _rev, *, length=8):
+        if length == 8:
+            return "deadbeef"
+        return ("deadbeef" + ("1" * 16 if "packaged-example" in base else "2" * 16))[:length]
+
+    monkeypatch.setattr(source_builder, "_source_identity_hash", fake_hash)
     with pytest.raises(ValueError, match="identity collision"):
-        source_builder.capture_sources(selection, tmp_path / "payload", wheels, bindings)
+        source_builder.capture_sources(
+            selection, tmp_path / "payload", wheels, bindings, compact_roots=compact_roots
+        )
 
 
+@pytest.mark.parametrize("compact_roots", [False, True])
 @pytest.mark.parametrize("kind", ["file-over", "folder-over", "exact-fit"])
-def test_capture_sources_enforces_windows_max_path_budget(tmp_path, kind):
+def test_capture_sources_enforces_windows_max_path_budget(tmp_path, compact_roots, kind):
     source, selection, uri, wheel, bindings = source_input(tmp_path)
     # Worst-case Windows payload root (114) + '\' (1) + 'runtime/<8>' (16) + '\' (1) = 132.
     # Remaining budget: file <= 127 (259 - 132), parent folder <= 115 (247 - 132).
+    # Enforced in both compact_roots=True and compact_roots=False (compact projection).
     if kind == "file-over":
         # 128-char relative path -> worst-case file len 260 > 259 (folder len 190 <= 247).
         rel = "modules/" + "m" * 50 + "/" + "f" * 66 + ".py"
@@ -226,10 +242,167 @@ def test_capture_sources_enforces_windows_max_path_budget(tmp_path, kind):
 
     payload = tmp_path / "payload"
     if kind == "exact-fit":
-        source_builder.capture_sources(selection, payload, {"packaged-example": wheel}, bindings)
+        source_builder.capture_sources(
+            selection, payload, {"packaged-example": wheel}, bindings, compact_roots=compact_roots
+        )
         sources_doc = json.loads((payload / "runtime/sources.json").read_text())
         root_rel = sources_doc["sources"][0]["root"]
         assert (payload / root_rel / rel).is_file()
     else:
         with pytest.raises(ValueError, match="Windows MAX_PATH budget"):
-            source_builder.capture_sources(selection, payload, {"packaged-example": wheel}, bindings)
+            source_builder.capture_sources(
+                selection, payload, {"packaged-example": wheel}, bindings, compact_roots=compact_roots
+            )
+
+
+def test_capture_sources_protects_assets_referenced_by_bundle_behavior_profile_and_pyproject(tmp_path):
+    """Referenced runtime assets inside otherwise-excluded directories are never pruned."""
+    source, selection, uri, wheel, bindings = source_input(tmp_path)
+
+    # Update root bundle.md and pyproject.toml with live references into evals/ and tests/.
+    (source / "bundle.md").write_text(
+        "---\n"
+        "bundle:\n"
+        "  name: packaged-example\n"
+        "  version: 1.0.0\n"
+        "  description: Uses tests/unreferenced_prose.py only in prose\n"
+        "includes:\n"
+        "  - bundle: behaviors/eval-skills.yaml\n"
+        "  - bundle: evals/transitive-behavior.yaml\n"
+        "---\n"
+        "Follow @packaged-example:evals/context/rubric.md at runtime.\n"
+        "```\n"
+        "@packaged-example:tests/code_block_only.md\n"
+        "```\n"
+    )
+    (source / "pyproject.toml").write_text(
+        '[project]\n'
+        'name="packaged-example"\n'
+        'version="1.0.0"\n'
+        'dependencies=[]\n'
+        '[tool.hatch.build.targets.wheel.force-include]\n'
+        '"tests/runtime_data/schema.json" = "packaged_example/schema.json"\n'
+    )
+
+    files = {
+        # Live behavior referencing a skill file & directory inside evals/ plus a self-repo #subdirectory.
+        "behaviors/eval-skills.yaml": (
+            "bundle:\n"
+            "  name: eval-skills\n"
+            "  namespace_root: ..\n"
+            "tools:\n"
+            "  - module: tool-skills\n"
+            "    config:\n"
+            "      skills:\n"
+            "        - \"@packaged-example:evals/skills/example/SKILL.md\"\n"
+            "        - ../evals/skills/dir-skill\n"
+            "  - module: custom-mod\n"
+            "    source: git+https://github.com/example/packaged-example@main#subdirectory=evals/custom-mod\n"
+        ),
+        # Live profile referencing an agent inside evals/.
+        "profiles/default.yaml": (
+            "bundle:\n"
+            "  name: default-profile\n"
+            "agents:\n"
+            "  include:\n"
+            "    - evals/agents/grader.md\n"
+        ),
+        # Transitively included behavior inside evals/ referencing a file inside tests/.
+        "evals/transitive-behavior.yaml": (
+            "bundle:\n"
+            "  name: transitive-eval\n"
+            "context:\n"
+            "  include:\n"
+            "    - packaged-example:tests/shared/checklist.md\n"
+        ),
+        # Referenced assets (MUST be preserved):
+        "evals/skills/example/SKILL.md": "# Referenced eval skill\n",
+        "evals/skills/dir-skill/SKILL.md": "# Referenced dir skill\n",
+        "evals/skills/dir-skill/references/guide.md": "# Companion guide\n",
+        "evals/skills/dir-skill/__pycache__/ignored.pyc": "pyc",
+        "evals/custom-mod/__init__.py": "CUSTOM = True\n",
+        "evals/agents/grader.md": "# Grader agent\n",
+        "evals/context/rubric.md": "# Rubric\n",
+        "tests/shared/checklist.md": "# Checklist\n",
+        "tests/runtime_data/schema.json": '{"ok": true}\n',
+        # Declared sub-package rooted inside an otherwise-excluded directory (MUST be preserved,
+        # while its own nested unreferenced tests/ directory is still pruned):
+        "evals/my-pkg/pyproject.toml": '[project]\nname="eval-helper"\nversion="1.0.0"\ndependencies=[]\n',
+        "evals/my-pkg/eval_helper/__init__.py": "HELPER = 1\n",
+        "evals/my-pkg/tests/test_helper.py": "def test_helper(): pass\n",
+        # Unreferenced non-runtime files (MUST still be pruned):
+        "evals/harness/run.py": "# unreferenced eval harness\n",
+        "tests/test_example.py": "def test_ok(): pass\n",
+        "tests/unreferenced_prose.py": "# only mentioned in description prose\n",
+        "tests/code_block_only.md": "# only inside fenced code block\n",
+    }
+    revision = _commit_files(source, files)
+
+    wheel_helper = SimpleNamespace(version=Version("1.0.0"), sha256="e" * 64)
+    doc = json.loads(selection.read_text())
+    doc["sources"][0]["revision"] = revision
+    doc["sources"][0]["packages"].append({"path": "evals/my-pkg", "extras": []})
+    selection.write_text(json.dumps(doc))
+    bindings[uri]["resolved_commit"] = revision
+    bindings[f"{uri}#subdirectory=evals/my-pkg"] = {
+        "resolved_commit": revision,
+        "wheel_sha256": wheel_helper.sha256,
+    }
+
+    payload = tmp_path / "payload"
+    source_builder.capture_sources(
+        selection,
+        payload,
+        {"packaged-example": wheel, "eval-helper": wheel_helper},
+        bindings,
+    )
+    sources_doc = json.loads((payload / "runtime/sources.json").read_text())
+    root_dir = payload / sources_doc["sources"][0]["root"]
+
+    protected = [
+        "evals/transitive-behavior.yaml",
+        "evals/skills/example/SKILL.md",
+        "evals/skills/dir-skill/SKILL.md",
+        "evals/skills/dir-skill/references/guide.md",
+        "evals/custom-mod/__init__.py",
+        "evals/agents/grader.md",
+        "evals/context/rubric.md",
+        "tests/shared/checklist.md",
+        "tests/runtime_data/schema.json",
+        "evals/my-pkg/pyproject.toml",
+        "evals/my-pkg/eval_helper/__init__.py",
+    ]
+    for rel in protected:
+        assert (root_dir / rel).is_file(), f"Referenced runtime asset was pruned: {rel}"
+
+    pruned = [
+        "evals/skills/dir-skill/__pycache__/ignored.pyc",
+        "evals/my-pkg/tests/test_helper.py",
+        "evals/harness/run.py",
+        "tests/test_example.py",
+        "tests/unreferenced_prose.py",
+        "tests/code_block_only.md",
+    ]
+    for rel in pruned:
+        assert not (root_dir / rel).exists(), f"Unreferenced non-runtime file should have been pruned: {rel}"
+
+
+def test_capture_sources_fails_loudly_if_protected_referenced_asset_exceeds_budget(tmp_path):
+    """A referenced asset inside evals/ is protected, so if it blows MAX_PATH the build fails loudly."""
+    source, selection, uri, wheel, bindings = source_input(tmp_path)
+    over_budget_skill = "evals/skills/" + "s" * 55 + "/" + "n" * 55 + "/SKILL.md"
+    assert len(over_budget_skill) > 127
+
+    revision = _commit_files(source, {
+        "behaviors/eval.yaml": (
+            "bundle:\n"
+            "  name: eval-behavior\n"
+            "skills:\n"
+            f"  - {over_budget_skill}\n"
+        ),
+        over_budget_skill: "# Too deep\n",
+    })
+    _update_selection_revision(selection, uri, bindings, revision)
+
+    with pytest.raises(ValueError, match="Windows MAX_PATH budget"):
+        source_builder.capture_sources(selection, tmp_path / "payload", {"packaged-example": wheel}, bindings)
