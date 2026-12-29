@@ -1446,6 +1446,7 @@
     "accent-contrast",
     "canvas-reload",
     "retry-and-work-sync-boundary",
+    "approval-truncation",
     "last-reported-plan",
     "agent-chat-navigation",
     "agent-chat-navigation-settings",
