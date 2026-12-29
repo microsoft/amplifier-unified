@@ -591,3 +591,63 @@ races, request deduplication, cancellation occupancy, strict output, public nati
 block filtering and bounded history work. Parent integration owns real installed
 provider, DTU, browser journey and independent review evidence. Passing source
 tests alone is not live model, future multi-user, browser or release qualification.
+
+## Persistent lightbulb and explicit draft assistance amendment
+
+This amendment updates the v1 promises above for the simplified Chat helpers
+surface and persistent interactive composer lightbulb. Specifically, it
+supersedes the earlier v1 prohibitions on: (a) a manual request/retry control,
+(b) rejecting all suggestion work while **Suggested next messages** is Off
+(Off now governs automatic background work only), (c) refusing unsent drafts
+from the client (unsent drafts remain excluded from automatic background calls,
+and may be sent only on an explicit user click of the lightbulb), and
+(d) single-line-only output (preserved for ghost follow-ups, relaxed to
+sanitized multi-line Markdown for explicit draft assistance).
+
+### Behavior
+
+- **Automatic vs. manual availability (Option A):** Turning off **Suggested next
+  messages** stops automatic background requests after assistant replies while
+  keeping the composer lightbulb visible and clickable for explicit on-demand
+  requests whenever a helper model is configured.
+- **Blank composer (restore or generate):** Clicking the lightbulb restores a
+  previously dismissed suggestion for the current turn from local cache without
+  calling a model, or requests a fresh suggestion on demand if none exists.
+- **Visible ghost suggestion (cycle):** Clicking the lightbulb while an
+  unaccepted ghost suggestion is showing sends `manual:true` with bounded
+  previously declined suggestions for that turn (up to 5 items, 1,000 chars each)
+  so the helper generates a different follow-up without clobbering the prior
+  usable cached suggestion on empty, repeated, or failed responses.
+- **Composer with user text (explicit draft assistance):** Clicking the lightbulb
+  with unsent text in the composer explicitly sends that draft (up to 6,000
+  chars, never automatically while typing) together with bounded recent public
+  conversation context when inside an existing chat (supporting Turn 0 new chats
+  and busy chats) to generate a refined or newly drafted message. Draft
+  assistance uses a dedicated owner/request-ID-scoped in-memory store separate
+  from `suggestion_cache`, allows sanitized multi-line Markdown output
+  (normalizing line endings and stripping unsafe control/format/bidi/tag
+  characters while preserving `\n`, `\t`, ZWNJ, ZWJ, and emoji variation
+  selectors), and presents results in a non-destructive preview bar with explicit
+  acceptance (`Tab` on desktop when not in a list or selection, `Space` on touch,
+  or **Use**), durable one-tap **Undo / Restore my draft**, and **×** / `Esc`
+  dismissal. Inline quote-bearing drafts are excluded from draft replacement so
+  attributed quote blocks are never duplicated or moved.
+- **In-flight cancellation:** While any automatic or manual suggestion request is
+  pending, the lightbulb pulses and clicking it cancels the in-flight request.
+
+### Wire additions
+
+- `session.suggestion.request`: `sessionId` is optional (omitted for Turn 0
+  explicit draft assistance; required for ghost suggestions). Optional fields
+  `manual` (boolean), `draft` (string, max 6,000 chars, ignored unless
+  `manual:true`), and `declined` (array of up to 5 strings, max 1,000 chars each,
+  ignored unless `manual:true`).
+- `session.suggestion.status` and `session.suggestion.cancel`: `sessionId` is
+  optional. Private draft-assistance records require exact matching `requestId`,
+  authenticated browser/client owner, and `sessionId` (including `None`), are
+  bounded to 64 LRU entries with a 300-second settled TTL, never enter SQLite
+  `suggestion_cache`, and are never exposed to session-only status reads.
+- Active and settled manual requests remain pollable via `session.suggestion.status`
+  even when automatic suggestions are Off. Draft-assistance completions request
+  4,096 output tokens with a 60-second deadline (ghost completions keep 2,048
+  output tokens / 30 seconds).
