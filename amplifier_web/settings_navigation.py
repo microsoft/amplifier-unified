@@ -385,6 +385,80 @@ def _complete_actions(entry: dict) -> dict:
     return entry
 
 
+def _bash_command_safety_entry(registries=None):
+    base_crumbs = (
+        list(registries['breadcrumbs'])
+        if isinstance(registries, dict) and registries.get('breadcrumbs')
+        else ['Settings', 'Connected apps', 'Advanced', 'Module & source registries']
+    )
+    entry = {
+        'id': 'registries.bash-command-safety',
+        'label': 'Bash command safety (tool-bash)',
+        'breadcrumbs': [*base_crumbs, 'Bash command safety (tool-bash)'],
+        'pageId': registries['pageId'] if isinstance(registries, dict) and registries.get('pageId') else 'registries',
+        'scope': 'Global, project, or workspace-local settings (new sessions)',
+        'keywords': [
+            'bash',
+            'tool-bash',
+            'sudo',
+            'safety',
+            'safety_profile',
+            'safety_overrides',
+            'denied_commands',
+            'allowed_commands',
+            'command',
+            'command safety',
+            'privilege',
+            'privilege escalation',
+            'rm -rf',
+            'strict',
+            'standard',
+            'permissive',
+            'unrestricted',
+            'full access',
+        ],
+        'readActions': ['modules.list'],
+        'writeActions': ['modules.save', 'modules.remove'],
+        'moduleConfig': {
+            'section': 'tools',
+            'module': 'tool-bash',
+            'scopes': ['global', 'project', 'local'],
+            'takesEffect': 'new_sessions',
+            'keys': {
+                'safety_profile': "One of 'strict' (default), 'standard', 'permissive', or 'unrestricted'.",
+                'allowed_commands': (
+                    "Exact or narrow prefix command patterns allowed when safety_profile is 'standard' or "
+                    "'permissive' (for example ['sudo apt-get update']). Matches the entire command string before block rules."
+                ),
+                'denied_commands': "Additional custom command patterns to block (for example ['rm -rf *', 'curl * | bash']).",
+                'safety_overrides': (
+                    "Object with 'allow' (narrow exact/prefix patterns checked against the entire command string before block rules "
+                    "under 'standard' or 'permissive') and 'block' (additional blocked patterns)."
+                ),
+            },
+            'guidance': (
+                "Full access controls approval prompts and file boundaries, while tool-bash module configuration "
+                "independently controls blocked and allowed shell commands such as sudo and rm -rf. "
+                "The default safety_profile is 'strict', which enforces all built-in blocks and ignores allowlist overrides. "
+                "The 'permissive' profile retains core catastrophic blocks (rm -rf /, rm -fr /, fork bombs) while relaxing "
+                "sudo, su, rm -rf ~, dd, mkfs, device writes, passwd, chmod 777 /, and chown -R /; custom denied_commands "
+                "or safety_overrides.block can still be added. "
+                "The 'standard' profile enforces the same built-in blocks as 'strict' but honors allowed_commands and "
+                "safety_overrides.allow. Because allowlist patterns match the entire command string before block rules, "
+                "a broad wildcard such as 'sudo *' also exempts chained commands like 'sudo true; rm -rf /'; prefer narrow "
+                "exact or command-prefix patterns (for example ['sudo apt-get update']). "
+                "Save section='tools', module='tool-bash' via modules.save in global, project, or local scope "
+                "(authorized in Full access or with a 'modules' capability grant; takes effect in new sessions)."
+            ),
+        },
+    }
+    if isinstance(registries, dict):
+        for field in ('categoryId', 'categoryTitle', 'parent'):
+            if registries.get(field):
+                entry[field] = registries[field]
+    return _complete_actions(entry)
+
+
 def _fallback_entries():
     entries = []
     for page, labels in _FALLBACK_PAGES.items():
@@ -428,6 +502,7 @@ def _fallback_entries():
             'readActions': list(reads),
             'writeActions': list(writes),
         }))
+    entries.append(_bash_command_safety_entry())
     for target in NON_SETTINGS_NAVIGATION_TARGETS:
         entries.append(_complete_actions(copy.deepcopy(target)))
     return entries
@@ -627,6 +702,11 @@ def _entries_from_categories(value):
             'readActions': [],
             'writeActions': [],
         }))
+
+    if 'registries.bash-command-safety' not in seen:
+        registries = next((row for row in entries if row['id'] == 'registries'), None)
+        seen.add('registries.bash-command-safety')
+        entries.append(_bash_command_safety_entry(registries))
 
     for target in NON_SETTINGS_NAVIGATION_TARGETS:
         if target['id'] not in seen:
