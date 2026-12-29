@@ -19,6 +19,123 @@ from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
 
+SOURCE_ROOT_PREFIX = "runtime/"
+SOURCE_IDENTITY_LENGTH = 8
+WINDOWS_FILE_MAX_PATH = 259    # longest file path Windows accepts with LongPathsEnabled=0
+WINDOWS_FOLDER_MAX_PATH = 247  # longest folder path Windows creates with LongPathsEnabled=0
+WINDOWS_UPDATE_PAYLOAD_RELATIVE = f"app\\updates\\a\\{'f' * 32}\\payload"
+_MAX_ROOT_RE = re.compile(r"internal const int MaxRootLength=(\d+);")
+
+_NON_RUNTIME_TOP_DIRS = frozenset({
+    "tests",
+    "test",
+    "test-fixtures",
+    "evals",
+    "evaluations",
+    "benchmarks",
+    "amplifier-benchmark",
+    "conformance",
+    ".github",
+})
+_NON_RUNTIME_AMPLIFIER_SUBDIRS = frozenset({
+    "evaluations",
+    "evals",
+    "digital-twin-universe",
+    "tests",
+    "test",
+    "verification",
+})
+_NON_RUNTIME_MODULE_SUBDIRS = frozenset({
+    "tests",
+    "test",
+    "evals",
+    "evaluations",
+    "benchmarks",
+})
+_NON_RUNTIME_DOC_SUBDIRS = frozenset({
+    "lanes",
+    "patches",
+})
+
+
+def _read_windows_max_root() -> int:
+    bootstrap = Path(__file__).resolve().parent / "windows_bootstrap_native.cs"
+    match = _MAX_ROOT_RE.search(bootstrap.read_text(encoding="utf-8"))
+    if match is None:
+        raise RuntimeError("Could not read MaxRootLength from scripts/windows_bootstrap_native.cs")
+    return int(match.group(1))
+
+
+WINDOWS_MAX_ROOT = _read_windows_max_root()
+WINDOWS_PAYLOAD_ROOT_MAX_LEN = WINDOWS_MAX_ROOT + 1 + len(WINDOWS_UPDATE_PAYLOAD_RELATIVE)
+
+
+def _windows_utf16_len(value: str) -> int:
+    """Measure a path string in UTF-16 code units (Win32 MAX_PATH units)."""
+    return len(value.encode("utf-16-le", errors="surrogatepass")) // 2
+
+
+def is_non_runtime_source_path(relative_path: str) -> bool:
+    """Return True for non-runtime test/eval/conformance/CI paths pruned from packaged sources.
+
+    Scoped to explicit non-runtime structural directories so live bundle, behavior,
+    agent, skill, context, and Python module package files are never excluded.
+    """
+    parts = relative_path.split("/")
+    if len(parts) < 2:
+        return False
+    low = [part.lower() for part in parts]
+    if "__pycache__" in low[:-1]:
+        return True
+    if low[0] in _NON_RUNTIME_TOP_DIRS:
+        return True
+    if low[0] == ".amplifier" and len(low) >= 3 and low[1] in _NON_RUNTIME_AMPLIFIER_SUBDIRS:
+        return True
+    if low[0] == "modules" and len(low) >= 4 and low[2] in _NON_RUNTIME_MODULE_SUBDIRS:
+        return True
+    if low[0] == "docs" and len(low) >= 3 and low[1] in _NON_RUNTIME_DOC_SUBDIRS:
+        return True
+    return False
+
+
+def windows_packaged_path_lengths(member_relative: str) -> tuple[int, int]:
+    """Return (file_len, parent_folder_len) under the worst-case Windows update payload root."""
+    parent_relative = member_relative.rsplit("/", 1)[0] if "/" in member_relative else ""
+    file_len = WINDOWS_PAYLOAD_ROOT_MAX_LEN + 1 + _windows_utf16_len(member_relative)
+    folder_len = (
+        WINDOWS_PAYLOAD_ROOT_MAX_LEN + 1 + _windows_utf16_len(parent_relative)
+        if parent_relative
+        else WINDOWS_PAYLOAD_ROOT_MAX_LEN
+    )
+    return file_len, folder_len
+
+
+def _source_identity_hash(base: str, revision: str) -> str:
+    return hashlib.sha256((base + "\n" + revision).encode()).hexdigest()[:SOURCE_IDENTITY_LENGTH]
+
+
+def check_windows_path_budget(member_relatives: list[str]) -> None:
+    """Fail loudly if any packaged runtime file exceeds the Windows MAX_PATH budget."""
+    violations = []
+    for member_relative in member_relatives:
+        file_len, folder_len = windows_packaged_path_lengths(member_relative)
+        if file_len > WINDOWS_FILE_MAX_PATH or folder_len > WINDOWS_FOLDER_MAX_PATH:
+            violations.append((max(file_len - WINDOWS_FILE_MAX_PATH, folder_len - WINDOWS_FOLDER_MAX_PATH),
+                               file_len, folder_len, member_relative))
+    if violations:
+        violations.sort(reverse=True)
+        details = "; ".join(
+            f"{rel} (file={file_len}/{WINDOWS_FILE_MAX_PATH}, folder={folder_len}/{WINDOWS_FOLDER_MAX_PATH})"
+            for _, file_len, folder_len, rel in violations[:5]
+        )
+        suffix = f" (+{len(violations) - 5} more)" if len(violations) > 5 else ""
+        raise ValueError(
+            f"Packaged runtime source exceeds Windows MAX_PATH budget "
+            f"(worst-case payload root={WINDOWS_PAYLOAD_ROOT_MAX_LEN} at MaxRootLength={WINDOWS_MAX_ROOT}): "
+            f"{details}{suffix}"
+        )
+
+
 def capture_sources(selection: Path, payload: Path, wheels: dict, bindings: dict) -> tuple[dict, list[Requirement]]:
     from amplifier_web.consumer_runtime import source_identity
     from amplifier_web.consumer_bundles import _object, _path
@@ -33,7 +150,7 @@ def capture_sources(selection: Path, payload: Path, wheels: dict, bindings: dict
             or not isinstance(document["sources"], list) or not document["sources"]
             or len(document["sources"]) > 1024):
         raise ValueError("Invalid runtime source build selection")
-    records, requirements, identities = [], [], set()
+    records, requirements, identities, used_roots = [], [], set(), set()
     for row in document["sources"]:
         if not isinstance(row, dict) or set(row) != {"uri", "revision", "checkout", "packages"}:
             raise ValueError("Runtime source selection needs exact checkout and package inputs")
@@ -80,10 +197,11 @@ def capture_sources(selection: Path, payload: Path, wheels: dict, bindings: dict
         repository = base[4:].rsplit("@", 1)[0]
         if origin.removesuffix(".git") != repository.removesuffix(".git"):
             raise ValueError("Runtime source checkout belongs to a different repository")
-        identity = hashlib.sha256((base + "\n" + revision).encode()).hexdigest()[:24]
-        root_relative = "runtime/sources/" + identity
-        destination = payload / root_relative
-        destination.mkdir(parents=True)
+        identity = _source_identity_hash(base, revision)
+        root_relative = SOURCE_ROOT_PREFIX + identity
+        if root_relative in used_roots:
+            raise ValueError(f"Runtime source identity collision: {root_relative}")
+        used_roots.add(root_relative)
         # Git archive exports committed content only. Reject links, submodules
         # and export-ignore omission rather than claiming a complete snapshot.
         tracked = {}
@@ -97,6 +215,12 @@ def capture_sources(selection: Path, payload: Path, wheels: dict, bindings: dict
             if kind != b"blob" or mode not in {b"100644", b"100755"}:
                 raise ValueError("Runtime source contains a link or unresolved submodule")
             tracked[name] = (0o755 if mode == b"100755" else 0o644, _oid.decode("ascii"))
+        packaged_members = [
+            f"{root_relative}/{name}" for name in tracked if not is_non_runtime_source_path(name)
+        ]
+        check_windows_path_budget(packaged_members)
+        destination = payload / root_relative
+        destination.mkdir(parents=True)
         with tempfile.TemporaryFile() as archive:
             subprocess.run([*command, "archive", "--format=tar", revision], env=env,
                            stdout=archive, stderr=subprocess.DEVNULL, timeout=60, check=True)
@@ -109,6 +233,9 @@ def capture_sources(selection: Path, payload: Path, wheels: dict, bindings: dict
                     name = str(_path(member.name))
                     if not member.isfile() or name not in tracked or name in seen:
                         raise ValueError("Runtime source archive has unexpected content")
+                    if is_non_runtime_source_path(name):
+                        seen.add(name)
+                        continue
                     output = destination / name
                     output.parent.mkdir(parents=True, exist_ok=True)
                     blob = hashlib.sha1(b"blob " + str(member.size).encode() + b"\0", usedforsecurity=False)
@@ -131,6 +258,8 @@ def capture_sources(selection: Path, payload: Path, wheels: dict, bindings: dict
             path = package["path"]
             if path != ".":
                 _path(path)
+                if is_non_runtime_source_path(f"{path}/pyproject.toml"):
+                    raise ValueError(f"Source package path is in an excluded non-runtime directory: {path}")
             if path in package_paths or not isinstance(package["extras"], list):
                 raise ValueError("Duplicate or invalid source package selection")
             package_paths.add(path)

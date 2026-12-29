@@ -648,13 +648,15 @@ def test_measured_application_depths_fit_under_the_longest_root():
 
 
 # Packaged consumer update layout on Windows:
-# ``<root>\app\updates\a\<32 hex>\payload\runtime\sources\<24 hex>\<file>``.
-# Non-module bundle content (context, behaviors, agents, skills, bundle.*) is
-# read via ordinary paths (purpose="source") and must fit under MAX_ROOT.
-# Packaged Python modules (purpose="package") reach 260 characters even at a
-# 38-character root and 281 at MAX_ROOT, so PackagedRuntime.admit() returns
-# \\?\-prefixed paths for those packages on Windows.
-PACKAGED_UPDATE_SOURCE_PREFIX = f'app\\updates\\a\\{HEX32}\\payload\\runtime\\sources\\{"f" * 24}'
+# - Compact (current): ``<root>\app\updates\a\<32 hex>\payload\runtime\<8 hex>\<file>``.
+# - Legacy (v0.145.x): ``<root>\app\updates\a\<32 hex>\payload\runtime\sources\<24 hex>\<file>``.
+# Reclaiming 24 characters via ``runtime/<8 hex>`` keeps even the deepest live
+# module file (``session_transcript_tool.py``, 125 chars) strictly under 259
+# characters at ``MAX_ROOT`` (59), while ``PackagedRuntime.admit()`` continues
+# accepting legacy 24-hex runtimes and providing ``\\?\`` fallback when needed.
+PACKAGED_UPDATE_PAYLOAD_RELATIVE = f'app\\updates\\a\\{HEX32}\\payload'
+PACKAGED_UPDATE_SOURCE_PREFIX = f'{PACKAGED_UPDATE_PAYLOAD_RELATIVE}\\runtime\\{"f" * 8}'
+LEGACY_PACKAGED_UPDATE_SOURCE_PREFIX = f'{PACKAGED_UPDATE_PAYLOAD_RELATIVE}\\runtime\\sources\\{"f" * 24}'
 PACKAGED_NON_MODULE_DEEPEST = 'skills\\engineering-patterns\\references\\container-orchestration-patterns.md'
 PACKAGED_MODULE_DEEPEST = (
     'modules\\tool-context-intelligence-transcript\\'
@@ -667,20 +669,55 @@ PACKAGED_MODULE_INIT = (
 
 
 def test_packaged_update_layout_path_budget():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        'consumer_runtime_sources_budget', ROOT / 'scripts/consumer_runtime_sources.py'
+    )
+    builder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+
+    # Single source of truth: packaging math derives directly from MaxRootLength (59).
+    assert builder.WINDOWS_MAX_ROOT == MAX_ROOT == 59
+    assert builder.WINDOWS_FILE_MAX_PATH == FILE_LIMIT == 259
+    assert builder.WINDOWS_FOLDER_MAX_PATH == FOLDER_LIMIT == 247
+    assert builder.WINDOWS_UPDATE_PAYLOAD_RELATIVE == PACKAGED_UPDATE_PAYLOAD_RELATIVE
+    assert builder.WINDOWS_PAYLOAD_ROOT_MAX_LEN == length(PACKAGED_UPDATE_PAYLOAD_RELATIVE) == 114
+    assert builder.SOURCE_ROOT_PREFIX == 'runtime/'
+    assert builder.SOURCE_IDENTITY_LENGTH == 8
+
     assert len(PACKAGED_NON_MODULE_DEEPEST) == 74
     assert len(PACKAGED_MODULE_DEEPEST) == MODULE_DEPTH == 125
     assert len(PACKAGED_MODULE_INIT) == 110
-    # Non-module content fits under ordinary Win32 paths at MAX_ROOT (59).
+
+    # Compact layout: deepest live module file stays strictly under 259 at MAX_ROOT (59),
+    # and its parent folder stays well below FOLDER_LIMIT (247).
     non_module_rel = f'{PACKAGED_UPDATE_SOURCE_PREFIX}\\{PACKAGED_NON_MODULE_DEEPEST}'
-    assert fits(FILE, non_module_rel)
-    assert length(non_module_rel) == 230
-    # Deepest module source exceeds MAX_PATH at both a 5-char username root (38) and MAX_ROOT (59).
     module_rel = f'{PACKAGED_UPDATE_SOURCE_PREFIX}\\{PACKAGED_MODULE_DEEPEST}'
+    module_folder_rel = module_rel.rsplit('\\', 1)[0]
     init_rel = f'{PACKAGED_UPDATE_SOURCE_PREFIX}\\{PACKAGED_MODULE_INIT}'
-    assert length(module_rel, 38) == 260 and not fits(FILE, module_rel, 38)
-    assert length(init_rel, 38) == 245 and fits(FILE, init_rel, 38)
-    assert length(module_rel) == 281 and not fits(FILE, module_rel)
-    assert length(init_rel) == 266 and not fits(FILE, init_rel)
+    assert length(non_module_rel) == 206 and fits(FILE, non_module_rel)
+    assert length(module_rel, 38) == 236 and fits(FILE, module_rel, 38)
+    assert length(module_rel) == 257 and length(module_rel) < FILE_LIMIT and fits(FILE, module_rel)
+    assert length(module_folder_rel) == 230 and fits(FOLDER, module_folder_rel)
+    assert length(init_rel, 38) == 221 and fits(FILE, init_rel, 38)
+    assert length(init_rel) == 242 and fits(FILE, init_rel)
+
+    # Confirm the packaging helper agrees on exact worst-case file & folder lengths.
+    posix_member = 'runtime/' + 'f' * 8 + '/' + PACKAGED_MODULE_DEEPEST.replace('\\', '/')
+    assert builder.windows_packaged_path_lengths(posix_member) == (257, 230)
+    builder.check_windows_path_budget([posix_member])
+
+    # Historical legacy layout (runtime/sources/<24 hex>): exceeded MAX_PATH at 38 and 59
+    # (+24 chars longer than the compact layout).
+    legacy_non_module_rel = f'{LEGACY_PACKAGED_UPDATE_SOURCE_PREFIX}\\{PACKAGED_NON_MODULE_DEEPEST}'
+    legacy_module_rel = f'{LEGACY_PACKAGED_UPDATE_SOURCE_PREFIX}\\{PACKAGED_MODULE_DEEPEST}'
+    legacy_init_rel = f'{LEGACY_PACKAGED_UPDATE_SOURCE_PREFIX}\\{PACKAGED_MODULE_INIT}'
+    assert length(legacy_non_module_rel) == 230 and fits(FILE, legacy_non_module_rel)
+    assert length(legacy_module_rel, 38) == 260 and not fits(FILE, legacy_module_rel, 38)
+    assert length(legacy_init_rel, 38) == 245 and fits(FILE, legacy_init_rel, 38)
+    assert length(legacy_module_rel) == 281 and not fits(FILE, legacy_module_rel)
+    assert length(legacy_init_rel) == 266 and not fits(FILE, legacy_init_rel)
 
 
 def state_file_rows():
