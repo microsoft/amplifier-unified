@@ -2185,10 +2185,12 @@ def test_native_shortcut_that_another_program_holds_is_waited_for_and_the_wait_h
 
 
 def test_native_held_shortcut_that_changes_during_the_wait_refuses_when_the_hold_ends(native_uninstall):
-    """The held shortcut itself gets one more byte at the second wait, and the other program lets go at the third.
+    """The held shortcut itself gets one more byte at the second wait while held without delete sharing.
 
-    The next attempt of the pin opens the shortcut, reads its bytes again and
-    refuses them: nothing is removed, and the app is not asked to stop.
+    Because the next attempt pins the shortcut read-only before COM inspection
+    and removal pinning, it reads the changed bytes immediately after the second
+    wait and refuses them without waiting for the non-delete-sharing read hold
+    to end: nothing is removed, and the app is not asked to stop.
     """
     native, consumer = native_uninstall, native_uninstall.consumer
     path = native.folder / "Amplifier status.lnk"
@@ -2197,11 +2199,11 @@ def test_native_held_shortcut_that_changes_during_the_wait_refuses_when_the_hold
         with open(path, "ab") as stream:
             stream.write(b"\0")
     try:
-        native.at_wait[2], native.at_wait[3] = change, release
+        native.at_wait[2] = change
         with pytest.raises(consumer.Unfinished) as stopped:
             native.run()
         assert stopped.value.step == "entries-check" and type(stopped.value.error) is ValueError, stopped.value.error
-        assert native.waits.count(0.1) == 3 and not native.at_wait and not native.events
+        assert native.waits.count(0.1) == 2 and not native.at_wait and not native.events
         assert shell.registry(native.root) == native.registration
         assert {entry.name for entry in native.folder.iterdir()} == set(shell.LINKS)
     finally:
@@ -3073,10 +3075,31 @@ def test_removal_refuses_user_customized_or_corrupt_drifted_shortcut(versioned, 
     assert (path.read_bytes(), (saved.root / shell.FILE).read_bytes(), saved.state["registry"]) == before
 
 
+def _build_icon_env_block(target_ansi="", target_unicode="", *, terminate_ansi=True, terminate_unicode=True):
+    """Build a 788-byte (0x314) MS-SHLLINK IconEnvironmentDataBlock (0xA0000007)."""
+    ansi_raw = target_ansi.encode("latin-1")
+    if terminate_ansi:
+        ansi_buf = (ansi_raw + b"\x00").ljust(260, b"\x00")[:260]
+    else:
+        ansi_buf = ansi_raw.ljust(260, b"A")[:260]
+    uni_raw = target_unicode.encode("utf-16-le")
+    if terminate_unicode:
+        uni_buf = (uni_raw + b"\x00\x00").ljust(520, b"\x00")[:520]
+    else:
+        uni_buf = uni_raw.ljust(520, b"A")[:520]
+    return (0xA0000007, ansi_buf + uni_buf)
+
+
 @pytest.mark.parametrize("case", [
     "unknown-signature",
     "env-var-block",
-    "icon-env-block",
+    "icon-env-wrong-size",
+    "icon-env-unterminated-ansi",
+    "icon-env-unterminated-unicode",
+    "icon-env-empty-target",
+    "icon-env-wrong-target",
+    "icon-env-wrong-ansi-target",
+    "icon-env-traversal",
     "tracker-wrong-size",
     "special-folder-wrong-size",
     "known-folder-wrong-size",
@@ -3086,17 +3109,30 @@ def test_removal_refuses_user_customized_or_corrupt_drifted_shortcut(versioned, 
 def test_removal_refuses_non_allowlisted_or_malformed_extra_data_block(versioned, case):
     saved = versioned
     path = next(iter(saved.shortcuts))
+    expected_icon = saved.state["icons"][str(path)][0]
     blocks = {
         "unknown-signature": [(0xA00000FF, b"\x00" * 16)],
         "env-var-block": [(0xA0000001, b"\x00" * 780)],
-        "icon-env-block": [(0xA0000007, b"\x00" * 780)],
+        "icon-env-wrong-size": [(0xA0000007, b"\x00" * 764)],  # 772 != 788 (0x314)
+        "icon-env-unterminated-ansi": [_build_icon_env_block(
+            expected_icon, expected_icon, terminate_ansi=False)],
+        "icon-env-unterminated-unicode": [_build_icon_env_block(
+            expected_icon, expected_icon, terminate_unicode=False)],
+        "icon-env-empty-target": [_build_icon_env_block("", "")],
+        "icon-env-wrong-target": [_build_icon_env_block(
+            "C:\\evil\\custom.ico", "C:\\evil\\custom.ico")],
+        "icon-env-wrong-ansi-target": [_build_icon_env_block(
+            "C:\\evil\\custom.ico", expected_icon)],
+        "icon-env-traversal": [_build_icon_env_block(
+            str(Path(expected_icon).parent) + "\\sub\\..\\" + Path(expected_icon).name,
+            str(Path(expected_icon).parent) + "\\sub\\..\\" + Path(expected_icon).name)],
         "tracker-wrong-size": [(0xA0000003, b"\x00" * 80)],  # 88 != 96
         "special-folder-wrong-size": [(0xA0000005, b"\x00" * 12)],  # 20 != 16
         "known-folder-wrong-size": [(0xA000000B, b"\x00" * 16)],  # 24 != 28
         "property-store-too-short": [(0xA0000009, b"\x00" * 2)],  # 10 < 12
         "vista-idlist-too-short": [(0xA000000C, b"")],  # 8 < 10
     }[case]
-    path.write_bytes(_build_lnk_bytes(extra_blocks=blocks))
+    path.write_bytes(_build_lnk_bytes(link_flags=0x000040FF, extra_blocks=blocks))
     before = path.read_bytes(), (saved.root / shell.FILE).read_bytes(), dict(saved.state["registry"])
     with pytest.raises(ValueError):
         shell.remove(saved.root)
@@ -3104,12 +3140,17 @@ def test_removal_refuses_non_allowlisted_or_malformed_extra_data_block(versioned
     assert (path.read_bytes(), (saved.root / shell.FILE).read_bytes(), saved.state["registry"]) == before
 
 
-def test_removal_accepts_all_allowlisted_extra_data_blocks_and_flags(versioned):
+def test_removal_accepts_all_allowlisted_extra_data_blocks_and_flags(versioned, monkeypatch):
     saved = versioned
     path = next(iter(saved.shortcuts))
+    expected_icon = saved.state["icons"][str(path)][0]
+    expected_parent = str(Path(expected_icon).parent)
+    monkeypatch.setenv("USERPROFILE", expected_parent)
+    unexpanded_icon = "%USERPROFILE%\\" + Path(expected_icon).name
     allowed_flags = (
         0x000800FF
         | 0x00000100  # ForceNoLinkInfo
+        | 0x00004000  # HasExpIcon
         | 0x00040000  # ForceNoLinkTrack
         | 0x00100000  # DisableLinkPathTracking
         | 0x00200000  # DisableKnownFolderTracking
@@ -3122,6 +3163,7 @@ def test_removal_accepts_all_allowlisted_extra_data_blocks_and_flags(versioned):
         extra_blocks=[
             (0xA0000003, b"\x58\x00\x00\x00" + b"\x00" * 84),  # TrackerDataBlock (96B)
             (0xA0000005, b"\x00" * 8),                          # SpecialFolderDataBlock (16B)
+            _build_icon_env_block(unexpanded_icon, unexpanded_icon),  # IconEnvironmentDataBlock (788B)
             (0xA0000009, b"\x00" * 4),                          # PropertyStoreDataBlock (12B)
             (0xA000000B, b"\x00" * 20),                         # KnownFolderDataBlock (28B)
             (0xA000000C, b"\x00\x00"),                          # VistaAndAboveIDListDataBlock (10B)
@@ -3132,10 +3174,35 @@ def test_removal_accepts_all_allowlisted_extra_data_blocks_and_flags(versioned):
     assert saved.state["registry"] is None and not saved.state["pins"]
 
 
+def test_removal_accepts_real_windows_has_exp_icon_flags_and_refuses_iconless_icon_env(versioned):
+    saved = versioned
+    path = next(iter(saved.shortcuts))
+    expected_icon = saved.state["icons"][str(path)][0]
+    # Real Windows IShellLinkW shortcuts written with SetIconLocation carry LinkFlags=0x000040FF
+    # and an IconEnvironmentDataBlock (0xA0000007, 0x314 bytes).
+    raw_win_lnk = _build_lnk_bytes(
+        link_flags=0x000040FF,
+        extra_blocks=[_build_icon_env_block(expected_icon, expected_icon)],
+    )
+    assert shell._valid_drifted_shortcut_bytes(raw_win_lnk)
+    assert shell._valid_drifted_shortcut_bytes(raw_win_lnk, expected_icon=expected_icon)
+    # Non-ASCII TargetUnicode with lossy ANSI fallback still validates against TargetUnicode.
+    non_ascii_icon = "C:\\Users\\Ren\u00e9\\Amplifier\\favicon.ico"
+    non_ascii_lnk = _build_lnk_bytes(
+        link_flags=0x000040FF,
+        extra_blocks=[_build_icon_env_block("C:\\Users\\Ren?\\Amplifier\\favicon.ico", non_ascii_icon)],
+    )
+    assert shell._valid_drifted_shortcut_bytes(non_ascii_lnk, expected_icon=non_ascii_icon)
+    # Iconless receipts must refuse any IconEnvironmentDataBlock.
+    assert not shell._valid_drifted_shortcut_bytes(raw_win_lnk, expected_icon="")
+    path.write_bytes(raw_win_lnk)
+    assert shell.remove(saved.root)["shortcutsRemoved"]
+    assert saved.state["registry"] is None and not saved.state["pins"]
+
+
 @pytest.mark.parametrize("flag_name,flag_bit", [
     ("HasExpString", 0x00000200),
     ("Unused1", 0x00000800),
-    ("HasExpIcon", 0x00004000),
     ("NoPidlAlias", 0x00008000),
     ("Unused2", 0x00010000),
     ("PreferEnvironmentPath", 0x02000000),

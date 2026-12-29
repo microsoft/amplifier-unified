@@ -12,6 +12,7 @@ import ctypes as C
 from ctypes import wintypes as W
 import hashlib
 import json
+import ntpath
 import os
 from pathlib import Path
 
@@ -773,6 +774,7 @@ _SHLLINK_ALLOWED_FLAGS = (
     | 0x00000040  # HasIconLocation
     | 0x00000080  # IsUnicode
     | 0x00000100  # ForceNoLinkInfo
+    | 0x00004000  # HasExpIcon (set by IShellLinkW with IconEnvironmentDataBlock)
     | 0x00040000  # ForceNoLinkTrack
     | 0x00080000  # EnableTargetMetadata (set by IShellLinkW on Vista+)
     | 0x00100000  # DisableLinkPathTracking
@@ -782,13 +784,15 @@ _SHLLINK_ALLOWED_FLAGS = (
     | 0x01000000  # UnaliasOnSave
 )
 # Explicit allowlist of non-binding Windows Explorer/Start Menu ExtraData blocks
-# and their MS-SHLLINK exact or minimum sizes. Unknown or customization blocks
-# (Console, ConsoleFE, Darwin, EnvironmentVariable, IconEnvironment, Shim, etc.)
-# are refused.
+# (plus IconEnvironmentDataBlock, whose icon target paths are validated against
+# the expected icon alongside COM details) and their MS-SHLLINK exact or minimum
+# sizes. Unknown or customization/target-redirect blocks (Console, ConsoleFE,
+# Darwin, EnvironmentVariable, Shim, etc.) are refused.
 _SHLLINK_ALLOWED_EXTRA_EXACT = {
-    0xA0000003: 0x60,  # TrackerDataBlock (96 bytes)
-    0xA0000005: 0x10,  # SpecialFolderDataBlock (16 bytes)
-    0xA000000B: 0x1C,  # KnownFolderDataBlock (28 bytes)
+    0xA0000003: 0x60,   # TrackerDataBlock (96 bytes)
+    0xA0000005: 0x10,   # SpecialFolderDataBlock (16 bytes)
+    0xA0000007: 0x314,  # IconEnvironmentDataBlock (788 bytes)
+    0xA000000B: 0x1C,   # KnownFolderDataBlock (28 bytes)
 }
 _SHLLINK_ALLOWED_EXTRA_MIN = {
     0xA0000009: 12,  # PropertyStoreDataBlock (>= 12 bytes)
@@ -801,6 +805,60 @@ def _has_utf16le_nul(raw: bytes, start: int, end: int) -> bool:
         if raw[offset] == 0 and raw[offset + 1] == 0:
             return True
     return False
+
+
+def _decode_utf16le_z(raw: bytes, start: int, end: int) -> str | None:
+    for offset in range(start, end - 1, 2):
+        if raw[offset] == 0 and raw[offset + 1] == 0:
+            try:
+                return raw[start:offset].decode("utf-16-le")
+            except UnicodeDecodeError:
+                return None
+    return None
+
+
+def _expand_win_env(text: str) -> str:
+    env = {key.casefold(): value for key, value in os.environ.items()}
+    return re.sub(r"%([^%]+)%", lambda match: env.get(match.group(1).casefold(), match.group(0)), text)
+
+
+def _norm_win_path(text: str, *, expand_env: bool = False) -> str:
+    if not text:
+        return ""
+    value = (_expand_win_env(text) if expand_env else text).replace("/", "\\")
+    if ".." in value.split("\\"):
+        return "\x00"
+    return ntpath.normpath(value).casefold()
+
+
+def _valid_icon_env_block(raw: bytes, pos: int, expected_icon: str | None) -> bool:
+    """Validate MS-SHLLINK §2.5.7 IconEnvironmentDataBlock (788 bytes)."""
+    ansi_end = raw.find(b"\x00", pos + 8, pos + 268)
+    if ansi_end == -1:
+        return False
+    target_unicode = _decode_utf16le_z(raw, pos + 268, pos + 788)
+    if target_unicode is None:
+        return False
+    try:
+        target_ansi = raw[pos + 8 : ansi_end].decode("mbcs" if sys.platform == "win32" else "latin-1")
+    except UnicodeDecodeError:
+        return False
+    if expected_icon is None:
+        return True
+    if not expected_icon:
+        return False
+    expected_norm = _norm_win_path(expected_icon)
+    if target_unicode:
+        if _norm_win_path(target_unicode, expand_env=True) != expected_norm:
+            return False
+        if (
+            target_ansi
+            and target_unicode.isascii()
+            and _norm_win_path(target_ansi, expand_env=True) != expected_norm
+        ):
+            return False
+        return True
+    return _norm_win_path(target_ansi, expand_env=True) == expected_norm
 
 
 def _valid_link_info(raw: bytes, pos: int, total: int) -> int | None:
@@ -864,15 +922,16 @@ def _valid_link_info(raw: bytes, pos: int, total: int) -> int | None:
     return end
 
 
-def _valid_drifted_shortcut_bytes(raw: bytes) -> bool:
+def _valid_drifted_shortcut_bytes(raw: bytes, *, expected_icon: str | None = None) -> bool:
     """True only for a structurally intact MS-SHLLINK file with allowlisted metadata only.
 
     Accepts legitimate Windows OS metadata refreshes (target timestamps/size,
-    LinkTargetIDList PIDL metadata, valid LinkInfo, and allowlisted non-binding
+    LinkTargetIDList PIDL metadata, valid LinkInfo, and allowlisted Windows
     ExtraData blocks: TrackerDataBlock, SpecialFolderDataBlock,
+    IconEnvironmentDataBlock validated against expected_icon,
     PropertyStoreDataBlock, KnownFolderDataBlock, VistaAndAboveIDListDataBlock)
     while rejecting non-shortcut files, truncated/trailing bytes, unsupported
-    LinkFlags (elevation, shim, Darwin, environment-path expansion, etc.),
+    LinkFlags (elevation, shim, Darwin, target environment-path expansion, etc.),
     hotkey/window customizations, corrupt LinkInfo offsets, and any unknown or
     customization ExtraData block.
     """
@@ -946,6 +1005,8 @@ def _valid_drifted_shortcut_bytes(raw: bytes) -> bool:
         if signature in _SHLLINK_ALLOWED_EXTRA_EXACT:
             if block_size != _SHLLINK_ALLOWED_EXTRA_EXACT[signature]:
                 return False
+            if signature == 0xA0000007 and not _valid_icon_env_block(raw, pos, expected_icon):
+                return False
         elif signature in _SHLLINK_ALLOWED_EXTRA_MIN:
             if block_size < _SHLLINK_ALLOWED_EXTRA_MIN[signature]:
                 return False
@@ -974,7 +1035,7 @@ def _expected_shortcut_binding(root, row, python, args, *, legacy):
 
 
 def _verify_drifted_shortcut(path, raw, expected):
-    if not _valid_drifted_shortcut_bytes(raw):
+    if not _valid_drifted_shortcut_bytes(raw, expected_icon=expected["icon"]):
         raise ValueError("Owned private file changed; removal refused.")
     with shell_link() as link:
         actual = link.details(path)
