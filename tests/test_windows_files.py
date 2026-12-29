@@ -717,6 +717,45 @@ class SnapshotTests(unittest.TestCase):
                 pass
         self.assertEqual(list(api.handles), [1])
 
+    def test_pin_private_with_identity_binds_subsequent_removal_to_exact_object(self):
+        import hashlib
+        api = self.API()
+        pinned = self.pinned(api)
+        with self.assertRaises(ValueError):
+            with pinned.pin_private("key", limit=64, with_identity=1):
+                pass
+        with pinned.pin_private("key", limit=64, with_identity=True) as (raw, pinned_id):
+            self.assertEqual(raw, b"secret")
+            self.assertGreater(len(api.handles), 1)
+            self.assertEqual(pinned_id[0], (1, 0, 2))
+        self.assertEqual(list(api.handles), [1])
+        checksum = hashlib.sha256(b"secret").hexdigest()
+        # Equal-byte replacement with a different file index is refused.
+        api.file = {**api.file, "id": 3}
+        with self.assertRaisesRegex(PermissionError, "identity"):
+            with pinned.removal_private("key", checksum, expected_identity=pinned_id):
+                self.fail("equal bytes on a different object must not authorize removal")
+        # Matching object identity + bytes succeeds and discards the handle.
+        api.file["id"] = 2
+        with pinned.removal_private("key", checksum, expected_identity=pinned_id) as remove:
+            remove()
+        self.assertTrue(any(e[0] == "discard" for e in api.events))
+        self.assertEqual(list(api.handles), [1])
+
+    def test_pin_private_with_identity_refuses_mid_read_change(self):
+        api = self.API()
+        pinned = self.pinned(api)
+        original_read = api.read
+        def mutating_read(handle, *, limit):
+            raw = original_read(handle, limit=limit)
+            api.file["write"] = 99
+            return raw
+        api.read = mutating_read
+        with self.assertRaisesRegex(PermissionError, "changed during observation"):
+            with pinned.pin_private("key", limit=64, with_identity=True):
+                self.fail("mid-read identity drift must refuse")
+        self.assertEqual(list(api.handles), [1])
+
 
 class PublicationTests(unittest.TestCase):
     """Injected handles prove control flow, not NTFS semantics."""
@@ -1532,6 +1571,27 @@ class NativeTests(unittest.TestCase):
                 self.assertEqual(err.exception.winerror, 32)
             # After pin release, exact-byte removal_private succeeds.
             with pinned.removal_private(name, hashlib.sha256(content).hexdigest()) as remove:
+                remove()
+        self.assertFalse((self.path / name).exists())
+
+    def test_pin_private_with_identity_refuses_equal_byte_toctou_replacement_and_removes_same_object(self):
+        import hashlib
+        name, content = "pinned-id-shortcut.lnk", b"shortcut-bytes"
+        checksum = hashlib.sha256(content).hexdigest()
+        with wf.directory(self.path, owned_root=self.root) as pinned:
+            pinned.publish_private(name, content)
+            with pinned.pin_private(name, limit=65536, with_identity=True) as (raw, first_id):
+                self.assertEqual(raw, content)
+            # Atomic equal-byte replacement produces a new NTFS file object.
+            pinned.publish_private(name, content, replace=True)
+            with self.assertRaisesRegex(PermissionError, "identity"):
+                with pinned.removal_private(name, checksum, expected_identity=first_id):
+                    self.fail("equal-byte replacement must not match the earlier pinned identity")
+            # Re-pinning the current object captures its live identity and removes it.
+            with pinned.pin_private(name, limit=65536, with_identity=True) as (raw, second_id):
+                self.assertEqual(raw, content)
+                self.assertNotEqual(second_id, first_id)
+            with pinned.removal_private(name, checksum, expected_identity=second_id) as remove:
                 remove()
         self.assertFalse((self.path / name).exists())
 

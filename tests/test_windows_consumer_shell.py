@@ -31,7 +31,7 @@ def model(tmp_path, monkeypatch):
     programs = tmp_path / "Programs"
     programs.mkdir()
     folder = programs / ("Amplifier - " + shell.identity(root))
-    state = {"registry": None, "links": {}, "icons": {}, "calls": [], "pins": set(), "writes": []}
+    state = {"registry": None, "links": {}, "icons": {}, "details": {}, "calls": [], "pins": set(), "writes": []}
     monkeypatch.setattr(windows_files, "address", Path)
     monkeypatch.setattr(shell, "programs", lambda: programs)
     monkeypatch.setattr(shell, "SETTLE_SECONDS", 0)  # One attempt; the wait has its own test.
@@ -44,6 +44,10 @@ def model(tmp_path, monkeypatch):
             path.mkdir(parents=True, exist_ok=True)
         elif not path.is_dir() and not kwargs.get("allow_missing"):
             raise FileNotFoundError(path)
+        def file_identity(name):
+            st = os.lstat(path / name)
+            acl = state.get("acls", {}).get(str(path / name), "owner")
+            return ((st.st_dev, st.st_ino), st.st_size, st.st_mtime_ns, acl)
         def read(name, limit):
             raw = (path / name).read_bytes()
             assert len(raw) <= limit
@@ -52,17 +56,25 @@ def model(tmp_path, monkeypatch):
             with (path / name).open("xb") as stream:
                 stream.write(content)
         @contextmanager
-        def removal(name, digest):
-            if state.get("before_pin"):
+        def removal(name, digest, *, expected_identity=None):
+            if expected_identity is None and state.get("before_pin"):
                 state["before_pin"](path, name)
+            if state.get("before_removal_pin"):
+                state["before_removal_pin"](path, name)
+            if (path / name).is_symlink():
+                raise PermissionError("private-file path is a reparse point, hardlink, or wrong type")
             if hashlib.sha256(read(name, 65536)).hexdigest() != digest:
                 raise ValueError("Owned private file changed; removal refused.")
+            if expected_identity is not None and file_identity(name) != expected_identity:
+                raise PermissionError("Owned private file identity or ACL changed; removal refused")
             state["pins"].add(name)
             try:
                 def remove():
                     assert name in state["pins"]
                     if state.get("before_remove"):
                         state["before_remove"](name)
+                    if expected_identity is not None and file_identity(name) != expected_identity:
+                        raise PermissionError("Owned private file identity or ACL changed before removal")
                     if state.get("link_failure") == name:
                         raise OSError("The shortcut could not be deleted")
                     state["calls"].append(("remove", name))
@@ -71,15 +83,20 @@ def model(tmp_path, monkeypatch):
             finally:
                 state["pins"].remove(name)
         @contextmanager
-        def pin_private(name, *, limit):
+        def pin_private(name, *, limit, with_identity=False):
             if state.get("before_pin"):
                 state["before_pin"](path, name)
+            if (path / name).is_symlink():
+                raise PermissionError("private-file path is a reparse point, hardlink, or wrong type")
             raw = read(name, limit)
+            identity_val = file_identity(name) if with_identity else None
             state["pins"].add(name)
             try:
-                yield raw
+                yield (raw, identity_val) if with_identity else raw
             finally:
                 state["pins"].remove(name)
+                if with_identity and state.get("after_pin_private"):
+                    state["after_pin_private"](path, name)
         yield SimpleNamespace(read_private=read, pin_private=pin_private,
                               removal_private=removal, publish_private=publish)
     monkeypatch.setattr(windows_files, "directory", directory)
@@ -95,11 +112,31 @@ def model(tmp_path, monkeypatch):
         def create(path, python, args, cwd, *, icon=None):
             state["links"][str(path)] = (str(python), args)
             state["icons"][str(path)] = (str(icon), 0) if icon is not None else ("", 0)
+            state["details"][str(path)] = {
+                "cwd": str(cwd),
+                "description": "Amplifier - your Windows account",
+                "hotkey": 0,
+                "show": 1,
+            }
             path.write_bytes(json.dumps({"python": str(python), "args": args, "cwd": str(cwd),
                                         "icon": str(icon) if icon is not None else None}).encode())
         def read(path, *, with_icon=False):
             return state["links"][str(path)] + (state["icons"][str(path)] if with_icon else ())
-        yield SimpleNamespace(create=create, read=read)
+        def details(path):
+            target, args = state["links"][str(path)]
+            icon, icon_index = state["icons"][str(path)]
+            meta = state["details"].get(str(path), {})
+            return {
+                "target": target,
+                "args": args,
+                "cwd": meta.get("cwd", ""),
+                "description": meta.get("description", "Amplifier - your Windows account"),
+                "icon": icon,
+                "iconIndex": icon_index,
+                "hotkey": meta.get("hotkey", 0),
+                "show": meta.get("show", 1),
+            }
+        yield SimpleNamespace(create=create, read=read, details=details)
     monkeypatch.setattr(shell, "shell_link", link)
     def registry(root, values=None, *, remove=False):
         if remove:
@@ -168,7 +205,7 @@ def legacy_entries(versioned):
     old = current.with_name("Amplifier Unified - " + shell.identity(root))
     current.rename(old)
     (old / "Amplifier.lnk").rename(old / "Amplifier Unified.lnk")
-    for field in ("links", "icons"):
+    for field in ("links", "icons", "details"):
         state[field] = {str(old / ("Amplifier Unified.lnk" if Path(path).name == "Amplifier.lnk"
                                   else Path(path).name)): value for path, value in state[field].items()}
     row["folder"] = str(old)
@@ -2148,10 +2185,12 @@ def test_native_shortcut_that_another_program_holds_is_waited_for_and_the_wait_h
 
 
 def test_native_held_shortcut_that_changes_during_the_wait_refuses_when_the_hold_ends(native_uninstall):
-    """The held shortcut itself gets one more byte at the second wait, and the other program lets go at the third.
+    """The held shortcut itself gets one more byte at the second wait while held without delete sharing.
 
-    The next attempt of the pin opens the shortcut, reads its bytes again and
-    refuses them: nothing is removed, and the app is not asked to stop.
+    Because the next attempt pins the shortcut read-only before COM inspection
+    and removal pinning, it reads the changed bytes immediately after the second
+    wait and refuses them without waiting for the non-delete-sharing read hold
+    to end: nothing is removed, and the app is not asked to stop.
     """
     native, consumer = native_uninstall, native_uninstall.consumer
     path = native.folder / "Amplifier status.lnk"
@@ -2160,11 +2199,11 @@ def test_native_held_shortcut_that_changes_during_the_wait_refuses_when_the_hold
         with open(path, "ab") as stream:
             stream.write(b"\0")
     try:
-        native.at_wait[2], native.at_wait[3] = change, release
+        native.at_wait[2] = change
         with pytest.raises(consumer.Unfinished) as stopped:
             native.run()
         assert stopped.value.step == "entries-check" and type(stopped.value.error) is ValueError, stopped.value.error
-        assert native.waits.count(0.1) == 3 and not native.at_wait and not native.events
+        assert native.waits.count(0.1) == 2 and not native.at_wait and not native.events
         assert shell.registry(native.root) == native.registration
         assert {entry.name for entry in native.folder.iterdir()} == set(shell.LINKS)
     finally:
@@ -2659,7 +2698,7 @@ def test_native_repair_preserves_drifted_shortcut_metadata_and_keeps_removal_str
     assert _native_record(native.root) == expected
     assert shell.registry(native.root) == shell._typed_registry(expected['registry'])
     assert not (native.root / 'app/config/services' / shell.NOTE).exists()
-    # Destructive removal still refuses the drifted shortcut bytes.
+    # Destructive removal still refuses a shortcut whose working directory changed.
     with pytest.raises(ValueError, match='removal refused'):
         with shell.removal(native.root):
             pass
@@ -2722,4 +2761,815 @@ def test_native_explicit_finish_accepts_drifted_shortcut_bytes(native_uninstall,
     assert online._raw(root, online.uninstall.STARTED) is None and not path.exists()
     assert {item: item.read_bytes() for item in native.folder.iterdir()} == before
     assert shell.registry(root)['DisplayVersion'][0] == '2.0.0'
+    assert not native.events
+
+
+def _build_lnk_bytes(
+    *,
+    link_flags=0x000800FF,
+    access_time=133700000000000000,
+    write_time=133700000000000000,
+    file_size=4096,
+    icon_index=0,
+    show_cmd=1,
+    hotkey=0,
+    reserved=(0, 0, 0),
+    include_idlist=True,
+    include_linkinfo=True,
+    link_info=None,
+    strings=None,
+    extra_blocks=None,
+    terminal=0,
+    trailing=b"",
+):
+    """Build a minimal structurally valid MS-SHLLINK binary payload for unit tests."""
+    import struct
+    flags = link_flags
+    if include_idlist:
+        flags |= 0x01
+    else:
+        flags &= ~0x01
+    if include_linkinfo:
+        flags |= 0x02
+    else:
+        flags &= ~0x02
+    string_map = strings if strings is not None else {
+        0x04: "Amplifier - your Windows account",
+        0x08: "..\\pythonw.exe",
+        0x10: "C:\\workspace",
+        0x20: "-I -m amplifier_web.windows_consumer",
+        0x40: "C:\\favicon.ico",
+    }
+    for bit in (0x04, 0x08, 0x10, 0x20, 0x40):
+        if bit in string_map:
+            flags |= bit
+        else:
+            flags &= ~bit
+    header = bytearray(76)
+    struct.pack_into("<I", header, 0, 0x4C)
+    header[4:20] = shell._SHLLINK_CLSID
+    struct.pack_into("<IIQQQI", header, 20, flags, 0x20, access_time, access_time, write_time, file_size)
+    struct.pack_into("<iIHHII", header, 56, icon_index, show_cmd, hotkey, reserved[0], reserved[1], reserved[2])
+    body = bytearray(header)
+    if flags & 0x01:
+        item = struct.pack("<H", 6) + b"\x1f\x50\x00\x00"
+        idlist = item + struct.pack("<H", 0)
+        body += struct.pack("<H", len(idlist)) + idlist
+    if flags & 0x02:
+        if link_info is not None:
+            body += link_info
+        else:
+            # Spec-valid minimal LinkInfo: 28-byte header + NUL CommonPathSuffix at offset 28.
+            body += struct.pack("<IIIIIII", 29, 28, 0, 0, 0, 0, 28) + b"\x00"
+    is_unicode = bool(flags & 0x80)
+    for bit in (0x04, 0x08, 0x10, 0x20, 0x40):
+        if flags & bit:
+            text = string_map[bit]
+            encoded = text.encode("utf-16-le") if is_unicode else text.encode("latin-1")
+            body += struct.pack("<H", len(text)) + encoded
+    for signature, payload in (extra_blocks or ()):
+        body += struct.pack("<II", 8 + len(payload), signature) + payload
+    if terminal is not None:
+        body += struct.pack("<I", terminal)
+    body += trailing
+    return bytes(body)
+
+
+def test_removal_pins_read_only_before_com_on_fast_and_drifted_paths(versioned, monkeypatch):
+    saved = versioned
+    from amplifier_web import windows_files
+    original_dir = windows_files.directory
+    original_link = shell.shell_link
+    drifted_name = "Amplifier status.lnk"
+    drifted_path = Path(saved.row["folder"]) / drifted_name
+    drifted_path.write_bytes(_build_lnk_bytes(
+        access_time=133800000000000000,
+        extra_blocks=[(0xA0000003, b"\x58\x00\x00\x00" + b"\x00" * 84)],
+    ))
+    events = []
+    active_read_pins = set()
+
+    @contextmanager
+    def tracking_dir(path, **kwargs):
+        with original_dir(path, **kwargs) as owned:
+            orig_pin = owned.pin_private
+            orig_removal = owned.removal_private
+            @contextmanager
+            def pin_private(name, *, limit, with_identity=False):
+                with orig_pin(name, limit=limit, with_identity=with_identity) as value:
+                    events.append(("pin-enter", name, with_identity))
+                    active_read_pins.add(name)
+                    try:
+                        yield value
+                    finally:
+                        active_read_pins.remove(name)
+                        events.append(("pin-exit", name))
+            @contextmanager
+            def removal_private(name, digest, *, expected_identity=None):
+                events.append(("removal-enter", name, expected_identity is not None, name in active_read_pins))
+                with orig_removal(name, digest, expected_identity=expected_identity) as value:
+                    yield value
+            owned.pin_private = pin_private
+            owned.removal_private = removal_private
+            yield owned
+
+    @contextmanager
+    def tracking_link():
+        with original_link() as inner:
+            def read(target, **kw):
+                name = Path(target).name
+                events.append(("com-read", name, name in active_read_pins))
+                assert name in active_read_pins, "COM read must only run while read-only pin is active"
+                return inner.read(target, **kw)
+            def details(target):
+                name = Path(target).name
+                events.append(("com-details", name, name in active_read_pins))
+                assert name in active_read_pins, "COM details must only run while read-only pin is active"
+                return inner.details(target)
+            yield SimpleNamespace(create=inner.create, read=read, details=details)
+
+    monkeypatch.setattr(windows_files, "directory", tracking_dir)
+    monkeypatch.setattr(shell, "shell_link", tracking_link)
+    result = shell.remove(saved.root)
+    assert result["shortcutsRemoved"] and result["installedAppEntryRemoved"]
+    assert saved.state["registry"] is None and not saved.state["pins"]
+    for name in shell.LINKS:
+        per_name = [ev for ev in events if ev[1] == name]
+        if name == drifted_name:
+            assert per_name == [
+                ("pin-enter", name, True),
+                ("com-details", name, True),
+                ("pin-exit", name),
+                ("removal-enter", name, True, False),
+            ]
+        else:
+            assert per_name == [
+                ("pin-enter", name, True),
+                ("com-read", name, True),
+                ("pin-exit", name),
+                ("removal-enter", name, True, False),
+            ]
+
+
+def test_removal_accepts_metadata_drifted_shortcut_via_pinned_com_and_identity(uninstaller, monkeypatch):
+    state, folder = uninstaller.state, uninstaller.folder
+    drifted_path = folder / "Amplifier.lnk"
+    # Simulate Explorer/Start Menu/TrkWks refreshing header timestamps + adding
+    # TrackerDataBlock (0xA0000003) and PropertyStoreDataBlock (0xA0000009).
+    drifted = _build_lnk_bytes(
+        access_time=133800000000000000,
+        extra_blocks=[
+            (0xA0000003, b"\x58\x00\x00\x00" + b"\x00" * 84),
+            (0xA0000009, b"\x00" * 16),
+        ],
+    )
+    drifted_path.write_bytes(drifted)
+    seen_details_pinned = []
+    original_link = shell.shell_link
+
+    @contextmanager
+    def checking_link():
+        with original_link() as inner:
+            def details(target):
+                seen_details_pinned.append((Path(target).name, Path(target).name in state["pins"]))
+                return inner.details(target)
+            yield SimpleNamespace(create=inner.create, read=inner.read, details=details)
+
+    monkeypatch.setattr(shell, "shell_link", checking_link)
+    result = uninstaller.run()
+    assert result["ok"]
+    assert seen_details_pinned == [("Amplifier.lnk", True)]
+    assert state["task"] == "absent" and state["registry"] is None
+    assert not folder.exists() and not state["pins"]
+    assert json.loads((uninstaller.root / shell.FILE).read_text())["status"] == "removed"
+
+
+def test_removal_accepts_metadata_drifted_iconless_shortcut_and_refuses_added_icon(versioned):
+    saved = versioned
+    row = json.loads((saved.root / shell.FILE).read_text())
+    row["registry"].pop("DisplayIcon")
+    saved.state["registry"].pop("DisplayIcon")
+    for path in saved.shortcuts:
+        saved.state["icons"][str(path)] = ("", 0)
+    (saved.root / shell.FILE).write_text(json.dumps(row))
+    target_path = next(iter(saved.shortcuts))
+    target_path.write_bytes(_build_lnk_bytes(strings={
+        0x04: "Amplifier - your Windows account",
+        0x10: str(saved.root / "workspace"),
+        0x20: saved.state["links"][str(target_path)][1],
+    }))
+    # Adding a user icon on an iconless receipt must be refused.
+    saved.state["icons"][str(target_path)] = ("custom.ico", 0)
+    with pytest.raises(ValueError, match="removal refused"):
+        shell.remove(saved.root)
+    assert not saved.state["calls"] and saved.state["registry"] is not None
+    # With no icon (matching the iconless receipt), removal succeeds.
+    saved.state["icons"][str(target_path)] = ("", 0)
+    for other in saved.shortcuts:
+        if other != target_path:
+            other.write_bytes(_build_lnk_bytes(access_time=133800000000000001))
+    assert shell.remove(saved.root)["shortcutsRemoved"]
+    assert saved.state["registry"] is None and not saved.state["pins"]
+
+
+@pytest.mark.parametrize("description", [
+    "Amplifier Unified - your Windows account",
+    "Amplifier - your Windows account",
+])
+def test_legacy_rename_in_preserve_accepts_metadata_drifted_shortcut(legacy_entries, description):
+    old = legacy_entries
+    personal = old.old / "My note.txt"
+    personal.write_text("Not an app shortcut")
+    legacy_path = old.old / "Amplifier Unified.lnk"
+    old.state["details"][str(legacy_path)]["description"] = description
+    legacy_path.write_bytes(_build_lnk_bytes(
+        access_time=133900000000000000,
+        extra_blocks=[(0xA0000003, b"\x58\x00\x00\x00" + b"\x00" * 84)],
+    ))
+    result = shell.preserve(old.root, "2.0.0", home=old.home)
+    assert result["renamed"] is True and result["version"] == "2.0.0"
+    assert old.state["registry"]["DisplayName"] == "Amplifier"
+    assert (old.current / "Amplifier.lnk").is_file() and shell.listed(old.root)
+    assert sorted(path.name for path in old.old.iterdir()) == ["My note.txt"]
+    assert personal.read_text() == "Not an app shortcut"
+    assert not old.state["pins"]
+
+
+@pytest.mark.parametrize("customization", [
+    "target",
+    "args",
+    "cwd",
+    "description",
+    "icon",
+    "icon-index",
+    "hotkey-com",
+    "hotkey-header",
+    "show-com",
+    "show-header",
+    "run-as-user",
+    "run-with-shim",
+    "has-darwin-id",
+    "run-in-separate-process",
+    "shim-extra-block",
+    "darwin-extra-block",
+    "console-extra-block",
+    "console-fe-extra-block",
+    "trailing-nul",
+    "truncated",
+    "bad-reserved",
+    "non-shortcut",
+])
+def test_removal_refuses_user_customized_or_corrupt_drifted_shortcut(versioned, customization):
+    saved = versioned
+    path = next(iter(saved.shortcuts))
+    lnk = _build_lnk_bytes(access_time=133900000000000000)
+    if customization == "target":
+        saved.state["links"][str(path)] = ("C:\\other\\evil.exe", saved.state["links"][str(path)][1])
+    elif customization == "args":
+        saved.state["links"][str(path)] = (saved.state["links"][str(path)][0], "--custom-arg")
+    elif customization == "cwd":
+        saved.state["details"][str(path)]["cwd"] = str(saved.root / "custom-cwd")
+    elif customization == "description":
+        saved.state["details"][str(path)]["description"] = "My custom shortcut"
+    elif customization == "icon":
+        saved.state["icons"][str(path)] = ("C:\\custom\\icon.ico", 0)
+    elif customization == "icon-index":
+        saved.state["icons"][str(path)] = (saved.state["icons"][str(path)][0], 1)
+    elif customization == "hotkey-com":
+        saved.state["details"][str(path)]["hotkey"] = 0x0241
+    elif customization == "hotkey-header":
+        lnk = _build_lnk_bytes(hotkey=0x0241)
+    elif customization == "show-com":
+        saved.state["details"][str(path)]["show"] = 7
+    elif customization == "show-header":
+        lnk = _build_lnk_bytes(show_cmd=3)
+    elif customization == "run-as-user":
+        lnk = _build_lnk_bytes(link_flags=0x000800FF | 0x00002000)
+    elif customization == "run-with-shim":
+        lnk = _build_lnk_bytes(link_flags=0x000800FF | 0x00020000)
+    elif customization == "has-darwin-id":
+        lnk = _build_lnk_bytes(link_flags=0x000800FF | 0x00001000)
+    elif customization == "run-in-separate-process":
+        lnk = _build_lnk_bytes(link_flags=0x000800FF | 0x00000400)
+    elif customization == "shim-extra-block":
+        lnk = _build_lnk_bytes(extra_blocks=[(0xA0000008, b"\x00" * 16)])
+    elif customization == "darwin-extra-block":
+        lnk = _build_lnk_bytes(extra_blocks=[(0xA0000006, b"\x00" * 16)])
+    elif customization == "console-extra-block":
+        lnk = _build_lnk_bytes(extra_blocks=[(0xA0000002, b"\x00" * 16)])
+    elif customization == "console-fe-extra-block":
+        lnk = _build_lnk_bytes(extra_blocks=[(0xA0000004, b"\x00" * 4)])
+    elif customization == "trailing-nul":
+        lnk = _build_lnk_bytes(trailing=b"\x00")
+    elif customization == "truncated":
+        lnk = lnk[:-2]
+    elif customization == "bad-reserved":
+        lnk = _build_lnk_bytes(reserved=(1, 0, 0))
+    elif customization == "non-shortcut":
+        lnk = b"not a windows shell link"
+    path.write_bytes(lnk)
+    before = path.read_bytes(), (saved.root / shell.FILE).read_bytes(), dict(saved.state["registry"])
+    with pytest.raises(ValueError):
+        shell.remove(saved.root)
+    assert not saved.state["calls"] and not saved.state["pins"]
+    assert (path.read_bytes(), (saved.root / shell.FILE).read_bytes(), saved.state["registry"]) == before
+
+
+def _build_icon_env_block(target_ansi="", target_unicode="", *, terminate_ansi=True, terminate_unicode=True):
+    """Build a 788-byte (0x314) MS-SHLLINK IconEnvironmentDataBlock (0xA0000007)."""
+    ansi_raw = target_ansi.encode("latin-1")
+    if terminate_ansi:
+        ansi_buf = (ansi_raw + b"\x00").ljust(260, b"\x00")[:260]
+    else:
+        ansi_buf = ansi_raw.ljust(260, b"A")[:260]
+    uni_raw = target_unicode.encode("utf-16-le")
+    if terminate_unicode:
+        uni_buf = (uni_raw + b"\x00\x00").ljust(520, b"\x00")[:520]
+    else:
+        uni_buf = uni_raw.ljust(520, b"A")[:520]
+    return (0xA0000007, ansi_buf + uni_buf)
+
+
+@pytest.mark.parametrize("case", [
+    "unknown-signature",
+    "env-var-block",
+    "icon-env-wrong-size",
+    "icon-env-unterminated-ansi",
+    "icon-env-unterminated-unicode",
+    "icon-env-empty-target",
+    "icon-env-wrong-target",
+    "icon-env-wrong-ansi-target",
+    "icon-env-traversal",
+    "tracker-wrong-size",
+    "special-folder-wrong-size",
+    "known-folder-wrong-size",
+    "property-store-too-short",
+    "vista-idlist-too-short",
+])
+def test_removal_refuses_non_allowlisted_or_malformed_extra_data_block(versioned, case):
+    saved = versioned
+    path = next(iter(saved.shortcuts))
+    expected_icon = saved.state["icons"][str(path)][0]
+    blocks = {
+        "unknown-signature": [(0xA00000FF, b"\x00" * 16)],
+        "env-var-block": [(0xA0000001, b"\x00" * 780)],
+        "icon-env-wrong-size": [(0xA0000007, b"\x00" * 764)],  # 772 != 788 (0x314)
+        "icon-env-unterminated-ansi": [_build_icon_env_block(
+            expected_icon, expected_icon, terminate_ansi=False)],
+        "icon-env-unterminated-unicode": [_build_icon_env_block(
+            expected_icon, expected_icon, terminate_unicode=False)],
+        "icon-env-empty-target": [_build_icon_env_block("", "")],
+        "icon-env-wrong-target": [_build_icon_env_block(
+            "C:\\evil\\custom.ico", "C:\\evil\\custom.ico")],
+        "icon-env-wrong-ansi-target": [_build_icon_env_block(
+            "C:\\evil\\custom.ico", expected_icon)],
+        "icon-env-traversal": [_build_icon_env_block(
+            str(Path(expected_icon).parent) + "\\sub\\..\\" + Path(expected_icon).name,
+            str(Path(expected_icon).parent) + "\\sub\\..\\" + Path(expected_icon).name)],
+        "tracker-wrong-size": [(0xA0000003, b"\x00" * 80)],  # 88 != 96
+        "special-folder-wrong-size": [(0xA0000005, b"\x00" * 12)],  # 20 != 16
+        "known-folder-wrong-size": [(0xA000000B, b"\x00" * 16)],  # 24 != 28
+        "property-store-too-short": [(0xA0000009, b"\x00" * 2)],  # 10 < 12
+        "vista-idlist-too-short": [(0xA000000C, b"")],  # 8 < 10
+    }[case]
+    path.write_bytes(_build_lnk_bytes(link_flags=0x000040FF, extra_blocks=blocks))
+    before = path.read_bytes(), (saved.root / shell.FILE).read_bytes(), dict(saved.state["registry"])
+    with pytest.raises(ValueError):
+        shell.remove(saved.root)
+    assert not saved.state["calls"] and not saved.state["pins"]
+    assert (path.read_bytes(), (saved.root / shell.FILE).read_bytes(), saved.state["registry"]) == before
+
+
+def test_removal_accepts_all_allowlisted_extra_data_blocks_and_flags(versioned, monkeypatch):
+    saved = versioned
+    path = next(iter(saved.shortcuts))
+    expected_icon = saved.state["icons"][str(path)][0]
+    expected_parent = str(Path(expected_icon).parent)
+    monkeypatch.setenv("USERPROFILE", expected_parent)
+    unexpanded_icon = "%USERPROFILE%\\" + Path(expected_icon).name
+    allowed_flags = (
+        0x000800FF
+        | 0x00000100  # ForceNoLinkInfo
+        | 0x00004000  # HasExpIcon
+        | 0x00040000  # ForceNoLinkTrack
+        | 0x00100000  # DisableLinkPathTracking
+        | 0x00200000  # DisableKnownFolderTracking
+        | 0x00400000  # DisableKnownFolderAlias
+        | 0x00800000  # AllowLinkToLink
+        | 0x01000000  # UnaliasOnSave
+    )
+    path.write_bytes(_build_lnk_bytes(
+        link_flags=allowed_flags,
+        extra_blocks=[
+            (0xA0000003, b"\x58\x00\x00\x00" + b"\x00" * 84),  # TrackerDataBlock (96B)
+            (0xA0000005, b"\x00" * 8),                          # SpecialFolderDataBlock (16B)
+            _build_icon_env_block(unexpanded_icon, unexpanded_icon),  # IconEnvironmentDataBlock (788B)
+            (0xA0000009, b"\x00" * 4),                          # PropertyStoreDataBlock (12B)
+            (0xA000000B, b"\x00" * 20),                         # KnownFolderDataBlock (28B)
+            (0xA000000C, b"\x00\x00"),                          # VistaAndAboveIDListDataBlock (10B)
+        ],
+    ))
+    result = shell.remove(saved.root)
+    assert result["shortcutsRemoved"] and result["installedAppEntryRemoved"]
+    assert saved.state["registry"] is None and not saved.state["pins"]
+
+
+def test_removal_accepts_real_windows_has_exp_icon_flags_and_refuses_iconless_icon_env(versioned):
+    saved = versioned
+    path = next(iter(saved.shortcuts))
+    expected_icon = saved.state["icons"][str(path)][0]
+    # Real Windows IShellLinkW shortcuts written with SetIconLocation carry LinkFlags=0x000040FF
+    # and an IconEnvironmentDataBlock (0xA0000007, 0x314 bytes).
+    raw_win_lnk = _build_lnk_bytes(
+        link_flags=0x000040FF,
+        extra_blocks=[_build_icon_env_block(expected_icon, expected_icon)],
+    )
+    assert shell._valid_drifted_shortcut_bytes(raw_win_lnk)
+    assert shell._valid_drifted_shortcut_bytes(raw_win_lnk, expected_icon=expected_icon)
+    # Non-ASCII TargetUnicode with lossy ANSI fallback still validates against TargetUnicode.
+    non_ascii_icon = "C:\\Users\\Ren\u00e9\\Amplifier\\favicon.ico"
+    non_ascii_lnk = _build_lnk_bytes(
+        link_flags=0x000040FF,
+        extra_blocks=[_build_icon_env_block("C:\\Users\\Ren?\\Amplifier\\favicon.ico", non_ascii_icon)],
+    )
+    assert shell._valid_drifted_shortcut_bytes(non_ascii_lnk, expected_icon=non_ascii_icon)
+    # Iconless receipts must refuse any IconEnvironmentDataBlock.
+    assert not shell._valid_drifted_shortcut_bytes(raw_win_lnk, expected_icon="")
+    path.write_bytes(raw_win_lnk)
+    assert shell.remove(saved.root)["shortcutsRemoved"]
+    assert saved.state["registry"] is None and not saved.state["pins"]
+
+
+@pytest.mark.parametrize("flag_name,flag_bit", [
+    ("HasExpString", 0x00000200),
+    ("Unused1", 0x00000800),
+    ("NoPidlAlias", 0x00008000),
+    ("Unused2", 0x00010000),
+    ("PreferEnvironmentPath", 0x02000000),
+    ("KeepLocalIDListForUNCTarget", 0x04000000),
+    ("ReservedHighBit", 0x80000000),
+])
+def test_removal_refuses_unsupported_link_flags(versioned, flag_name, flag_bit):
+    saved = versioned
+    path = next(iter(saved.shortcuts))
+    path.write_bytes(_build_lnk_bytes(link_flags=0x000800FF | flag_bit))
+    before = path.read_bytes(), (saved.root / shell.FILE).read_bytes(), dict(saved.state["registry"])
+    with pytest.raises(ValueError):
+        shell.remove(saved.root)
+    assert not saved.state["calls"] and not saved.state["pins"]
+    assert (path.read_bytes(), (saved.root / shell.FILE).read_bytes(), saved.state["registry"]) == before
+
+
+def _build_local_link_info(*, unicode_header=False):
+    import struct
+    header_size = 36 if unicode_header else 28
+    vol = struct.pack("<IIII", 17, 3, 0x12345678, 16) + b"\x00"
+    local_path = b"C:\\Amplifier\\pythonw.exe\x00"
+    suffix = b"\x00"
+    vol_off = header_size
+    local_off = vol_off + len(vol)
+    suffix_off = local_off + len(local_path)
+    body = vol + local_path + suffix
+    if unicode_header:
+        local_u = "C:\\Amplifier\\pythonw.exe\x00".encode("utf-16-le")
+        suffix_u = "\x00".encode("utf-16-le")
+        local_u_off = suffix_off + len(suffix)
+        suffix_u_off = local_u_off + len(local_u)
+        body += local_u + suffix_u
+        total = header_size + len(body)
+        return struct.pack("<IIIIIIIII", total, header_size, 0x01, vol_off, local_off, 0,
+                           suffix_off, local_u_off, suffix_u_off) + body
+    total = header_size + len(body)
+    return struct.pack("<IIIIIII", total, header_size, 0x01, vol_off, local_off, 0, suffix_off) + body
+
+
+@pytest.mark.parametrize("kind", ["local-ansi", "local-unicode", "network"])
+def test_removal_accepts_valid_link_info_layouts(versioned, kind):
+    import struct
+    saved = versioned
+    path = next(iter(saved.shortcuts))
+    if kind == "local-ansi":
+        info = _build_local_link_info(unicode_header=False)
+    elif kind == "local-unicode":
+        info = _build_local_link_info(unicode_header=True)
+    else:
+        net = struct.pack("<IIIII", 21, 0, 20, 0, 0) + b"\x00"
+        suffix = b"\x00"
+        total = 28 + len(net) + len(suffix)
+        info = struct.pack("<IIIIIII", total, 28, 0x02, 0, 0, 28, 28 + len(net)) + net + suffix
+    path.write_bytes(_build_lnk_bytes(link_info=info))
+    assert shell.remove(saved.root)["shortcutsRemoved"]
+    assert saved.state["registry"] is None and not saved.state["pins"]
+
+
+@pytest.mark.parametrize("corrupt_kind", [
+    "header-too-small",
+    "header-invalid-gap",
+    "header-exceeds-size",
+    "undefined-flags",
+    "bad-volume-id-offset",
+    "bad-volume-id-size",
+    "bad-local-base-path-offset",
+    "unterminated-local-base-path",
+    "nonzero-local-when-flag-clear",
+    "bad-common-net-offset",
+    "bad-common-net-size",
+    "nonzero-net-when-flag-clear",
+    "bad-common-path-suffix-offset",
+    "unterminated-common-path-suffix",
+    "bad-local-unicode-offset",
+    "bad-suffix-unicode-offset",
+])
+def test_removal_refuses_corrupt_link_info_offsets_or_header(versioned, corrupt_kind):
+    import struct
+    saved = versioned
+    path = next(iter(saved.shortcuts))
+    if corrupt_kind == "header-too-small":
+        info = struct.pack("<IIIIIII", 29, 24, 0, 0, 0, 0, 28) + b"\x00"
+    elif corrupt_kind == "header-invalid-gap":
+        info = struct.pack("<IIIIIII", 33, 32, 0, 0, 0, 0, 32) + b"\x00" * 5
+    elif corrupt_kind == "header-exceeds-size":
+        info = struct.pack("<IIIIIII", 29, 36, 0, 0, 0, 0, 28) + b"\x00"
+    elif corrupt_kind == "undefined-flags":
+        info = struct.pack("<IIIIIII", 29, 28, 0x04, 0, 0, 0, 28) + b"\x00"
+    elif corrupt_kind == "bad-volume-id-offset":
+        info = struct.pack("<IIIIIII", 48, 28, 0x01, 40, 44, 0, 47) + b"\x00" * 20
+    elif corrupt_kind == "bad-volume-id-size":
+        vol = struct.pack("<IIII", 99, 3, 0, 16) + b"\x00"
+        info = struct.pack("<IIIIIII", 28 + len(vol) + 2, 28, 0x01, 28, 28 + len(vol), 0, 28 + len(vol) + 1) + vol + b"\x00\x00"
+    elif corrupt_kind == "bad-local-base-path-offset":
+        vol = struct.pack("<IIII", 17, 3, 0, 16) + b"\x00"
+        info = struct.pack("<IIIIIII", 28 + len(vol) + 1, 28, 0x01, 28, 99, 0, 28 + len(vol)) + vol + b"\x00"
+    elif corrupt_kind == "unterminated-local-base-path":
+        vol = struct.pack("<IIII", 17, 3, 0, 16) + b"\x00"
+        info = struct.pack("<IIIIIII", 28 + len(vol) + 4, 28, 0x01, 28, 28 + len(vol), 0, 28 + len(vol) + 3) + vol + b"ABCD"
+    elif corrupt_kind == "nonzero-local-when-flag-clear":
+        info = struct.pack("<IIIIIII", 29, 28, 0, 28, 0, 0, 28) + b"\x00"
+    elif corrupt_kind == "bad-common-net-offset":
+        info = struct.pack("<IIIIIII", 49, 28, 0x02, 0, 0, 40, 48) + b"\x00" * 21
+    elif corrupt_kind == "bad-common-net-size":
+        net = struct.pack("<IIIII", 99, 0, 20, 0, 0) + b"\x00"
+        info = struct.pack("<IIIIIII", 28 + len(net) + 1, 28, 0x02, 0, 0, 28, 28 + len(net)) + net + b"\x00"
+    elif corrupt_kind == "nonzero-net-when-flag-clear":
+        info = struct.pack("<IIIIIII", 29, 28, 0, 0, 0, 28, 28) + b"\x00"
+    elif corrupt_kind == "bad-common-path-suffix-offset":
+        info = struct.pack("<IIIIIII", 29, 28, 0, 0, 0, 0, 99) + b"\x00"
+    elif corrupt_kind == "unterminated-common-path-suffix":
+        info = struct.pack("<IIIIIII", 29, 28, 0, 0, 0, 0, 28) + b"X"
+    elif corrupt_kind == "bad-local-unicode-offset":
+        vol = struct.pack("<IIII", 17, 3, 0, 16) + b"\x00"
+        body = vol + b"C:\\x\x00\x00"
+        info = struct.pack("<IIIIIIIII", 36 + len(body), 36, 0x01, 36, 36 + len(vol), 0,
+                           36 + len(vol) + 5, 999, 0) + body
+    else:
+        body = b"\x00"
+        info = struct.pack("<IIIIIIIII", 36 + len(body), 36, 0, 0, 0, 0, 36, 0, 999) + body
+    path.write_bytes(_build_lnk_bytes(link_info=info))
+    before = path.read_bytes(), (saved.root / shell.FILE).read_bytes(), dict(saved.state["registry"])
+    with pytest.raises(ValueError):
+        shell.remove(saved.root)
+    assert not saved.state["calls"] and not saved.state["pins"]
+    assert (path.read_bytes(), (saved.root / shell.FILE).read_bytes(), saved.state["registry"]) == before
+
+
+def test_removal_fast_path_refuses_toctou_swap_and_retries_removal_pin_hold(uninstaller, monkeypatch):
+    state, folder = uninstaller.state, uninstaller.folder
+    path = folder / "Amplifier status.lnk"
+    original_bytes = path.read_bytes()
+    # 1. Swap equal bytes to a new inode between read-only pin and removal_private on fast path.
+    def swap_same_bytes(dir_path, name):
+        if name == path.name:
+            replacement = dir_path / "swap.tmp"
+            replacement.write_bytes(original_bytes)
+            os.replace(replacement, dir_path / name)
+    state["after_pin_private"] = swap_same_bytes
+    with pytest.raises(uninstaller.consumer.Unfinished) as stopped:
+        uninstaller.run()
+    assert stopped.value.step == "entries-check" and isinstance(stopped.value.error, PermissionError)
+    assert path.exists() and not state["calls"] and not state["pins"]
+    # 2. Transient sharing conflict on removal_private after read-only pin succeeded retries cleanly.
+    state["after_pin_private"] = None
+    waits = []
+    monkeypatch.setattr(shell.time, "sleep", waits.append)
+    def hold_removal_pin(dir_path, name):
+        if name == path.name and len(waits) < 2:
+            raise held(32)
+    state["before_removal_pin"] = hold_removal_pin
+    assert uninstaller.run()["ok"]
+    assert waits == [0.1, 0.1] and not folder.exists() and state["registry"] is None and not state["pins"]
+
+
+@pytest.mark.parametrize("customization", ["target", "args", "cwd", "run-as-user", "trailing-nul"])
+def test_legacy_rename_in_preserve_refuses_customized_drifted_shortcut(legacy_entries, customization):
+    old = legacy_entries
+    legacy_path = old.old / "Amplifier Unified.lnk"
+    lnk = _build_lnk_bytes(access_time=133900000000000000)
+    if customization == "target":
+        old.state["links"][str(legacy_path)] = ("C:\\other\\evil.exe", old.state["links"][str(legacy_path)][1])
+    elif customization == "args":
+        old.state["links"][str(legacy_path)] = (old.state["links"][str(legacy_path)][0], "--altered")
+    elif customization == "cwd":
+        old.state["details"][str(legacy_path)]["cwd"] = str(old.root / "other-cwd")
+    elif customization == "run-as-user":
+        lnk = _build_lnk_bytes(link_flags=0x000800FF | 0x00002000)
+    elif customization == "trailing-nul":
+        lnk = _build_lnk_bytes(trailing=b"\x00")
+    legacy_path.write_bytes(lnk)
+    before_record = (old.root / shell.FILE).read_bytes()
+    with pytest.raises(ValueError):
+        shell.preserve(old.root, "2.0.0", home=old.home)
+    assert (old.root / shell.FILE).read_bytes() == before_record
+    assert legacy_path.is_file() and not old.current.exists()
+    assert not any(call[0] in {"remove", "registry-remove"} for call in old.state["calls"])
+    assert not old.state["pins"]
+
+
+@pytest.mark.parametrize("race", ["equal-bytes-new-object", "changed-bytes", "late-acl"])
+def test_removal_refuses_toctou_replacement_or_acl_change_on_drifted_shortcut(versioned, race):
+    saved = versioned
+    path = next(iter(saved.shortcuts))
+    drifted = _build_lnk_bytes(access_time=133900000000000000)
+    path.write_bytes(drifted)
+    if race == "equal-bytes-new-object":
+        def swap_same_bytes(folder, name):
+            if name == path.name:
+                replacement = folder / "swap.tmp"
+                replacement.write_bytes(drifted)
+                os.replace(replacement, folder / name)
+        saved.state["after_pin_private"] = swap_same_bytes
+        expected_error = PermissionError
+    elif race == "changed-bytes":
+        def overwrite_bytes(folder, name):
+            if name == path.name:
+                (folder / name).write_bytes(b"replaced in gap")
+        saved.state["after_pin_private"] = overwrite_bytes
+        expected_error = ValueError
+    else:
+        def mutate_acl(name):
+            if name == path.name:
+                saved.state.setdefault("acls", {})[str(path)] = "foreign-acl"
+        saved.state["before_remove"] = mutate_acl
+        expected_error = PermissionError
+    with pytest.raises(expected_error):
+        shell.remove(saved.root)
+    assert path.exists() and not saved.state["pins"]
+    if race != "late-acl":
+        assert not saved.state["calls"] and saved.state["registry"] is not None
+
+
+@pytest.mark.parametrize("kind", ["symlink-to-valid", "broken-symlink", "directory"])
+def test_removal_refuses_symlink_or_non_regular_shortcut_before_com(versioned, tmp_path, monkeypatch, kind):
+    saved = versioned
+    path = Path(saved.row["folder"]) / next(iter(shell.LINKS))
+    original_bytes = path.read_bytes()
+    path.unlink()
+    if kind == "symlink-to-valid":
+        outside = tmp_path / "outside.lnk"
+        outside.write_bytes(original_bytes)
+        path.symlink_to(outside)
+    elif kind == "broken-symlink":
+        path.symlink_to(tmp_path / "does-not-exist.lnk")
+    else:
+        path.mkdir()
+    com_called = []
+    @contextmanager
+    def fail_if_com():
+        com_called.append(True)
+        pytest.fail("COM must not inspect a symlink or directory shortcut entry")
+    monkeypatch.setattr(shell, "shell_link", fail_if_com)
+    with pytest.raises(PermissionError):
+        shell.remove(saved.root)
+    assert not com_called and not saved.state["calls"] and saved.state["registry"] is not None
+    assert not saved.state["pins"]
+
+
+def test_removal_retries_transient_hold_on_drifted_shortcut_and_refuses_customization_during_hold(
+        uninstaller, monkeypatch):
+    state, folder, consumer = uninstaller.state, uninstaller.folder, uninstaller.consumer
+    path = folder / "Amplifier status.lnk"
+    drifted = _build_lnk_bytes(access_time=133900000000000000)
+    path.write_bytes(drifted)
+    waits = []
+    monkeypatch.setattr(shell.time, "sleep", waits.append)
+    def transient_hold(name):
+        if name == path.name and len(waits) < 2:
+            raise held(32)
+    another_program(state, "pin", transient_hold)
+    assert uninstaller.run()["ok"]
+    assert waits == [0.1, 0.1] and not folder.exists() and state["registry"] is None
+    # Re-install and confirm customization during a hold on a drifted shortcut refuses.
+    shell.install(uninstaller.root, "1.0.0")
+    state["task"] = "running"
+    state["calls"].clear()
+    path.write_bytes(drifted)
+    waits.clear()
+    def customize_during_hold(name):
+        if name == path.name:
+            if len(waits) < 2:
+                raise held(32)
+            state["details"][str(path)]["cwd"] = str(uninstaller.root / "customized")
+    another_program(state, "pin", customize_during_hold)
+    with pytest.raises(consumer.Unfinished) as stopped:
+        uninstaller.run()
+    assert stopped.value.step == "entries-check" and type(stopped.value.error) is ValueError
+    assert waits == [0.1, 0.1] and not state["calls"] and len(list(folder.iterdir())) == 4
+
+
+def _drift_native_shortcut_metadata(path):
+    """Mutate non-binding ShellLinkHeader AccessTime and add a TrackerDataBlock on a real .lnk."""
+    import struct
+    raw = bytearray(path.read_bytes())
+    assert shell._valid_drifted_shortcut_bytes(bytes(raw))
+    # Flip AccessTime (bytes 36..44 in ShellLinkHeader) as Windows link resolution does.
+    old_access = struct.unpack_from("<Q", raw, 36)[0]
+    struct.pack_into("<Q", raw, 36, old_access + 10_000_000)
+    # Insert a valid 96-byte TrackerDataBlock (0xA0000003) before the 4-byte TerminalBlock.
+    tracker_payload = struct.pack("<II", 0x58, 0) + b"DESKTOP-TEST\x00\x00\x00\x00" + (b"\x11" * 64)
+    tracker = struct.pack("<II", 8 + len(tracker_payload), 0xA0000003) + tracker_payload
+    drifted = bytes(raw[:-4]) + tracker + bytes(raw[-4:])
+    assert drifted != bytes(raw)
+    assert shell._valid_drifted_shortcut_bytes(drifted)
+    path.write_bytes(drifted)
+    return drifted
+
+
+def test_native_removal_accepts_os_drifted_shortcut_metadata(native_uninstall):
+    native = native_uninstall
+    # 1. Simulate in-place OS metadata refresh (AccessTime + TrackerDataBlock).
+    _drift_native_shortcut_metadata(native.folder / "Amplifier.lnk")
+    # 2. Simulate COM re-save after target executable timestamp changes (same binding).
+    python, links = shell.entries(native.root)
+    status_path = native.folder / "Amplifier status.lnk"
+    before_status = status_path.read_bytes()
+    st = os.stat(python)
+    os.utime(python, (st.st_atime + 120, st.st_mtime + 120))
+    with shell.shell_link() as link:
+        link.create(status_path, python, links[status_path.name],
+                    native.root / "workspace", icon=shell._icon(native.root, python))
+    assert status_path.read_bytes() != before_status
+    result = native.run()
+    assert result["ok"] and result["certificate"] == "none"
+    assert shell.registry(native.root) is None and not native.folder.exists()
+    assert _native_record(native.root)["status"] == "removed"
+
+
+def test_native_legacy_rename_accepts_os_drifted_shortcut_metadata(native_uninstall):
+    import winreg
+    from amplifier_web import windows_files
+    native = native_uninstall
+    root = native.root
+    old_folder = native.folder.with_name("Amplifier Unified - " + shell.identity(root))
+    native.folder.rename(old_folder)
+    legacy_link = old_folder / "Amplifier Unified.lnk"
+    (old_folder / "Amplifier.lnk").rename(legacy_link)
+    row = _native_record(root)
+    row["folder"] = str(old_folder)
+    row["links"]["Amplifier Unified.lnk"] = row["links"].pop("Amplifier.lnk")
+    row["registry"]["DisplayName"] = "Amplifier Unified (unsigned preview)"
+    key = shell.REGISTRY + shell.identity(root)
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_SET_VALUE) as handle:
+        winreg.SetValueEx(handle, "DisplayName", 0, winreg.REG_SZ, row["registry"]["DisplayName"])
+    with windows_files.directory(root, owned_root=root) as owned:
+        owned.publish_private(shell.FILE, json.dumps(row).encode(), replace=True)
+    _drift_native_shortcut_metadata(legacy_link)
+    try:
+        result = shell.preserve(root, "2.0.0", home=root / "app")
+        assert result["renamed"] is True and result["version"] == "2.0.0"
+        assert not old_folder.exists()
+        assert (native.folder / "Amplifier.lnk").is_file()
+        assert shell.registry(root)["DisplayName"][0] == "Amplifier"
+        assert shell.registry(root)["DisplayVersion"][0] == "2.0.0"
+    finally:
+        if old_folder.exists():
+            import shutil
+            shutil.rmtree(old_folder, ignore_errors=True)
+
+
+@pytest.mark.parametrize("customization", ["args", "cwd", "run-as-user", "hotkey"])
+def test_native_removal_refuses_customized_drifted_shortcut_properties(native_uninstall, customization):
+    import struct
+    native = native_uninstall
+    path = native.folder / "Amplifier.lnk"
+    python, links = shell.entries(native.root)
+    if customization == "args":
+        with shell.shell_link() as link:
+            link.create(path, python, links[path.name] + " --custom",
+                        native.root / "workspace", icon=shell._icon(native.root, python))
+    elif customization == "cwd":
+        with shell.shell_link() as link:
+            link.create(path, python, links[path.name], native.root, icon=shell._icon(native.root, python))
+    elif customization == "run-as-user":
+        raw = bytearray(path.read_bytes())
+        flags = struct.unpack_from("<I", raw, 20)[0]
+        struct.pack_into("<I", raw, 20, flags | 0x00002000)
+        path.write_bytes(bytes(raw))
+    elif customization == "hotkey":
+        raw = bytearray(path.read_bytes())
+        struct.pack_into("<H", raw, 64, 0x0241)
+        path.write_bytes(bytes(raw))
+    with pytest.raises(ValueError):
+        with shell.removal(native.root):
+            pass
+    assert shell.registry(native.root) == native.registration
+    assert {item.name for item in native.folder.iterdir()} == set(shell.LINKS)
     assert not native.events

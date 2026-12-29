@@ -930,8 +930,25 @@ When a prior fresh setup failed before creating any Start-menu folder or
 Apps-list entry (leaving `consumer-shell.json` absent or in an exact unstarted
 `preparing` record with `links: {}` and no unsettled Apps-list version note),
 `preserve()` recovers by running `install()` once rather than stranding Repair.
-Destructive removal (`removal()`) and registry updates retain the existing
-exact-byte and exact-value refusal protections.
+Destructive removal (`removal()`, including the legacy `Amplifier Unified.lnk`
+rename path in `preserve()`) pins each private shortcut read-only with its full
+NTFS identity (`pin_private(..., with_identity=True)`) before any COM
+inspection. When the pinned bytes match the recorded install-time SHA-256 and
+COM target/arguments match, it closes the read-only pin and re-pins for
+handle-based deletion bound to both the recorded SHA-256 and exact file identity
+(`removal_private(..., expected_identity=...)`). When pinned `.lnk` bytes
+differ from install time, it verifies intact MS-SHLLINK structure with strict
+allowlists for non-execution `LinkFlags` (including `HasExpIcon`), valid
+`LinkInfo` internal offsets, and recognized Windows metadata ExtraData blocks
+(`TrackerDataBlock`, `SpecialFolderDataBlock`, `IconEnvironmentDataBlock`
+validated against the expected icon path, `PropertyStoreDataBlock`,
+`KnownFolderDataBlock`, `VistaAndAboveIDListDataBlock`) plus exact COM binding
+properties (target, arguments, working directory, description, icon, hotkey and
+window mode) while holding that same read-only pin, then re-pins for
+handle-based deletion bound to both the verified live SHA-256 and exact file
+identity. User-customized shortcuts, unsupported flags or ExtraData blocks,
+corrupted/non-shortcut bytes, reparse points, TOCTOU replacements and changed
+registry entries retain their existing refusal protections.
 
 **The kept launcher folder.** An automatic refresh keeps the launcher that it
 replaced, as the manual command does. After a later automatic refresh is
