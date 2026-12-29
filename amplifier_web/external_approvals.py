@@ -17,8 +17,32 @@ from .errors import AppError
 
 CANCELLED = {'outcome': {'outcome': 'cancelled'}}
 MAX_APPROVAL_TEXT_CHARS = 65536
+MAX_APPROVAL_CONTENT_ITEMS = 64
+MAX_APPROVAL_LOCATIONS = 64
+MAX_APPROVAL_LOCATION_CHARS = 512
+MAX_APPROVAL_OPTION_TEXT_CHARS = 1024
 _OBSERVED_TOOL_LIMIT = 64
+_OBSERVED_ENTRY_MAX_BYTES = MAX_APPROVAL_TEXT_CHARS * 2
+_OBSERVED_TURN_MAX_BYTES = 512 * 1024
 _TOOL_INHERIT_FIELDS = ('title', 'name', 'kind', 'rawInput', 'content', 'locations')
+_OBSERVED_COMPARE_FIELDS = ('rawInput', 'name', 'kind', 'locations', '_meta', 'title', 'content')
+
+
+def _json_dump(value):
+    try:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), default=str)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _field_digest(value):
+    if value is None:
+        return None
+    return hashlib.sha256(_json_dump(value).encode('utf-8', errors='replace')).hexdigest()
+
+
+def _estimate_json_bytes(value):
+    return len(_json_dump(value).encode('utf-8', errors='replace'))
 
 
 def _format_content_item(item):
@@ -32,6 +56,14 @@ def _format_content_item(item):
             return inner['text']
         if inner_type in {'image', 'audio'}:
             return f"[{inner_type}: {inner.get('mimeType') or 'binary'}]"
+        if inner_type == 'resource' and isinstance(inner.get('resource'), dict):
+            resource = inner['resource']
+            if isinstance(resource.get('text'), str) and resource['text']:
+                return resource['text']
+            uri = resource.get('uri') or resource.get('mimeType') or 'binary'
+            return f"[resource: {uri}]"
+        if inner_type == 'resource_link' and isinstance(inner.get('uri'), str) and inner['uri']:
+            return f"[resource: {inner['uri']}]"
         return None
     if item_type == 'text' and isinstance(item.get('text'), str) and item['text']:
         return item['text']
@@ -55,43 +87,176 @@ def _extract_content_text(content):
     return '\n\n'.join(parts) if parts else None
 
 
-def _extract_locations(locations):
+def _bound_locations(locations):
     if not isinstance(locations, list):
-        return []
-    result = []
+        return [], None, False, 0, 0
+    orig_chars = len(_json_dump(locations))
+    formatted = []
+    bounded_raw = []
     seen = set()
+    truncated = False
     for item in locations:
         if not isinstance(item, dict):
             continue
         path = item.get('path')
         if not isinstance(path, str) or not path.strip():
             continue
+        clean_path = path.strip()
+        if len(clean_path) > MAX_APPROVAL_LOCATION_CHARS:
+            clean_path = clean_path[:MAX_APPROVAL_LOCATION_CHARS]
+            truncated = True
         line = item.get('line')
-        entry = f"{path.strip()}:{line}" if type(line) is int and line >= 0 else path.strip()
-        if entry not in seen:
-            seen.add(entry)
-            result.append(entry)
-    return result
+        has_line = type(line) is int and line >= 0
+        entry = f'{clean_path}:{line}' if has_line else clean_path
+        if entry in seen:
+            continue
+        if len(formatted) >= MAX_APPROVAL_LOCATIONS:
+            truncated = True
+            break
+        seen.add(entry)
+        formatted.append(entry)
+        raw_entry = {'path': clean_path}
+        if has_line:
+            raw_entry['line'] = line
+        bounded_raw.append(raw_entry)
+    if orig_chars > MAX_APPROVAL_TEXT_CHARS:
+        truncated = True
+    shown_chars = len(_json_dump(bounded_raw)) if truncated else orig_chars
+    return formatted, bounded_raw, truncated, orig_chars, shown_chars
 
 
-def _meta_claims_truncated(meta, depth=0):
-    if depth >= 4 or not isinstance(meta, dict):
+def _strip_large_binary_fields(value, max_binary_chars=256):
+    if isinstance(value, dict):
+        result = {}
+        changed = False
+        for key, item in value.items():
+            if key in {'data', 'blob'} and isinstance(item, str) and len(item) > max_binary_chars:
+                changed = True
+                continue
+            cleaned, item_changed = _strip_large_binary_fields(item, max_binary_chars)
+            result[key] = cleaned
+            changed = changed or item_changed
+        return result, changed
+    if isinstance(value, list):
+        result = []
+        changed = False
+        for item in value:
+            cleaned, item_changed = _strip_large_binary_fields(item, max_binary_chars)
+            result.append(cleaned)
+            changed = changed or item_changed
+        return result, changed
+    return value, False
+
+
+def _bound_strings_in_value(value, remaining):
+    if isinstance(value, str):
+        if len(value) <= remaining[0]:
+            remaining[0] -= len(value)
+            return value, False
+        clipped = value[:max(0, remaining[0])]
+        remaining[0] = 0
+        return clipped, True
+    if isinstance(value, dict):
+        result = {}
+        changed = False
+        for key, item in value.items():
+            bounded, item_changed = _bound_strings_in_value(item, remaining)
+            result[key] = bounded
+            changed = changed or item_changed
+        return result, changed
+    if isinstance(value, list):
+        result = []
+        changed = False
+        for item in value:
+            bounded, item_changed = _bound_strings_in_value(item, remaining)
+            result.append(bounded)
+            changed = changed or item_changed
+        return result, changed
+    return value, False
+
+
+def _bound_content(content, limit=MAX_APPROVAL_TEXT_CHARS):
+    if content is None:
+        return None, False, 0, 0
+    orig_chars = len(_json_dump(content))
+    if not isinstance(content, list):
+        if orig_chars <= limit:
+            return content, False, orig_chars, orig_chars
+        bounded_text = _json_dump(content)[:limit]
+        return bounded_text, True, orig_chars, len(bounded_text)
+    if len(content) <= MAX_APPROVAL_CONTENT_ITEMS and orig_chars <= limit:
+        return content, False, orig_chars, orig_chars
+    truncated = len(content) > MAX_APPROVAL_CONTENT_ITEMS or orig_chars > limit
+    items = [copy.deepcopy(item) for item in content[:MAX_APPROVAL_CONTENT_ITEMS]]
+    items, _ = _strip_large_binary_fields(items)
+    shown_chars = len(_json_dump(items))
+    if shown_chars > limit:
+        budget = [max(0, limit - max(256, len(items) * 64))]
+        items, _ = _bound_strings_in_value(items, budget)
+        shown_chars = len(_json_dump(items))
+    if shown_chars > limit:
+        trimmed = []
+        remaining_bytes = limit - 2
+        for item in items:
+            rendered = _json_dump(item)
+            if len(rendered) + 1 <= remaining_bytes:
+                trimmed.append(item)
+                remaining_bytes -= len(rendered) + 1
+            else:
+                summary = rendered[:max(0, remaining_bytes - 48)]
+                if summary:
+                    trimmed.append({'type': 'content', 'content': {'type': 'text', 'text': summary}})
+                break
+        items = trimmed
+        shown_chars = len(_json_dump(items))
+    return items, truncated, orig_chars, shown_chars
+
+
+def _bound_options(choices):
+    bounded = []
+    truncated = False
+    orig_chars = len(_json_dump(choices))
+    for row in choices:
+        item = copy.deepcopy(row)
+        for field in ('name', 'description'):
+            val = item.get(field)
+            if isinstance(val, str) and len(val) > MAX_APPROVAL_OPTION_TEXT_CHARS:
+                item[field] = val[:MAX_APPROVAL_OPTION_TEXT_CHARS]
+                truncated = True
+        if '_meta' in item and len(_json_dump(item['_meta'])) > MAX_APPROVAL_OPTION_TEXT_CHARS:
+            item.pop('_meta', None)
+            truncated = True
+        bounded.append(item)
+    shown_chars = len(_json_dump(bounded))
+    if shown_chars > MAX_APPROVAL_TEXT_CHARS:
+        trimmed = []
+        budget = MAX_APPROVAL_TEXT_CHARS - 2
+        for item in bounded:
+            compact = {'optionId': item['optionId'], 'name': item['name'], 'kind': item['kind']}
+            size = len(_json_dump(compact)) + 1
+            if size <= budget:
+                trimmed.append(compact)
+                budget -= size
+            else:
+                truncated = True
+        bounded = trimmed
+        shown_chars = len(_json_dump(bounded))
+        truncated = True
+    return bounded, truncated, orig_chars, shown_chars
+
+
+def _meta_claims_truncated(meta):
+    if not isinstance(meta, dict):
         return False
-    for key in ('truncated', 'promptTruncated', 'isTruncated'):
-        if meta.get(key) is True:
-            return True
-    return any(_meta_claims_truncated(value, depth + 1) for value in meta.values() if isinstance(value, dict))
-
-
-def _looks_truncated_title(title):
-    if not isinstance(title, str):
-        return False
-    stripped = title.strip()
-    if not stripped:
-        return False
-    lowered = stripped.casefold()
-    return (stripped.endswith('...') or stripped.endswith('\u2026')
-            or '[truncated]' in lowered or '(truncated)' in lowered)
+    if (meta.get('truncated') is True
+            or meta.get('upstreamTruncated') is True
+            or meta.get('originalUnavailable') is True):
+        return True
+    truncation = meta.get('truncation')
+    if isinstance(truncation, dict):
+        return (truncation.get('truncated') is True
+                or truncation.get('originalUnavailable') is True)
+    return False
 
 
 def _bound_text(text, limit=MAX_APPROVAL_TEXT_CHARS):
@@ -112,45 +277,139 @@ def _bound_details(value, limit=MAX_APPROVAL_TEXT_CHARS):
     return rendered[:limit], True, len(rendered)
 
 
+def _bound_observed_field(key, value):
+    if key == 'title' and isinstance(value, str):
+        bounded, trunc, orig = _bound_text(value, MAX_APPROVAL_TEXT_CHARS)
+        return bounded, (orig, len(bounded)) if trunc else None
+    if key == 'rawInput':
+        bounded, trunc, orig = _bound_details(value, MAX_APPROVAL_TEXT_CHARS)
+        shown = len(bounded) if isinstance(bounded, str) else MAX_APPROVAL_TEXT_CHARS
+        return bounded, (orig, shown) if trunc else None
+    if key == 'content':
+        bounded, trunc, orig, shown = _bound_content(value, MAX_APPROVAL_TEXT_CHARS)
+        return bounded, (orig, shown) if trunc else None
+    if key == 'locations':
+        _, bounded_raw, trunc, orig, shown = _bound_locations(value)
+        return (bounded_raw if trunc else copy.deepcopy(value)), (orig, shown) if trunc else None
+    if key in {'name', 'kind'} and isinstance(value, str):
+        bounded, trunc, orig = _bound_text(value, MAX_APPROVAL_OPTION_TEXT_CHARS)
+        return bounded, (orig, len(bounded)) if trunc else None
+    return copy.deepcopy(value), None
+
+
 def _build_card(identity, agent_id, binding, tool, choices, prior=None):
-    if isinstance(prior, dict):
-        for key in _TOOL_INHERIT_FIELDS:
-            if key not in tool and key in prior:
-                tool[key] = copy.deepcopy(prior[key])
-    content_text = _extract_content_text(tool.get('content'))
-    locations = _extract_locations(tool.get('locations'))
-    prompt_raw = content_text or tool.get('title') or 'Review this agent’s requested action.'
-    prompt_shown, prompt_truncated, prompt_orig = _bound_text(prompt_raw)
-    details_present = 'rawInput' in tool
-    details_shown, details_truncated, details_orig = (
-        _bound_details(tool['rawInput']) if details_present else (None, False, 0)
+    merged_tool = copy.deepcopy(tool)
+    prior_fields = prior.get('fields', {}) if isinstance(prior, dict) and 'fields' in prior else (
+        prior if isinstance(prior, dict) else {}
     )
-    tool_for_card = tool
-    if prompt_truncated or details_truncated:
-        tool_for_card = copy.deepcopy(tool)
-        if details_truncated:
-            tool_for_card['rawInput'] = details_shown
-        if prompt_truncated and 'content' in tool_for_card:
-            tool_for_card['content'] = [{'type': 'content', 'content': {'type': 'text', 'text': prompt_shown}}]
+    prior_truncated = prior.get('truncated', {}) if isinstance(prior, dict) else {}
+    inherited_truncated = {}
+    for key in _TOOL_INHERIT_FIELDS:
+        if key not in merged_tool and key in prior_fields:
+            merged_tool[key] = copy.deepcopy(prior_fields[key])
+            if key in prior_truncated:
+                inherited_truncated[key] = prior_truncated[key]
+
+    bounded_records = []
+
+    raw_title = merged_tool.get('title')
+    title_shown = raw_title
+    title_truncated = False
+    if isinstance(raw_title, str):
+        title_shown, title_truncated, title_orig = _bound_text(raw_title)
+        if title_truncated:
+            bounded_records.append(('title', title_orig, len(title_shown)))
+        elif 'title' in inherited_truncated:
+            orig_c, shown_c = inherited_truncated['title']
+            title_truncated = True
+            bounded_records.append(('title', orig_c, shown_c))
+
+    content_text = _extract_content_text(merged_tool.get('content'))
+    content_shown, content_truncated, content_orig, content_shown_chars = _bound_content(
+        merged_tool.get('content')
+    )
+    if content_truncated:
+        bounded_records.append(('content', content_orig, content_shown_chars))
+    elif 'content' in inherited_truncated:
+        orig_c, shown_c = inherited_truncated['content']
+        content_truncated = True
+        bounded_records.append(('content', orig_c, shown_c))
+
+    locations, locations_raw, locations_truncated, loc_orig, loc_shown_chars = _bound_locations(
+        merged_tool.get('locations')
+    )
+    if locations_truncated:
+        bounded_records.append(('locations', loc_orig, loc_shown_chars))
+    elif 'locations' in inherited_truncated:
+        orig_c, shown_c = inherited_truncated['locations']
+        locations_truncated = True
+        bounded_records.append(('locations', orig_c, shown_c))
+
+    prompt_raw = content_text or (raw_title if isinstance(raw_title, str) and raw_title else None) or 'Review this agent’s requested action.'
+    prompt_shown, prompt_truncated, prompt_orig = _bound_text(prompt_raw)
+    if prompt_truncated:
+        bounded_records.append(('prompt', prompt_orig, len(prompt_shown)))
+
+    details_present = 'rawInput' in merged_tool
+    details_shown, details_truncated, details_orig = (
+        _bound_details(merged_tool['rawInput']) if details_present else (None, False, 0)
+    )
+    if details_truncated:
+        bounded_records.append(('details', details_orig, len(details_shown) if isinstance(details_shown, str) else MAX_APPROVAL_TEXT_CHARS))
+    elif 'rawInput' in inherited_truncated:
+        orig_c, shown_c = inherited_truncated['rawInput']
+        details_truncated = True
+        bounded_records.append(('details', orig_c, shown_c))
+
+    bounded_choices, options_truncated, opt_orig, opt_shown_chars = _bound_options(choices)
+    if options_truncated:
+        bounded_records.append(('options', opt_orig, opt_shown_chars))
+
+    tool_for_card = copy.deepcopy(merged_tool)
+    if title_truncated and isinstance(title_shown, str):
+        tool_for_card['title'] = title_shown
+    if details_truncated:
+        tool_for_card['rawInput'] = details_shown
+    if content_truncated and 'content' in tool_for_card:
+        tool_for_card['content'] = content_shown
+    if locations_truncated and 'locations' in tool_for_card:
+        tool_for_card['locations'] = locations_raw
+    for small_field in ('name', 'kind'):
+        val = tool_for_card.get(small_field)
+        if isinstance(val, str) and len(val) > MAX_APPROVAL_OPTION_TEXT_CHARS:
+            tool_for_card[small_field] = val[:MAX_APPROVAL_OPTION_TEXT_CHARS]
+            bounded_records.append((small_field, len(val), MAX_APPROVAL_OPTION_TEXT_CHARS))
+    if '_meta' in tool_for_card:
+        meta_size = len(_json_dump(tool_for_card['_meta']))
+        if meta_size > MAX_APPROVAL_TEXT_CHARS:
+            tool_for_card.pop('_meta', None)
+            bounded_records.append(('_meta', meta_size, 0))
+    if 'rawOutput' in tool_for_card:
+        out_shown, out_truncated, out_orig = _bound_details(tool_for_card['rawOutput'])
+        if out_truncated:
+            tool_for_card['rawOutput'] = out_shown
+            bounded_records.append(('rawOutput', out_orig, len(out_shown) if isinstance(out_shown, str) else MAX_APPROVAL_TEXT_CHARS))
+
     card = {'id': identity, 'source': 'external', 'status': 'pending',
             'agentId': agent_id, 'agentLabel': binding['label'],
-            'title': tool.get('title') or 'Permission requested',
+            'title': (title_shown if isinstance(title_shown, str) and title_shown else None) or 'Permission requested',
             'prompt': prompt_shown,
-            'options': choices, 'toolCall': tool_for_card, 'createdAt': time.time()}
+            'options': bounded_choices, 'toolCall': tool_for_card, 'createdAt': time.time()}
     if details_present:
         card['details'] = details_shown
     if locations:
         card['locations'] = locations
-    _apply_truncation_metadata(card, binding['label'], tool, content_text, details_present,
-                               prompt_truncated, prompt_orig, details_truncated, details_orig)
+    _apply_truncation_metadata(card, binding['label'], tool, bounded_records)
     return card
 
 
-def _apply_truncation_metadata(card, agent_label, tool, content_text, details_present,
-                               prompt_truncated, prompt_orig, details_truncated, details_orig):
-    if prompt_truncated or details_truncated:
-        fields = [*( ['prompt'] if prompt_truncated else []),
-                  *( ['details'] if details_truncated else [])]
+def _apply_truncation_metadata(card, agent_label, tool, bounded_records):
+    if bounded_records:
+        fields = []
+        for field_name, _, _ in bounded_records:
+            if field_name not in fields:
+                fields.append(field_name)
+        largest = max(bounded_records, key=lambda row: row[1])
         card['truncated'] = True
         card['truncation'] = {
             'source': 'host',
@@ -158,21 +417,19 @@ def _apply_truncation_metadata(card, agent_label, tool, content_text, details_pr
             'reason': ('This approval request exceeded the host display limit and was '
                        'truncated before reaching the client. The complete original text is unavailable.'),
             'fields': fields,
-            'originalChars': max(prompt_orig if prompt_truncated else 0,
-                                 details_orig if details_truncated else 0),
-            'shownChars': MAX_APPROVAL_TEXT_CHARS,
+            'originalChars': largest[1],
+            'shownChars': largest[2],
         }
         return
-    has_rich_body = bool(content_text) or (
-        details_present and tool['rawInput'] not in (None, '', {}, [])
-    )
-    if (_meta_claims_truncated(tool.get('_meta'))
-            or (not has_rich_body and _looks_truncated_title(tool.get('title')))):
+    meta = tool.get('_meta')
+    if _meta_claims_truncated(meta):
+        meta_trunc = meta.get('truncation') if isinstance(meta, dict) and isinstance(meta.get('truncation'), dict) else {}
+        original_unavailable = meta_trunc.get('originalUnavailable', True) is not False
         card['truncated'] = True
         card['upstreamTruncated'] = True
         card['truncation'] = {
             'source': 'upstream',
-            'originalUnavailable': True,
+            'originalUnavailable': original_unavailable,
             'reason': (f"{agent_label} sent an already-truncated request without full details; "
                        'the complete original text is unavailable to Amplifier.'),
         }
@@ -206,6 +463,7 @@ class ExternalApprovals:
         self.owner, self.service = owner, owner.service
         self.pending = {}
         self._observed_tools = {}
+        self._pending_tool_digests = {}
 
     def _current(self, session, agent_id, turn, remote):
         from .shared_conversation import is_shared
@@ -258,6 +516,13 @@ class ExternalApprovals:
                         return {'outcome': {'outcome': 'selected', 'optionId': once['optionId']}}
                 binding, _, _ = self.owner.selected(session, agent_id)
                 prior = self._observed_tools.get(id(turn), {}).get(tool.get('toolCallId'))
+                prior_digests = prior.get('digests', {}) if isinstance(prior, dict) else {}
+                baseline_digests = {}
+                for key in _OBSERVED_COMPARE_FIELDS:
+                    if key in tool:
+                        baseline_digests[key] = _field_digest(tool[key])
+                    elif key in prior_digests:
+                        baseline_digests[key] = prior_digests[key]
                 card = _build_card(identity, agent_id, binding, tool, choices, prior)
                 _apply_policy_metadata(card, tool, choices, turn.participant.initialization_metadata)
                 card['requestHash'] = hashlib.sha256(json.dumps(
@@ -265,12 +530,14 @@ class ExternalApprovals:
                      'inputId': turn.input_id, 'revision': turn.revision},
                     sort_keys=True, ensure_ascii=False).encode()).hexdigest()
                 self.pending[identity] = (sid, agent_id, turn, remote, future, card)
+                self._pending_tool_digests[identity] = baseline_digests
                 session['approvals'].append(card)
                 self.service._activity(session, 'approval', 'Waiting for your approval')
                 self.service._publish_changes(sessions={sid})
             return await future
         finally:
             async with self.service.lock:
+                self._pending_tool_digests.pop(identity, None)
                 current = self.pending.pop(identity, None)
                 if current and current[-1]['status'] == 'pending':
                     current[-1].update(status='expired', resolutionReason='external_request_ended')
@@ -425,26 +692,65 @@ class ExternalApprovals:
 
     def observe(self, session, turn, update):
         identity = update.get('toolCallId')
-        for sid, _, current, _, _, card in list(self.pending.values()):
+        terminal = update.get('status') in {'completed', 'failed'}
+        for pending_id, (sid, _, current, _, _, card) in list(self.pending.items()):
             if sid != session['id'] or current is not turn or card['toolCall'].get('toolCallId') != identity:
                 continue
-            changed = any(key in update and update[key] != card['toolCall'].get(key)
-                          for key in ('rawInput', 'name', 'kind', 'locations', '_meta', 'title', 'content'))
-            if changed or update.get('status') in {'completed', 'failed'}:
+            digests = self._pending_tool_digests.get(pending_id)
+            if digests is not None:
+                changed = any(
+                    key in update and _field_digest(update[key]) != digests.get(key)
+                    for key in _OBSERVED_COMPARE_FIELDS
+                )
+            else:
+                changed = any(key in update and update[key] != card['toolCall'].get(key)
+                              for key in _OBSERVED_COMPARE_FIELDS)
+            if changed or terminal:
                 self.expire(session, turn=turn, tool_call_id=identity)
-        if isinstance(identity, str) and identity:
-            turn_key = id(turn)
+        if not isinstance(identity, str) or not identity:
+            return
+        turn_key = id(turn)
+        if terminal:
             bucket = self._observed_tools.get(turn_key)
-            if bucket is None:
-                bucket = {}
-                self._observed_tools[turn_key] = bucket
-                weakref.finalize(turn, self._observed_tools.pop, turn_key, None)
-            if identity not in bucket and len(bucket) >= _OBSERVED_TOOL_LIMIT:
-                bucket.pop(next(iter(bucket)))
-            record = bucket.setdefault(identity, {})
-            for key in _TOOL_INHERIT_FIELDS:
-                if key in update and update[key] is not None:
-                    record[key] = copy.deepcopy(update[key])
+            if bucket is not None:
+                bucket.pop(identity, None)
+                if not bucket:
+                    self._observed_tools.pop(turn_key, None)
+            return
+        bucket = self._observed_tools.get(turn_key)
+        if bucket is None:
+            bucket = {}
+            self._observed_tools[turn_key] = bucket
+            weakref.finalize(turn, self._observed_tools.pop, turn_key, None)
+        record = bucket.pop(identity, None) or {'fields': {}, 'digests': {}, 'truncated': {}, 'bytes': 0}
+        for key in _TOOL_INHERIT_FIELDS:
+            if key in update and update[key] is not None:
+                record['digests'][key] = _field_digest(update[key])
+                bounded_val, trunc_info = _bound_observed_field(key, update[key])
+                record['fields'][key] = bounded_val
+                if trunc_info is not None:
+                    record['truncated'][key] = trunc_info
+                else:
+                    record['truncated'].pop(key, None)
+        entry_bytes = _estimate_json_bytes(record['fields'])
+        if entry_bytes > _OBSERVED_ENTRY_MAX_BYTES:
+            for drop_key in ('content', 'rawInput', 'locations', 'title'):
+                if entry_bytes <= _OBSERVED_ENTRY_MAX_BYTES:
+                    break
+                if drop_key in record['fields']:
+                    orig_size = _estimate_json_bytes(record['fields'].pop(drop_key))
+                    prev_orig = record['truncated'].get(drop_key, (orig_size, 0))[0]
+                    record['truncated'][drop_key] = (max(prev_orig, orig_size), 0)
+                    entry_bytes = _estimate_json_bytes(record['fields'])
+        record['bytes'] = entry_bytes
+        bucket[identity] = record
+        total_bytes = sum(row['bytes'] for row in bucket.values())
+        while len(bucket) > _OBSERVED_TOOL_LIMIT or (total_bytes > _OBSERVED_TURN_MAX_BYTES and len(bucket) > 1):
+            evicted_key = next(iter(bucket))
+            if evicted_key == identity:
+                break
+            evicted = bucket.pop(evicted_key)
+            total_bytes -= evicted['bytes']
 
     @staticmethod
     def restore(session):

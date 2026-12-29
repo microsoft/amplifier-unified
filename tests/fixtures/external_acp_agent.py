@@ -8,11 +8,11 @@ import uuid
 
 from acp import RequestError, run_agent
 from acp.schema import (AgentCapabilities, AgentMessageChunk, AgentThoughtChunk, ContentToolCallContent, Cost,
-                        FileEditToolCallContent, InitializeResponse, NewSessionResponse, PromptResponse,
-                        ResumeSessionResponse, SessionAdditionalDirectoriesCapabilities, SessionCapabilities,
-                        SessionResumeCapabilities, SessionUpdateCompactionUpdate, TextContentBlock, ToolCallLocation,
-                        ToolCallProgress, ToolCallStart, ToolCallUpdate, PermissionOption, PromptCapabilities,
-                        Usage, UsageUpdate)
+                        FileEditToolCallContent, ImageContentBlock, InitializeResponse, NewSessionResponse,
+                        PromptResponse, ResumeSessionResponse, SessionAdditionalDirectoriesCapabilities,
+                        SessionCapabilities, SessionResumeCapabilities, SessionUpdateCompactionUpdate,
+                        TextContentBlock, ToolCallLocation, ToolCallProgress, ToolCallStart, ToolCallUpdate,
+                        PermissionOption, PromptCapabilities, Usage, UsageUpdate)
 
 
 class Fixture:
@@ -192,17 +192,43 @@ class Fixture:
                     title='Run deployment script: line_1=value_1...')
             elif text == 'permission-upstream-truncated':
                 tool_call = ToolCallUpdate(tool_call_id='synthetic-upstream',
-                    title='Run bash command: git commit -m "Refactor approval card...')
+                    title='Run bash command: git commit -m "Refactor approval card...',
+                    field_meta={'truncation': {'truncated': True, 'originalUnavailable': True}})
             elif text == 'permission-meta-truncated':
                 tool_call = ToolCallUpdate(tool_call_id='synthetic-meta',
                     title='Run bash command',
                     raw_input={'command': 'echo partial'},
                     field_meta={'truncated': True})
-            elif text == 'permission-host-oversized':
+            elif text == 'permission-ellipsis-title':
+                tool_call = ToolCallUpdate(tool_call_id='synthetic-ellipsis',
+                    title='Checking deployment status\u2026')
+            elif text == 'permission-nested-meta':
+                tool_call = ToolCallUpdate(tool_call_id='synthetic-nested-meta',
+                    title='Searching the web...',
+                    field_meta={'vendor': {'previousResult': {'truncated': True}}})
+            elif text in {'permission-host-oversized', 'permission-host-oversized-repeat'}:
                 huge = 'A' * 70000
                 tool_call = ToolCallUpdate(tool_call_id='synthetic-huge',
                     title='Run oversized command',
                     raw_input={'command': huge})
+            elif text == 'permission-host-oversized-fields':
+                options = [
+                    PermissionOption(option_id='allow-this', name='Allow ' + ('X' * 2500), kind='allow_once'),
+                    PermissionOption(option_id='deny-this', name='Deny', kind='reject_once'),
+                ]
+                tool_call = ToolCallUpdate(
+                    tool_call_id='synthetic-huge-fields',
+                    title='T' * 70000,
+                    locations=[
+                        ToolCallLocation(path='/very/long/' + ('p' * 1200) + f'/file_{i}.py', line=i)
+                        for i in range(80)
+                    ],
+                    content=[
+                        ContentToolCallContent(type='content', content=TextContentBlock(text='Inspect image attachment')),
+                        ContentToolCallContent(type='content', content=ImageContentBlock(
+                            type='image', mime_type='image/png', data='I' * 100000)),
+                    ],
+                )
             else:
                 tool_call = ToolCallUpdate(tool_call_id='synthetic', title='Synthetic permission',
                     raw_input={'path': str(self.home / 'reviewed.txt')},
@@ -214,6 +240,23 @@ class Fixture:
                 tool_call=tool_call, options=options))
             cancelled = asyncio.create_task(self.cancelled.wait())
             try:
+                if text == 'permission-host-oversized-repeat':
+                    repeated = False
+                    while not request.done() and not self.cancelled.is_set():
+                        if not repeated and (self.home / 'repeat').exists():
+                            repeated = True
+                            await self.client.session_update(session_id=session_id,
+                                update=ToolCallProgress(tool_call_id='synthetic-huge',
+                                    title='Run oversized command',
+                                    raw_input={'command': 'A' * 70000}))
+                            (self.home / 'repeated').write_text('ok')
+                        if (self.home / 'mutate').exists():
+                            await self.client.session_update(session_id=session_id,
+                                update=ToolCallProgress(tool_call_id='synthetic-huge',
+                                    title='Run oversized command',
+                                    raw_input={'command': ('A' * 69999) + 'B'}))
+                            break
+                        await asyncio.sleep(.01)
                 if text in {'permission-withdraw', 'permission-changed', 'permission-cancel-request'}:
                     while not (self.home / 'withdraw').exists() and not self.cancelled.is_set():
                         await asyncio.sleep(.01)

@@ -420,3 +420,130 @@ async def test_host_bounds_oversized_approval_payload_with_explicit_truncation_m
     assert isinstance(card['details'], str) and len(card['details']) == MAX_APPROVAL_TEXT_CHARS
     await app.dispatch('approval.respond', choice(session, card, 'deny-this'))
     await until(lambda: session['id'] not in app.external_conversations.turns)
+
+
+@pytest.mark.parametrize('scenario', ['permission-ellipsis-title', 'permission-nested-meta'])
+async def test_ordinary_ellipsis_titles_and_nested_vendor_meta_never_trigger_upstream_truncation(
+        app_factory, tmp_path, scenario):
+    app = app_factory()
+    session = await create(app, tmp_path)
+    card = await offer(app, session, scenario)
+    assert not card.get('truncated')
+    assert not card.get('upstreamTruncated')
+    assert 'truncation' not in card
+    await app.dispatch('approval.respond', choice(session, card, 'allow-this'))
+    await until(lambda: session['id'] not in app.external_conversations.turns)
+
+
+def test_meta_claims_truncated_only_checks_explicit_top_level_keys():
+    from amplifier_web.external_approvals import _meta_claims_truncated
+
+    assert _meta_claims_truncated({'truncated': True}) is True
+    assert _meta_claims_truncated({'upstreamTruncated': True}) is True
+    assert _meta_claims_truncated({'originalUnavailable': True}) is True
+    assert _meta_claims_truncated({'truncation': {'truncated': True}}) is True
+    assert _meta_claims_truncated({'truncation': {'originalUnavailable': True}}) is True
+    assert _meta_claims_truncated({'vendor': {'previousResult': {'truncated': True}}}) is False
+    assert _meta_claims_truncated({'previousResult': {'truncated': True}}) is False
+    assert _meta_claims_truncated({'truncated': False, 'truncation': {'truncated': False}}) is False
+    assert _meta_claims_truncated(None) is False
+
+
+async def test_repeated_identical_oversized_tool_call_update_does_not_expire_active_approval(
+        app_factory, tmp_path):
+    app = app_factory()
+    session = await create(app, tmp_path)
+    card = await offer(app, session, 'permission-host-oversized-repeat')
+    assert card['status'] == 'pending'
+    assert card['truncated'] is True
+    # Trigger an identical repeated ToolCallProgress with the same 70k rawInput.
+    (tmp_path / 'peer/repeat').touch()
+    await until(lambda: (tmp_path / 'peer/repeated').exists())
+    # Give the host loop a moment to process the notification.
+    await asyncio.sleep(0.05)
+    assert card['status'] == 'pending', 'Identical oversized update must not falsely expire a pending approval'
+    # User can still approve the card cleanly after the identical repeat!
+    result = await app.dispatch('approval.respond', choice(session, card, 'allow-this'))
+    assert result['accepted']
+    await until(lambda: session['id'] not in app.external_conversations.turns)
+    assert [row['outcome'] for row in operations(tmp_path) if row['kind'] == 'permission'] == [
+        {'outcome': 'selected', 'optionId': 'allow-this'}]
+
+
+async def test_mutated_oversized_tool_call_past_display_limit_still_expires_approval(app_factory, tmp_path):
+    app = app_factory()
+    session = await create(app, tmp_path)
+    card = await offer(app, session, 'permission-host-oversized-repeat')
+    assert card['status'] == 'pending'
+    # Trigger an update whose only difference is past MAX_APPROVAL_TEXT_CHARS (char 69,999).
+    (tmp_path / 'peer/mutate').touch()
+    await until(lambda: session['id'] not in app.external_conversations.turns)
+    assert card['status'] == 'expired'
+    assert [row['outcome'] for row in operations(tmp_path) if row['kind'] == 'permission'] == [
+        {'outcome': 'cancelled'}]
+
+
+async def test_host_bounds_title_locations_options_and_non_text_content_blocks(app_factory, tmp_path):
+    import json
+    from amplifier_web.external_approvals import (
+        MAX_APPROVAL_LOCATIONS,
+        MAX_APPROVAL_LOCATION_CHARS,
+        MAX_APPROVAL_OPTION_TEXT_CHARS,
+        MAX_APPROVAL_TEXT_CHARS,
+    )
+
+    app = app_factory()
+    session = await create(app, tmp_path)
+    card = await offer(app, session, 'permission-host-oversized-fields')
+    assert card['truncated'] is True
+    assert not card.get('upstreamTruncated')
+    assert card['truncation']['source'] == 'host'
+    assert card['truncation']['originalUnavailable'] is True
+    fields = set(card['truncation']['fields'])
+    assert {'title', 'locations', 'options', 'content'}.issubset(fields)
+    assert len(card['title']) == MAX_APPROVAL_TEXT_CHARS
+    assert len(card['toolCall']['title']) == MAX_APPROVAL_TEXT_CHARS
+    assert len(card['locations']) == MAX_APPROVAL_LOCATIONS
+    assert all(len(loc.rsplit(':', 1)[0]) <= MAX_APPROVAL_LOCATION_CHARS for loc in card['locations'])
+    assert len(card['options'][0]['name']) == MAX_APPROVAL_OPTION_TEXT_CHARS
+    content_json = json.dumps(card['toolCall']['content'])
+    assert len(content_json) <= MAX_APPROVAL_TEXT_CHARS
+    assert 'I' * 1000 not in content_json
+    assert '[image: image/png]' in card['prompt']
+    await app.dispatch('approval.respond', choice(session, card, 'deny-this'))
+    await until(lambda: session['id'] not in app.external_conversations.turns)
+
+
+def test_observe_cache_bounds_retained_bytes_and_drops_terminal_tool_calls(app_factory):
+    from amplifier_web.external_approvals import _OBSERVED_ENTRY_MAX_BYTES, _OBSERVED_TURN_MAX_BYTES
+
+    class _Turn:
+        pass
+
+    app = app_factory()
+    approvals = app.external_conversations.approvals
+    session = {'id': 'chat-cache-test'}
+    turn = _Turn()
+
+    # Feed 20 huge tool_call updates; total cached bytes must remain bounded.
+    for idx in range(20):
+        approvals.observe(session, turn, {
+            'toolCallId': f'tc-{idx}',
+            'title': 'T' * 80000,
+            'rawInput': {'blob': 'R' * 90000},
+            'content': [{'type': 'content', 'content': {'type': 'image', 'mimeType': 'image/png', 'data': 'I' * 100000}}],
+            'status': 'in_progress',
+        })
+
+    bucket = approvals._observed_tools.get(id(turn))
+    assert bucket is not None and len(bucket) > 0
+    assert all(row['bytes'] <= _OBSERVED_ENTRY_MAX_BYTES for row in bucket.values())
+    assert sum(row['bytes'] for row in bucket.values()) <= _OBSERVED_TURN_MAX_BYTES
+
+    # Completing or failing every retained tool call drops its cache entry completely.
+    for idx, tool_id in enumerate(list(bucket.keys())):
+        approvals.observe(session, turn, {
+            'toolCallId': tool_id,
+            'status': 'completed' if idx % 2 == 0 else 'failed',
+        })
+    assert id(turn) not in approvals._observed_tools
