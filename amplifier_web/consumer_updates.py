@@ -228,8 +228,11 @@ def running_runtime(home=None):
         return None
     if not folder or not checksum or os.environ.get("AMPLIFIER_RUNTIME_IMMUTABLE") != "1":
         raise ValueError("Incomplete consumer runtime selection")
-    from .host.config import app_home
-    home = Path(home) if home is not None else app_home()
+    if home is None:
+        from .host.config import app_home
+        home = app_home()
+    else:
+        home = Path(home)
     folder = Path(folder).resolve()
     if Path(sys.prefix).resolve() != folder / "python":
         raise ValueError("Consumer payload is not the serving interpreter")

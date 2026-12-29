@@ -697,24 +697,39 @@ async def test_host_prepares_serving_observation_before_listener_without_another
     monkeypatch.setattr(cli, '_serve', serve)
     try:
         if changed == 'preparation':
-            # cli must not even be imported before full post-preparation verification passes.
-            saved_cli = sys.modules.pop('amplifier_web.cli', None)
+            # Neither cli nor host.config/deployment/session_files/yaml/filelock may
+            # be imported before full post-preparation verification passes.
+            blocked_modules = (
+                'amplifier_web.cli',
+                'amplifier_web.host.config',
+                'amplifier_web.deployment',
+                'amplifier_web.session_files',
+                'yaml',
+                'filelock',
+            )
+            saved_mods = {name: sys.modules.pop(name, None) for name in blocked_modules}
             import builtins
             real_import = builtins.__import__
-            cli_imported = []
+            unexpected_imports = []
             def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
-                if name == 'amplifier_web.cli' or (level == 1 and fromlist and 'cli' in fromlist and (globals or {}).get('__package__') == 'amplifier_web'):
-                    cli_imported.append((name, fromlist))
-                    raise AssertionError('cli must not be imported before running_runtime verifies the payload')
+                pkg = (globals or {}).get('__package__') or ''
+                blocked_hit = name in blocked_modules
+                if not blocked_hit and level == 1 and pkg == 'amplifier_web':
+                    if name == 'host.config' or (fromlist and any(f'amplifier_web.{item}' in blocked_modules for item in fromlist)):
+                        blocked_hit = True
+                if blocked_hit:
+                    unexpected_imports.append((name, fromlist))
+                    raise AssertionError(f'{name} must not be imported before running_runtime verifies the payload')
                 return real_import(name, globals, locals, fromlist, level)
             monkeypatch.setattr(builtins, '__import__', guarded_import)
             try:
                 with pytest.raises(ValueError, match='inventory'):
                     service._serve_host(spec)
             finally:
-                if saved_cli is not None:
-                    sys.modules['amplifier_web.cli'] = saved_cli
-            assert not cli_imported
+                for name, mod in saved_mods.items():
+                    if mod is not None:
+                        sys.modules[name] = mod
+            assert not unexpected_imports
             assert events == ['starting', 'failed']
             assert reads == expected_before_listen
             assert fast_reads == ([(folder, False)] if baseline else [])
