@@ -428,12 +428,22 @@ async def run(app, identity, *, expected_revision=None, automatic=False, authori
                     and hasattr(clients, 'prune_stale') and client_days is not None
                     and policy(app) == settings):
                 async with app.lock:
+                    try:
+                        check(app, authority)
+                    except ValueError as exc:
+                        result.update(status='interrupted', detail=str(exc))
+                        raise
                     if policy(app) == settings:
                         # Report pruned SQLite client_views separately from removedFileBytes.
                         result['clientViews'] = clients.prune_stale(max_age_days=client_days)
             if (result['status'] == 'running' and policy(app) == settings
                     and not update_retention.maintenance_blocked(app.update_manager)
                     and getattr(app, 'data_dir', None) is not None):
+                try:
+                    check(app, authority)
+                except ValueError as exc:
+                    result.update(status='interrupted', detail=str(exc))
+                    raise
                 from . import app_housekeeping
                 housekeeping = await app_housekeeping.run(
                     app,

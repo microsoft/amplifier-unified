@@ -97,8 +97,36 @@ class ClientViews:
         self._bound_counts = Counter()
         self._last_activity = {}
         self._started_at = time.monotonic()
+        self._activity_baseline = None
         service.db.execute("CREATE TABLE IF NOT EXISTS client_views (id TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        for identity, value in service.db.execute("SELECT id,value FROM client_views"):
+        service.db.execute("CREATE TABLE IF NOT EXISTS client_views_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        existing_rows = service.db.execute("SELECT id,value FROM client_views").fetchall()
+        baseline_row = service.db.execute(
+            "SELECT value FROM client_views_meta WHERE key='activity_baseline'"
+        ).fetchone()
+        if baseline_row is not None:
+            try:
+                parsed_base = float(baseline_row[0])
+                if math.isfinite(parsed_base):
+                    self._activity_baseline = parsed_base
+            except (TypeError, ValueError):
+                pass
+        elif existing_rows:
+            # Existing pre-upgrade rows stored creation time rather than last use.
+            # Establish a one-time baseline so recently used pre-upgrade clients
+            # are never pruned immediately on upgrade.
+            self._activity_baseline = time.time()
+            was_in_tx = service.db.in_transaction
+            try:
+                service.db.execute(
+                    "INSERT OR IGNORE INTO client_views_meta VALUES ('activity_baseline', ?)",
+                    (repr(self._activity_baseline),),
+                )
+                if not was_in_tx:
+                    service.db.commit()
+            except Exception:
+                pass
+        for identity, value in existing_rows:
             self.records[identity] = json.loads(value)
             self.records[identity]["canvasTabs"] = self.records[identity].get("canvasTabs") or {}
             _sanitize_nav_status_collapsed(self.records[identity].get("view"))
@@ -264,7 +292,7 @@ class ClientViews:
                     record["view"]["panel"] = None
             if device is not None:
                 record['deviceOwner'] = device
-            record.update(kind=kind, updatedAt=time.time(), deviceCommands=[])
+            record.update(kind=kind, updatedAt=time.time(), activityTracked=True, deviceCommands=[])
             # A new document may restore its editor and preferences, but not an
             # uncommitted appearance preview or a collapsed Unread status section.
             record["view"]["themePreview"] = False
@@ -311,6 +339,7 @@ class ClientViews:
             # Refresh persisted updatedAt when an existing client reattaches so
             # 30-day inactivity expiry measures last use, not creation age.
             self.records[identity]['updatedAt'] = self._last_activity[identity]
+            self.records[identity]['activityTracked'] = True
             self.dirty.add(identity)
         # Retire the saved modal route on upgrade. Do not auto-open a new
         # Canvas document over a retained viewer or its edits; the existing
@@ -734,6 +763,7 @@ class ClientViews:
                 # on false-dirty reads.
                 now_ts = time.time()
                 self.records[identity]['updatedAt'] = now_ts
+                self.records[identity]['activityTracked'] = True
                 self._last_activity[identity] = now_ts
                 raw_digest = _json_digest(json.dumps(self.records[identity]))
             self._pending_raw_digest[identity] = raw_digest
@@ -815,8 +845,13 @@ class ClientViews:
 
         connected = set(getattr(self.service, 'queue_clients', {}).values())
         ink = getattr(self.service, 'ink_overlay', None)
-        if ink is not None and isinstance(getattr(ink, '_subscribers', None), dict):
-            connected.update(ink._subscribers.keys())
+        ink_subs = getattr(ink, '_subscribers', None) if ink is not None else None
+        if isinstance(ink_subs, dict):
+            for key, sub in ink_subs.items():
+                if isinstance(sub, dict) and isinstance(sub.get('client_id'), str):
+                    connected.add(sub['client_id'])
+                elif isinstance(key, str):
+                    connected.add(key)
         connected.update(self._bound_counts.keys())
         current = self.current.get()
         if current is not None:
@@ -830,6 +865,10 @@ class ClientViews:
                 ts = record.get('createdAt')
             if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
                 return None
+            # Pre-upgrade records (without activityTracked=True) only recorded
+            # creation time, not last use. Bound their age by the upgrade baseline.
+            if record.get('activityTracked') is not True and self._activity_baseline is not None:
+                ts = max(ts, self._activity_baseline)
             mem = self._last_activity.get(identity)
             if isinstance(mem, (int, float)) and math.isfinite(mem) and mem > ts:
                 return mem
@@ -898,6 +937,7 @@ class ClientViews:
             return {'removed': 0, 'reclaimedBytes': 0}
 
         snapshots = getattr(self.service, '_client_snapshots', None)
+        snapshot_prefs = getattr(self.service, '_client_snapshot_preferences', None)
         for cid in expired:
             self.records.pop(cid, None)
             self.saved.pop(cid, None)
@@ -908,4 +948,6 @@ class ClientViews:
             self._last_activity.pop(cid, None)
             if isinstance(snapshots, dict):
                 snapshots.pop(cid, None)
+            if isinstance(snapshot_prefs, dict):
+                snapshot_prefs.pop(cid, None)
         return {'removed': len(expired), 'reclaimedBytes': reclaimed}

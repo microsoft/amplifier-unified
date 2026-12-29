@@ -735,19 +735,23 @@ def _parse_revision_header(prefix: bytes) -> dict[str, object] | None:
     return {'phase': phase, 'operationId': op_id, 'messageId': msg_id}
 
 
-def _load_rev_cursor(home: Path) -> str:
+def _load_rev_cursor(home: Path) -> tuple[str, str] | None:
     path = Path(home) / _HISTORY_REVISION_CURSOR_FILE
     try:
         if _is_link_or_reparse(path) or not path.is_file():
-            return ''
+            return None
         data = json.loads(path.read_text(encoding='utf-8'))
         val = data.get('sessionCursor') if isinstance(data, dict) else None
-        return val if isinstance(val, str) else ''
+        if isinstance(val, list) and len(val) == 2 and all(isinstance(x, str) for x in val):
+            return (val[0], val[1])
+        if isinstance(val, str) and val:
+            return (val, '\uffff')
+        return None
     except (OSError, ValueError):
-        return ''
+        return None
 
 
-def _save_rev_cursor(home: Path, cursor: str | None) -> None:
+def _save_rev_cursor(home: Path, cursor: tuple[str, str] | None) -> None:
     import tempfile
     path = Path(home) / _HISTORY_REVISION_CURSOR_FILE
     tmp: Path | None = None
@@ -763,7 +767,7 @@ def _save_rev_cursor(home: Path, cursor: str | None) -> None:
             prefix='.rev-cursor-', suffix='.tmp', delete=False,
         ) as stream:
             tmp = Path(stream.name)
-            json.dump({'sessionCursor': cursor}, stream, separators=(',', ':'))
+            json.dump({'sessionCursor': [cursor[0], cursor[1]]}, stream, separators=(',', ':'))
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(tmp, path)
@@ -791,7 +795,8 @@ def compact_settled_history_revisions(
 
     Reads only a bounded 4 KiB header prefix (O(1) memory even for 400+ MB files),
     preserves `<sha256>.json` existence for `history_revision.rewind()` single-admission
-    protection, and persists a resumable session cursor so large trees never starve.
+    protection, and persists a resumable `(session_id, filename)` cursor so neither
+    multi-session nor multi-file sessions ever starve.
     """
     if (active_session_ids is None or working_edit_sessions is None
             or max_age_days is None or max_age_days < 0):
@@ -808,7 +813,7 @@ def compact_settled_history_revisions(
     deadline = (time.monotonic() + 1.5) if deadline is None else deadline
     protected = active_session_ids | working_edit_sessions
     start_cursor = _load_rev_cursor(home)
-    last_session = start_cursor
+    last_cursor: tuple[str, str] | None = start_cursor
     compacted, reclaimed, hit_deadline, advanced = 0, 0, False, False
 
     try:
@@ -821,54 +826,62 @@ def compact_settled_history_revisions(
 
     try:
         for sid in session_names:
-            if start_cursor and sid <= start_cursor:
+            if start_cursor is not None and sid < start_cursor[0]:
                 continue
             if time.monotonic() >= deadline:
                 hit_deadline = True
                 break
             session_dir = sessions_root / sid
             if _is_link_or_reparse(session_dir) or not session_dir.is_dir():
-                last_session = sid
+                last_cursor = (sid, '\uffff')
                 advanced = True
                 continue
             if sid in protected:
-                last_session = sid
+                last_cursor = (sid, '\uffff')
                 advanced = True
                 continue
             pending_pointer = session_dir / 'pending-history-edit.json'
             if os.path.lexists(pending_pointer):
-                last_session = sid
+                last_cursor = (sid, '\uffff')
                 advanced = True
                 continue
             rev_dir = session_dir / 'history-revisions'
             if not rev_dir.is_dir() or _is_link_or_reparse(rev_dir):
-                last_session = sid
+                last_cursor = (sid, '\uffff')
                 advanced = True
                 continue
             try:
                 entries = sorted(os.scandir(rev_dir), key=lambda e: e.name)
             except OSError:
-                last_session = sid
+                last_cursor = (sid, '\uffff')
                 advanced = True
                 continue
             session_hit_deadline = False
             for entry in entries:
+                name = entry.name
+                if start_cursor is not None and (sid, name) <= start_cursor:
+                    continue
                 if time.monotonic() >= deadline:
                     hit_deadline = True
                     session_hit_deadline = True
                     break
-                name = entry.name
                 if not _HEX64_JSON.fullmatch(name):
+                    last_cursor = (sid, name)
+                    advanced = True
                     continue
                 path = Path(entry.path)
                 try:
                     st = os.lstat(path)
                 except OSError:
+                    last_cursor = (sid, name)
+                    advanced = True
                     continue
                 if (not stat.S_ISREG(st.st_mode)
                         or st.st_size <= _HISTORY_REVISION_COMPACT_MIN_BYTES
                         or st.st_mtime > cutoff
                         or _is_link_or_reparse(path)):
+                    last_cursor = (sid, name)
+                    advanced = True
                     continue
                 initial_stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
                 tmp_path: Path | None = None
@@ -921,6 +934,8 @@ def compact_settled_history_revisions(
                 except (OSError, ValueError, TypeError, RecursionError, MemoryError):
                     continue
                 finally:
+                    last_cursor = (sid, name)
+                    advanced = True
                     if tmp_path is not None:
                         try:
                             tmp_path.unlink(missing_ok=True)
@@ -928,12 +943,12 @@ def compact_settled_history_revisions(
                             pass
             if session_hit_deadline:
                 break
-            last_session = sid
+            last_cursor = (sid, '\uffff')
             advanced = True
     finally:
         if hit_deadline:
-            if last_session:
-                _save_rev_cursor(home, last_session)
+            if last_cursor is not None:
+                _save_rev_cursor(home, last_cursor)
         else:
             _save_rev_cursor(home, None)
 

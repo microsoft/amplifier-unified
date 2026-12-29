@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import time
 import tracemalloc
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,6 +24,7 @@ def _make_service(db: sqlite3.Connection):
         _state={'view': {}, 'sessions': [], 'canvasArtifacts': []},
         queue_clients={},
         _client_snapshots={},
+        _client_snapshot_preferences={},
         ink_overlay=SimpleNamespace(_subscribers={}, reconcile_client=lambda _cid: None),
         computer_visual=SimpleNamespace(reconcile=lambda _cid: None),
     )
@@ -65,17 +67,17 @@ def test_client_views_prune_stale_refreshes_on_draft_protects_bound_streams_and_
     fresh_ts = now - 5 * 86400
 
     rows = {
-        'stale-dead': {'kind': 'web', 'view': {}, 'canvas': {}, 'updatedAt': old_ts},
-        'stale-connected': {'kind': 'web', 'view': {}, 'canvas': {}, 'updatedAt': old_ts},
-        'stale-ink': {'kind': 'web', 'view': {}, 'canvas': {}, 'updatedAt': old_ts},
-        'stale-bound': {'kind': 'web', 'view': {}, 'canvas': {}, 'updatedAt': old_ts},
-        'stale-dirty': {'kind': 'web', 'view': {}, 'canvas': {}, 'updatedAt': old_ts},
-        'stale-drafted': {'kind': 'web', 'view': {}, 'canvas': {}, 'drafts': {}, 'updatedAt': old_ts},
-        'stale-qattach': {'kind': 'web', 'view': {}, 'canvas': {}, 'updatedAt': old_ts, 'questionAttachments': {'q1': ['a']}},
-        'stale-qattach-leaf': {'kind': 'web', 'view': {}, 'canvas': {}, 'updatedAt': old_ts, 'questionAttachmentClientId': 'stale-qattach'},
-        'stale-no-ts': {'kind': 'web', 'view': {}, 'canvas': {}},
-        'stale-custodian': {'kind': 'web', 'view': {}, 'canvas': {}, 'updatedAt': old_ts},
-        'fresh-resumer': {'kind': 'web', 'view': {}, 'canvas': {}, 'updatedAt': fresh_ts, 'questionAttachmentClientId': 'stale-custodian'},
+        'stale-dead': {'kind': 'web', 'view': {}, 'canvas': {}, 'updatedAt': old_ts, 'activityTracked': True},
+        'stale-connected': {'kind': 'web', 'view': {}, 'canvas': {}, 'updatedAt': old_ts, 'activityTracked': True},
+        'stale-ink': {'kind': 'web', 'view': {}, 'canvas': {}, 'updatedAt': old_ts, 'activityTracked': True},
+        'stale-bound': {'kind': 'web', 'view': {}, 'canvas': {}, 'updatedAt': old_ts, 'activityTracked': True},
+        'stale-dirty': {'kind': 'web', 'view': {}, 'canvas': {}, 'updatedAt': old_ts, 'activityTracked': True},
+        'stale-drafted': {'kind': 'web', 'view': {}, 'canvas': {}, 'drafts': {}, 'updatedAt': old_ts, 'activityTracked': True},
+        'stale-qattach': {'kind': 'web', 'view': {}, 'canvas': {}, 'updatedAt': old_ts, 'activityTracked': True, 'questionAttachments': {'q1': ['a']}},
+        'stale-qattach-leaf': {'kind': 'web', 'view': {}, 'canvas': {}, 'updatedAt': old_ts, 'activityTracked': True, 'questionAttachmentClientId': 'stale-qattach'},
+        'stale-no-ts': {'kind': 'web', 'view': {}, 'canvas': {}, 'activityTracked': True},
+        'stale-custodian': {'kind': 'web', 'view': {}, 'canvas': {}, 'updatedAt': old_ts, 'activityTracked': True},
+        'fresh-resumer': {'kind': 'web', 'view': {}, 'canvas': {}, 'updatedAt': fresh_ts, 'activityTracked': True, 'questionAttachmentClientId': 'stale-custodian'},
     }
     for cid, payload in rows.items():
         db.execute('INSERT INTO client_views VALUES (?, ?)', (cid, json.dumps(payload)))
@@ -83,8 +85,10 @@ def test_client_views_prune_stale_refreshes_on_draft_protects_bound_streams_and_
 
     svc = _make_service(db)
     svc.queue_clients[object()] = 'stale-connected'
-    svc.ink_overlay._subscribers['stale-ink'] = object()
+    # Match production ink_overlay._subscribers shape: {queue: {'client_id': cid}}.
+    svc.ink_overlay._subscribers[object()] = {'client_id': 'stale-ink'}
     svc._client_snapshots['stale-dead'] = {'revision': 1}
+    svc._client_snapshot_preferences['stale-dead'] = {'pref': 1}
     views = ClientViews(svc)
     views.dirty.add('stale-dirty')
 
@@ -108,6 +112,7 @@ def test_client_views_prune_stale_refreshes_on_draft_protects_bound_streams_and_
     assert 'stale-dead' not in views.saved
     assert 'stale-dead' not in views.saved_raw_digest
     assert 'stale-dead' not in svc._client_snapshots
+    assert 'stale-dead' not in svc._client_snapshot_preferences
     assert views.records['stale-drafted']['drafts']['sess-1'] == 'important unsent draft'
 
     remaining_db = {r[0] for r in db.execute('SELECT id FROM client_views').fetchall()}
@@ -117,12 +122,32 @@ def test_client_views_prune_stale_refreshes_on_draft_protects_bound_streams_and_
     }
 
 
+def test_pre_upgrade_client_views_protected_by_activity_baseline_until_30d_after_upgrade():
+    db = sqlite3.connect(':memory:')
+    db.execute('CREATE TABLE client_views (id TEXT PRIMARY KEY, value TEXT NOT NULL)')
+    upgrade_now = time.time()
+    # Pre-upgrade rows have NO activityTracked flag and old creation updatedAt (35d ago).
+    db.execute('INSERT INTO client_views VALUES (?, ?)', ('legacy-a', json.dumps({'kind': 'web', 'view': {}, 'canvas': {}, 'drafts': {'s': 'recent draft'}, 'updatedAt': upgrade_now - 35 * 86400})))
+    db.execute('INSERT INTO client_views VALUES (?, ?)', ('legacy-b', json.dumps({'kind': 'web', 'view': {}, 'canvas': {}, 'updatedAt': upgrade_now - 50 * 86400})))
+    db.commit()
+
+    views = ClientViews(_make_service(db))
+    assert not db.in_transaction
+    # Immediately after upgrade (past startup grace): baseline protects pre-upgrade rows!
+    assert views.prune_stale(max_age_days=30, now=upgrade_now + 600, startup_grace_seconds=0) == {'removed': 0, 'reclaimedBytes': 0}
+    assert views.records['legacy-a']['drafts']['s'] == 'recent draft'
+    # 31 days after upgrade: untouched pre-upgrade rows prune cleanly (keeping newest 1).
+    res = views.prune_stale(max_age_days=30, now=upgrade_now + 31 * 86400, startup_grace_seconds=0)
+    assert res['removed'] == 1
+    assert list(views.records.keys()) == ['legacy-b'] or list(views.records.keys()) == ['legacy-a']
+
+
 def test_client_views_prune_stale_never_empties_table():
     db = sqlite3.connect(':memory:')
     db.execute('CREATE TABLE client_views (id TEXT PRIMARY KEY, value TEXT NOT NULL)')
     now = 1_800_000_000.0
-    db.execute('INSERT INTO client_views VALUES (?, ?)', ('older', json.dumps({'kind': 'web', 'view': {}, 'canvas': {}, 'updatedAt': now - 90 * 86400})))
-    db.execute('INSERT INTO client_views VALUES (?, ?)', ('newer', json.dumps({'kind': 'web', 'view': {}, 'canvas': {}, 'updatedAt': now - 40 * 86400})))
+    db.execute('INSERT INTO client_views VALUES (?, ?)', ('older', json.dumps({'kind': 'web', 'view': {}, 'canvas': {}, 'updatedAt': now - 90 * 86400, 'activityTracked': True})))
+    db.execute('INSERT INTO client_views VALUES (?, ?)', ('newer', json.dumps({'kind': 'web', 'view': {}, 'canvas': {}, 'updatedAt': now - 40 * 86400, 'activityTracked': True})))
     db.commit()
 
     views = ClientViews(_make_service(db))
@@ -302,3 +327,81 @@ async def test_storage_cleanup_defaults_save_and_preset_for_client_views_and_rev
     }, 'ui', 'save-disable')
     assert r3['result']['policy']['historyRevisionKeepDays'] is None
     assert r3['result']['policy']['clientViewKeepDays'] is None
+
+
+def test_compact_settled_history_revisions_intrasession_cursor_completes_all_files(tmp_path, monkeypatch):
+    home = tmp_path / 'app'
+    now = 1_800_000_000.0
+    old_ts = now - 10 * 86400
+
+    all_files = []
+    for sid in ('sess-1', 'sess-2'):
+        for idx in range(3):
+            all_files.append(_write_revision_file(
+                home / 'sessions' / sid / 'history-revisions', f'{sid}-op-{idx}', 'committed',
+                payload_size=4000, mtime=old_ts,
+            ))
+
+    # Interrupt after EVERY single compacted file to prove intra-session cursor resumes cleanly.
+    fake_clock = [100.0]
+    monkeypatch.setattr(app_housekeeping.time, 'monotonic', lambda: fake_clock[0])
+    real_replace = os.replace
+
+    def expire_on_each_replace(src, dst):
+        out = real_replace(src, dst)
+        if dst in all_files:
+            fake_clock[0] += 100.0
+        return out
+
+    monkeypatch.setattr(os, 'replace', expire_on_each_replace)
+
+    total_compacted = 0
+    for _ in range(10):
+        cur = fake_clock[0]
+        r = app_housekeeping.compact_settled_history_revisions(
+            home, set(), set(), max_age_days=7, now=now, deadline=cur + 5.0,
+        )
+        total_compacted += r['removed']
+        if not r['moreWork']:
+            break
+    assert total_compacted == 6
+    assert all(p.stat().st_size < 300 for p in all_files)
+
+
+async def test_revoked_authority_prevents_client_view_prune_and_housekeeping(tmp_path, monkeypatch):
+    manager, _, _ = manager_fixture(tmp_path, monkeypatch)
+    app = manager.service
+    app.data_dir = manager.home
+    app.update_manager = manager
+    app.db = sqlite3.connect(':memory:')
+    app.db.execute('CREATE TABLE commands(id TEXT PRIMARY KEY, fingerprint TEXT, receipt TEXT)')
+    app.lock = asyncio.Lock()
+    app.smart_tools = SimpleNamespace(state={'installations': [], 'servers': []})
+    app.operations = SimpleNamespace(expire_outputs=AsyncMock(return_value={'expired': 0, 'nextCursor': None}))
+    manager.wakeup = asyncio.Event()
+
+    prune_calls = []
+    hk_calls = []
+    app.clients = SimpleNamespace(prune_stale=lambda **kw: prune_calls.append(kw) or {'removed': 0, 'reclaimedBytes': 0})
+
+    async def fake_hk(*args, **kwargs):
+        hk_calls.append(1)
+        return {'removed': 0, 'reclaimedBytes': 0, 'categories': {}}
+
+    monkeypatch.setattr(app_housekeeping, 'run', fake_hk)
+
+    # Allow initial checks in storage_cleanup.run(), then revoke authority right before client_views/housekeeping.
+    check_calls = [0]
+
+    def revoke_on_third_check(_app, _auth):
+        check_calls[0] += 1
+        if check_calls[0] >= 3:
+            raise ValueError('Cleanup authority changed or its work was stopped. No further removals were started.')
+
+    monkeypatch.setattr(storage_cleanup, 'check', revoke_on_third_check)
+    try:
+        await storage_cleanup.run(app, 'revoked-run', authority={'sessionId': 's1'})
+    except ValueError as exc:
+        assert 'authority changed' in str(exc).lower()
+    assert prune_calls == []
+    assert hk_calls == []
