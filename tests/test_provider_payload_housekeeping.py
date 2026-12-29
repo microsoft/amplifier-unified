@@ -381,6 +381,51 @@ def test_over_budget_first_session_advances_cursor_and_does_not_starve_later_ses
     assert 'raw' not in json.loads(ev2.read_text(encoding='utf-8').splitlines()[0])['data']
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='context_intelligence.prune inactive_only requires POSIX execution locks')
+def test_deadline_expiry_after_ci_receipt_publication_still_completes_replacement(tmp_path, monkeypatch):
+    home = tmp_path / 'app'
+    home.mkdir()
+    projects = tmp_path / 'projects'
+    state_root = tmp_path / 'state'
+    state_root.mkdir(mode=0o700)
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+
+    # Session 1 is idle 18h (between 12h cutoff and 24h min_inactive) -> quick CI refusal.
+    _create_inactive_root_fixture(projects, state_root, workspace, '11111111-1111-4111-8111-111111111111', age_days=0)
+    ci1_dt = datetime.now(UTC) - timedelta(hours=18)
+    ci1_ts = ci1_dt.timestamp()
+    for p in (projects.rglob('*')):
+        if '11111111-1111-4111-8111-111111111111' in str(p) and p.is_file():
+            os.utime(p, (ci1_ts, ci1_ts))
+
+    # Session 2 is 3d inactive -> eligible; advance monotonic clock right after receipt publication.
+    ev2 = _create_inactive_root_fixture(projects, state_root, workspace, '22222222-2222-4222-8222-222222222222', age_days=3)
+
+    from context_intelligence.prune import storage as ci_storage
+
+    from amplifier_web import provider_payload_housekeeping as pph
+
+    fake_now = [100.0]
+    monkeypatch.setattr(pph.time, 'monotonic', lambda: fake_now[0])
+    orig_publish = ci_storage._publish_receipt
+
+    def expire_clock_after_receipt(*args, **kwargs):
+        out = orig_publish(*args, **kwargs)
+        # Jump well past both the slice deadline and the 20s per-file ceiling.
+        fake_now[0] = 500.0
+        return out
+
+    monkeypatch.setattr(ci_storage, '_publish_receipt', expire_clock_after_receipt)
+
+    res = strip_aged_inline_provider_payloads(
+        home, projects, set(), max_age_hours=12, deadline=104.0, state_root=state_root,
+    )
+    assert res['removed'] == 1
+    assert 'raw' not in json.loads(ev2.read_text(encoding='utf-8').splitlines()[0])['data']
+    assert 'R' * 100 not in ev2.read_text(encoding='utf-8')
+
+
 def test_prefix_sibling_projects_are_not_skipped_across_cursor_resume(tmp_path, monkeypatch):
     home = tmp_path / 'app'
     home.mkdir()

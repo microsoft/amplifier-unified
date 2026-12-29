@@ -39,7 +39,6 @@ _PERMANENT_SKIP_PREFIXES = (
     'not a recognized root-session path',
     'no unique existing execution lock',
     'unrecognized execution-lock owner protocol',
-    'coordination identity does not match native session',
     'not an unambiguous completed root session',
     'pruned-capture:',
 )
@@ -419,8 +418,14 @@ def strip_aged_inline_provider_payloads(
         return {'removed': 0, 'reclaimedBytes': 0, 'moreWork': False}
 
     active_file_deadline = [deadline]
+    active_events_path: list[Path | None] = [None]
 
     def _check_deadline() -> None:
+        cur = active_events_path[0]
+        if cur is not None and os.path.lexists(receipt_path(cur)):
+            # Once CI has published its durable deny-replay receipt, never abort
+            # before its immediately-following atomic replacement completes.
+            return
         if time.monotonic() >= active_file_deadline[0]:
             raise PruneError('housekeeping-budget-exceeded')
 
@@ -445,7 +450,7 @@ def strip_aged_inline_provider_payloads(
     stamps_dirty = False
     seen_keys: set[str] | None = set() if start_cursor is None else None
     last_key = start_cursor
-    pruned_files, attempted_files, reclaimed, hit_deadline, advanced = 0, 0, 0, False, False
+    pruned_files, reclaimed, hit_deadline, advanced = 0, 0, False, False
 
     try:
         for key, sid, ci_dir in _iter_session_ci_dirs(projects_root, after_key=start_cursor):
@@ -488,15 +493,11 @@ def strip_aged_inline_provider_payloads(
                 advanced = True
                 continue
 
-            # Give the first eligible file in a slice up to _FIRST_FILE_MAX_SECONDS
-            # so large logs complete cleanly instead of looping forever; subsequent
-            # files obey the slice deadline directly.
-            active_file_deadline[0] = (
-                max(deadline, time.monotonic() + _FIRST_FILE_MAX_SECONDS)
-                if attempted_files == 0
-                else deadline
-            )
-            attempted_files += 1
+            # The loop-top deadline check ends the slice between files; give each
+            # file that enters prune_file() up to _FIRST_FILE_MAX_SECONDS so quick
+            # refusals cannot starve a larger eligible log later in the same slice.
+            active_file_deadline[0] = max(deadline, time.monotonic() + _FIRST_FILE_MAX_SECONDS)
+            active_events_path[0] = events_path
 
             append_lock = FileLock(str(ci_dir / '.unified-append.lock'), timeout=0)
             try:
@@ -511,6 +512,8 @@ def strip_aged_inline_provider_payloads(
                 last_key = key
                 advanced = True
                 continue
+            finally:
+                active_events_path[0] = None
 
             if result.status == 'error' and result.reason == 'housekeeping-budget-exceeded':
                 # Advance cursor past the over-budget session without marking it clean so
