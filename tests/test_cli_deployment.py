@@ -554,3 +554,30 @@ def test_current_cli_entry_names_amplifier(monkeypatch, capsys, option):
     assert done.value.code == 0
     output = capsys.readouterr().out
     assert "amplifier" in output and "amplifier-unified" not in output and "Unified" not in output
+
+
+def test_cli_main_service_stop_uses_shared_helper_and_rejects_replace(tmp_path, monkeypatch):
+    from amplifier_web import application_generations, deployment_service, host_dependencies
+
+    monkeypatch.setattr(application_generations, "delegate", lambda: None)
+    monkeypatch.setattr(host_dependencies, "prepare_environment", lambda: None)
+    calls = []
+    monkeypatch.setattr(deployment_service, "command", lambda name, data_dir: calls.append((name, Path(data_dir))))
+
+    monkeypatch.setattr(sys, "argv", ["amplifier", "--data-dir", str(tmp_path), "service", "stop"])
+    cli.main()
+    assert calls == [("stop", tmp_path.resolve())]
+
+    calls.clear()
+    monkeypatch.setattr(sys, "argv", ["amplifier", "--data-dir", str(tmp_path), "service", "stop", "--replace"])
+    with pytest.raises(SystemExit, match="Service stop did not complete: --replace is only valid with service install."):
+        cli.main()
+    assert calls == []
+
+    def fail(name, data_dir):
+        raise RuntimeError("stop refused")
+
+    monkeypatch.setattr(deployment_service, "command", fail)
+    monkeypatch.setattr(sys, "argv", ["amplifier", "--data-dir", str(tmp_path), "service", "stop"])
+    with pytest.raises(SystemExit, match="Service stop did not complete: stop refused"):
+        cli.main()

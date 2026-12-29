@@ -214,7 +214,7 @@ def bootstrap_python(bootstrap, home):
     return bootstrap / "Scripts/python.exe"
 
 
-def apply_environment(home, verified_runtime):
+def apply_environment(home, verified_runtime, *, verify_files=True):
     """Use this launch's verified selection, or verify its installed baseline."""
     import os
     selected = {}
@@ -222,7 +222,8 @@ def apply_environment(home, verified_runtime):
         selected = verified_runtime.environment()
     elif Path(sys.prefix) == prefix(Path(sys.prefix).parent.parent):
         value = record(home)
-        selected = runtime(Path(value["root"])).environment()
+        loaded = runtime(Path(value["root"])) if verify_files else runtime(Path(value["root"]), verify_files=False)
+        selected = loaded.environment()
     for name in ("AMPLIFIER_CONSUMER_BUNDLE", "AMPLIFIER_CONSUMER_BUNDLE_SHA256", "AMPLIFIER_RUNTIME_IMMUTABLE"):
         os.environ.pop(name, None)
     os.environ.update(selected)
@@ -293,8 +294,31 @@ async def start_installed(root):
     return await observe_installed(root, verify_files=True)
 
 
+_CLI_SUBCOMMANDS = frozenset({
+    "serve", "open", "acp", "run", "continue", "tool", "access", "tui",
+    "config", "service", "update", "channel", "runtime", "browsers",
+    "setup-tls", "repair", "uninstall", "reset", "doctor", "completion",
+})
+_CLI_CONFIG_SUBCOMMANDS = frozenset({"list", "get", "set", "reset"})
+
+
+def _strip_leading_data_dir(arguments):
+    items = list(arguments)
+    index = 0
+    while index < len(items):
+        if items[index] == "--data-dir":
+            if index + 1 >= len(items):
+                return None
+            index += 2
+        elif items[index].startswith("--data-dir="):
+            index += 1
+        else:
+            break
+    return items[index:]
+
+
 def _parse_wait(raw_wait):
-    if not (raw_wait.isascii() and raw_wait.isdigit()):
+    if not (raw_wait.isascii() and raw_wait.isdigit()) or len(raw_wait) > 4:
         return None
     wait = int(raw_wait)
     return wait if 0 <= wait <= 120 else None
@@ -308,21 +332,11 @@ def _parse_readonly_service_status(arguments):
     after `service status`. Any `--workspace`, unknown flag, or other command
     returns None so it takes the full verification + delegation path.
     """
-    items = list(arguments)
-    index = 0
-    while index < len(items):
-        if items[index] == "--data-dir":
-            if index + 1 >= len(items):
-                return None
-            index += 2
-        elif items[index].startswith("--data-dir="):
-            index += 1
-        else:
-            break
-    if items[index:index + 2] != ["service", "status"]:
+    tail = _strip_leading_data_dir(arguments)
+    if tail is None or tail[:2] != ["service", "status"]:
         return None
     as_json, verbose, wait = False, False, 0
-    rest = iter(items[index + 2:])
+    rest = iter(tail[2:])
     for arg in rest:
         if arg == "--json":
             as_json = True
@@ -339,6 +353,66 @@ def _parse_readonly_service_status(arguments):
     return {"as_json": as_json, "verbose": verbose, "wait": wait}
 
 
+def _parse_service_stop(arguments):
+    """Return True for exact `service stop` invocations that can skip full file hashing.
+
+    Mirrors cli.py's argparse grammar: `--data-dir` is accepted only before
+    `service`, and only `--json`, `--verbose`, and `--wait <0..120>` are accepted
+    after `service stop`. Any `--replace`, `--workspace`, unknown flag, or other
+    command returns False so it takes the full verification + delegation path.
+    """
+    tail = _strip_leading_data_dir(arguments)
+    if tail is None or tail[:2] != ["service", "stop"]:
+        return False
+    rest = iter(tail[2:])
+    for arg in rest:
+        if arg in ("--json", "--verbose"):
+            continue
+        if arg == "--wait" or arg.startswith("--wait="):
+            raw = next(rest, None) if arg == "--wait" else arg.partition("=")[2]
+            if raw is None or _parse_wait(raw) is None:
+                return False
+        else:
+            return False
+    return True
+
+
+def _parse_metadata_command(arguments):
+    """Return a tagged metadata command for exact `--version` / `-h` / `--help` invocations.
+
+    Mirrors cli.py's argparse grammar: optional leading `--data-dir` followed by
+    either `--version`, `-h`/`--help`, `<subcommand> -h|--help`, or
+    `config <subcommand> -h|--help`. Any other option, extra argument, or unknown
+    subcommand returns None so it takes the full verification + delegation path.
+    """
+    tail = _strip_leading_data_dir(arguments)
+    if not tail:
+        return None
+    if tail == ["--version"]:
+        return ("version",)
+    if tail in (["-h"], ["--help"]):
+        return ("help", tail)
+    if len(tail) == 2 and tail[0] in _CLI_SUBCOMMANDS and tail[1] in ("-h", "--help"):
+        return ("help", tail)
+    if (len(tail) == 3 and tail[0] == "config"
+            and tail[1] in _CLI_CONFIG_SUBCOMMANDS and tail[2] in ("-h", "--help")):
+        return ("help", tail)
+    return None
+
+
+def _observed_active_version(home, value, installed_record):
+    """Validate an active generation (when newer or equal) without full payload hashing."""
+    from . import application_generations as generations
+    from .app_updates import version_tuple
+    active = generations.active(home)
+    if (active is not None
+            and active.get("bootstrap") == installed_record["installation"]
+            and version_tuple(value["version"]) <= version_tuple(active["version"])):
+        _observe_active(active)
+        return active["version"]
+    return value["version"]
+
+
 def main(argv=None):
     """The native command entry delegates to the ordinary app CLI and updater."""
     import argparse
@@ -352,7 +426,14 @@ def main(argv=None):
     installed_record = record(home)
     arguments = args.arguments[1:] if args.arguments[:1] == ["--"] else args.arguments
     readonly_service_status = _parse_readonly_service_status(arguments)
-    verify_files = arguments != ["--consumer-setup-observe"] and readonly_service_status is None
+    service_stop = _parse_service_stop(arguments)
+    metadata_command = _parse_metadata_command(arguments)
+    verify_files = (
+        arguments != ["--consumer-setup-observe"]
+        and readonly_service_status is None
+        and not service_stop
+        and metadata_command is None
+    )
     from .windows_consumer import environment
     os.environ.update(environment(root, value, verify_files=verify_files))
     if arguments in (["--consumer-setup-observe"], ["--consumer-setup-service"]):
@@ -364,18 +445,27 @@ def main(argv=None):
             raise ValueError("This command belongs to another data folder.")
         if argument.startswith("--data-dir=") and Path(argument.partition("=")[2]) != home:
             raise ValueError("This command belongs to another data folder.")
+    if metadata_command is not None:
+        if metadata_command[0] == "version":
+            version = _observed_active_version(home, value, installed_record)
+            print(f"amplifier {version}")
+            return
+        sys.argv = [str(root / "bin/amplifier-unified.exe"), *metadata_command[1]]
+        from .cli import _parse
+        _parse()
+        raise RuntimeError("Metadata help command did not exit as expected.")
     if readonly_service_status is not None:
-        from . import application_generations as generations
-        from .app_updates import version_tuple
-        active = generations.active(home)
-        if (active is not None
-                and active.get("bootstrap") == installed_record["installation"]
-                and version_tuple(value["version"]) <= version_tuple(active["version"])):
-            _observe_active(active)
+        _observed_active_version(home, value, installed_record)
         from .host_dependencies import prepare_environment
         prepare_environment()
         from .cli import run_service_status
         run_service_status(home, **readonly_service_status)
+        return
+    if service_stop:
+        from .host_dependencies import prepare_environment
+        prepare_environment()
+        from .cli import run_service_stop
+        run_service_stop(home)
         return
     sys.argv = [str(root / "bin/amplifier-unified.exe"), *arguments]
     from .application_generations import delegate

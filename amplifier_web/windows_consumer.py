@@ -969,7 +969,7 @@ async def maintenance(root, operation):
         checked, value = installation(root)
         from . import windows_uninstall
         if not windows_uninstall.unfinished(checked):
-            env = environment(checked, value, verify_files=False) if operation == "status" else environment(checked, value)
+            env = environment(checked, value, verify_files=False)
             os.environ.update(env)
         elif operation != "uninstall":
             # The folder may be partly deleted. Only an uninstall goes on from

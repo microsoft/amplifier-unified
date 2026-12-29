@@ -652,7 +652,7 @@ def uninstaller(model, monkeypatch):
         return answer
     monkeypatch.setattr(windows_trust, "remove_root", remove_root)
     monkeypatch.setattr(consumer, "installation", lambda value: (value, {}))
-    monkeypatch.setattr(consumer, "environment", lambda *a: {})
+    monkeypatch.setattr(consumer, "environment", lambda *a, **kw: {})
     def notice(text, confirm=False):
         state["notices"].append((text, confirm))
         return state["answers"].pop(0) if confirm and state["answers"] else True
@@ -1882,7 +1882,7 @@ def test_native_uninstall_order_failure_and_second_uninstall(monkeypatch):
             assert kernel.CloseHandle(held.pop())
 
     monkeypatch.setattr(consumer, "installation", lambda value: (windows_files.address(value), {}))
-    monkeypatch.setattr(consumer, "environment", lambda *a: {})
+    monkeypatch.setattr(consumer, "environment", lambda *a, **kw: {})
     monkeypatch.setattr(windows_installation, "owner_notice", lambda text, confirm=False: True)
     async def working(home):
         return None
@@ -2010,7 +2010,7 @@ def native_uninstall(monkeypatch):
     folder = shell.programs() / ("Amplifier - " + shell.identity(root))
     events, waits, at_wait, sleep = [], [], {}, time.sleep
     monkeypatch.setattr(consumer, "installation", lambda value: (windows_files.address(value), {}))
-    monkeypatch.setattr(consumer, "environment", lambda *a: {})
+    monkeypatch.setattr(consumer, "environment", lambda *a, **kw: {})
     monkeypatch.setattr(windows_installation, "owner_notice", lambda text, confirm=False: True)
     async def working(home):
         return None

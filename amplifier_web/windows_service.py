@@ -1323,22 +1323,23 @@ def _serve_host(spec, *, _entry=None):
                 if not Path(sys.executable).samefile(python):
                     raise WindowsServiceError("The actual host differs from the owned qualified task launch.")
                 from .windows_consumer_payload import apply_environment
-                apply_environment(spec.data_dir, selected)
+                apply_environment(spec.data_dir, selected, verify_files=False)
                 sys.argv = [python, "--no-open", "--data-dir", spec.data_dir,
                             "--workspace", spec.workspace, "serve"]
                 from .host_dependencies import prepare_environment
-                from . import cli
                 prepare_environment()
                 # Synchronous validation settles before this checkpoint. A
                 # Stop arriving during it cannot admit a listener afterward.
                 if not runner.stop_requested():
                     # The first serving observation verifies the payload too.
-                    # Do it under the existing preparation budget, before the
-                    # listener's shorter readiness deadline. Subsequent reads
-                    # reuse its existing file-signature-bound observation.
+                    # Do it under the existing preparation budget, before importing
+                    # the CLI/server stack or entering the listener's shorter
+                    # readiness deadline. Subsequent reads reuse its existing
+                    # file-signature-bound observation.
                     from .consumer_updates import running_runtime
                     running_runtime(spec.data_dir)
                     if not runner.stop_requested():
+                        from . import cli
                         cli._serve(cli._parse(), Path(spec.data_dir), task_runner=runner)
         except BaseException:
             import traceback
