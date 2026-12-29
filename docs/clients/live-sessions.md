@@ -27,9 +27,7 @@ Accepted attachments and published artifacts become shared session content.
 
 The browser creates a fresh client ID for each page load. It restores a copy of
 the prior page's presentation using `resumeClientId`; duplicate tabs therefore
-start with the same view but diverge independently. Saved client drafts are
-retained in the app database, including when no stream is connected. Client IDs
-are presentation identities, not credentials or security boundaries.
+start with the same view but diverge independently. Saved client drafts are retained in the app database, including when no stream is connected, until pruned after 30 days of inactivity by default (`clientViewKeepDays: 30`; active/connected clients, in-flight requests, pending question attachments, and at least one retained client record stay protected). Client IDs are presentation identities, not credentials or security boundaries.
 
 The bundled browser loads older conversation pages only for an explicit page
 action or current scrolling input toward older history. Restored reading

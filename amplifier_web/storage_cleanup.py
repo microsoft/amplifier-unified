@@ -429,8 +429,8 @@ async def run(app, identity, *, expected_revision=None, automatic=False, authori
                     and policy(app) == settings):
                 async with app.lock:
                     if policy(app) == settings:
+                        # Report pruned SQLite client_views separately from removedFileBytes.
                         result['clientViews'] = clients.prune_stale(max_age_days=client_days)
-                        result['removedFileBytes'] += result['clientViews'].get('reclaimedBytes', 0)
             if (result['status'] == 'running' and policy(app) == settings
                     and not update_retention.maintenance_blocked(app.update_manager)
                     and getattr(app, 'data_dir', None) is not None):

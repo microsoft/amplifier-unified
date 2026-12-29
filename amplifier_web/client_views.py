@@ -6,9 +6,6 @@ task-local: an awaited action cannot borrow another browser's current selection.
 from __future__ import annotations
 
 import copy
-from collections.abc import MutableMapping
-from contextlib import contextmanager
-from contextvars import ContextVar
 import hashlib
 import ipaddress
 import json
@@ -16,6 +13,10 @@ import math
 import re
 import time
 import uuid
+from collections import Counter
+from collections.abc import MutableMapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 
 def _json_digest(encoded: str) -> bytes:
@@ -93,6 +94,9 @@ class ClientViews:
         self._pending_raw_digest = {}
         self.startup_selections = {}
         self.transport_meta = {}
+        self._bound_counts = Counter()
+        self._last_activity = {}
+        self._started_at = time.monotonic()
         service.db.execute("CREATE TABLE IF NOT EXISTS client_views (id TEXT PRIMARY KEY, value TEXT NOT NULL)")
         for identity, value in service.db.execute("SELECT id,value FROM client_views"):
             self.records[identity] = json.loads(value)
@@ -134,10 +138,11 @@ class ClientViews:
         """
         if not isinstance(identity, str) or identity not in self.records:
             return
+        from urllib.parse import urlsplit
+
         from .browser_entry import _on_this_computer, loopback_host
         from .deployment import canonical_host, is_loopback
         from .setup_page import detect_platform
-        from urllib.parse import urlsplit
 
         meta = {}
         if request is not None:
@@ -301,6 +306,12 @@ class ClientViews:
                     shell.update(preview=None, reported=None)
                     shell.pop('preferenceCommand', None)
                     self.service.shell.put("client", identity, shell)
+        else:
+            self._last_activity[identity] = time.time()
+            # Refresh persisted updatedAt when an existing client reattaches so
+            # 30-day inactivity expiry measures last use, not creation age.
+            self.records[identity]['updatedAt'] = self._last_activity[identity]
+            self.dirty.add(identity)
         # Retire the saved modal route on upgrade. Do not auto-open a new
         # Canvas document over a retained viewer or its edits; the existing
         # Overview/Chat info entry opens the inspector when requested.
@@ -311,8 +322,8 @@ class ClientViews:
         if 'navAge' not in view:
             # Import only the former builtin list choice, once. Prefer the list
             # being viewed; retain all other filters and custom module state.
-            from .shell_components import resolved
             from .chat_navigation import AGE_SECONDS, DEFAULT_AGE
+            from .shell_components import resolved
             shell = (self.service.shell.get('client', identity)
                      or (self.service.shell.get('client', resume) if resume else None) or {})
             composition = shell.get('composition', {'instances': []})
@@ -431,12 +442,24 @@ class ClientViews:
             if identity not in self.records:
                 from .errors import AppError
                 raise AppError("Attach this client before using the session service.", 409, code="client_not_attached")
-            self.reconcile(identity)
+            self._bound_counts[identity] += 1
+            self._last_activity[identity] = time.time()
+            try:
+                self.reconcile(identity)
+            except BaseException:
+                self._bound_counts[identity] -= 1
+                if self._bound_counts[identity] <= 0:
+                    self._bound_counts.pop(identity, None)
+                raise
         token = self.current.set(identity)
         try:
             yield
         finally:
             self.current.reset(token)
+            if identity is not None:
+                self._bound_counts[identity] -= 1
+                if self._bound_counts[identity] <= 0:
+                    self._bound_counts.pop(identity, None)
 
     def state(self, shared):
         identity = self.current.get()
@@ -703,7 +726,17 @@ class ClientViews:
         for identity in pending:
             self.remember_canvas(self.records[identity])
             self.selection_revision(identity)
-            self._pending_raw_digest[identity] = _json_digest(json.dumps(self.records[identity]))
+            raw_before = json.dumps(self.records[identity])
+            raw_digest = _json_digest(raw_before)
+            if self.saved_raw_digest.get(identity) != raw_digest:
+                # Refresh persisted updatedAt ONLY when the client record genuinely
+                # changed so 30-day inactivity tracks last use without churning SQLite
+                # on false-dirty reads.
+                now_ts = time.time()
+                self.records[identity]['updatedAt'] = now_ts
+                self._last_activity[identity] = now_ts
+                raw_digest = _json_digest(json.dumps(self.records[identity]))
+            self._pending_raw_digest[identity] = raw_digest
             value = copy.deepcopy(self.records[identity])
             # The artifact store already owns large bodies. A presentation
             # record keeps only the currently selected artifact and controls.
@@ -760,49 +793,81 @@ class ClientViews:
                 self.saved_raw_digest[identity] = _json_digest(json.dumps(self.records[identity]))
         self.dirty.difference_update(written)
 
-    def prune_stale(self, *, max_age_days=30, now=None):
+    def prune_stale(self, *, max_age_days=30, now=None, startup_grace_seconds=300):
         """Prune disconnected client_views untouched for more than `max_age_days`.
 
-        Caller must hold `service.lock`. Never prunes connected clients, the currently
-        bound task client, dirty clients, clients with pending question attachments,
-        clients missing a valid numeric timestamp, or any client referenced as a
-        `questionAttachmentClientId` custodian by a retained client.
+        Caller must hold `service.lock`. Never prunes connected clients (SSE or
+        ink-overlay streams), in-flight bound clients, dirty clients, clients with
+        pending question attachments (or pointing to a custodian with pending
+        question attachments), transitive `questionAttachmentClientId` custodians
+        of retained clients, clients missing a valid numeric timestamp, or the
+        final remaining client record (preventing legacy pre-client fallback).
         """
         if max_age_days is None or max_age_days < 0:
             return {'removed': 0, 'reclaimedBytes': 0}
+        if startup_grace_seconds and (time.monotonic() - self._started_at) < startup_grace_seconds:
+            return {'removed': 0, 'reclaimedBytes': 0}
         db = getattr(self.service, 'db', None)
-        if db is None or db.in_transaction:
+        if db is None or db.in_transaction or len(self.records) <= 1:
             return {'removed': 0, 'reclaimedBytes': 0}
         now = time.time() if now is None else now
         cutoff = now - max_age_days * 86400
 
         connected = set(getattr(self.service, 'queue_clients', {}).values())
+        ink = getattr(self.service, 'ink_overlay', None)
+        if ink is not None and isinstance(getattr(ink, '_subscribers', None), dict):
+            connected.update(ink._subscribers.keys())
+        connected.update(self._bound_counts.keys())
         current = self.current.get()
         if current is not None:
             connected.add(current)
 
-        retained = set()
-        candidates = []
-        for identity, record in list(self.records.items()):
-            if identity in connected or identity in self.dirty:
-                retained.add(identity)
-                continue
-            if not isinstance(record, dict) or record.get('questionAttachments'):
-                retained.add(identity)
-                continue
+        def _activity_ts(identity, record):
             ts = record.get('updatedAt')
             if ts is None:
                 ts = record.get('lastSeen')
             if ts is None:
                 ts = record.get('createdAt')
-            if (isinstance(ts, bool) or not isinstance(ts, (int, float))
-                    or not math.isfinite(ts) or ts > cutoff):
+            if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
+                return None
+            mem = self._last_activity.get(identity)
+            if isinstance(mem, (int, float)) and math.isfinite(mem) and mem > ts:
+                return mem
+            return ts
+
+        custodians_with_qattach = {
+            cid for cid, rec in self.records.items()
+            if isinstance(rec, dict) and rec.get('questionAttachments')
+        }
+
+        retained = set()
+        candidates = []  # (activity_ts, identity)
+        for identity, record in list(self.records.items()):
+            if identity in connected or identity in self.dirty:
                 retained.add(identity)
                 continue
-            candidates.append(identity)
+            if not isinstance(record, dict) or identity in custodians_with_qattach:
+                retained.add(identity)
+                continue
+            custodian = record.get('questionAttachmentClientId')
+            if isinstance(custodian, str) and custodian in custodians_with_qattach:
+                retained.add(identity)
+                continue
+            ts = _activity_ts(identity, record)
+            if ts is None or ts > cutoff:
+                retained.add(identity)
+                continue
+            candidates.append((ts, identity))
 
         if not candidates:
             return {'removed': 0, 'reclaimedBytes': 0}
+
+        # Never empty client_views: keep at least the single most recently active
+        # client record so legacy pre-client heuristics never reopen after cleanup.
+        if not retained:
+            candidates.sort(key=lambda item: (item[0], item[1]))
+            _, newest = candidates.pop()
+            retained.add(newest)
 
         # Protect transitive questionAttachmentClientId custodians referenced by any retained client.
         queue = list(retained)
@@ -814,7 +879,7 @@ class ClientViews:
                 retained.add(custodian)
                 queue.append(custodian)
 
-        expired = [cid for cid in candidates if cid not in retained]
+        expired = [cid for _ts, cid in candidates if cid not in retained]
         if not expired:
             return {'removed': 0, 'reclaimedBytes': 0}
 
@@ -840,7 +905,7 @@ class ClientViews:
             self._pending_raw_digest.pop(cid, None)
             self.startup_selections.pop(cid, None)
             self.transport_meta.pop(cid, None)
+            self._last_activity.pop(cid, None)
             if isinstance(snapshots, dict):
-                for key in [k for k in snapshots if k[0] == cid]:
-                    snapshots.pop(key, None)
+                snapshots.pop(cid, None)
         return {'removed': len(expired), 'reclaimedBytes': reclaimed}

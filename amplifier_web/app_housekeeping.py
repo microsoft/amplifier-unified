@@ -10,13 +10,13 @@ from __future__ import annotations
 import json
 import logging
 import os
-from pathlib import Path
 import re
 import shutil
 import sqlite3
 import stat
 import time
 import uuid
+from pathlib import Path
 
 LOG = logging.getLogger(__name__)
 
@@ -633,7 +633,9 @@ def prune_legacy_runtime_content(
 _HEX64_JSON = re.compile(r'^[0-9a-f]{64}\.json$')
 _SETTLED_REVISION_PHASES = frozenset({'committed', 'aborted', 'superseded'})
 _HISTORY_REVISION_COMPACT_MIN_BYTES = 2048
+_HISTORY_REVISION_HEADER_BYTES = 4096
 _HISTORY_REVISION_TMP_PREFIX = '.history-rev-'
+_HISTORY_REVISION_CURSOR_FILE = 'housekeeping-history-revisions-cursor.json'
 
 
 def _is_link_or_reparse(path: Path) -> bool:
@@ -652,6 +654,130 @@ def _is_link_or_reparse(path: Path) -> bool:
     return False
 
 
+def _unlinked_ancestors_strict(path: Path) -> bool:
+    """Return True only when path and all ancestors are neither symlinks nor reparse points."""
+    cur = Path(path).absolute()
+    for part in (*reversed(cur.parents), cur):
+        if _is_link_or_reparse(part):
+            return False
+    return True
+
+
+def _parse_revision_header(prefix: bytes) -> dict[str, object] | None:
+    """Extract leading top-level metadata from a bounded prefix without loading the file."""
+    text: str | None = None
+    try:
+        text = prefix.decode('utf-8', errors='strict')
+    except UnicodeDecodeError:
+        for trim in (1, 2, 3):
+            if len(prefix) > trim:
+                try:
+                    text = prefix[:-trim].decode('utf-8', errors='strict')
+                    break
+                except UnicodeDecodeError:
+                    continue
+    if text is None:
+        return None
+    n = len(text)
+    i = 0
+    while i < n and text[i] in ' \t\r\n':
+        i += 1
+    if i >= n or text[i] != '{':
+        return None
+    i += 1
+    decoder = json.JSONDecoder()
+    fields: dict[str, object] = {}
+    wanted = {'phase', 'operationId', 'messageId', 'bodyExpired'}
+    for _ in range(16):
+        while i < n and text[i] in ' \t\r\n,':
+            i += 1
+        if i >= n or text[i] == '}':
+            break
+        if text[i] != '"':
+            return None
+        try:
+            key, next_i = decoder.raw_decode(text, i)
+        except (ValueError, RecursionError):
+            break
+        if not isinstance(key, str):
+            return None
+        i = next_i
+        while i < n and text[i] in ' \t\r\n':
+            i += 1
+        if i >= n or text[i] != ':':
+            return None
+        i += 1
+        while i < n and text[i] in ' \t\r\n':
+            i += 1
+        if i >= n:
+            break
+        if key not in wanted:
+            break
+        try:
+            val, next_i = decoder.raw_decode(text, i)
+        except (ValueError, RecursionError):
+            return None
+        fields[key] = val
+        i = next_i
+    phase = fields.get('phase')
+    if not isinstance(phase, str) or phase not in _SETTLED_REVISION_PHASES:
+        return None
+    if fields.get('bodyExpired') is True:
+        return None
+    op_id = fields.get('operationId')
+    msg_id = fields.get('messageId')
+    if 'operationId' not in fields or 'messageId' not in fields:
+        return None
+    if op_id is not None and not isinstance(op_id, str):
+        return None
+    if msg_id is not None and not isinstance(msg_id, str):
+        return None
+    return {'phase': phase, 'operationId': op_id, 'messageId': msg_id}
+
+
+def _load_rev_cursor(home: Path) -> str:
+    path = Path(home) / _HISTORY_REVISION_CURSOR_FILE
+    try:
+        if _is_link_or_reparse(path) or not path.is_file():
+            return ''
+        data = json.loads(path.read_text(encoding='utf-8'))
+        val = data.get('sessionCursor') if isinstance(data, dict) else None
+        return val if isinstance(val, str) else ''
+    except (OSError, ValueError):
+        return ''
+
+
+def _save_rev_cursor(home: Path, cursor: str | None) -> None:
+    import tempfile
+    path = Path(home) / _HISTORY_REVISION_CURSOR_FILE
+    tmp: Path | None = None
+    try:
+        if cursor is None:
+            if path.exists() and not _is_link_or_reparse(path):
+                path.unlink(missing_ok=True)
+            return
+        if not _unlinked_ancestors_strict(path.parent):
+            return
+        with tempfile.NamedTemporaryFile(
+            mode='w', encoding='utf-8', dir=path.parent,
+            prefix='.rev-cursor-', suffix='.tmp', delete=False,
+        ) as stream:
+            tmp = Path(stream.name)
+            json.dump({'sessionCursor': cursor}, stream, separators=(',', ':'))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+        tmp = None
+    except OSError:
+        pass
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def compact_settled_history_revisions(
     home: Path,
     active_session_ids: set[str] | None,
@@ -663,16 +789,16 @@ def compact_settled_history_revisions(
 ) -> dict[str, int | bool]:
     """Compact aged (>7d) settled `history-revisions/*.json` files to small no-replay receipts.
 
-    Preserves `<sha256>.json` existence so `history_revision.rewind()` single-admission
-    protection stays intact while reclaiming multi-hundred-MB historical context copies.
-    Never touches active sessions, sessions with an active `historyEdit.phase == 'working'`,
-    sessions with `pending-history-edit.json`, or receipts in `phase == 'prepared'`.
+    Reads only a bounded 4 KiB header prefix (O(1) memory even for 400+ MB files),
+    preserves `<sha256>.json` existence for `history_revision.rewind()` single-admission
+    protection, and persists a resumable session cursor so large trees never starve.
     """
     if (active_session_ids is None or working_edit_sessions is None
             or max_age_days is None or max_age_days < 0):
         return {'removed': 0, 'reclaimedBytes': 0, 'moreWork': False}
-    sessions_root = Path(home) / 'sessions'
-    if not sessions_root.is_dir() or not _unlinked_ancestors(sessions_root):
+    home = Path(home)
+    sessions_root = home / 'sessions'
+    if not sessions_root.is_dir() or not _unlinked_ancestors_strict(sessions_root):
         return {'removed': 0, 'reclaimedBytes': 0, 'moreWork': False}
 
     import tempfile
@@ -681,110 +807,137 @@ def compact_settled_history_revisions(
     cutoff = now - max_age_days * 86400
     deadline = (time.monotonic() + 1.5) if deadline is None else deadline
     protected = active_session_ids | working_edit_sessions
-    compacted, reclaimed, more_work = 0, 0, False
+    start_cursor = _load_rev_cursor(home)
+    last_session = start_cursor
+    compacted, reclaimed, hit_deadline, advanced = 0, 0, False, False
 
     try:
-        session_dirs = sorted(sessions_root.iterdir(), key=lambda p: p.name)
+        session_names = sorted(
+            e.name for e in os.scandir(sessions_root)
+            if not e.is_symlink() and e.is_dir(follow_symlinks=False)
+        )
     except OSError:
         return {'removed': 0, 'reclaimedBytes': 0, 'moreWork': False}
 
-    for session_dir in session_dirs:
-        if time.monotonic() >= deadline:
-            more_work = True
-            break
-        if _is_link_or_reparse(session_dir) or not session_dir.is_dir():
-            continue
-        if session_dir.name in protected:
-            continue
-        pending_pointer = session_dir / 'pending-history-edit.json'
-        if os.path.lexists(pending_pointer):
-            continue
-        rev_dir = session_dir / 'history-revisions'
-        if not rev_dir.is_dir() or _is_link_or_reparse(rev_dir):
-            continue
-        try:
-            entries = sorted(os.scandir(rev_dir), key=lambda e: e.name)
-        except OSError:
-            continue
-        for entry in entries:
+    try:
+        for sid in session_names:
+            if start_cursor and sid <= start_cursor:
+                continue
             if time.monotonic() >= deadline:
-                more_work = True
+                hit_deadline = True
                 break
-            name = entry.name
-            if not _HEX64_JSON.fullmatch(name):
+            session_dir = sessions_root / sid
+            if _is_link_or_reparse(session_dir) or not session_dir.is_dir():
+                last_session = sid
+                advanced = True
                 continue
-            path = Path(entry.path)
+            if sid in protected:
+                last_session = sid
+                advanced = True
+                continue
+            pending_pointer = session_dir / 'pending-history-edit.json'
+            if os.path.lexists(pending_pointer):
+                last_session = sid
+                advanced = True
+                continue
+            rev_dir = session_dir / 'history-revisions'
+            if not rev_dir.is_dir() or _is_link_or_reparse(rev_dir):
+                last_session = sid
+                advanced = True
+                continue
             try:
-                st = os.lstat(path)
+                entries = sorted(os.scandir(rev_dir), key=lambda e: e.name)
             except OSError:
+                last_session = sid
+                advanced = True
                 continue
-            if (not stat.S_ISREG(st.st_mode)
-                    or st.st_size <= _HISTORY_REVISION_COMPACT_MIN_BYTES
-                    or st.st_mtime > cutoff
-                    or _is_link_or_reparse(path)):
-                continue
-            initial_stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-            tmp_path: Path | None = None
-            try:
-                fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
-                with os.fdopen(fd, 'rb') as stream:
-                    opened = os.fstat(stream.fileno())
-                    if (not stat.S_ISREG(opened.st_mode)
-                            or (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns) != initial_stamp):
+            session_hit_deadline = False
+            for entry in entries:
+                if time.monotonic() >= deadline:
+                    hit_deadline = True
+                    session_hit_deadline = True
+                    break
+                name = entry.name
+                if not _HEX64_JSON.fullmatch(name):
+                    continue
+                path = Path(entry.path)
+                try:
+                    st = os.lstat(path)
+                except OSError:
+                    continue
+                if (not stat.S_ISREG(st.st_mode)
+                        or st.st_size <= _HISTORY_REVISION_COMPACT_MIN_BYTES
+                        or st.st_mtime > cutoff
+                        or _is_link_or_reparse(path)):
+                    continue
+                initial_stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+                tmp_path: Path | None = None
+                try:
+                    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+                    with os.fdopen(fd, 'rb') as stream:
+                        opened = os.fstat(stream.fileno())
+                        if (not stat.S_ISREG(opened.st_mode)
+                                or (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns) != initial_stamp):
+                            continue
+                        header = _parse_revision_header(stream.read(_HISTORY_REVISION_HEADER_BYTES))
+                    if header is None:
                         continue
-                    receipt = json.loads(stream.read())
-                if not isinstance(receipt, dict):
-                    continue
-                phase = receipt.get('phase')
-                if phase not in _SETTLED_REVISION_PHASES or receipt.get('bodyExpired') is True:
-                    continue
-                compact_body = {
-                    'phase': phase,
-                    'operationId': receipt.get('operationId'),
-                    'messageId': receipt.get('messageId'),
-                    'bodyExpired': True,
-                    'expiredAt': int(now),
-                }
-                encoded = json.dumps(compact_body, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-                if len(encoded) >= st.st_size:
-                    continue
-                with tempfile.NamedTemporaryFile(
-                    dir=rev_dir, prefix=_HISTORY_REVISION_TMP_PREFIX, suffix='.tmp', delete=False,
-                ) as tmp_stream:
-                    tmp_path = Path(tmp_stream.name)
-                    tmp_stream.write(encoded)
-                    tmp_stream.flush()
-                    os.fsync(tmp_stream.fileno())
-                try:
-                    os.chmod(tmp_path, 0o600)
-                except OSError:
-                    pass
-                try:
-                    os.utime(tmp_path, ns=(st.st_atime_ns, st.st_mtime_ns))
-                except OSError:
-                    pass
-                if (not _unlinked_ancestors(path)
-                        or os.path.lexists(pending_pointer)):
-                    continue
-                now_st = os.lstat(path)
-                if (not stat.S_ISREG(now_st.st_mode)
-                        or (now_st.st_dev, now_st.st_ino, now_st.st_size, now_st.st_mtime_ns) != initial_stamp):
-                    continue
-                os.replace(tmp_path, path)
-                tmp_path = None
-                compacted += 1
-                reclaimed += max(0, st.st_size - len(encoded))
-            except (OSError, ValueError):
-                continue
-            finally:
-                if tmp_path is not None:
+                    compact_body = {
+                        'phase': header['phase'],
+                        'operationId': header['operationId'],
+                        'messageId': header['messageId'],
+                        'bodyExpired': True,
+                        'expiredAt': int(now),
+                    }
+                    encoded = json.dumps(compact_body, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+                    if len(encoded) >= st.st_size:
+                        continue
+                    with tempfile.NamedTemporaryFile(
+                        dir=rev_dir, prefix=_HISTORY_REVISION_TMP_PREFIX, suffix='.tmp', delete=False,
+                    ) as tmp_stream:
+                        tmp_path = Path(tmp_stream.name)
+                        tmp_stream.write(encoded)
+                        tmp_stream.flush()
+                        os.fsync(tmp_stream.fileno())
                     try:
-                        tmp_path.unlink(missing_ok=True)
+                        os.chmod(tmp_path, 0o600)
                     except OSError:
                         pass
-        if more_work:
-            break
+                    try:
+                        os.utime(tmp_path, ns=(st.st_atime_ns, st.st_mtime_ns))
+                    except OSError:
+                        pass
+                    if (not _unlinked_ancestors_strict(path)
+                            or os.path.lexists(pending_pointer)):
+                        continue
+                    now_st = os.lstat(path)
+                    if (not stat.S_ISREG(now_st.st_mode)
+                            or (now_st.st_dev, now_st.st_ino, now_st.st_size, now_st.st_mtime_ns) != initial_stamp):
+                        continue
+                    os.replace(tmp_path, path)
+                    tmp_path = None
+                    compacted += 1
+                    reclaimed += max(0, st.st_size - len(encoded))
+                except (OSError, ValueError, TypeError, RecursionError, MemoryError):
+                    continue
+                finally:
+                    if tmp_path is not None:
+                        try:
+                            tmp_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+            if session_hit_deadline:
+                break
+            last_session = sid
+            advanced = True
+    finally:
+        if hit_deadline:
+            if last_session:
+                _save_rev_cursor(home, last_session)
+        else:
+            _save_rev_cursor(home, None)
 
+    more_work = bool(hit_deadline and (advanced or compacted > 0))
     return {'removed': compacted, 'reclaimedBytes': reclaimed, 'moreWork': more_work}
 
 
@@ -864,6 +1017,7 @@ async def run(
 ) -> dict[str, object]:
     """Async off-loop entry point invoked under storage_cleanup.lock(app)."""
     import asyncio
+
     from . import application_generations as generations
     from . import application_retention as app_ret
     from . import runtime_environment_retention as rt_ret
