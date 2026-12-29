@@ -378,8 +378,8 @@ def references(home, workspaces, paths):
     from .runtime_environment_retention import reference_snapshot
     protected = set()
     def match(value):
-        folded = os.path.normcase(value)
-        protected.update(path for path in paths if os.path.normcase(path) in folded)
+        folded = retention._norm_scan_text(value)
+        protected.update(path for path in paths if retention._norm_scan_text(path) in folded)
     def inspect(path, text):
         if path.name in {'execution-suspension.json', 'control-state.json'}:
             from .execution_suspension import FIELD, decode_controls, decode_dedicated, validate, retained, packaged_folder
@@ -464,6 +464,9 @@ def _protected(item, current):
             and selected.get('generation') == item['generation']
             and ((selected.get('consumerBundle') or {}).get('recipe') or {}).get('runtime') == item['runtimeSelection']):
         return True  # The next app can reuse this exact selected runtime archive.
+    if (item.get('archive') and isinstance(item.get('artifact'), dict)
+            and selected and selected.get('generation') == item.get('generation')):
+        return True  # Launcher refresh needs the active generation's release wheel until settled.
     path = Path(item['path'])
     return (Path(current['runtime']).is_relative_to(path)
             or Path(current['bootstrap']).is_relative_to(path)

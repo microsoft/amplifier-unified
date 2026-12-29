@@ -1407,3 +1407,42 @@ async def test_reclaim_logs_warning_when_reference_snapshot_remains_stale(app_ma
     assert result == {'removed': 0, 'retained': 1}
     assert (folder / 'payload').exists()
     assert any('reference snapshot changed during admission' in rec.getMessage() for rec in caplog.records)
+
+
+async def test_active_classic_generation_protects_its_release_wheel_until_settled(app_manager, monkeypatch):
+    from amplifier_web.app_component_graph import digest, normalized
+
+    manager, current, _ = app_manager
+    folder = generations.directory(manager.home, 'e' * 40, 'f' * 32)
+    prefix = folder / 'tools/amplifier-unified'
+    identity = uv_environment(prefix)
+    wheel = folder / 'amplifier_unified-99.0.0-py3-none-any.whl'
+    wheel.write_bytes(b'release wheel bytes')
+    artifact = {
+        'url': 'https://github.com/microsoft/amplifier-unified/releases/download/v99.0.0/' + wheel.name,
+        'sha256': hashlib.sha256(wheel.read_bytes()).hexdigest(),
+        'path': str(wheel),
+    }
+    graph = normalized([{'name': 'amplifier-unified', 'version': '99.0.0', 'direct': None}])
+    value = {
+        'revision': 'e' * 40, 'generation': 'f' * 32, 'version': '99.0.0',
+        'installation': identity, 'componentGraph': graph, 'componentDigest': digest(graph),
+        'artifact': artifact,
+    }
+    (folder / 'validated.json').write_text(json.dumps(value))
+
+    # While this generation is active (awaiting launcher refresh), BOTH its prefix AND its release wheel stay protected.
+    selected = {'folder': folder, 'prefix': prefix, 'generation': 'f' * 32}
+    current.update(runtime=str(prefix), active=selected)
+    monkeypatch.setattr(generations, 'active', lambda home: selected)
+    result = await applications.reclaim(manager)
+    assert result == {'removed': 0, 'retained': 0}
+    assert prefix.is_dir() and wheel.is_file()
+
+    # Once launcher refresh settles (active pointer cleared and runtime moved back to stable bootstrap), both are reclaimed.
+    current.update(runtime=current['bootstrap'], active=None)
+    monkeypatch.setattr(generations, 'active', lambda home: None)
+    settled = await applications.reclaim(manager)
+    assert settled == {'removed': 2, 'retained': 0}
+    assert not prefix.exists() and not wheel.exists()
+    assert (folder / 'validated.json').is_file()

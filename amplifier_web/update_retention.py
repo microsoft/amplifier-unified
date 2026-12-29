@@ -254,13 +254,25 @@ def maintenance_blocked(manager, *, owned_lock=False):
             or state.get('phase') in {'checking', 'staging', 'validating', 'activating', 'app-staged'})
 
 
+_WIN_SEP_RE = re.compile(r'[\\/]+')
+
+
+def _norm_scan_text(text):
+    """Normalize text for path-prefix scanning across Windows case and separator forms."""
+    if os.name == 'nt':
+        return _WIN_SEP_RE.sub('/', text).lower()
+    return os.path.normcase(text)
+
+
 def process_references(home):
     """Keep command lines private; inability to inspect means no reclamation."""
-    root = os.path.normcase(str(Path(home).resolve()))
+    resolved = str(Path(home).resolve())
     if os.name == 'nt':
         from .application_retention import process_text
         text = process_text()
-        return "\n".join(line for line in text.splitlines() if root in os.path.normcase(line))
+        root = _norm_scan_text(resolved)
+        return "\n".join(line for line in text.splitlines() if root in _norm_scan_text(line))
+    root = os.path.normcase(resolved)
     result = subprocess.run(
         ["ps", "-axo", "command="],
         capture_output=True,
@@ -341,7 +353,7 @@ def local_source_paths(source, workspaces):
 
 
 def _scan_text_for_roots(text, by_root, found):
-    folded = os.path.normcase(text)
+    folded = _norm_scan_text(text)
     for root, names in by_root.items():
         start = folded.find(root)
         while start >= 0:
@@ -438,8 +450,8 @@ def storage_references(manager, plan_cache=None):
                         continue
     by_root = {}
     for path in candidates:
-        root = os.path.normcase(str(path.parent) + os.sep)
-        by_root.setdefault(root, {})[os.path.normcase(path.name)] = str(path)
+        root = _norm_scan_text(str(path.parent) + os.sep)
+        by_root.setdefault(root, {})[_norm_scan_text(path.name)] = str(path)
     found = set()
     for text in (process_references(home), configuration_references(manager)):
         _scan_text_for_roots(text, by_root, found)
@@ -708,12 +720,18 @@ def _create_retirement_entry(root, owned_root):
         root.mkdir(exist_ok=True)
         entry.mkdir(mode=0o700)
     payload = entry / 'payload'
-    payload.mkdir()
+    try:
+        payload.mkdir()
+    except BaseException:
+        _discard_empty_retirement(entry, payload)
+        raise
     return entry, payload
 
 
 def _discard_empty_retirement(entry, payload):
     """Best-effort cleanup of an empty retirement directory created before any rename."""
+    if (entry / 'retirement.json').exists():
+        return
     for folder in (payload, entry):
         try:
             folder.rmdir()

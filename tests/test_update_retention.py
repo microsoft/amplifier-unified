@@ -768,3 +768,27 @@ def test_protected_generations_matches_windows_equivalent_path_spellings():
     ])
     found = {m.lower() for m in pattern.findall(text)}
     assert found == {gen_a, gen_b, gen_c, gen_d}
+
+
+def test_windows_process_references_and_storage_references_match_json_escaped_command_lines(tmp_path, monkeypatch):
+    from amplifier_web import application_retention
+
+    home = tmp_path / 'AppHome'
+    gen = 'a' * 32
+    release = home / 'updates/releases' / gen
+    release.mkdir(parents=True)
+    shared = tmp_path / 'Shared'
+    shared.mkdir()
+
+    resolved_release = str(release.resolve()).replace('/', '\\')
+    escaped_line = json.dumps({'module': f'{resolved_release.upper()}\\src\\pkg.py'})
+    monkeypatch.setattr(retention, 'os', SimpleNamespace(name='nt', path=os.path, sep=os.sep))
+    monkeypatch.setattr(application_retention, 'process_text', lambda: f'other.exe\n{escaped_line}\n')
+    monkeypatch.setattr('amplifier_web.session_files.amplifier_home', lambda: shared)
+
+    prefiltered = retention.process_references(home)
+    assert escaped_line in prefiltered
+
+    mgr = SimpleNamespace(home=home, service=SimpleNamespace(state={'sessions': []}))
+    refs = retention.storage_references(mgr)
+    assert str(release) in refs
