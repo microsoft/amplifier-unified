@@ -15,12 +15,152 @@ from .errors import AppError
 
 
 CANCELLED = {'outcome': {'outcome': 'cancelled'}}
+DEFAULT_UPSTREAM_TRUNCATION_REASON = 'The external agent sent a truncated approval prompt.'
+_MAX_TRUNCATION_REASON_BYTES = 512
+# The largest integer a browser client can represent exactly.
+_MAX_LENGTH = 2 ** 53 - 1
+
+
+def _length(value):
+    return value if type(value) is int and 0 <= value <= _MAX_LENGTH else None
+
+
+def _clean_reason(value):
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    # Bound first. Each character is at least one byte, so no valid reason is lost.
+    if not text or len(text) > _MAX_TRUNCATION_REASON_BYTES:
+        return None
+    if any(unicodedata.category(c) == 'Cc' and c not in {'\n', '\t'} for c in text):
+        return None
+    if len(text.encode('utf-8', errors='replace')) > _MAX_TRUNCATION_REASON_BYTES:
+        return None
+    return text
+
+
+def _without_meta(value):
+    if isinstance(value, dict):
+        return {key: _without_meta(item) for key, item in value.items() if key != '_meta'}
+    if isinstance(value, list):
+        return [_without_meta(item) for item in value]
+    return value
+
+
+def _published_tool_call(tool):
+    """Return the toolCall to hash, store and publish, without untrusted ``_meta``.
+
+    Tool input (``rawInput``) is the reviewed action and stays exactly as sent.
+    """
+    shown = {key: value for key, value in tool.items() if key != '_meta'}
+    for key in ('content', 'locations'):
+        if key in shown:
+            shown[key] = _without_meta(shown[key])
+    return shown
+
+
+def _extract_prompt_text(tool):
+    """Build full untruncated prompt text from ACP toolCall fields."""
+    title = tool.get('title') if isinstance(tool.get('title'), str) else ''
+    content_parts = []
+    content = tool.get('content')
+    if isinstance(content, list):
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            item_type = item.get('type')
+            if item_type == 'content':
+                inner = item.get('content')
+                if isinstance(inner, dict) and inner.get('type') == 'text' and isinstance(inner.get('text'), str) and inner['text']:
+                    content_parts.append(inner['text'])
+            elif item_type == 'diff':
+                path = item.get('path') if isinstance(item.get('path'), str) else ''
+                diff_lines = [f'Diff: {path}'] if path else []
+                # Label each side so erasing a file cannot read like creating it.
+                for label, key in (('Old:', 'oldText'), ('New:', 'newText')):
+                    text = item.get(key)
+                    if isinstance(text, str):
+                        diff_lines.extend((label, text) if text else (label,))
+                if diff_lines:
+                    content_parts.append('\n'.join(diff_lines))
+    body = '\n\n'.join(content_parts)
+    if title and body:
+        if body == title or body.startswith(title + '\n'):
+            return body
+        return f'{title}\n\n{body}'
+    if body:
+        return body
+    if title:
+        return title
+    return 'Review this agent\u2019s requested action.'
+
+
+def _first_valid(sources, keys, clean):
+    for source in sources:
+        for key in keys:
+            value = clean(source.get(key))
+            if value is not None:
+                return value
+    return None
+
+
+def _extract_truncation(metadata):
+    """Normalize explicit truncation metadata without guessing or inventing text.
+
+    The metadata comes from an untrusted external agent, so source is always
+    'upstream' and fullTextAvailable is always False: the agent cannot spoof
+    host/client provenance or claim the host holds the missing original text.
+    Either the nested or the flat form may assert truncation with a literal
+    ``truncated: True``.
+    """
+    if not isinstance(metadata, dict):
+        return None
+    nested = metadata.get('truncation')
+    nested = nested if isinstance(nested, dict) else {}
+    flat = metadata.get('truncated') is True
+    if nested.get('truncated') is True:
+        sources = [nested, metadata] if flat else [nested]
+    elif flat:
+        # An explicit nested denial contributes no fields to the flat signal.
+        sources = [metadata] if nested.get('truncated') is False else [metadata, nested]
+    else:
+        return None
+    preview_length = _first_valid(sources, ('previewLength', 'preview_length'), _length)
+    original_length = _first_valid(sources, ('originalLength', 'original_length'), _length)
+    if preview_length is not None and original_length is not None and preview_length > original_length:
+        preview_length = None
+    return {
+        'truncated': True,
+        'source': 'upstream',
+        'fullTextAvailable': False,
+        'reason': _first_valid(sources, ('truncationReason', 'truncation_reason', 'reason'), _clean_reason)
+                  or DEFAULT_UPSTREAM_TRUNCATION_REASON,
+        'previewLength': preview_length,
+        'originalLength': original_length,
+    }
+
+
+def _external_truncation(tool, request_meta=None):
+    """Inspect ACP toolCall._meta and request-level _meta for explicit upstream truncation signals."""
+    tool_meta = tool.get('_meta') if isinstance(tool, dict) else None
+    return _extract_truncation(tool_meta) or _extract_truncation(request_meta)
+
+
+def _card_request_hash(card, *, sid, remote, input_id, revision):
+    """Compute the authoritative SHA-256 requestHash binding card payload and truncation state."""
+    payload = {key: value for key, value in card.items() if key != 'requestHash'}
+    return hashlib.sha256(json.dumps(
+        {'card': payload, 'sessionId': sid, 'remoteSessionId': remote,
+         'inputId': input_id, 'revision': revision},
+        sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
 class ExternalApprovals:
     def __init__(self, owner):
         self.owner, self.service = owner, owner.service
         self.pending = {}
+        # Unpublished original toolCalls, used only to detect changed updates.
+        self.received = {}
 
     def _current(self, session, agent_id, turn, remote):
         from .shared_conversation import is_shared
@@ -45,7 +185,7 @@ class ExternalApprovals:
     def _stopped(session, turn):
         return turn.stop or session.get('interruptionRevision', 0) != turn.revision
 
-    async def request(self, sid, agent_id, turn, tool_call, options):
+    async def request(self, sid, agent_id, turn, tool_call, options, request_meta=None):
         tool = tool_call.model_dump(mode='json', by_alias=True, exclude_none=True)
         choices = [option.model_dump(mode='json', by_alias=True, exclude_none=True) for option in options]
         identifiers = [row['optionId'] for row in choices]
@@ -72,13 +212,20 @@ class ExternalApprovals:
                     if once:
                         return {'outcome': {'outcome': 'selected', 'optionId': once['optionId']}}
                 binding, _, _ = self.owner.selected(session, agent_id)
+                prompt_text = _extract_prompt_text(tool)
                 card = {'id': identity, 'source': 'external', 'status': 'pending',
                         'agentId': agent_id, 'agentLabel': binding['label'],
                         'title': tool.get('title') or 'Permission requested',
-                        'prompt': tool.get('title') or 'Review this agent’s requested action.',
-                        'options': choices, 'toolCall': tool, 'createdAt': time.time()}
+                        'prompt': prompt_text,
+                        'options': _without_meta(choices), 'toolCall': _published_tool_call(tool),
+                        'createdAt': time.time()}
                 if 'rawInput' in tool:
                     card['details'] = tool['rawInput']
+                if card['toolCall'].get('locations'):
+                    card['locations'] = copy.deepcopy(card['toolCall']['locations'])
+                truncation = _external_truncation(tool, request_meta)
+                if truncation is not None:
+                    card['truncation'] = truncation
                 metadata = tool.get('_meta')
                 scope = metadata.get(NAMESPACE) if isinstance(metadata, dict) else None
                 scope = scope if isinstance(scope, dict) else {}
@@ -100,11 +247,10 @@ class ExternalApprovals:
                     card['policyDescription'] = description
                     if scope.get('authorityLifetime') in {'request', 'conversation'}:
                         card['authorityLifetime'] = scope['authorityLifetime']
-                card['requestHash'] = hashlib.sha256(json.dumps(
-                    {'card': card, 'sessionId': sid, 'remoteSessionId': remote,
-                     'inputId': turn.input_id, 'revision': turn.revision},
-                    sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+                card['requestHash'] = _card_request_hash(
+                    card, sid=sid, remote=remote, input_id=turn.input_id, revision=turn.revision)
                 self.pending[identity] = (sid, agent_id, turn, remote, future, card)
+                self.received[identity] = tool
                 session['approvals'].append(card)
                 self.service._activity(session, 'approval', 'Waiting for your approval')
                 self.service._publish_changes(sessions={sid})
@@ -112,6 +258,7 @@ class ExternalApprovals:
         finally:
             async with self.service.lock:
                 current = self.pending.pop(identity, None)
+                self.received.pop(identity, None)
                 if current and current[-1]['status'] == 'pending':
                     current[-1].update(status='expired', resolutionReason='external_request_ended')
                     self.service._publish_changes(sessions={sid})
@@ -268,7 +415,8 @@ class ExternalApprovals:
         for sid, _, current, _, _, card in list(self.pending.values()):
             if sid != session['id'] or current is not turn or card['toolCall'].get('toolCallId') != identity:
                 continue
-            changed = any(key in update and update[key] != card['toolCall'].get(key)
+            original = self.received[card['id']]
+            changed = any(key in update and update[key] != original.get(key)
                           for key in ('rawInput', 'name', 'kind', 'locations', '_meta', 'title', 'content'))
             if changed or update.get('status') in {'completed', 'failed'}:
                 self.expire(session, turn=turn, tool_call_id=identity)
