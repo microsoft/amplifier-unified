@@ -47,10 +47,11 @@ def publish_targets(manager, *, blockers=None):
     if can_suspend:
         # Reuse the session owner's index only for these current blockers, not
         # another full-history mapping on every update-status publication.
+        from .participant_capabilities import capabilities_for
         from .update_blockers import _worker_working
         sessions = manager.service.projections.sessions(manager.service.state).by_id
         can_suspend = all(row.get('sessionId') in sessions
-            and not sessions[row['sessionId']].get('externalAgent')
+            and capabilities_for(sessions[row['sessionId']]).update_drain_pause
             and (row['kind'] != 'worker' or (
                 sessions[row['sessionId']].get('status') == 'working'
                 # Persistent children have no native continuation route. Do

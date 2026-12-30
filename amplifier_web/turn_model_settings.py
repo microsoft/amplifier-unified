@@ -90,7 +90,8 @@ def record(session, receipt, configuration_revision=None):
         turn['modelChange'] = change
     latest = session['previousTurnSettings'] = {
         'selection': selection, **({'pinned': True} if captured.get('pinned') else {})}
-    if (not session.get('externalAgent') and session.get('sessionKind', 'root') == 'root'
+    from .participant_capabilities import capabilities_for
+    if (capabilities_for(session).bundle_config and session.get('sessionKind', 'root') == 'root'
             and not session.get('selection') and not session.get('inheritedSelection')
             and not captured.get('pinned')):
         from .new_chat import normalize_inherited_selection
