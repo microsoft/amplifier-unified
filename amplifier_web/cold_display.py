@@ -25,7 +25,7 @@ def _json_str_bytes(value: str) -> int:
     return len(json.dumps(value, ensure_ascii=False).encode('utf-8'))
 
 
-def _json_key_bytes(key) -> int:
+def _json_key_bytes(key, *, strict_builtins: bool = False) -> int | None:
     kt = type(key)
     if kt is str:
         return _json_str_bytes(key)
@@ -37,21 +37,24 @@ def _json_key_bytes(key) -> int:
         return len(str(key)) + 2
     if kt is float:
         return len(json.dumps(key)) + 2
+    if strict_builtins:
+        if kt is tuple or kt is frozenset:
+            raise TypeError(f'keys must be str, int, float, bool or None, not {kt.__name__}')
+        return None
     if isinstance(key, str):
-        return _json_str_bytes(key)
-    if isinstance(key, int):
-        return len(str(int(key))) + 2
-    if isinstance(key, float):
-        return len(json.dumps(float(key))) + 2
+        return _json_str_bytes(str.__str__(key))
+    if isinstance(key, (int, float)):
+        return len(json.dumps(key)) + 2
     raise TypeError(f'keys must be str, int, float, bool or None, not {kt.__name__}')
 
 
-def json_bytes_at_least(value, threshold: int, *, separators=None) -> bool:
+def json_bytes_at_least(value, threshold: int, *, separators=None, strict_builtins: bool = False) -> bool:
     """Return True as soon as the UTF-8 JSON encoding of ``value`` reaches ``threshold`` bytes.
 
     Purely iterative with integer-only cycle tracking so early returns never
     leave generator/closure references alive on ``value`` (critical for CPython
-    ``exclusively_owned()`` refcount checks).
+    ``exclusively_owned()`` refcount checks). When ``strict_builtins=True``,
+    non-exact subclasses return ``False`` without invoking overridden methods.
     """
     if threshold <= 0:
         return True
@@ -83,7 +86,7 @@ def json_bytes_at_least(value, threshold: int, *, separators=None) -> bool:
             total += len(str(item))
         elif t is float:
             total += len(json.dumps(item))
-        elif t is dict or isinstance(item, dict):
+        elif t is dict or (not strict_builtins and isinstance(item, dict)):
             oid = id(item)
             if oid in active:
                 raise ValueError('Circular reference detected')
@@ -100,11 +103,14 @@ def json_bytes_at_least(value, threshold: int, *, separators=None) -> bool:
                     kt = type(k)
                     if kt is str and total + len(k) + 2 >= threshold:
                         return True
-                    total += _json_key_bytes(k)
+                    kb = _json_key_bytes(k, strict_builtins=strict_builtins)
+                    if kb is None:
+                        return False
+                    total += kb
                     if total >= threshold:
                         return True
                     stack.append(v)
-        elif t is list or t is tuple or isinstance(item, (list, tuple)):
+        elif t is list or t is tuple or (not strict_builtins and isinstance(item, (list, tuple))):
             oid = id(item)
             if oid in active:
                 raise ValueError('Circular reference detected')
@@ -118,14 +124,17 @@ def json_bytes_at_least(value, threshold: int, *, separators=None) -> bool:
                 stack.append(oid)
                 stack.append(_POP)
                 stack.extend(reversed(item))
+        elif strict_builtins:
+            if t is set or t is frozenset:
+                raise TypeError(f'Object of type {t.__name__} is not JSON serializable')
+            return False
         elif isinstance(item, str):
-            if total + len(item) + 2 >= threshold:
+            base = str.__str__(item)
+            if total + len(base) + 2 >= threshold:
                 return True
-            total += _json_str_bytes(item)
-        elif isinstance(item, int):
-            total += len(str(int(item)))
-        elif isinstance(item, float):
-            total += len(json.dumps(float(item)))
+            total += _json_str_bytes(base)
+        elif isinstance(item, (int, float)):
+            total += len(json.dumps(item))
         else:
             raise TypeError(f'Object of type {t.__name__} is not JSON serializable')
         if total >= threshold:
@@ -554,12 +563,20 @@ class ColdDisplay:
         for key in fields:
             if not dict.__contains__(row, key):
                 continue
+            failed = False
             try:
-                large = json_bytes_at_least(dict.__getitem__(row, key), self.MIN_BYTES)
+                large = json_bytes_at_least(
+                    dict.__getitem__(row, key), self.MIN_BYTES, strict_builtins=True,
+                )
             except (TypeError, ValueError):
-                if not exclusively_owned(row, key):
-                    continue
-                raise
+                failed = True
+                large = False
+            if failed:
+                # Check ownership AFTER leaving the except block so no active
+                # traceback frame holds an extra reference on row[key].
+                if exclusively_owned(row, key):
+                    json.dumps(dict.__getitem__(row, key), ensure_ascii=False).encode('utf-8')
+                continue
             if large:
                 sized.append(key)
         safe = {key for key in sized if exclusively_owned(row, key)}

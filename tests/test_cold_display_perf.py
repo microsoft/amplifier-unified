@@ -219,3 +219,128 @@ async def test_retire_uses_sync_tree_for_edited_v3_execution_and_handles_resourc
         assert "$resource" in ref3
     finally:
         app.db.close()
+
+
+def test_cool_preserves_serialization_errors_for_owned_containers_and_skips_custom_subclasses(tmp_path: Path):
+    app = AppService(tmp_path / "state", workspace=tmp_path, runtime=Runtime())
+    try:
+        # 1. Exclusively owned unserializable containers must raise (not be masked by except-frame refcount).
+        owned_set = cold_display.ColdRecord({"id": "s1", "messages": [set()]}, app.db)
+        with pytest.raises(TypeError):
+            app.cold_display._cool(owned_set, cold_display.SESSION_FIELDS)
+
+        owned_surrogate = cold_display.ColdRecord({"id": "s2", "messages": ["\ud800"]}, app.db)
+        with pytest.raises(UnicodeEncodeError):
+            app.cold_display._cool(owned_surrogate, cold_display.SESSION_FIELDS)
+
+        cyc = []
+        cyc.append(cyc)
+        owned_cycle = cold_display.ColdRecord({"id": "s3", "messages": cyc}, app.db)
+        del cyc
+        with pytest.raises(ValueError, match="Circular reference"):
+            app.cold_display._cool(owned_cycle, cold_display.SESSION_FIELDS)
+
+        # 2. Aliased unserializable container stays skipped without raising.
+        alias = [set()]
+        aliased = cold_display.ColdRecord({"id": "s4", "messages": alias}, app.db)
+        assert app.cold_display._cool(aliased, cold_display.SESSION_FIELDS) == {}
+        del alias
+
+        # 3. Custom dict subclass must be rejected without invoking overridden .items().
+        called = []
+
+        class ExplodingDict(dict):
+            def items(self):
+                called.append(True)
+                raise RuntimeError("items() must not be called on custom dict subclass")
+
+        custom_row = cold_display.ColdRecord({"id": "s5", "messages": [ExplodingDict({"a": 1})]}, app.db)
+        assert app.cold_display._cool(custom_row, cold_display.SESSION_FIELDS) == {}
+        assert called == []
+    finally:
+        app.db.close()
+
+
+def test_json_bytes_at_least_int_subclass_and_worker_store_compact_separators():
+    class TrickyInt(int):
+        def __int__(self):
+            return 1
+
+    val = TrickyInt(10000)
+    assert len(json.dumps(val).encode("utf-8")) == 5
+    assert cold_display.json_bytes_at_least(val, 5) is True
+    assert cold_display.json_bytes_at_least(val, 6) is False
+    assert cold_display.json_bytes_at_least({val: 0}, len(json.dumps({val: 0}).encode("utf-8"))) is True
+    assert cold_display.json_bytes_at_least({val: 0}, len(json.dumps({val: 0}).encode("utf-8")) + 1) is False
+
+    # Construct a 5-row workers list whose compact JSON is < 8192 bytes while default-spaced JSON is >= 8192.
+    row = {f"k{i}": "x" * 20 for i in range(55)}
+    workers = [dict(row) for _ in range(5)]
+    compact_len = len(json.dumps(workers, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    spaced_len = len(json.dumps(workers, ensure_ascii=False).encode("utf-8"))
+    assert compact_len < worker_store.EXTERNALIZE_MIN_BYTES <= spaced_len
+    assert worker_store.should_externalize(workers) is False
+
+
+async def test_retire_savepoint_rolls_back_partial_writes_on_value_and_runtime_errors(tmp_path: Path, monkeypatch):
+    app = AppService(tmp_path / "state", workspace=tmp_path, runtime=Runtime())
+    try:
+        await app.dispatch("session.create", {"workspace": str(tmp_path), "title": "sp-rollback"})
+        row = app._session()
+        sid = row["id"]
+        nodes = [
+            {"id": f"n-{i}", "kind": "tool", "phase": "completed", "label": f"s-{i}", "detail": "x" * 400}
+            for i in range(60)
+        ]
+        row["execution"] = {"nodes": nodes, "turns": [], "retiredUsageNodes": []}
+        del nodes
+        app._state["selectedSessionId"] = None
+        app.cold_display.recent.clear()
+        monkeypatch.setattr(app.cold_display, "RECENT_LIMIT", 0)
+        app.cold_display.retire(force=True)
+
+        ref1 = dict.get(row, cold_display.MARKER)["execution"]
+        gen1 = execution_store.current_generation(app.db, ref1, owner=(sid,))
+
+        # 1. Partial write followed by non-ValueError RuntimeError must roll back and leave body resident.
+        row["execution"]["nodes"][0]["label"] = "partial-runtimeerr"
+
+        def partial_then_runtime_error(db, owner, tree, *, existing_ref=None):
+            db.execute(
+                "UPDATE execution_meta SET generation = generation + 77 WHERE session_id=?",
+                (sid,),
+            )
+            raise RuntimeError("injected unexpected sqlite fault")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(execution_store, "sync_tree", partial_then_runtime_error)
+            with pytest.raises(RuntimeError, match="injected unexpected sqlite fault"):
+                app.cold_display.retire(force=True)
+        assert not app.db.in_transaction
+        assert execution_store.current_generation(app.db, ref1, owner=(sid,)) == gen1
+        assert dict.__contains__(row, "execution")
+
+        # 2. Partial write followed by ValueError must roll back SAVEPOINT exec_retire before v1 fallback.
+        row["execution"]["nodes"][0]["label"] = "partial-valerr"
+        observed_gen_at_fallback = []
+        orig_exec_ref = cold_display.execution_reference
+
+        def spy_exec_ref(db, value, **kwargs):
+            observed_gen_at_fallback.append(execution_store.current_generation(db, ref1, owner=(sid,)))
+            return orig_exec_ref(db, value, **kwargs)
+
+        def partial_then_value_error(db, owner, tree, *, existing_ref=None):
+            db.execute(
+                "UPDATE execution_meta SET generation = generation + 50 WHERE session_id=?",
+                (sid,),
+            )
+            raise ValueError("simulated partial write rejection")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(execution_store, "sync_tree", partial_then_value_error)
+            patch.setattr(cold_display, "execution_reference", spy_exec_ref)
+            app.cold_display.retire(force=True)
+        assert observed_gen_at_fallback == [gen1], "SAVEPOINT exec_retire must roll back before v1 fallback"
+        assert dict.get(row, cold_display.MARKER)["execution"]["executionProjection"] == 1
+    finally:
+        app.db.close()
