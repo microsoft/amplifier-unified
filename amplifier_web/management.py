@@ -507,7 +507,7 @@ class Management:
     async def provider_status(self,action,args,command_id,phase,error=None):
         await self.command_transition(action,args,command_id,phase,error,active=False)
 
-    async def command_transition(self,action,args,command_id,phase,error=None,*,active=True,preference_effect=None):
+    async def command_transition(self,action,args,command_id,phase,error=None,*,active=True,preference_effect=None,result=None):
         """Publish status, provider status and durable receipt atomically."""
         preference_effect = ('none' if preference_effect == 'none' and phase == 'error'
             and action == 'maintenance.reset' and args.get('parts') == ['preferences']
@@ -528,7 +528,7 @@ class Management:
                 if phase in {'queued','working'} or previous.get('commandId')==command_id:
                     operations[key]={'phase':phase,'error':error,'commandId':command_id,'envVar':args.get('envVar',''),'updatedAt':time.time(),'configurationTarget':args.get('configurationTarget')}
             if active:self.service.state['management']={'phase':phase,'operation':action,'error':error}
-            if phase in {'ready','error'}:self._record_completion(command_id,phase,error,preference_effect=preference_effect)
+            if phase in {'ready','error'}:self._record_completion(command_id,phase,error,preference_effect=preference_effect,result=result)
             self.service._publish_changes(globals={'actionStatus','setup','management','managementResults'})
             if phase in {'ready','error'}:
                 callbacks,self.after_publication=self.after_publication,[]
@@ -554,7 +554,7 @@ class Management:
             return await self.list_bundles(args, command_id)
         if action == 'providers.list':
             return await self.list_providers(args, command_id)
-        independent=(action in {'bundle.preview','configuration.defaults','providers.list','providers.decisionModels','providers.chatHelpers','providers.credentials','providers.schema','providers.models','providers.imageModels','providers.test','providers.testMessage','routing.list','routing.show'}
+        independent=(action in {'bundle.preview','configuration.defaults','providers.list','providers.decisionModels','providers.chatHelpers','providers.credentials','providers.schema','providers.models','providers.imageModels','providers.test','providers.testMessage','routing.list','routing.show','notifications.test'}
                      or action == 'runtime.control' and args.get('operation') == 'configuration.catalog'
                      or configuration_operation is None and bool((source or {}).get('continuation')))
         try:
@@ -568,6 +568,7 @@ class Management:
             guarded=None
             reset_completed=False
             preference_effect=None
+            performed=None
             phase,error='ready',None
             try:
                 await self.command_transition(action,args,command_id,'working')
@@ -613,7 +614,8 @@ class Management:
                             if session['id']==guarded:session['configurationBusy']=False
                         self.service._publish_progress(session_ids={guarded}, record_only=True)
                 if not reset_completed:
-                    await self.command_transition(action,args,command_id,phase,error,preference_effect=preference_effect)
+                    await self.command_transition(action,args,command_id,phase,error,preference_effect=preference_effect,
+                        result=performed if action=='notifications.test' else None)
         finally:
             if not independent:self.lock.release()
 
@@ -729,10 +731,12 @@ class Management:
                 self._record_completion(command_id, phase, error)
             self.service._publish_changes(globals=changed)
 
-    def _record_completion(self, identity, phase, error=None, *, preference_effect=None):
+    def _record_completion(self, identity, phase, error=None, *, preference_effect=None, result=None):
         if identity:
             results = self.service.state.setdefault('managementResults', {})
             results[identity] = {'phase': phase, 'error': error}
+            if result is not None:
+                results[identity]['result'] = result
             if phase == 'error' and preference_effect == 'none':
                 results[identity]['preferenceEffect'] = 'none'
             while len(results) > 100:
@@ -1994,6 +1998,8 @@ class Management:
             await self.publish(notificationSettings=self.notifications.public())
         elif action=='notifications.save':
             await self.publish(notificationSettings=self.notifications.save(args['patch']))
+        elif action=='notifications.test':
+            return await self.notifications.test_delivery(channel=args.get('channel','all'))
         elif action in {'permissions.get', 'permissions.save', 'permissions.reset'} and args.get('scope') == 'session':
             from .chat_permissions import target, snapshot, change, PENDING_DETAIL
             if action == 'permissions.get':

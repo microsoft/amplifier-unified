@@ -333,7 +333,7 @@ _FALLBACK_PAGE_ACTIONS = {
     'smart-tools': (['smartTools.catalog'], ['smartTools.configure']),
     'voice': (['voice.configuration'], ['voice.configure']),
     'appearance': (['appearance.preferences.read'], ['appearance.preferences.update', 'appearance.preferences.select']),
-    'notifications': (['notifications.get'], ['notifications.save']),
+    'notifications': (['notifications.get'], ['notifications.save', 'notifications.test']),
     'history': ([], ['history.importFile', 'history.cleanup']),
     'storage': (['storage.cleanup.read', 'storage.cleanup.preview'], ['storage.cleanup.save', 'storage.cleanup.run']),
     'updates': (['updates.check', 'updates.diagnostics'], ['updates.install']),
@@ -459,6 +459,37 @@ def _bash_command_safety_entry(registries=None):
     return _complete_actions(entry)
 
 
+def _notification_delivery_entry(notifications=None):
+    """Host-owned delivery settings that have no Settings control in the client."""
+    base_crumbs = (
+        list(notifications['breadcrumbs'])
+        if notifications
+        else ['Settings', *_FALLBACK_PAGES['notifications']]
+    )
+    label = 'Telegram, quiet hours and delivery test (agent actions)'
+    entry = {
+        'id': 'notifications.delivery-actions',
+        'label': label,
+        'breadcrumbs': [*base_crumbs, label],
+        'pageId': 'notifications',
+        'scope': 'app',
+        'keywords': ['telegram', 'bot token', 'chat id', 'quiet hours', 'do not disturb', 'test notification'],
+        'readActions': ['notifications.get'],
+        'writeActions': ['notifications.save', 'notifications.test'],
+        'guidance': (
+            'There is no Settings control for these yet. notifications.save patch: telegramEnabled, '
+            'telegramBotToken, telegramChatId, quietHoursEnabled, quietHoursStart, quietHoursEnd, '
+            'quietHoursTimezone. notifications.test sends a test message. Telegram is outbound only. '
+            'Credentials are write-only and never read back.'
+        ),
+    }
+    if notifications:
+        for field in ('categoryId', 'categoryTitle', 'parent'):
+            if notifications.get(field):
+                entry[field] = notifications[field]
+    return _complete_actions(entry)
+
+
 def _fallback_entries():
     entries = []
     for page, labels in _FALLBACK_PAGES.items():
@@ -489,7 +520,7 @@ def _fallback_entries():
         ('plan-location', 'Plan location', 'appearance', 'device', ['appearance.preferences.read'], ['appearance.preferences.update']),
         ('reasoning-effort', 'Reasoning effort', 'ai-connections', 'app', ['providers.list'], ['providers.save']),
         ('automatic-cleanup', 'Automatic cleanup', 'storage', 'app', ['storage.cleanup.read'], ['storage.cleanup.save']),
-        ('phone-notifications', 'Phone notifications', 'notifications', 'app', ['notifications.get'], ['notifications.save']),
+        ('phone-notifications', 'Phone notifications', 'notifications', 'app', ['notifications.get'], ['notifications.save', 'notifications.test']),
         ('pinned-workspaces', 'Pinned workspaces', 'workspaces', 'device', ['locations.list'], ['view.update']),
         ('sign-in-password', 'Set or change the password', 'remote-sign-in', 'app', [], []),
     ):
@@ -503,6 +534,7 @@ def _fallback_entries():
             'writeActions': list(writes),
         }))
     entries.append(_bash_command_safety_entry())
+    entries.append(_notification_delivery_entry())
     for target in NON_SETTINGS_NAVIGATION_TARGETS:
         entries.append(_complete_actions(copy.deepcopy(target)))
     return entries
@@ -707,6 +739,11 @@ def _entries_from_categories(value):
         registries = next((row for row in entries if row['id'] == 'registries'), None)
         seen.add('registries.bash-command-safety')
         entries.append(_bash_command_safety_entry(registries))
+
+    notifications = next((row for row in entries if row['id'] == 'notifications'), None)
+    if notifications and 'notifications.delivery-actions' not in seen:
+        seen.add('notifications.delivery-actions')
+        entries.append(_notification_delivery_entry(notifications))
 
     for target in NON_SETTINGS_NAVIGATION_TARGETS:
         if target['id'] not in seen:
