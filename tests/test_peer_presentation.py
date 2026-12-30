@@ -3,11 +3,11 @@ import json
 
 import pytest
 
-from amplifier_operations.coordination import parse_peer_input, peer_input
+from amplifier_operations.coordination import peer_input
 from amplifier_web.automatic_history import display_message
 from amplifier_web.browser_detail import project
 from amplifier_web.collaboration import CONTINUATION_FOOTER
-from amplifier_web.peer_attribution import PeerAttribution
+from amplifier_web.peer_attribution import PeerAttribution, parse_peer_input
 from amplifier_web.service import AppError, AppService
 from amplifier_web.session_files import project_slug
 from test_collaborative_workspaces import (
@@ -212,3 +212,29 @@ async def test_native_only_duplicate_or_partial_window_fails_closed(app, tmp_pat
     for row in items:
         assert "attribution" not in row and "peerPresentation" not in row
         assert row["via"] == "chat" and row.get("inputOrigin") is None
+
+    # Incomplete coverage (partial window with hasEarlier=True) -> nativeInputAmbiguous=True -> fails closed,
+    # even though nativeInputId is unique in the transcript.
+    partial_root = tmp_path / "native-partial"
+    partial_root.mkdir()
+    monkeypatch.setattr("amplifier_web.automatic_history.directory", lambda session: partial_root)
+    earlier = {"role": "user", "content": "Earlier human message",
+               "metadata": {"amplifier_input": {"version": 1, "kind": "user", "id": "earlier-human-id"}}}
+    (partial_root / "transcript.jsonl").write_text(
+        json.dumps(earlier, ensure_ascii=False) + "\n" + json.dumps(entry, ensure_ascii=False) + "\n"
+    )
+    partial = await app.history.windows.read(source["id"], native=True, limit=1)
+    assert partial["hasEarlier"] is True
+    assert len(partial["items"]) == 1
+    partial_row = partial["items"][0]
+    assert partial_row.get("nativeInputAmbiguous") is True
+    assert "attribution" not in partial_row and "peerPresentation" not in partial_row
+    assert partial_row["via"] == "chat" and partial_row.get("inputOrigin") is None
+
+    # Confirm the same unique transcript verifies cleanly when coverage is complete.
+    full = await app.history.windows.read(source["id"], native=True, limit=10)
+    assert full["hasEarlier"] is False
+    assert len(full["items"]) == 2
+    assert full["items"][1]["inputOrigin"] == "peer" and full["items"][1]["via"] == "peer"
+    assert full["items"][1]["attribution"] == {"caption": AGENT}
+    assert full["items"][1]["peerPresentation"]["body"] == progress_row["text"]
