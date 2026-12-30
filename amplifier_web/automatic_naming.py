@@ -5,7 +5,7 @@ import json
 import sqlite3
 import time
 
-from .naming import directory_for, read
+from .naming import directory_for, has_native_metadata, read
 from .naming_backfill import BUSY, NamingBackfill, default_provider
 
 
@@ -145,7 +145,7 @@ class AutomaticNaming:
             for session in window:
                 self.cursor += 1
                 window_ids.append((session['id'], project(session), native_id(session)))
-                if session.get('nativeAvailable') is False:
+                if session.get('nativeAvailable') is False or not has_native_metadata(session):
                     continue
                 source = json.dumps([session.get('nativeRevision'), read(directory_for(self.service.data_dir, session)).get('name_policy_revision', 0)], sort_keys=True)
                 if self.attempts.get(session['id']) == source or backfill.eligibility(session):

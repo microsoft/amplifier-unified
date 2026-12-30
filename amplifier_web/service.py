@@ -820,21 +820,9 @@ class AppService:
         self.state['workspaceDefaults'] = {'root': workspace_root(self), 'hostLabel': socket.gethostname()}
         from .canvas_library import recover_legacy
         recover_legacy(self.state,self.db,self.data_dir)
-        from .naming import automatic,reassert_manual,refresh
+        from .naming import reconcile_startup
         for session in self.state['sessions']:
-            if session.get('naming', {}).get('status') == 'working':
-                session['naming'] = {'status': 'error', 'error': 'Name generation was interrupted. You can try again.'}
-            session.setdefault('titleSource','automatic' if automatic(session) else 'manual')
-            try:
-                if session.get('autoName') is False and session.get('titleSource') == 'manual' and not session.get('historyManaged'):
-                    reassert_manual(self.data_dir, session)
-                refresh(self.data_dir,session,migrate=True)
-            except (OSError, ValueError):
-                # A damaged session must not prevent the entire app starting.
-                # Native history diagnostics handle repair; never replace it
-                # with a stale display title during startup.
-                import logging
-                logging.getLogger(__name__).warning("Could not read a saved session name; original metadata retained.")
+            reconcile_startup(self.data_dir, session)
         from .feedback import Feedback
         self.feedback = Feedback(self)
         from .new_chat_handoffs import NewChatHandoffs
@@ -4145,7 +4133,7 @@ class AppService:
                 if identities:
                     pending.append((backfill.run, (identities,)))
             elif action == "session.naming":
-                from .naming import set_automatic
+                from .naming import prepare_regeneration, set_automatic
                 session = self._session(args['id'], hydrate=bool(args.get('regenerate')))
                 if 'automatic' not in args and not args.get('regenerate'):
                     raise AppError('Choose automatic naming or regeneration.')
@@ -4161,7 +4149,6 @@ class AppService:
                 if 'automatic' in args:
                     set_automatic(self.data_dir, session, args['automatic'])
                 if args.get('regenerate'):
-                    from .naming import prepare_regeneration
                     base = prepare_regeneration(self.data_dir, session)
                     session['naming'] = {'status': 'working'}
                     pending.append((self._regenerate_name, (copy.deepcopy(session), base)))
@@ -5433,7 +5420,7 @@ class AppService:
         return self.smart_tools.operation(identity) or {'id': identity, 'status': 'pending'}
 
     async def _regenerate_name(self, source, base):
-        from .naming import accept_generated, directory_for, refresh
+        from .naming import commit_generated
         identity = source['id']
         active = True
         async def emit(kind, payload):
@@ -5449,10 +5436,7 @@ class AppService:
                 session = self._session(identity, hydrate=False)
                 # Preparation can be slow. Protect edits made after the click,
                 # including edits before the naming model took its snapshot.
-                same_base = all(base.get(key, 0) == candidate.get(key, 0)
-                                for key in ('name_revision', 'name_policy_revision'))
-                accepted = same_base and accept_generated(directory_for(self.data_dir, session), candidate, explicit=True)[1]
-                refresh(self.data_dir, session)
+                accepted = commit_generated(self.data_dir, session, candidate, base=base, explicit=True)
                 session['naming'] = {'status': 'ready' if accepted else 'conflict',
                     **({} if accepted else {'error': 'The name or Auto preference changed. Your newer choice was kept.'})}
                 self._publish_changes(sessions={identity})
@@ -6552,12 +6536,8 @@ class AppService:
                 from .history_revision import apply_revision
                 apply_revision(self, session, payload)
             elif kind == 'session.naming':
-                from .naming import automatic,persist
-                name=payload.get('name');description=payload.get('description')
-                if automatic(session) and isinstance(name,str) and name.strip():
-                    session.update(title=name.strip()[:200],titleSource='generated')
-                if isinstance(description,str) and description.strip():session['description']=description.strip()[:1000]
-                persist(self.data_dir,session,expected_revision=payload.get('nameRevision'))
+                from .naming import apply_runtime_name
+                apply_runtime_name(self.data_dir, session, payload)
             elif kind == 'session.naming.progress':
                 from .naming import legacy
                 from .host.storage import SessionStore

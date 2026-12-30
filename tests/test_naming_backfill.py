@@ -271,3 +271,20 @@ async def test_backfill_finds_dormant_candidates_and_only_admits_selected_limit(
         assert not restored.runtime.started and not restored.runtime.sent
     finally:
         await restored.close()
+
+
+async def test_backfill_skips_external_agent_chats_even_with_colliding_native_dir(app):
+    ext = await chat(app, text='External conversation that should not backfill')
+    ext['externalAgent'] = {'id': 'soren', 'label': 'Soren', 'transport': 'acp', 'remoteSessionId': 'remote-1'}
+    app._save()
+    called = []
+
+    async def complete(session, prompt):
+        called.append(session['id'])
+        return reply('Wrong Native Name')
+
+    app.naming_backfill = NamingBackfill(app, complete=complete)
+    _, result = await backfill(app, {'ids': [ext['id']]})
+    assert called == []
+    assert result['named'] == []
+    assert result['skipped'] == [{'id': ext['id'], 'reason': 'External agent chats are not eligible for automatic naming.'}]
