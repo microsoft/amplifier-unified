@@ -353,15 +353,6 @@ def delete_sessions(db, session_ids) -> None:
         db.execute(f'DELETE FROM execution_meta WHERE session_id IN ({placeholders})', chunk)
 
 
-def matches_tree(db, reference, tree: dict, *, owner=None) -> bool:
-    """Return True when ``reference`` already stores the exact canonical ``tree``."""
-    try:
-        stored = materialize(db, reference, owner=owner)
-    except ValueError:
-        return False
-    return stored == tree
-
-
 def _insert_prepared(db, sid: str, fields_text: str, prepared_rows: list,
                      next_seqs: dict, counts: dict, flags: tuple[bool, bool, bool, bool]) -> dict:
     any_obs, any_work, any_voice, any_unassigned = flags
