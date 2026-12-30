@@ -131,13 +131,20 @@ def initialize(db, *, data_dir=None):
         for name in COLUMNS)
     db.execute(f'CREATE TABLE IF NOT EXISTS history_local_rows ({columns}, '
                'startup INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(id))')
-    if not has_external_table(db):
+    expected_triggers = {'history_local_external_ai', 'history_local_external_au', 'history_local_external_ad'}
+    existing_triggers = {
+        row[0] for row in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='history_local_rows'"
+        )
+    }
+    if not has_external_table(db) or not expected_triggers.issubset(existing_triggers):
         # Side table + triggers keep history_local_rows's 38-column layout
         # unchanged so older app builds remain rollback-compatible and still
         # keep history_local_external in sync during any rolled-back writes.
         db.execute('SAVEPOINT history_local_external_init')
         try:
-            db.execute('CREATE TABLE history_local_external(id TEXT PRIMARY KEY)')
+            db.execute('CREATE TABLE IF NOT EXISTS history_local_external(id TEXT PRIMARY KEY)')
+            db.execute('DELETE FROM history_local_external')
             db.execute(
                 'INSERT OR IGNORE INTO history_local_external(id) '
                 'SELECT id FROM history_local_rows '
@@ -804,26 +811,10 @@ class HistoryDirectory:
                 row = json.loads(raw)
                 if row.get('externalAgent'):
                     continue
-                confirmed = (row.get('nativeNameRevision', 0), row.get('nativeNamePolicyRevision', 0), row.get('title')) in (naming_proofs or {}).get((native['nativeProject'], native['nativeIdentity']), ())
-                local_manual_optout = (
-                    native.get('nameSource') != 'manual'
-                    and not (native.get('name') and not native.get('nameSource'))
-                    and native.get('namePolicyRevision', 0) == 0
-                    and row.get('titleSource') == 'manual'
-                    and row.get('autoName') is False
-                    and not row.get('historyManaged')
-                )
-                name_current = not local_manual_optout and (confirmed or native.get('nameRevision', 0) >= row.get('nativeNameRevision', 0))
-                policy_current = not local_manual_optout and (confirmed or name_current and native.get('namePolicyRevision', 0) >= row.get('nativeNamePolicyRevision', 0))
+                from .naming import merge_native_metadata
+                _, name_current = merge_native_metadata(row, native, naming_proofs=naming_proofs)
                 row.update(nativeProject=native['nativeProject'], nativeIdentity=native['nativeIdentity'],
                            nativeAvailable=True, workspaceId=native.get('workspaceId'))
-                if name_current:
-                    row.update(nativeNameSource=native.get('nameSource'), nativeNameRevision=native.get('nameRevision', 0))
-                if policy_current:
-                    row.update(autoName=native.get('autoName', native.get('nameSource') != 'manual'),
-                               nativeNamePolicyRevision=native.get('namePolicyRevision', 0))
-                if name_current and (native.get('name') or row.get('historyManaged') and row.get('titleSource') != 'manual'):
-                    row['title'] = native.get('name') or native.get('title') or row.get('title', '')
                 if row.get('historyManaged'):
                     row.update(workspace=native.get('workspace'),
                         **({'description': native.get('description', '')} if name_current else {}),

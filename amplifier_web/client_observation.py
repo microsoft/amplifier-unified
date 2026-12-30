@@ -43,7 +43,8 @@ def update(service, action, args, command_id, fingerprint, *, include_state):
             if service.queue_clients.get(queue) != identity:
                 continue
             session_id = service.queue_sessions.get(queue)
-            snapshot = service.session_state(session_id) if session_id is not None else service.browser_state()
+            snapshot = (service.session_state(session_id) if session_id is not None
+                        else service.queue_snapshot(queue, service.browser_state(respect_http_context=False)))
             if queue.full():
                 queue.get_nowait()
             queue.put_nowait(snapshot)

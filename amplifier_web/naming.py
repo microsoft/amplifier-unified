@@ -332,3 +332,78 @@ def persist(home, session, *, shared_rename=False, expected_revision=None):
                        description=session.get('description') if source == 'generated' and not shared_rename else None,
                        expected_revision=expected_revision)
     refresh(home, session)
+
+
+def rename(home, session, title):
+    """Apply an explicit user rename uniformly and mirror to native metadata when applicable."""
+    from .cold_display import raw as raw_record
+    cleaned = title.strip()
+    renamed = {**raw_record(session), 'title': cleaned, 'titleSource': 'manual', 'autoName': False}
+    set_automatic(home, renamed, False)
+    persist(home, renamed, shared_rename=True)
+    session.update({
+        key: renamed[key]
+        for key in ('title', 'titleSource', 'nativeNameSource', 'nativeNameRevision',
+                    'nativeNamePolicyRevision', 'description', 'autoName')
+        if key in renamed
+    })
+
+
+def merge_native_metadata(target, native, *, naming_proofs=None):
+    """Merge canonical native catalog naming fields into a local session/summary dict.
+
+    Returns ``(changed, name_current)`` so callers gate secondary native fields
+    (such as ``description``) on the same freshness decision. External-agent
+    conversations own their metadata and are never overlaid by native rows.
+    """
+    if target.get('externalAgent'):
+        return False, False
+    key = (native['nativeProject'], native['nativeIdentity'])
+    confirmed = (
+        target.get('nativeNameRevision', 0),
+        target.get('nativeNamePolicyRevision', 0),
+        target.get('title'),
+    ) in (naming_proofs or {}).get(key, ())
+    local_manual_optout = (
+        native.get('nameSource') != 'manual'
+        and not (native.get('name') and not native.get('nameSource'))
+        and native.get('namePolicyRevision', 0) == 0
+        and target.get('titleSource') == 'manual'
+        and target.get('autoName') is False
+        and not target.get('historyManaged')
+    )
+    name_current = not local_manual_optout and (
+        confirmed or native.get('nameRevision', 0) >= target.get('nativeNameRevision', 0)
+    )
+    policy_current = not local_manual_optout and (
+        confirmed or (name_current and native.get('namePolicyRevision', 0) >= target.get('nativeNamePolicyRevision', 0))
+    )
+    changed = False
+    updates = {}
+    if name_current:
+        updates['nativeNameSource'] = native.get('nameSource')
+        updates['nativeNameRevision'] = native.get('nameRevision', 0)
+    if policy_current:
+        updates['autoName'] = native.get('autoName', native.get('nameSource') != 'manual')
+        updates['nativeNamePolicyRevision'] = native.get('namePolicyRevision', 0)
+    for field, value in updates.items():
+        if target.get(field) != value:
+            target[field] = value
+            changed = True
+    if name_current and (native.get('name') or (target.get('historyManaged') and target.get('titleSource') != 'manual')):
+        title = native.get('name') or native.get('title') or target.get('title', '')
+        if title != target.get('title'):
+            target['title'] = title
+            changed = True
+        # Native catalog names are not local UI overrides.
+        # Keeping this provenance avoids persisting the
+        # entire discovered library after each refresh.
+        source = (
+            ('manual' if target.get('titleSource') == 'manual' else 'native')
+            if target.get('historyManaged')
+            else native.get('nameSource') or 'manual'
+        )
+        if native.get('name') and target.get('titleSource') != source:
+            target['titleSource'] = source
+            changed = True
+    return changed, name_current

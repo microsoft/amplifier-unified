@@ -653,6 +653,7 @@ class AppService:
         self.queue_tokens = {}
         self.queue_clients = {}
         self.queue_sessions = {}
+        self.queue_browser_reportable = {}
         from .streaming_preview import StreamBuffers
         self.stream_buffers = StreamBuffers()
         self._stream_seq = 0
@@ -1072,15 +1073,15 @@ class AppService:
         return copy.deepcopy(self.state_context(complete=True))
 
     @measured('browser.snapshot')
-    def browser_state(self, session_id=None):
+    def browser_state(self, session_id=None, *, respect_http_context=True):
         # Full/session and non-web reads bypass the bound-web read frame; cold
         # session rows are materialized into detached copies by browser_state.
         client = self.clients.current_record()
         if session_id is not None or client is None or client['kind'] != 'web':
-            return self._browser_state(session_id)
-        return self.directory.read_frame(self._browser_state, session_id)
+            return self._browser_state(session_id, respect_http_context=respect_http_context)
+        return self.directory.read_frame(self._browser_state, session_id, respect_http_context=respect_http_context)
 
-    def _browser_state(self, session_id=None):
+    def _browser_state(self, session_id=None, *, respect_http_context=True):
         self._refresh_shared_preferences()
         client_id = self.clients.current.get()
         selected = session_id or self.state.get('selectedSessionId')
@@ -1097,13 +1098,21 @@ class AppService:
             if (cached is None or cached['revision'] != self.state['revision'] or session_id is not None
                     or self._client_snapshot_preferences.get(client_id) != preferences_stamp):
                 from .browser_state import snapshot
+                from .live_clients import HTTP_BROWSER_REPORTABLE
                 derived = self.projections.browser(self.state, selected_context=(
                     session_id is None and self.clients.records[client_id]['kind'] == 'web'))
                 if session_id is not None:
                     self._session(session_id, allow_deleting=True)
-                cached = self.clients.project(snapshot(self.state, derived, session_id=session_id, index=self.projections.sessions(self.state),
-                    copies=self._snapshot_copies if session_id is None else None, client_id=client_id,
-                    detail_project=self.projections.detail, demand=self.clients.records[client_id]['kind'] == 'web', directory=self.directory))
+                # Build the canonical client snapshot independent of the current HTTP
+                # request's auth context so _client_snapshots never leaks a cookie
+                # projection to a Bearer request or poisons a cookie request with None.
+                http_token = HTTP_BROWSER_REPORTABLE.set(None)
+                try:
+                    cached = self.clients.project(snapshot(self.state, derived, session_id=session_id, index=self.projections.sessions(self.state),
+                        copies=self._snapshot_copies if session_id is None else None, client_id=client_id,
+                        detail_project=self.projections.detail, demand=self.clients.records[client_id]['kind'] == 'web', directory=self.directory))
+                finally:
+                    HTTP_BROWSER_REPORTABLE.reset(http_token)
                 if self.clients.records[client_id]['kind'] == 'web':
                     # Descriptor identity exists before resource registration,
                     # including the first frame after a host restart. Clients
@@ -1116,6 +1125,10 @@ class AppService:
                 if session_id is None:
                     self._client_snapshots[client_id] = cached
                     self._client_snapshot_preferences[client_id] = preferences_stamp
+            if respect_http_context:
+                from .live_clients import HTTP_BROWSER_REPORTABLE
+                if HTTP_BROWSER_REPORTABLE.get() is False and cached.get('clientPreferences') is not None:
+                    return {**cached, 'clientPreferences': None}
             return cached
         cached = getattr(self, '_browser_snapshot', None)
         if cached is None or cached['revision'] != self.state['revision']:
@@ -1604,7 +1617,8 @@ class AppService:
                 if key not in published:
                     try:
                         with self.clients.bind(key[0]):
-                            published[key] = self.session_state(key[1]) if key[1] is not None else self.browser_state()
+                            published[key] = (self.session_state(key[1]) if key[1] is not None
+                                              else self.browser_state(respect_http_context=False))
                     except AssertionError:
                         raise
                     except Exception as exc:
@@ -1616,7 +1630,7 @@ class AppService:
                             key[0], key[1], type(exc).__name__,
                         )
                         continue
-                snapshot = published[key]
+                snapshot = self.queue_snapshot(queue, published[key])
                 if queue.full():
                     queue.get_nowait()
                 queue.put_nowait(snapshot)
@@ -1907,7 +1921,8 @@ class AppService:
                 if key not in published:
                     try:
                         with self.clients.bind(key[0]):
-                            base = self.session_state(key[1]) if key[1] is not None else self.browser_state()
+                            base = (self.session_state(key[1]) if key[1] is not None
+                                    else self.browser_state(respect_http_context=False))
                         published[key] = {**base, '_ephemeralStream': True, '_streamSeq': stream_seq}
                     except AssertionError:
                         raise
@@ -1918,7 +1933,7 @@ class AppService:
                             key[0], key[1], type(exc).__name__,
                         )
                         continue
-                snapshot = published[key]
+                snapshot = self.queue_snapshot(queue, published[key])
                 if hasattr(queue, 'put_kind'):
                     queue.put_kind('stream', snapshot)
                 else:
@@ -1965,19 +1980,35 @@ class AppService:
                           global_keys=getattr(self, '_progress_global_keys', set()),
                           stream_only=getattr(self, '_progress_stream_only', False))
 
+    def queue_snapshot(self, queue, snapshot):
+        """Apply per-connection gating before delivering a snapshot to a subscriber queue."""
+        if (isinstance(snapshot, dict)
+                and self.queue_browser_reportable.get(queue) is False
+                and snapshot.get('clientPreferences') is not None):
+            return {**snapshot, 'clientPreferences': None}
+        return snapshot
+
     def subscribe(self, session_id=None):
+        from .live_clients import HTTP_BROWSER_REPORTABLE
         from .subscriber_slots import SubscriberSlot
         queue = SubscriberSlot()
         self.queues.add(queue)
         self.queue_tokens[queue] = uuid.uuid4().hex
-        self.queue_clients[queue] = self.clients.current.get()
+        client_id = self.clients.current.get()
+        self.queue_clients[queue] = client_id
         self.queue_sessions[queue] = session_id
+        record = self.clients.records.get(client_id) if client_id else None
+        self.queue_browser_reportable[queue] = not (
+            (record is not None and record.get('deviceOwner') is not None)
+            or HTTP_BROWSER_REPORTABLE.get() is False
+        )
         return queue
 
     def unsubscribe(self, queue):
         self.queues.discard(queue)
         self.queue_tokens.pop(queue, None)
         client_id = self.queue_clients.pop(queue, None)
+        self.queue_browser_reportable.pop(queue, None)
         if client_id and client_id not in self.queue_clients.values():
             self.computer_visual.reconcile(client_id, disconnect=True)
             self.ink_overlay.disconnect_if_idle(client_id)
@@ -4138,13 +4169,9 @@ class AppService:
             elif action == "session.rename":
                 if not args["title"].strip():
                     raise AppError("Enter a title.")
-                session=self._session(args['id'], hydrate=False)
-                from .cold_display import raw as raw_record
-                from .naming import persist, set_automatic
-                renamed = {**raw_record(session), 'title':args['title'].strip(), 'titleSource':'manual','autoName':False}
-                set_automatic(self.data_dir, renamed, False)
-                persist(self.data_dir,renamed,shared_rename=True)
-                session.update({key:renamed[key] for key in ('title','titleSource','nativeNameSource','nativeNameRevision','nativeNamePolicyRevision','description','autoName') if key in renamed})
+                session = self._session(args['id'], hydrate=False)
+                from .naming import rename as rename_session
+                rename_session(self.data_dir, session, args['title'])
             elif action == 'session.takeover':
                 session = self._session(args['id'])
                 if not self.runtime:
