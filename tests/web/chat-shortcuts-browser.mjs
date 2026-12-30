@@ -1,6 +1,6 @@
 import {showFixtureConversation} from './browser-chat-pages.mjs';
 import {prepareCanvasReaderInput} from './canvas-reader-input.mjs';
-// Real sidebar and guarded selection; browser-reserved keys remain untouched.
+// Real sidebar and guarded Cmd/Ctrl+1..9 selection; Digit0 zoom reset remains untouched.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
@@ -94,31 +94,90 @@ try{
  const rail=page.locator('#workspace-navigation'),rows=rail.locator('.a-nav-chat[data-session-id]');
  const badges=rail.locator('.a-chat-shortcut:visible');
  const blur=()=>page.evaluate(()=>document.activeElement?.blur());
- const hold=async()=>{await page.keyboard.down('Alt');await page.keyboard.down('Shift')};
- const release=async()=>{await page.keyboard.up('Shift');await page.keyboard.up('Alt');await expect(badges).toHaveCount(0)};
+ const isApple=await page.evaluate(()=>/Mac|iPhone|iPad/.test(navigator.platform||''));
+ const primaryKey=isApple?'Meta':'Control';
+ const secondaryKey=isApple?'Control':'Meta';
+ const hold=async()=>{await page.keyboard.down(primaryKey)};
+ const release=async()=>{await page.keyboard.up(primaryKey);await expect(badges).toHaveCount(0)};
  const geometry=()=>rows.evaluateAll(nodes=>nodes.slice(0,9).map(n=>{const r=n.getBoundingClientRect();return {id:n.dataset.sessionId,x:r.x,y:r.y,width:r.width,height:r.height}}));
+ const visibleRowCount=()=>rail.evaluate(nav=>{
+  const scroller=nav.querySelector('.a-nav-content'),sr=scroller?.getBoundingClientRect();
+  return Math.min(9,[...nav.querySelectorAll('.a-nav-chat[data-session-id]')].filter(row=>{
+   if(!row.isConnected||row.closest('[hidden],[inert]')||!row.getClientRects().length)return false;
+   if(!sr||!(sr.height>0))return true;
+   const rr=row.getBoundingClientRect();return rr.bottom>sr.top&&rr.top<sr.bottom;
+  }).length);
+ });
  const selected=()=>page.evaluate(()=>window.amplifier.getState().selectedSessionId);
  const targetMap=()=>rows.filter({has:page.locator('.a-chat-shortcut')}).evaluateAll(nodes=>nodes.map(n=>({id:n.dataset.sessionId,number:Number(n.querySelector('kbd').textContent)})));
  const reveal=async()=>{await blur();await hold();await expect.poll(()=>badges.count()).toBeGreaterThan(0);return targetMap()};
  const shortcut=async id=>{const targets=await reveal(),target=targets.find(row=>row.id===id);assert.ok(target,`Chat ${id} must be in the bounded shortcut list`);await page.keyboard.press('Digit'+target.number);await release()};
  await page.goto(vite.resolvedUrls.local[0]);await showFixtureConversation(page,{navPinned:true});await expect(rows).toHaveCount(20);await blur();
  const before=await geometry();await hold();await expect(badges).toHaveCount(0);await expect(badges).toHaveCount(9);assert.deepEqual(await geometry(),before);
+ // Badge occupies the trailing "..." slot while keeping .a-navigation-more mounted and collapsed.
+ const slotCheck=await rows.first().evaluate(row=>{
+  const badge=row.querySelector('.a-chat-shortcut'),more=row.querySelector('.a-navigation-more');
+  const rr=row.getBoundingClientRect(),br=badge.getBoundingClientRect(),mr=more.getBoundingClientRect();
+  return {badgeRightGap:rr.right-br.right,moreWidth:mr.width,moreOpacity:getComputedStyle(more).opacity,moreMounted:!!more};
+ });
+ assert.equal(slotCheck.moreMounted,true);
+ assert.ok(slotCheck.badgeRightGap>=0&&slotCheck.badgeRightGap<=8,`Badge should sit in trailing "..." slot: ${JSON.stringify(slotCheck)}`);
+ assert.equal(slotCheck.moreWidth,0);assert.equal(slotCheck.moreOpacity,'0');
  await page.screenshot({path:out+'/revealed.png'});
  const frozen=await rows.filter({has:page.locator('.a-chat-shortcut')}).evaluateAll(nodes=>nodes.map(n=>({id:n.dataset.sessionId,number:Number(n.querySelector('kbd').textContent)})));
- // A real pin moves the ninth row above the others while the gesture is held.
+ // A real pin moves a new pinned row to the top while the gesture is held;
+ // frozen DOM elements keep their assigned numbers and Digit2 opens frozen target #2.
  const ninth=frozen.find(row=>row.number===9);await act('session.pin',{id:ninth.id,pinned:true});
  await expect.poll(()=>rows.first().getAttribute('data-session-id')).toBe(ninth.id);
- await expect(rows.first().locator('kbd')).toHaveText('9');
+ await expect(rail.locator('[data-sidebar-section="recent"] .a-nav-chat[data-session-id="'+ninth.id+'"] kbd')).toHaveText('9');
  await page.keyboard.press('Digit2');await release();
  await expect.poll(()=>page.evaluate(()=>window.amplifier.getState().selectedSessionId)).toBe(frozen.find(row=>row.number===2).id);
  const chosen=await page.evaluate(()=>window.amplifier.getState().selectedSessionId);
- // Typing, composition, dialogs and browser tab shortcuts never navigate.
- const composer=page.getByRole('textbox',{name:'Message Amplifier',exact:true});await composer.focus();await hold();await page.waitForTimeout(1000);await expect(badges).toHaveCount(0);await release();
- await blur();await page.evaluate(()=>window.dispatchEvent(new KeyboardEvent('keydown',{key:'Shift',code:'ShiftLeft',altKey:true,shiftKey:true,isComposing:true,bubbles:true})));await page.waitForTimeout(1000);await expect(badges).toHaveCount(0);
- const untouched=await page.evaluate(()=>['Control','Meta'].map(modifier=>window.dispatchEvent(new KeyboardEvent('keydown',{key:'1',code:'Digit1',ctrlKey:modifier==='Control',metaKey:modifier==='Meta',cancelable:true,bubbles:true}))));assert.deepEqual(untouched,[true,true]);
- await act('view.update',{patch:{panel:'settings'}});await blur();await hold();await page.waitForTimeout(1000);await expect(badges).toHaveCount(0);await release();await act('view.update',{patch:{panel:null}});
- await blur();await hold();await expect(badges).toHaveCount(10);await page.keyboard.press('Escape');await expect(badges).toHaveCount(0);await release();
- await hold();await expect(badges).toHaveCount(10);await page.evaluate(()=>window.dispatchEvent(new Event('blur')));await expect(badges).toHaveCount(0);await release();
+ // Pinning row #1 too so both Pinned and Recent duplicates are simultaneously visible in the viewport
+ // proves duplicates each receive their own distinct number (no session-ID deduplication).
+ const firstId=frozen[0].id;
+ await act('session.pin',{id:firstId,pinned:true});
+ await expect(rail.locator('[data-sidebar-section="pinned"] .a-nav-chat[data-session-id="'+firstId+'"]')).toHaveCount(1);
+ const expectedWithPins=await visibleRowCount();
+ assert.ok(expectedWithPins>=4,`Expected at least 4 visible rows, got ${expectedWithPins}`);
+ const withPin=await reveal();
+ assert.equal(withPin.length,expectedWithPins);
+ assert.deepEqual(withPin.map(row=>row.number),Array.from({length:expectedWithPins},(_,i)=>i+1));
+ const dupes=withPin.filter(row=>row.id===firstId);
+ assert.equal(dupes.length,2,`Pinned chat ${firstId} and its Recent duplicate must both get numbers: ${JSON.stringify(withPin)}`);
+ assert.notEqual(dupes[0].number,dupes[1].number);
+ await release();
+ await act('session.pin',{id:firstId,pinned:false});
+ await expect(rail.locator('[data-sidebar-section="pinned"] .a-nav-chat[data-session-id="'+firstId+'"]')).toHaveCount(0);
+ const expectedCount=await visibleRowCount();
+ // Works while typing in the composer, including immediate switching before 400ms reveal.
+ const composer=page.getByRole('textbox',{name:'Message Amplifier',exact:true});await composer.focus();
+ // Strict modifier guard: adding Shift, Alt, or the non-primary modifier hides badges immediately and releasing does not re-arm.
+ for(const extra of ['Shift','Alt',secondaryKey]){
+  await hold();await expect(badges).toHaveCount(expectedCount);
+  await page.keyboard.down(extra);await expect(badges).toHaveCount(0);
+  await page.keyboard.up(extra);await page.waitForTimeout(500);await expect(badges).toHaveCount(0);
+  await release();
+ }
+ // Immediate Cmd/Ctrl+1 switches while composer is focused without waiting for 400ms reveal.
+ const currentTargets=await reveal();await release();
+ await composer.focus();
+ await page.keyboard.down(primaryKey);await page.keyboard.press('Digit1');await release();
+ await expect.poll(selected).toBe(ninth.id);
+ // Switch back to chosen immediately via composer-focused shortcut.
+ const chosenTarget=currentTargets.find(row=>row.id===chosen);assert.ok(chosenTarget);
+ await composer.focus();
+ await page.keyboard.down(primaryKey);await page.keyboard.press('Digit'+chosenTarget.number);await release();
+ await expect.poll(selected).toBe(chosen);
+ // Composition, dialogs, extra modifiers, old Alt+Shift, and Digit0 (zoom reset) never navigate.
+ await blur();await page.evaluate(apple=>window.dispatchEvent(new KeyboardEvent('keydown',{key:apple?'Meta':'Control',code:apple?'MetaLeft':'ControlLeft',metaKey:apple,ctrlKey:!apple,isComposing:true,bubbles:true})),isApple);await page.waitForTimeout(500);await expect(badges).toHaveCount(0);
+ const digit0Untouched=await page.evaluate(apple=>window.dispatchEvent(new KeyboardEvent('keydown',{key:'0',code:'Digit0',metaKey:apple,ctrlKey:!apple,cancelable:true,bubbles:true})),isApple);assert.equal(digit0Untouched,true);
+ const nonPrimaryUntouched=await page.evaluate(apple=>window.dispatchEvent(new KeyboardEvent('keydown',{key:'1',code:'Digit1',metaKey:!apple,ctrlKey:apple,cancelable:true,bubbles:true})),isApple);assert.equal(nonPrimaryUntouched,true);
+ await page.keyboard.down('Alt');await page.keyboard.down('Shift');await page.waitForTimeout(500);await expect(badges).toHaveCount(0);await page.keyboard.up('Shift');await page.keyboard.up('Alt');
+ await page.keyboard.down(secondaryKey);await page.waitForTimeout(500);await expect(badges).toHaveCount(0);await page.keyboard.up(secondaryKey);
+ await act('view.update',{patch:{panel:'settings'}});await blur();await hold();await page.waitForTimeout(500);await expect(badges).toHaveCount(0);await release();await act('view.update',{patch:{panel:null}});
+ await blur();await hold();await expect(badges).toHaveCount(expectedCount);await page.keyboard.press('Escape');await expect(badges).toHaveCount(0);await release();
+ await hold();await expect(badges).toHaveCount(expectedCount);await page.evaluate(()=>window.dispatchEvent(new Event('blur')));await expect(badges).toHaveCount(0);await release();
  assert.equal(await page.evaluate(()=>window.amplifier.getState().selectedSessionId),chosen);
  // A real unsent composer draft follows its chat through both keyboard switches.
  const draft='Unsent shortcut proof: keep this with its original chat.';
@@ -208,7 +267,7 @@ try{
  await page.keyboard.press('Digit'+scopedTarget.number);await release();await expect.poll(selected).toBe(scopedTarget.id);
  await setComposition(originalComposition);await expect(rail.locator('[data-sidebar-section="recent"] .a-nav-chat')).toHaveCount(20);
 
- // Narrow navigation retains row geometry; the overlaid badges stay within each row.
+ // Narrow navigation retains row geometry; badges sit inside each row's trailing slot.
  await page.setViewportSize({width:390,height:844});await page.getByRole('button',{name:'Open navigation',exact:true}).click();await expect(rail).toBeVisible();
  // Opening hidden navigation reacquires its resources. Measure the accepted
  // pinned/recent/project rows, not the transient layout while they are loading.
@@ -217,14 +276,14 @@ try{
   return ['pinnedNavigation','recentNavigation','workspaceShortcuts'].every(key=>snap?.navigationResources?.includes(key)&&!snap.navigationResourcePending?.[key]&&!snap.navigationResourceRetained?.[key])
    &&document.querySelector('[data-sidebar-section="pinned"] [data-session-id="'+id+'"]');
  },ninth.id);
- await blur();const narrowBefore=await geometry();await reveal();assert.deepEqual(await geometry(),narrowBefore);
+ await blur();const narrowBefore=await geometry();const narrowExpected=await visibleRowCount();await reveal();assert.deepEqual(await geometry(),narrowBefore);
  const narrow=await badges.evaluateAll(nodes=>nodes.map(node=>{const badge=node.getBoundingClientRect(),row=node.closest('[data-session-id]').getBoundingClientRect();return {number:node.textContent,badge:{x:badge.x,y:badge.y,width:badge.width,height:badge.height},row:{x:row.x,y:row.y,width:row.width,height:row.height}}}));
- assert.ok(narrow.length>=9);for(const {badge,row} of narrow){assert.ok(badge.x>=row.x&&badge.x+badge.width<=row.x+row.width+1);assert.ok(badge.y>=row.y&&badge.y+badge.height<=row.y+row.height+1);assert.ok(badge.x>=0&&badge.x+badge.width<=390)}
+ assert.equal(narrow.length,narrowExpected);assert.ok(narrow.length>=3);for(const {badge,row} of narrow){assert.ok(badge.x>=row.x&&badge.x+badge.width<=row.x+row.width+1);assert.ok(badge.y>=row.y&&badge.y+badge.height<=row.y+row.height+1);assert.ok(badge.x>=0&&badge.x+badge.width<=390)}
  await page.screenshot({path:out+'/revealed-mobile.png'});await release();await page.setViewportSize({width:1280,height:900});
  // A collapsed section contributes no targets; focus/reading layout stays intact.
  await rail.locator('[data-sidebar-section="recent"] .a-sidebar-section-heading>button').first().click();await expect(rail.locator('[data-sidebar-section="recent"] .a-sidebar-section-heading>button').first()).toHaveAttribute('aria-expanded','false');await blur();await hold();await expect(badges).toHaveCount(1);await release();
  assert.deepEqual(errors,[]);await writeFile(out+'/result.json',JSON.stringify({passed:true,durationMs:Math.round(performance.now()-started),browser:browser.version(),geometry:before,frozen,reorderedTarget:ninth.id,selected:chosen,draftRoundtrip:true,dirtyCanvas:{navigationRefused:true,mountRetained:true,editRetained:true,composerRetained:true},scoped,scopedSelected:scopedTarget.id,narrow,limits:['Synthetic provider and Chromium; native OS shortcut assignments not exercised.','Workspace-scoped sidebar uses the canonical shell composition action; quiet sidebar has no text-filter control.']},null,2)+'\n');
- console.log('PASS: frozen targets, unchanged desktop/narrow geometry, unsent draft roundtrip, dirty Canvas refusal, workspace-scoped/fewer targets, typing/IME/dialog/tab-key/blur/Escape/collapse guards.');
+ console.log('PASS: Cmd/Ctrl+1..9 frozen targets, trailing slot placement, duplicate numbering, unchanged desktop/narrow geometry, composer switching, unsent draft roundtrip, dirty Canvas refusal, workspace-scoped/fewer targets, modifier/Digit0/IME/dialog/blur/Escape/collapse guards.');
 }catch(error){
  primary=error;
  if(page&&!page.isClosed()){

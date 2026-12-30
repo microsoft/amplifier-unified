@@ -15,11 +15,13 @@ repositories is under qualification; that does not enlarge a published companion
 | --- | --- | --- | --- |
 | [Amplifier for Mac](https://github.com/microsoft/amplifier-client-macos) | Released 0.1.0 early preview; native quick chat, notifications and optional Tempo; full workspace opens web/PWA | AppKit interaction, OS credentials, notifications, navigation adapter, signing and updates | Shared attention/history, command admission, provider/model decisions |
 | [Amplifier for Windows](https://github.com/bkrabach/amplifier-client-windows) | Early development preview; native tray and optional Tempo companion; full workspace stays in the web client | Windows-specific client source, installation and acceptance | A second definition of desktop status, reply recovery or host permissions |
+| [Amplifier for Ubuntu](https://github.com/bkrabach/amplifier-client-linux) | Source preview, not a qualified release; GTK4/WebKitGTK workspace shell hosting the web client | Linux-specific client source, desktop integration, packaging and acceptance | A second definition of desktop status, reply recovery or host permissions |
 | Unified host and bundled web | Existing shared APIs and workspace | Pairing/revocation, command admission, chat classification, attention receipts and exact-chat links | Platform materials, local credentials or client update installers |
 
 Tempo names an optional interaction surface, not the family-wide app identity.
-The apps are Amplifier for Mac and Amplifier for Windows. The Windows repository
-is the current source home, not evidence of a qualified release or Mac parity.
+The desktop apps are Amplifier for Mac, Amplifier for Windows, and Amplifier
+for Ubuntu. The Windows and Linux repositories are the current source homes, not
+evidence of a qualified release or Mac parity.
 
 ## Current public seam
 

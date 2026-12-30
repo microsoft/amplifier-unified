@@ -47,7 +47,14 @@ test dependency lock; do not recreate a frontend wrapper package, generated sour
 view or duplicate client tests.
 The normal build replaces static output from the selected client. Verify
 source/artifact provenance and served routes after rebuilding; a source-only
-login check does not prove packaged browser entry.
+login check does not prove packaged browser entry. The bundled web UI is also
+hosted by the native desktop shells
+([`amplifier-client-macos`](https://github.com/microsoft/amplifier-client-macos),
+[`amplifier-client-windows`](https://github.com/bkrabach/amplifier-client-windows),
+and [`amplifier-client-linux`](https://github.com/bkrabach/amplifier-client-linux));
+see [desktop clients](docs/clients/desktop-clients.md) and
+[repositories](docs/architecture/repositories.md) when changes touch shortcuts,
+focus, or window chrome.
 
 ## Assess scope and design before taking on issues or PRs
 
