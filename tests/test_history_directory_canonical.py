@@ -484,7 +484,7 @@ def test_dormant_refresh_native_updates_title_source_parity(tmp_path):
 async def test_naming_rename_helper_handles_native_and_external_uniformly(app_factory):
     from pathlib import Path
     from amplifier_foundation.session.metadata import SessionMetadataStore
-    from amplifier_web.cold_display import ColdRecord
+    from amplifier_web.cold_display import ColdRecord, MARKER
     from amplifier_web.naming import rename as rename_session
 
     app = app_factory()
@@ -496,15 +496,38 @@ async def test_naming_rename_helper_handles_native_and_external_uniformly(app_fa
     assert blank_target['title'] == 'Keep Me'
     assert blank_target['autoName'] is True
 
-    # ColdRecord rename must never hydrate cold body fields.
-    def fail_hydrate(_record):
-        raise AssertionError('ColdRecord should not be hydrated during rename')
+    # ColdRecord rename must never hydrate cold body fields (external or native).
+    class NoHydration:
+        def __getattr__(self, name):
+            raise AssertionError(f'ColdRecord should not be hydrated during rename ({name})')
 
-    cold = ColdRecord({'id': 'cold-ext', 'title': 'Before', 'externalAgent': {'id': 'soren'}}, {'messages'}, fail_hydrate)
-    rename_session(app.data_dir, cold, 'After Cold Rename')
-    assert cold['title'] == 'After Cold Rename'
-    assert cold['titleSource'] == 'manual'
-    assert cold['autoName'] is False
+    cold_ext = ColdRecord({
+        'id': 'cold-ext',
+        'title': 'Before',
+        'externalAgent': {'id': 'soren'},
+        MARKER: {'messages': {'$resource': 'a' * 64}},
+    }, NoHydration())
+    rename_session(app.data_dir, cold_ext, 'After Cold Rename')
+    assert dict.get(cold_ext, 'title') == 'After Cold Rename'
+    assert dict.get(cold_ext, 'titleSource') == 'manual'
+    assert dict.get(cold_ext, 'autoName') is False
+    assert 'messages' in dict.get(cold_ext, MARKER)
+    assert not dict.__contains__(cold_ext, 'messages')
+
+    cold_native_dir = native_session(workspace, 'cold-nat', metadata={'name': 'Before Native', 'name_source': 'generated', 'name_revision': 1})
+    cold_native = ColdRecord({
+        'id': 'cold-nat',
+        'title': 'Before Native',
+        'workspace': str(workspace),
+        'nativeProject': project_slug(workspace),
+        'nativeIdentity': 'cold-nat',
+        MARKER: {'messages': {'$resource': 'b' * 64}},
+    }, NoHydration())
+    rename_session(app.data_dir, cold_native, 'After Native Cold Rename')
+    assert dict.get(cold_native, 'title') == 'After Native Cold Rename'
+    assert 'messages' in dict.get(cold_native, MARKER)
+    assert not dict.__contains__(cold_native, 'messages')
+    assert SessionMetadataStore(cold_native_dir).read()['name'] == 'After Native Cold Rename'
 
     # Native session: rename updates local display metadata and mirrors to metadata.json.
     native = app._new_session({'title': 'Auto Title', 'workspace': str(workspace)})
@@ -519,7 +542,17 @@ async def test_naming_rename_helper_handles_native_and_external_uniformly(app_fa
     assert updated_native['autoName'] is False
     assert SessionMetadataStore(native_dir).read()['name'] == 'Renamed Native'
 
-    # External session: rename updates local display metadata without touching a colliding native metadata.json.
+    # External session without native dir: rename never creates a native session directory.
+    ext_clean = app._new_session({'title': 'Soren Clean', 'workspace': str(workspace)})
+    clean_id = ext_clean['id']
+    ext_clean['externalAgent'] = {'id': 'soren', 'label': 'Soren', 'transport': 'acp', 'remoteSessionId': 'remote-8'}
+    app._state['sessions'].append(ext_clean)
+    app._save()
+    await app.dispatch('session.rename', {'id': clean_id, 'title': '  Soren Clean New  '})
+    assert app._session(clean_id, hydrate=False)['title'] == 'Soren Clean New'
+    assert not (amplifier_home() / 'projects' / project_slug(workspace) / 'sessions' / clean_id).exists()
+
+    # External session with colliding native dir: rename leaves colliding metadata.json untouched.
     ext = app._new_session({'title': 'Soren Old', 'workspace': str(workspace)})
     esid = ext['id']
     ext['externalAgent'] = {'id': 'soren', 'label': 'Soren', 'transport': 'acp', 'remoteSessionId': 'remote-9'}

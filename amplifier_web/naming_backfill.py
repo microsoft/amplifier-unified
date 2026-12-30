@@ -3,7 +3,7 @@
 Each eligible chat gets one provider call, made in the isolated provider probe
 subprocess with the user's default provider (no session, tools or replay). The
 prompt, context sampling and response parsing are hooks-session-naming's own.
-Results are written through naming.accept_generated, so a manual rename or
+Results are written through naming.commit_generated (via accept_generated), so a manual rename or
 Auto=false made meanwhile always wins.
 """
 import asyncio
@@ -77,7 +77,7 @@ class NamingBackfill:
         if session.get('autoName') is False:
             return 'Automatic naming is off for this chat.'
         if not has_native_metadata(session):
-            return 'External agent chats are not eligible for automatic naming backfill.'
+            return 'External agent chats are not eligible for automatic naming.'
         metadata = read(directory_for(self.service.data_dir, session))
         if not automatic_metadata(metadata):
             return 'Automatic naming is off for this chat.'

@@ -4127,10 +4127,7 @@ class AppService:
                     raise AppError("Enter a title.")
                 session = self._session(args['id'], hydrate=False)
                 from .naming import rename as rename_session
-                try:
-                    rename_session(self.data_dir, session, args['title'])
-                except ValueError as exc:
-                    raise AppError(str(exc)) from None
+                rename_session(self.data_dir, session, args['title'])
             elif action == 'session.takeover':
                 session = self._session(args['id'])
                 if not self.runtime:

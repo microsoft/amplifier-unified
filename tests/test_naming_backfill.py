@@ -287,4 +287,4 @@ async def test_backfill_skips_external_agent_chats_even_with_colliding_native_di
     _, result = await backfill(app, {'ids': [ext['id']]})
     assert called == []
     assert result['named'] == []
-    assert result['skipped'] == [{'id': ext['id'], 'reason': 'External agent chats are not eligible for automatic naming backfill.'}]
+    assert result['skipped'] == [{'id': ext['id'], 'reason': 'External agent chats are not eligible for automatic naming.'}]
