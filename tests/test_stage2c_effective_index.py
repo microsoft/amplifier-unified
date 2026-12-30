@@ -485,3 +485,80 @@ def test_source_isolation_on_id_collision_and_null_recency_ordering_parity(tmp_p
     finally:
         effective_index.set_enabled(None)
         app_db.close()
+
+
+def test_trigger_epochs_prevent_false_invalidations_and_enable_rw_local_refresh(tmp_path: Path, monkeypatch):
+    app_db, _cat, hd, state, now = _seed_corpus(tmp_path)
+    try:
+        effective_index.set_enabled(True)
+        effective_index.invalidate(hd)
+
+        sync_calls = [0]
+        rebuild_calls = [0]
+        orig_sync = effective_index._sync_effective_rows
+        orig_rebuild = effective_index._rebuild
+
+        def spy_sync(*args, **kwargs):
+            sync_calls[0] += 1
+            return orig_sync(*args, **kwargs)
+
+        def spy_rebuild(*args, **kwargs):
+            rebuild_calls[0] += 1
+            return orig_rebuild(*args, **kwargs)
+
+        monkeypatch.setattr(effective_index, "_sync_effective_rows", spy_sync)
+        monkeypatch.setattr(effective_index, "_rebuild", spy_rebuild)
+
+        ws_state = {
+            **state,
+            "view": {"navChatScope": "workspace", "navSort": "activity", "navShowAgentCreated": True},
+        }
+
+        # 1. Warm workspace-scoped query builds once and hits eff_root_ws / eff_root_wspath.
+        first = hdq.chats(hd, ws_state, section="shortcuts")
+        assert sync_calls[0] == 1 and rebuild_calls[0] == 1
+        sql, params, *_ = hdq._chat_query(hd, ws_state, "shortcuts", now=now)
+        plan_lines = [
+            row[3] for row in app_db.execute("EXPLAIN QUERY PLAN " + sql + " SELECT id FROM filtered LIMIT 10", params)
+        ]
+        assert any("eff_root_ws" in line for line in plan_lines)
+
+        # 2. Unrelated app.sqlite3 writes cause ZERO _sync_effective_rows and ZERO _rebuild calls.
+        app_db.execute("INSERT OR REPLACE INTO state_records VALUES('revision', '', '9999')")
+        app_db.commit()
+        second = hdq.chats(hd, ws_state, section="shortcuts")
+        assert sync_calls[0] == 1 and rebuild_calls[0] == 1
+        assert second == first
+
+        # 3. Local row edit on RW connection refreshes L:* only (0 full rebuilds!).
+        app_db.execute("UPDATE history_local_rows SET title='Trigger Epoch Rename' WHERE id='local-agent'")
+        app_db.commit()
+        third = hdq.chats(hd, ws_state, section="shortcuts")
+        assert sync_calls[0] == 2 and rebuild_calls[0] == 1
+        assert {item["id"]: item["title"] for item in third["items"]}["local-agent"] == "Trigger Epoch Rename"
+
+        # 4. Direct same-connection write to history_native.native_rows bumps native_rows_epoch
+        #    and triggers a full _rebuild immediately.
+        nat_id = next(item["id"] for item in first["items"] if item["id"].startswith("nat-"))
+        app_db.execute(
+            "UPDATE history_native.native_rows SET title='Native Epoch Rename' WHERE identity=?",
+            (nat_id,),
+        )
+        app_db.commit()
+        fourth = hdq.chats(hd, ws_state, section="shortcuts")
+        assert rebuild_calls[0] == 2
+        assert {item["id"]: item["title"] for item in fourth["items"]}[nat_id] == "Native Epoch Rename"
+
+        # 5. Dropping history_local_epoch simulates an older DB: legacy fence fallback works cleanly.
+        app_db.execute("DROP TABLE history_local_epoch")
+        for row in app_db.execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'history_local_epoch_%'"
+        ).fetchall():
+            app_db.execute(f"DROP TRIGGER {row[0]}")
+        app_db.commit()
+        effective_index.invalidate(hd)
+        fifth = hdq.chats(hd, ws_state, section="shortcuts")
+        assert fifth == fourth
+    finally:
+        effective_index.set_enabled(None)
+        app_db.close()

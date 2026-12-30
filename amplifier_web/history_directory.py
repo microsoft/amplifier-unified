@@ -194,6 +194,43 @@ def initialize(db, *, data_dir=None):
         # contain the comparison facts; no historical payload migration is needed.
         db.execute('ALTER TABLE history_directory_layout ADD COLUMN membership_revision INTEGER NOT NULL DEFAULT 0')
     db.execute('CREATE TABLE IF NOT EXISTS history_directory_locations(path TEXT PRIMARY KEY,available INTEGER NOT NULL)')
+    expected_epoch_triggers = {
+        'history_local_epoch_hlr_ai', 'history_local_epoch_hlr_au', 'history_local_epoch_hlr_ad',
+        'history_local_epoch_hle_ai', 'history_local_epoch_hle_au', 'history_local_epoch_hle_ad',
+        'history_local_epoch_loc_ai', 'history_local_epoch_loc_au', 'history_local_epoch_loc_ad',
+    }
+    existing_epoch_triggers = {
+        row[0] for row in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'history_local_epoch_%'"
+        )
+    }
+    has_epoch_table = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_local_epoch'"
+    ).fetchone() is not None
+    if not has_epoch_table or not expected_epoch_triggers.issubset(existing_epoch_triggers):
+        db.execute('SAVEPOINT history_local_epoch_init')
+        try:
+            db.execute(
+                'CREATE TABLE IF NOT EXISTS history_local_epoch('
+                'id INTEGER PRIMARY KEY CHECK(id=1), epoch INTEGER NOT NULL DEFAULT 0)'
+            )
+            db.execute('INSERT OR IGNORE INTO history_local_epoch(id, epoch) VALUES(1, 0)')
+            for prefix, table in (
+                ('hlr', 'history_local_rows'),
+                ('hle', 'history_local_external'),
+                ('loc', 'history_directory_locations'),
+            ):
+                for suffix, event in (('ai', 'INSERT'), ('au', 'UPDATE'), ('ad', 'DELETE')):
+                    db.execute(
+                        f'CREATE TRIGGER IF NOT EXISTS history_local_epoch_{prefix}_{suffix} '
+                        f'AFTER {event} ON {table} BEGIN '
+                        'UPDATE history_local_epoch SET epoch=epoch+1 WHERE id=1; END'
+                    )
+            db.execute('RELEASE SAVEPOINT history_local_epoch_init')
+        except BaseException:
+            db.execute('ROLLBACK TO SAVEPOINT history_local_epoch_init')
+            db.execute('RELEASE SAVEPOINT history_local_epoch_init')
+            raise
     db.execute('CREATE TABLE IF NOT EXISTS history_directory_order(id INTEGER PRIMARY KEY CHECK(id=1), next INTEGER NOT NULL)')
     db.execute('INSERT OR IGNORE INTO history_directory_order VALUES(1,0)')
     from .history_directory_observations import initialize as observation_initialize
@@ -1020,8 +1057,9 @@ class HistoryDirectory:
             raise ValueError('Workspace candidates cannot replace an exact source scope.')
 
         # Fast path: use connection-local materialized temp.effective_root_index
-        # for unscoped, non-workspace-candidate root-only queries without heavy summary/parent columns.
-        if (roots_only and not scoped and native_root_workspace is None and not notice_values and not local_only):
+        # for unscoped root-only queries (both global and workspace-scoped) without
+        # heavy summary/parent columns.
+        if (roots_only and not scoped and not notice_values and not local_only):
             from . import effective_index
             from .managed_deletion import CatalogSuppression
             hidden = state.get('hiddenNativeSessions', [])
@@ -1055,6 +1093,7 @@ class HistoryDirectory:
                     filters=mat_filters,
                     filter_params=mat_filter_params,
                     columns=COLUMNS,
+                    native_root_workspace=native_root_workspace,
                 )
 
         columns = ','.join(COLUMNS)

@@ -68,24 +68,34 @@ def _is_query_only(db) -> bool:
         return True
 
 
-def _durable_fence(directory) -> tuple:
+def _durable_fence(directory, *, snapshot_tx: bool = False) -> tuple:
     """Compute an exact freshness fence over main DB, locations, and native DB.
 
-    Tracks `db.total_changes - temp_dml_changes` so same-connection durable
-    writes (even in-place updates without a layout revision bump, or direct
-    same-connection writes to `history_native`) invalidate immediately, while
-    our own TEMP table maintenance never self-invalidates.
+    When trigger-maintained ``history_local_epoch`` (on ``main``) and
+    ``native_rows_epoch`` (on ``history_native``) are present, unrelated writes
+    to ``execution_rows``, ``session_message_rows``, ``client_views``,
+    ``commands``, ``streaming_preview``, or ``state_records`` never invalidate
+    ``temp.effective_root_index``, while direct SQL writes to either catalog
+    table (including same-connection writes) invalidate immediately.
+
+    Falls back seamlessly to ``PRAGMA data_version`` + non-TEMP
+    ``db.total_changes`` on older/read-only databases lacking the epoch tables.
     """
     db = directory.db
-    main_ver = db.execute('PRAGMA main.data_version').fetchone()
     layout = db.execute('SELECT revision FROM history_directory_layout WHERE version=1').fetchone()
+    layout_rev = layout[0] if layout is not None else None
     own_temp = getattr(directory, '_effective_temp_changes', 0)
     durable_changes = db.total_changes - own_temp
-    local_sig = (
-        main_ver[0] if main_ver else 0,
-        layout[0] if layout is not None else None,
-        durable_changes,
-    )
+    try:
+        local_epoch_row = db.execute('SELECT epoch FROM history_local_epoch WHERE id=1').fetchone()
+    except sqlite3.OperationalError:
+        local_epoch_row = None
+    if local_epoch_row is not None:
+        local_sig: tuple = ('epoch', layout_rev, int(local_epoch_row[0]))
+    else:
+        main_ver = db.execute('PRAGMA main.data_version').fetchone()
+        local_sig = ('legacy', main_ver[0] if main_ver else 0, layout_rev, durable_changes)
+
     loc_rows = tuple(db.execute('SELECT path, available FROM history_directory_locations ORDER BY path'))
     native_path = directory._native_path
     native_ns = directory._native_namespace
@@ -96,7 +106,22 @@ def _durable_fence(directory) -> tuple:
             'FROM history_native.native_revisions WHERE namespace=?',
             (native_ns,),
         ).fetchone()
-        native_sig = (native_path, native_ns, data_ver[0] if data_ver else 0, nat_rev)
+        try:
+            nat_epoch_row = db.execute('SELECT epoch FROM history_native.native_rows_epoch WHERE id=1').fetchone()
+        except sqlite3.OperationalError:
+            nat_epoch_row = None
+        if nat_epoch_row is not None:
+            native_sig: tuple | None = (
+                native_path, native_ns, 'epoch',
+                data_ver[0] if data_ver else 0, nat_rev, int(nat_epoch_row[0]),
+            )
+        elif snapshot_tx:
+            native_sig = (native_path, native_ns, 'ro', data_ver[0] if data_ver else 0, nat_rev)
+        else:
+            native_sig = (
+                native_path, native_ns, 'rw',
+                data_ver[0] if data_ver else 0, nat_rev, durable_changes,
+            )
     else:
         native_sig = None
     return (local_sig, loc_rows, native_sig)
@@ -148,6 +173,10 @@ def _ensure_schema(db) -> None:
     db.execute(
         'CREATE INDEX IF NOT EXISTS temp.eff_root_ws '
         'ON effective_root_index(workspace_id, recent DESC, ordinal, id)'
+    )
+    db.execute(
+        'CREATE INDEX IF NOT EXISTS temp.eff_root_wspath '
+        'ON effective_root_index(workspace, recent DESC, ordinal, id)'
     )
     db.execute(
         'CREATE INDEX IF NOT EXISTS temp.eff_root_nat '
@@ -222,19 +251,19 @@ def ensure_fresh(directory) -> bool:
         directory._effective_query_only = query_only
     if query_only:
         return False
-    fence = _durable_fence(directory)
+    snapshot_tx = in_tx and bool(getattr(directory, '_allow_snapshot_temp', False))
+    fence = _durable_fence(directory, snapshot_tx=snapshot_tx)
     prev_fence = getattr(directory, '_effective_index_fence', None)
     if prev_fence == fence:
         return True
     prev_shadows = getattr(directory, '_effective_shadow_keys', None)
-    snapshot_tx = in_tx and bool(getattr(directory, '_allow_snapshot_temp', False))
-    # Only reuse the N:* native partition on read-only snapshot connections inside
-    # a pinned transaction (`ShellQueryModel`): same-connection writes to
-    # `history_native` are impossible there and shadow + local reads share the
-    # exact same snapshot transaction. Read-write connections keep full rebuilds
-    # so same-connection native writes always invalidate via `db.total_changes`.
+    has_native_epoch = (
+        fence[2] is None
+        or (len(fence[2]) >= 3 and fence[2][2] == 'epoch')
+    )
+    can_track_shadows = snapshot_tx or has_native_epoch
     can_refresh_local = (
-        snapshot_tx
+        can_track_shadows
         and prev_fence is not None
         and prev_fence[1:] == fence[1:]
         and prev_shadows is not None
@@ -247,11 +276,31 @@ def ensure_fresh(directory) -> bool:
             new_shadows = _sync_effective_rows(
                 directory,
                 prev_shadows if can_refresh_local else None,
-                track_shadows=snapshot_tx,
+                track_shadows=can_track_shadows,
             )
             db.execute('RELEASE SAVEPOINT effective_root_refresh')
         else:
-            new_shadows = _sync_effective_rows(directory, None, track_shadows=False)
+            # Pin one consistent SQLite snapshot across fence re-check, shadow
+            # lookup, and TEMP refresh so a concurrent native/local commit
+            # cannot land between _durable_fence() and _sync_effective_rows().
+            db.execute('BEGIN')
+            fence = _durable_fence(directory, snapshot_tx=False)
+            has_native_epoch = (
+                fence[2] is None
+                or (len(fence[2]) >= 3 and fence[2][2] == 'epoch')
+            )
+            can_track_shadows = has_native_epoch
+            can_refresh_local = (
+                can_track_shadows
+                and prev_fence is not None
+                and prev_fence[1:] == fence[1:]
+                and prev_shadows is not None
+            )
+            new_shadows = _sync_effective_rows(
+                directory,
+                prev_shadows if can_refresh_local else None,
+                track_shadows=can_track_shadows,
+            )
             db.commit()  # TEMP-only commit: 0 WAL/disk I/O, leaves db.in_transaction == False!
     except sqlite3.OperationalError:
         if not _recover_temp_failure(
@@ -524,6 +573,7 @@ def build_materialized_root_cte(
     filters: list[str],
     filter_params: list,
     columns: tuple[str, ...],
+    native_root_workspace=None,
 ):
     """Build a compact SQL CTE reading `temp.effective_root_index` + live overlay."""
     selected_cols = [name for name in columns if name in required_fields]
@@ -608,10 +658,38 @@ def build_materialized_root_cte(
             return f'COALESCE({alias}.recent, 0) AS recent'
         return f'{alias}.{name} AS {name}'
 
+    base_source = 'temp.effective_root_index'
+    if native_root_workspace is not None:
+        workspace_id, fallback_paths = native_root_workspace
+        branches = ["SELECT * FROM temp.effective_root_index WHERE row_key < 'N:'"]
+        if workspace_id is not None:
+            branches.append(
+                "SELECT * FROM temp.effective_root_index WHERE row_key >= 'N:' AND workspace_id=?"
+            )
+            params.append(workspace_id)
+        if fallback_paths:
+            if workspace_id is not None:
+                branches.append(
+                    "SELECT * FROM temp.effective_root_index WHERE row_key >= 'N:' "
+                    "AND workspace IN (SELECT value FROM json_each(?)) "
+                    "AND (workspace_id IS NULL OR workspace_id!=?) "
+                    "AND NOT directory_known_workspace(workspace_id)"
+                )
+                params.extend((json.dumps(fallback_paths, separators=(',', ':')), workspace_id))
+            else:
+                branches.append(
+                    "SELECT * FROM temp.effective_root_index WHERE row_key >= 'N:' "
+                    "AND workspace IN (SELECT value FROM json_each(?)) "
+                    "AND NOT directory_known_workspace(workspace_id)"
+                )
+                params.append(json.dumps(fallback_paths, separators=(',', ':')))
+        ctes.append('eff_scoped AS (' + ' UNION ALL '.join(branches) + ')')
+        base_source = 'eff_scoped'
+
     if not has_live:
         base_proj = ','.join(_project_expr(name, 'b', with_ns=has_notices) for name in selected_cols)
         join_ns = " LEFT JOIN notice_status ns ON b.source!='native' AND ns.owner=b.id" if has_notices else ''
-        ctes.append(f'all_directory_rows AS (SELECT {base_proj} FROM temp.effective_root_index b{join_ns})')
+        ctes.append(f'all_directory_rows AS (SELECT {base_proj} FROM {base_source} b{join_ns})')
     else:
         if directory._native_path:
             from .history_directory import canonical_local_expressions
@@ -648,7 +726,7 @@ def build_materialized_root_cte(
             f'''all_directory_rows AS (
                 SELECT {live_proj} FROM {live_src} b{join_live_ns} WHERE b.session_kind='root'
                 UNION ALL
-                SELECT {base_proj} FROM temp.effective_root_index b{join_base_ns}
+                SELECT {base_proj} FROM {base_source} b{join_base_ns}
                 WHERE (b.source!='native' AND b.id NOT IN (SELECT id FROM live_rows))
                    OR (b.source='native' AND (b.native_project IS NULL OR b.native_id IS NULL
                        OR json_array(CAST(b.native_project AS TEXT), CAST(b.native_id AS TEXT)) NOT IN (

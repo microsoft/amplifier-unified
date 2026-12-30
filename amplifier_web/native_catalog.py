@@ -90,6 +90,18 @@ class NativeCatalog:
                     PRIMARY KEY(namespace,project), UNIQUE(namespace,token));
                 CREATE TABLE IF NOT EXISTS native_recovery_seen(namespace TEXT, token TEXT, identity TEXT,
                     PRIMARY KEY(namespace,token,identity));
+                CREATE TABLE IF NOT EXISTS native_rows_epoch(id INTEGER PRIMARY KEY CHECK(id=1),
+                    epoch INTEGER NOT NULL DEFAULT 0);
+                INSERT OR IGNORE INTO native_rows_epoch(id, epoch) VALUES(1, 0);
+                CREATE TRIGGER IF NOT EXISTS native_rows_epoch_ai AFTER INSERT ON native_rows BEGIN
+                    UPDATE native_rows_epoch SET epoch=epoch+1 WHERE id=1;
+                END;
+                CREATE TRIGGER IF NOT EXISTS native_rows_epoch_au AFTER UPDATE ON native_rows BEGIN
+                    UPDATE native_rows_epoch SET epoch=epoch+1 WHERE id=1;
+                END;
+                CREATE TRIGGER IF NOT EXISTS native_rows_epoch_ad AFTER DELETE ON native_rows BEGIN
+                    UPDATE native_rows_epoch SET epoch=epoch+1 WHERE id=1;
+                END;
             ''')
             if 'navigation' not in {column[1] for column in db.execute('PRAGMA table_info(native_revisions)')}:
                 db.execute('ALTER TABLE native_revisions ADD COLUMN navigation INTEGER NOT NULL DEFAULT 0')
