@@ -316,6 +316,100 @@ async def test_workspace_availability_tracks_real_folders_without_removing_histo
     assert files_snapshot(saved) == original_files
 
 
+@pytest.mark.parametrize('force', [True, False])
+async def test_recreated_workspace_recovers_immediately_when_recovery_suspended_after_missing(
+        tmp_path, app_factory, monkeypatch, force):
+    native = tmp_path / 'cli' / 'same-name'
+    saved = native_session(native, 'cli-root')
+    saved_second = native_session(native, 'cli-second')
+    app = app_factory(workspace=tmp_path / 'web' / 'same-name')
+    web = Path(app.state['settings']['workspace'])
+    index = app.history.index
+    monkeypatch.setattr(index, '_invalidations', lambda: (True, set()))
+    original_files = files_snapshot(saved)
+    original_second_files = files_snapshot(saved_second)
+
+    for _ in range(16):
+        await app.history.refresh()
+        if app.state['sharedHistory']['reconciliation']['phase'] == 'complete':
+            break
+    assert app.state['sharedHistory']['reconciliation']['phase'] == 'complete'
+    assert all(row['available'] for row in app.state['workspaces'])
+    before = [(row['id'], row['path']) for row in app.state['workspaces']]
+    owner = app._session('cli-root', hydrate=False)
+    app._publish_changes(sessions=[owner['id']])
+    assert owner['workspaceAvailable'] is True and owner['historyReadOnlyReason'] is None
+
+    # Remove both directories and suspend bounded recovery immediately after
+    # it observes available=False for the native project.
+    native.rmdir()
+    web.rmdir()
+    web.write_text('A file is not a workspace directory')
+    index._recovery_budget = 3
+    index._reconcile_at = 0
+    await app.history.refresh()
+    assert app.state['sharedHistory']['error'] is None
+    assert index._recovery is not None
+    assert app.state['sharedHistory']['reconciliation']['phase'] == 'running'
+    assert not any(row['available'] for row in app.state['workspaces'])
+    assert [(row['id'], row['path']) for row in app.state['workspaces']] == before
+    catalog_row = app.directory.resolve('cli-root')
+    assert catalog_row is not None and catalog_row['workspaceAvailable'] is False
+    assert catalog_row['historyReadOnlyReason'] == 'The original workspace folder is no longer available.'
+    assert owner['workspaceAvailable'] is False
+    assert owner['historyReadOnlyReason'] == 'The original workspace folder is no longer available.'
+
+    # Recreate both directories while recovery is still suspended mid-project.
+    # Keep bounded recovery at 1 step per slice to verify immediate consistency
+    # before recovery finishes, and continued consistency through completion.
+    native.mkdir()
+    web.unlink()
+    web.mkdir()
+    index._recovery_budget = 1
+    await app.history.refresh(force=force)
+    assert app.state['sharedHistory']['error'] is None
+    assert all(row['available'] for row in app.state['workspaces'])
+    assert [(row['id'], row['path']) for row in app.state['workspaces']] == before
+    catalog_row = app.directory.resolve('cli-root')
+    assert catalog_row is not None and catalog_row['workspaceAvailable'] is True
+    assert catalog_row['historyReadOnlyReason'] is None
+    assert owner['workspaceAvailable'] is True and owner['historyReadOnlyReason'] is None
+    assert index._recovery is not None
+    assert app.state['sharedHistory']['reconciliation']['phase'] == 'running'
+
+    for _ in range(32):
+        await app.history.refresh(force=force)
+        assert app.state['sharedHistory']['error'] is None
+        assert all(row['available'] for row in app.state['workspaces'])
+        assert [(row['id'], row['path']) for row in app.state['workspaces']] == before
+        catalog_row = app.directory.resolve('cli-root')
+        assert catalog_row is not None and catalog_row['workspaceAvailable'] is True
+        assert catalog_row['historyReadOnlyReason'] is None
+        assert owner['workspaceAvailable'] is True and owner['historyReadOnlyReason'] is None
+        if app.state['sharedHistory']['reconciliation']['phase'] == 'complete':
+            break
+    else:
+        pytest.fail('Bounded recovery did not complete')
+
+    # Genuine deletion must still mark displayed workspaces, catalog queries
+    # and admitted sessions unavailable on the very next bounded refresh.
+    native.rmdir()
+    web.rmdir()
+    await app.history.refresh(force=force)
+    assert app.state['sharedHistory']['error'] is None
+    assert not any(row['available'] for row in app.state['workspaces'])
+    assert [(row['id'], row['path']) for row in app.state['workspaces']] == before
+    catalog_row = app.directory.resolve('cli-root')
+    assert catalog_row is not None and catalog_row['workspaceAvailable'] is False
+    assert catalog_row['historyReadOnlyReason'] == 'The original workspace folder is no longer available.'
+    assert owner['workspaceAvailable'] is False
+    assert owner['historyReadOnlyReason'] == 'The original workspace folder is no longer available.'
+
+    assert files_snapshot(saved) == original_files
+    assert files_snapshot(saved_second) == original_second_files
+    assert not app.runtime.started and not app.runtime.sent and not app.runtime.stopped
+
+
 async def select(app, identity):
     await app.dispatch('session.select', {'id': identity})
     await finish_actions(app)

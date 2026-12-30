@@ -761,7 +761,7 @@ class AutomaticHistory:
                         and not locations_changed)
                     from amplifier_workspace_metadata import reconcile as reconcile_workspace_registrations
                     reconciliation = reconcile_workspace_registrations(
-                        state['workspaces'], known, snapshot['workspaces'],
+                        state['workspaces'], availability, snapshot['workspaces'],
                         hidden_ids=state.get('hiddenNativeWorkspaces', []), managed_paths=managed_paths)
                     workspaces = reconciliation.by_id
                     hidden_workspaces = reconciliation.hidden_ids
