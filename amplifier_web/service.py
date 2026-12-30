@@ -772,7 +772,7 @@ class AppService:
             session['executionSuspensionSupported'] = False  # Live capability is not restart authority.
             restore_observation(session)
             restore(session)
-            self.external_conversations.restore(session)
+            self.adapter_for(session).restore(session)
             settle_stream(session)
             session["configurationBusy"]=False
             if session.get("bundleChange", {}).get("phase") == "working":
@@ -2045,7 +2045,7 @@ class AppService:
                 session['executionSuspensionSupported'] = False
                 restore_observation(session)
                 restore(session)
-                self.external_conversations.restore(session)
+                self.adapter_for(session).restore(session)
                 settle_stream(session)
                 restore_voice_usage(session)
                 from .execution import restore_suspension
@@ -4480,18 +4480,15 @@ class AppService:
                     if not attachments:
                         raise AppError("Enter a message or attach a file.")
                     text = 'Please review the attached files.'
-                if not self.runtime and not session.get('externalAgent'):
-                    raise AppError("The Amplifier runtime is unavailable.")
-                if args.get('recipientAgentId') and not session.get('externalAgent'):
-                    raise AppError('Choose a participant only in an external-agent conversation.')
+                adapter = self.adapter_for(session)
+                adapter.check_send_ready(session, args)
                 stopped_generation = (recover_failed_generation(self, session, recovery_boundary)
-                    if not session.get('externalAgent') and origin == 'ui' and not update_message and args.get('expectedGenerationId') is None else None)
+                    if adapter.capabilities.native_runtime and origin == 'ui' and not update_message and args.get('expectedGenerationId') is None else None)
                 # Ordinary input is conversation-addressed. Only explicit
                 # anchored callers consult the host's observed generation.
                 target_generation = (steering_target(session, args.get('expectedGenerationId'))
-                    if not session.get('externalAgent') and args.get('expectedGenerationId') is not None else None)
-                from .external_conversation import is_shared
-                shared_room = is_shared(session)
+                    if adapter.capabilities.native_runtime and args.get('expectedGenerationId') is not None else None)
+                shared_room = adapter.shared
                 input_id = command_id or str(uuid.uuid4())
                 from .chat_navigation import recent_activity, prepare_human_post, promote_human_post
                 # Origin is chosen by the host adapter, never role/via/action args.
@@ -4505,8 +4502,7 @@ class AppService:
                 message['interruptionRevision'] = session.get('interruptionRevision', 0)
                 if allowance is not None:
                     message['recoveryAllowance'] = copy.deepcopy(allowance)
-                if session.get('externalAgent'):
-                    self.external_conversations.capture_recipient(session, message, args.get('recipientAgentId'))
+                adapter.prepare_send(session, message, args)
                 handoff = self.handoffs.execution(action, args, origin, command_id, caller_session_id)
                 if handoff is not None:
                     message['handoffOrigin'] = self.handoffs.lineage(handoff)
@@ -4531,22 +4527,14 @@ class AppService:
                         # lifetime. Preparation is not new-generation admission.
                         if not session.get('failure'):
                             session.pop("error", None)
-                    if session.get('externalAgent'):
-                        if not shared_room:
-                            ensure_turn(session,input_id,text)
-                        self.external_conversations.admit(session, message)
+                    adapter.admit_send(session, message, text, input_id)
                 if not update_message:
-                    # Shared publication has no single native turn. Its owner
-                    # resolves participants under the lock; retain only this
-                    # accepted input's cancellation boundary across dispatch.
-                    from .cold_display import cold_snapshot
-                    dispatch_session = ({'id': session['id'], 'externalAgent': {'participation': 'shared'},
-                                         'interruptionRevision': session.get('interruptionRevision', 0)}
-                                        if shared_room else cold_snapshot(session))
+                    dispatch_session = adapter.dispatch_snapshot(session)
                     pending.append((self._send, (dispatch_session, text, input_id, previous_activity, args.get('preserveDraft', False))))
             elif action == "conversation.retry":
                 from .message_delivery import find_message, latest_user_input
                 session = self._session(args['sessionId'], hydrate=False)
+                adapter = self.adapter_for(session)
                 message = find_message(session, args['inputId'])
                 if message is None:
                     raise AppError('This message is not saved in this conversation.', 404)
@@ -4566,8 +4554,7 @@ class AppService:
                         raise AppError('Wait for the current delivery or work to settle before resending.', 409)
                     if message.get('delivery', {}).get('status') != 'failed' and not args.get('confirmUncertain'):
                         raise AppError('Delivery is uncertain. Confirm that sending again may repeat earlier work.', 409, code='delivery_uncertain')
-                    if not session.get('externalAgent') and (not self.runtime or not hasattr(self.runtime, 'retry')):
-                        raise AppError('This runtime does not support message recovery.', 409)
+                    adapter.check_retry_ready(session)
                     before = {'status': session['status'], 'error': session.get('error'),
                               'delivery': message['delivery']['status'], 'currentTurnId': current_execution(session).get('currentTurnId'),
                               'turn': copy.deepcopy(execution_record(session, 'turns', {'id': args['inputId']})),
@@ -4584,8 +4571,7 @@ class AppService:
                     turn.pop('endedAt', None)
                     turn.pop('runtimeOwnerId', None)
                     turn.pop('generationId', None)
-                    if session.get('externalAgent'):
-                        self.external_conversations.admit(session, message)
+                    adapter.admit_retry(session, message)
                     from .cold_display import cold_snapshot
                     pending.append((self._retry_message, (cold_snapshot(session), message['text'], args['inputId'], before)))
             elif action == "conversation.stop":
@@ -4599,12 +4585,7 @@ class AppService:
                 session["lastInterruption"] = {"commandId": command_id, "at": time.time(), "origin": origin}
                 from .message_queue import hold as hold_message_queue
                 hold_message_queue(session)
-                if session.get('externalAgent'):
-                    from .external_queue import clear
-                    clear(self, session)
-                    self.external_returns.cancel_pending_on_stop(session)
-                if session.get('externalAgent', {}).get('status') not in {'unknown', 'error'}:
-                    session["status"] = "stopping"
+                self.adapter_for(session).prepare_stop(session)
                 from .input_status import interrupt as interrupt_input_status
                 interrupt_input_status(session)
                 pending.append((self._stop, (session["id"], boundary,
@@ -5542,10 +5523,12 @@ class AppService:
             from .worker_diagnostics import diagnostic_reference
             await self.on_runtime_event("runtime.error", {"sessionId": sid, "error": str(exc), **diagnostic_reference(exc)})
 
+    def adapter_for(self, session):
+        from .participant_adapter import adapter_for
+        return adapter_for(self, session)
+
     async def history_page(self, session_id, before, limit):
-        if self._session(session_id, hydrate=False).get('externalAgent'):
-            return
-        await self.history.load(session_id, before=before, limit=limit, canonical=True)
+        await self.adapter_for(self._session(session_id, hydrate=False)).load_history_page(session_id, before, limit)
 
     async def _edit_current(self, source):
         edit = source['historyEdit']
@@ -5592,9 +5575,9 @@ class AppService:
             raise AppError(str(exc),409,code=receipt['code']) from exc
 
     async def _check_delivery(self, sid, input_id):
-        if self._session(sid, hydrate=False).get('externalAgent'):
-            async with self.lock:
-                return self.external_conversations.delivery(self._session(sid), input_id)
+        return await self.adapter_for(self._session(sid, hydrate=False)).check_delivery(sid, input_id)
+
+    async def _check_native_delivery(self, sid, input_id):
         from .message_delivery import find_message, receipt_delivery, receipt_mapping
         from .session_files import validate_id
 
@@ -5726,6 +5709,7 @@ class AppService:
     async def _retry_message(self, session, text, input_id, before):
         from .message_delivery import find_message, receipt_delivery
         from .update_drain import UpdateDeferred
+        adapter = self.adapter_for(session)
         try:
             result = await self._send(session, text, input_id, preserve_draft=True, retry=True,
                                       known_undelivered=before['delivery'] == 'failed')
@@ -5733,28 +5717,11 @@ class AppService:
             # This retry never reached the transport. Its original admission may still be uncertain.
             waiting = True
         except AppError as exc:
-            if not session.get('externalAgent'):
-                raise
-            # External admission failed before launching a turn (e.g. endpoint
-            # changed or settings edit started between dispatch and send).
-            async with self.lock:
-                current = self._session(session['id'], hydrate=False)
-                if (current.get('externalAgent', {}).get('activeInputId') == input_id
-                        and session['id'] not in self.external_conversations.turns):
-                    current['externalAgent'].pop('activeInputId', None)
-                    current['externalAgent'].pop('activeAgentId', None)
-                    self._delivery(current, input_id, before['delivery'])
-                    self._restore_unstarted_retry(current, session, input_id, before,
-                                                  'Resend was not started. Your saved message was preserved.')
-                    self._publish_changes(sessions={session['id']})
-            raise AppError(str(exc), exc.status, code='external_retry_rejected',
-                           receipt={'delivery': before['delivery'], 'inputId': input_id, 'sessionId': session['id']}) from exc
+            await adapter.on_retry_error(session, input_id, before, exc)
         else:
-            if session.get('externalAgent'):
-                delivery = result.get('delivery', 'sending') if isinstance(result, dict) else 'sending'
-                return {'delivery': delivery, 'resent': delivery == 'sending'}
-            if not (isinstance(result, dict) and result.get('duplicate')):
-                return {'delivery': 'accepted', 'resent': True}
+            retry_result = adapter.interpret_retry_result(result)
+            if retry_result is not None:
+                return retry_result
             waiting = False
         async with self.lock:
             current = self._session(session['id'], hydrate=False)
@@ -5781,13 +5748,8 @@ class AppService:
         # Reconcile their canonical record even after its message left the view.
         if status == 'accepted' and (questions := getattr(self, 'questions', None)):
             questions.accept_delivery(session['id'], input_id)
-        elif (session.get('externalAgent') and status in {'unknown', 'failed'}
-              and (questions := getattr(self, 'questions', None))):
-            record = questions.for_input(session['id'], input_id)
-            if record and record['delivery']['status'] in {'sending', 'queued'}:
-                record['delivery']['status'] = 'unknown' if status == 'unknown' else 'rejected'
-                questions.store.put(record)
-                questions.sync({session['id']})
+        else:
+            self.adapter_for(session).on_delivery_status(session, input_id, status)
         message = next((row for row in session['messages'] if row.get('inputId') == input_id and row.get('role') == 'user'), None)
         row = self.db.execute('SELECT receipt FROM commands WHERE id=?', (input_id,)).fetchone()
         parsed_receipt = receipt_mapping(row[0]) if row else None
@@ -5846,9 +5808,12 @@ class AppService:
             self.db.execute('UPDATE commands SET receipt=? WHERE id=?', (json.dumps(receipt), message['inputId']))
 
     async def _send(self, session, text, input_id, previous_activity=None, preserve_draft=False, retry=False, known_undelivered=False):
-        if session.get('externalAgent'):
-            return await self.external_conversations.send(
-                session, text, input_id, preserve_draft, retry=retry, known_undelivered=known_undelivered)
+        return await self.adapter_for(session).send(
+            session, text, input_id, previous_activity=previous_activity,
+            preserve_draft=preserve_draft, retry=retry, known_undelivered=known_undelivered,
+        )
+
+    async def _send_native(self, session, text, input_id, previous_activity=None, preserve_draft=False, retry=False, known_undelivered=False):
         if not self.runtime:
             raise AppError("The Amplifier runtime is unavailable.")
         from .message_delivery import find_message, receipt_delivery
@@ -6284,8 +6249,9 @@ class AppService:
     async def _stop(self, sid, boundary=None, current=None):
         if current is not None and not current():
             return
-        if self._session(sid, hydrate=False).get('externalAgent'):
-            return await asyncio.gather(self.computers.interrupt(sid), self.external_conversations.stop(sid))
+        return await self.adapter_for(self._session(sid, hydrate=False)).stop(sid, boundary=boundary, current=current)
+
+    async def _stop_native(self, sid, boundary=None, current=None):
         # The Stop revision is already durable. Release invalidated inbox slots
         # even while the actual worker interruption is slow or unavailable.
         await self.collaboration.drain(sid)
