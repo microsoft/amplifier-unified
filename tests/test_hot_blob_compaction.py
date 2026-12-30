@@ -292,7 +292,7 @@ async def test_runtime_events_persists_only_faults_and_cleans_legacy_routine_eve
         ]
 
         # Legacy mixed list (1 genuine fault + 50 noisy tool events) must NOT evict the old fault
-        # when a new fault arrives on either append path.
+        # when a new fault arrives on either append path (runtime.error OR runtime.tool phase='error').
         session["runtimeEvents"] = [
             {"type": "runtime.error", "generationId": "old-fault", "error": "keep-me", "at": 1.0},
             *[{"type": "runtime.tool", "phase": "pre", "tool": "bash", "at": 2.0 + i} for i in range(50)],
@@ -304,6 +304,95 @@ async def test_runtime_events_persists_only_faults_and_cleans_legacy_routine_eve
         gen_ids = [e.get("generationId") for e in session["runtimeEvents"]]
         assert "old-fault" in gen_ids and "new-fault" in gen_ids
         assert all(session_projection.is_persisted_runtime_event(e) for e in session["runtimeEvents"])
+
+        session["runtimeEvents"] = [
+            {"type": "runtime.error", "generationId": "old-fault-2", "error": "keep-me", "at": 1.0},
+            *[{"type": "runtime.tool", "phase": "post", "tool": "bash", "at": 2.0 + i} for i in range(50)],
+        ]
+        await app.on_runtime_event(
+            "runtime.tool",
+            {"sessionId": sid, "tool": "bash", "callId": "c-err-2", "phase": "error"},
+        )
+        assert any(e.get("generationId") == "old-fault-2" for e in session["runtimeEvents"])
+        assert any(e.get("callId") == "c-err-2" and e.get("phase") == "error" for e in session["runtimeEvents"])
+        assert all(session_projection.is_persisted_runtime_event(e) for e in session["runtimeEvents"])
+    finally:
+        await app.close()
+
+
+async def test_multi_block_compacted_generation_recovers_exact_text_and_non_dict_rows_safe(tmp_path: Path):
+    from amplifier_web.voice import VoiceCall
+
+    # Non-dict row in generations must not crash compact_resident_generations.
+    mixed = ["not-a-dict", None, {"event": "generation.finished", "sessionId": "s", "rootSessionId": "s", "text": "ok"}]
+    assert session_projection.compact_resident_generations(mixed, session_id="s") is mixed
+
+    # Missing textDigest must fail closed (never return unverified message text).
+    assert session_projection.generation_response_text(
+        {"messages": [{"role": "assistant", "generationId": "g-nodigest", "text": "unverified"}]},
+        {"event": "generation.finished", "generation_id": "g-nodigest"},
+    ) is None
+
+    # 2-block final answer joined with '' (loop-live convention) must recover verbatim after compaction + restart.
+    app = AppService(tmp_path / "state", workspace=tmp_path, runtime=Runtime())
+    try:
+        await app.dispatch("session.create", {"workspace": str(tmp_path), "title": "Multi-block"})
+        session = app._session()
+        sid = session["id"]
+        part1, part2 = "First block. ", "Second block."
+        combined = part1 + part2
+        session["messages"] = [
+            {"id": "m-2", "role": "assistant", "text": part1, "generationId": "gen-multi", "runtimeMessage": {"sequence": 2}},
+            {"id": "m-3", "role": "assistant", "text": part2, "generationId": "gen-multi", "runtimeMessage": {"sequence": 3}},
+        ]
+        await app.on_runtime_event(
+            "runtime.generation",
+            {
+                "event": "generation.finished",
+                "sessionId": sid,
+                "rootSessionId": sid,
+                "generation_id": "gen-multi",
+                "input_ids": ["in-multi"],
+                "text": combined,
+                "disposition": "manager_turn_finished",
+                "finalMessageRefs": {"version": 1, "generationId": "gen-multi", "sequences": [2, 3]},
+            },
+        )
+        # Push enough subsequent root finishes to evict gen-multi from the in-memory resident window.
+        for i in range(session_projection.RECENT_RESIDENT_GENERATIONS):
+            await app.on_runtime_event(
+                "runtime.generation",
+                {
+                    "event": "generation.finished",
+                    "sessionId": sid,
+                    "rootSessionId": sid,
+                    "generation_id": f"gen-later-{i}",
+                    "input_ids": [f"in-later-{i}"],
+                    "text": f"later {i}",
+                },
+            )
+        compacted_row = next(g for g in session["generations"] if g.get("generation_id") == "gen-multi")
+        assert "text" not in compacted_row
+        assert compacted_row["textDigest"] == fingerprint(combined)
+
+        waited = await app.wait_for_response(sid, input_id="in-multi", timeout=5)
+        assert waited["text"] == combined
+        voice_stub = object.__new__(VoiceCall)
+        voice_stub.service = app
+        voice_stub.session_id = sid
+        assert voice_stub.recorded_generation({"generation_id": "gen-multi"})["text"] == combined
+
+        await app.close()
+        restarted = AppService(tmp_path / "state", workspace=tmp_path, runtime=Runtime())
+        try:
+            waited_post = await restarted.wait_for_response(sid, input_id="in-multi", timeout=5)
+            assert waited_post["text"] == combined
+            voice_post = object.__new__(VoiceCall)
+            voice_post.service = restarted
+            voice_post.session_id = sid
+            assert voice_post.recorded_generation({"generation_id": "gen-multi"})["text"] == combined
+        finally:
+            await restarted.close()
     finally:
         await app.close()
 

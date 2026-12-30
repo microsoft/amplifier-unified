@@ -51,6 +51,8 @@ def compact_resident_generations(
     kept = 0
     for idx in range(len(generations) - 1, -1, -1):
         row = generations[idx]
+        if not isinstance(row, dict):
+            continue
         is_root = (
             session_id is None
             or (
@@ -58,7 +60,7 @@ def compact_resident_generations(
                 and row.get('rootSessionId', session_id) == session_id
             )
         )
-        if isinstance(row, dict) and row.get('event') == 'generation.finished' and is_root and kept < keep_recent:
+        if row.get('event') == 'generation.finished' and is_root and kept < keep_recent:
             kept += 1
             continue
         generations[idx] = compact_generation_event(row)
@@ -73,14 +75,14 @@ def generation_response_text(session: dict, event: dict):
     """
     if isinstance(event.get('text'), str):
         return event['text']
+    expected_digest = event.get('textDigest') if isinstance(event.get('textDigest'), str) else None
     gen_id = event.get('generation_id')
-    if not isinstance(gen_id, str) or not gen_id or not isinstance(session, dict):
+    if expected_digest is None or not isinstance(gen_id, str) or not gen_id or not isinstance(session, dict):
         return event.get('text')
     messages = session.get('messages')
     if not isinstance(messages, list):
         return event.get('text')
     from amplifier_operations.coordination import fingerprint
-    expected_digest = event.get('textDigest') if isinstance(event.get('textDigest'), str) else None
     candidates: list[str] = []
     refs = event.get('finalMessageRefs')
     if isinstance(refs, dict) and refs.get('version') == 1 and refs.get('generationId') == gen_id:
@@ -96,8 +98,9 @@ def generation_response_text(session: dict, event: dict):
                     by_seq[seq] = row['text']
             parts = [by_seq[seq] for seq in sequences if seq in by_seq]
             if len(parts) == len(sequences):
-                candidates.append('\n\n'.join(parts))
+                candidates.append(''.join(parts))
                 if len(parts) > 1:
+                    candidates.append('\n\n'.join(parts))
                     candidates.append('\n'.join(parts))
     gen_texts = [
         row['text'] for row in messages
@@ -107,16 +110,14 @@ def generation_response_text(session: dict, event: dict):
     if gen_texts:
         candidates.append(gen_texts[-1])
         if len(gen_texts) > 1:
+            candidates.append(''.join(gen_texts))
             candidates.append('\n\n'.join(gen_texts))
             candidates.append('\n'.join(gen_texts))
-    if expected_digest is not None:
-        for text in candidates:
-            if fingerprint(text) == expected_digest:
-                return text
-        if expected_digest == fingerprint(''):
-            return ''
-    elif candidates:
-        return candidates[0]
+    for text in candidates:
+        if fingerprint(text) == expected_digest:
+            return text
+    if expected_digest == fingerprint(''):
+        return ''
     return event.get('text')
 
 
