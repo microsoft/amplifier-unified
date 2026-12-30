@@ -10,6 +10,7 @@ import copy
 import time
 
 from .errors import AppError
+from .participant_capabilities import capabilities_for
 
 
 def definitions(schema, string):
@@ -45,7 +46,7 @@ def _check_revision(session, expected):
 
 
 def _source(session):
-    if session.get('externalAgent'):
+    if not capabilities_for(session).native_runtime:
         return {'kind': 'external', 'workspace': session.get('workspace'), 'conversationId': session['id']}
     return {'workspace': session.get('workspace'),
             'nativeIdentity': session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']}
@@ -69,7 +70,7 @@ def enqueue(service, session, args, input_id, origin):
 
     if session.get('sessionKind', 'root') != 'root':
         raise AppError('Waiting messages are available in Amplifier chats.', 409)
-    external = bool(session.get('externalAgent'))
+    external = not capabilities_for(session).native_runtime
     from .external_queue import capture
     external_capture = capture(service, session, args) if external else None
     if args.get('expectedGenerationId') is not None or args.get('recoveryAllowance') is not None:
@@ -148,7 +149,7 @@ def _waiting(session, queue, item_id):
 
 def _check_source(session, captured):
     from .next_message_configuration import target
-    if session.get('externalAgent'):
+    if not capabilities_for(session).native_runtime:
         from .external_conversation import addressed
         binding = addressed(session, captured.get('queueParticipant'))
         sources = session['_externalAgentSource']

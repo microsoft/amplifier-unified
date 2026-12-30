@@ -22,6 +22,8 @@ class ParticipantCapabilities:
     update_drain_pause: bool
     voice_call: bool
     retry: bool
+    queue_send_now: bool
+    question_attachments: bool
 
 
 NATIVE_CAPABILITIES = ParticipantCapabilities(
@@ -33,6 +35,8 @@ NATIVE_CAPABILITIES = ParticipantCapabilities(
     update_drain_pause=True,
     voice_call=True,
     retry=True,
+    queue_send_now=True,
+    question_attachments=True,
 )
 
 EXTERNAL_DIRECT_CAPABILITIES = ParticipantCapabilities(
@@ -44,6 +48,8 @@ EXTERNAL_DIRECT_CAPABILITIES = ParticipantCapabilities(
     update_drain_pause=False,
     voice_call=False,
     retry=True,
+    queue_send_now=False,
+    question_attachments=False,
 )
 
 EXTERNAL_SHARED_CAPABILITIES = ParticipantCapabilities(
@@ -55,6 +61,8 @@ EXTERNAL_SHARED_CAPABILITIES = ParticipantCapabilities(
     update_drain_pause=False,
     voice_call=False,
     retry=False,
+    queue_send_now=False,
+    question_attachments=False,
 )
 
 _BUNDLE_CONFIG_ACTIONS = frozenset({
@@ -69,6 +77,21 @@ _NATIVE_RUNTIME_ACTIONS = frozenset({
 _NATIVE_HISTORY_IO_ACTIONS = frozenset({
     'message.edit', 'session.fork', 'session.recover', 'history.export',
 })
+_WORKER_GUARDED_ACTIONS = frozenset({
+    'worker.spawn', 'worker.stop', 'worker.steer', 'worker.message',
+})
+_EXTERNAL_GUARDED_ACTIONS = (
+    _BUNDLE_CONFIG_ACTIONS
+    | _NATIVE_RUNTIME_ACTIONS
+    | _NATIVE_HISTORY_IO_ACTIONS
+    | _WORKER_GUARDED_ACTIONS
+    | frozenset({'call.start', 'session.naming'})
+)
+
+
+def is_external_guarded_action(action):
+    """True when ``action`` may require external-participant capability/state guards."""
+    return action.startswith('conversation.') or action in _EXTERNAL_GUARDED_ACTIONS
 
 
 def capabilities_for(session):

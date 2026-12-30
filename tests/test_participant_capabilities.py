@@ -4,15 +4,16 @@ from dataclasses import FrozenInstanceError
 import pytest
 
 from amplifier_web.cold_display import ColdRecord, MARKER
+from amplifier_web.errors import AppError
 from amplifier_web.external_conversation import ExternalConversations
 from amplifier_web.participant_capabilities import (
     EXTERNAL_DIRECT_CAPABILITIES,
     EXTERNAL_SHARED_CAPABILITIES,
     NATIVE_CAPABILITIES,
     capabilities_for,
+    is_external_guarded_action,
     unsupported_action_error,
 )
-from amplifier_web.service import AppError
 
 
 def test_capabilities_for_returns_frozen_singletons_and_preserves_truthiness():
@@ -58,6 +59,8 @@ def test_capability_matrix_distinguishes_native_direct_and_shared():
     assert NATIVE_CAPABILITIES.update_drain_pause is True
     assert NATIVE_CAPABILITIES.voice_call is True
     assert NATIVE_CAPABILITIES.retry is True
+    assert NATIVE_CAPABILITIES.queue_send_now is True
+    assert NATIVE_CAPABILITIES.question_attachments is True
 
     assert EXTERNAL_DIRECT_CAPABILITIES.native_runtime is False
     assert EXTERNAL_DIRECT_CAPABILITIES.bundle_config is False
@@ -67,8 +70,12 @@ def test_capability_matrix_distinguishes_native_direct_and_shared():
     assert EXTERNAL_DIRECT_CAPABILITIES.update_drain_pause is False
     assert EXTERNAL_DIRECT_CAPABILITIES.voice_call is False
     assert EXTERNAL_DIRECT_CAPABILITIES.retry is True
+    assert EXTERNAL_DIRECT_CAPABILITIES.queue_send_now is False
+    assert EXTERNAL_DIRECT_CAPABILITIES.question_attachments is False
 
     assert EXTERNAL_SHARED_CAPABILITIES.retry is False
+    assert EXTERNAL_SHARED_CAPABILITIES.queue_send_now is False
+    assert EXTERNAL_SHARED_CAPABILITIES.question_attachments is False
 
 
 @pytest.mark.parametrize('action,args', [
@@ -98,9 +105,20 @@ def test_unsupported_action_error_allows_native_and_blocks_external(action, args
     direct = {'id': 's1', 'externalAgent': {'id': 'soren'}}
     shared = {'id': 's1', 'externalAgent': {'participation': 'shared', 'participants': []}}
 
+    assert is_external_guarded_action(action) is True
     assert unsupported_action_error(native, action, args) is None
     assert unsupported_action_error(direct, action, args) == 'This operation is not supported by the external ACP participant.'
     assert unsupported_action_error(shared, action, args) == 'This operation is not supported by the external ACP participant.'
+
+
+def test_is_external_guarded_action_matches_conversation_and_worker_scope():
+    assert is_external_guarded_action('conversation.send') is True
+    assert is_external_guarded_action('conversation.retry') is True
+    assert is_external_guarded_action('worker.stop') is True
+    assert is_external_guarded_action('worker.steer') is True
+    assert is_external_guarded_action('session.rename') is False
+    assert is_external_guarded_action('session.select') is False
+    assert is_external_guarded_action('session.pin') is False
 
 
 def test_unsupported_action_error_allows_supported_actions_and_gates_shared_retry():
