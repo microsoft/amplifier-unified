@@ -1068,13 +1068,8 @@ async def test_bridge_passive_recall_never_admits_a_dormant_caller(tmp_path, mon
         _evict(app, keep)
         monkeypatch.setattr(app, '_admit_session', lambda *a, **kw: pytest.fail('bridge recall admitted a dormant owner'))
 
-        from amplifier_web import workspace_work_effects
+        # The real Work guard runs: refresh is not a safe Work action.
         for action in ('recall.status', 'recall.refresh'):
-            if action == 'recall.refresh':
-                # Refresh is not a safe Work action: its Work precondition still
-                # reads the caller. Isolate the bridge and passive dispatch.
-                monkeypatch.setattr(workspace_work_effects, 'check',
-                                    lambda *a: {'allowed': True, 'applicable': False})
             for args in ({}, {'sessionId': dormant}):
                 response = await app.app_bridge('dispatch', {'action': action, 'args': args}, dormant)
                 assert response['accepted'] is True
@@ -1139,6 +1134,122 @@ async def test_failed_dormant_index_never_reappears_as_fresh(tmp_path, monkeypat
         result = (await app.dispatch('chats.search', {'query': 'peridot', 'scope': 'all'}))['result']
         assert [item['sessionId'] for item in result['items']] == [broken_id]
         assert result['coverage']['complete'] is True
+    finally:
+        await app.close()
+
+
+@pytest.mark.parametrize(('mode', 'host', 'allowed'), [
+    ('ask', 'prior', False), ('full', 'prior', False), ('ask', 'current', False), ('full', 'current', True),
+])
+async def test_work_bound_dormant_caller_keeps_work_gating_without_admission(
+        tmp_path, monkeypatch, mode, host, allowed):
+    ws = tmp_path / 'work-bound-ws'
+    ws.mkdir()
+    app = AppService(tmp_path / 'app', workspace=ws, runtime=Runtime())
+    try:
+        dormant, _ = await _make_chat(app, title='Dormant', text='Dormant body.')
+        keep, _ = await _make_chat(app, title='Keep', text='Active body.')
+        # An unterminated generation delivering Work input. Admission retires one
+        # left by a prior host; the saved view must apply the same fence.
+        app._session(dormant).update(
+            collaborationGeneration={'id': 'saved-generation', 'inputIds': ['work-input'], 'terminal': False},
+            _collaborationHostInstanceId=app.instance_id if host == 'current' else 'prior-host')
+        app.db.execute('INSERT INTO commands VALUES (?,?,?)',
+                       ('work-input', 'fixture', '{"workAssociationRef": "work-reference"}'))
+        app.db.commit()
+        app._publish()
+        _evict(app, keep)
+        if mode == 'full':
+            monkeypatch.setattr(app.access_mode, 'full', lambda *a, **kw: True)
+        monkeypatch.setattr(app, '_admit_session', lambda *a, **kw: pytest.fail('Work guard admitted a dormant owner'))
+        binding = {'_generationId': 'saved-generation', '_runtimeSessionId': dormant}
+
+        checked = await app.app_bridge('work.effect.check', {
+            'toolName': 'app_control', 'toolCallId': 'call', **binding,
+            'toolInput': {'operation': 'dispatch', 'args': {'action': 'recall.refresh', 'args': {}}}}, dormant)
+        assert checked['applicable'] is True and checked['allowed'] is allowed
+
+        async def refresh():
+            return await app.app_bridge('dispatch', {'action': 'recall.refresh', 'args': {}, **binding}, dormant)
+
+        if allowed:
+            assert (await refresh())['accepted'] is True
+            await app.recall.task
+        else:
+            with pytest.raises(AppError) as refused:
+                await refresh()
+            assert refused.value.status == 409
+            assert refused.value.code == 'work_execution_scope_invalid'
+            assert app.recall.task is None
+        assert [row['id'] for row in app.state['sessions']] == [keep]
+    finally:
+        await app.close()
+
+
+async def test_failed_index_marker_survives_restart_until_a_clean_pass(tmp_path, monkeypatch):
+    ws = tmp_path / 'restart-failed-ws'
+    ws.mkdir()
+    app = AppService(tmp_path / 'app', workspace=ws, runtime=Runtime())
+    try:
+        broken_id, _ = await _make_chat(app, title='Notes', text='Old tourmaline reading.')
+        keep_id, _ = await _make_chat(app, title='Keep', text='Unrelated.')
+        await _refresh_without_session(app)
+        app._message(app._session(broken_id), 'user', 'Superseding peridot reading.', 'text', inputOrigin='ui')
+        app._publish()
+        _evict(app, keep_id)
+        original = app.recall.source
+
+        def source(identity):
+            if identity == broken_id:
+                raise ValueError('unreadable')
+            return original(identity)
+
+        monkeypatch.setattr(app.recall, 'source', source)
+        await app.dispatch('recall.refresh', {})
+        await app.recall.task
+        assert app.recall.state['status'] == 'partial'
+    finally:
+        await app.close()
+
+    app = AppService(tmp_path / 'app', workspace=ws, runtime=Runtime())
+    try:
+        _finish_discovery(app)
+        assert broken_id not in {row['id'] for row in app.state['sessions']}
+        assert broken_id in app.recall.store.signatures()
+        result = (await app.dispatch('chats.search', {'query': 'tourmaline', 'scope': 'all'}))['result']
+        assert result['items'] == []
+        assert result['coverage']['complete'] is False
+        assert 'did not finish' in result['coverage']['notice']
+
+        await _refresh_without_session(app)
+        assert app.recall.unindexed == set()
+        assert app.recall.store.db.execute('SELECT COUNT(*) FROM recall_unindexed').fetchone()[0] == 0
+        result = (await app.dispatch('chats.search', {'query': 'peridot', 'scope': 'all'}))['result']
+        assert [item['sessionId'] for item in result['items']] == [broken_id]
+        assert result['coverage']['complete'] is True
+    finally:
+        await app.close()
+
+
+async def test_failed_index_marker_is_cleared_when_its_source_is_removed(tmp_path):
+    ws = tmp_path / 'removed-failed-ws'
+    ws.mkdir()
+    app = AppService(tmp_path / 'app', workspace=ws, runtime=Runtime())
+    try:
+        indexed_id, _ = await _make_chat(app, title='Notes', text='Indexed.')
+        await _refresh_without_session(app)
+        # Pruning, and so removal, needs a completed discovery pass.
+        app.state['sharedHistory']['reconciliation'] = {'phase': 'complete'}
+        app.recall._mark_unindexed(indexed_id)
+        app.recall._mark_unindexed('never-indexed-and-gone')
+
+        def marked():
+            return {row[0] for row in app.recall.store.db.execute('SELECT session_id FROM recall_unindexed')}
+
+        app.recall.store.delete_sources([indexed_id])
+        assert marked() == {'never-indexed-and-gone'}
+        await _refresh_without_session(app)
+        assert marked() == set() and app.recall.unindexed == set()
     finally:
         await app.close()
 

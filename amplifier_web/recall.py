@@ -59,8 +59,13 @@ class Recall:
                                   'BEGIN DELETE FROM recall_message_times WHERE session_id=old.id; END')
         self.failed = []
         # Sources a pass could not index. Their retained rows may be superseded,
-        # so they stay here until a later pass indexes them.
-        self.unindexed = set()
+        # so they stay marked, across restarts, until a later pass indexes them
+        # or their source is removed.
+        with self.store.lock, self.store.db:
+            self.store.db.execute('CREATE TABLE IF NOT EXISTS recall_unindexed(session_id TEXT PRIMARY KEY)')
+            self.store.db.execute('CREATE TRIGGER IF NOT EXISTS recall_unindexed_ad AFTER DELETE ON sources '
+                                  'BEGIN DELETE FROM recall_unindexed WHERE session_id=old.id; END')
+            self.unindexed = {row[0] for row in self.store.db.execute('SELECT session_id FROM recall_unindexed')}
         self.task = None
         self.changed = asyncio.Event()
         indexed_count = (self.store.source_count() if hasattr(self.store, 'source_count')
@@ -133,6 +138,19 @@ class Recall:
         with self.store.lock, self.store.db:
             self.store.db.execute('INSERT OR REPLACE INTO recall_message_times VALUES (?,?)',
                                   (source_id, json.dumps(times)))
+
+    def _mark_unindexed(self, source_id):
+        self.unindexed.add(source_id)
+        with self.store.lock, self.store.db:
+            self.store.db.execute('INSERT OR IGNORE INTO recall_unindexed VALUES (?)', (source_id,))
+
+    def _clear_unindexed(self, source_ids):
+        cleared = self.unindexed.intersection(source_ids)
+        if cleared:
+            with self.store.lock, self.store.db:
+                self.store.db.executemany('DELETE FROM recall_unindexed WHERE session_id=?',
+                                          ((source_id,) for source_id in cleared))
+            self.unindexed -= cleared
 
     def _timed_sources(self):
         with self.store.lock:
@@ -228,10 +246,14 @@ class Recall:
                         indexed += 1
                     else:
                         unchanged += 1
-                    self.unindexed.discard(session_id)
+                    self._clear_unindexed((session_id,))
                 except (ValueError, OSError) as exc:
-                    self.unindexed.add(session_id)
+                    self._mark_unindexed(session_id)
                     errors.append({'sessionId':session_id,'reason':type(exc).__name__})
+                except Exception:
+                    # This stops the pass; the source it stopped on stays marked.
+                    self._mark_unindexed(session_id)
+                    raise
                 if number % 20 == 0:
                     self.notify(processed=number+1,indexed=indexed+unchanged,errors=errors[:50])
                     await asyncio.sleep(0)
@@ -243,6 +265,8 @@ class Recall:
             # Missing metadata during cache recovery is not source deletion.
             if complete:
                 await asyncio.to_thread(self.store.prune, retained)
+                # Removed sources that were never indexed have no row to prune.
+                self._clear_unindexed(self.unindexed - retained)
             self.notify(discoveryComplete=complete, status='partial' if errors else 'ready', processed=len(session_ids), indexed=indexed+unchanged,
                 updated=indexed,unchanged=unchanged,errors=errors[:50],errorCount=len(errors),startedAt=started_at,checkedAt=time.time())
         except asyncio.CancelledError:

@@ -12,7 +12,7 @@ import json
 import copy
 from contextvars import ContextVar
 
-from .collaboration import BINDING
+from .collaboration import BINDING, restore_owner
 from .child_execution import current as child_execution, generation as execution_generation
 
 APP_EFFECT = ContextVar('workspace_work_app_effect', default=None)
@@ -24,6 +24,33 @@ def _full_access(service, source):
         return False
     service.collaboration.active_binding(source, allow_descendant=True)
     return True
+
+
+def _work_owner(service, sid, tool_name, tool_input):
+    """Return the caller's Work facts and whether they are a detached saved view.
+
+    Passive background indexing must not make a dormant root resident just to
+    evaluate this policy. Its saved owner gets the same prior-host fence that
+    admission applies, then the same checks. Every other call, including any
+    child execution, uses the ordinary live owner.
+    """
+    arguments = tool_input.get('args')
+    if (tool_name == 'app_control' and isinstance(arguments, dict)
+            and arguments.get('action') == 'recall.refresh'
+            and '_childOrigin' not in (BINDING.get() or {})
+            and not any(row['id'] == sid for row in service.state['sessions'])):
+        metadata = service.directory.resolve(sid)
+        if metadata is not None and not any(row['id'] == metadata['id'] for row in service.state['sessions']):
+            from .errors import AppError
+            try:
+                saved = service.recall.source(metadata['id'])
+            except OSError as exc:
+                raise AppError(str(exc), 409) from None
+            if saved.get('_deleting'):
+                raise AppError('This chat is being deleted. No new work was started.', 409)
+            restore_owner(saved, service.instance_id)
+            return saved, True
+    return service._session(sid, hydrate=False), False
 
 
 # Explicit recovery surface, including attributed reports and own-request
@@ -132,7 +159,7 @@ def guard(service, action, arguments, origin, caller, *, final=False):
     if not result['applicable']:
         return
     try:
-        if _full_access(service, service._session(caller, hydrate=False)):
+        if _full_access(service, _work_owner(service, caller, query['toolName'], query['toolInput'])[0]):
             return
     except AppError as exc:
         raise AppError('Work precondition: ' + _bounded_reason(exc, 'Work execution scope is no longer valid.'),
@@ -200,7 +227,7 @@ def check(invocation, sid, args):
         # Applicability is a host fact about the root's actual delivered inputs.
         # An ordinary delegated child must still reach its existing permission
         # owner; root-only Work authority is checked only when Work applies.
-        target = invocation.service._session(sid, hydrate=False)
+        target, dormant = _work_owner(invocation.service, sid, args['toolName'], args['toolInput'])
         if '_childOrigin' in (BINDING.get() or {}) and child_execution(invocation.service, target) is None:
             from .configuration_recovery import recovery_child
             if recovery_child(invocation.service, target, args) is not None:
@@ -227,6 +254,11 @@ def check(invocation, sid, args):
             # they reached the model. Domains still own facts and exact effects.
             return {**result, 'allowed': True,
                     'reason': 'Current Full access accepts incomplete Work coverage; ordinary effect-owner checks still apply.'}
+        if dormant:
+            # The remaining checks need a live bound root. A saved view cannot
+            # supply one, and indexing is never worth admitting it.
+            return {**result, 'code': 'work_execution_scope_invalid',
+                    'reason': 'This saved conversation has no live execution scope for Work-dependent indexing.'}
         try:
             target = invocation.bound_root(sid)
         except AppError as exc:
