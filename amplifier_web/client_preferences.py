@@ -347,13 +347,16 @@ class ClientPreferences:
     def _live_queues(self, identity: str) -> list:
         """The one eligibility rule for a live browser-state stream.
 
-        Session-only subscriptions never carry browser-wide state, so they count
-        neither for admission nor for delivery.
+        Session-only subscriptions never carry browser-wide state, and
+        non-browser-reportable streams (Bearer/paired-device) never receive
+        clientPreferences, so they count neither for admission nor for delivery.
         """
+        reportable = getattr(self.service, 'queue_browser_reportable', {})
         return [
             queue for queue in self.service.queues
             if self.service.queue_clients.get(queue) == identity
             and self.service.queue_sessions.get(queue) is None
+            and reportable.get(queue) is not False
         ]
 
     def _require_connected(self, identity: str) -> None:
@@ -371,7 +374,7 @@ class ClientPreferences:
         for queue in self._live_queues(identity):
             if observed is None:
                 with self.service.clients.bind(identity):
-                    observed = self.service.browser_state()
+                    observed = self.service.browser_state(respect_http_context=False)
             if queue.full():
                 queue.get_nowait()
             queue.put_nowait(observed)
@@ -414,8 +417,9 @@ class ClientPreferences:
 
     def project(self, client_id: str) -> dict | None:
         """Lightweight client-snapshot projection for web clients (never raises for attached clients)."""
+        from .live_clients import HTTP_BROWSER_REPORTABLE
         record = self.service.clients.records.get(client_id) or {}
-        if record.get('deviceOwner') is not None or record.get('browserReportable') is False:
+        if record.get('deviceOwner') is not None or HTTP_BROWSER_REPORTABLE.get() is False:
             return None
         return self._observed(client_id)
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 import json
 import re
 from aiohttp import web
@@ -10,14 +11,13 @@ from .errors import AppError
 from .auth import with_history_scope
 
 
-def _record_browser_reportable(service, identity, has_browser: bool) -> None:
-    record = service.clients.records.get(identity)
-    if record is None:
-        return
-    reportable = bool(has_browser and record.get('deviceOwner') is None)
-    if record.get('browserReportable') != reportable:
-        record['browserReportable'] = reportable
-        service._client_snapshots.pop(identity, None)
+# Per-request browser-reportability flag for clientPreferences projection.
+# Default None preserves direct in-process AppService callers/tests; HTTP
+# requests always set an explicit bool in client_context so per-connection
+# auth never mutates shared persisted client records.
+HTTP_BROWSER_REPORTABLE: ContextVar[bool | None] = ContextVar(
+    "amplifier_http_browser_reportable", default=None
+)
 
 
 @web.middleware
@@ -53,10 +53,13 @@ async def client_context(request, handler):
                and valid_session(request.app, cookie))
     token = BROWSER.set({'principal': digest(cookie),
                          'valid': lambda: valid_session(request.app, cookie)} if browser else None)
-    if identity and identity in service.clients.records:
-        _record_browser_reportable(service, identity, bool(BROWSER.get()))
-        if request.get('history_scope') or request.get('companion_device'):
-            service.clients.observe_transport(identity, request)
+    record = service.clients.records.get(identity) if identity else None
+    reportable_token = HTTP_BROWSER_REPORTABLE.set(
+        bool(browser and not request.get('companion_device')
+             and (record is None or record.get('deviceOwner') is None))
+    )
+    if identity and identity in service.clients.records and (request.get('history_scope') or request.get('companion_device')):
+        service.clients.observe_transport(identity, request)
     with service.clients.bind(identity):
         try:
             return await handler(request)
@@ -65,6 +68,7 @@ async def client_context(request, handler):
                 exc.client_state = service.browser_state()
             raise
         finally:
+            HTTP_BROWSER_REPORTABLE.reset(reportable_token)
             BROWSER.reset(token)
 
 
@@ -99,8 +103,6 @@ def setup_routes(app, streams):
             previous = service.clients.records.get(resume) if isinstance(resume, str) else None
             service.clients.attach(identity, resume, payload.get("kind", "web"),
                                    device=request.get("companion_device"))
-            from .prompt_suggestions import BROWSER
-            _record_browser_reportable(service, identity, bool(BROWSER.get()))
             service.clients.observe_transport(identity, request)
             service._save_changes()
             with service.clients.bind(identity):

@@ -349,8 +349,8 @@ class ShellModules:
                 # a dropped intermediate observation cannot lose a page update.
                 if observed is None:
                     with self.service.clients.bind(identity):
-                        observed = self.service.browser_state()
-                queue.put_nowait(observed)
+                        observed = self.service.browser_state(respect_http_context=False)
+                queue.put_nowait(self.service.queue_snapshot(queue, observed))
             else:
                 queue.put_nowait({'shellClientId': identity})
 
