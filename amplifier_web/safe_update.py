@@ -40,14 +40,24 @@ def wait_for_idle(manager, args, origin, request_id):
 def cancel_target(manager):
     state = manager.service.state['updates']
     drain = state.get('drain') or {}
-    prepared = target(manager)
-    if (not idle_wait(state) or not prepared or manager.lock.locked()
+    if (not idle_wait(state) or manager.closed or manager.awaiting_restart()
             or getattr(manager, '_manual_handoff_commit_unknown', False)
             or drain.get('safeUpdate') or drain.get('workers') or drain.get('messages')
             or any(state.get(key) for key in ('pendingReplacement', 'pendingRestart'))
-            or any(prepared.get(key) != value for key, value in drain['target'].items())):
+            or drain.get('hostInstanceId') != manager.service.instance_id):
         return None
-    return {**prepared, 'requestId': drain['waitForIdle']['requestId']}
+    prepared = target(manager)
+    if prepared is not None:
+        if any(prepared.get(key) != value for key, value in drain['target'].items()):
+            return None
+        base = prepared
+    elif state.get('phase') in {'staging', 'validating'} and state.get('pendingApp'):
+        # Keep Cancel usable while a superseding release downloads; cancelling
+        # only clears the idle-wait admission fence without disturbing staging.
+        base = {'hostInstanceId': manager.service.instance_id, **drain['target']}
+    else:
+        return None
+    return {**base, 'requestId': drain['waitForIdle']['requestId']}
 
 
 def cancel_wait(manager, args, origin):
@@ -61,8 +71,10 @@ def cancel_wait(manager, args, origin):
     # ordinary work admission, without releasing any person's held input or
     # invoking resume/finish. Retain a decision about this exact candidate so
     # the next automatic tick cannot immediately undo Cancel.
-    state['pendingApp']['cancelledWait'] = {
-        **drain['target'], 'requestId': drain['waitForIdle']['requestId']}
+    pending = state.get('pendingApp')
+    if isinstance(pending, dict) and all(pending.get(key) == value for key, value in drain['target'].items()):
+        pending['cancelledWait'] = {
+            **drain['target'], 'requestId': drain['waitForIdle']['requestId']}
     drain.update(phase='released', result='cancelled')
     manager._derive_state()
 

@@ -813,6 +813,10 @@ def current(state, evidence=None, *, explicit_retry=False, connection=None, retr
                         for row in state.get('pendingSmartTools', []))):
             return result('working', 'Finishing your update',
                           'You can keep working while Amplifier finishes the update.')
+        if phase == 'interrupted' and not state.get('error'):
+            return result('action-required', 'Update was interrupted',
+                          'The previous update download was interrupted. Choose Update Amplifier to try again.',
+                          action='install')
         from .safe_update import idle_wait
         return result('action-required' if state.get('error') else 'waiting',
                       'Update needs attention' if state.get('error') else 'Update ready; waiting for work',

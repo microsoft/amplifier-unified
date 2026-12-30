@@ -5076,6 +5076,7 @@ class AppService:
                     patch = {**patch, 'voiceLanguage': validated_lang}
                 if "bundle" in patch and (not isinstance(patch["bundle"],str) or not patch["bundle"].strip()):
                     raise AppError("Enter a default bundle.")
+                channel_changed = False
                 if "updates" in patch:
                     options = patch["updates"]
                     if not isinstance(options,dict) or set(options)-{"autoCheck","autoInstall","intervalHours","channel"}:
@@ -5087,10 +5088,19 @@ class AppService:
                         except ValueError as error:
                             raise AppError(str(error)) from error
                         updates = self.state.get("updates", {})
-                        if options["channel"] != self.state["settings"].get("updates", {}).get("channel", "recommended") and (
-                                any(updates.get(key) for key in ("pendingApp", "pendingRestart", "pendingReplacement"))
-                                or updates.get("phase") in {"staging", "activating"}):
-                            raise AppError("Let the current update finish before changing channels.")
+                        current_channel = self.state["settings"].get("updates", {}).get("channel", "recommended")
+                        if options["channel"] != current_channel:
+                            from .safe_update import waiting as safe_update_waiting
+                            manager = self.update_manager
+                            if (any(updates.get(key) for key in ("pendingRestart", "pendingReplacement"))
+                                    or updates.get("phase") in {"checking", "staging", "validating", "activating"}
+                                    or bool((updates.get("pendingApp") or {}).get("featureSelection"))
+                                    or safe_update_waiting(updates)
+                                    or (manager is not None and (
+                                        manager.lock.locked() or manager.awaiting_restart()
+                                        or getattr(manager, "_manual_handoff_commit_unknown", False)))):
+                                raise AppError("Let the current update finish before changing channels.")
+                            channel_changed = True
                     for key in ("autoCheck","autoInstall"):
                         if key in options and type(options[key]) is not bool: raise AppError("Update switches must be true or false.")
                     if "intervalHours" in options and (type(options["intervalHours"]) is not int or options["intervalHours"] not in CHECK_INTERVAL_HOURS):
@@ -5110,6 +5120,34 @@ class AppService:
                             settings.setdefault("bundle", {})["active"] = patch["bundle"]
                     SettingsStore(self.data_dir).update(self.state["settings"]["workspace"], "global", save_shared)
                 self.state["settings"].update(copy.deepcopy(patch))
+                if channel_changed:
+                    updates = self.state.get("updates", {})
+                    new_channel = self.state["settings"]["updates"]["channel"]
+                    from .safe_update import release_idle_wait
+                    released = release_idle_wait(updates, result="channel-changed")
+                    if updates.get("pendingApp") or released or updates.get("appAvailable"):
+                        updates["pendingApp"] = None
+                        updates["appAvailable"] = False
+                        if not updates.get("pending"):
+                            updates["error"] = None
+                            if updates.get("phase") in {"app-staged", "checked", "error", "interrupted"}:
+                                updates["phase"] = "idle"
+                        app_row = updates.get("application")
+                        if isinstance(app_row, dict):
+                            app_row = {
+                                k: v for k, v in app_row.items()
+                                if k not in {"latest", "revision", "releaseBehind", "consumerBundle", "releaseRecipe", "releaseSequence"}
+                            }
+                            app_row.update(channel=new_channel, status="not_checked", detail="Check your selected update channel.")
+                            updates["application"] = app_row
+                            updates["items"] = [
+                                app_row if row.get("id") == "application" else row
+                                for row in updates.get("items", [])
+                            ]
+                            updates["available"] = sum(row.get("status") == "update" for row in updates["items"])
+                        if self.update_manager:
+                            self.update_manager._derive_state()
+                            self.update_manager.wakeup.set()
                 from .workspace_placement import defaults as workspace_root
                 self.state['workspaceDefaults'] = {'root': workspace_root(self), 'hostLabel': socket.gethostname()}
                 self._refresh_shared_preferences()

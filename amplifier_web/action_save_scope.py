@@ -64,6 +64,8 @@ def scope(service, action, args, *, previous_session=None):
         if action == 'view.update' and 'draft' in args['patch'] and service.clients.record() is None:
             identity = args.get('sessionId') or service.state.get('selectedSessionId')
             if identity: sessions.add(identity)
+        if action == 'settings.update' and isinstance(args.get('patch'), dict) and 'updates' in args['patch']:
+            return sessions, COMMON | GLOBAL_ACTIONS[action] | {'updates'}
         return sessions, COMMON | GLOBAL_ACTIONS[action]
     if action in {'session.draft', 'session.select'} or action.startswith('workspace.') and action != 'workspace.remove':
         ids = {previous_session, service.state.get('selectedSessionId')}

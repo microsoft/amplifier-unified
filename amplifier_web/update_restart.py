@@ -60,9 +60,13 @@ def publish_targets(manager, *, blockers=None):
                     for worker in sessions[row['sessionId']].get('workers', []))))
             for row in blockers)
     cancellation = cancel_target(manager)
+    action_target = prepared if prepared is not None else (
+        {key: cancellation[key] for key in ('hostInstanceId', 'revision', 'generation', 'attemptId')}
+        if cancellation is not None else None)
     state['updateAction'] = {
-        'target': prepared, 'impact': 'host-restart',
-        'phase': 'waiting' if idle_wait(state) else 'ready' if available else
+        'target': action_target, 'impact': 'host-restart',
+        'phase': 'waiting' if cancellation is not None or (idle_wait(state) and available) else
+                 'ready' if available else
                  'applying' if manager.awaiting_restart() else 'unavailable',
         'canApply': bool(available and not blockers and not idle_wait(state)),
         'canWait': bool(available and blockers and not idle_wait(state)),
@@ -70,7 +74,7 @@ def publish_targets(manager, *, blockers=None):
         'blockingWorkCount': len({row['sessionId'] for row in blockers if row.get('sessionId')})
             + sum(not row.get('sessionId') for row in blockers),
         'cancelTarget': cancellation,
-        **({'requestId': drain['waitForIdle']['requestId']} if idle_wait(state) else {})}
+        **({'requestId': drain['waitForIdle']['requestId']} if cancellation is not None or (idle_wait(state) and available) else {})}
 
 
 WINDOWS_REFUSAL = 'Amplifier on Windows cannot interrupt work to restart. The update was not changed.'

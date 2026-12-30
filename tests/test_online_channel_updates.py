@@ -278,11 +278,32 @@ async def test_channel_setting_persists_without_changing_update_switches(tmp_pat
         assert service.state['settings']['updates'] == {**before, 'channel': 'preview'}
         with pytest.raises(AppError, match='Choose Recommended'):
             await service.dispatch('settings.update', {'patch': {'updates': {'channel': 'latest'}}})
-        service.state['updates']['pendingApp'] = {'generation': 'a' * 32}
-        with pytest.raises(AppError, match='current update finish'):
-            await service.dispatch('settings.update', {'patch': {'updates': {'channel': 'experimental'}}})
+        service.state['updates']['pendingApp'] = {'generation': 'a' * 32, 'revision': 'b' * 40, 'attemptId': 'c' * 32}
+        service.state['updates']['phase'] = 'app-staged'
+        await service.dispatch('settings.update', {'patch': {'updates': {'channel': 'experimental'}}})
+        assert service.state['settings']['updates']['channel'] == 'experimental'
+        assert service.state['updates']['pendingApp'] is None
+        assert service.state['updates']['phase'] == 'idle'
+        # Active downloads, restarts, replacements, safe updates, and feature selections still block channel switches.
+        for patch in (
+            {'phase': 'staging'},
+            {'phase': 'validating'},
+            {'phase': 'activating'},
+            {'pendingRestart': {'version': '1.0.0'}},
+            {'pendingReplacement': {'attemptId': 'unknown'}},
+            {'pendingApp': {'generation': 'a' * 32, 'featureSelection': {'requestId': 'f1'}}},
+            {'drain': {'phase': 'waiting', 'safeUpdate': True, 'workers': {}, 'messages': []}},
+        ):
+            service.state['updates'].update(
+                phase='app-staged', pendingApp=None, pendingRestart=None, pendingReplacement=None, drain=None)
+            service.state['updates'].update(patch)
+            with pytest.raises(AppError, match='current update finish'):
+                await service.dispatch('settings.update', {'patch': {'updates': {'channel': 'preview'}}})
+            assert service.state['settings']['updates']['channel'] == 'experimental'
+        service.state['updates'].update(
+            phase='idle', pendingApp=None, pendingRestart=None, pendingReplacement=None, drain=None)
+        await service.dispatch('settings.update', {'patch': {'updates': {'channel': 'preview'}}})
         assert service.state['settings']['updates']['channel'] == 'preview'
-        service.state['updates']['pendingApp'] = None
     finally:
         await service.close()
     restored = AppService(tmp_path, Runtime(), workspace=tmp_path)

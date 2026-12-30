@@ -324,6 +324,9 @@ async def test_wait_for_idle_interrupted_staging_across_restart_releases_hold(wa
     assert w.state['pendingApp'] == w.original
     assert w.state['drain']['phase'] == 'released' and w.state['drain']['result'] == 'interrupted'
     assert not new_work_paused(w.service.state)
+    assert w.state['currentStatus']['status'] == 'action-required'
+    assert w.state['currentStatus']['title'] == 'Update was interrupted'
+    assert w.state['currentStatus']['action'] == 'install'
 
 
 async def test_worker_cannot_enroll_old_target_during_superseding_stage(waiting, monkeypatch):
@@ -350,8 +353,8 @@ async def test_worker_cannot_enroll_old_target_during_superseding_stage(waiting,
     monkeypatch.setattr(app_updates, '_stage', gated_stage)
     tick_task = asyncio.create_task(w.manager.tick())
     await entered.wait()
-    # While manager.lock is held before phase flips to staging, task.waitForUpdate must refuse the old target.
-    with pytest.raises(AppError, match='staged update or host changed'):
+    # While manager.lock is held before phase flips to staging, task.waitForUpdate must refuse cleanly.
+    with pytest.raises(AppError, match='already settling'):
         await update_drain.wait_for_update(w.service, {
             'sessionId': session['id'], 'expectedRevision': 1, 'target': selected,
         }, 'enroll-race', origin='ui')
@@ -360,6 +363,53 @@ async def test_worker_cannot_enroll_old_target_during_superseding_stage(waiting,
     assert w.state['pendingApp']['revision'] == 'b'*40
     assert w.state['drain']['target']['revision'] == 'b'*40
     assert w.state['drain']['phase'] == 'waiting'
+
+
+async def test_wait_for_idle_can_be_cancelled_while_superseding_release_downloads(waiting, monkeypatch):
+    from amplifier_web.update_restart import target
+    from amplifier_web.updates import new_work_paused
+    w = waiting
+    selected = target(w.manager)
+    await w.service.dispatch('updates.waitForIdle', selected, command_id='wait-downloading')
+    downloading, resume_download = asyncio.Event(), asyncio.Event()
+    orig_prepare = app_updates.artifacts.prepare
+    async def slow_prepare(*args, **kwargs):
+        downloading.set()
+        await resume_download.wait()
+        return await orig_prepare(*args, **kwargs)
+    monkeypatch.setattr(app_updates.artifacts, 'prepare', slow_prepare)
+    tick_task = asyncio.create_task(w.manager.tick())
+    await downloading.wait()
+    assert w.state['phase'] == 'staging'
+    action = w.state['updateAction']
+    assert action['phase'] == 'waiting' and action['canCancelWait'] is True
+    assert action['cancelTarget']['requestId'] == 'wait-downloading'
+    await w.service.dispatch('updates.cancelWait', action['cancelTarget'], command_id='cancel-mid-download')
+    assert w.state['drain']['phase'] == 'released' and w.state['drain']['result'] == 'cancelled'
+    assert not new_work_paused(w.service.state)
+    resume_download.set()
+    await tick_task
+    assert w.state['pendingApp']['revision'] == 'b'*40
+    assert w.state['drain']['phase'] == 'released' and not new_work_paused(w.service.state)
+
+
+async def test_channel_switch_while_idle_waiting_clears_staged_candidate_and_releases_hold(waiting):
+    from amplifier_web.state_records import load as load_saved_state
+    from amplifier_web.update_restart import target
+    from amplifier_web.updates import new_work_paused
+    w = waiting
+    await w.service.dispatch('updates.waitForIdle', target(w.manager), command_id='wait-channel')
+    assert new_work_paused(w.service.state)
+    w.manager.wakeup.clear()
+    await w.service.dispatch('settings.update', {'patch': {'updates': {'channel': 'experimental'}}})
+    assert w.service.state['settings']['updates']['channel'] == 'experimental'
+    assert w.state['pendingApp'] is None
+    assert w.state['phase'] == 'idle'
+    assert w.state['drain']['phase'] == 'released' and w.state['drain']['result'] == 'channel-changed'
+    assert not new_work_paused(w.service.state)
+    assert w.manager.wakeup.is_set()
+    saved = load_saved_state(w.service.db)['updates']
+    assert saved['pendingApp'] is None and saved['drain']['phase'] == 'released'
 
 
 async def test_safe_update_with_paused_worker_remains_pinned(waiting):
