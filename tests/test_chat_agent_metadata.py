@@ -472,3 +472,50 @@ async def test_search_by_agent_derives_summaries_once(app, monkeypatch):
     monkeypatch.setattr(chat_agents, 'directory_summaries', counted)
     found = (await app.dispatch('chats.search', {'agent': 'explorer', 'scope': 'all'}))['result']
     assert found['total'] == 1 and len(calls) == 1
+
+
+def test_roster_cap_prioritizes_named_agents_over_unnamed_runs():
+    workers = [
+        {'id': 'unnamed-0', 'kind': 'session'},
+        *[worker(f'run-{i}', f'agent-{i}') for i in range(chat_agents.MAX_ROSTER)],
+    ]
+    capped = chat_agents.roster(workers)
+    assert len(capped) == chat_agents.MAX_ROSTER
+    names = {name for _, name in capped}
+    assert None not in names
+    assert len(names) == chat_agents.MAX_ROSTER
+
+
+async def test_shadowed_native_child_uses_effective_row_parent_and_agent(app_factory, tmp_path):
+    # A visible local worker shadowing a native row with the same (project, native_id)
+    # must contribute only its effective parent and agent name, never the shadowed native row.
+    app = await discovered(app_factory, tmp_path)
+    lead = next(row for row in page(app)['items'] if row['title'] == 'Release planning')
+    quiet = next(row for row in page(app)['items'] if row['title'] == 'Quiet notes')
+    project = app._session(lead['id'])['nativeProject'] if lead['id'] in {s['id'] for s in app.state['sessions']} else None
+    if project is None:
+        await app.dispatch('session.select', {'id': lead['id']})
+        project = app._session(lead['id'])['nativeProject']
+    await app.dispatch('session.select', {'id': quiet['id']})
+    quiet_row = app._session(quiet['id'])
+    # Shadow native child 'lead-3' (reviewer under 'lead') with an active local worker
+    # belonging to 'quiet' with agentName 'effective-agent'.
+    app.state['sessions'].append({
+        **chat('shadow-local-child'),
+        'workspace': quiet_row['workspace'],
+        'workspaceId': quiet_row['workspaceId'],
+        'parentId': quiet_row['id'],
+        'nativeParentId': quiet_row.get('nativeIdentity') or 'quiet',
+        'nativeProject': project,
+        'nativeIdentity': 'lead-3',
+        'sessionKind': 'worker',
+        'agentName': 'effective-agent',
+        'messages': [],
+        'workers': [],
+        'approvals': [],
+    })
+    app._publish_full(reason='shadow-child')
+    lead_after = next(row for row in page(app)['items'] if row['id'] == lead['id'])
+    quiet_after = next(row for row in page(app)['items'] if row['id'] == quiet['id'])
+    assert 'reviewer' not in [p['id'] for p in lead_after['agentSummary']['participants']]
+    assert [p['id'] for p in quiet_after['agentSummary']['participants']] == ['effective-agent']

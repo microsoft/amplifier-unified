@@ -83,7 +83,8 @@ def roster(workers, prior=None):
     if len(runs) > MAX_ROSTER:
         first = {}
         for run, name in runs.items():
-            first.setdefault(name and name.casefold(), run)
+            if name is not None:
+                first.setdefault(name.casefold(), run)
         keep = set(list(dict.fromkeys([*first.values(), *runs]))[:MAX_ROSTER])
         runs = {run: name for run, name in runs.items() if run in keep}
     return [[run, name] for run, name in runs.items()] or None
@@ -261,21 +262,30 @@ def _aliases(identity, *rows):
 
 
 def _visible_children(directory, identities):
-    """``(project, native ID)`` of the candidates the directory still shows.
+    """Effective worker rows the directory still shows for these candidate IDs.
 
     The directory's effective rows own workspace hiding, chat hiding, deletion
-    receipts and local-over-native shadowing.
+    receipts and local-over-native shadowing. Deriving parent and agent directly
+    from the effective row prevents a visible local row from re-admitting a
+    shadowed native or stale saved row with a different parent or agent name.
     """
     from .history_directory import PUBLIC_ID_BATCH
     identities = sorted(identities)
 
     def read():
-        found = set()
+        found = []
         for start in range(0, len(identities), PUBLIC_ID_BATCH):
-            sql, params = directory.effective(public_ids=identities[start:start + PUBLIC_ID_BATCH],
-                                              fields=('native_id', 'native_project', 'session_kind'))
-            found.update((project, run) for project, run in directory.db.execute(
-                sql + " SELECT native_project,native_id FROM directory_rows WHERE session_kind='worker'", params))
+            sql, params = directory.effective(
+                public_ids=identities[start:start + PUBLIC_ID_BATCH],
+                fields=('native_id', 'parent_id', 'native_parent_id',
+                        'native_project', 'workspace', 'session_kind', 'summary'))
+            for run, parent, native_parent, project, workspace, summary in directory.db.execute(
+                sql + " SELECT native_id,parent_id,native_parent_id,native_project,workspace,summary"
+                      " FROM directory_rows WHERE session_kind='worker'",
+                params,
+            ):
+                parsed = json.loads(summary) if isinstance(summary, str) and summary else {}
+                found.append((run, parent, native_parent, project, workspace, record_agent(parsed)))
         return found
 
     return directory.read_frame(read)
@@ -316,8 +326,8 @@ def _directory_children(directory, parents):
             candidates.append((run, None, native_parent, project, workspace, _agent(name)))
     if not candidates:
         return {}, {}
-    visible = _visible_children(directory, identities)
-    children = _match_children(parents, (row for row in candidates if (row[3], row[0]) in visible))
+    visible_rows = _visible_children(directory, identities)
+    children = _match_children(parents, visible_rows)
     removed = {key: {run for run, _ in runs} - {run for run, _ in children.get(key, ())}
                for key, runs in _match_children(parents, candidates).items()}
     return children, removed
