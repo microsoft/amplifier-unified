@@ -9,7 +9,7 @@ Auto=false made meanwhile always wins.
 import asyncio
 import time
 
-from .naming import accept_generated, automatic_metadata, directory_for, read, refresh
+from .naming import automatic_metadata, commit_generated, directory_for, has_native_metadata, read
 from .session_navigation import is_top_level
 
 BUSY = {'starting', 'working', 'running', 'stopping'}
@@ -76,6 +76,8 @@ class NamingBackfill:
             return 'A name is already being generated.'
         if session.get('autoName') is False:
             return 'Automatic naming is off for this chat.'
+        if not has_native_metadata(session):
+            return 'External agent chats are not eligible for automatic naming backfill.'
         metadata = read(directory_for(self.service.data_dir, session))
         if not automatic_metadata(metadata):
             return 'Automatic naming is off for this chat.'
@@ -216,8 +218,7 @@ class NamingBackfill:
                 # Confirm the chat still exists before a metadata write can
                 # recreate files removed while the provider call was pending.
                 current = self.service._session(identity, hydrate=not automatic)
-                accepted = accept_generated(directory, candidate)[1]
-                refresh(self.service.data_dir, current)
+                accepted = commit_generated(self.service.data_dir, current, candidate, directory=directory)
             if accepted:
                 await self._record(identity, 'named', 'ready')
             else:

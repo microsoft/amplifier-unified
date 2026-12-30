@@ -306,11 +306,11 @@ def test_history_local_external_side_table_migration_and_rollback_compatibility(
     ], service._state, deleted=('ext-1', 'ext-rollback'))
     assert [r[0] for r in db.execute('SELECT id FROM history_local_external ORDER BY id').fetchall()] == ['ext-2']
 
-    # Trigger hardening: if the side table pre-exists without triggers (e.g. from an
-    # intermediate dev DB), initialize() reconciles the table and reinstalls triggers.
-    for trig in ('history_local_external_ai', 'history_local_external_au', 'history_local_external_ad'):
-        db.execute(f'DROP TRIGGER {trig}')
-    db.execute('DELETE FROM history_local_external')
+    # Trigger hardening: if a trigger is missing and the side table holds a stale entry,
+    # initialize() reconciles the side table (clearing stale IDs), reinstalls triggers,
+    # and post-repair sync() keeps the side table updated.
+    db.execute('DROP TRIGGER history_local_external_ai')
+    db.execute("INSERT INTO history_local_external(id) VALUES ('stale-id')")
     db.commit()
     history_directory.initialize(db)
     assert [r[0] for r in db.execute('SELECT id FROM history_local_external ORDER BY id').fetchall()] == ['ext-2']
@@ -320,10 +320,15 @@ def test_history_local_external_side_table_migration_and_rollback_compatibility(
         )
     }
     assert {'history_local_external_ai', 'history_local_external_au', 'history_local_external_ad'}.issubset(triggers)
+    directory.sync([
+        {'id': 'ext-3', 'title': 'External 3', 'workspace': str(tmp_path), 'status': 'idle',
+         'sessionKind': 'root', 'externalAgent': {'id': 'soren', 'label': 'Soren'}},
+    ], service._state)
+    assert [r[0] for r in db.execute('SELECT id FROM history_local_external ORDER BY id').fetchall()] == ['ext-2', 'ext-3']
     db.close()
 
 
-def test_merge_native_metadata_single_owner_and_dormant_title_source_parity(tmp_path):
+def test_merge_native_metadata_single_owner_and_dormant_title_source_parity():
     from amplifier_web.naming import merge_native_metadata
 
     native_manual = {
@@ -346,6 +351,8 @@ def test_merge_native_metadata_single_owner_and_dormant_title_source_parity(tmp_
     assert dormant['autoName'] is False
     assert dormant['nativeNameRevision'] == 2
     assert dormant['nativeNamePolicyRevision'] == 1
+    # Re-applying the same native row is idempotent.
+    assert merge_native_metadata(dormant, native_manual) == (False, True)
 
     # Local manual opt-out blocks unpinned generated native names.
     optout = {'id': 'chat-1', 'title': 'My Manual', 'titleSource': 'manual', 'autoName': False,
@@ -358,6 +365,34 @@ def test_merge_native_metadata_single_owner_and_dormant_title_source_parity(tmp_
     assert merge_native_metadata(optout, native_gen) == (False, False)
     assert optout['title'] == 'My Manual'
     assert optout['autoName'] is False
+
+    # Policy-revision ordering: newer name revision updates title, older policy revision keeps local autoName.
+    policy_guarded = {'id': 'chat-1', 'title': 'Old', 'titleSource': 'generated', 'autoName': False,
+                      'historyManaged': False, 'nativeNameRevision': 1, 'nativeNamePolicyRevision': 3}
+    native_older_policy = {
+        'nativeProject': 'proj', 'nativeIdentity': 'chat-1',
+        'name': 'Newer Name', 'title': 'Newer Name', 'nameSource': 'generated',
+        'autoName': True, 'nameRevision': 2, 'namePolicyRevision': 1,
+    }
+    assert merge_native_metadata(policy_guarded, native_older_policy) == (True, True)
+    assert policy_guarded['title'] == 'Newer Name'
+    assert policy_guarded['autoName'] is False
+    assert policy_guarded['nativeNamePolicyRevision'] == 3
+
+    # History-managed row preserves local manual provenance and confirmed proof allows revision rollback.
+    managed = {'id': 'chat-1', 'title': 'Older Title', 'titleSource': 'manual', 'autoName': False,
+               'historyManaged': True, 'nativeNameRevision': 5, 'nativeNamePolicyRevision': 2}
+    native_reset = {
+        'nativeProject': 'proj', 'nativeIdentity': 'chat-1',
+        'name': 'Reset Native', 'title': 'Reset Native', 'nameSource': 'generated',
+        'autoName': True, 'nameRevision': 1, 'namePolicyRevision': 0,
+    }
+    proofs = {('proj', 'chat-1'): {(5, 2, 'Older Title')}}
+    assert merge_native_metadata(managed, native_reset, naming_proofs=proofs) == (True, True)
+    assert managed['title'] == 'Reset Native'
+    assert managed['titleSource'] == 'manual'
+    assert managed['nativeNameRevision'] == 1
+    assert managed['nativeNamePolicyRevision'] == 0
 
 
 def test_dormant_refresh_native_updates_title_source_parity(tmp_path):
@@ -383,20 +418,49 @@ def test_dormant_refresh_native_updates_title_source_parity(tmp_path):
         'nativeIdentity': 'dormant-1',
         'nativeNameRevision': 1,
     }
-    directory.sync([dormant_row], service._state)
+    managed_row = {
+        'id': 'managed-1',
+        'title': 'Managed Title',
+        'description': 'Keep Description',
+        'titleSource': 'native',
+        'autoName': True,
+        'historyManaged': True,
+        'workspace': str(tmp_path),
+        'status': 'idle',
+        'sessionKind': 'root',
+        'nativeProject': 'proj-1',
+        'nativeIdentity': 'managed-1',
+        'nativeNameRevision': 5,
+    }
+    directory.sync([dormant_row, managed_row], service._state)
     directory.refresh_native(
-        [{
-            'nativeProject': 'proj-1',
-            'nativeIdentity': 'dormant-1',
-            'name': 'CLI Renamed',
-            'title': 'CLI Renamed',
-            'nameSource': 'manual',
-            'autoName': False,
-            'nameRevision': 2,
-            'namePolicyRevision': 1,
-            'workspace': str(tmp_path),
-            'workspaceId': 'ws-1',
-        }],
+        [
+            {
+                'nativeProject': 'proj-1',
+                'nativeIdentity': 'dormant-1',
+                'name': 'CLI Renamed',
+                'title': 'CLI Renamed',
+                'nameSource': 'manual',
+                'autoName': False,
+                'nameRevision': 2,
+                'namePolicyRevision': 1,
+                'workspace': str(tmp_path),
+                'workspaceId': 'ws-1',
+            },
+            {
+                'nativeProject': 'proj-1',
+                'nativeIdentity': 'managed-1',
+                'name': 'Stale Name',
+                'title': 'Stale Name',
+                'description': 'Stale Description',
+                'nameSource': 'generated',
+                'autoName': True,
+                'nameRevision': 1,
+                'namePolicyRevision': 0,
+                'workspace': str(tmp_path),
+                'workspaceId': 'ws-1',
+            },
+        ],
         [],
         service._state,
     )
@@ -408,15 +472,40 @@ def test_dormant_refresh_native_updates_title_source_parity(tmp_path):
     assert saved_summary['autoName'] is False
     assert saved_summary['nativeNameRevision'] == 2
     assert saved_summary['nativeNamePolicyRevision'] == 1
+    # Stale native revision must not overwrite description on a dormant history-managed row.
+    managed_summary = json.loads(
+        db.execute('SELECT summary FROM history_local_rows WHERE id=?', ('managed-1',)).fetchone()[0]
+    )
+    assert managed_summary['title'] == 'Managed Title'
+    assert managed_summary['description'] == 'Keep Description'
     db.close()
 
 
 async def test_naming_rename_helper_handles_native_and_external_uniformly(app_factory):
     from pathlib import Path
     from amplifier_foundation.session.metadata import SessionMetadataStore
+    from amplifier_web.cold_display import ColdRecord
+    from amplifier_web.naming import rename as rename_session
 
     app = app_factory()
     workspace = Path(app.default_workspace)
+    # Direct helper rejects blank/whitespace titles without mutating the record.
+    blank_target = {'id': 'blank-1', 'title': 'Keep Me', 'titleSource': 'automatic', 'autoName': True}
+    with pytest.raises(ValueError, match='Enter a title.'):
+        rename_session(app.data_dir, blank_target, '   ')
+    assert blank_target['title'] == 'Keep Me'
+    assert blank_target['autoName'] is True
+
+    # ColdRecord rename must never hydrate cold body fields.
+    def fail_hydrate(_record):
+        raise AssertionError('ColdRecord should not be hydrated during rename')
+
+    cold = ColdRecord({'id': 'cold-ext', 'title': 'Before', 'externalAgent': {'id': 'soren'}}, {'messages'}, fail_hydrate)
+    rename_session(app.data_dir, cold, 'After Cold Rename')
+    assert cold['title'] == 'After Cold Rename'
+    assert cold['titleSource'] == 'manual'
+    assert cold['autoName'] is False
+
     # Native session: rename updates local display metadata and mirrors to metadata.json.
     native = app._new_session({'title': 'Auto Title', 'workspace': str(workspace)})
     nsid = native['id']
@@ -430,10 +519,11 @@ async def test_naming_rename_helper_handles_native_and_external_uniformly(app_fa
     assert updated_native['autoName'] is False
     assert SessionMetadataStore(native_dir).read()['name'] == 'Renamed Native'
 
-    # External session: rename updates local display metadata without touching native metadata.json.
+    # External session: rename updates local display metadata without touching a colliding native metadata.json.
     ext = app._new_session({'title': 'Soren Old', 'workspace': str(workspace)})
     esid = ext['id']
     ext['externalAgent'] = {'id': 'soren', 'label': 'Soren', 'transport': 'acp', 'remoteSessionId': 'remote-9'}
+    colliding_dir = native_session(workspace, esid, metadata={'name': 'Colliding Native', 'name_source': 'generated', 'name_revision': 1})
     app._state['sessions'].append(ext)
     app._save()
     await app.dispatch('session.rename', {'id': esid, 'title': '  Soren New  '})
@@ -441,4 +531,4 @@ async def test_naming_rename_helper_handles_native_and_external_uniformly(app_fa
     assert updated_ext['title'] == 'Soren New'
     assert updated_ext['titleSource'] == 'manual'
     assert updated_ext['autoName'] is False
-    assert not (amplifier_home() / 'projects' / project_slug(workspace) / 'sessions' / esid).exists()
+    assert SessionMetadataStore(colliding_dir).read()['name'] == 'Colliding Native'
