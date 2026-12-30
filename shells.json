@@ -59,17 +59,17 @@
       },
       "windows-aarch64": {
         "installer": {
-          "sha256": "3fdc1e7d9046782ac30fc1a378a5cf94767a0e1bcf3a6693968a902e28802cbb",
-          "size": 205305261,
-          "url": "https://github.com/microsoft/amplifier/releases/download/v1.0.5/AmplifierSetup-1.0.5-windows-aarch64.exe"
+          "sha256": "493daa5f561c2e293077bb5dcaf2d4b5bd667e0df4918ac9c7591bd93e35b24d",
+          "size": 205304149,
+          "url": "https://github.com/microsoft/amplifier/releases/download/v1.0.6/AmplifierSetup-1.0.6-windows-aarch64.exe"
         },
-        "manifestSha256": "00921971f1e52400f258263f8a0901065424126d8757e0795e36582ea0e967be",
+        "manifestSha256": "276cbd7cbdb72f76fd301ed0d9a10c1da1b3cf9a5d81d1445f659cf8869c4706",
         "packageKind": "windows-inno-thin-installer",
         "preview": false,
         "product": "amplifier-client-windows",
-        "sequence": 5,
-        "source": "79015b2ecebc525744eb8be227c6db5fe0de55ff",
-        "version": "1.0.5"
+        "sequence": 6,
+        "source": "81f276f8a42b61caf6b3dabfa47ccee99156235f",
+        "version": "1.0.6"
       },
       "windows-x86_64": {
         "installer": {
