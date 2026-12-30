@@ -1844,6 +1844,13 @@ class Notifications:
             "detail": result.detail,
         }
 
+    def _telegram_state_matches(self, captured_epoch: int, captured_token_fp: str) -> bool:
+        """Return True only if neither _state_epoch nor the Telegram bot token changed."""
+        if self._state_epoch != captured_epoch or not captured_token_fp:
+            return False
+        current_secrets = self._read_secrets({})
+        return _token_fingerprint(current_secrets["telegramBotToken"]) == captured_token_fp
+
     def _record_outbound_message(
         self,
         chat_id: str,
@@ -1982,6 +1989,9 @@ class Notifications:
         if not to_send:
             return results
 
+        captured_epoch = self._state_epoch
+        captured_telegram_token_fp = _token_fingerprint(secrets["telegramBotToken"])
+
         async with self._make_client(timeout=15.0) as client:
             outcomes = await asyncio.gather(
                 *(
@@ -2019,6 +2029,7 @@ class Notifications:
                 and res.status == "sent"
                 and res.message_id is not None
                 and tg_chat_id
+                and self._telegram_state_matches(captured_epoch, captured_telegram_token_fp)
             ):
                 self._record_outbound_message(str(tg_chat_id), res.message_id, event)
             results.append(res)
@@ -2595,6 +2606,9 @@ class Notifications:
         if not bot_token or not self.should_run_two_way_poller():
             return []
 
+        captured_epoch = self._state_epoch
+        captured_token_fp = _token_fingerprint(bot_token)
+
         if not self._backlog_synced:
             watermark = self._two_way_watermark
             if watermark is None:
@@ -2607,6 +2621,8 @@ class Notifications:
                     client=client,
                     timeout=0,
                 )
+                if not self._telegram_state_matches(captured_epoch, captured_token_fp):
+                    return outcomes
                 for update in updates:
                     uid = update.get("update_id")
                     if isinstance(uid, int):
@@ -2619,6 +2635,8 @@ class Notifications:
                     outcomes.append(
                         await self.handle_telegram_update(update, service=service, client=client)
                     )
+                    if not self._telegram_state_matches(captured_epoch, captured_token_fp):
+                        return outcomes
                 if len(updates) < 100:
                     break
             self._backlog_synced = True
@@ -2629,6 +2647,8 @@ class Notifications:
             client=client,
             timeout=timeout,
         )
+        if not self._telegram_state_matches(captured_epoch, captured_token_fp):
+            return []
         outcomes = []
         watermark = self._two_way_watermark
         for update in updates:
@@ -2646,6 +2666,8 @@ class Notifications:
             outcomes.append(
                 await self.handle_telegram_update(update, service=service, client=client)
             )
+            if not self._telegram_state_matches(captured_epoch, captured_token_fp):
+                return outcomes
         return outcomes
 
     async def run_two_way_poller(self, service: Any) -> None:

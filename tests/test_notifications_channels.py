@@ -2370,4 +2370,209 @@ async def test_bot_token_replace_and_clear_stop_poller_before_reset_and_clear_ou
         await service.stop_notification_poller()
 
 
+@pytest.mark.asyncio
+async def test_inflight_dispatch_discards_outbound_map_after_token_replace_clear_or_clean_start(
+    tmp_path: Path, monkeypatch
+):
+    """In-flight Telegram outbound delivery MUST NOT repopulate _outbound_map,
+    _last_alerted_session_id, or telegram-message-map.json if the bot token was
+    replaced (Bot A -> Bot B), cleared, or clean_start() ran while sending."""
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("AMPLIFIER_HOME", str(shared))
+    bot_a_token = "111111111:AAInflightDispatchA_0123456789abc"
+    bot_b_token = "222222222:AAInflightDispatchB_fedcba9876543"
+
+    send_entered = asyncio.Event()
+    release_send = asyncio.Event()
+    msg_counter = [7000]
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/sendMessage"):
+            send_entered.set()
+            await release_send.wait()
+            msg_counter[0] += 1
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": msg_counter[0]}})
+        return httpx.Response(404)
+
+    n = Notifications(tmp_path / "app", shared_home=shared, http_transport=httpx.MockTransport(handler))
+    await n.set_telegram_bot_token(bot_a_token, skip_probe=True)
+    n.save({"channels": {"telegram": {"enabled": True, "chatId": "5001"}}})
+
+    # 1. Suspend outbound Telegram send across Bot A -> Bot B token replacement.
+    send_task = asyncio.create_task(
+        n.dispatch(
+            NotificationEvent(
+                kind="completed",
+                event_id="ev-inflight-replace",
+                session_id="sess-bot-a",
+                title="Bot A Turn",
+            )
+        )
+    )
+    await asyncio.wait_for(send_entered.wait(), timeout=2.0)
+    await n.set_telegram_bot_token(bot_b_token, skip_probe=True)
+    release_send.set()
+    results = await send_task
+    assert len(results) == 1 and results[0].status == "sent"
+    assert n._outbound_map == {}
+    assert n._last_alerted_session_id is None
+    assert not n._message_map_path.exists()
+
+    # 2. Suspend outbound Telegram send across token clearing.
+    send_entered.clear()
+    release_send.clear()
+    send_task2 = asyncio.create_task(
+        n.dispatch(
+            NotificationEvent(
+                kind="completed",
+                event_id="ev-inflight-clear",
+                session_id="sess-bot-b",
+                title="Bot B Turn",
+            )
+        )
+    )
+    await asyncio.wait_for(send_entered.wait(), timeout=2.0)
+    await n.set_telegram_bot_token("")
+    release_send.set()
+    results2 = await send_task2
+    assert len(results2) == 1 and results2[0].status == "sent"
+    assert n._outbound_map == {}
+    assert n._last_alerted_session_id is None
+    assert not n._message_map_path.exists()
+
+    # 3. Suspend outbound Telegram send across clean_start().
+    send_entered.clear()
+    release_send.clear()
+    await n.set_telegram_bot_token(bot_a_token, skip_probe=True)
+    n.save({"channels": {"telegram": {"enabled": True, "chatId": "5001"}}})
+    snap = n.reset_snapshot()
+    send_task3 = asyncio.create_task(
+        n.dispatch(
+            NotificationEvent(
+                kind="completed",
+                event_id="ev-inflight-clean-start",
+                session_id="sess-clean-start",
+                title="Clean Start Turn",
+            )
+        )
+    )
+    await asyncio.wait_for(send_entered.wait(), timeout=2.0)
+    n.clean_start(snap)
+    release_send.set()
+    results3 = await send_task3
+    assert len(results3) == 1 and results3[0].status == "sent"
+    assert n._outbound_map == {}
+    assert n._last_alerted_session_id is None
+    assert not n._message_map_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_inflight_poll_two_way_once_discards_stale_updates_across_bot_token_swap(
+    aiohttp_client, tmp_path: Path, monkeypatch
+):
+    """An in-flight poll_two_way_once() whose getUpdates spans a bot token swap MUST
+    discard stale updates without advancing _telegram_update_offset, marking backlog
+    synced, or dispatching replies (for both steady-state and backlog-sync passes)."""
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("AMPLIFIER_HOME", str(shared))
+    now_clock = [1_700_000_000.0]
+    bot_a_token = "111111111:AAInflightPollA_0123456789abcdefg"
+    bot_b_token = "222222222:AAInflightPollB_fedcba98765432100"
+
+    poll_entered = asyncio.Event()
+    release_poll = asyncio.Event()
+    handled_updates: list[dict] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/getUpdates"):
+            poll_entered.set()
+            await release_poll.wait()
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "result": [
+                        {
+                            "update_id": 9001,
+                            "message": {
+                                "message_id": 55,
+                                "date": int(now_clock[0] + 10),
+                                "chat": {"id": 5001, "type": "private"},
+                                "from": {"id": 5001, "is_bot": False, "username": "owner"},
+                                "text": "Stale reply from old bot",
+                            },
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(200, json={"ok": True, "result": {}})
+
+    app, _, _, _ = await _make_served_app(aiohttp_client, tmp_path, httpx.MockTransport(handler))
+    service: AppService = app["service"]
+    n = service.management.notifications
+    n._clock = lambda: now_clock[0]
+
+    sid = await _create_session(service, "Two-Way Race Chat")
+    await n.set_telegram_bot_token(bot_a_token, skip_probe=True)
+    n.save(
+        {
+            "channels": {
+                "telegram": {
+                    "enabled": True,
+                    "chatId": "5001",
+                    "twoWay": {
+                        "enabled": True,
+                        "allowFrom": ["5001"],
+                        "defaultSessionId": sid,
+                    },
+                }
+            }
+        }
+    )
+
+    orig_handle = n.handle_telegram_update
+
+    async def spy_handle(update, *, service, client):
+        handled_updates.append(update)
+        return await orig_handle(update, service=service, client=client)
+
+    monkeypatch.setattr(n, "handle_telegram_update", spy_handle)
+
+    async with n._make_client(timeout=15.0) as http_client:
+        # 1. Steady-state poll (_backlog_synced=True) spanning Bot A -> Bot B swap.
+        n._backlog_synced = True
+        n._two_way_watermark = now_clock[0]
+        n._telegram_update_offset = 9000
+
+        poll_task = asyncio.create_task(
+            n.poll_two_way_once(service=service, client=http_client, timeout=5)
+        )
+        await asyncio.wait_for(poll_entered.wait(), timeout=2.0)
+        await n.set_telegram_bot_token(bot_b_token, skip_probe=True)
+        release_poll.set()
+        outcomes = await poll_task
+
+        assert outcomes == []
+        assert n._telegram_update_offset is None
+        assert n._backlog_synced is False
+        assert handled_updates == []
+
+        # 2. Initial backlog-sync poll (_backlog_synced=False) spanning Bot B -> Bot A swap.
+        poll_entered.clear()
+        release_poll.clear()
+        poll_task2 = asyncio.create_task(
+            n.poll_two_way_once(service=service, client=http_client, timeout=5)
+        )
+        await asyncio.wait_for(poll_entered.wait(), timeout=2.0)
+        await n.set_telegram_bot_token(bot_a_token, skip_probe=True)
+        release_poll.set()
+        outcomes2 = await poll_task2
+
+        assert outcomes2 == []
+        assert n._telegram_update_offset is None
+        assert n._backlog_synced is False
+        assert handled_updates == []
+
+
+
 
