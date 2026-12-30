@@ -26,8 +26,11 @@ def test_system_context_file_skips_whitespace_fragments_and_splits_reminders():
         '<context_file paths="@work:context/c.md">Gamma</context_file>\n\n'
     )
     reminder = (
+        '<system-reminders>\n'
+        'Each <system-reminder source="..."> block below names where it came from.\n\n'
         '<system-reminder source="routing-matrix">\nActive: balanced\n</system-reminder>\n\n'
         '<system-reminder source="skills">\nSkill list\n</system-reminder>\n'
+        '</system-reminders>'
     )
     req = ChatRequest(messages=[
         Message(role='system', content=system),
@@ -41,7 +44,9 @@ def test_system_context_file_skips_whitespace_fragments_and_splits_reminders():
     assert [i['label'] for i in instr] == ['@work:context/a.md', '@work:context/b.md', '@work:context/c.md']
 
     rems = [i for i in manifest['items'] if i['category'] == 'reminders']
-    assert [i['label'] for i in rems] == ['Reminder · routing-matrix', 'Reminder · skills']
+    assert [i['label'] for i in rems] == ['Reminder · System guidance', 'Reminder · routing-matrix', 'Reminder · skills']
+    assert not any(i['label'] == 'Reminder · ...' for i in rems)
+    assert not any((texts.get(i['id']) or '').strip() in {'<system-reminders>', '</system-reminders>'} for i in rems)
 
     summ = [i for i in manifest['items'] if i['category'] == 'summary']
     assert len(summ) == 1 and summ[0]['label'] == 'Compacted summary'
