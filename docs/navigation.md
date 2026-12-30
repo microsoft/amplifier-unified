@@ -487,7 +487,8 @@ Agents use the same `shell.view.update` and `shell.command` paths as the UI:
 - Sidebar sections: `navSectionsCollapsed` contains zero or more of `pinned`,
   `workspaces`, and `recent`. `navPinnedPage` is a zero-based page index.
   `navRecentView` stores Recent's independent `navFilter`, `navSort`, `navArchive`,
-  `navCollection`, `navLocationFilter`, `navStatusFilter`, and `navChatPage` keys.
+  `navCollection`, `navLocationFilter`, `navStatusFilter`, `navAgentFilter`, and
+  `navChatPage` keys.
   UI filter changes clear Recent's saved page. Agents send the complete Recent
   view object when changing it. Workspace chat filters retain the existing keys.
 - `shell.query.sidebarNavigation` exposes bounded `pinned`, `recent`, and

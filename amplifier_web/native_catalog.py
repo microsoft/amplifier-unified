@@ -17,7 +17,7 @@ SCALAR_COLUMNS = ('public_id', 'workspace_id', 'workspace_path', 'title', 'descr
                   'parent_id', 'kind', 'purpose', 'available', 'ordinal', 'hidden_id',
                   'has_name', 'name_source', 'auto_name', 'name_revision', 'name_policy_revision',
                   'transcript_mtime', 'transcript_size', 'transcript_available')
-MEMBERSHIP_FIELDS = ('id', 'nativeIdentity', 'nativeProject', 'sessionKind', 'parentId', 'workspaceId', 'workspace')
+MEMBERSHIP_FIELDS = ('id', 'nativeIdentity', 'nativeProject', 'sessionKind', 'parentId', 'workspaceId', 'workspace', 'agentName')
 OBSERVATION_FIELDS = (*MEMBERSHIP_FIELDS, 'title', 'name', 'nameRevision')
 NAVIGATION_FIELDS = (*OBSERVATION_FIELDS, 'description', 'createdAt', 'recentActivityAt',
                      'bundle', 'sessionPurpose', 'readOnlyReason', 'canResume', 'nameSource', 'autoName',
@@ -204,7 +204,27 @@ class NativeCatalog:
                 CREATE INDEX IF NOT EXISTS native_rows_parent_workspace ON native_rows(namespace,parent_id,workspace_path);
             ''')
             db.execute('UPDATE native_cache_version SET version=?', (self.VERSION,))
+            self._backfill_agent_names(db)
         self.path.chmod(0o600)
+
+    def _backfill_agent_names(self, db):
+        """One-time copy of child agent names from already cached metadata facts.
+
+        Rows indexed before ``agentName`` existed are reused while their files are
+        unchanged, so they would otherwise stay unnamed. No session file is read.
+        """
+        db.execute('CREATE TABLE IF NOT EXISTS native_row_facts(namespace TEXT, fact TEXT, PRIMARY KEY(namespace,fact))')
+        if db.execute("SELECT 1 FROM native_row_facts WHERE namespace=? AND fact='agentName'", (self.namespace,)).fetchone():
+            return
+        saved = ("(SELECT json_extract(f.value,'$[1].agent_name') FROM native_files f WHERE f.namespace=native_rows.namespace "
+                 'AND f.path=?||native_rows.project||?||native_rows.identity||?)')
+        path = (str(self.home / 'projects') + os.sep, os.sep + 'sessions' + os.sep, os.sep + 'metadata.json')
+        changed = db.execute(f"UPDATE native_rows SET value=json_set(value,'$.agentName',{saved}) "
+            f"WHERE namespace=? AND kind='worker' AND typeof({saved})='text'", (*path, self.namespace, *path)).rowcount
+        if changed:
+            db.execute('UPDATE native_revisions SET revision=revision+1,navigation=navigation+1,'
+                       'root_navigation=root_navigation+1 WHERE namespace=?', (self.namespace,))
+        db.execute("INSERT INTO native_row_facts VALUES(?,'agentName')", (self.namespace,))
 
     def _open_connection(self):
         db = sqlite3.connect(self.path, timeout=5)

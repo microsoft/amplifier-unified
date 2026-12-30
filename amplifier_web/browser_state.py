@@ -11,6 +11,7 @@ from .browser_detail import PRIVATE_SESSION_FIELDS, project
 from .chat_navigation import ChatPage, snapshot as chat_snapshot, _matches, recent_activity
 from .session_navigation import is_top_level
 from .session_activity import navigation_busy
+from . import chat_agents
 
 SUMMARY_FIELDS = ('location', 'id', 'title', 'titleSource', 'nativeNameSource', 'autoName', 'naming', 'configurationBusy', 'configurationPending', 'configurationRefresh', 'fileAccessPending', 'description', 'status', 'workspace', 'workingDirectory', 'executionRevision',
     'workspaceId', 'workspaceAvailable', 'bundle', 'createdAt', 'recentActivityAt', 'navigationActivityAt',
@@ -165,14 +166,16 @@ def navigation(state, *, chats: Callable[[dict[str, Any]], ChatPage] = chat_snap
                index=None, directory=None):
     index = index or SessionIndex(state)
     chat = chats(state)
-    header_view = {**state.get('view', {}), 'navChatScope': 'workspace', 'navFilter': '', 'navArchive': 'active', 'navCollection': None}
+    header_view = {**state.get('view', {}), 'navChatScope': 'workspace', 'navFilter': '', 'navAgentFilter': '',
+                   'navArchive': 'active', 'navCollection': None}
     scope = {'mode': 'workspace', 'workspaceId': state.get('selectedWorkspaceId'),
              'filter': '', 'selectedSessionId': state.get('selectedSessionId')}
     header_view['navChatPage'] = {**scope, 'index': 0}
     header = chats({**state, 'view': header_view})
     selected = index.by_id.get(state.get('selectedSessionId'))
     if selected and is_top_level(selected) and selected.get('workspaceId') == scope['workspaceId'] and all(row['id'] != selected['id'] for row in header['items']):
-        header = {**header, 'items': header['items'][:99] + [{**summary(selected), 'pinned': selected['id'] in state.get('pinnedSessionIds', [])}]}
+        header = {**header, 'items': header['items'][:99] + [{**summary(selected), 'pinned': selected['id'] in state.get('pinnedSessionIds', []),
+            'agentSummary': chat_agents.summaries(state, [selected], sessions=index.children(selected), directory=directory)[selected['id']][0]}]}
     workers = subagent_navigation(state, index=index, directory=directory)
     return {'chatNavigation': chat, 'headerChatNavigation': {'items': header['items'], 'total': header['total']},
             'subagentNavigation': workers}
@@ -272,10 +275,14 @@ def snapshot(state, derived, *, session_id=None, index=None, copies=None, client
                 return {k: v for k, v in materialize_cold(row, row.db).items() if not k.startswith('_cold')}
             return row
         return detail_project(row)
+    rows = [index.by_id[key] if key in index.by_id else extra_rows[key]
+            for key in sorted(visible_keys, key=lambda key: (index.positions.get(key, len(index.positions)), key))]
+    agents = chat_agents.summaries(state, rows, directory=directory,
+                                   sessions=[child for row in rows for child in index.children(row)])
     result['sessions'] = [{**(_full_session(row) if row['id'] in full and row['id'] in index.by_id else summary(row)),
+                           'agentSummary': agents[row['id']][0],
                            **({'subagentCount': selected_children} if row['id'] == selected and count_requested else {})}
-                          for row in (index.by_id[key] if key in index.by_id else extra_rows[key]
-                                      for key in sorted(visible_keys, key=lambda key: (index.positions.get(key, len(index.positions)), key)))]
+                          for row in rows]
     from .conversation_library import projection as organization_projection
     result['conversationOrganization'] = organization_projection(state, visible, directory=directory)
     # Report history is read through bounded coordination cursors, never copied

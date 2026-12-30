@@ -25,10 +25,11 @@ PAGE_FIELDS = {
 GLOBAL_KEYS = frozenset({'workspaces', 'settings', 'workspaceDefaults', 'pinnedSessionIds',
     'pinnedWorkspaceIds', 'pinnedItemIds', 'pinOrderCustomized', 'conversationOrganization',
     'attentionRead', 'sharedHistory', 'locationListing', 'actionStatus', 'hiddenNativeSessions',
-    'hiddenNativeWorkspaces'})
+    'hiddenNativeWorkspaces', 'registeredBundles'})
 CHAT_GLOBALS = GLOBAL_KEYS - {'sharedHistory', 'locationListing', 'actionStatus'}
 CHAT_FILTERS = ('navChatScope', 'navSort', 'navFilter', 'navStatusFilter', 'navLocationFilter',
-    'navArchive', 'navCollection', 'navChatPage', 'navShowAgentCreated', 'navHidePinned', 'navGroup', 'navAge')
+    'navArchive', 'navCollection', 'navChatPage', 'navShowAgentCreated', 'navHidePinned', 'navGroup', 'navAge',
+    'navAgentFilter')
 WORKSPACE_FILTERS = ('navWorkspaceBrowseFor', 'navWorkspacePath', 'navWorkspaceFilter',
     'navWorkspacePage', 'navWorkspaceMode', 'navWorkspaceArchive', 'navWorkspaceFilters')
 READING_RESOURCES = frozenset({'recentNavigation', 'pinnedNavigation'})
@@ -302,7 +303,7 @@ class ShellResources:
                              **({'navPinnedWorkspaceLocation': view.get('navPinnedWorkspaceLocation', 'pinned')}
                                 if name == 'workspaceShortcuts' else {})}), clock)
         home = {**view, 'navChatScope': 'all', 'navArchive': 'active', 'navCollection': None,
-                'navFilter': '', 'navStatusFilter': 'all', 'navLocationFilter': 'all', 'navSort': 'activity'}
+                'navFilter': '', 'navAgentFilter': '', 'navStatusFilter': 'all', 'navLocationFilter': 'all', 'navSort': 'activity'}
         home.pop('navChatPage', None)
         sidebar = {**home, 'navChatScope': 'workspace' if mode == 'pinned' else 'all'}
         if name in {'sidebarRecent', 'sidebarSearch'}:

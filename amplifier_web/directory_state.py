@@ -81,6 +81,8 @@ def _owner(directory, metadata, state, session_id=None):
             hydrate(service.data_dir, context, directory.db)
             row = context['sessions'][0]
             row.update(metadata)
+    from .chat_agents import summaries
+    row['agentSummary'] = summaries(state, [row], directory=directory)[row['id']][0]
     if session_id is not None:
         from .agent_private_state import session
         return session(row)
