@@ -147,7 +147,10 @@ def retarget_idle_wait(state, release):
         return False
     if not all(release.get(key) for key in ('revision', 'generation', 'attemptId')):
         return False
-    drain['target'] = {key: release[key] for key in ('revision', 'generation', 'attemptId')}
+    desired = {key: release[key] for key in ('revision', 'generation', 'attemptId')}
+    if drain.get('target') == desired and drain.get('attemptId') == release['attemptId']:
+        return False
+    drain['target'] = desired
     drain['attemptId'] = release['attemptId']
     return True
 

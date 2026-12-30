@@ -770,10 +770,13 @@ class UpdateManager:
         state = self.service.state['updates']
         fields = ('blockers', 'activation', 'detail', 'currentStatus', 'forceRestartTarget', 'safeResumeTarget', 'updateAction', 'downloadProgress')
         before = tuple(state.get(key) for key in fields)
-        released = False
+        drain_changed = False
         if state.get('phase') in {'error', 'interrupted'}:
             from .safe_update import release_idle_wait
-            released = release_idle_wait(state, result=state['phase'])
+            drain_changed = release_idle_wait(state, result=state['phase'])
+        elif state.get('phase') == 'app-staged' and state.get('pendingApp'):
+            from .safe_update import retarget_idle_wait
+            drain_changed = retarget_idle_wait(state, state['pendingApp'])
         if state.get('phase') != 'staging':
             state['downloadProgress'] = None
         from .update_health import activation, publish as publish_health, PREPARED_STARTING, PREPARED_WAITING
@@ -791,7 +794,7 @@ class UpdateManager:
         # Also the identity that task.waitForUpdate names. The page's offer to
         # interrupt work is a matter of its view (update_health.browser_view).
         publish_targets(self, blockers=state['blockers'])
-        return released or before != tuple(state.get(key) for key in fields)
+        return drain_changed or before != tuple(state.get(key) for key in fields)
 
     def configuration_changed(self):
         """Invalidate the current projection on a source-settings publication."""

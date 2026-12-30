@@ -337,9 +337,10 @@ async def test_worker_cannot_enroll_old_target_during_superseding_stage(waiting,
     selected = target(w.manager)
     await w.service.dispatch('updates.waitForIdle', selected, command_id='wait-race')
     entered, release_stage = asyncio.Event(), asyncio.Event()
+    loop = asyncio.get_running_loop()
     original_extras = app_updates.installed_extras
     def slow_extras():
-        entered.set()
+        loop.call_soon_threadsafe(entered.set)
         return original_extras()
     orig_stage = app_updates._stage
     async def gated_stage(manager, *, selected=None, extras):
