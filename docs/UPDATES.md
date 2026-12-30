@@ -490,6 +490,20 @@ reaches it first. It also needs that version's probe as the new frozen fixture,
 and the new version in `UPDATE_FLOOR` of `scripts/release.py`, which the refusal
 names.
 
+### Packaged runtime source layout floor: 0.145.31
+
+Packaged consumer hosts also validate candidate runtime-source manifests during
+update staging. Release 0.145.31 introduced the dual-format reader that accepts
+both legacy `runtime/sources/<24-hex>` and compact `runtime/<8-hex>` roots
+(needed for Windows `MAX_PATH` headroom under `LongPathsEnabled=0`). Once a
+rebuilt native runtime archive is published using compact `runtime/<8-hex>`
+roots, packaged hosts still running `0.145.30` or earlier cannot stage that
+runtime through the self-updater: their running host is retained safely, and
+recovering requires reinstalling (or updating to a dual-format legacy-root
+release such as `0.145.31`–`0.145.34` before compact-root archives publish).
+Routine releases that reuse an existing legacy runtime archive remain unaffected
+until the next native runtime rebuild.
+
 Available updates are listed immediately at the top of Settings. The application has its own card showing the installed version even before the first check, plus the latest published release after a successful check. The complete source inventory is behind **Show all sources**; failed checks are called out separately. Successfully installed application releases are removed from the pending count on restart. An installation newer than the published release is identified explicitly; application updates follow stable GitHub Releases, not every commit on main.
 
 Automatic update checks default to every **4 hours**. Under **Update preferences**, choose every **1 hour**, **4 hours**, **8 hours**, or **daily**. Existing saved schedules remain unchanged on upgrade, including the previous daily default and older 6-hour or weekly choices. Older choices are shown with an explanation until replaced. Resetting app settings restores the 4-hour check interval while leaving automatic installation off.
