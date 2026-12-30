@@ -21,6 +21,32 @@ _CONTAINER_TYPES = frozenset({dict, list, tuple, set, frozenset})
 _SCALAR_TYPES = frozenset({str, int, float, bool, type(None)})
 
 
+def _measure_refcount_offsets() -> tuple[int, int]:
+    """Measure CPython's exact local-call refcount baseline for this interpreter.
+
+    CPython <=3.13 increments a local's refcount on call boundaries (+1);
+    CPython 3.14+ passes borrowed references for local loads (+0). Measuring
+    the exact call shapes directly avoids version-specific hardcoded offsets.
+    """
+    if sys.implementation.name != 'cpython':
+        return 0, 0
+    # 1. Graph node inside exclusively_owned(): 1 owning container edge + objects[id] + current + getrefcount(current).
+    owner = {'v': {}}
+    objects = {0: owner['v']}
+    current = objects[0]
+    graph_extra = sys.getrefcount(current) - 1
+    del current, objects, owner
+    # 2. Unaliased runtimeControl entry: map slot + local + getrefcount(local).
+    controls = {'k': {}}
+    control = controls.get('k')
+    control_exact = sys.getrefcount(control)
+    del control, controls
+    return graph_extra, control_exact
+
+
+_GRAPH_REFCOUNT_EXTRA, _CONTROL_REFCOUNT_EXACT = _measure_refcount_offsets()
+
+
 def _json_str_bytes(value: str) -> int:
     return len(json.dumps(value, ensure_ascii=False).encode('utf-8'))
 
@@ -265,7 +291,7 @@ def exclusively_owned(row, key):
         return False
     for identity in objects:
         current = objects[identity]
-        if sys.getrefcount(current) > incoming[identity] + 3:
+        if sys.getrefcount(current) > incoming[identity] + _GRAPH_REFCOUNT_EXTRA:
             return False
     return True
 
@@ -672,7 +698,7 @@ class ColdDisplay:
                     # Do not disconnect an issued alias to the authoritative control
                     # record. The map + this local + getrefcount are its only known
                     # references; other owners require keeping its exact identity.
-                    if sys.implementation.name == 'cpython' and sys.getrefcount(control) == 3:
+                    if sys.implementation.name == 'cpython' and sys.getrefcount(control) == _CONTROL_REFCOUNT_EXACT:
                         control = ColdRecord(control, service.db, lambda sid=row['id']: self.touch(sid))
                         service._state['runtimeControl'][row['id']] = control
                     else:

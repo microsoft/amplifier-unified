@@ -18,6 +18,32 @@ GRAPH_NODES = 2048
 GRAPH_SECONDS = .005
 
 
+def _measure_residency_refcounts() -> tuple[int, int]:
+    """Measure exact CPython refcounts for ``exclusive(row)`` root and descendants.
+
+    CPython <=3.13 increments local refcounts across Python and C call boundaries;
+    CPython 3.14+ passes borrowed references for local loads. Calibrating with the
+    exact ``rows = [row]; row = rows[0]; _inner(row)`` shape keeps both exact.
+    """
+    if sys.implementation.name != 'cpython':
+        return 0, 0
+
+    def _inner(item):
+        objects = {0: item, 1: item['child']}
+        root_cur = objects[0]
+        root_rc = sys.getrefcount(root_cur)
+        child_cur = objects[1]
+        child_extra = sys.getrefcount(child_cur) - 1
+        return root_rc, child_extra
+
+    rows = [{'child': {}}]
+    row = rows[0]
+    return _inner(row)
+
+
+_ROOT_REFCOUNT_ALLOWED, _CHILD_REFCOUNT_EXTRA = _measure_residency_refcounts()
+
+
 def exclusive(row):
     """Bounded CPython ownership proof, without hydrating any detached fields."""
     if sys.implementation.name != 'cpython':
@@ -52,8 +78,13 @@ def exclusive(row):
     for identity in objects:
         current = objects[identity]
         # Root: owning state map/list, caller row, this argument, object map,
-        # current and getrefcount. Descendants: owned graph edges + map/current.
-        allowed = 6 if current is row else incoming.get(identity, 0) + 3
+        # current and getrefcount (version-calibrated for CPython <=3.13 vs 3.14+).
+        # Descendants: owned graph edges + map/current (+ call arg on <=3.13).
+        allowed = (
+            _ROOT_REFCOUNT_ALLOWED + incoming.get(identity, 0)
+            if current is row
+            else incoming.get(identity, 0) + _CHILD_REFCOUNT_EXTRA
+        )
         if sys.getrefcount(current) > allowed:
             return False
     return True
