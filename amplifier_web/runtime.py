@@ -372,7 +372,6 @@ def normalize_event(event: dict, session_id: str, input_id: str | None = None):
         identity = event.get("sessionId") or event.get("session_id") or session_id
         root = event.get("rootSessionId") or event.get("root_session_id") or session_id
         return "runtime.generation", {**base, "sessionId": identity, "rootSessionId": root, "event": kind,
-            **({"call_id": event["call_id"]} if kind == "generation.started" and "call_id" in event else {}),
             **{key: event[key] for key in ("generation_id", "input_ids", "initial_input_id", "interruptionRevision",
                 "text", "nativeTerminal", "finalMessageRefs", "active_job_ids", "disposition", "error_type", "error_category", "error_code", "error_stage", "count_failure", "retryable", "accepted_input_ids", "scheduled_monitor_input_id", "scheduled_monitor_only", "observation_input_id", "observation_id") if key in event}}
     if kind == "collaboration.checkpoint":
@@ -394,7 +393,8 @@ def normalize_event(event: dict, session_id: str, input_id: str | None = None):
         return "worker.updated", {**base, "id": event.get("job_id"),
             "status": (statuses.get(event.get("status"), event.get("status")) or "interrupted") if kind == "job.recovered" else statuses.get(kind[4:]) or event.get("status") or "running",
             "callId": event.get("call_id"), "name": event.get("agent") or "Delegated work",
-            "kind": "job", "event": kind, "updatedAt": event.get("time")}
+            "kind": "job", "event": kind, "updatedAt": event.get("time"),
+            **({"tool": event["tool"]} if kind == "job.queued" and isinstance(event.get("tool"), str) else {})}
     if kind == "worker.activity":
         return "worker.updated", {**base, "id": event.get("workerId"), "activityOnly": True,
             "phase": event.get("phase"), "detail": event.get("detail"),

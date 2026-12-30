@@ -259,10 +259,11 @@ class WorkInvocation:
             ORDER BY json_extract(receipt,'$.sequence') LIMIT 4097""", (EVENT, item['id'], item['promiseRevision']))
 
     def resolve_input_lineage(self, input_id, target):
-        """Expand host-verified derived observation inputs to their leaf input IDs.
+        """Expand host-verified derived amplifier-delegate observation inputs to their leaf input IDs.
 
-        Unverified, cross-Stop, cyclic, or depth-exceeding inputs are returned
-        unchanged (strict fail-closed).
+        Observations snapshot flat leaf inputs at record time; unverified,
+        non-delegate, cross-Stop, cyclic, or malformed entries fail closed by
+        returning [input_id] unchanged.
         """
         lineage = target.get('_workObservationLineage')
         interruption = target.get('interruptionRevision', 0)
@@ -288,7 +289,9 @@ class WorkInvocation:
                     seen_leaves.add(current)
                     leaves.append(current)
                 return True
-            if record.get('interruptionRevision') != interruption:
+            if (not isinstance(record, dict)
+                    or record.get('interruptionRevision') != interruption
+                    or record.get('source') != 'amplifier-delegate'):
                 return False
             origins = record.get('originInputIds')
             if not isinstance(origins, list) or not origins:
@@ -296,7 +299,7 @@ class WorkInvocation:
             visited.add(current)
             try:
                 for origin in origins:
-                    if not isinstance(origin, str) or not origin:
+                    if not isinstance(origin, str) or not 1 <= len(origin) <= 200:
                         return False
                     if not expand(origin, depth + 1):
                         return False

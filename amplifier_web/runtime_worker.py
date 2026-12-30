@@ -375,7 +375,17 @@ class Worker:
             from amplifier_module_loop_live.scope import JOB_CALL
         except ImportError:
             return None
-        return JOB_CALL.get()
+        call_id = JOB_CALL.get()
+        if call_id is None:
+            return None
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:
+            task = None
+        control = self.control_invocations.get(task) if task is not None else None
+        if control is not None and control.get('callId') == call_id:
+            return None
+        return call_id
 
     def _capture_generation_assignment(self):
         runtime = getattr(self, 'runtime', None)
@@ -411,7 +421,7 @@ class Worker:
     def _job_assignment(self, call_id=None):
         if call_id is None:
             call_id = self._current_job_call()
-        if not call_id:
+        if not isinstance(call_id, str) or not call_id:
             return None
         captured = self.job_assignments.get(call_id)
         gate = getattr(self, 'activation_gate', None)
@@ -480,6 +490,22 @@ class Worker:
             # The canonical generation holds every delivered input. Never turn
             # the bounded visual-context tail into complete Work membership.
             child = child_origin()
+            if assigned is None:
+                job_call = self._current_job_call()
+                if job_call is not None:
+                    job_scope = self._job_assignment(job_call)
+                    dispatch = getattr(coordinator, '_tool_dispatch_contexts', {}).get(asyncio.current_task())
+                    if (not job_scope or not runtime or not gate or not gate.current_valid
+                            or runtime.closed or runtime.stop_requested
+                            or coordinator.cancellation.is_cancelled
+                            or (dispatch is not None and dispatch.get('tool_call_id') != job_call)):
+                        return None
+                    return {'rootSessionId': self.session.coordinator.session_id,
+                            'runtimeSessionId': coordinator.session_id,
+                            'generationId': job_scope['generationId'],
+                            'inputIds': list(job_scope['inputIds']),
+                            'inputCoverage': 'complete',
+                            'stopRevision': self.stop_revision}
             ids = generation.get('input_ids') if assigned is None else assigned
             if (not runtime or assigned_run and not child
                     or not (child or generation.get('id')) or not gate or not gate.current_valid
@@ -532,7 +558,8 @@ class Worker:
             # Neither approval nor generation identity is model-supplied.
             args = {key: value for key, value in args.items()
                     if key not in {"_coordinationApproval", "_generationId", "_configurationWait", "_workOrigin",
-                                   "_workDispatchGuarded", "_responseMode", "_childOrigin", "_runtimeOwnerId", "_mcpSkillAuthority"}}
+                                   "_workDispatchGuarded", "_responseMode", "_childOrigin", "_runtimeOwnerId",
+                                   "_mcpSkillAuthority", "_jobCallId"}}
             if operation == "dispatch" and args.get("action") == "smartTools.readResource":
                 policy = coordinator.get_capability("mcp.skills_policy")
                 if policy is not None:
@@ -542,13 +569,19 @@ class Worker:
                     args["_mcpSkillAuthority"] = {"native": coordinator.session_id,
                                                  "revision": policy.authority_revision}
             job_scope = None
-            if assigned is None and operation == 'work.effect.check':
-                job_call = self._current_job_call()
-                if job_call and args.get('toolCallId') == job_call:
-                    job_scope = self._job_assignment(job_call)
             if assigned is None:
-                if job_scope is not None:
+                job_call = self._current_job_call()
+                if job_call is not None:
+                    dispatch = getattr(coordinator, '_tool_dispatch_contexts', {}).get(asyncio.current_task())
+                    if ((operation == 'work.effect.check' and args.get('toolCallId') != job_call)
+                            or (dispatch is not None and dispatch.get('tool_call_id') != job_call)):
+                        raise ValueError('The originating background job execution scope is no longer valid.')
+                    job_scope = self._job_assignment(job_call)
+                    if job_scope is None:
+                        raise ValueError('The originating background job execution scope is no longer valid.')
                     args["_generationId"] = job_scope["generationId"]
+                    if operation in {'work.effect.check', 'work.invocation.revalidate'}:
+                        args["_jobCallId"] = job_call
                 else:
                     runtime = getattr(self, "runtime", None)
                     generation = getattr(runtime, "generation", None) or {}
@@ -645,10 +678,7 @@ class Worker:
                 inputs = copy.deepcopy((generation or {}).get('input_ids'))
                 child_scope = child_origin()
                 job_call = self._current_job_call() if assigned is None else None
-                job_scope = (copy.deepcopy(self._job_assignment(job_call))
-                             if (assigned is None and dispatch and job_call
-                                 and job_call == dispatch.get('tool_call_id'))
-                             else None)
+                job_scope = None
                 if assigned_run and child_scope is None:
                     return {'allowed': False, 'effectAuthorized': False,
                             'code': 'work_execution_scope_invalid',
@@ -663,13 +693,22 @@ class Worker:
                     return {'allowed': False, 'effectAuthorized': False,
                             'code': 'work_execution_scope_invalid',
                             'reason': 'The conversation was stopped, cancelled, or is no longer active. The tool was not run.'}
-                if control is not None:
+                if assigned is None and job_call is not None:
+                    job_scope = (copy.deepcopy(self._job_assignment(job_call))
+                                 if (control is None and dispatch and dispatch.get('tool_call_id') == job_call)
+                                 else None)
+                    if job_scope is None:
+                        return {'allowed': False, 'effectAuthorized': False,
+                                'code': 'work_execution_scope_invalid',
+                                'reason': 'The originating background job execution scope is no longer valid. The tool was not run.'}
+                    identity = job_call
+                elif control is not None:
                     if not current_control():
                         return {'allowed': False, 'effectAuthorized': False,
                                 'code': 'work_execution_scope_invalid',
                                 'reason': 'The tool control execution owner is no longer valid. The tool was not run.'}
                     identity = control['callId']
-                elif dispatch and (generation or child_scope or job_scope):
+                elif dispatch and (generation or child_scope):
                     identity = dispatch.get('tool_call_id')
                 else:
                     return {'allowed': False, 'effectAuthorized': False,
@@ -686,7 +725,8 @@ class Worker:
                     return {'allowed': False, 'effectAuthorized': False, 'checkFailure': 'connection'}
                 scope_changed = (self.runtime is not runtime
                         or (child_origin() != child_scope if child_scope else
-                            self._job_assignment(job_call) != job_scope if job_scope else
+                            (self._current_job_call() != job_call
+                             or self._job_assignment(job_call) != job_scope) if job_scope else
                             runtime.generation is not generation or (generation or {}).get('input_ids') != inputs)
                         or not gate.current_valid or self.stop_revision != epoch
                         or runtime.closed or runtime.stop_requested or coordinator.cancellation.is_cancelled
@@ -720,9 +760,18 @@ class Worker:
                     if assignment['rootSessionId'] != self.session.coordinator.session_id:
                         raise ValueError('Saved child assignment belongs to another root.')
                 elif assigned is None:
-                    assignment = self._job_assignment() or self._capture_generation_assignment()
-                    if assignment is None:
-                        raise ValueError('No active execution generation or delivered inputs are available to admit this child.')
+                    job_call = self._current_job_call()
+                    if job_call is not None:
+                        dispatch = getattr(coordinator, '_tool_dispatch_contexts', {}).get(asyncio.current_task())
+                        if dispatch is not None and dispatch.get('tool_call_id') != job_call:
+                            raise ValueError('The originating background job execution scope does not match the active tool dispatch.')
+                        assignment = self._job_assignment(job_call)
+                        if assignment is None:
+                            raise ValueError('The originating background job execution scope is no longer valid to admit this child.')
+                    else:
+                        assignment = self._capture_generation_assignment()
+                        if assignment is None:
+                            raise ValueError('No active execution generation or delivered inputs are available to admit this child.')
                 else:
                     assignment = {'rootSessionId': self.session.coordinator.session_id,
                         'inputIds': assigned, 'contextBindings': assigned_context,
@@ -848,13 +897,24 @@ class Worker:
         if self.telemetry:
             self.telemetry.lifecycle(event)
         if root_generation and event.get('type') == 'job.queued' and event.get('call_id'):
-            captured = self._capture_generation_assignment()
-            if captured is not None:
-                self.job_assignments[event['call_id']] = captured
-                while len(self.job_assignments) > 256:
-                    self.job_assignments.pop(next(iter(self.job_assignments)))
+            call_id = event['call_id']
+            if call_id in self.job_assignments:
+                self.job_assignments[call_id] = None
+            else:
+                captured = self._capture_generation_assignment()
+                if captured is not None:
+                    if isinstance(event.get('job_id'), str) and event['job_id']:
+                        captured['jobId'] = event['job_id']
+                    if isinstance(event.get('tool'), str) and event['tool']:
+                        captured['tool'] = event['tool']
+                    self.job_assignments[call_id] = captured
+                    while len(self.job_assignments) > 256:
+                        self.job_assignments.pop(next(iter(self.job_assignments)))
         elif root_generation and event.get('type') in {'job.returned', 'job.failed', 'job.cancelled'} and event.get('call_id'):
-            self.job_assignments.pop(event['call_id'], None)
+            call_id = event['call_id']
+            existing = self.job_assignments.get(call_id)
+            if existing is None or not existing.get('jobId') or event.get('job_id') == existing.get('jobId'):
+                self.job_assignments.pop(call_id, None)
         loop = self.session.coordinator.get("orchestrator") if self.session else None
         if event.get("type", "").startswith("job.") and loop:
             job = loop.jobs.get(event.get("job_id"), {})

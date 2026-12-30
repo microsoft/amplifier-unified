@@ -1,5 +1,6 @@
 """Tests for issue #1215: background-delegate scope capture, host-verified
-derived observation lineage, and non-Work / human-followup diagnostics.
+derived amplifier-delegate observation lineage, real host WorkEffects checks,
+and non-Work / human-followup diagnostics.
 """
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from amplifier_web.collaboration import restore_owner
 from amplifier_web.coordination_delivery import _valid_required, _work_reference
 from amplifier_web.runtime import normalize_event
 from amplifier_web.workspace_work_effects import applicability
@@ -24,6 +26,7 @@ from test_work_invocation import (
     current_work,
     prepared_work,
     retained_bytes,
+    transport,
 )
 from test_workspace_work import read as read_work, revise as revise_work, source as work_source
 
@@ -35,25 +38,53 @@ async def _emit_normalized(app, session_id, raw_event):
     return normalized
 
 
-async def _queue_and_settle_job(app, session, call_id, *, job_id='job-1', outcome='returned'):
-    await _emit_normalized(app, session['id'], {
-        'type': 'job.queued', 'job_id': job_id, 'call_id': call_id, 'agent': 'qa'})
+async def _queue_and_settle_job(
+    app,
+    session,
+    call_id,
+    *,
+    job_id='job-1',
+    tool='delegate',
+    outcome='returned',
+    settle_job_id=None,
+):
+    event = {'type': 'job.queued', 'job_id': job_id, 'call_id': call_id, 'agent': 'qa'}
+    if tool is not None:
+        event['tool'] = tool
+    await _emit_normalized(app, session['id'], event)
     if outcome is not None:
         await _emit_normalized(app, session['id'], {
-            'type': f'job.{outcome}', 'job_id': job_id, 'call_id': call_id, 'agent': 'qa'})
+            'type': f'job.{outcome}',
+            'job_id': job_id if settle_job_id is None else settle_job_id,
+            'call_id': call_id,
+            'agent': 'qa',
+        })
 
 
-async def _wake_turn_with_delegate_obs(app, session, *, prev_gen, prev_inputs, new_gen, obs_id, call_id,
-                                       active_job_ids=(), interruption=0):
+async def _wake_turn_with_delegate_obs(
+    app,
+    session,
+    *,
+    prev_gen,
+    prev_inputs,
+    new_gen,
+    obs_id,
+    call_id,
+    active_job_ids=(),
+    interruption=0,
+    source='amplifier-delegate',
+    delivery_gen=None,
+):
     await _emit_normalized(app, session['id'], {
         'type': 'generation.finished', 'generation_id': prev_gen, 'input_ids': list(prev_inputs),
         'disposition': 'manager_turn_finished', 'active_job_ids': list(active_job_ids)})
     _, started = await _emit_normalized(app, session['id'], {
         'type': 'generation.started', 'generation_id': new_gen,
-        'initial_input_id': obs_id, 'call_id': call_id, 'interruptionRevision': interruption})
+        'initial_input_id': obs_id, 'interruptionRevision': interruption})
     _, delivered = await _emit_normalized(app, session['id'], {
-        'type': 'input.delivered', 'input_id': obs_id, 'generation_id': new_gen,
-        'delivery': 'new_turn', 'source': 'amplifier-delegate', 'call_id': call_id,
+        'type': 'input.delivered', 'input_id': obs_id,
+        'generation_id': new_gen if delivery_gen is None else delivery_gen,
+        'delivery': 'new_turn', 'source': source, 'call_id': call_id,
         'interruptionRevision': interruption})
     return started, delivered
 
@@ -120,7 +151,7 @@ async def test_case_1a_mid_turn_delegate_observation_preserves_work_coverage_and
 
 
 # ---------------------------------------------------------------------------
-# Case 1B: New turn G2 woken by obs_1 + child spawned from G2 + transitive G3
+# Case 1B: New turn G2 woken by obs_1 + child spawned from G2 + >8 flat hops
 # ---------------------------------------------------------------------------
 
 async def test_case_1b_new_turn_woken_by_observation_and_child_from_g2(app, monkeypatch):
@@ -131,7 +162,7 @@ async def test_case_1b_new_turn_woken_by_observation_and_child_from_g2(app, monk
     g1_id = child['collaborationGeneration']['id']
 
     await _emit_normalized(app, child['id'], {
-        'type': 'job.queued', 'job_id': 'job-1', 'call_id': 'call-1', 'agent': 'qa'})
+        'type': 'job.queued', 'job_id': 'job-1', 'call_id': 'call-1', 'agent': 'qa', 'tool': 'delegate'})
     await _emit_normalized(app, child['id'], {
         'type': 'generation.finished', 'generation_id': g1_id, 'input_ids': [req_id],
         'disposition': 'manager_turn_finished', 'active_job_ids': ['job-1']})
@@ -142,7 +173,8 @@ async def test_case_1b_new_turn_woken_by_observation_and_child_from_g2(app, monk
     _, g2_payload = await _emit_normalized(app, child['id'], {
         'type': 'generation.started', 'generation_id': 'gen-2',
         'initial_input_id': 'obs-1', 'call_id': 'call-1', 'interruptionRevision': 0})
-    assert g2_payload['call_id'] == 'call-1'
+    # Unused call_id is not forwarded on generation.started.
+    assert 'call_id' not in g2_payload
     await _emit_normalized(app, child['id'], {
         'type': 'input.delivered', 'input_id': 'obs-1', 'generation_id': 'gen-2',
         'delivery': 'new_turn', 'source': 'amplifier-delegate', 'call_id': 'call-1',
@@ -198,40 +230,38 @@ async def test_case_1b_new_turn_woken_by_observation_and_child_from_g2(app, monk
     assert child_checked['applicable'] is True and child_checked['allowed'] is True
 
 
-async def test_case_1b_transitive_hops_persistent_child_and_cycle_depth_guards(app):
+async def test_case_1b_flat_leaf_resolution_exceeds_eight_hops_and_cycle_guard(app):
     owner = app.state['sessions'][0]
-    item = await prepared_work(app, owner, 'case-1b-transitive')
-    created, child = await assert_available_commission(app, owner, item, 'case-1b-transitive-commission')
+    item = await prepared_work(app, owner, 'case-1b-ten-hops')
+    created, child = await assert_available_commission(app, owner, item, 'case-1b-ten-hops-commission')
     req_id = created['initialInputId']
-    g1_id = child['collaborationGeneration']['id']
+    prev_gen = child['collaborationGeneration']['id']
+    prev_inputs = [req_id]
 
-    await _queue_and_settle_job(app, child, 'call-1', job_id='job-1')
-    await _wake_turn_with_delegate_obs(
-        app, child, prev_gen=g1_id, prev_inputs=[req_id],
-        new_gen='gen-2', obs_id='obs-1', call_id='call-1')
-    await _queue_and_settle_job(app, child, 'call-2', job_id='job-2')
-    await _wake_turn_with_delegate_obs(
-        app, child, prev_gen='gen-2', prev_inputs=['obs-1'],
-        new_gen='gen-3', obs_id='obs-2', call_id='call-2')
+    # 10 sequential delegate-return hops stay covered cleanly via flat leaf snapshotting.
+    for hop in range(1, 11):
+        call_id = f'call-hop-{hop}'
+        job_id = f'job-hop-{hop}'
+        obs_id = f'obs-hop-{hop}'
+        next_gen = f'gen-hop-{hop + 1}'
+        await _queue_and_settle_job(app, child, call_id, job_id=job_id)
+        await _wake_turn_with_delegate_obs(
+            app, child, prev_gen=prev_gen, prev_inputs=prev_inputs,
+            new_gen=next_gen, obs_id=obs_id, call_id=call_id)
+        assert child['_workObservationLineage']['observations'][obs_id]['originInputIds'] == [req_id]
+        assert app.work_invocation.resolve_input_lineage(obs_id, child) == [req_id]
+        prev_gen = next_gen
+        prev_inputs = [obs_id]
 
-    assert app.work_invocation.resolve_input_lineage('obs-2', child) == [req_id]
-    req_g3 = (await current_work(app, child))['required']
-    assert req_g3['status'] == 'available' and req_g3['inputIds'] == ['obs-2']
+    req_final = (await current_work(app, child))['required']
+    assert req_final['status'] == 'available'
+    assert req_final['coverage']['complete'] is True
+    assert req_final['inputIds'] == ['obs-hop-10']
+    assert _valid_required(req_final)
 
-    # Persistent child (kind='session', source='amplifier-child') lineage works without job.returned.
-    await _emit_normalized(app, child['id'], {
-        'type': 'child.updated', 'sessionId': 'persistent-qa', 'callId': 'call-persistent',
-        'agent': 'qa', 'status': 'starting', 'persistent': True})
-    await _emit_normalized(app, child['id'], {
-        'type': 'input.delivered', 'input_id': 'obs-child-1', 'generation_id': 'gen-3',
-        'delivery': 'request_boundary', 'source': 'amplifier-child', 'call_id': 'call-persistent',
-        'interruptionRevision': 0})
-    assert app.work_invocation.resolve_input_lineage('obs-child-1', child) == [req_id]
-    assert (await current_work(app, child))['required']['status'] == 'available'
-
-    # Cycle guard fails closed.
+    # Defensive cycle guard fails closed on corrupted observations.
     child['_workObservationLineage'] = {
-        'interruptionRevision': 0, 'jobs': {},
+        'interruptionRevision': 0, 'generations': {}, 'jobs': {},
         'observations': {
             'obs-a': {'source': 'amplifier-delegate', 'callId': 'c1', 'originInputIds': ['obs-b'], 'interruptionRevision': 0},
             'obs-b': {'source': 'amplifier-delegate', 'callId': 'c2', 'originInputIds': ['obs-a'], 'interruptionRevision': 0},
@@ -239,25 +269,81 @@ async def test_case_1b_transitive_hops_persistent_child_and_cycle_depth_guards(a
     }
     assert app.work_invocation.resolve_input_lineage('obs-a', child) == ['obs-a']
 
-    # Depth > 8 guard fails closed.
-    obs = {f'hop-{d}': {'source': 'amplifier-delegate', 'callId': f'c-{d}',
-                        'originInputIds': [f'hop-{d + 1}'], 'interruptionRevision': 0}
-           for d in range(10)}
-    child['_workObservationLineage'] = {'interruptionRevision': 0, 'jobs': {}, 'observations': obs}
-    assert app.work_invocation.resolve_input_lineage('hop-0', child) == ['hop-0']
+
+# ---------------------------------------------------------------------------
+# Case 2: Late follow-up delivered into G1 AFTER job.queued is NEVER dropped
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('followup_kind', ['human', 'untyped'])
+async def test_followup_delivered_after_job_queued_is_preserved_in_obs_lineage(app, followup_kind):
+    owner = app.state['sessions'][0]
+    item = await prepared_work(app, owner, f'late-followup-{followup_kind}')
+    created, child = await assert_available_commission(app, owner, item, f'late-followup-{followup_kind}-comm')
+    req_id = created['initialInputId']
+    g1_id = child['collaborationGeneration']['id']
+
+    # Queue job while G1 only has [req_id].
+    await _emit_normalized(app, child['id'], {
+        'type': 'job.queued', 'job_id': 'job-late-1', 'call_id': 'call-late-1',
+        'agent': 'qa', 'tool': 'delegate'})
+
+    # Deliver a follow-up into G1 AFTER job.queued while G1 is still non-terminal.
+    followup_id = f'late-{followup_kind}-1'
+    if followup_kind == 'human':
+        await app.dispatch('conversation.send', {'sessionId': child['id'], 'text': 'Also change the header.'},
+                           origin='ui', command_id=followup_id)
+        await _emit_normalized(app, child['id'], {
+            'type': 'input.delivered', 'input_id': followup_id, 'generation_id': g1_id,
+            'delivery': 'request_boundary', 'interruptionRevision': 0})
+    else:
+        await agent_action(app, owner, 'coordination.send', {
+            'sessionId': child['id'], 'text': 'Untyped mid-turn note.', 'mode': 'queue'}, followup_id)
+        # Mark accepted in receipt (as host would on delivery) or deliver via input.delivered.
+        receipt = app.collaboration.receipt(followup_id)
+        receipt['delivery'] = 'accepted'
+        app.collaboration.save(followup_id, receipt)
+        await _emit_normalized(app, child['id'], {
+            'type': 'input.delivered', 'input_id': followup_id, 'generation_id': g1_id,
+            'delivery': 'request_boundary', 'interruptionRevision': 0})
+
+    await _emit_normalized(app, child['id'], {
+        'type': 'job.returned', 'job_id': 'job-late-1', 'call_id': 'call-late-1', 'agent': 'qa'})
+    await _wake_turn_with_delegate_obs(
+        app, child, prev_gen=g1_id, prev_inputs=[req_id, followup_id],
+        new_gen='gen-late-2', obs_id='obs-late-1', call_id='call-late-1')
+
+    # obs-late-1 resolves to BOTH [req_id, followup_id] -> G2 MUST fail closed!
+    assert app.work_invocation.resolve_input_lineage('obs-late-1', child) == [req_id, followup_id]
+    assert applicability(app.work_invocation, child) == (True, None)
+
+    required = (await current_work(app, child))['required']
+    assert required['status'] == 'unavailable'
+    assert required['coverage']['complete'] is False
+    expected_reason = 'human_followup_unreviewed' if followup_kind == 'human' else 'untyped_followup'
+    assert required['coverage']['unsupportedInputs'] == [
+        {'inputId': 'obs-late-1', 'reason': expected_reason}]
+
+    decision = await effect_check(app, child, tool_args())
+    assert decision['applicable'] is True
+    assert decision['allowed'] is False
+    assert decision['code'] == 'work_coverage_unavailable'
 
 
 # ---------------------------------------------------------------------------
-# Case 3: Forged call_id / unsettled job / Stop / promise change / untyped followup
+# Case 3: Fail-closed security invariants on host lineage
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize('attack', [
     'forged_call_id',
     'unsettled_delegate_job',
+    'wrong_producer_amplifier_child',
+    'wrong_producer_custom_source',
+    'mismatched_job_id_on_settle',
+    'reused_conflicting_call_id',
+    'wrong_generation_id_on_delivery',
     'host_stop',
     'promise_changed',
     'mixed_untyped_origin',
-    'standalone_untyped_followup',
 ])
 async def test_case_3_fail_closed_security_invariants(app, attack):
     owner = app.state['sessions'][0]
@@ -277,6 +363,47 @@ async def test_case_3_fail_closed_security_invariants(app, attack):
             app, child, prev_gen=g1_id, prev_inputs=[req_id], new_gen='gen-unsettled',
             obs_id='obs-unsettled', call_id='call-unsettled', active_job_ids=['job-unsettled'])
         assert app.work_invocation.resolve_input_lineage('obs-unsettled', child) == ['obs-unsettled']
+    elif attack == 'wrong_producer_amplifier_child':
+        # Dead amplifier-child / kind='session' branch is removed -> fails closed.
+        await _emit_normalized(app, child['id'], {
+            'type': 'child.updated', 'sessionId': 'persistent-qa', 'callId': 'call-persistent',
+            'agent': 'qa', 'status': 'starting', 'persistent': True})
+        await _wake_turn_with_delegate_obs(
+            app, child, prev_gen=g1_id, prev_inputs=[req_id], new_gen='gen-child-src',
+            obs_id='obs-child-src', call_id='call-persistent', source='amplifier-child')
+        assert app.work_invocation.resolve_input_lineage('obs-child-src', child) == ['obs-child-src']
+    elif attack == 'wrong_producer_custom_source':
+        await _queue_and_settle_job(app, child, 'call-custom', job_id='job-custom')
+        await _wake_turn_with_delegate_obs(
+            app, child, prev_gen=g1_id, prev_inputs=[req_id], new_gen='gen-custom-src',
+            obs_id='obs-custom-src', call_id='call-custom', source='other-producer')
+        assert app.work_invocation.resolve_input_lineage('obs-custom-src', child) == ['obs-custom-src']
+    elif attack == 'mismatched_job_id_on_settle':
+        await _queue_and_settle_job(
+            app, child, 'call-mismatch', job_id='job-real', settle_job_id='job-wrong')
+        assert child['_workObservationLineage']['jobs']['call-mismatch']['settled'] is False
+        await _wake_turn_with_delegate_obs(
+            app, child, prev_gen=g1_id, prev_inputs=[req_id], new_gen='gen-mismatch',
+            obs_id='obs-mismatch', call_id='call-mismatch')
+        assert app.work_invocation.resolve_input_lineage('obs-mismatch', child) == ['obs-mismatch']
+    elif attack == 'reused_conflicting_call_id':
+        await _emit_normalized(app, child['id'], {
+            'type': 'job.queued', 'job_id': 'job-dup-1', 'call_id': 'call-dup', 'agent': 'qa', 'tool': 'delegate'})
+        await _emit_normalized(app, child['id'], {
+            'type': 'job.queued', 'job_id': 'job-dup-2', 'call_id': 'call-dup', 'agent': 'qa', 'tool': 'delegate'})
+        assert child['_workObservationLineage']['jobs']['call-dup']['conflicted'] is True
+        await _emit_normalized(app, child['id'], {
+            'type': 'job.returned', 'job_id': 'job-dup-1', 'call_id': 'call-dup', 'agent': 'qa'})
+        await _wake_turn_with_delegate_obs(
+            app, child, prev_gen=g1_id, prev_inputs=[req_id], new_gen='gen-dup',
+            obs_id='obs-dup', call_id='call-dup')
+        assert app.work_invocation.resolve_input_lineage('obs-dup', child) == ['obs-dup']
+    elif attack == 'wrong_generation_id_on_delivery':
+        await _queue_and_settle_job(app, child, 'call-wrong-gen', job_id='job-wrong-gen')
+        await _wake_turn_with_delegate_obs(
+            app, child, prev_gen=g1_id, prev_inputs=[req_id], new_gen='gen-actual',
+            obs_id='obs-wrong-gen', call_id='call-wrong-gen', delivery_gen='gen-other')
+        assert app.work_invocation.resolve_input_lineage('obs-wrong-gen', child) == ['obs-wrong-gen']
     elif attack in {'host_stop', 'promise_changed'}:
         await _queue_and_settle_job(app, child, 'call-valid', job_id='job-valid')
         await _wake_turn_with_delegate_obs(
@@ -291,8 +418,8 @@ async def test_case_3_fail_closed_security_invariants(app, attack):
             await revise_work(app, owner, current_item, 'revise-after-obs',
                               source=work_source(app, owner, 'Updated constraint after obs.'),
                               constraints=['Updated constraint after obs.'])
-    elif attack in {'mixed_untyped_origin', 'standalone_untyped_followup'}:
-        untyped_id = f'untyped-{attack}'
+    elif attack == 'mixed_untyped_origin':
+        untyped_id = 'untyped-mixed'
         queued = await agent_action(app, owner, 'coordination.send', {
             'sessionId': child['id'], 'text': 'Untyped follow-up.', 'mode': 'queue'}, untyped_id)
         assert queued['delivery'] == 'queued'
@@ -301,20 +428,17 @@ async def test_case_3_fail_closed_security_invariants(app, attack):
             'disposition': 'manager_turn_finished', 'active_job_ids': []})
         await app.on_runtime_event('runtime.status', {'sessionId': child['id'], 'status': 'idle'})
         await settled(app, untyped_id, 'accepted')
-        if attack == 'mixed_untyped_origin':
-            await generation(app, child, 'gen-mixed', [req_id, untyped_id])
-            await _queue_and_settle_job(app, child, 'call-mixed', job_id='job-mixed')
-            await _wake_turn_with_delegate_obs(
-                app, child, prev_gen='gen-mixed', prev_inputs=[req_id, untyped_id],
-                new_gen='gen-from-mixed', obs_id='obs-mixed', call_id='call-mixed')
-        else:
-            await generation(app, child, 'gen-standalone-untyped', [untyped_id])
+        await generation(app, child, 'gen-mixed', [req_id, untyped_id])
+        await _queue_and_settle_job(app, child, 'call-mixed', job_id='job-mixed')
+        await _wake_turn_with_delegate_obs(
+            app, child, prev_gen='gen-mixed', prev_inputs=[req_id, untyped_id],
+            new_gen='gen-from-mixed', obs_id='obs-mixed', call_id='call-mixed')
 
     before = retained_bytes(app)
     required = (await current_work(app, child))['required']
     assert required['status'] == 'unavailable'
     assert required['coverage']['complete'] is False
-    if attack in {'mixed_untyped_origin', 'standalone_untyped_followup'}:
+    if attack == 'mixed_untyped_origin':
         assert required['coverage']['unsupportedInputs'][0]['reason'] == 'untyped_followup'
 
     decision = await effect_check(app, child, tool_args())
@@ -324,15 +448,62 @@ async def test_case_3_fail_closed_security_invariants(app, attack):
     assert retained_bytes(app) == before
 
 
+async def test_host_lineage_256_eviction_and_clearing_on_runtime_ended_and_restore_owner(app):
+    owner = app.state['sessions'][0]
+    item = await prepared_work(app, owner, 'evict-clear')
+    created, child = await assert_available_commission(app, owner, item, 'evict-clear-commission')
+    req_id = created['initialInputId']
+    g1_id = child['collaborationGeneration']['id']
+
+    # Queue and settle 257 distinct jobs + observations to trigger 256-entry eviction on host.
+    for i in range(257):
+        await _queue_and_settle_job(app, child, f'call-ev-{i}', job_id=f'job-ev-{i}')
+        await _emit_normalized(app, child['id'], {
+            'type': 'input.delivered', 'input_id': f'obs-ev-{i}', 'generation_id': g1_id,
+            'delivery': 'request_boundary', 'source': 'amplifier-delegate', 'call_id': f'call-ev-{i}',
+            'interruptionRevision': 0})
+
+    lineage = child['_workObservationLineage']
+    assert len(lineage['jobs']) == 256
+    assert 'call-ev-0' not in lineage['jobs']
+    assert 'call-ev-256' in lineage['jobs']
+    assert len(lineage['observations']) == 256
+    assert 'obs-ev-0' not in lineage['observations']
+    assert 'obs-ev-256' in lineage['observations']
+    # Evicted observation fails closed; retained observation resolves.
+    assert app.work_invocation.resolve_input_lineage('obs-ev-0', child) == ['obs-ev-0']
+    assert app.work_invocation.resolve_input_lineage('obs-ev-256', child) == [req_id]
+
+    # Paused runtime.ended preserves lineage; non-paused runtime.ended clears it.
+    await app.on_runtime_event('runtime.ended', {
+        'sessionId': child['id'], 'rootSessionId': child['id'], 'status': 'paused'})
+    assert '_workObservationLineage' in child
+    await app.on_runtime_event('runtime.ended', {
+        'sessionId': child['id'], 'rootSessionId': child['id'], 'status': 'stopped'})
+    assert '_workObservationLineage' not in child
+
+    # Re-establish lineage, then verify restore_owner() clears it on host restart.
+    await generation(app, child, 'gen-after-end', [req_id])
+    await _queue_and_settle_job(app, child, 'call-restart', job_id='job-restart')
+    await _emit_normalized(app, child['id'], {
+        'type': 'input.delivered', 'input_id': 'obs-restart', 'generation_id': 'gen-after-end',
+        'delivery': 'request_boundary', 'source': 'amplifier-delegate', 'call_id': 'call-restart',
+        'interruptionRevision': 0})
+    assert app.work_invocation.resolve_input_lineage('obs-restart', child) == [req_id]
+    restore_owner(child, 'new-host-instance')
+    assert '_workObservationLineage' not in child
+    assert app.work_invocation.resolve_input_lineage('obs-restart', child) == ['obs-restart']
+
+
 # ---------------------------------------------------------------------------
-# Case 4: Unreviewed human follow-up fail-closed in Ask vs allowed in Full
+# Case 4: Preserve main's Ask-mode applicability for standalone human follow-ups
+#         while mixed commissioned + human follow-up stays fail-closed in Ask
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize('mixed', [False, True])
-async def test_case_4_unreviewed_human_followup_ask_fail_closed_vs_full_allowed(app, mixed):
+async def test_case_4_standalone_human_followup_preserves_main_applicability(app):
     owner = app.state['sessions'][0]
-    item = await prepared_work(app, owner, f'human-followup-{mixed}')
-    created, child = await assert_available_commission(app, owner, item, f'human-followup-{mixed}-commission')
+    item = await prepared_work(app, owner, 'human-standalone')
+    created, child = await assert_available_commission(app, owner, item, 'human-standalone-commission')
     req_id = created['initialInputId']
     g1_id = child['collaborationGeneration']['id']
 
@@ -341,14 +512,45 @@ async def test_case_4_unreviewed_human_followup_ask_fail_closed_vs_full_allowed(
         'disposition': 'manager_turn_finished', 'active_job_ids': []})
     await app.on_runtime_event('runtime.status', {'sessionId': child['id'], 'status': 'idle'})
 
-    human_cmd = f'human-followup-cmd-{mixed}'
+    human_cmd = 'human-standalone-cmd'
+    await app.dispatch('conversation.send', {'sessionId': child['id'], 'text': 'Please also add a footer.'},
+                       origin='ui', command_id=human_cmd)
+    await generation(app, child, 'gen-human-standalone', [human_cmd])
+
+    # Standalone human follow-up preserves main's applicability: ordinary permissions govern (no Ask dead-end).
+    assert applicability(app.work_invocation, child) == (False, None)
+    ask_decision = await effect_check(app, child, tool_args())
+    assert ask_decision['applicable'] is False
+    assert ask_decision['allowed'] is True
+    assert ask_decision['effectAuthorized'] is False
+
+    required = (await current_work(app, child))['required']
+    assert required['status'] == 'unavailable'
+    assert required['coverage']['complete'] is False
+    assert required['reason'] == 'No commissioned Work applies to this invocation; ordinary permissions govern.'
+    assert _valid_required(required)
+
+
+async def test_case_4_mixed_commissioned_and_human_followup_ask_fail_closed_vs_full_allowed(app):
+    owner = app.state['sessions'][0]
+    item = await prepared_work(app, owner, 'human-mixed')
+    created, child = await assert_available_commission(app, owner, item, 'human-mixed-commission')
+    req_id = created['initialInputId']
+    g1_id = child['collaborationGeneration']['id']
+
+    await _emit_normalized(app, child['id'], {
+        'type': 'generation.finished', 'generation_id': g1_id, 'input_ids': [req_id],
+        'disposition': 'manager_turn_finished', 'active_job_ids': []})
+    await app.on_runtime_event('runtime.status', {'sessionId': child['id'], 'status': 'idle'})
+
+    human_cmd = 'human-mixed-cmd'
     await app.dispatch('conversation.send', {'sessionId': child['id'], 'text': 'Please also add a footer.'},
                        origin='ui', command_id=human_cmd)
     human_msg = next(m for m in child['messages'] if m.get('inputId') == human_cmd)
     assert human_msg['inputOrigin'] == 'ui'
 
-    inputs = [req_id, human_cmd] if mixed else [human_cmd]
-    await generation(app, child, f'gen-human-{mixed}', inputs)
+    await generation(app, child, 'gen-human-mixed', [req_id, human_cmd])
+    assert applicability(app.work_invocation, child) == (True, None)
 
     required = (await current_work(app, child))['required']
     assert required['status'] == 'unavailable'
@@ -359,10 +561,8 @@ async def test_case_4_unreviewed_human_followup_ask_fail_closed_vs_full_allowed(
     assert ask_decision['applicable'] is True
     assert ask_decision['allowed'] is False
     assert ask_decision['code'] == 'work_coverage_unavailable'
-    if not mixed:
-        assert ask_decision['reason'] == 'human_followup_unreviewed'
 
-    await save_access_mode(app, child, mode='full', identity=f'full-human-{mixed}')
+    await save_access_mode(app, child, mode='full', identity='full-human-mixed')
     full_decision = await effect_check(app, child, tool_args())
     assert full_decision['applicable'] is True
     assert full_decision['allowed'] is True
@@ -370,10 +570,10 @@ async def test_case_4_unreviewed_human_followup_ask_fail_closed_vs_full_allowed(
 
 
 # ---------------------------------------------------------------------------
-# Case 5: Background delegate race + fail-fast admission on empty scope
+# Case 5: Worker JOB_CALL strict fail-closed + REAL host WorkEffects.check()
 # ---------------------------------------------------------------------------
 
-async def _setup_worker_child_fixture(tmp_path, monkeypatch):
+async def _setup_worker_child_fixture(tmp_path, monkeypatch, *, session_id='root', transport_bridge=None):
     from amplifier_foundation.bundle import Bundle, BundleModuleResolver
     from amplifier_foundation.session.activation import ActivationGate
     from amplifier_module_loop_live.runtime import Runtime
@@ -399,13 +599,13 @@ async def _setup_worker_child_fixture(tmp_path, monkeypatch):
         plan, BundleModuleResolver(paths),
         Bundle(name='fixture', session=plan['session'], agents=plan['agents']))
     approvals = Approvals(None, AsyncMock(return_value='deny'))
-    parent = await prepared.create_session(session_id='root', approval_system=approvals)
+    parent = await prepared.create_session(session_id=session_id, approval_system=approvals)
     parent.coordinator.register_capability('session.working_dir', str(tmp_path))
     parent.coordinator.get('orchestrator').jobs = {}
 
     worker = Worker()
     worker.session = parent
-    worker.runtime = Runtime('root', observer=worker.observe)
+    worker.runtime = Runtime(session_id, observer=worker.observe)
     worker.activation_gate = ActivationGate()
     worker.activation = worker.activation_gate.activate()
     worker.start_config = {'interruptionRevision': 0, 'executionRevision': 0, 'configurationPendingRevision': 0}
@@ -414,50 +614,140 @@ async def _setup_worker_child_fixture(tmp_path, monkeypatch):
 
     bridge_calls = []
 
-    async def transport_bridge(operation, args):
+    async def default_bridge(operation, args):
         bridge_calls.append((operation, deepcopy(args)))
+        if transport_bridge is not None:
+            return await transport_bridge(operation, args)
         if operation == 'work.effect.check':
             return {'applicable': False, 'allowed': True, 'effectAuthorized': False}
         return {'accepted': True}
 
-    worker.bridge = transport_bridge
+    worker.bridge = default_bridge
     await install_app_access(parent.coordinator, worker.app_access_bridge(parent.coordinator), execution_role='root')
     registry = await install_children(parent, prepared, worker.runtime, SessionStore(tmp_path / 'children'), approvals)
     return fixture, parent, worker, registry, bridge_calls
 
 
-async def test_case_5_background_delegate_race_captures_scope_before_acquire(tmp_path, monkeypatch):
+@pytest.mark.parametrize('access_mode', ['ask', 'full'])
+async def test_case_5_background_delegate_race_against_real_host_work_effects(app, tmp_path, monkeypatch, access_mode):
     from amplifier_foundation.session.shared_state import SharedSessionStore
     from amplifier_module_loop_live.scope import JOB_CALL
 
-    fixture, parent, worker, registry, bridge_calls = await _setup_worker_child_fixture(tmp_path, monkeypatch)
-    try:
-        await worker.runtime.emit('generation.started', generation_id='gen-parent-1', initial_input_id='input-parent-1')
-        await worker.runtime.emit('input.delivered', input_id='input-parent-1')
-        await worker.runtime.emit('job.queued', job_id='job-bg-1', call_id='call-bg-1', tool='delegate')
-        assert worker.job_assignments['call-bg-1']['generationId'] == 'gen-parent-1'
-        assert worker.job_assignments['call-bg-1']['inputIds'] == ['input-parent-1']
+    owner = app.state['sessions'][0]
+    if access_mode == 'full':
+        inputs = list(owner['collaborationGeneration']['inputIds'])
+        await _emit_normalized(app, owner['id'], {
+            'type': 'generation.finished', 'generation_id': owner['collaborationGeneration']['id'],
+            'input_ids': inputs, 'disposition': 'manager_turn_finished', 'active_job_ids': []})
+        await app.on_runtime_event('runtime.status', {'sessionId': owner['id'], 'status': 'idle'})
+        await save_access_mode(app, owner, scope='app', mode='full', identity='case-5-full-app')
+        await generation(app, owner, 'full-owner-gen-case-5', inputs)
 
-        # Parent finishes G1 BEFORE the background delegate task runs effect_check or spawn.
+    item = await prepared_work(app, owner, f'case-5-real-host-{access_mode}')
+    created, child = await assert_available_commission(app, owner, item, f'case-5-real-host-{access_mode}-comm')
+    req_id = created['initialInputId']
+    g1_id = child['collaborationGeneration']['id']
+    g1_required = (await current_work(app, child))['required']
+    assert g1_required['status'] == 'available'
+
+    owner_row = {'process': SimpleNamespace(returncode=None), 'runtimeOwnerId': f'owner-real-bg-{access_mode}'}
+    monkeypatch.setattr(app.runtime, 'workers', {child['id']: owner_row}, raising=False)
+
+    witness_box = {'witness': None}
+
+    async def real_host_bridge(operation, args):
+        forwarded = dict(args)
+        forwarded['_runtimeOwnerId'] = owner_row['runtimeOwnerId']
+        if operation == 'work.effect.check' and witness_box['witness'] is not None:
+            forwarded['_workOrigin'] = deepcopy(witness_box['witness'])
+        return await app.app_bridge(operation, forwarded, child['id'])
+
+    fixture, parent, worker, registry, bridge_calls = await _setup_worker_child_fixture(
+        tmp_path, monkeypatch, session_id=child['id'], transport_bridge=real_host_bridge)
+    worker.context_bindings = {req_id: {'clientId': None, 'targets': []}}
+    worker.context_inputs = [req_id]
+
+    try:
+        # Mirror G1 and job.queued on both worker and real host.
+        await worker.runtime.emit('generation.started', generation_id=g1_id, initial_input_id=req_id)
+        await worker.runtime.emit('input.delivered', input_id=req_id)
+        await worker.runtime.emit('job.queued', job_id='job-bg-1', call_id='call-bg-1', tool='delegate')
+        await _emit_normalized(app, child['id'], {
+            'type': 'job.queued', 'job_id': 'job-bg-1', 'call_id': 'call-bg-1',
+            'agent': 'worker', 'tool': 'delegate'})
+        assert worker.job_assignments['call-bg-1']['generationId'] == g1_id
+        assert worker.job_assignments['call-bg-1']['inputIds'] == [req_id]
+
+        # Parent finishes G1 on BOTH worker and real host BEFORE the background delegate runs check/spawn.
         await worker.runtime.emit('generation.finished', disposition='manager_turn_finished', text='waiting')
+        await _emit_normalized(app, child['id'], {
+            'type': 'generation.finished', 'generation_id': g1_id, 'input_ids': [req_id],
+            'disposition': 'manager_turn_finished', 'active_job_ids': ['job-bg-1']})
         assert worker.runtime.generation is None
+        assert child['collaborationGeneration']['terminal'] is True
 
         effect_check_cap = parent.coordinator.get_capability('web.work_effect_check')
         parent.coordinator._tool_dispatch_contexts = {asyncio.current_task(): {'tool_call_id': 'call-bg-1'}}
+        delegate_input = {'agent': 'worker', 'instruction': 'Run QA'}
         job_token = JOB_CALL.set('call-bg-1')
         try:
-            checked = await effect_check_cap('delegate', {'agent': 'worker', 'instruction': 'Run QA'})
-            assert checked['allowed'] is True
-            assert bridge_calls[-1][0] == 'work.effect.check'
-            assert bridge_calls[-1][1]['_generationId'] == 'gen-parent-1'
-            assert bridge_calls[-1][1]['_inputBindings'] == [{'inputId': 'input-parent-1', 'clientId': 'browser-1'}]
+            if access_mode == 'ask':
+                # Ask mode without witness -> REAL host WorkEffects.check() enforces Work coverage and denies!
+                denied_no_witness = await effect_check_cap('delegate', delegate_input)
+                assert denied_no_witness['applicable'] is True
+                assert denied_no_witness['allowed'] is False
+                assert denied_no_witness['code'] == 'work_coverage_unavailable'
 
-            captured_child_envelopes = []
+                # Ask mode with exact G1 witness -> REAL host WorkEffects.check() AND work.invocation.revalidate allow!
+                witness_box['witness'] = trusted_fixture(
+                    child, g1_required,
+                    {'toolName': 'delegate', 'toolInput': delegate_input, 'toolCallId': 'call-bg-1'})
+                revalidated = await parent.coordinator.get_capability('web.app_access.bridge')(
+                    'work.invocation.revalidate', {'version': g1_required['version']})
+                assert revalidated['current'] is True
+                assert revalidated['effectAuthorized'] is False
+
+                allowed = await effect_check_cap('delegate', delegate_input)
+                assert allowed['applicable'] is True
+                assert allowed['allowed'] is True
+                assert allowed['effectAuthorized'] is False
+                assert allowed['requiredVersion'] == g1_required['version']
+            else:
+                # Full mode allows background delegate pre-spawn check on REAL host without witness.
+                allowed = await effect_check_cap('delegate', delegate_input)
+                assert allowed['applicable'] is True
+                assert allowed['allowed'] is True
+                assert allowed['effectAuthorized'] is False
+
+            # Non-delegate tool after G1 finishes is STILL rejected by REAL host even with valid JOB_CALL!
+            witness_box['witness'] = trusted_fixture(
+                child, g1_required,
+                {'toolName': 'write_file', 'toolInput': {'file_path': 'x.txt', 'content': 'y'}, 'toolCallId': 'call-bg-1'})
+            rejected_non_delegate = await effect_check_cap('write_file', {'file_path': 'x.txt', 'content': 'y'})
+            assert rejected_non_delegate['allowed'] is False
+            assert rejected_non_delegate['code'] == 'work_execution_scope_invalid'
+
+            # Spawn child while G2 starts during SharedSessionStore.acquire_async;
+            # child inherits G1 and passes REAL host coordination.current & work.effect.check!
+            captured_child_results = []
 
             async def child_execute(self, prompt, context, providers, tools, hooks, coordinator):
-                res = await tools['app_control'].execute({'operation': 'list_actions', 'args': {}})
-                assert res.success
-                captured_child_envelopes.append(bridge_calls[-1][1])
+                bridge = coordinator.get_capability('web.app_access.bridge')
+                cur = await bridge('coordination.current', {})
+                captured_child_results.append(('current', deepcopy(cur)))
+                child_write_args = {
+                    'toolName': 'write_file',
+                    'toolInput': {'file_path': 'out.txt', 'content': 'ok'},
+                    'toolCallId': 'child-write-1',
+                }
+                if access_mode == 'ask':
+                    child_witness = trusted_fixture(child, cur['work']['required'], child_write_args)
+                    child_witness['origin']['runtimeSessionId'] = coordinator.session_id
+                    witness_box['witness'] = child_witness
+                else:
+                    witness_box['witness'] = None
+                child_check = await bridge('work.effect.check', child_write_args)
+                captured_child_results.append(('effect', deepcopy(child_check)))
                 return 'qa-ok'
 
             monkeypatch.setattr(fixture.FiniteOrchestrator, 'execute', child_execute)
@@ -484,10 +774,12 @@ async def test_case_5_background_delegate_race_captures_scope_before_acquire(tmp
                 release_acquire.set()
                 result = await asyncio.wait_for(spawn_task, 20)
                 assert result['output'] == 'qa-ok'
-                assert captured_child_envelopes[-1]['_generationId'] == 'gen-parent-1'
-                assert captured_child_envelopes[-1]['_inputBindings'] == [{'inputId': 'input-parent-1', 'clientId': 'browser-1'}]
-                assert captured_child_envelopes[-1]['_childOrigin']['generationId'] == 'gen-parent-1'
-                assert captured_child_envelopes[-1]['_childOrigin']['inputIds'] == ['input-parent-1']
+                child_cur = dict(captured_child_results)['current']
+                child_eff = dict(captured_child_results)['effect']
+                assert child_cur['work']['required']['status'] == 'available'
+                assert child_cur['work']['required']['generationId'] == g1_id
+                assert child_cur['work']['required']['inputIds'] == [req_id]
+                assert child_eff['applicable'] is True and child_eff['allowed'] is True
             finally:
                 release_acquire.set()
                 if not spawn_task.done():
@@ -501,6 +793,132 @@ async def test_case_5_background_delegate_race_captures_scope_before_acquire(tmp
         await parent.cleanup()
 
 
+@pytest.mark.parametrize('rejection', [
+    'unverified_call_id',
+    'non_delegate_tool_call',
+    'non_delegate_queued_tool',
+    'settled_job',
+    'host_stop',
+])
+async def test_case_5_real_host_rejects_unverified_settled_stopped_or_non_delegate_after_g1_finishes(
+    app, monkeypatch, rejection,
+):
+    owner = app.state['sessions'][0]
+    item = await prepared_work(app, owner, f'host-rej-{rejection}')
+    created, child = await assert_available_commission(app, owner, item, f'host-rej-{rejection}-comm')
+    req_id = created['initialInputId']
+    g1_id = child['collaborationGeneration']['id']
+    g1_required = (await current_work(app, child))['required']
+    await save_access_mode(app, child, mode='full', identity=f'full-rej-{rejection}')
+
+    owner_row = {'process': SimpleNamespace(returncode=None), 'runtimeOwnerId': 'owner-rej'}
+    monkeypatch.setattr(app.runtime, 'workers', {child['id']: owner_row}, raising=False)
+
+    if rejection == 'non_delegate_queued_tool':
+        await _emit_normalized(app, child['id'], {
+            'type': 'job.queued', 'job_id': 'job-r', 'call_id': 'call-r', 'agent': 'qa', 'tool': 'bash'})
+    elif rejection in {'non_delegate_tool_call', 'settled_job', 'host_stop'}:
+        await _emit_normalized(app, child['id'], {
+            'type': 'job.queued', 'job_id': 'job-r', 'call_id': 'call-r', 'agent': 'qa', 'tool': 'delegate'})
+
+    await _emit_normalized(app, child['id'], {
+        'type': 'generation.finished', 'generation_id': g1_id, 'input_ids': [req_id],
+        'disposition': 'manager_turn_finished', 'active_job_ids': ['job-r']})
+
+    if rejection == 'settled_job':
+        await _emit_normalized(app, child['id'], {
+            'type': 'job.returned', 'job_id': 'job-r', 'call_id': 'call-r', 'agent': 'qa'})
+    elif rejection == 'host_stop':
+        await app.dispatch('conversation.stop', {'sessionId': child['id']}, command_id=f'stop-{rejection}')
+
+    tool_name = 'write_file' if rejection == 'non_delegate_tool_call' else 'delegate'
+    call_id = 'call-unverified' if rejection == 'unverified_call_id' else 'call-r'
+    args = {'toolName': tool_name, 'toolInput': {'agent': 'qa'}, 'toolCallId': call_id}
+    binding = {
+        **transport(child, generation_id=g1_id, inputs=[req_id]),
+        '_runtimeOwnerId': owner_row['runtimeOwnerId'],
+        '_workOrigin': trusted_fixture(child, g1_required, args),
+    }
+    decision = await app.app_bridge('work.effect.check', {**args, **binding}, child['id'])
+    assert decision['allowed'] is False
+    assert decision['code'] == 'work_execution_scope_invalid'
+
+
+@pytest.mark.parametrize('invalidation', ['settled', 'evicted_256', 'stopped', 'mismatched_dispatch'])
+async def test_case_5_worker_stale_or_invalid_job_call_never_falls_back_to_g2(tmp_path, monkeypatch, invalidation):
+    from amplifier_module_loop_live.runtime import Runtime
+    from amplifier_module_loop_live.scope import JOB_CALL
+
+    _, parent, worker, registry, bridge_calls = await _setup_worker_child_fixture(tmp_path, monkeypatch)
+    try:
+        # Start G1 and queue call-bg-old.
+        await worker.runtime.emit('generation.started', generation_id='gen-1', initial_input_id='input-parent-1')
+        await worker.runtime.emit('input.delivered', input_id='input-parent-1')
+        await worker.runtime.emit('job.queued', job_id='job-old', call_id='call-bg-old', tool='delegate')
+        assert worker.job_assignments['call-bg-old']['generationId'] == 'gen-1'
+
+        if invalidation == 'settled':
+            await worker.runtime.emit('job.returned', job_id='job-old', call_id='call-bg-old')
+            assert 'call-bg-old' not in worker.job_assignments
+        elif invalidation == 'evicted_256':
+            for i in range(256):
+                await worker.runtime.emit('job.queued', job_id=f'job-ev-{i}', call_id=f'call-ev-{i}', tool='delegate')
+            assert len(worker.job_assignments) == 256
+            assert 'call-bg-old' not in worker.job_assignments
+        elif invalidation == 'stopped':
+            await worker.command({'op': 'stop'})
+            assert worker.job_assignments == {}
+            assert worker.stop_revision == 1
+            worker.runtime = Runtime('root', observer=worker.observe)
+
+        # Start live foreground generation G2 with completely different inputs!
+        worker.context_bindings['input-parent-2'] = {'clientId': 'browser-2', 'targets': []}
+        await worker.runtime.emit('generation.started', generation_id='gen-2', initial_input_id='input-parent-2')
+        await worker.runtime.emit('input.delivered', input_id='input-parent-2')
+        assert worker.runtime.generation['id'] == 'gen-2'
+
+        capture_install = parent.coordinator.get_capability('web.app_access.install')
+        effect_check_cap = parent.coordinator.get_capability('web.work_effect_check')
+        bridge_cap = parent.coordinator.get_capability('web.app_access.bridge')
+        origin_scope_cap = parent.coordinator.get_capability('web.work_origin_scope')
+
+        # Sanity: foreground invocation (JOB_CALL is None) DOES capture G2.
+        fg_assignment, _ = capture_install()
+        assert fg_assignment['generationId'] == 'gen-2'
+        assert fg_assignment['inputIds'] == ['input-parent-2']
+
+        # Now retain old JOB_CALL; MUST fail closed across capture, effect_check, bridge, origin_scope
+        # and NEVER acquire G2's bindings!
+        dispatch_id = 'call-other-dispatch' if invalidation == 'mismatched_dispatch' else 'call-bg-old'
+        parent.coordinator._tool_dispatch_contexts = {asyncio.current_task(): {'tool_call_id': dispatch_id}}
+        calls_before = len(bridge_calls)
+        job_token = JOB_CALL.set('call-bg-old')
+        try:
+            assert origin_scope_cap() is None
+
+            with pytest.raises(ValueError, match='originating background job execution scope'):
+                capture_install()
+
+            with pytest.raises(ValueError, match='originating background job execution scope'):
+                await registry.spawn('worker', 'Must not steal G2', parent, sub_session_id='stolen-child')
+            assert 'stolen-child' not in registry.rows
+
+            checked = await effect_check_cap('delegate', {'agent': 'worker', 'instruction': 'Must fail'})
+            assert checked['allowed'] is False
+            assert checked['code'] == 'work_execution_scope_invalid'
+            assert len(bridge_calls) == calls_before
+
+            with pytest.raises(ValueError, match='originating background job execution scope'):
+                await bridge_cap('work.effect.check', {
+                    'toolName': 'delegate', 'toolInput': {}, 'toolCallId': dispatch_id})
+            assert len(bridge_calls) == calls_before
+        finally:
+            JOB_CALL.reset(job_token)
+            parent.coordinator._tool_dispatch_contexts.clear()
+    finally:
+        await parent.cleanup()
+
+
 async def test_case_5_job_cleanup_stop_invalidation_and_fail_fast_admission(tmp_path, monkeypatch):
     from amplifier_module_loop_live.runtime import Runtime
 
@@ -509,6 +927,9 @@ async def test_case_5_job_cleanup_stop_invalidation_and_fail_fast_admission(tmp_
         await worker.runtime.emit('generation.started', generation_id='gen-1', initial_input_id='input-parent-1')
         await worker.runtime.emit('input.delivered', input_id='input-parent-1')
         await worker.runtime.emit('job.queued', job_id='job-1', call_id='call-1', tool='delegate')
+        assert 'call-1' in worker.job_assignments
+        # Mismatched job_id does not prematurely clear active job assignment.
+        await worker.runtime.emit('job.returned', job_id='job-wrong', call_id='call-1')
         assert 'call-1' in worker.job_assignments
         await worker.runtime.emit('job.returned', job_id='job-1', call_id='call-1')
         assert 'call-1' not in worker.job_assignments

@@ -6582,6 +6582,9 @@ class AppService:
                     if ended_foreground:
                         settle_stream(session)
                     current_process = getattr(self.runtime, 'workers', {}).get(session['id'], {})
+                    if (not current_process or not payload.get('runtimeOwnerId')
+                            or current_process.get('runtimeOwnerId') == payload['runtimeOwnerId']):
+                        session.pop('_workObservationLineage', None)
                     if (ended_foreground and not current_process or payload.get('runtimeOwnerId') and
                             current_process.get('runtimeOwnerId') == payload['runtimeOwnerId']):
                         # Controls and accepted schedules can precede the first
@@ -7290,7 +7293,7 @@ class AppService:
         args = {key: value for key, value in args.items()
                 if key not in {'_generationId', '_runtimeSessionId', '_inputBindings', '_inputClients',
                                '_workOrigin', '_workDispatchGuarded', '_responseMode', '_childOrigin', '_runtimeOwnerId',
-                               '_handoffSnapshot', '_mcpSkillAuthority'}
+                               '_handoffSnapshot', '_mcpSkillAuthority', '_jobCallId'}
                 and (operation == 'capacity.admit' or key not in {'_handoffDrain', '_nativeChild'})}
         from .workspace_work_effects import APP_EFFECT, app_request
         token = APP_EFFECT.set(app_request(operation, args, session_id))
@@ -7346,7 +7349,22 @@ class AppService:
         if operation == 'work.invocation.revalidate':
             if set(args) != {'version'} or not isinstance(args['version'], str) or len(args['version']) > 64:
                 raise AppError('Revalidation requires only the observed invocation version.')
-            required, _ = self.work_invocation.required(session_id)
+            from .child_execution import QUEUED_DELEGATE
+            from .collaboration import BINDING, queued_delegate_generation
+            binding = BINDING.get() or {}
+            queued_token = None
+            if '_jobCallId' in binding and '_childOrigin' not in binding:
+                target = self._session(session_id, hydrate=False)
+                active = target.get('collaborationGeneration') or {}
+                if active.get('terminal') or active.get('id') != binding.get('_generationId'):
+                    queued = queued_delegate_generation(self, target, call_id=binding.get('_jobCallId'), tool_name='delegate')
+                    if queued is not None:
+                        queued_token = QUEUED_DELEGATE.set((target['id'], queued))
+            try:
+                required, _ = self.work_invocation.required(session_id)
+            finally:
+                if queued_token is not None:
+                    QUEUED_DELEGATE.reset(queued_token)
             return {'current': required['status'] == 'available' and required['version'] == args['version'],
                     'required': required, 'effectAuthorized': False}
         if operation == 'configuration.effect.admit':
