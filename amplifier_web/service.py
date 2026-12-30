@@ -321,6 +321,8 @@ LIBRARY_ACTIONS = library_definitions(schema, string)
 ACTION_DEFINITIONS.update(LIBRARY_ACTIONS)
 from .recall import definitions as recall_definitions
 ACTION_DEFINITIONS.update(recall_definitions(schema, string))
+from .chat_search import definitions as chat_search_definitions
+ACTION_DEFINITIONS.update(chat_search_definitions(schema, string))
 from .outputs import definitions as output_definitions
 ACTION_DEFINITIONS.update(output_definitions(schema, string))
 from .publishing import definitions as publishing_definitions
@@ -502,6 +504,7 @@ for _access, _actions in {
         "schedule.list", "schedule.read", "schedule.overview", "session.plans", "storage.inspect", "workspace.deleteFilesPreview", "feedback.destination",
         "worktree.inspect", "worktree.list", "worktree.status", "worktree.check",
         "coordination.awareness", "coordination.intent.read",
+        "chats.search",
     },
     "domain_authoritative": {
         # Writes are admitted by configuration authority (model_defaults).
@@ -2510,7 +2513,7 @@ class AppService:
         passive_task = action in {'task.get', 'task.history', 'task.detail', 'task.receipt'} or (
             action == 'runtime.control' and isinstance(args.get('operation'), str) and args['operation'] in
             {'task.get', 'task.history', 'task.detail', 'task.receipt'})
-        passive_metadata = passive_task or action.startswith('session.suggestion.') or action in {'assignment.brief', 'coordination.list', 'conversation.configuration', 'context.maintenance.status', 'conversation.pause', 'conversation.resume', 'verification.surfaces'}
+        passive_metadata = passive_task or action.startswith('session.suggestion.') or action in {'assignment.brief', 'coordination.list', 'conversation.configuration', 'context.maintenance.status', 'conversation.pause', 'conversation.resume', 'verification.surfaces', 'recall.status', 'recall.refresh'}
         if action in {'workspace.environments.removal.read', 'workspace.environments.removal.list'}:
             # Exact retained IDs only. General alias resolution can refresh
             # history and admit a dormant owner before the passive read runs.
@@ -3148,6 +3151,10 @@ class AppService:
                                                         admission_check=admission_check)
             except ValueError as exc:
                 raise AppError(str(exc)) from None
+        if action == 'chats.search':
+            from .chat_search import search as search_chats
+            result = await search_chats(self, args, origin=origin, caller_session_id=caller_session_id)
+            return {'accepted': True, 'revision': self.state['revision'], 'effects': [], 'result': result}
         if action.startswith(('recall.', 'memory.')):
             return await self.recall.dispatch(action,args,origin,command_id,caller_session_id)
         if action in MESSAGE_INTERACTIONS and origin == 'agent' and (not caller_session_id or args['sessionId'] != caller_session_id):
@@ -7481,7 +7488,7 @@ class AppService:
                         revision=self.state['revision'], command_id=args.get('id'))
                 return domain_receipt(result, action=args['action'], session_id=session_id,
                                       revision=self.state['revision'])
-            if args['action'] in {'workspace.previewFile', 'workspace.environments.removal.read', 'workspace.environments.removal.list', 'assignment.brief', 'conversation.configuration', 'instanceBranding.get', 'context.maintenance.status', 'newChat.default.get'}:
+            if args['action'] in {'chats.search', 'recall.status', 'recall.refresh', 'workspace.previewFile', 'workspace.environments.removal.read', 'workspace.environments.removal.list', 'assignment.brief', 'conversation.configuration', 'instanceBranding.get', 'context.maintenance.status', 'newChat.default.get'}:
                 # Do not infer nativeProject, flush progress or build a snapshot:
                 # even _session(hydrate=False) admits dormant owners. Each passive
                 # action validates its own caller scope without runtime demand.
