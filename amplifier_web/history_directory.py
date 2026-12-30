@@ -231,6 +231,8 @@ def initialize(db, *, data_dir=None):
             db.execute('ROLLBACK TO SAVEPOINT history_local_epoch_init')
             db.execute('RELEASE SAVEPOINT history_local_epoch_init')
             raise
+    else:
+        db.execute('INSERT OR IGNORE INTO history_local_epoch(id, epoch) VALUES(1, 0)')
     db.execute('CREATE TABLE IF NOT EXISTS history_directory_order(id INTEGER PRIMARY KEY CHECK(id=1), next INTEGER NOT NULL)')
     db.execute('INSERT OR IGNORE INTO history_directory_order VALUES(1,0)')
     from .history_directory_observations import initialize as observation_initialize
@@ -1082,7 +1084,7 @@ class HistoryDirectory:
                     mat_filters.append(f"COALESCE(r.native_project,'')||char(0)||COALESCE(r.{col_id},'') NOT IN (SELECT value FROM json_each(?))")
                     mat_filter_params.append(native_keys)
             if (mat_required.issubset(effective_index.INDEX_COLUMN_SET | {'activity_kind', 'activity_label'})
-                    and effective_index.ensure_fresh(self)
+                    and effective_index.ensure_fresh(self, allow_rebuild=native_root_workspace is None)
                     and effective_index.live_preserves_native_shadows(self)):
                 return effective_index.build_materialized_root_cte(
                     self,

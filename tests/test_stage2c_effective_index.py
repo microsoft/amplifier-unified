@@ -7,6 +7,8 @@ import time
 import uuid
 from pathlib import Path
 
+import pytest
+
 from amplifier_web import effective_index
 from amplifier_web import history_directory_query as hdq
 from amplifier_web.history_directory import HistoryDirectory
@@ -514,18 +516,34 @@ def test_trigger_epochs_prevent_false_invalidations_and_enable_rw_local_refresh(
             "view": {"navChatScope": "workspace", "navSort": "activity", "navShowAgentCreated": True},
         }
 
-        # 1. Warm workspace-scoped query builds once and hits eff_root_ws / eff_root_wspath.
+        # 1. Cold workspace-scoped query must NOT trigger a full catalog rebuild (stays O(workspace)),
+        #    while a warm index (populated by root_count / all-scope) IS used by workspace-scoped reads
+        #    with PK-pinned local branch + eff_root_ws index seek.
+        cold_ws = hdq.chats(hd, ws_state, section="shortcuts")
+        assert sync_calls[0] == 0 and rebuild_calls[0] == 0
+        hdq.root_count(hd, state)  # warms temp.effective_root_index once
+        assert sync_calls[0] == 1 and rebuild_calls[0] == 1
+
         first = hdq.chats(hd, ws_state, section="shortcuts")
+        assert first == cold_ws
         assert sync_calls[0] == 1 and rebuild_calls[0] == 1
         sql, params, *_ = hdq._chat_query(hd, ws_state, "shortcuts", now=now)
         plan_lines = [
             row[3] for row in app_db.execute("EXPLAIN QUERY PLAN " + sql + " SELECT id FROM filtered LIMIT 10", params)
         ]
-        assert any("eff_root_ws" in line for line in plan_lines)
+        assert any("eff_root_ws (" in line for line in plan_lines)
+        assert any("sqlite_autoindex_effective_root_index_1" in line for line in plan_lines)
 
-        # 2. Unrelated app.sqlite3 writes cause ZERO _sync_effective_rows and ZERO _rebuild calls.
+        # 2. Unrelated app.sqlite3 writes AND unrelated native.sqlite3 writes (native_files)
+        #    cause ZERO _sync_effective_rows and ZERO _rebuild calls.
         app_db.execute("INSERT OR REPLACE INTO state_records VALUES('revision', '', '9999')")
         app_db.commit()
+        with _cat.connect() as ndb:
+            ndb.execute(
+                "INSERT OR REPLACE INTO native_files(namespace, path, value) VALUES(?, ?, ?)",
+                (_cat.namespace, "/tmp/unrelated-file.json", "{}"),
+            )
+            ndb.commit()
         second = hdq.chats(hd, ws_state, section="shortcuts")
         assert sync_calls[0] == 1 and rebuild_calls[0] == 1
         assert second == first
@@ -538,18 +556,67 @@ def test_trigger_epochs_prevent_false_invalidations_and_enable_rw_local_refresh(
         assert {item["id"]: item["title"] for item in third["items"]}["local-agent"] == "Trigger Epoch Rename"
 
         # 4. Direct same-connection write to history_native.native_rows bumps native_rows_epoch
-        #    and triggers a full _rebuild immediately.
+        #    and triggers a full _rebuild immediately on the next full-scope query (and workspace
+        #    query never serves stale rows while invalidated).
         nat_id = next(item["id"] for item in first["items"] if item["id"].startswith("nat-"))
         app_db.execute(
             "UPDATE history_native.native_rows SET title='Native Epoch Rename' WHERE identity=?",
             (nat_id,),
         )
         app_db.commit()
-        fourth = hdq.chats(hd, ws_state, section="shortcuts")
+        fourth_ws = hdq.chats(hd, ws_state, section="shortcuts")
+        assert {item["id"]: item["title"] for item in fourth_ws["items"]}[nat_id] == "Native Epoch Rename"
+        hdq.root_count(hd, state)  # rebuilds warm index
         assert rebuild_calls[0] == 2
-        assert {item["id"]: item["title"] for item in fourth["items"]}[nat_id] == "Native Epoch Rename"
+        fourth = hdq.chats(hd, ws_state, section="shortcuts")
+        assert fourth == fourth_ws
 
-        # 5. Dropping history_local_epoch simulates an older DB: legacy fence fallback works cleanly.
+        # 5. Partially missing trigger while epoch table remains MUST fall back to legacy fence
+        #    and never serve stale rows (both local and native triggers).
+        app_db.execute("DROP TRIGGER history_local_epoch_hlr_au")
+        app_db.commit()
+        app_db.execute("UPDATE history_local_rows SET title='Partial Trigger Rename' WHERE id='local-agent'")
+        app_db.commit()
+        hdq.root_count(hd, state)
+        after_partial_local = hdq.chats(hd, ws_state, section="shortcuts")
+        assert {item["id"]: item["title"] for item in after_partial_local["items"]}["local-agent"] == "Partial Trigger Rename"
+
+        with _cat.connect() as ndb:
+            ndb.execute("DROP TRIGGER native_rows_epoch_au")
+            ndb.commit()
+        app_db.execute(
+            "UPDATE history_native.native_rows SET title='Partial Native Rename' WHERE identity=?",
+            (nat_id,),
+        )
+        app_db.commit()
+        hdq.root_count(hd, state)
+        after_partial_native = hdq.chats(hd, ws_state, section="shortcuts")
+        assert {item["id"]: item["title"] for item in after_partial_native["items"]}[nat_id] == "Partial Native Rename"
+
+        # 6. BaseException (KeyboardInterrupt) inside RW refresh rolls back BEGIN cleanly.
+        effective_index.invalidate(hd)
+
+        def interrupt_sync(*args, **kwargs):
+            raise KeyboardInterrupt("simulated interrupt")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(effective_index, "_sync_effective_rows", interrupt_sync)
+            with pytest.raises(KeyboardInterrupt):
+                effective_index.ensure_fresh(hd)
+        assert not app_db.in_transaction
+
+        # 7. Direct effective() with native_root_workspace and NO native catalog does not require
+        #    directory_known_workspace and preserves NULL row_key local rows.
+        hd_no_native = HistoryDirectory(hd.service)
+        hd_no_native._native_path = None
+        hd_no_native._native_namespace = None
+        sql_nn, params_nn = hd_no_native.effective(
+            state, roots_only=True, native_root_workspace=("ws-0", ["/work/alpha"]),
+        )
+        rows_nn = app_db.execute(sql_nn + " SELECT id FROM directory_rows", params_nn).fetchall()
+        assert rows_nn
+
+        # 8. Dropping history_local_epoch completely still invalidates properly via legacy fence.
         app_db.execute("DROP TABLE history_local_epoch")
         for row in app_db.execute(
             "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'history_local_epoch_%'"
@@ -557,8 +624,12 @@ def test_trigger_epochs_prevent_false_invalidations_and_enable_rw_local_refresh(
             app_db.execute(f"DROP TRIGGER {row[0]}")
         app_db.commit()
         effective_index.invalidate(hd)
+        hdq.root_count(hd, state)
+        app_db.execute("UPDATE history_local_rows SET title='Legacy Fence Rename' WHERE id='local-agent'")
+        app_db.commit()
+        hdq.root_count(hd, state)
         fifth = hdq.chats(hd, ws_state, section="shortcuts")
-        assert fifth == fourth
+        assert {item["id"]: item["title"] for item in fifth["items"]}["local-agent"] == "Legacy Fence Rename"
     finally:
         effective_index.set_enabled(None)
         app_db.close()
