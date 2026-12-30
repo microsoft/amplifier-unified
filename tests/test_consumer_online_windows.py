@@ -1256,10 +1256,12 @@ async def test_existing_consumer_finish_succeeds_with_drifted_shortcut_bytes(
 
     @contextmanager
     def fake_link():
-        def create(path, python, args, cwd, *, icon=None):
+        def create(path, python, args, cwd, *, icon=None, app_id=None, exclude_from_new_install=False):
             state['links'][str(path)] = (str(python), args)
             state['icons'][str(path)] = (str(icon), 0) if icon is not None else ('', 0)
-            Path(path).write_bytes(json.dumps({'python': str(python), 'args': args}).encode())
+            Path(path).write_bytes(json.dumps({'python': str(python), 'args': args,
+                                               'app_id': app_id,
+                                               'exclude_from_new_install': exclude_from_new_install}).encode())
         def read(path, *, with_icon=False):
             return state['links'][str(path)] + (state['icons'][str(path)] if with_icon else ())
         yield SimpleNamespace(create=create, read=read)

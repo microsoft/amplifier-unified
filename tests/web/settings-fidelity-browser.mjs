@@ -17,7 +17,7 @@ try{
  await page.goto(base);await openSettingsPage(page,'ai-connections');
  await page.getByRole('button',{name:'Connect another service',exact:true}).click();
  const names=await page.locator('[data-part=ai-connections] .a-everyday-row strong').allTextContents();
- assert.deepEqual(names,['GitHub Copilot Subscription','ChatGPT Subscription','OpenAI API','Anthropic API','Google Gemini API','OpenAI Compatible API']);
+ assert.deepEqual(names,['GitHub Copilot Subscription','ChatGPT Subscription','OpenAI API','Anthropic API','Google Gemini API','OpenAI Compatible API','vLLM']);
  const contrast=async locator=>{
   const colors=await locator.evaluate(el=>{const s=getComputedStyle(el);return [s.color,s.backgroundColor]});
   const luminance=c=>c.match(/[\d.]+/g).slice(0,3).map(Number).map(v=>{v/=255;return v<=.04045?v/12.92:((v+.055)/1.055)**2.4}).reduce((n,v,i)=>n+v*[.2126,.7152,.0722][i],0);

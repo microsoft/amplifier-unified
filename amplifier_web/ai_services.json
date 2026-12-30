@@ -34,5 +34,11 @@
     "name": "OpenAI Compatible API",
     "description": "Connect a local model or another compatible service.",
     "auth": "optional-key"
+  },
+  {
+    "module": "provider-vllm",
+    "name": "vLLM",
+    "description": "Connect a local or self-hosted vLLM server.",
+    "auth": "optional-key"
   }
 ]

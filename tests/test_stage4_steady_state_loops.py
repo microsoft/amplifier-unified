@@ -73,10 +73,19 @@ async def test_shell_query_model_reuses_temp_effective_index_and_releases_wal_sn
             assert res_stale['status'] == 'retry'
             assert not model._db.in_transaction
 
-            # Updated durable stamp rebuilds the TEMP index with a new fence.
+            # Updated durable stamp rebuilds the TEMP index cleanly; an unrelated
+            # history_observation_revisions write does not bump history_local_epoch.
             inputs_fresh = {**inputs, 'durable': durable_stamp(app.db, None, 'naming_candidates', {})}
             res3 = model.project(inputs_fresh)
             assert res3['status'] == 'complete'
+            assert getattr(model._directory, '_effective_index_fence', None) == first_fence
+
+            # An actual write to history_local_rows advances history_local_epoch and changes the fence.
+            await app.dispatch('session.create', {'title': 'Epoch test chat'})
+            app._publish_changes(sessions={app.state['selectedSessionId']})
+            inputs_after_local = {**inputs, 'durable': durable_stamp(app.db, None, 'naming_candidates', {})}
+            res4 = model.project(inputs_after_local)
+            assert res4['status'] == 'complete'
             assert getattr(model._directory, '_effective_index_fence', None) != first_fence
         finally:
             model.close()

@@ -953,3 +953,51 @@ def test_native_edge_accepts_the_product_shape_and_refuses_a_name_outside_it(pri
     finally:
         good.close()
         bad.close()
+
+
+def test_raise_dialogs_retries_bounded_attempts_until_foreground(monkeypatch):
+    """Bounded foreground retries handle Start Menu closing without stealing focus forever."""
+    done = threading.Event()
+    calls = []
+    outcomes = [False, False, True]
+
+    monkeypatch.setattr(trust, "_dialog_windows", lambda: [101])
+
+    def fake_bring(window):
+        calls.append(window)
+        return outcomes.pop(0) if outcomes else False
+
+    monkeypatch.setattr(trust, "_bring_forward", fake_bring)
+    orig_wait = done.wait
+    ticks = [0]
+
+    def fast_wait(timeout):
+        ticks[0] += 1
+        if ticks[0] > 8:
+            done.set()
+            return True
+        return orig_wait(0)
+
+    monkeypatch.setattr(done, "wait", fast_wait)
+    trust._raise_dialogs(done)
+    assert calls == [101, 101, 101]
+
+
+def test_raise_dialogs_stops_after_max_attempts_when_never_foreground(monkeypatch):
+    done = threading.Event()
+    calls = []
+    monkeypatch.setattr(trust, "_dialog_windows", lambda: [202])
+    monkeypatch.setattr(trust, "_bring_forward", lambda window: (calls.append(window), False)[1])
+    orig_wait = done.wait
+    ticks = [0]
+
+    def fast_wait(timeout):
+        ticks[0] += 1
+        if ticks[0] > trust._RAISE_ATTEMPTS + 4:
+            done.set()
+            return True
+        return orig_wait(0)
+
+    monkeypatch.setattr(done, "wait", fast_wait)
+    trust._raise_dialogs(done)
+    assert calls == [202] * trust._RAISE_ATTEMPTS

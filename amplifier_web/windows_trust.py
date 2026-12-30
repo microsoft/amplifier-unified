@@ -255,29 +255,48 @@ def _dialog_windows():
     return found
 
 
+_RAISE_ATTEMPTS = 5
+
+
 def _bring_forward(window):
-    """Put a window above the others. Window order only; nothing answers it."""
+    """Put a window above the others. Window order only; nothing answers it.
+
+    Returns True when Windows reports this dialog as the active foreground
+    window afterwards, False otherwise (e.g. while Start Menu is still closing).
+    """
     from ctypes import wintypes as W
     user = C.WinDLL("user32", use_last_error=True)
+    user.ShowWindow.argtypes = [W.HWND, C.c_int]
     user.SetWindowPos.argtypes = [W.HWND, W.HWND, C.c_int, C.c_int, C.c_int, C.c_int, W.UINT]
+    user.BringWindowToTop.argtypes = [W.HWND]
     user.SetForegroundWindow.argtypes = [W.HWND]
-    user.SetWindowPos(window, W.HWND(-1), 0, 0, 0, 0, 0x0001 | 0x0002)  # Topmost; keep size and place.
+    user.GetForegroundWindow.restype = W.HWND
+    user.ShowWindow(window, 1)  # SW_SHOWNORMAL: restore if created inactive/minimized.
+    user.SetWindowPos(window, W.HWND(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)  # Topmost + show; keep size and place.
+    user.BringWindowToTop(window)
     user.SetForegroundWindow(window)
+    return user.GetForegroundWindow() == window
 
 
 def _raise_dialogs(done):
     """Keep this process's Windows confirmation in front of other windows.
 
-    Windows may open it behind them, where the person sees only a taskbar
-    button. The person still answers it.
+    Windows may open it behind them (for example while Start Menu finishes
+    closing), where the person sees only a taskbar button. Retry foreground
+    activation for a bounded initial window, then stop so focus is never stolen
+    indefinitely. The person still answers it.
     """
-    raised = set()
+    attempts = {}
     try:
         while not done.wait(0.2):
             for window in _dialog_windows():
-                if window not in raised:
-                    raised.add(window)
-                    _bring_forward(window)
+                count = attempts.get(window, 0)
+                if count >= _RAISE_ATTEMPTS:
+                    continue
+                if _bring_forward(window):
+                    attempts[window] = _RAISE_ATTEMPTS
+                else:
+                    attempts[window] = count + 1
     except Exception:  # Window order is a convenience; never fail the trust step for it.
         return
 

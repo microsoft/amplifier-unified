@@ -91,6 +91,39 @@ class NativeCatalog:
                 CREATE TABLE IF NOT EXISTS native_recovery_seen(namespace TEXT, token TEXT, identity TEXT,
                     PRIMARY KEY(namespace,token,identity));
             ''')
+            expected_native_triggers = {
+                'native_rows_epoch_ai', 'native_rows_epoch_au', 'native_rows_epoch_ad',
+            }
+            existing_native_triggers = {
+                r[0] for r in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='native_rows' "
+                    "AND name LIKE 'native_rows_epoch_%'"
+                )
+            }
+            has_native_epoch = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_rows_epoch'"
+            ).fetchone() is not None
+            if not has_native_epoch or not expected_native_triggers.issubset(existing_native_triggers):
+                db.execute('SAVEPOINT native_rows_epoch_init')
+                try:
+                    db.execute(
+                        'CREATE TABLE IF NOT EXISTS native_rows_epoch('
+                        'id INTEGER PRIMARY KEY CHECK(id=1), epoch INTEGER NOT NULL DEFAULT 0)'
+                    )
+                    db.execute('INSERT OR IGNORE INTO native_rows_epoch(id, epoch) VALUES(1, 0)')
+                    for suffix, event in (('ai', 'INSERT'), ('au', 'UPDATE'), ('ad', 'DELETE')):
+                        db.execute(
+                            f'CREATE TRIGGER IF NOT EXISTS native_rows_epoch_{suffix} '
+                            f'AFTER {event} ON native_rows BEGIN '
+                            'UPDATE native_rows_epoch SET epoch=epoch+1 WHERE id=1; END'
+                        )
+                    db.execute('RELEASE SAVEPOINT native_rows_epoch_init')
+                except BaseException:
+                    db.execute('ROLLBACK TO SAVEPOINT native_rows_epoch_init')
+                    db.execute('RELEASE SAVEPOINT native_rows_epoch_init')
+                    raise
+            else:
+                db.execute('INSERT OR IGNORE INTO native_rows_epoch(id, epoch) VALUES(1, 0)')
             if 'navigation' not in {column[1] for column in db.execute('PRAGMA table_info(native_revisions)')}:
                 db.execute('ALTER TABLE native_revisions ADD COLUMN navigation INTEGER NOT NULL DEFAULT 0')
             if 'workspace' not in {column[1] for column in db.execute('PRAGMA table_info(native_revisions)')}:
