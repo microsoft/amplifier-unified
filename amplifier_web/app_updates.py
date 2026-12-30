@@ -918,8 +918,12 @@ async def _stage_consumer(manager, release, extras):
 async def _publish_staged(manager, release):
     from .safe_update import retarget_idle_wait
     from .update_health import PREPARED_WAITING
-    retarget_idle_wait(manager.service.state['updates'], release)
-    await manager.publish(phase='app-staged', pendingApp=release, detail=PREPARED_WAITING)
+    async with manager.service.lock:
+        state = manager.service.state['updates']
+        retarget_idle_wait(state, release)
+        state.update(phase='app-staged', pendingApp=release, detail=PREPARED_WAITING)
+        manager._derive_state()
+        manager.service._publish_changes(globals={'updates', 'settings'})
 
 
 async def activate(manager, *, force=None):

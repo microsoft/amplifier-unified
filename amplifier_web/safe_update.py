@@ -33,10 +33,7 @@ def wait_for_idle(manager, args, origin, request_id):
         'target': {key: args[key] for key in ('revision', 'generation', 'attemptId')},
         'attemptId': args['attemptId'], 'hostInstanceId': args['hostInstanceId'],
         'waitForIdle': {'requestId': request_id}}
-    from .update_health import publish as publish_health
-    from .update_restart import publish_targets
-    publish_health(manager)
-    publish_targets(manager)
+    manager._derive_state()
     manager.wakeup.set()
 
 
@@ -67,10 +64,7 @@ def cancel_wait(manager, args, origin):
     state['pendingApp']['cancelledWait'] = {
         **drain['target'], 'requestId': drain['waitForIdle']['requestId']}
     drain.update(phase='released', result='cancelled')
-    from .update_health import publish as publish_health
-    from .update_restart import publish_targets
-    publish_health(manager)
-    publish_targets(manager)
+    manager._derive_state()
 
 
 def start(manager, args, origin):

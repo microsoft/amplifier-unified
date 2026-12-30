@@ -730,6 +730,9 @@ class UpdateManager:
         self._start_check_open = True
         self._activation_failed = None  # See _activation_held.
         self._update_health_seen_revision = service.state.get('configurationRevision')
+        if state.get('phase') in {'error', 'interrupted'}:
+            from .safe_update import release_idle_wait
+            release_idle_wait(state, result=state['phase'])
         from .update_restart import publish_targets
         state['activation'] = activation(self)
         publish_targets(self)
@@ -767,6 +770,10 @@ class UpdateManager:
         state = self.service.state['updates']
         fields = ('blockers', 'activation', 'detail', 'currentStatus', 'forceRestartTarget', 'safeResumeTarget', 'updateAction', 'downloadProgress')
         before = tuple(state.get(key) for key in fields)
+        released = False
+        if state.get('phase') in {'error', 'interrupted'}:
+            from .safe_update import release_idle_wait
+            released = release_idle_wait(state, result=state['phase'])
         if state.get('phase') != 'staging':
             state['downloadProgress'] = None
         from .update_health import activation, publish as publish_health, PREPARED_STARTING, PREPARED_WAITING
@@ -784,7 +791,7 @@ class UpdateManager:
         # Also the identity that task.waitForUpdate names. The page's offer to
         # interrupt work is a matter of its view (update_health.browser_view).
         publish_targets(self, blockers=state['blockers'])
-        return before != tuple(state.get(key) for key in fields)
+        return released or before != tuple(state.get(key) for key in fields)
 
     def configuration_changed(self):
         """Invalidate the current projection on a source-settings publication."""
@@ -1409,6 +1416,7 @@ class UpdateManager:
                                  for key in ('revision', 'generation', 'attemptId'))
                     and not supersedes_staged(state.get('application', {}), pending)):
                 return
+            pinned = waiting(state)
             if not pending or not pinned and supersedes_staged(state.get('application', {}), pending):
                 await stage(self)
         await activate(self)
@@ -1572,6 +1580,10 @@ class UpdateManager:
         await enroll(self)
         from .update_drain import observe_waiters
         await observe_waiters(self)
+        if state.get('phase') in {'error', 'interrupted'}:
+            from .safe_update import idle_wait
+            if idle_wait(state):
+                await self.publish()
         if self.awaiting_restart():
             # See loop: this pass did not come to the first read of this host.
             self._first_read_held = getattr(self, '_update_health_initial', False)

@@ -269,7 +269,7 @@ async def test_wait_for_idle_manual_check_wakes_loop_and_cancel_tracks_retargete
     w = waiting
     await w.service.dispatch('updates.waitForIdle', target(w.manager), command_id='wait-manual')
     w.manager.wakeup.clear()
-    await w.manager.command('check')
+    await w.manager.check()
     assert w.state['application']['revision'] == 'b'*40
     assert w.manager.wakeup.is_set()
     await w.manager.app()
@@ -293,6 +293,72 @@ async def test_wait_for_idle_failed_newer_stage_preserves_original_target_and_re
     assert w.state['phase'] == 'error'
     assert w.state['drain']['phase'] == 'released' and w.state['drain']['result'] == 'failed'
     assert not new_work_paused(w.service.state)
+
+
+async def test_wait_for_idle_setup_failure_before_stage_body_releases_hold(waiting, monkeypatch):
+    from amplifier_web.update_restart import target
+    from amplifier_web.updates import new_work_paused
+    w = waiting
+    await w.service.dispatch('updates.waitForIdle', target(w.manager), command_id='wait-setup-fail')
+    def broken_extras():
+        raise ValueError('Invalid packaged extras')
+    monkeypatch.setattr(app_updates, 'installed_extras', broken_extras)
+    with pytest.raises(ValueError, match='Invalid packaged extras'):
+        await w.manager.tick()
+    # Simulating the background loop error publisher transitions phase to error and releases the idle hold.
+    await w.manager.publish(phase='error', error='Background update failed.')
+    assert w.state['pendingApp'] == w.original
+    assert w.state['drain']['phase'] == 'released' and w.state['drain']['result'] == 'error'
+    assert not new_work_paused(w.service.state)
+
+
+async def test_wait_for_idle_interrupted_staging_across_restart_releases_hold(waiting):
+    from amplifier_web.update_restart import target
+    from amplifier_web.updates import UpdateManager, new_work_paused
+    w = waiting
+    await w.service.dispatch('updates.waitForIdle', target(w.manager), command_id='wait-restart')
+    # Simulate process exit mid-download of a superseding release.
+    w.state['phase'] = 'staging'
+    restarted = UpdateManager(w.service)
+    assert restarted.service.state['updates']['phase'] == 'interrupted'
+    assert w.state['pendingApp'] == w.original
+    assert w.state['drain']['phase'] == 'released' and w.state['drain']['result'] == 'interrupted'
+    assert not new_work_paused(w.service.state)
+
+
+async def test_worker_cannot_enroll_old_target_during_superseding_stage(waiting, monkeypatch):
+    from amplifier_web import update_drain
+    from amplifier_web.errors import AppError
+    from amplifier_web.update_restart import target
+    w = waiting
+    session = w.service._session()
+    w.service.runtime.workers = {session['id']: {'runtimeOwnerId': 'owner-1'}}
+    session['task'] = {'id': 'task-1', 'status': 'active', 'revision': 1}
+    selected = target(w.manager)
+    await w.service.dispatch('updates.waitForIdle', selected, command_id='wait-race')
+    entered, release_stage = asyncio.Event(), asyncio.Event()
+    original_extras = app_updates.installed_extras
+    def slow_extras():
+        entered.set()
+        return original_extras()
+    orig_stage = app_updates._stage
+    async def gated_stage(manager, *, selected=None, extras):
+        await release_stage.wait()
+        return await orig_stage(manager, selected=selected, extras=extras)
+    monkeypatch.setattr(app_updates, 'installed_extras', slow_extras)
+    monkeypatch.setattr(app_updates, '_stage', gated_stage)
+    tick_task = asyncio.create_task(w.manager.tick())
+    await entered.wait()
+    # While manager.lock is held before phase flips to staging, task.waitForUpdate must refuse the old target.
+    with pytest.raises(AppError, match='staged update or host changed'):
+        await update_drain.wait_for_update(w.service, {
+            'sessionId': session['id'], 'expectedRevision': 1, 'target': selected,
+        }, 'enroll-race', origin='ui')
+    release_stage.set()
+    await tick_task
+    assert w.state['pendingApp']['revision'] == 'b'*40
+    assert w.state['drain']['target']['revision'] == 'b'*40
+    assert w.state['drain']['phase'] == 'waiting'
 
 
 async def test_safe_update_with_paused_worker_remains_pinned(waiting):
