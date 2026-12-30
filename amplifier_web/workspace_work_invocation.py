@@ -258,10 +258,88 @@ class WorkInvocation:
             AND json_extract(receipt,'$.source.sha256') IS NOT NULL
             ORDER BY json_extract(receipt,'$.sequence') LIMIT 4097""", (EVENT, item['id'], item['promiseRevision']))
 
-    def association(self, input_id, target, workspace):
-        request = self.receipts.receipt(input_id)
+    def resolve_input_lineage(self, input_id, target):
+        """Expand host-verified derived amplifier-delegate observation inputs to their leaf input IDs.
+
+        Observations snapshot flat leaf inputs at record time; unverified,
+        non-delegate, cross-Stop, cyclic, or malformed entries fail closed by
+        returning [input_id] unchanged.
+        """
+        lineage = target.get('_workObservationLineage')
+        interruption = target.get('interruptionRevision', 0)
+        if (not isinstance(lineage, dict)
+                or lineage.get('interruptionRevision') != interruption):
+            return [input_id]
+        observations = lineage.get('observations')
+        if not isinstance(observations, dict) or input_id not in observations:
+            return [input_id]
+        leaves = []
+        seen_leaves = set()
+        visited = set()
+        steps = 0
+
+        def expand(current, depth):
+            nonlocal steps
+            steps += 1
+            if current in visited or depth > 8 or steps > 256:
+                return False
+            record = observations.get(current)
+            if record is None:
+                if current not in seen_leaves:
+                    seen_leaves.add(current)
+                    leaves.append(current)
+                return True
+            if (not isinstance(record, dict)
+                    or record.get('interruptionRevision') != interruption
+                    or record.get('source') != 'amplifier-delegate'):
+                return False
+            origins = record.get('originInputIds')
+            if not isinstance(origins, list) or not origins:
+                return False
+            visited.add(current)
+            try:
+                for origin in origins:
+                    if not isinstance(origin, str) or not 1 <= len(origin) <= 200:
+                        return False
+                    if not expand(origin, depth + 1):
+                        return False
+            finally:
+                visited.discard(current)
+            return True
+
+        if not expand(input_id, 0) or not leaves:
+            return [input_id]
+        return leaves
+
+    def _is_human_input(self, input_id, target):
+        from .workspace_work_coverage import HUMAN_ORIGINS, INPUT
+        message = next((row for row in target.get('messages', [])
+                        if row.get('inputId') == input_id), None)
+        candidates = []
+        if message is not None:
+            if message.get('role') == 'user' and message.get('inputOrigin') in HUMAN_ORIGINS:
+                return True
+            if message.get('id'):
+                candidates.append('work-input:' + fingerprint([target['id'], message['id']]))
+        else:
+            candidates.append('work-input:' + fingerprint([target['id'], input_id]))
+        for capture_id in candidates:
+            if capture_id in self.work.pending_input_facts:
+                return True
+            row = self.db.execute('SELECT receipt FROM commands WHERE id=?', (capture_id,)).fetchone()
+            if row:
+                captured = json.loads(row[0])
+                if captured.get('commandAction') == INPUT and captured.get('sessionId') == target['id']:
+                    return True
+        return False
+
+    def _leaf_association(self, input_id, target, workspace):
+        row = self.db.execute('SELECT receipt FROM commands WHERE id=?', (input_id,)).fetchone()
+        request = self.receipts.resolve_reply(json.loads(row[0])) if row else {}
         if (request.get('commandAction') != 'coordination.send' or request.get('target', {}).get('sessionId') != target['id']
                 or request.get('workspace') != workspace['path'] or request.get('delivery') not in {'accepted', 'applied'}):
+            if self._is_human_input(input_id, target):
+                self.work.error('human_followup_unreviewed')
             self.work.error('Input has no current delivered request association.')
         ref = request.get('workAssociationRef')
         if not ref:
@@ -315,6 +393,22 @@ class WorkInvocation:
             items.append(item)
         return association, items, [owner_facts, target_facts]
 
+    def association(self, input_id, target, workspace):
+        leaves = self.resolve_input_lineage(input_id, target)
+        if leaves == [input_id]:
+            return self._leaf_association(input_id, target, workspace)
+        primary = None
+        merged = {}
+        all_facts = []
+        for leaf in leaves:
+            assoc, found, root_facts = self._leaf_association(leaf, target, workspace)
+            if primary is None:
+                primary = assoc
+            for item in found:
+                merged[item['id']] = item
+            all_facts.append([assoc, root_facts])
+        return primary, [merged[key] for key in sorted(merged)], all_facts
+
     def required(self, sid):
         from .errors import AppError
         target = self.bound_root(sid)
@@ -345,6 +439,14 @@ class WorkInvocation:
                                 deliveredInputCount=len(delivered), projectedInputCount=len(requested))
                 self.work.error('Invocation input projection omits host-observed delivered inputs.')
             workspace = self.work.workspace({'sessionId': sid}, 'agent', sid)
+            from .workspace_work_effects import applicability
+            applicable, _ = applicability(self, target)
+            if not applicable:
+                for input_id in header['inputIds']:
+                    coverage['unsupportedInputs'].append({
+                        'inputId': input_id,
+                        'reason': 'No commissioned Work applies to this invocation.'})
+                self.work.error('No commissioned Work applies to this invocation; ordinary permissions govern.')
             items, facts = {}, []
             for input_id in header['inputIds']:
                 try:

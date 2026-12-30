@@ -128,11 +128,49 @@ transport principal/generation and the complete **delivered** input-ID set in ho
 observations, following their exact canonical creation/input associations. Queued,
 unknown, merely accepted-but-not-delivered or terminal input cannot stand in for it.
 
-Limit this first producer to retained commissioned initial inputs. Direct human
-turns, independent roots, untyped follow-ups, steering and scheduled input are
-explicitly unqualified here. An already admitted native child inherits the exact
+Limit this first producer to retained commissioned initial inputs and host-verified
+derived `amplifier-delegate` observations. Direct human turns, independent roots,
+standalone human follow-ups (`conversation.send`), untyped follow-ups, steering and
+scheduled input are explicitly unqualified here. Standalone human follow-ups and
+ordinary non-Work invocations preserve ordinary permission applicability (they do
+not introduce a dead-end Ask refusal); when no commissioned Work applies, `required`
+remains `status:unavailable` with `No commissioned Work applies to this invocation;
+ordinary permissions govern.` rather than a false zero-obligation verdict.
+
+Host-verified derived `amplifier-delegate` observation lineage is strictly in-memory
+(never persisted into SQLite, view files or browser projections), keyed by
+`interruptionRevision`, bounded to 256 entries per table (`generations`, `jobs`,
+`observations`), and cleared on Stop, non-paused worker exit (`runtime.ended`) and
+host restart (`restore_owner`). The host records each non-terminal generation's
+complete delivered/steered input set, records `job.queued` (`kind:"job"`, non-empty
+`callId` and `jobId` when present, marking any reused/conflicting `callId` failed
+closed), requires matching `callId` and `jobId` on terminal settlement
+(`job.returned`/`job.failed`/`job.cancelled`), and on `input.delivered` with
+`source:"amplifier-delegate"` verifies exact active `generation_id`,
+`interruptionRevision` and settled non-conflicted job identity before snapshotting
+the originating generation's flat deduplicated leaf inputs. Snapshotting flat leaves
+at record time preserves any follow-up input delivered to the originating generation
+after `job.queued` (never dropping unsupported inputs) and supports arbitrary
+sequential delegate-return hops without a fixed recursion depth failure. Unverified
+or forged `callId`, non-delegate sources, unsettled jobs, mismatched `jobId`,
+conflicted `callId`, wrong `generation_id`, cross-Stop/evicted lineage and mixed
+commissioned + unreviewed-human (`human_followup_unreviewed`) or untyped
+(`untyped_followup`) inputs all fail closed in Ask.
+
+An already admitted native child inherits the exact
 original generation and delivered input set captured before its preparation
-starts. The live native child run and current worker process authenticate that
+starts. When a background `delegate` task runs on the root coordinator (`JOB_CALL`
+set), the worker binds `origin_scope`, `bridge`, `effect_check` and child capture
+exclusively to that exact `call_id`'s captured assignment (requiring matching active
+dispatch `tool_call_id`, `stopRevision` and `activation_gate.current_valid`) and
+fails closed if missing, settled, evicted or stopped—never falling back to a live
+foreground generation. If the originating turn finishes (or a newer turn starts)
+before the queued background `delegate` task runs its pre-spawn `work.effect.check`
+or `work.invocation.revalidate`, the host verifies that exact active non-settled
+non-conflicted `job.queued` (`tool:"delegate"`) record, live root/worker owner,
+Stop/task boundaries and exact originating `generationId`/`inputIds` for that single
+synchronous check without relaxing ordinary root collaboration or mutation boundaries.
+The live native child run and current worker process authenticate that
 read/effect-check scope; a normal parent turn finish or newer parent turn does not
 cancel it. Stop, execution/configuration changes, worker release, child termination
 and current task/assignment controls still invalidate the child. An agent waiting

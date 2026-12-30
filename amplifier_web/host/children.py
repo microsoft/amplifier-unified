@@ -770,6 +770,22 @@ class Children:
         try:
             owner = parent.coordinator.get_capability("web.execution.suspension")
             native_record = kwargs.get("native_record")
+            if owner is None and native_record is not None:
+                raise ValueError("The native child continuation has no current owner")
+            # Capture the invoking assignment synchronously before any await
+            # (including native writer acquisition or provider setup) can
+            # observe a finished or newer parent generation. The bound installer
+            # never recaptures it.
+            capture_access = parent.coordinator.get_capability("web.app_access.install")
+            assignment = install_access = None
+            if native_record is not None and native_record.get("assignment") is not None and not capture_access:
+                raise ValueError("The original child app-access owner is unavailable")
+            if capture_access:
+                if native_record is not None:
+                    from ..execution_suspension import child_assignment
+                    assignment, install_access = capture_access(child_assignment(native_record.get("assignment")))
+                else:
+                    assignment, install_access = capture_access()
             if owner is not None and not _PERSISTENT.get() and call_id:
                 from ..execution_suspension import read, retained
                 from amplifier_foundation.session.shared_state import SharedSessionStore
@@ -792,29 +808,19 @@ class Children:
             elif native_record is not None:
                 raise ValueError("The native child continuation has no current owner")
             return await self._execute_admitted(identity, instruction, parent, agent, overlay,
-                                                admission=entry, **kwargs)
+                                                admission=entry, captured_access=(assignment, install_access), **kwargs)
         finally:
             if held is not None:
                 held.release()
             self.admissions.pop(entry["runId"], None)
             _CHILD_ADMISSION.reset(token)
 
-    async def _execute_admitted(self, identity, instruction, parent, agent, overlay, *, admission, tool_inheritance=None,
+    async def _execute_admitted(self, identity, instruction, parent, agent, overlay, *, admission,
+                       captured_access=(None, None), tool_inheritance=None,
                        hook_inheritance=None, orchestrator_config=None, parent_messages=None,
                        provider_preferences=None, self_delegation_depth=0, session_metadata=None, resumed=False,
                        native_record=None, native_owner=None):
-        # Capture the invoking assignment before any provider/session setup can
-        # await newer parent work. The bound installer never recaptures it.
-        capture_access = parent.coordinator.get_capability("web.app_access.install")
-        assignment = install_access = None
-        if native_record is not None and native_record.get('assignment') is not None and not capture_access:
-            raise ValueError('The original child app-access owner is unavailable')
-        if capture_access:
-            if native_record is not None:
-                from ..execution_suspension import child_assignment
-                assignment, install_access = capture_access(child_assignment(native_record.get('assignment')))
-            else:
-                assignment, install_access = capture_access()
+        assignment, install_access = captured_access
         skills_parent = parent.coordinator.get_capability("web.mcp_skills.installer")
         from .mcp_skills import inherits_context
         session_metadata = copy.deepcopy(session_metadata or {})

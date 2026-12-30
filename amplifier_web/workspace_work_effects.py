@@ -12,8 +12,12 @@ import json
 import copy
 from contextvars import ContextVar
 
-from .collaboration import BINDING, restore_owner
-from .child_execution import current as child_execution, generation as execution_generation
+from .collaboration import BINDING, queued_delegate_generation, restore_owner
+from .child_execution import (
+    QUEUED_DELEGATE,
+    current as child_execution,
+    generation as execution_generation,
+)
 
 APP_EFFECT = ContextVar('workspace_work_app_effect', default=None)
 
@@ -22,6 +26,9 @@ def _full_access(service, source):
     """Reuse standing policy and the actual native owner/descendant boundary."""
     if not service.access_mode.full(source):
         return False
+    queued = QUEUED_DELEGATE.get()
+    if queued and queued[0] == source['id']:
+        return True
     service.collaboration.active_binding(source, allow_descendant=True)
     return True
 
@@ -192,10 +199,15 @@ def applicability(invocation, target):
     if creation_id and (not creation or creation.get('commandAction') != 'coordination.create'
                         or creation.get('sessionId') != target['id']):
         return True, 'Commissioning receipt is unavailable; Work applicability is unknown.'
-    if creation and creation.get('workReferences') and (
-            creation.get('initialInputId') in inputs or not active.get('id')):
-        return True, None
+    expanded = []
     for identity in inputs:
+        for leaf in invocation.resolve_input_lineage(identity, target):
+            if leaf not in expanded:
+                expanded.append(leaf)
+    if creation and creation.get('workReferences') and (
+            creation.get('initialInputId') in expanded or not active.get('id')):
+        return True, None
+    for identity in expanded:
         row = _receipt(invocation, identity)
         if not row:
             if creation and creation.get('workReferences'):
@@ -228,101 +240,124 @@ def check(invocation, sid, args):
         # An ordinary delegated child must still reach its existing permission
         # owner; root-only Work authority is checked only when Work applies.
         target, dormant = _work_owner(invocation.service, sid, args['toolName'], args['toolInput'])
-        if '_childOrigin' in (BINDING.get() or {}) and child_execution(invocation.service, target) is None:
+        binding = BINDING.get() or {}
+        if '_childOrigin' in binding and child_execution(invocation.service, target) is None:
             from .configuration_recovery import recovery_child
             if recovery_child(invocation.service, target, args) is not None:
                 return {**result, 'allowed': True,
                         'reason': 'Current Full child may reach its exact settled configuration recovery owner; no effect was authorized.'}
             return {**result, 'code': 'work_execution_scope_invalid',
                     'reason': 'The admitted native child execution is no longer current.'}
-        applicable, reason = applicability(invocation, target)
-        result.update(applicable=applicable, reason=reason)
-        if not applicable:
-            return {**result, 'allowed': True, 'reason': 'No commissioned Work association in this host input set; ordinary authority still applies.'}
-        if recovery_read(args['toolName'], args['toolInput']):
-            # Reading grants no Work authority; the actual read tool/domain
-            # still enforces the delegated caller's ordinary permissions.
-            return {**result, 'allowed': True, 'reason': 'Exact read or safe reporting; ordinary authority still applies.'}
+        queued_token = None
+        if '_childOrigin' not in binding and '_jobCallId' in binding:
+            if dormant:
+                return {**result, 'code': 'work_execution_scope_invalid',
+                        'reason': 'The originating background job execution scope is no longer valid.'}
+            live_active = target.get('collaborationGeneration') or {}
+            job_call_id = binding.get('_jobCallId')
+            if (args['toolName'] == 'delegate'
+                    or live_active.get('terminal')
+                    or live_active.get('id') != binding.get('_generationId')):
+                queued = (queued_delegate_generation(
+                    invocation.service, target,
+                    call_id=job_call_id, tool_name=args['toolName'])
+                    if job_call_id == args['toolCallId'] else None)
+                if queued is None:
+                    return {**result, 'code': 'work_execution_scope_invalid',
+                            'reason': 'The originating background job execution scope is no longer valid.'}
+                queued_token = QUEUED_DELEGATE.set((target['id'], queued))
         try:
-            full_access = _full_access(invocation.service, target)
-        except AppError as exc:
-            return {**result, 'code': 'work_execution_scope_invalid',
-                    'reason': _bounded_reason(exc, 'Work execution scope is no longer valid.')}
-        if full_access:
-            # Missing or stale Work observations remain missing or stale. This
-            # decision neither resolves all required sources nor certifies that
-            # they reached the model. Domains still own facts and exact effects.
-            return {**result, 'allowed': True,
-                    'reason': 'Current Full access accepts incomplete Work coverage; ordinary effect-owner checks still apply.'}
-        if dormant:
-            # The remaining checks need a live bound root. A saved view cannot
-            # supply one, and indexing is never worth admitting it.
-            return {**result, 'code': 'work_execution_scope_invalid',
-                    'reason': 'This saved conversation has no live execution scope for Work-dependent indexing.'}
-        try:
-            target = invocation.bound_root(sid)
-        except AppError as exc:
-            return {**result, 'code': 'work_execution_scope_invalid',
-                    'reason': _bounded_reason(exc, 'Work execution scope is no longer valid.')}
-        if args['toolName'] == 'tool_exec' and (BINDING.get() or {}).get('_workDispatchGuarded') is True:
-            # Only the installed ProgrammaticTool under the worker's active
-            # BoundDispatch supplies this fact. Each inner call stays guarded.
-            return {**result, 'allowed': True,
-                    'reason': 'Host-verified guarded programmatic container; each inner effect must pass its own check.'}
-        if reason:
-            return {**result, 'code': 'work_coverage_unavailable'}
-        try:
-            invocation.bound_root(sid, require_generation=True)
-            invocation.root_facts(target, admitted_child=child_execution(invocation.service, target) is not None)
-        except AppError as exc:
-            return {**result, 'code': 'work_execution_scope_invalid',
-                    'reason': _bounded_reason(exc, 'Work execution scope is no longer valid.')}
-        required, _ = invocation.required(sid)
-        result['requiredVersion'] = required.get('version')
-        if required.get('status') != 'available' or not required.get('coverage', {}).get('complete'):
-            return {**result, 'code': 'work_coverage_unavailable',
-                    'reason': required.get('reason') or 'Current Work requirements are unavailable.'}
-        witness = (BINDING.get() or {}).get('_workOrigin')
-        if not isinstance(witness, dict):
-            return {**result, 'code': 'work_coverage_unavailable',
-                    'reason': 'No authenticated originating-call coverage at this effect boundary.'}
-        origin = witness.get('origin')
-        active = execution_generation(invocation.service, target)
-        exact_inputs = sorted(set(active.get('inputIds', [])))
-        if (not isinstance(origin, dict) or origin.get('schemaVersion') != 1
-                or origin.get('rootSessionId') != sid
-                or origin.get('runtimeSessionId') != (BINDING.get() or {}).get('_runtimeSessionId')
-                or origin.get('generationId') != required.get('generationId')
-                # This counter is worker-local; the persistent host Stop
-                # boundary is independently bound by required.version.
-                or type(origin.get('stopRevision')) is not int or origin['stopRevision'] < 0
-                or origin.get('inputCoverage') != 'complete'
-                or origin.get('inputIds') != exact_inputs):
-            return {**result, 'code': 'work_coverage_unavailable',
-                    'reason': 'Originating call scope no longer matches this root, generation, Stop or complete input set.'}
-        encoded = json.dumps([args['toolName'], args['toolInput']], sort_keys=True,
-                             ensure_ascii=False, allow_nan=False).encode()
-        digest = hashlib.sha256(encoded).hexdigest()
-        if (witness.get('toolCallId') != args['toolCallId']
-                or witness.get('toolName') != args['toolName'] or witness.get('argsSha256') != digest
-                or witness.get('rootSessionId') != sid or witness.get('generationId') != required['generationId']
-                or witness.get('inputIds') != exact_inputs or witness.get('version') != required['version']
-                or witness.get('status') != 'available' or witness.get('complete') is not True
-                or witness.get('effectAuthorized') is not False
-                or witness.get('requirementCount') != required['requirementCount']
-                or witness.get('coveredCount') != required['requirementCount']):
-            return {**result, 'code': 'work_coverage_unavailable',
-                    'reason': 'Exact call, arguments or current required-content coverage does not match.'}
-        for key in ('admittedCallId', 'attemptId', 'fittedSha256'):
-            if not isinstance(origin.get(key), str) or not origin[key]:
+            applicable, reason = applicability(invocation, target)
+            result.update(applicable=applicable, reason=reason)
+            if not applicable:
+                return {**result, 'allowed': True, 'reason': 'No commissioned Work association in this host input set; ordinary authority still applies.'}
+            if recovery_read(args['toolName'], args['toolInput']):
+                # Reading grants no Work authority; the actual read tool/domain
+                # still enforces the delegated caller's ordinary permissions.
+                return {**result, 'allowed': True, 'reason': 'Exact read or safe reporting; ordinary authority still applies.'}
+            try:
+                full_access = _full_access(invocation.service, target)
+            except AppError as exc:
+                return {**result, 'code': 'work_execution_scope_invalid',
+                        'reason': _bounded_reason(exc, 'Work execution scope is no longer valid.')}
+            if full_access:
+                # Missing or stale Work observations remain missing or stale. This
+                # decision neither resolves all required sources nor certifies that
+                # they reached the model. Domains still own facts and exact effects.
+                return {**result, 'allowed': True,
+                        'reason': 'Current Full access accepts incomplete Work coverage; ordinary effect-owner checks still apply.'}
+            if dormant:
+                # The remaining checks need a live bound root. A saved view cannot
+                # supply one, and indexing is never worth admitting it.
+                return {**result, 'code': 'work_execution_scope_invalid',
+                        'reason': 'This saved conversation has no live execution scope for Work-dependent indexing.'}
+            try:
+                target = invocation.bound_root(sid)
+            except AppError as exc:
+                return {**result, 'code': 'work_execution_scope_invalid',
+                        'reason': _bounded_reason(exc, 'Work execution scope is no longer valid.')}
+            if args['toolName'] == 'tool_exec' and binding.get('_workDispatchGuarded') is True:
+                # Only the installed ProgrammaticTool under the worker's active
+                # BoundDispatch supplies this fact. Each inner call stays guarded.
+                return {**result, 'allowed': True,
+                        'reason': 'Host-verified guarded programmatic container; each inner effect must pass its own check.'}
+            if reason:
+                return {**result, 'code': 'work_coverage_unavailable'}
+            try:
+                invocation.bound_root(sid, require_generation=True)
+                invocation.root_facts(target, admitted_child=child_execution(invocation.service, target) is not None)
+            except AppError as exc:
+                return {**result, 'code': 'work_execution_scope_invalid',
+                        'reason': _bounded_reason(exc, 'Work execution scope is no longer valid.')}
+            required, _ = invocation.required(sid)
+            result['requiredVersion'] = required.get('version')
+            if required.get('status') != 'available' or not required.get('coverage', {}).get('complete'):
                 return {**result, 'code': 'work_coverage_unavailable',
-                        'reason': 'Host admission and fitted-request identity are unavailable.'}
-        if (origin['attemptId'] != witness.get('attemptId')
-                or origin['fittedSha256'] != witness.get('requestSha256')):
-            return {**result, 'code': 'work_coverage_unavailable',
-                    'reason': 'Admission, request and originating attempt are not joined.'}
-        return {**result, 'allowed': True,
-                'reason': 'Current Work precondition checked; ordinary effect-owner permissions and admission still apply.'}
+                        'reason': required.get('reason') or 'Current Work requirements are unavailable.'}
+            witness = binding.get('_workOrigin')
+            if not isinstance(witness, dict):
+                return {**result, 'code': 'work_coverage_unavailable',
+                        'reason': 'No authenticated originating-call coverage at this effect boundary.'}
+            origin = witness.get('origin')
+            active = execution_generation(invocation.service, target)
+            exact_inputs = sorted(set(active.get('inputIds', [])))
+            if (not isinstance(origin, dict) or origin.get('schemaVersion') != 1
+                    or origin.get('rootSessionId') != sid
+                    or origin.get('runtimeSessionId') != binding.get('_runtimeSessionId')
+                    or origin.get('generationId') != required.get('generationId')
+                    # This counter is worker-local; the persistent host Stop
+                    # boundary is independently bound by required.version.
+                    or type(origin.get('stopRevision')) is not int or origin['stopRevision'] < 0
+                    or origin.get('inputCoverage') != 'complete'
+                    or origin.get('inputIds') != exact_inputs):
+                return {**result, 'code': 'work_coverage_unavailable',
+                        'reason': 'Originating call scope no longer matches this root, generation, Stop or complete input set.'}
+            encoded = json.dumps([args['toolName'], args['toolInput']], sort_keys=True,
+                                 ensure_ascii=False, allow_nan=False).encode()
+            digest = hashlib.sha256(encoded).hexdigest()
+            if (witness.get('toolCallId') != args['toolCallId']
+                    or witness.get('toolName') != args['toolName'] or witness.get('argsSha256') != digest
+                    or witness.get('rootSessionId') != sid or witness.get('generationId') != required['generationId']
+                    or witness.get('inputIds') != exact_inputs or witness.get('version') != required['version']
+                    or witness.get('status') != 'available' or witness.get('complete') is not True
+                    or witness.get('effectAuthorized') is not False
+                    or witness.get('requirementCount') != required['requirementCount']
+                    or witness.get('coveredCount') != required['requirementCount']):
+                return {**result, 'code': 'work_coverage_unavailable',
+                        'reason': 'Exact call, arguments or current required-content coverage does not match.'}
+            for key in ('admittedCallId', 'attemptId', 'fittedSha256'):
+                if not isinstance(origin.get(key), str) or not origin[key]:
+                    return {**result, 'code': 'work_coverage_unavailable',
+                            'reason': 'Host admission and fitted-request identity are unavailable.'}
+            if (origin['attemptId'] != witness.get('attemptId')
+                    or origin['fittedSha256'] != witness.get('requestSha256')):
+                return {**result, 'code': 'work_coverage_unavailable',
+                        'reason': 'Admission, request and originating attempt are not joined.'}
+            return {**result, 'allowed': True,
+                    'reason': 'Current Work precondition checked; ordinary effect-owner permissions and admission still apply.'}
+        finally:
+            if queued_token is not None:
+                QUEUED_DELEGATE.reset(queued_token)
     except (AppError, KeyError, TypeError, ValueError):
         return {**result, 'allowed': False, 'code': 'work_precondition_unavailable',
                 'reason': 'Work effect precondition is unavailable; no effect was authorized.'}

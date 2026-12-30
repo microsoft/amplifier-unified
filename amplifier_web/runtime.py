@@ -393,7 +393,8 @@ def normalize_event(event: dict, session_id: str, input_id: str | None = None):
         return "worker.updated", {**base, "id": event.get("job_id"),
             "status": (statuses.get(event.get("status"), event.get("status")) or "interrupted") if kind == "job.recovered" else statuses.get(kind[4:]) or event.get("status") or "running",
             "callId": event.get("call_id"), "name": event.get("agent") or "Delegated work",
-            "kind": "job", "event": kind, "updatedAt": event.get("time")}
+            "kind": "job", "event": kind, "updatedAt": event.get("time"),
+            **({"tool": event["tool"]} if kind == "job.queued" and isinstance(event.get("tool"), str) else {})}
     if kind == "worker.activity":
         return "worker.updated", {**base, "id": event.get("workerId"), "activityOnly": True,
             "phase": event.get("phase"), "detail": event.get("detail"),
@@ -423,7 +424,7 @@ def normalize_event(event: dict, session_id: str, input_id: str | None = None):
                if kind == 'session.ready' and type(event.get('executionSuspensionSupported')) is bool else {}),
             **({"inputId": event["input_id"]} if "input_id" in event else {}),
             **({key: event[key] for key in ('input_id', 'generation_id', 'target_generation_id',
-                'delivery', 'interruptionRevision') if key in event} if kind == 'input.delivered' else {})}
+                'delivery', 'interruptionRevision', 'source', 'call_id') if key in event} if kind == 'input.delivered' else {})}
     if kind == 'command.rejected' and 'callback_kind' in event:
         from .support_diagnostics import callback_rejection_detail
         detail = callback_rejection_detail(event)

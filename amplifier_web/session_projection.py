@@ -443,7 +443,7 @@ def persist(home, state, cache, *, session_ids=None, by_id=None, references=None
         # alongside pre-existing legacy records and owned accounting receipts.
         from .cold_display import saved as saved_cold, MARKER
         value = {key: item for key, item in saved_cold(session).items()
-                 if key not in {'historyActivity', 'questions', 'workProjection', 'secretRequests'}}
+                 if key not in {'historyActivity', 'questions', 'workProjection', 'secretRequests', '_workObservationLineage'}}
         from .execution_working_set import PendingExecution
         owner = getattr(session, '_working_execution', None)
         if owner is not None and 'execution' not in value and db is not None and pending_execution is not None:

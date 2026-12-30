@@ -103,6 +103,7 @@ class Worker:
         self.start_config = None
         self.context_bindings = {}
         self.context_inputs = []
+        self.job_assignments = {}
         self.root_generation_outcome = None
         self.failed_generation = None
         self.execution_failure = None
@@ -369,6 +370,70 @@ class Worker:
                          'runId': row.get('runId'), 'time': time.time()})
         return result
 
+    def _current_job_call(self):
+        try:
+            from amplifier_module_loop_live.scope import JOB_CALL
+        except ImportError:
+            return None
+        call_id = JOB_CALL.get()
+        if call_id is None:
+            return None
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:
+            task = None
+        control = self.control_invocations.get(task) if task is not None else None
+        if control is not None and control.get('callId') == call_id:
+            return None
+        return call_id
+
+    def _capture_generation_assignment(self):
+        runtime = getattr(self, 'runtime', None)
+        gate = getattr(self, 'activation_gate', None)
+        if (not runtime or getattr(runtime, 'closed', False) or getattr(runtime, 'stop_requested', False)
+                or gate is not None and not gate.current_valid):
+            return None
+        generation = getattr(runtime, 'generation', None) or {}
+        generation_id = generation.get('id')
+        raw_inputs = generation.get('input_ids')
+        inputs = list(dict.fromkeys(raw_inputs)) if isinstance(raw_inputs, list) else []
+        if (not self.session or not isinstance(generation_id, str) or not generation_id
+                or not inputs or any(not isinstance(i, str) or not i for i in inputs)):
+            return None
+        context = {i: copy.deepcopy(self.context_bindings[i]) for i in inputs if i in self.context_bindings}
+        session_state = getattr(self.session.coordinator, 'session_state', None) or {}
+        return {
+            'rootSessionId': self.session.coordinator.session_id,
+            'inputIds': inputs,
+            'contextBindings': context,
+            'generationId': generation_id,
+            'stopRevision': self.stop_revision,
+            'execution': {
+                key: generation.get(key, (self.start_config or {}).get(key, 0))
+                for key in ('interruptionRevision', 'executionRevision', 'configurationPendingRevision')
+            },
+            'task': {
+                key: (session_state.get('task') or {}).get(key)
+                for key in ('id', 'revision', 'status')
+            },
+        }
+
+    def _job_assignment(self, call_id=None):
+        if call_id is None:
+            call_id = self._current_job_call()
+        if not isinstance(call_id, str) or not call_id:
+            return None
+        entry = self.job_assignments.get(call_id)
+        captured = entry.get('assignment') if isinstance(entry, dict) and not entry.get('conflicted') else None
+        gate = getattr(self, 'activation_gate', None)
+        runtime = getattr(self, 'runtime', None)
+        if (not isinstance(captured, dict)
+                or captured.get('stopRevision') != self.stop_revision
+                or not gate or not gate.current_valid
+                or not runtime or runtime.closed or runtime.stop_requested):
+            return None
+        return captured
+
     def app_access_bridge(self, coordinator, *, assignment=None):
         lookup = getattr(coordinator, 'get_capability', None)
         existing = lookup('web.app_access.bridge') if callable(lookup) else None
@@ -426,6 +491,22 @@ class Worker:
             # The canonical generation holds every delivered input. Never turn
             # the bounded visual-context tail into complete Work membership.
             child = child_origin()
+            if assigned is None:
+                job_call = self._current_job_call()
+                if job_call is not None:
+                    job_scope = self._job_assignment(job_call)
+                    dispatch = getattr(coordinator, '_tool_dispatch_contexts', {}).get(asyncio.current_task())
+                    if (not job_scope or not runtime or not gate or not gate.current_valid
+                            or runtime.closed or runtime.stop_requested
+                            or coordinator.cancellation.is_cancelled
+                            or (dispatch is not None and dispatch.get('tool_call_id') != job_call)):
+                        return None
+                    return {'rootSessionId': self.session.coordinator.session_id,
+                            'runtimeSessionId': coordinator.session_id,
+                            'generationId': job_scope['generationId'],
+                            'inputIds': list(job_scope['inputIds']),
+                            'inputCoverage': 'complete',
+                            'stopRevision': self.stop_revision}
             ids = generation.get('input_ids') if assigned is None else assigned
             if (not runtime or assigned_run and not child
                     or not (child or generation.get('id')) or not gate or not gate.current_valid
@@ -478,7 +559,8 @@ class Worker:
             # Neither approval nor generation identity is model-supplied.
             args = {key: value for key, value in args.items()
                     if key not in {"_coordinationApproval", "_generationId", "_configurationWait", "_workOrigin",
-                                   "_workDispatchGuarded", "_responseMode", "_childOrigin", "_runtimeOwnerId", "_mcpSkillAuthority"}}
+                                   "_workDispatchGuarded", "_responseMode", "_childOrigin", "_runtimeOwnerId",
+                                   "_mcpSkillAuthority", "_jobCallId"}}
             if operation == "dispatch" and args.get("action") == "smartTools.readResource":
                 policy = coordinator.get_capability("mcp.skills_policy")
                 if policy is not None:
@@ -487,21 +569,37 @@ class Worker:
                     recheck()
                     args["_mcpSkillAuthority"] = {"native": coordinator.session_id,
                                                  "revision": policy.authority_revision}
+            job_scope = None
             if assigned is None:
-                runtime = getattr(self, "runtime", None)
-                generation = getattr(runtime, "generation", None) or {}
-                args["_generationId"] = generation.get("id")
+                job_call = self._current_job_call()
+                if job_call is not None:
+                    dispatch = getattr(coordinator, '_tool_dispatch_contexts', {}).get(asyncio.current_task())
+                    if ((operation == 'work.effect.check' and args.get('toolCallId') != job_call)
+                            or (dispatch is not None and dispatch.get('tool_call_id') != job_call)):
+                        raise ValueError('The originating background job execution scope is no longer valid.')
+                    job_scope = self._job_assignment(job_call)
+                    if job_scope is None:
+                        raise ValueError('The originating background job execution scope is no longer valid.')
+                    args["_generationId"] = job_scope["generationId"]
+                    if operation in {'work.effect.check', 'work.invocation.revalidate'}:
+                        args["_jobCallId"] = job_call
+                else:
+                    runtime = getattr(self, "runtime", None)
+                    generation = getattr(runtime, "generation", None) or {}
+                    args["_generationId"] = generation.get("id")
             elif origin_scope() is not None:
                 args['_generationId'] = assigned_generation
             if child := child_origin():
                 args['_childOrigin'] = child
-            all_inputs = ((getattr(getattr(self, 'runtime', None), 'generation', None) or {}).get('input_ids', [])
+            all_inputs = (job_scope['inputIds'] if job_scope is not None else
+                          (getattr(getattr(self, 'runtime', None), 'generation', None) or {}).get('input_ids', [])
                           if assigned is None else assigned)
             # Transport the complete native set, not the visual-context tail.
             # The host independently compares its canonical generation. Content
             # budgets must not truncate the identity used by that comparison.
             bound_ids = all_inputs if isinstance(all_inputs, list) else []
-            bound_context = self.context_bindings if assigned is None else assigned_context
+            bound_context = (job_scope['contextBindings'] if job_scope is not None else
+                             self.context_bindings if assigned is None else assigned_context)
             args = {**args, '_runtimeSessionId': coordinator.session_id,
                     '_inputBindings': [{'inputId': i, 'clientId': bound_context.get(i, {}).get('clientId')} for i in bound_ids],
                     '_inputClients': [bound_context.get(i, {}).get('clientId') for i in bound_ids]}
@@ -580,6 +678,8 @@ class Worker:
                 epoch, before = self.stop_revision, copy.deepcopy(arguments)
                 inputs = copy.deepcopy((generation or {}).get('input_ids'))
                 child_scope = child_origin()
+                job_call = self._current_job_call() if assigned is None else None
+                job_scope = None
                 if assigned_run and child_scope is None:
                     return {'allowed': False, 'effectAuthorized': False,
                             'code': 'work_execution_scope_invalid',
@@ -594,7 +694,16 @@ class Worker:
                     return {'allowed': False, 'effectAuthorized': False,
                             'code': 'work_execution_scope_invalid',
                             'reason': 'The conversation was stopped, cancelled, or is no longer active. The tool was not run.'}
-                if control is not None:
+                if assigned is None and job_call is not None:
+                    job_scope = (copy.deepcopy(self._job_assignment(job_call))
+                                 if (control is None and dispatch and dispatch.get('tool_call_id') == job_call)
+                                 else None)
+                    if job_scope is None:
+                        return {'allowed': False, 'effectAuthorized': False,
+                                'code': 'work_execution_scope_invalid',
+                                'reason': 'The originating background job execution scope is no longer valid. The tool was not run.'}
+                    identity = job_call
+                elif control is not None:
                     if not current_control():
                         return {'allowed': False, 'effectAuthorized': False,
                                 'code': 'work_execution_scope_invalid',
@@ -617,6 +726,8 @@ class Worker:
                     return {'allowed': False, 'effectAuthorized': False, 'checkFailure': 'connection'}
                 scope_changed = (self.runtime is not runtime
                         or (child_origin() != child_scope if child_scope else
+                            (self._current_job_call() != job_call
+                             or self._job_assignment(job_call) != job_scope) if job_scope else
                             runtime.generation is not generation or (generation or {}).get('input_ids') != inputs)
                         or not gate.current_valid or self.stop_revision != epoch
                         or runtime.closed or runtime.stop_requested or coordinator.cancellation.is_cancelled
@@ -650,21 +761,27 @@ class Worker:
                     if assignment['rootSessionId'] != self.session.coordinator.session_id:
                         raise ValueError('Saved child assignment belongs to another root.')
                 elif assigned is None:
-                    generation = getattr(self.runtime, 'generation', None) or {}
-                    inputs = list(generation.get('input_ids', []))
-                    context = {i: copy.deepcopy(self.context_bindings[i]) for i in inputs if i in self.context_bindings}
-                    assignment = {'rootSessionId': self.session.coordinator.session_id,
-                        'inputIds': inputs, 'contextBindings': context,
-                        'generationId': generation.get('id'), 'stopRevision': self.stop_revision,
-                        'execution': {key: generation.get(key, (self.start_config or {}).get(key, 0)) for key in
-                         ('interruptionRevision', 'executionRevision', 'configurationPendingRevision')},
-                        'task': {key: (self.session.coordinator.session_state.get('task') or {}).get(key)
-                         for key in ('id', 'revision', 'status')}}
+                    job_call = self._current_job_call()
+                    if job_call is not None:
+                        dispatch = getattr(coordinator, '_tool_dispatch_contexts', {}).get(asyncio.current_task())
+                        if dispatch is not None and dispatch.get('tool_call_id') != job_call:
+                            raise ValueError('The originating background job execution scope does not match the active tool dispatch.')
+                        assignment = self._job_assignment(job_call)
+                        if assignment is None:
+                            raise ValueError('The originating background job execution scope is no longer valid to admit this child.')
+                    else:
+                        assignment = self._capture_generation_assignment()
+                        if assignment is None:
+                            raise ValueError('No active execution generation or delivered inputs are available to admit this child.')
                 else:
                     assignment = {'rootSessionId': self.session.coordinator.session_id,
                         'inputIds': assigned, 'contextBindings': assigned_context,
                         'generationId': assigned_generation, 'stopRevision': assigned_stop,
                         'execution': assigned_execution, 'task': assigned_task}
+                if (not isinstance(assignment.get('generationId'), str) or not assignment['generationId']
+                        or not isinstance(assignment.get('inputIds'), list) or not assignment['inputIds']
+                        or any(not isinstance(i, str) or not i for i in assignment['inputIds'])):
+                    raise ValueError('No active execution generation or delivered inputs are available to admit this child.')
                 assignment = copy.deepcopy(assignment)
                 async def install_child_access(child_coordinator):
                     from amplifier_web.app_guidance import install_app_access
@@ -780,6 +897,29 @@ class Worker:
         if self.naming:self.naming.observe(event)
         if self.telemetry:
             self.telemetry.lifecycle(event)
+        if root_generation and event.get('type') == 'job.queued' and event.get('call_id'):
+            call_id = event['call_id']
+            if call_id in self.job_assignments:
+                self.job_assignments[call_id] = {
+                    'assignment': None, 'jobId': None, 'tool': None, 'conflicted': True}
+            else:
+                captured = self._capture_generation_assignment()
+                if captured is not None:
+                    self.job_assignments[call_id] = {
+                        'assignment': captured,
+                        'jobId': event['job_id'] if isinstance(event.get('job_id'), str) and event['job_id'] else None,
+                        'tool': event['tool'] if isinstance(event.get('tool'), str) and event['tool'] else None,
+                        'conflicted': False,
+                    }
+                    while len(self.job_assignments) > 256:
+                        self.job_assignments.pop(next(iter(self.job_assignments)))
+        elif root_generation and event.get('type') in {'job.returned', 'job.failed', 'job.cancelled'} and event.get('call_id'):
+            call_id = event['call_id']
+            existing = self.job_assignments.get(call_id)
+            if (not isinstance(existing, dict)
+                    or (not existing.get('conflicted')
+                        and (not existing.get('jobId') or event.get('job_id') == existing.get('jobId')))):
+                self.job_assignments.pop(call_id, None)
         loop = self.session.coordinator.get("orchestrator") if self.session else None
         if event.get("type", "").startswith("job.") and loop:
             job = loop.jobs.get(event.get("job_id"), {})
@@ -1688,6 +1828,7 @@ class Worker:
             return
         if op == "stop":
             self.stop_revision += 1
+            self.job_assignments.clear()
             if self.suspension:
                 self.suspension.finish('cancelled')
             if self.session:

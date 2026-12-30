@@ -4,8 +4,12 @@ This is private worker provenance, not a model-provided permission or a durable
 lease. The worker checks its actual child coordinator/run before sending it; the
 host binds it to the still-current process and checks current execution controls.
 """
+from contextvars import ContextVar
+
 from .collaboration import BINDING, PRINCIPAL
 from .task_binding import dependency_blocked
+
+QUEUED_DELEGATE = ContextVar('workspace_work_queued_delegate', default=None)
 
 
 def live_assignment(service, source, *, child_id=None, explain=False):
@@ -97,6 +101,10 @@ def current(service, source, *, child_id=None, explain=False):
 
 def generation(service, source):
     origin = current(service, source)
-    return ({'id': origin['generationId'], 'inputIds': list(origin['inputIds']),
-             'interruptionRevision': origin['interruptionRevision'], 'terminal': False}
-            if origin else source.get('collaborationGeneration') or {})
+    if origin:
+        return {'id': origin['generationId'], 'inputIds': list(origin['inputIds']),
+                'interruptionRevision': origin['interruptionRevision'], 'terminal': False}
+    queued = QUEUED_DELEGATE.get()
+    if queued and queued[0] == source['id']:
+        return queued[1]
+    return source.get('collaborationGeneration') or {}
