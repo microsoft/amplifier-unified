@@ -253,13 +253,13 @@ def page(session, part, before=None, group=None, revision=None, *, resolver=None
     selected = rows[start:end]
     annotation_source = {'messageAnnotations': display_annotations(session, (row.get('id') for row in selected))} if part == 'messages' else session
     if part == 'messages':
-        from .peer_attribution import derive
+        from .peer_attribution import copy_derived, derive
         selected = derive(session, selected, resolver)
     items=[]
     for row in selected:
         item=compact(annotate(annotation_source, row, status_source=session) if part == 'messages' else row,session['id'],part,None if part=='messages' else SUMMARY_LIMIT)
-        if part == 'messages' and row.get('attribution'):
-            item['attribution'] = row['attribution']
+        if part == 'messages':
+            copy_derived(row, item)
         items.append(item)
     if part == 'messages':
         enrich_recovery(session, items)

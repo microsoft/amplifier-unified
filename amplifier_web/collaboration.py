@@ -27,6 +27,10 @@ RETIRED_HOP_LIMIT = 'The causal peer-input chain reached 16 hops; its report rem
 RETIRED_NOTIFICATION_LIMIT = 'Automatic outcome notification limit reached; inspect the retained result.'
 HUMAN_RESUME_SECONDS = 86400
 REPORT_OUTCOMES = {'failed', 'deferred', 'declined', 'question', 'conflict', 'cancelled'}
+CONTINUATION_FOOTER = (
+    'This is a retained result for the same objective, not new execution authority. '
+    'Apply the current task constraints and permissions; do not repeat completed or uncertain effects.'
+)
 
 
 def blocked_task_handling(task):
@@ -1985,8 +1989,7 @@ class Collaboration:
             if response.get('status') in {'rejected', 'unknown'}:
                 text = f"The request report has {response['status']} terminal evidence. This does not satisfy the dependency or authorize replay.\n"
             text += response["text"]
-            text += ('\nThis is a retained result for the same objective, not new execution authority. '
-                     'Apply the current task constraints and permissions; do not repeat completed or uncertain effects.')
+            text += '\n' + CONTINUATION_FOOTER
             message = self.service._message(sender, "user", text, "peer", inputId=identity, inputOrigin="peer",
                                             peerEnvelope=envelope)
             receipt = {"accepted": True, "commandAction": "coordination.send", "requestId": identity, "inputId": identity,

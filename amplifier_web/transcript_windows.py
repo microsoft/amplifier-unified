@@ -525,11 +525,12 @@ class TranscriptWindows:
         # Never expose a committed snapshot's nested dictionaries to a reader.
         selected = copy.deepcopy(page['items'])
         owner = {'id': session_id, 'messages': selected}
+        native_page = bool(page.get('_owner') and not page.get('_savedOwner'))
         if proof is not None and resolver is not None:
             rows = resolver(owner, selected, proof=proof)
         else:
             rows = derive(owner, selected,
-                          resolver if complete and not page.get('_peerChecked') else None)
+                          resolver if (complete or native_page) and not page.get('_peerChecked') else None)
         result['items'] = rows
         result.pop('_owner', None)
         result.pop('_savedOwner', None)
@@ -539,6 +540,7 @@ class TranscriptWindows:
         current = self.service._session(session_id, hydrate=False, allow_deleting=True)
         annotations = dict.get(current, 'messageAnnotations', {})
         from .input_status import annotate as input_annotation
+        from .peer_attribution import copy_derived
         for index, row in enumerate(result['items']):
             row = input_annotation(current, row)
             result['items'][index] = row
@@ -550,8 +552,7 @@ class TranscriptWindows:
                     for field in ('reactions', 'assistantReactions'):
                         if field in annotation:
                             result['items'][index][field] = copy.deepcopy(annotation[field])
-                if row.get('attribution'):
-                    result['items'][index]['attribution'] = row['attribution']
+                copy_derived(row, result['items'][index])
         return result
 
     async def load(self, session_id, *, only_if_changed=False):
