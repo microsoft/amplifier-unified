@@ -726,6 +726,9 @@ def persist(home, state, cache, *, session_ids=None, by_id=None, references=None
                 from .presentation_files import atomic_write
                 atomic_write(path, text)
                 _record_view_witness(cache, path, text)
+            # For DB-backed external conversations (write_sidecar=False), cache tracks
+            # the last persisted text for $viewPayload reuse rather than an on-disk
+            # sidecar; callers must not share one cache across DB-backed and DB-less calls.
             cache[cache_key] = text
         # Passive owner checks need present scalar facts without loading the view
         # body. Do not invent defaults or backfill older sparse references.

@@ -1058,8 +1058,8 @@ def test_request_error_info_preserves_env_secret_replacement_and_bounded_runtime
     assert elapsed < 0.5
 
 
-async def test_external_view_persists_via_sqlite_payload_without_sidecar_and_reuses_cache(app_factory, tmp_path):
-    from amplifier_web import cold_display, state_records
+async def test_external_view_persists_via_sqlite_payload_without_sidecar_and_reuses_cache(app_factory, tmp_path, monkeypatch):
+    from amplifier_web import cold_display, resource_files, state_records
 
     app = app_factory()
     session = await create(app, tmp_path)
@@ -1067,13 +1067,24 @@ async def test_external_view_persists_via_sqlite_payload_without_sidecar_and_reu
     await send(app, session, 'hello sqlite', 'ext-sqlite-1')
 
     assert not (app.data_dir / 'external-conversations').exists()
+    cache_key = str(view_path(app.data_dir, session))
+    assert cache_key in app._view_cache
     descriptor = next(row for row in state_records.load(app.db)['sessions'] if row['id'] == sid)
     assert descriptor.get('$view') == 1 and isinstance(descriptor.get('$viewPayload'), dict)
     saved_view = cold_display.load(app.db, descriptor['$viewPayload'])
     assert [row['text'] for row in saved_view['messages']] == ['hello sqlite', 'Reply: hello sqlite']
 
-    # An unchanged save reuses the exact committed $viewPayload pointer and still writes no sidecar.
+    # An unchanged save hits _view_cache, skips resource_files.put_prepared, and writes no sidecar.
+    put_calls = []
+    real_put_prepared = resource_files.put_prepared
+
+    def spy_put_prepared(db, prepared):
+        put_calls.append(prepared.digest)
+        return real_put_prepared(db, prepared)
+
+    monkeypatch.setattr(resource_files, 'put_prepared', spy_put_prepared)
     app._save(session_ids={sid})
+    assert put_calls == []
     descriptor_after = next(row for row in state_records.load(app.db)['sessions'] if row['id'] == sid)
     assert descriptor_after['$viewPayload'] == descriptor['$viewPayload']
     assert not (app.data_dir / 'external-conversations').exists()
@@ -1081,32 +1092,38 @@ async def test_external_view_persists_via_sqlite_payload_without_sidecar_and_reu
 
 
 async def test_external_legacy_view_json_hydrates_read_only_and_promotes_to_sqlite_payload(app_factory, tmp_path):
+    import sqlite3
     from amplifier_web import cold_display, state_records
 
     app = app_factory()
     session = await create(app, tmp_path)
     sid = session['id']
-    await send(app, session, 'legacy turn', 'ext-legacy-1')
+    await send(app, session, 'original sqlite turn', 'ext-legacy-1')
 
-    # Simulate a pre-PR-2D state_records row with '$view': 1, no '$viewPayload', and a legacy view.json on disk.
     descriptor = next(row for row in state_records.load(app.db)['sessions'] if row['id'] == sid)
     legacy_payload = cold_display.load(app.db, descriptor['$viewPayload'])
+    legacy_payload['messages'][0]['text'] = 'only in legacy view.json'
     legacy_file = view_path(app.data_dir, session)
+    db_path = app.data_dir / 'app.sqlite3'
+    await app.close()
+
+    # Strip $viewPayload after close() so reopen truly exercises hydrate()'s legacy file branch.
     legacy_file.parent.mkdir(parents=True, exist_ok=True)
     legacy_text = json.dumps(legacy_payload, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
     legacy_file.write_text(legacy_text, encoding='utf-8')
-    legacy_descriptor = {k: v for k, v in descriptor.items() if k != '$viewPayload'}
-    app.db.execute(
-        "UPDATE state_records SET value=? WHERE kind='session' AND id=?",
-        (json.dumps(legacy_descriptor), sid),
-    )
-    app.db.commit()
-    await app.close()
+    with sqlite3.connect(db_path) as conn:
+        raw = conn.execute("SELECT value FROM state_records WHERE kind='session' AND id=?", (sid,)).fetchone()[0]
+        legacy_descriptor = {k: v for k, v in json.loads(raw).items() if k != '$viewPayload'}
+        conn.execute(
+            "UPDATE state_records SET value=? WHERE kind='session' AND id=?",
+            (json.dumps(legacy_descriptor), sid),
+        )
+        conn.commit()
 
     reopened = app_factory()
     reopened.server_config = {'externalAgents': [peer(tmp_path)]}
     restored = reopened._session(sid)
-    assert [row['text'] for row in restored['messages']] == ['legacy turn', 'Reply: legacy turn']
+    assert [row['text'] for row in restored['messages']] == ['only in legacy view.json', 'Reply: original sqlite turn']
 
     # Mutating and saving promotes the conversation to $viewPayload without touching the legacy view.json file.
     await reopened.dispatch('session.rename', {'id': sid, 'title': 'Promoted external chat'})

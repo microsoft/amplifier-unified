@@ -13,9 +13,9 @@ execution session, tools, model and private context. A singleton's
 it never becomes `runtimeSessionId`, `nativeProject`
 or `nativeIdentity`. Launch arguments and enrollment secrets are not public chat
 metadata. Host-owned messages persist through the shared SQLite `$viewPayload`
-resource store rather than a fictitious native session (with read-only legacy
-fallback to `external-conversations/<host-id-digest>/view.json` for pre-upgrade
-conversations).
+resource store rather than a fictitious native session (with read-only fallback
+to legacy `external-conversations/<host-id-digest>/view.json` files when
+`$viewPayload` is absent).
 
 ## Operator setup
 
