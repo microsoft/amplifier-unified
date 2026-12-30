@@ -44,6 +44,7 @@ def snapshot(session, message_id):
     return {**{key: copy.deepcopy(dict.get(session, key)) for key in FIELDS},
             'sessionKind': copy.deepcopy(dict.get(session, 'sessionKind', 'root')),
             'coldMessages': copy.deepcopy(dict.get(session, '_coldFields', {}).get('messages')),
+            'coldMessagesGeneration': getattr(session, '_sqlite_messages_generation', None),
             'claimants': [{key: copy.deepcopy(row.get(key)) for key in
                            ('id', 'role', 'nativeIndex', 'nativeMessageId', 'source', 'text',
                             'observation', 'observation_id')} for row in aliases],
@@ -69,7 +70,11 @@ def detached(db, value):
     if not isinstance(reference, dict):
         raise ValueError(ERROR)
     if message_store.is_sqlite_reference(reference):
-        return message_store.detach(db, reference, owner=value.get('id'))
+        return message_store.detach(
+            db, reference,
+            owner=value.get('id'),
+            expected_generation=value.get('coldMessagesGeneration'),
+        )
     if '$resource' not in reference:
         raise ValueError(ERROR)
     return detach(db, reference['$resource'])

@@ -7,14 +7,14 @@ paging.
 """
 from __future__ import annotations
 
+from collections.abc import Iterator
+from dataclasses import dataclass
 import hashlib
 import json
 import logging
 import os
-import sqlite3
-from collections.abc import Iterator
-from dataclasses import dataclass
 from pathlib import Path
+import sqlite3
 from typing import Any
 
 from .saved_message_window import MAX_BYTES, MAX_RECORD, RAW_LIMIT
@@ -24,7 +24,6 @@ _LOG = logging.getLogger(__name__)
 PROJECTION_VERSION = 1
 ROW_COUNT_THRESHOLD = 100
 TEXT_BYTES_THRESHOLD = 16_000
-_STREAM_CHUNK_ROWS = 64
 _WINDOW_CHUNK_ROWS = 32
 _DEFAULT_MAX_SCAN_ROWS = 100_000
 _TAMPER_ERROR = 'The saved display payload changed. Its files were preserved.'
@@ -265,11 +264,11 @@ def _sync_in_place(db, session_id: str, meta, encoded_rows: list) -> dict:
             'VALUES (?, ?, ?, ?, ?, ?)',
             upserts,
         )
-    if old_count > new_count:
-        db.execute(
-            'DELETE FROM session_message_rows WHERE session_id=? AND seq >= ?',
-            (session_id, new_count),
-        )
+    deleted = db.execute(
+        'DELETE FROM session_message_rows WHERE session_id=? AND seq >= ?',
+        (session_id, new_count),
+    ).rowcount
+    if deleted > 0:
         changed = True
     if changed or old_count != new_count:
         db.execute(
@@ -487,13 +486,16 @@ def _check_live_header(con, source: SqliteMessageSource) -> None:
 def iter_detached_rows(
     source: SqliteMessageSource,
     *,
-    max_scan_bytes: int = MAX_BYTES,
+    max_scan_bytes: int | None = MAX_BYTES,
     max_rows: int = _DEFAULT_MAX_SCAN_ROWS,
 ) -> Iterator[dict]:
-    """Bounded, integrity-checked streaming scan of a detached SQLite message source.
+    """Bounded, integrity-checked row-by-row streaming scan of a detached SQLite source.
 
-    Enforces ``max_rows`` and ``max_scan_bytes`` before fetching row bodies and
-    streams rows in small chunks so callers never materialize full history in RAM.
+    Pins one SQLite MVCC read snapshot (``BEGIN``) across header check, aggregate
+    budget check, and ordered cursor iteration so concurrent writers cannot tear
+    metadata vs body sizes, then verifies the live header again after ending the
+    snapshot. Set ``max_scan_bytes=None`` for callers that stream arbitrary-size
+    histories (media alias discovery and chat reference qualification).
     """
     if source.row_count > max_rows:
         raise ValueError('Saved message scan exceeds the row budget.')
@@ -506,8 +508,10 @@ def iter_detached_rows(
         for expected_seq, (seq, byte_len, row_hash, text) in enumerate(source.inline_rows):
             if seq != expected_seq:
                 raise ValueError('Saved message records are incomplete or out of sequence.')
+            if type(byte_len) is not int or byte_len < 0:
+                raise ValueError(_TAMPER_ERROR)
             scanned += byte_len
-            if scanned > max_scan_bytes:
+            if max_scan_bytes is not None and scanned > max_scan_bytes:
                 raise ValueError('Saved message scan exceeds the byte budget.')
             encoded = _verify_stored_bytes(text, byte_len, row_hash)
             try:
@@ -519,43 +523,48 @@ def iter_detached_rows(
 
     con = _open_readonly(source.db_path)
     try:
+        con.execute('BEGIN')
         _check_live_header(con, source)
         stats = con.execute(
-            'SELECT COUNT(*), COALESCE(SUM(byte_len), 0) '
+            'SELECT COUNT(*), COALESCE(SUM(byte_len), 0), '
+            'COALESCE(SUM(LENGTH(CAST(value AS BLOB))), 0) '
             'FROM session_message_rows WHERE session_id=?',
             (source.session_id,),
         ).fetchone()
-        count, total_bytes = int(stats[0]), int(stats[1])
+        count, total_bytes, actual_bytes = int(stats[0]), int(stats[1]), int(stats[2])
         if count != source.row_count:
             raise ValueError('Saved message records are incomplete or out of sequence.')
         if count > max_rows:
             raise ValueError('Saved message scan exceeds the row budget.')
-        if total_bytes > max_scan_bytes:
+        if max_scan_bytes is not None and (total_bytes > max_scan_bytes or actual_bytes > max_scan_bytes):
             raise ValueError('Saved message scan exceeds the byte budget.')
 
         next_seq = 0
         scanned = 0
-        while next_seq < source.row_count:
-            batch = con.execute(
-                'SELECT seq, byte_len, row_hash, value FROM session_message_rows '
-                'WHERE session_id=? AND seq >= ? ORDER BY seq LIMIT ?',
-                (source.session_id, next_seq, _STREAM_CHUNK_ROWS),
-            ).fetchall()
-            if not batch:
+        cursor = con.execute(
+            'SELECT seq, byte_len, row_hash, value FROM session_message_rows '
+            'WHERE session_id=? ORDER BY seq',
+            (source.session_id,),
+        )
+        for seq, byte_len, row_hash, text in cursor:
+            if seq != next_seq:
                 raise ValueError('Saved message records are incomplete or out of sequence.')
-            for seq, byte_len, row_hash, text in batch:
-                if seq != next_seq:
-                    raise ValueError('Saved message records are incomplete or out of sequence.')
-                next_seq += 1
-                scanned += byte_len
-                if scanned > max_scan_bytes:
-                    raise ValueError('Saved message scan exceeds the byte budget.')
-                encoded = _verify_stored_bytes(text, byte_len, row_hash)
-                try:
-                    row = json.loads(encoded)
-                except json.JSONDecodeError as exc:
-                    raise ValueError(_TAMPER_ERROR) from exc
-                yield row
+            next_seq += 1
+            if type(byte_len) is not int or byte_len < 0:
+                raise ValueError(_TAMPER_ERROR)
+            scanned += byte_len
+            if max_scan_bytes is not None and scanned > max_scan_bytes:
+                raise ValueError('Saved message scan exceeds the byte budget.')
+            encoded = _verify_stored_bytes(text, byte_len, row_hash)
+            try:
+                row = json.loads(encoded)
+            except json.JSONDecodeError as exc:
+                raise ValueError(_TAMPER_ERROR) from exc
+            yield row
+        if next_seq != source.row_count:
+            raise ValueError('Saved message records are incomplete or out of sequence.')
+        # End the pinned MVCC snapshot and re-verify against the latest committed header.
+        con.rollback()
         _check_live_header(con, source)
     except sqlite3.Error as exc:
         raise ValueError('Saved message records are unavailable.') from exc
@@ -566,7 +575,7 @@ def iter_detached_rows(
 def _fetch_window_batch(
     con, source: SqliteMessageSource, end: int, fetch_limit: int, byte_budget: int, examined_so_far: int,
 ) -> list[tuple[int, int, str, str | None]]:
-    """Two-phase metadata-then-body fetch bounded strictly by ``byte_budget``."""
+    """Two-phase metadata-then-body fetch inside a pinned SQLite read snapshot."""
     if source.db_path is None:
         if source.inline_rows is None:
             raise ValueError('Saved message records are unavailable.')
@@ -576,7 +585,8 @@ def _fetch_window_batch(
             for seq, byte_len, row_hash, text in reversed(source.inline_rows[start:end])
         ]
     meta_rows = con.execute(
-        'SELECT seq, byte_len, row_hash FROM session_message_rows '
+        'SELECT seq, byte_len, LENGTH(CAST(value AS BLOB)), row_hash '
+        'FROM session_message_rows '
         'WHERE session_id=? AND seq < ? ORDER BY seq DESC LIMIT ?',
         (source.session_id, end, fetch_limit),
     ).fetchall()
@@ -585,27 +595,31 @@ def _fetch_window_batch(
     wanted_seqs: list[int] = []
     selected_meta: list[tuple[int, int, str]] = []
     used = 0
-    for idx, (seq, byte_len, row_hash) in enumerate(meta_rows):
+    for idx, (seq, byte_len, actual_len, row_hash) in enumerate(meta_rows):
         seq_i = int(seq)
-        blen = int(byte_len) if isinstance(byte_len, int) else -1
-        eff = min(blen, MAX_RECORD + 1) if blen >= 0 else 0
+        blen = int(byte_len) if type(byte_len) is int else -1
+        alen = int(actual_len) if type(actual_len) is int else -1
+        if blen < 0 or alen != blen:
+            raise ValueError(_TAMPER_ERROR)
+        eff = min(blen, MAX_RECORD + 1)
         if (examined_so_far + idx) > 0 and used + eff > byte_budget:
             break
         selected_meta.append((seq_i, blen, row_hash))
         used += eff
-        if 0 <= blen <= MAX_RECORD:
+        if blen <= MAX_RECORD:
             wanted_seqs.append(seq_i)
     bodies: dict[int, str] = {}
     if wanted_seqs:
         marks = ','.join('?' * len(wanted_seqs))
         for seq, text in con.execute(
-            f'SELECT seq, value FROM session_message_rows '
+            f'SELECT seq, CASE WHEN LENGTH(CAST(value AS BLOB)) <= ? THEN value ELSE NULL END '
+            f'FROM session_message_rows '
             f'WHERE session_id=? AND seq IN ({marks})',
-            [source.session_id, *wanted_seqs],
+            [MAX_RECORD, source.session_id, *wanted_seqs],
         ).fetchall():
             bodies[int(seq)] = text
     return [
-        (seq_i, blen, row_hash, bodies.get(seq_i) if 0 <= blen <= MAX_RECORD else None)
+        (seq_i, blen, row_hash, bodies.get(seq_i) if blen <= MAX_RECORD else None)
         for seq_i, blen, row_hash in selected_meta
     ]
 
@@ -717,11 +731,14 @@ def read_detached_window(
     con = _open_readonly(source.db_path) if source.db_path is not None else None
     try:
         if con is not None:
+            con.execute('BEGIN')
             _check_live_header(con, source)
         selected, gaps, cursor_end, scanned_bytes = _scan_window_rows(
             con, source, end, limit, contiguous,
         )
         if con is not None:
+            # End the pinned MVCC snapshot and re-verify against the latest committed header.
+            con.rollback()
             _check_live_header(con, source)
     except sqlite3.Error as exc:
         raise ValueError('Saved message records are unavailable.') from exc

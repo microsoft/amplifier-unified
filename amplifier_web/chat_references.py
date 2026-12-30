@@ -46,7 +46,7 @@ def qualified_bindings(proof):
                 raise ValueError('The saved assistant changed while qualifying its reference.')
             saved = {}
             matched = 0
-            for row in message_store.iter_detached_rows(source):
+            for row in message_store.iter_detached_rows(source, max_scan_bytes=None):
                 if isinstance(row, dict) and row.get('nativeIndex') == proof['fact'][3]:
                     matched += 1
                     if matched > 2:

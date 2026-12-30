@@ -409,9 +409,13 @@ def test_detached_generation_fence_enforced_across_windows_media_and_diagnostics
         exported = work_diagnostics.export_session(app, det)
         assert "messages" in exported["exportAvailability"]["unavailableFields"]
         assert "messages" not in exported
-        # media_message_identity.detached enforces session owner match.
+        # media_message_identity.detached enforces session owner match AND detached generation fence.
         with pytest.raises(ValueError, match="different owner"):
             media_message_identity.detached(app.db, {"id": "other-session", "coldMessages": ref})
+        stale_snap = media_message_identity.snapshot(det, "m-0")
+        assert stale_snap["coldMessagesGeneration"] == 1
+        with pytest.raises(ValueError, match="changed during selection"):
+            media_message_identity.detached(app.db, stale_snap)
     finally:
         app.db.close()
 
@@ -477,6 +481,128 @@ def test_failed_retirement_rollback_keeps_hot_messages_and_allows_retry(tmp_path
         assert not dict.__contains__(row, "messages")
         assert message_store.is_sqlite_reference(dict.get(row, MARKER)["messages"])
         assert row["messages"] == expected
+    finally:
+        app.db.close()
+
+
+def test_concurrent_writer_cannot_defeat_window_byte_budget_under_mvcc_snapshot(tmp_path: Path, monkeypatch):
+    app = AppService(tmp_path / "state", workspace=tmp_path, runtime=Runtime())
+    try:
+        sid = "sess-mvcc"
+        messages = [_make_message(i, payload_chars=20) for i in range(5)]
+        ref = message_store.sync_messages(app.db, sid, messages)
+        app.db.commit()
+        src = message_store.detach(app.db, ref, owner=sid)
+
+        # Inject a concurrent writer replacing row 4 with an oversized 9 MiB message right after
+        # the read-only MVCC snapshot begins; the pinned snapshot must still read only the small
+        # committed row (never transferring 9 MiB) and then fail loud on the post-snapshot check.
+        real_open = message_store._open_readonly
+        mutated = False
+        max_seen_bytes = 0
+        real_decode = message_store._decode_window_row
+
+        def spy_decode(seq, byte_len, row_hash, text):
+            nonlocal mutated, max_seen_bytes
+            if text is not None:
+                max_seen_bytes = max(max_seen_bytes, len(text.encode("utf-8")))
+            if not mutated:
+                mutated = True
+                bigger = copy.deepcopy(messages)
+                bigger[-1]["text"] = "Z" * (9 * 1024 * 1024)
+                message_store.sync_messages(app.db, sid, bigger, existing_ref=ref)
+                app.db.commit()
+            return real_decode(seq, byte_len, row_hash, text)
+
+        monkeypatch.setattr(message_store, "_open_readonly", real_open)
+        monkeypatch.setattr(message_store, "_decode_window_row", spy_decode)
+
+        with pytest.raises(ValueError, match="changed during selection"):
+            message_store.read_detached_window(
+                src, app.history.windows.reader, session_id=sid, fence=0, limit=5,
+            )
+        assert mutated is True
+        assert max_seen_bytes < 1024, "MVCC read snapshot must never transfer concurrent 9 MiB replacement"
+    finally:
+        app.db.close()
+
+
+def test_over_8mib_cold_sqlite_history_resolves_media_aliases_and_chat_references(tmp_path: Path):
+    import hashlib
+
+    from amplifier_web.automatic_history import display_identity
+    from amplifier_web.chat_references import qualified_bindings
+    from amplifier_web.media_saved_aliases import SavedAliases
+
+    app = AppService(tmp_path / "state", workspace=tmp_path, runtime=Runtime())
+    try:
+        sid = "sess-large-media"
+        session_meta = {
+            "id": sid,
+            "nativeIdentity": sid,
+            "nativeProject": "proj-large",
+            "historyManaged": False,
+            "nativeRevision": [1, 1],
+        }
+        target_text = "Verified assistant answer in a >8 MiB history."
+        canonical_id = display_identity(session_meta, 0, "assistant", target_text)
+        # Build ~9.5 MiB total saved SQLite messages (> 8 MiB MAX_BYTES).
+        messages = [
+            {"id": "web-alias-0", "role": "assistant", "nativeIndex": 0, "text": target_text},
+            *[_make_message(i + 1, payload_chars=256 * 1024) for i in range(38)],
+        ]
+        ref = message_store.sync_messages(app.db, sid, messages)
+        app.db.commit()
+        src = message_store.detach(app.db, ref, owner=sid)
+
+        facts = [(canonical_id, "assistant", True, 0, None, canonical_id)]
+        aliases = SavedAliases()
+        fact, sig = aliases.resolve(src, session_meta, "web-alias-0", [1, 1], facts)
+        assert fact == facts[0]
+        assert sig == src.signature
+
+        proof = {
+            "snapshot": {"rows": []},
+            "fact": fact,
+            "detached": src,
+            "signature": sig,
+            "residentClaimants": [],
+        }
+        bindings = qualified_bindings(proof)
+        assert bindings["web-alias-0"] == hashlib.sha256(target_text.encode()).hexdigest()
+    finally:
+        app.db.close()
+
+
+def test_stray_row_repaired_on_sync_and_non_int_byte_len_raises_value_error(tmp_path: Path):
+    app = AppService(tmp_path / "state", workspace=tmp_path, runtime=Runtime())
+    try:
+        sid = "sess-stray"
+        messages = [_make_message(i) for i in range(4)]
+        ref = message_store.sync_messages(app.db, sid, messages)
+        app.db.commit()
+
+        # Inject a stray row beyond row_count and verify _sync_in_place repairs it unconditionally.
+        app.db.execute(
+            "INSERT INTO session_message_rows(session_id, seq, message_id, row_hash, byte_len, value) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (sid, 9, "stray", "0" * 32, 2, "{}"),
+        )
+        app.db.commit()
+        ref2 = message_store.sync_messages(app.db, sid, messages, existing_ref=ref)
+        app.db.commit()
+        assert app.db.execute("SELECT COUNT(*) FROM session_message_rows WHERE session_id=?", (sid,)).fetchone()[0] == 4
+        assert message_store.load_messages(app.db, ref2, owner=sid) == messages
+
+        # Tampering byte_len to a non-int raises ValueError (never TypeError).
+        src = message_store.detach(app.db, ref2, owner=sid)
+        bad_src = message_store.SqliteMessageSource(
+            db_path=None, session_id=sid, incarnation=src.incarnation,
+            generation=src.generation, row_count=1,
+            inline_rows=((0, "bad", "0" * 32, "{}"),),  # type: ignore[arg-type]
+        )
+        with pytest.raises(ValueError, match="display payload changed"):
+            list(message_store.iter_detached_rows(bad_src))
     finally:
         app.db.close()
 

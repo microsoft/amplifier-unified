@@ -354,7 +354,7 @@ def _discover_sqlite(source, value, message_id, facts):
         return display_identity(value, row['nativeIndex'], row.get('role') or '', text)
 
     requested = []
-    for row in message_store.iter_detached_rows(source):
+    for row in message_store.iter_detached_rows(source, max_scan_bytes=None):
         if not isinstance(row, dict):
             raise ValueError(ERROR)
         if row.get('id') == message_id:
@@ -369,7 +369,7 @@ def _discover_sqlite(source, value, message_id, facts):
         raise ValueError(ERROR)
     fact = matches[0]
     claimants = []
-    for row in message_store.iter_detached_rows(source):
+    for row in message_store.iter_detached_rows(source, max_scan_bytes=None):
         if not isinstance(row, dict):
             raise ValueError(ERROR)
         if (row.get('id') in (message_id, fact[0]) or row.get('nativeIndex') == fact[3]
@@ -397,7 +397,7 @@ def _discover_sqlite(source, value, message_id, facts):
         raise ValueError(ERROR)
     if aliases:
         count = 0
-        for row in message_store.iter_detached_rows(source):
+        for row in message_store.iter_detached_rows(source, max_scan_bytes=None):
             if isinstance(row, dict) and row.get('id') in aliases:
                 count += 1
                 if count > 1:
