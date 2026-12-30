@@ -4,12 +4,25 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>Amplifier</title>
         <item>
-            <title>0.1.37</title>
-            <pubDate>Sat, 19 Dec 2026 10:54:42 +0000</pubDate>
-            <sparkle:version>38</sparkle:version>
-            <sparkle:shortVersionString>0.1.37</sparkle:shortVersionString>
+            <title>0.1.38</title>
+            <pubDate>Wed, 30 Dec 2026 00:38:56 +0000</pubDate>
+            <sparkle:version>39</sparkle:version>
+            <sparkle:shortVersionString>0.1.38</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-            <description sparkle:format="markdown"><![CDATA[# Amplifier for Mac 0.1.37
+            <description sparkle:format="markdown"><![CDATA[# Amplifier for Mac 0.1.38
+
+Fixes `Tab` and `Shift+Tab` keyboard focus wrap inside the workspace window so
+focus loops cleanly inside the page without landing on a dead `BODY` stop
+between the composer and the sidebar (#142), and adds an opt-in **Safari Web
+Inspector** debug toggle for `WKWebView` inspection (#137).
+
+Also hardens release appcast URL normalization and tag/version validation
+(#136, #140), and bootstraps the updated **Amplifier 0.145.31** host with
+`Cmd+1..9` global chat switching, default composer focus, conditional chat-title
+Tab focus, and list Backspace/Delete fixes. Your existing chats, settings and
+saved connections stay in place.
+
+# Amplifier for Mac 0.1.37
 
 Adds a floating, non-activating **Approve / Deny** overlay when Amplifier is in
 the background so you can review ordinary tool permission prompts right over
@@ -525,10 +538,10 @@ Source and native component qualification are recorded in
 Signed-candidate installation and upgrade qualification must complete before
 this release is published. A development build is not the public installer.
 ]]></description>
-            <enclosure url="https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.37/Amplifier-macOS-thin.zip" length="152607300" type="application/octet-stream" sparkle:edSignature="96fTIpeQBzQUHfH3zLNd0JQun5HprZZOI8Ux4fL2SKPDrtyWl2HK8aykiVxacGFYh1JSxVA/4+Wh4P+2V7GmDg=="></enclosure>
+            <enclosure url="https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.38/Amplifier-macOS-thin.zip" length="152634502" type="application/octet-stream" sparkle:edSignature="sMdjcUhkgfTEhrZGisYTyq7mer23RpyfcY3NLRbK0z3NE0MrFnK+BcTgTWbWNl+LsttX621d+7/vnnsJjUTKAQ=="></enclosure>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: epYTKy/dJH+xCyrmmxPzQeYTeOww0Wvg0PffFsXhvmS64VoZ/Gl8zkvv/YMHLb4lAA8CvZ0UT1/EneoVO9VADg==
-length: 27339
+edSignature: IjEJysruN/C4Iy/J3H5mop77kdwrUXMZPpu4zQ1H+9jbph1SHtjSSQ0sHldSWDJ3G0us+t4UvHLq3JSdPBOQCw==
+length: 27999
 -->
