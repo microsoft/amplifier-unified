@@ -349,7 +349,7 @@ def _flatten_origin_inputs(lineage, origin_inputs, interruption, *, forbid=None)
     return leaves or None
 
 
-def _observe_work_lineage(session, kind, payload):
+def _observe_work_lineage(session, kind, payload, *, task=None):
     interruption = session.get('interruptionRevision', 0)
     existing = session.get('_workObservationLineage')
     if isinstance(existing, dict) and existing.get('interruptionRevision') != interruption:
@@ -386,12 +386,14 @@ def _observe_work_lineage(session, kind, payload):
                     _bound_lineage_table(lineage['generations'])
                 raw_tool = payload.get('tool')
                 tool = raw_tool if isinstance(raw_tool, str) and 1 <= len(raw_tool) <= 200 else None
+                task_binding = {key: (task or {}).get(key) for key in ('id', 'revision', 'status')}
                 lineage['jobs'][call_id] = {
                     'producer': 'amplifier-delegate',
                     'jobId': job_id,
                     'tool': tool,
                     'generationId': gen_id,
                     'interruptionRevision': interruption,
+                    'taskBinding': task_binding,
                     'settled': False,
                     'conflicted': False,
                 }
@@ -488,7 +490,7 @@ def queued_delegate_generation(service, source, *, call_id, tool_name='delegate'
             or service.assignments.blocked(source)):
         return None
     task = service.coordination.task(source['id'])
-    if task and (task.get('status') in {'paused', 'completed'}
+    if task and (task.get('status') in {'paused', 'cancelled'}
                  or task.get('status') == 'blocked' and not dependency_blocked(task)):
         return None
     lineage = source.get('_workObservationLineage')
@@ -501,6 +503,16 @@ def queued_delegate_generation(service, source, *, call_id, tool_name='delegate'
             or job.get('settled') is not False
             or job.get('interruptionRevision') != interruption):
         return None
+    if task and task.get('status') == 'completed':
+        # Mirror child_execution.live_assignment(): a completed objective can be
+        # retained history for fresh admitted work, while completing a task (or
+        # changing its id/revision) after job.queued still fences this delegate.
+        captured = job.get('taskBinding')
+        if (not isinstance(captured, dict) or not task.get('id')
+                or type(task.get('revision')) is not int or task['revision'] < 1
+                or type(captured.get('revision')) is not int
+                or any(captured.get(key) != task.get(key) for key in ('id', 'revision', 'status'))):
+            return None
     origin_gen_id = job.get('generationId')
     if not isinstance(origin_gen_id, str) or not origin_gen_id or binding.get('_generationId') != origin_gen_id:
         return None
@@ -1937,7 +1949,7 @@ class Collaboration:
             if payload.get('status') != 'paused':
                 session.pop('_workObservationLineage', None)
             return changed
-        _observe_work_lineage(session, kind, payload)
+        _observe_work_lineage(session, kind, payload, task=self.service.coordination.task(session['id']))
         if kind == "runtime.collaboration_checkpoint":
             active = session.get("collaborationGeneration") or {}
             if (payload.get("sessionId") == session["id"] and payload.get("rootSessionId") == session["id"]

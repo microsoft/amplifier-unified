@@ -1118,3 +1118,202 @@ async def test_case_6_ordinary_non_work_chat_clear_diagnostics_and_dto_validity(
     work2 = await current_work(app, owner)
     assert work2['required']['reason'] == 'No commissioned Work applies to this invocation; ordinary permissions govern.'
     assert _valid_required(work2['required'])
+
+
+# ---------------------------------------------------------------------------
+# Case 7: Task-binding parity with child_execution.live_assignment() +
+#         fail-closed work.invocation.revalidate on invalid _jobCallId
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('chat_kind', ['ordinary', 'commissioned_full'])
+async def test_case_7_completed_task_at_job_queued_allows_bg_delegate_live_and_after_g1_finishes(
+    app, monkeypatch, chat_kind,
+):
+    from test_full_work_authority import commissioned_full
+
+    owner = app.state['sessions'][0]
+    if chat_kind == 'ordinary':
+        target = owner
+        msg_id = 'completed-ord-msg-1'
+        await app.dispatch('conversation.send', {'sessionId': target['id'], 'text': 'Follow up after completed task'},
+                           origin='ui', command_id=msg_id)
+        await generation(app, target, 'completed-ord-gen-1', [msg_id])
+        g1_id = 'completed-ord-gen-1'
+        g1_inputs = [msg_id]
+    else:
+        _, _, created, target = await commissioned_full(app)
+        g1_id = target['collaborationGeneration']['id']
+        g1_inputs = [created['initialInputId']]
+    assert not target.get('fileAccessPending')
+
+    completed_task = {'id': 'task-completed-before', 'revision': 2, 'status': 'completed'}
+    app.state.setdefault('runtimeControl', {}).setdefault(target['id'], {})['task.get'] = {
+        'task': deepcopy(completed_task),
+    }
+
+    owner_row = {'process': SimpleNamespace(returncode=None), 'runtimeOwnerId': f'owner-completed-{chat_kind}'}
+    monkeypatch.setattr(app.runtime, 'workers', {target['id']: owner_row}, raising=False)
+
+    call_id = f'call-completed-bg-{chat_kind}'
+    await _emit_normalized(app, target['id'], {
+        'type': 'job.queued', 'job_id': 'job-completed-bg', 'call_id': call_id,
+        'agent': 'qa', 'tool': 'delegate',
+    })
+    assert target['_workObservationLineage']['jobs'][call_id]['taskBinding'] == completed_task
+
+    bg_args = {'toolName': 'delegate', 'toolInput': {'agent': 'qa', 'instruction': 'Run check'}, 'toolCallId': call_id}
+    bg_binding = {
+        **transport(target, generation_id=g1_id, inputs=g1_inputs),
+        '_runtimeOwnerId': owner_row['runtimeOwnerId'],
+        '_jobCallId': call_id,
+    }
+
+    # Allowed while G1 is still live.
+    live_decision = await app.app_bridge('work.effect.check', {**bg_args, **bg_binding}, target['id'])
+    assert live_decision['allowed'] is True
+    assert live_decision['applicable'] is (chat_kind == 'commissioned_full')
+    assert live_decision['effectAuthorized'] is False
+
+    # Still allowed after G1 finishes (task remains the same unchanged completed snapshot).
+    await _emit_normalized(app, target['id'], {
+        'type': 'generation.finished', 'generation_id': g1_id, 'input_ids': g1_inputs,
+        'disposition': 'manager_turn_finished', 'active_job_ids': ['job-completed-bg'],
+    })
+    assert target['collaborationGeneration']['terminal'] is True
+    after_decision = await app.app_bridge('work.effect.check', {**bg_args, **bg_binding}, target['id'])
+    assert after_decision['allowed'] is True
+    assert after_decision['applicable'] is (chat_kind == 'commissioned_full')
+    assert after_decision['effectAuthorized'] is False
+
+    # If the completed task revision changes after job.queued, background delegate is fenced!
+    app.state['runtimeControl'][target['id']]['task.get']['task']['revision'] = 3
+    changed_rev_decision = await app.app_bridge('work.effect.check', {**bg_args, **bg_binding}, target['id'])
+    assert changed_rev_decision['allowed'] is False
+    assert changed_rev_decision['code'] == 'work_execution_scope_invalid'
+    assert changed_rev_decision['effectAuthorized'] is False
+
+
+@pytest.mark.parametrize('chat_kind', ['ordinary', 'commissioned_full'])
+@pytest.mark.parametrize('next_status', ['completed', 'paused', 'cancelled'])
+async def test_case_7_task_transition_after_job_queued_denies_bg_delegate(
+    app, monkeypatch, chat_kind, next_status,
+):
+    from test_full_work_authority import commissioned_full
+
+    owner = app.state['sessions'][0]
+    if chat_kind == 'ordinary':
+        target = owner
+        msg_id = f'trans-ord-{next_status}'
+        await app.dispatch('conversation.send', {'sessionId': target['id'], 'text': 'Active task work'},
+                           origin='ui', command_id=msg_id)
+        await generation(app, target, f'trans-ord-gen-{next_status}', [msg_id])
+        g1_id = f'trans-ord-gen-{next_status}'
+        g1_inputs = [msg_id]
+    else:
+        _, _, created, target = await commissioned_full(app)
+        g1_id = target['collaborationGeneration']['id']
+        g1_inputs = [created['initialInputId']]
+    assert not target.get('fileAccessPending')
+
+    # Task is active at job.queued.
+    app.state.setdefault('runtimeControl', {}).setdefault(target['id'], {})['task.get'] = {
+        'task': {'id': 'task-active-1', 'revision': 1, 'status': 'active'},
+    }
+    owner_row = {'process': SimpleNamespace(returncode=None), 'runtimeOwnerId': f'owner-trans-{chat_kind}-{next_status}'}
+    monkeypatch.setattr(app.runtime, 'workers', {target['id']: owner_row}, raising=False)
+
+    call_id = f'call-trans-{chat_kind}-{next_status}'
+    await _emit_normalized(app, target['id'], {
+        'type': 'job.queued', 'job_id': 'job-trans-1', 'call_id': call_id,
+        'agent': 'qa', 'tool': 'delegate',
+    })
+    assert target['_workObservationLineage']['jobs'][call_id]['taskBinding'] == {
+        'id': 'task-active-1', 'revision': 1, 'status': 'active',
+    }
+
+    # Transition task after job.queued.
+    app.state['runtimeControl'][target['id']]['task.get']['task'] = {
+        'id': 'task-active-1', 'revision': 2, 'status': next_status,
+    }
+
+    bg_args = {'toolName': 'delegate', 'toolInput': {'agent': 'qa', 'instruction': 'Run check'}, 'toolCallId': call_id}
+    bg_binding = {
+        **transport(target, generation_id=g1_id, inputs=g1_inputs),
+        '_runtimeOwnerId': owner_row['runtimeOwnerId'],
+        '_jobCallId': call_id,
+    }
+
+    # Denied while G1 is still live.
+    live_decision = await app.app_bridge('work.effect.check', {**bg_args, **bg_binding}, target['id'])
+    assert live_decision['allowed'] is False
+    assert live_decision['code'] == 'work_execution_scope_invalid'
+    assert live_decision['effectAuthorized'] is False
+
+    # Denied after G1 finishes too.
+    await _emit_normalized(app, target['id'], {
+        'type': 'generation.finished', 'generation_id': g1_id, 'input_ids': g1_inputs,
+        'disposition': 'manager_turn_finished', 'active_job_ids': ['job-trans-1'],
+    })
+    after_decision = await app.app_bridge('work.effect.check', {**bg_args, **bg_binding}, target['id'])
+    assert after_decision['allowed'] is False
+    assert after_decision['code'] == 'work_execution_scope_invalid'
+    assert after_decision['effectAuthorized'] is False
+
+
+@pytest.mark.parametrize('phase', ['g1_live', 'g1_finished'])
+@pytest.mark.parametrize('invalidation', ['forged', 'settled', 'task_completed', 'task_paused'])
+async def test_case_7_work_invocation_revalidate_fails_closed_on_invalid_job_call_id(
+    app, monkeypatch, phase, invalidation,
+):
+    from amplifier_web.errors import AppError
+
+    owner = app.state['sessions'][0]
+    item = await prepared_work(app, owner, f'reval-{phase}-{invalidation}')
+    created, child = await assert_available_commission(app, owner, item, f'reval-{phase}-{invalidation}-comm')
+    req_id = created['initialInputId']
+    g1_id = child['collaborationGeneration']['id']
+    g1_required = (await current_work(app, child))['required']
+    assert g1_required['status'] == 'available'
+
+    owner_row = {'process': SimpleNamespace(returncode=None), 'runtimeOwnerId': f'owner-reval-{phase}-{invalidation}'}
+    monkeypatch.setattr(app.runtime, 'workers', {child['id']: owner_row}, raising=False)
+
+    app.state.setdefault('runtimeControl', {}).setdefault(child['id'], {})['task.get'] = {
+        'task': {'id': 'task-reval-1', 'revision': 1, 'status': 'active'},
+    }
+
+    call_id = 'call-reval-1'
+    if invalidation != 'forged':
+        await _emit_normalized(app, child['id'], {
+            'type': 'job.queued', 'job_id': 'job-reval-1', 'call_id': call_id,
+            'agent': 'qa', 'tool': 'delegate',
+        })
+    if phase == 'g1_finished':
+        await _emit_normalized(app, child['id'], {
+            'type': 'generation.finished', 'generation_id': g1_id, 'input_ids': [req_id],
+            'disposition': 'manager_turn_finished', 'active_job_ids': ['job-reval-1'],
+        })
+    if invalidation == 'settled':
+        await _emit_normalized(app, child['id'], {
+            'type': 'job.returned', 'job_id': 'job-reval-1', 'call_id': call_id, 'agent': 'qa',
+        })
+    elif invalidation == 'task_completed':
+        app.state['runtimeControl'][child['id']]['task.get']['task'] = {
+            'id': 'task-reval-1', 'revision': 2, 'status': 'completed',
+        }
+    elif invalidation == 'task_paused':
+        app.state['runtimeControl'][child['id']]['task.get']['task'] = {
+            'id': 'task-reval-1', 'revision': 2, 'status': 'paused',
+        }
+
+    binding = {
+        **transport(child, generation_id=g1_id, inputs=[req_id]),
+        '_runtimeOwnerId': owner_row['runtimeOwnerId'],
+        '_jobCallId': 'call-forged-unknown' if invalidation == 'forged' else call_id,
+    }
+    with pytest.raises(AppError) as exc_info:
+        await app.app_bridge('work.invocation.revalidate', {
+            'version': g1_required['version'], **binding,
+        }, child['id'])
+    assert exc_info.value.status == 409
+    assert exc_info.value.code == 'work_execution_scope_invalid'

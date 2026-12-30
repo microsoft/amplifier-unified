@@ -7355,11 +7355,11 @@ class AppService:
             queued_token = None
             if '_jobCallId' in binding and '_childOrigin' not in binding:
                 target = self._session(session_id, hydrate=False)
-                active = target.get('collaborationGeneration') or {}
-                if active.get('terminal') or active.get('id') != binding.get('_generationId'):
-                    queued = queued_delegate_generation(self, target, call_id=binding.get('_jobCallId'), tool_name='delegate')
-                    if queued is not None:
-                        queued_token = QUEUED_DELEGATE.set((target['id'], queued))
+                queued = queued_delegate_generation(self, target, call_id=binding.get('_jobCallId'), tool_name='delegate')
+                if queued is None:
+                    raise AppError('The originating background job execution scope is no longer valid.',
+                                   409, code='work_execution_scope_invalid')
+                queued_token = QUEUED_DELEGATE.set((target['id'], queued))
             try:
                 required, _ = self.work_invocation.required(session_id)
             finally:
