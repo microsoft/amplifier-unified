@@ -55,9 +55,11 @@ def canonical_local_expressions(columns, *, parent_expr='l.parent_id', coalesce_
 
     Amplifier-owned conversations (`history_managed=0` — both native and external)
     use their own persisted Conversation record (`l.*`) as their sole read
-    authority; CLI renames for native conversations are pushed into
-    `history_local_rows` on refresh/startup. Only disposable CLI-originated
-    overlays (`history_managed=1`) project canonical native fields at query time.
+    authority for naming and display metadata; CLI renames for native
+    conversations are pushed into `history_local_rows` on refresh/startup, while
+    workspace folder `available` follows the native location cache when matched.
+    Only disposable CLI-originated overlays (`history_managed=1`) project
+    canonical native naming/structural fields at query time.
     """
     historic = 'n.identity IS NOT NULL AND l.history_managed'
     name_current = (
@@ -122,7 +124,8 @@ def initialize(db, *, data_dir=None):
         "SELECT type, name FROM sqlite_master "
         "WHERE (type='table' AND name='history_local_external') "
         "OR (type='trigger' AND name IN "
-        "('history_local_external_ai','history_local_external_au','history_local_external_ad'))"
+        "('history_local_external_ai','history_local_external_au','history_local_external_ad',"
+        "'history_local_epoch_hle_ai','history_local_epoch_hle_au','history_local_epoch_hle_ad'))"
     ).fetchall()
     if legacy_external:
         db.execute('SAVEPOINT history_local_external_cleanup')
@@ -155,7 +158,6 @@ def initialize(db, *, data_dir=None):
     db.execute('CREATE TABLE IF NOT EXISTS history_directory_locations(path TEXT PRIMARY KEY,available INTEGER NOT NULL)')
     expected_epoch_triggers = {
         'history_local_epoch_hlr_ai', 'history_local_epoch_hlr_au', 'history_local_epoch_hlr_ad',
-        'history_local_epoch_hle_ai', 'history_local_epoch_hle_au', 'history_local_epoch_hle_ad',
         'history_local_epoch_loc_ai', 'history_local_epoch_loc_au', 'history_local_epoch_loc_ad',
     }
     existing_epoch_triggers = {
@@ -176,7 +178,6 @@ def initialize(db, *, data_dir=None):
             db.execute('INSERT OR IGNORE INTO history_local_epoch(id, epoch) VALUES(1, 0)')
             for prefix, table in (
                 ('hlr', 'history_local_rows'),
-                ('hle', 'history_local_external'),
                 ('loc', 'history_directory_locations'),
             ):
                 for suffix, event in (('ai', 'INSERT'), ('au', 'UPDATE'), ('ad', 'DELETE')):
@@ -848,7 +849,7 @@ class HistoryDirectory:
             '      AND COALESCE(n.name_revision,0) >= COALESCE(l.name_revision,0))'
             "    OR (COALESCE(n.name_source,'') != COALESCE(l.name_source,'')"
             '      AND COALESCE(n.name_revision,0) >= COALESCE(l.name_revision,0))'
-            '    OR (COALESCE(n.auto_name,1) != COALESCE(l.auto_name,1)'
+            '    OR (COALESCE(n.auto_name,1) IS NOT l.auto_name'
             '      AND COALESCE(n.name_revision,0) >= COALESCE(l.name_revision,0)'
             '      AND COALESCE(n.name_policy_revision,0) >= COALESCE(l.name_policy_revision,0))'
             '    OR COALESCE(n.name_revision,0) > COALESCE(l.name_revision,0)'
@@ -1339,9 +1340,14 @@ class HistoryDirectory:
                         row['nativeRevision'] = canonical.get('transcriptRevision')
         if values['source'] == 'native':
             row.update(nativeIdentity=values['native_id'], runtimeSessionId=values['native_id'], nativeProject=values['native_project'])
+        workspace_available = (
+            bool(raw.get('workspaceAvailable', True) is not False)
+            if values['source'] == 'local' and row.get('externalAgent')
+            else bool(values['available'])
+        )
         row.update(id=values['id'], parentId=values.get('parent_id'), nativeParentId=values.get('native_parent_id'),
             sessionKind=values['session_kind'], workspace=values['workspace'], workspaceId=values['workspace_id'],
-            workspaceAvailable=bool(values['available']), title=values['title'], description=values['description'],
+            workspaceAvailable=workspace_available, title=values['title'], description=values['description'],
             createdAt=values['created'], recentActivityAt=max(timestamp(raw.get('recentActivityAt')) or 0, values['recent'])
             if values['source'] == 'local' else values['recent'], navigationActivityAt=values['recent'],
             status=values['status'])

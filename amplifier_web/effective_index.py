@@ -75,9 +75,6 @@ _LOCAL_EPOCH_TRIGGERS = frozenset({
     ('history_local_epoch_hlr_ai', 'history_local_rows'),
     ('history_local_epoch_hlr_au', 'history_local_rows'),
     ('history_local_epoch_hlr_ad', 'history_local_rows'),
-    ('history_local_epoch_hle_ai', 'history_local_external'),
-    ('history_local_epoch_hle_au', 'history_local_external'),
-    ('history_local_epoch_hle_ad', 'history_local_external'),
     ('history_local_epoch_loc_ai', 'history_directory_locations'),
     ('history_local_epoch_loc_au', 'history_directory_locations'),
     ('history_local_epoch_loc_ad', 'history_directory_locations'),
@@ -90,7 +87,7 @@ _NATIVE_EPOCH_TRIGGERS = frozenset({
 
 
 def _local_triggers_complete(directory) -> tuple[bool, int | None]:
-    """Verify all 9 local epoch triggers exist, cached by ``PRAGMA main.schema_version``."""
+    """Verify all 6 local epoch triggers exist, cached by ``PRAGMA main.schema_version``."""
     db = directory.db
     schema_row = db.execute('PRAGMA main.schema_version').fetchone()
     schema_ver = int(schema_row[0]) if schema_row else None

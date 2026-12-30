@@ -149,7 +149,11 @@ async def test_dormant_amplifier_owned_chat_tracks_workspace_availability_disapp
     assert restored.directory.resolve(sid)['workspaceAvailable'] is False
     await restored.close()
 
-    # Folder is restored while chat is saved unavailable and dormant.
+    # Folder is restored while the dormant local row itself is persisted as unavailable (available=0).
+    import sqlite3 as _sqlite3
+    with _sqlite3.connect(home / 'app.sqlite3') as _db:
+        _db.execute('UPDATE history_local_rows SET available=0 WHERE id=?', (sid,))
+        _db.commit()
     moved.rename(workspace)
     index = NativeHistory(amplifier_home(), cache_path=home / 'native-catalog.sqlite3')
     index.scan()
@@ -322,9 +326,11 @@ def test_legacy_external_side_table_cleanup_and_rollback_compatibility(tmp_path)
                               'auto_name', 'name_revision', 'name_policy_revision'} else 'TEXT')
         for name in history_directory.COLUMNS)
     db.execute(f'CREATE TABLE history_local_rows ({col_defs}, startup INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(id))')
-    # Seed legacy history_local_external table + triggers from PR #3349/#3361.
+    # Seed legacy history_local_external table + triggers (including PR #3366's hle epoch trigger).
     db.execute('CREATE TABLE history_local_external(id TEXT PRIMARY KEY)')
     db.execute("INSERT INTO history_local_external(id) VALUES ('ext-1')")
+    db.execute('CREATE TABLE history_local_epoch(id INTEGER PRIMARY KEY CHECK(id=1), epoch INTEGER NOT NULL DEFAULT 0)')
+    db.execute('INSERT INTO history_local_epoch VALUES(1, 0)')
     db.execute(
         'CREATE TRIGGER history_local_external_ai AFTER INSERT ON history_local_rows BEGIN '
         'DELETE FROM history_local_external WHERE id=NEW.id; END'
@@ -336,6 +342,10 @@ def test_legacy_external_side_table_cleanup_and_rollback_compatibility(tmp_path)
     db.execute(
         'CREATE TRIGGER history_local_external_ad AFTER DELETE ON history_local_rows BEGIN '
         'DELETE FROM history_local_external WHERE id=OLD.id; END'
+    )
+    db.execute(
+        'CREATE TRIGGER history_local_epoch_hle_ai AFTER INSERT ON history_local_external BEGIN '
+        'UPDATE history_local_epoch SET epoch=epoch+1 WHERE id=1; END'
     )
     marks = ','.join('?' for _ in range(len(history_directory.COLUMNS) + 1))
     ext_summary = json.dumps({'id': 'ext-1', 'title': 'External', 'externalAgent': {'id': 'soren', 'label': 'Soren'}})
@@ -352,13 +362,14 @@ def test_legacy_external_side_table_cleanup_and_rollback_compatibility(tmp_path)
     db.execute('CREATE TABLE managed_deletions(id TEXT PRIMARY KEY, token TEXT, phase TEXT, value TEXT)')
     db.commit()
 
-    # Initialization atomically retires legacy side table and triggers without altering history_local_rows's 38-column layout.
+    # Initialization atomically retires legacy side table and its triggers without altering history_local_rows's 38-column layout.
     history_directory.initialize(db)
     assert db.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='history_local_external'"
     ).fetchone() is None
     assert db.execute(
-        "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='history_local_rows'"
+        "SELECT name FROM sqlite_master WHERE type='trigger' AND "
+        "(name LIKE 'history_local_external_%' OR name LIKE 'history_local_epoch_hle_%')"
     ).fetchall() == []
     assert len(db.execute('PRAGMA table_info(history_local_rows)').fetchall()) == len(history_directory.COLUMNS) + 1
 
