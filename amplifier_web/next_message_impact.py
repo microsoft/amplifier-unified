@@ -62,7 +62,7 @@ def prior_request(home, session):
     from .context_inspection_store import InspectionStore, preferences
     from .participant_capabilities import capabilities_for
     from .session_files import capture_dir
-    if not session.get('workspace') or not capabilities_for(session).bundle_config:
+    if not session.get('workspace') or not capabilities_for(session).native_runtime:
         return None
     identity = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
     try:

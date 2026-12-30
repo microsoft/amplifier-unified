@@ -424,8 +424,13 @@ class ExternalConversations:
     def guard(self, session, action, args, *, admitted=False):
         if not is_external(session):
             return
-        from .participant_capabilities import unsupported_action_error
-        reason = unsupported_action_error(session, action, args)
+        from .participant_capabilities import (
+            EXTERNAL_DIRECT_CAPABILITIES,
+            EXTERNAL_SHARED_CAPABILITIES,
+            unsupported_action_error,
+        )
+        caps = EXTERNAL_SHARED_CAPABILITIES if is_shared(session) else EXTERNAL_DIRECT_CAPABILITIES
+        reason = unsupported_action_error(session, action, args, capabilities=caps)
         if reason is not None:
             raise AppError(reason, 409)
         if action == 'conversation.retry':

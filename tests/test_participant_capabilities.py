@@ -1,6 +1,10 @@
 """Contract tests for capability-driven participant dispatch and action guards."""
+from dataclasses import FrozenInstanceError
+
 import pytest
 
+from amplifier_web.cold_display import ColdRecord, MARKER
+from amplifier_web.external_conversation import ExternalConversations
 from amplifier_web.participant_capabilities import (
     EXTERNAL_DIRECT_CAPABILITIES,
     EXTERNAL_SHARED_CAPABILITIES,
@@ -8,52 +12,63 @@ from amplifier_web.participant_capabilities import (
     capabilities_for,
     unsupported_action_error,
 )
+from amplifier_web.service import AppError
 
 
-def test_capabilities_for_returns_frozen_singletons_for_all_session_shapes():
+def test_capabilities_for_returns_frozen_singletons_and_preserves_truthiness():
     assert capabilities_for(None) is NATIVE_CAPABILITIES
     assert capabilities_for({}) is NATIVE_CAPABILITIES
     assert capabilities_for({'id': 'n1', 'externalAgent': None}) is NATIVE_CAPABILITIES
     assert capabilities_for({'id': 'n2', 'externalAgent': False}) is NATIVE_CAPABILITIES
+    # Empty dict preserves prior truthiness semantics for migrated predicates.
+    assert capabilities_for({'id': 'n3', 'externalAgent': {}}) is NATIVE_CAPABILITIES
 
     assert capabilities_for({'id': 'e1', 'externalAgent': {'id': 'soren'}}) is EXTERNAL_DIRECT_CAPABILITIES
-    assert capabilities_for({'id': 'e2', 'externalAgent': {}}) is EXTERNAL_DIRECT_CAPABILITIES
-    assert capabilities_for({'id': 'e3', 'externalAgent': True}) is EXTERNAL_DIRECT_CAPABILITIES
+    assert capabilities_for({'id': 'e2', 'externalAgent': True}) is EXTERNAL_DIRECT_CAPABILITIES
 
     shared = {'id': 's1', 'externalAgent': {'participation': 'shared', 'participants': [{'id': 'a'}, {'id': 'b'}]}}
     assert capabilities_for(shared) is EXTERNAL_SHARED_CAPABILITIES
+
+    with pytest.raises(FrozenInstanceError):
+        NATIVE_CAPABILITIES.native_runtime = False
+
+
+def test_capabilities_for_does_not_hydrate_cold_record():
+    class NoHydration:
+        def __getattr__(self, name):
+            raise AssertionError(f'ColdRecord should not be hydrated ({name})')
+
+    native_cold = ColdRecord({'id': 'c1', MARKER: {'messages': {'$resource': 'a' * 64}}}, NoHydration())
+    ext_cold = ColdRecord(
+        {'id': 'c2', 'externalAgent': {'id': 'soren'}, MARKER: {'messages': {'$resource': 'b' * 64}}},
+        NoHydration(),
+    )
+    assert capabilities_for(native_cold) is NATIVE_CAPABILITIES
+    assert capabilities_for(ext_cold) is EXTERNAL_DIRECT_CAPABILITIES
+    assert 'messages' in dict.get(native_cold, MARKER)
+    assert 'messages' in dict.get(ext_cold, MARKER)
 
 
 def test_capability_matrix_distinguishes_native_direct_and_shared():
     assert NATIVE_CAPABILITIES.native_runtime is True
     assert NATIVE_CAPABILITIES.bundle_config is True
     assert NATIVE_CAPABILITIES.workers is True
-    assert NATIVE_CAPABILITIES.steering is True
-    assert NATIVE_CAPABILITIES.queued_delivery is True
-    assert NATIVE_CAPABILITIES.auto_naming is True
+    assert NATIVE_CAPABILITIES.native_metadata is True
     assert NATIVE_CAPABILITIES.native_history_io is True
     assert NATIVE_CAPABILITIES.update_drain_pause is True
     assert NATIVE_CAPABILITIES.voice_call is True
     assert NATIVE_CAPABILITIES.retry is True
-    assert NATIVE_CAPABILITIES.recipient_targeting is False
-    assert NATIVE_CAPABILITIES.shared_room is False
 
     assert EXTERNAL_DIRECT_CAPABILITIES.native_runtime is False
     assert EXTERNAL_DIRECT_CAPABILITIES.bundle_config is False
     assert EXTERNAL_DIRECT_CAPABILITIES.workers is False
-    assert EXTERNAL_DIRECT_CAPABILITIES.steering is False
-    assert EXTERNAL_DIRECT_CAPABILITIES.queued_delivery is False
-    assert EXTERNAL_DIRECT_CAPABILITIES.auto_naming is False
+    assert EXTERNAL_DIRECT_CAPABILITIES.native_metadata is False
     assert EXTERNAL_DIRECT_CAPABILITIES.native_history_io is False
     assert EXTERNAL_DIRECT_CAPABILITIES.update_drain_pause is False
     assert EXTERNAL_DIRECT_CAPABILITIES.voice_call is False
     assert EXTERNAL_DIRECT_CAPABILITIES.retry is True
-    assert EXTERNAL_DIRECT_CAPABILITIES.recipient_targeting is True
-    assert EXTERNAL_DIRECT_CAPABILITIES.shared_room is False
 
     assert EXTERNAL_SHARED_CAPABILITIES.retry is False
-    assert EXTERNAL_SHARED_CAPABILITIES.shared_room is True
-    assert EXTERNAL_SHARED_CAPABILITIES.recipient_targeting is True
 
 
 @pytest.mark.parametrize('action,args', [
@@ -107,10 +122,19 @@ def test_unsupported_action_error_allows_supported_actions_and_gates_shared_retr
     )
 
 
-def test_naming_has_native_metadata_delegates_to_auto_naming_capability():
+def test_external_guard_preserves_empty_dict_contract_separately_from_truthiness():
+    # ExternalConversations.guard uses dict-based is_external(), so empty dict {} stays guarded there.
+    guard_owner = object.__new__(ExternalConversations)
+    with pytest.raises(AppError, match='external ACP participant'):
+        guard_owner.guard({'id': 's1', 'externalAgent': {}}, 'call.start', {})
+    # Non-dict truthy marker is ignored by dict-based guard(), matching legacy behavior.
+    guard_owner.guard({'id': 's1', 'externalAgent': True}, 'call.start', {})
+
+
+def test_naming_has_native_metadata_delegates_to_native_metadata_capability():
     from amplifier_web.naming import has_native_metadata
 
     assert has_native_metadata({'id': 'n1'}) is True
+    assert has_native_metadata({'id': 'n2', 'externalAgent': {}}) is True
     assert has_native_metadata({'id': 'e1', 'externalAgent': {'id': 'soren'}}) is False
-    assert has_native_metadata({'id': 'e2', 'externalAgent': {}}) is False
-    assert has_native_metadata({'id': 'e3', 'externalAgent': True}) is False
+    assert has_native_metadata({'id': 'e2', 'externalAgent': True}) is False

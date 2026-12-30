@@ -113,7 +113,7 @@ def repair_paused(home, identity):
         session_projection.hydrate(home, state, db)
         session = state['sessions'][0]
         from .participant_capabilities import capabilities_for
-        if not capabilities_for(session).native_history_io or session.get('historyManaged'):
+        if not capabilities_for(session).native_runtime or session.get('historyManaged'):
             raise ValueError('This conversation does not have a local native pause projection.')
         with _released(home, session, locations) as check:
             before_workers = [row.get('status') if isinstance(row, dict) else None
