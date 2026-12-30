@@ -44,16 +44,36 @@ def message(session, identity):
 
 def matches_native_terminal(session, event, native):
     """Verify a generation's exact saved checkpoint anchor against this native row."""
-    from amplifier_operations.coordination import fingerprint
     native_id = session.get("runtimeSessionId") or session.get("nativeIdentity") or session["id"]
-    return (event.get("event") == "generation.finished"
-        and event.get("sessionId") == session["id"] and event.get("rootSessionId") == session["id"]
-        and (event.get("nativeTerminal") or {}).get("messageId") == native["id"]
-        and event["nativeTerminal"].get("nativeIndex") == native["nativeIndex"]
-        and event["nativeTerminal"].get("nativeText") == native["text"]
-        and event["nativeTerminal"].get("rootSessionId") == native_id
-        and event["nativeTerminal"].get("generationId") == event.get("generation_id")
-        and event["nativeTerminal"].get("textDigest") == fingerprint(event.get("text", "")))
+    anchor = event.get("nativeTerminal")
+    if (event.get("event") != "generation.finished"
+            or event.get("sessionId") != session["id"] or event.get("rootSessionId") != session["id"]
+            or not isinstance(anchor, dict)
+            or anchor.get("messageId") != native["id"]
+            or anchor.get("nativeIndex") != native["nativeIndex"]
+            or anchor.get("rootSessionId") != native_id
+            or anchor.get("generationId") != event.get("generation_id")):
+        return False
+    from amplifier_operations.coordination import fingerprint
+    if "nativeText" in anchor:
+        if anchor.get("nativeText") != native["text"]:
+            return False
+    elif isinstance(anchor.get("nativeTextDigest"), str):
+        if anchor["nativeTextDigest"] != fingerprint(native["text"]):
+            return False
+    else:
+        return False
+    if "text" in event:
+        if not isinstance(event["text"], str):
+            return False
+        text_digest = fingerprint(event["text"])
+    elif "textDigest" in event:
+        if not isinstance(event["textDigest"], str):
+            return False
+        text_digest = event["textDigest"]
+    else:
+        text_digest = fingerprint("")
+    return anchor.get("textDigest") == text_digest
 
 
 def terminal_aliases(session, native, current, *, events=None, require_refs=True):

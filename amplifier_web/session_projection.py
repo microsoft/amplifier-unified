@@ -9,6 +9,131 @@ from .host.storage import SessionStore
 
 _VIEW_WITNESS_MAX = 512
 _VIEW_WITNESS: dict[tuple[int, str], tuple[int, int, int, bytes]] = {}
+RECENT_RESIDENT_GENERATIONS = 8
+MAX_PERSISTED_RUNTIME_EVENTS = 32
+_PERSISTED_RUNTIME_EVENT_TYPES = frozenset({'runtime.error', 'runtime.ended', 'runtime.bridge'})
+
+
+def compact_generation_event(event):
+    """Return a digest-bound copy of a generation event without duplicate prose bodies.
+
+    Replaces multi-kilobyte ``text`` and ``nativeTerminal.nativeText`` strings with
+    exact SHA-256 ``textDigest`` / ``nativeTextDigest`` fields while preserving
+    fail-closed verification for ``message_interactions.matches_native_terminal``.
+    """
+    if not isinstance(event, dict):
+        return event
+    has_text = 'text' in event
+    anchor = event.get('nativeTerminal')
+    has_native_text = isinstance(anchor, dict) and 'nativeText' in anchor
+    if not has_text and not has_native_text:
+        return event
+    from amplifier_operations.coordination import fingerprint
+    compact = {k: v for k, v in event.items() if k != 'text'}
+    if has_text:
+        raw_text = event['text']
+        compact['textDigest'] = fingerprint(raw_text) if isinstance(raw_text, str) else None
+    if has_native_text:
+        compact_anchor = {k: v for k, v in anchor.items() if k != 'nativeText'}
+        raw_native = anchor['nativeText']
+        if isinstance(raw_native, str):
+            compact_anchor['nativeTextDigest'] = fingerprint(raw_native)
+        else:
+            compact_anchor.pop('nativeTextDigest', None)
+        compact['nativeTerminal'] = compact_anchor
+    return compact
+
+
+def compact_resident_generations(
+    generations: list, *, session_id: str | None = None, keep_recent: int = RECENT_RESIDENT_GENERATIONS,
+) -> list:
+    """Keep the latest ``keep_recent`` root finished generations uncompacted in RAM; compact earlier/child entries."""
+    kept = 0
+    for idx in range(len(generations) - 1, -1, -1):
+        row = generations[idx]
+        if not isinstance(row, dict):
+            continue
+        is_root = (
+            session_id is None
+            or (
+                row.get('sessionId', session_id) == session_id
+                and row.get('rootSessionId', session_id) == session_id
+            )
+        )
+        if row.get('event') == 'generation.finished' and is_root and kept < keep_recent:
+            kept += 1
+            continue
+        generations[idx] = compact_generation_event(row)
+    return generations
+
+
+def generation_response_text(session: dict, event: dict):
+    """Return the exact completion text for a generation event.
+
+    Uses ``event['text']`` when still resident; otherwise recovers the authoritative
+    assistant message(s) from ``session['messages']`` verified against ``event['textDigest']``.
+    """
+    if isinstance(event.get('text'), str):
+        return event['text']
+    expected_digest = event.get('textDigest') if isinstance(event.get('textDigest'), str) else None
+    gen_id = event.get('generation_id')
+    if expected_digest is None or not isinstance(gen_id, str) or not gen_id or not isinstance(session, dict):
+        return event.get('text')
+    messages = session.get('messages')
+    if not isinstance(messages, list):
+        return event.get('text')
+    from amplifier_operations.coordination import fingerprint
+    candidates: list[str] = []
+    refs = event.get('finalMessageRefs')
+    if isinstance(refs, dict) and refs.get('version') == 1 and refs.get('generationId') == gen_id:
+        sequences = refs.get('sequences')
+        if isinstance(sequences, list) and sequences and all(type(s) is int for s in sequences):
+            by_seq: dict[int, str] = {}
+            for row in messages:
+                if not isinstance(row, dict) or row.get('role') != 'assistant' or row.get('generationId') != gen_id:
+                    continue
+                receipt = row.get('runtimeMessage')
+                seq = receipt.get('sequence') if isinstance(receipt, dict) else None
+                if type(seq) is int and isinstance(row.get('text'), str):
+                    by_seq[seq] = row['text']
+            parts = [by_seq[seq] for seq in sequences if seq in by_seq]
+            if len(parts) == len(sequences):
+                candidates.append(''.join(parts))
+                if len(parts) > 1:
+                    candidates.append('\n\n'.join(parts))
+                    candidates.append('\n'.join(parts))
+    gen_texts = [
+        row['text'] for row in messages
+        if isinstance(row, dict) and row.get('role') == 'assistant'
+        and row.get('generationId') == gen_id and isinstance(row.get('text'), str)
+    ]
+    if gen_texts:
+        candidates.append(gen_texts[-1])
+        if len(gen_texts) > 1:
+            candidates.append(''.join(gen_texts))
+            candidates.append('\n\n'.join(gen_texts))
+            candidates.append('\n'.join(gen_texts))
+    for text in candidates:
+        if fingerprint(text) == expected_digest:
+            return text
+    if expected_digest == fingerprint(''):
+        return ''
+    return event.get('text')
+
+
+def is_persisted_runtime_event(event) -> bool:
+    """True for fault/lifecycle/tool-error events that belong in persisted ``runtimeEvents``."""
+    if not isinstance(event, dict):
+        return False
+    kind = event.get('type')
+    if kind in _PERSISTED_RUNTIME_EVENT_TYPES:
+        return True
+    return kind == 'runtime.tool' and event.get('phase') == 'error'
+
+
+def compact_persisted_runtime_events(events: list) -> list:
+    """Filter ``runtimeEvents`` to fault/lifecycle entries capped at ``MAX_PERSISTED_RUNTIME_EVENTS``."""
+    return [row for row in events if is_persisted_runtime_event(row)][-MAX_PERSISTED_RUNTIME_EVENTS:]
 
 
 def _view_digest(text: str) -> bytes:
@@ -563,6 +688,14 @@ def persist(home, state, cache, *, session_ids=None, by_id=None, references=None
                 except (ValueError, TypeError):
                     db.execute('ROLLBACK TO SAVEPOINT worker_stage')
                     db.execute('RELEASE SAVEPOINT worker_stage')
+        if isinstance(value.get('generations'), list):
+            value['generations'] = [compact_generation_event(row) for row in value['generations'][-200:]]
+        if isinstance(value.get('runtimeEvents'), list):
+            persisted_events = compact_persisted_runtime_events(value['runtimeEvents'])
+            if persisted_events:
+                value['runtimeEvents'] = persisted_events
+            else:
+                value.pop('runtimeEvents', None)
         # The compatible view and immutable resource represent the same value.
         # Encode once in the existing resource format, including exact Unicode.
         text = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))

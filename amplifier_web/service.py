@@ -6703,8 +6703,9 @@ class AppService:
                          'generationId': payload.get('generationId') or (capture or {}).get('generationId') or
                              (None if startup else (session.get('collaborationGeneration') or {}).get('id')),
                          **({'exceptionChain': capture['exceptionChain']} if capture else {})}
+                from .session_projection import compact_persisted_runtime_events
                 session.setdefault('runtimeEvents', []).append(event)
-                session['runtimeEvents'] = session['runtimeEvents'][-100:]
+                session['runtimeEvents'] = compact_persisted_runtime_events(session['runtimeEvents'])
                 if payload.get('event') == 'stop.failed':
                     # This is the outcome of an admitted interruption. A worker
                     # may still return the original reply; keep its input and
@@ -6804,10 +6805,14 @@ class AppService:
                 session.pop('health', None)
                 self._activity(session, "error", session["error"])["activeTools"] = []
             elif kind == "runtime.generation":
+                from .session_projection import compact_resident_generations
                 scheduled_generation = self.schedules.generation(session, payload)
                 event = {**payload, "at": time.time()}
-                session.setdefault("generations", []).append(event)
-                session["generations"] = session["generations"][-200:]
+                generations = session.setdefault("generations", [])
+                generations.append(event)
+                if len(generations) > 200:
+                    generations = generations[-200:]
+                session["generations"] = compact_resident_generations(generations, session_id=session["id"])
                 active_before = session.get('collaborationGeneration') or {}
                 before_generation = (active_before.get('id'), active_before.get('terminal'))
                 current_generation = (not active_before.get('id') or
@@ -6988,8 +6993,10 @@ class AppService:
                         if not activity["activeTools"]:
                             activity.update({"phase": "model", "label": "Waiting for the model response…"})
                     activity["lastEvent"] = {"tool": payload.get("tool"), "phase": payload.get("phase"), "at": event["at"]}
-                session.setdefault("runtimeEvents", []).append(event)
-                session["runtimeEvents"] = session["runtimeEvents"][-100:]
+                from .session_projection import compact_persisted_runtime_events, is_persisted_runtime_event
+                if is_persisted_runtime_event(event):
+                    session.setdefault("runtimeEvents", []).append(event)
+                    session["runtimeEvents"] = compact_persisted_runtime_events(session["runtimeEvents"])
             if kind == 'runtime.nextMessageApplied':
                 from .next_message_configuration import applied
                 applied(session, payload)
@@ -7889,8 +7896,11 @@ class AppService:
                         if input_id and input_id not in event.get("input_ids", []):
                             continue
                         if event["event"] == "generation.finished":
-                            return {key: event.get(key) for key in
+                            from .session_projection import generation_response_text
+                            result = {key: event.get(key) for key in
                                 ("text", "generation_id", "input_ids", "active_job_ids", "disposition", "sessionId", "rootSessionId")}
+                            result["text"] = generation_response_text(session, event)
+                            return result
                         if event["event"] in {"generation.failed", "generation.detached"}:
                             raise AppError("The Amplifier turn ended without a completed response.")
                     if session["status"] == "read-only":

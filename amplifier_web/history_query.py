@@ -107,14 +107,16 @@ def _read_snapshot(session):
     snapshot = {key: value for key in fields
                 if (value := session.get(key, missing)) is not missing}
     if snapshot.get("nativeProject") and snapshot.get("messages") and not snapshot.get("historyManaged"):
-        # Only terminal receipts from the existing bounded generation window.
+        # Only compact terminal receipts from the existing bounded generation window.
+        from .session_projection import compact_generation_event
         keys = ("event", "sessionId", "rootSessionId", "generation_id", "input_ids",
-                "text", "nativeTerminal", "finalMessageRefs")
-        finals = [{k: event[k] for k in keys if k in event}
+                "textDigest", "nativeTerminal", "finalMessageRefs")
+        finals = [{k: compacted[k] for k in keys if k in compacted}
                   for event in session.get("generations", ())
                   if isinstance(event, dict) and event.get("event") == "generation.finished"
                   and isinstance(event.get("nativeTerminal"), dict)
-                  and isinstance(event.get("finalMessageRefs"), dict)]
+                  and isinstance(event.get("finalMessageRefs"), dict)
+                  for compacted in (compact_generation_event(event),)]
         if finals:
             snapshot["_historyFinals"] = finals
     return copy.deepcopy(snapshot)
