@@ -118,7 +118,7 @@ class _SnapshotCursor:
         self._cursor.arraysize = value
 
     def __iter__(self):
-        return iter(self._cursor)
+        return self
 
     def __next__(self):
         return next(self._cursor)
@@ -186,7 +186,10 @@ class _SnapshotDBLease:
 
     @row_factory.setter
     def row_factory(self, value) -> None:
-        self._active().row_factory = value
+        db = self._active()
+        if value is not None and value is not sqlite3.Row:
+            self._tainted = True
+        db.row_factory = value
 
     @property
     def text_factory(self):
@@ -1831,8 +1834,9 @@ class HistoryDirectory:
                 if native_path:
                     db.execute('SELECT 1 FROM history_native.native_rows LIMIT 1').fetchone()
                 db.finish_statements()
-                post_key = self._snapshot_pool_key_for(app_path, native_path, native_namespace, generation)
-                if pool_key is not None and post_key != pool_key:
+                post_app_path = self._snapshot_app_path()
+                post_key = self._snapshot_pool_key_for(post_app_path, native_path, native_namespace, generation)
+                if pool_key is not None and (post_app_path != app_path or post_key != pool_key):
                     # The underlying DB file was replaced during checkout; discard this handle
                     # and retry once against the current file identity.
                     db.close()

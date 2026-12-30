@@ -143,8 +143,12 @@ def test_read_snapshot_reuses_warm_connection_and_revokes_all_handles(tmp_path: 
         leaked_lease = r1.db
         leaked_execute = r1.db.execute
         leaked_cursor = r1.db.execute('SELECT id FROM history_local_rows')
+        leaked_iter = iter(leaked_cursor)
         raw_db1 = r1.db._active()
         assert leaked_cursor.connection is leaked_lease
+        assert leaked_iter is leaked_cursor
+        assert leaked_iter.connection is leaked_lease
+        assert [row[0] for row in r1.db.execute('SELECT id FROM history_local_rows')] == ['local-1']
         r1.close()
         assert r1._closed is True
 
@@ -160,7 +164,9 @@ def test_read_snapshot_reuses_warm_connection_and_revokes_all_handles(tmp_path: 
                 lambda: leaked_lease.execute('ROLLBACK'),
                 lambda: leaked_execute('ROLLBACK'),
                 lambda: leaked_cursor.fetchone(),
+                lambda: next(leaked_iter),
                 lambda: leaked_cursor.connection.execute('ROLLBACK'),
+                lambda: leaked_iter.execute('ROLLBACK'),
             ):
                 with pytest.raises(sqlite3.ProgrammingError):
                     attack()
@@ -335,10 +341,10 @@ def test_read_snapshot_resets_callbacks_and_discards_tainted_connections(tmp_pat
         finally:
             r_after_udf.close()
 
-        # 3. Persistent PRAGMA writes and transaction replacement / TEMP DDL / rebind taint & discard.
+        # 3. Persistent PRAGMA writes (both direct and via cursor().execute) and custom row_factory taint & discard.
         r_pragma = directory.read_snapshot(state)
         pragma_db = r_pragma.db._active()
-        r_pragma.db.execute('PRAGMA reverse_unordered_selects=ON')
+        r_pragma.db.cursor().execute('PRAGMA reverse_unordered_selects=ON')
         r_pragma.db.execute('PRAGMA busy_timeout=1')
         r_pragma.close()
         with pytest.raises(sqlite3.ProgrammingError):
@@ -349,6 +355,24 @@ def test_read_snapshot_resets_callbacks_and_discards_tainted_connections(tmp_pat
             assert r_after_pragma.db.execute('PRAGMA busy_timeout').fetchone()[0] == 5000
         finally:
             r_after_pragma.close()
+
+        captured_factory_conns: list[sqlite3.Connection] = []
+        r_factory = directory.read_snapshot(state)
+        factory_db = r_factory.db._active()
+
+        def capturing_factory(cursor, row):
+            captured_factory_conns.append(cursor.connection)
+            return row
+
+        r_factory.db.row_factory = capturing_factory
+        assert r_factory.db.execute('SELECT 1').fetchone() == (1,)
+        r_factory.close()
+        assert len(captured_factory_conns) == 1
+        # Connection handed to a custom row_factory is discarded and closed, never reused.
+        with pytest.raises(sqlite3.ProgrammingError):
+            captured_factory_conns[0].execute('SELECT 1')
+        with pytest.raises(sqlite3.ProgrammingError):
+            factory_db.execute('SELECT 1')
 
         # 4. Transaction replacement + TEMP table + snapshot rebind(catalog2) taints and discards.
         catalog2 = NativeCatalog(service.data_dir / 'native-catalog-alt.sqlite3', tmp_path / 'amp-alt')
@@ -527,6 +551,47 @@ def test_read_snapshot_evicts_idle_pool_and_retries_on_file_replacement(tmp_path
             assert title == 'Mid Checkout Title'
         finally:
             r3.close()
+
+        # 3. Mid-checkout atomic symlink retarget also triggers retry and reads the new target.
+        if hasattr(os, 'symlink'):
+            target_a = service.data_dir / 'target-a.sqlite3'
+            target_b = service.data_dir / 'target-b.sqlite3'
+            with closing(sqlite3.connect(target_a)) as dst_a, closing(sqlite3.connect(target_b)) as dst_b:
+                service.db.backup(dst_a)
+                dst_a.execute("UPDATE history_local_rows SET title = 'Symlink A' WHERE id = 'local-1'")
+                dst_a.commit()
+                service.db.backup(dst_b)
+                dst_b.execute("UPDATE history_local_rows SET title = 'Symlink B' WHERE id = 'local-1'")
+                dst_b.commit()
+            link_tmp = service.data_dir / 'app.sqlite3.link'
+            os.symlink(target_a, link_tmp)
+            os.replace(link_tmp, app_path)
+            # Warm pool on target_a.
+            r_warm = directory.read_snapshot(state)
+            try:
+                assert r_warm.db.execute("SELECT title FROM history_local_rows WHERE id = 'local-1'").fetchone()[0] == 'Symlink A'
+            finally:
+                r_warm.close()
+
+            retargeted = False
+
+            def checkout_with_symlink_retarget(*args, **kwargs):
+                nonlocal retargeted
+                entry = orig_checkout(*args, **kwargs)
+                if not retargeted:
+                    retargeted = True
+                    link_next = service.data_dir / 'app.sqlite3.link2'
+                    os.symlink(target_b, link_next)
+                    os.replace(link_next, app_path)
+                return entry
+
+            monkeypatch.setattr(directory, '_checkout_snapshot_conn', checkout_with_symlink_retarget)
+            r4 = directory.read_snapshot(state)
+            try:
+                title = r4.db.execute("SELECT title FROM history_local_rows WHERE id = 'local-1'").fetchone()[0]
+                assert title == 'Symlink B'
+            finally:
+                r4.close()
     finally:
         directory.close()
         service.db.close()
