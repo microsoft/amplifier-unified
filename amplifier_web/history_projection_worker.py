@@ -1,7 +1,9 @@
 """Disposable selected-history computation. No command or application-state owner.
 
-Only bounded descriptors cross the pipes. The host owns the private spool;
-canonical paths and generations remain inputs of the read-model owner.
+Bounded descriptors (and inline pipe payloads up to ``INLINE_PIPE_LIMIT`` when
+enabled by the host via ``AMPLIFIER_PROJECTION_INLINE_PIPE=1``) cross the pipes;
+larger payloads spill to the host's private spool. Canonical paths and
+generations remain inputs of the read-model owner.
 """
 from __future__ import annotations
 
@@ -219,12 +221,15 @@ def run(spool, cache_home, *, model_factory=None, memory_limit=MEMORY_LIMIT,
                 factory = SelectedHistoryReadModel
             stage = 'setup_store'
             model = factory(cache_home)
-            reply({
-                'type': 'ready',
-                'inlinePipe': True,
-                'inlineInputLimit': min(input_limit, INLINE_PIPE_LIMIT),
-                'inlineOutputLimit': min(output_limit, INLINE_PIPE_LIMIT),
-            })
+            if os.environ.get('AMPLIFIER_PROJECTION_INLINE_PIPE') == '1':
+                reply({
+                    'type': 'ready',
+                    'inlinePipe': True,
+                    'inlineInputLimit': min(input_limit, INLINE_PIPE_LIMIT),
+                    'inlineOutputLimit': min(output_limit, INLINE_PIPE_LIMIT),
+                })
+            else:
+                reply({'type': 'ready'})
         except (MemoryError, MemoryLimit) as exc:
             failed('memory_limit', exception=exc); return
         except Exception as exc:
@@ -330,9 +335,13 @@ def run(spool, cache_home, *, model_factory=None, memory_limit=MEMORY_LIMIT,
                 inline_len = value['inlineBytes']
                 if type(inline_len) is not int or not 0 <= inline_len <= min(input_limit, INLINE_PIPE_LIMIT):
                     break
-                value['inlineData'] = _read_exact(sys.stdin.buffer, inline_len)
+                try:
+                    value['inlineData'] = _read_exact(sys.stdin.buffer, inline_len)
+                except EOFError:
+                    abandoned = True
+                    break
             work.put_nowait(value)
-    except (EOFError, OSError, ValueError, TypeError, KeyError, queue.Full):
+    except (OSError, ValueError, TypeError, KeyError, queue.Full):
         pass
     finally:
         stopped.set()
