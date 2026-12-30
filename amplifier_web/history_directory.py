@@ -7,17 +7,61 @@ never start a runtime, acquire a writer, or make eviction a deletion operation.
 from __future__ import annotations
 
 import copy
-from contextvars import ContextVar
 import heapq
 import json
 import sqlite3
-from threading import get_ident
 import uuid
+import weakref
+from contextvars import ContextVar
 from pathlib import Path
+from threading import Lock, get_ident
 from typing import Any
 
-from .performance_diagnostics import count
 from .chat_navigation import ChatPageResult, timestamp
+from .performance_diagnostics import count
+
+_SNAPSHOT_POOL_MAX = 4
+_SNAPSHOT_TEMP_CACHE_ATTRS = (
+    '_effective_index_fence',
+    '_effective_shadow_keys',
+    '_nav_tables_fence',
+    '_local_epoch_triggers_cache',
+    '_native_epoch_triggers_cache',
+    '_effective_temp_changes',
+    '_effective_query_only',
+)
+
+
+def _file_id(path: Path | None) -> tuple[int, int] | None:
+    if path is None:
+        return None
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+class _PooledSnapshotConn:
+    """Reusable read-only SQLite connection and its connection-local TEMP cache state."""
+
+    __slots__ = ('cache', 'db', 'key')
+
+    def __init__(self, db: sqlite3.Connection, key: tuple):
+        self.db = db
+        self.key = key
+        self.cache: dict[str, Any] = {}
+
+
+def _close_pool_entries(pool: list[_PooledSnapshotConn], lock: Lock) -> None:
+    with lock:
+        entries = list(pool)
+        pool.clear()
+    for entry in entries:
+        try:
+            entry.db.close()
+        except sqlite3.Error:
+            pass
 
 
 COLUMNS = ('id', 'native_id', 'native_project', 'parent_id', 'native_parent_id',
@@ -618,8 +662,22 @@ class HistoryDirectory:
         self._native_path = None
         self._closed = False
         self._frozen_state = None
+        self._allow_snapshot_temp = False
+        self._pool_owner = None
+        self._pool_entry = None
         if not snapshot:
             initialize(self.db, data_dir=getattr(service, 'data_dir', None))
+            self._snapshot_pool: list[_PooledSnapshotConn] = []
+            self._snapshot_pool_lock = Lock()
+            self._pool_closed = False
+            self._pool_finalizer = weakref.finalize(
+                self, _close_pool_entries, self._snapshot_pool, self._snapshot_pool_lock,
+            )
+        else:
+            self._snapshot_pool = []
+            self._snapshot_pool_lock = None
+            self._pool_closed = True
+            self._pool_finalizer = None
         self._live_values = {}
         self._live_notices = []
         self._live_revision = 0
@@ -663,6 +721,8 @@ class HistoryDirectory:
             self.db.execute('DETACH DATABASE history_native')
         self.db.execute('ATTACH DATABASE ? AS history_native', (path,))
         self._native_path, self._native_namespace = path, catalog.namespace
+        if not self.snapshot:
+            self.close_snapshot_pool()
         from . import effective_index
         effective_index.invalidate(self)
 
@@ -1413,14 +1473,76 @@ class HistoryDirectory:
         rows = heapq.nsmallest(len(ids), candidates(), key=lambda row: row[ordinal])
         return [self.decode(row) for row in rows]
 
+    def _snapshot_pool_key(self) -> tuple:
+        app_path = Path(self.service.data_dir) / 'app.sqlite3'
+        native_path = Path(self._native_path) if self._native_path else None
+        return (_file_id(app_path), _file_id(native_path), self._native_path, self._native_namespace)
+
+    def _open_snapshot_db(self, native_path: str | None) -> sqlite3.Connection:
+        app_path = Path(self.service.data_dir) / 'app.sqlite3'
+        # Open main and history_native with ?mode=ro (OS/SQLite-enforced read-only)
+        # without PRAGMA query_only=ON so connection-local in-memory TEMP tables
+        # (effective_root_index, nav_ws_*) remain available with zero disk spills.
+        db = sqlite3.connect(
+            app_path.as_uri() + '?mode=ro',
+            uri=True,
+            timeout=5.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        try:
+            db.execute('PRAGMA cache_size=-16000')
+            db.execute('PRAGMA temp_store=MEMORY')
+            db.execute('PRAGMA mmap_size=134217728')
+            if native_path:
+                db.execute(
+                    'ATTACH DATABASE ? AS history_native',
+                    (Path(native_path).as_uri() + '?mode=ro',),
+                )
+        except BaseException:
+            db.close()
+            raise
+        return db
+
+    def close_snapshot_pool(self) -> None:
+        if self._snapshot_pool_lock is None:
+            return
+        _close_pool_entries(self._snapshot_pool, self._snapshot_pool_lock)
+
+    def _checkout_snapshot_conn(self, native_path: str | None, pool_key: tuple) -> _PooledSnapshotConn:
+        entry: _PooledSnapshotConn | None = None
+        stale: list[_PooledSnapshotConn] = []
+        if not self.snapshot and self._snapshot_pool_lock is not None:
+            with self._snapshot_pool_lock:
+                if not self._pool_closed:
+                    while self._snapshot_pool:
+                        candidate = self._snapshot_pool.pop()
+                        if candidate.key == pool_key:
+                            entry = candidate
+                            break
+                        stale.append(candidate)
+        for obsolete in stale:
+            try:
+                obsolete.db.close()
+            except sqlite3.Error:
+                pass
+        if entry is None:
+            return _PooledSnapshotConn(self._open_snapshot_db(native_path), pool_key)
+        return entry
+
     def read_snapshot(self, state):
         self._sync_live(state)
-        db = sqlite3.connect(self.service.data_dir / 'app.sqlite3')
+        native_path, native_namespace = self._native_path, self._native_namespace
+        pool_key = self._snapshot_pool_key()
+        entry = self._checkout_snapshot_conn(native_path, pool_key)
+        db = entry.db
         try:
             reader = HistoryDirectory(self.service, db=db, snapshot=True)
-            if self._native_path:
-                from types import SimpleNamespace
-                reader.bind(SimpleNamespace(path=Path(self._native_path), namespace=self._native_namespace))
+            reader._native_path = native_path
+            reader._native_namespace = native_namespace
+            reader._allow_snapshot_temp = True
+            for attr, val in entry.cache.items():
+                setattr(reader, attr, val)
             reader._live_values = dict(self._live_values)
             reader._live_notices = list(self._live_notices)
             reader._frozen_state = copy.deepcopy({key: state[key] for key in (
@@ -1429,17 +1551,69 @@ class HistoryDirectory:
             reader._live_revision, reader._native_revision = self._live_revision, self._native_revision
             db.execute('BEGIN')
             db.execute('SELECT revision FROM history_directory_layout').fetchone()
-            if self._native_path:
+            if native_path:
                 db.execute('SELECT 1 FROM history_native.native_rows LIMIT 1').fetchone()
+            if not self.snapshot and not self._pool_closed:
+                reader._pool_owner = self
+                reader._pool_entry = entry
             return reader
         except BaseException:
-            db.close()
+            try:
+                db.close()
+            except sqlite3.Error:
+                pass
             raise
 
     def close(self):
-        if self.snapshot and not self._closed:
-            self._closed = True
-            self.db.close()
+        if not self.snapshot:
+            if self._snapshot_pool_lock is not None:
+                with self._snapshot_pool_lock:
+                    self._pool_closed = True
+                self.close_snapshot_pool()
+            return
+        if self._closed:
+            return
+        self._closed = True
+        owner, entry = self._pool_owner, self._pool_entry
+        self._pool_owner = self._pool_entry = None
+        self._live_values = {}
+        self._live_notices = []
+        self._frozen_state = None
+        self._encoded_overlay = None
+        if owner is None or entry is None or owner._snapshot_pool_lock is None:
+            try:
+                self.db.close()
+            except sqlite3.Error:
+                pass
+            return
+        db = self.db
+        reusable = False
+        try:
+            db.set_trace_callback(None)
+            db.set_progress_handler(None, 0)
+            if db.in_transaction:
+                # Commit only connection-local in-memory TEMP tables and immediately
+                # release the WAL read mark so checkpoints are never pinned.
+                db.execute('COMMIT')
+                entry.cache = {
+                    attr: getattr(self, attr)
+                    for attr in _SNAPSHOT_TEMP_CACHE_ATTRS
+                    if hasattr(self, attr)
+                }
+                reusable = True
+        except sqlite3.Error:
+            reusable = False
+        if reusable:
+            with owner._snapshot_pool_lock:
+                if (not owner._pool_closed
+                        and len(owner._snapshot_pool) < _SNAPSHOT_POOL_MAX
+                        and entry.key == owner._snapshot_pool_key()):
+                    owner._snapshot_pool.append(entry)
+                    return
+        try:
+            db.close()
+        except sqlite3.Error:
+            pass
 
     def chats(self, state: dict[str, Any], *, section: str | None = None) -> ChatPageResult:
         from .history_directory_query import chats

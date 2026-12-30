@@ -119,6 +119,7 @@ class ModelStore:
         self.db = sqlite3.connect(path, timeout=.1)
         path.chmod(0o600)
         self.db.execute('PRAGMA journal_mode=DELETE')
+        self.db.execute('PRAGMA temp_store=MEMORY')
         self.db.execute('PRAGMA max_page_count=131072')  # 512 MiB at default4KiB pages.
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS models (
