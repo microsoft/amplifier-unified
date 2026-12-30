@@ -775,8 +775,11 @@ class UpdateManager:
             from .safe_update import release_idle_wait
             drain_changed = release_idle_wait(state, result=state['phase'])
         elif state.get('phase') == 'app-staged' and state.get('pendingApp'):
-            from .safe_update import retarget_idle_wait
+            from .safe_update import carry_cancelled_wait, retarget_idle_wait
             drain_changed = retarget_idle_wait(state, state['pendingApp'])
+            if not drain_changed:
+                drain_changed = carry_cancelled_wait(
+                    state, state['pendingApp'], getattr(self, '_stage_wait_request_id', None))
         if state.get('phase') != 'staging':
             state['downloadProgress'] = None
         from .update_health import activation, publish as publish_health, PREPARED_STARTING, PREPARED_WAITING
@@ -1422,6 +1425,9 @@ class UpdateManager:
             pinned = waiting(state)
             if not pending or not pinned and supersedes_staged(state.get('application', {}), pending):
                 await stage(self)
+                from .safe_update import cancelled_for_candidate
+                if cancelled_for_candidate(self.service.state['updates'].get('pendingApp')):
+                    return
         await activate(self)
 
     async def install_checked(self, admitted, *, automatic=False):

@@ -692,6 +692,13 @@ async def stage(manager, *, feature=None, request_id=None):
     extras = validated_extras(selected['extras'] if selected else await asyncio.to_thread(installed_extras))
     manager.diagnostics.begin('application',revision,application_extras=extras,expected_version=expected_version)
     manager.diagnostics.record('stage','started')
+    from .safe_update import idle_wait
+    state = manager.service.state['updates']
+    drain = state.get('drain') or {}
+    manager._stage_wait_request_id = (
+        drain['waitForIdle']['requestId']
+        if idle_wait(state) and isinstance(drain.get('waitForIdle'), dict)
+        else None)
     try:await _stage(manager, selected=selected, extras=extras)
     except asyncio.CancelledError:raise
     except Exception:
@@ -703,6 +710,8 @@ async def stage(manager, *, feature=None, request_id=None):
         await manager.publish(phase='error',error='Application update failed during '+phase.replace('-',' ')+'. The running host was retained.'+
                               guidance(manager.diagnostics.state.get('lastFailure', {})))
         raise
+    finally:
+        manager._stage_wait_request_id = None
 
 
 async def _stage(manager, *, selected=None, extras):
@@ -939,7 +948,9 @@ async def _activate_serialized(manager, *, force=None):
         async with manager.lock:
             state = manager.service.state['updates']
             pending = state.get('pendingApp') or {}
-            from .safe_update import waiting
+            from .safe_update import cancelled_for_candidate, waiting
+            if force is None and cancelled_for_candidate(pending):
+                return
             pinned = waiting(state)
             if force is None and not pinned and supersedes_staged(state.get('application', {}), pending):
                 # A check may finish while activation waits for the runtime owner.

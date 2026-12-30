@@ -43,8 +43,7 @@ def cancel_target(manager):
     if (not idle_wait(state) or manager.closed or manager.awaiting_restart()
             or getattr(manager, '_manual_handoff_commit_unknown', False)
             or drain.get('safeUpdate') or drain.get('workers') or drain.get('messages')
-            or any(state.get(key) for key in ('pendingReplacement', 'pendingRestart'))
-            or drain.get('hostInstanceId') != manager.service.instance_id):
+            or any(state.get(key) for key in ('pendingReplacement', 'pendingRestart'))):
         return None
     prepared = target(manager)
     if prepared is not None:
@@ -77,6 +76,33 @@ def cancel_wait(manager, args, origin):
             **drain['target'], 'requestId': drain['waitForIdle']['requestId']}
     drain.update(phase='released', result='cancelled')
     manager._derive_state()
+
+
+def carry_cancelled_wait(state, pending, wait_request_id):
+    """Carry a mid-download Cancel decision onto the newly staged candidate."""
+    if not wait_request_id or not isinstance(pending, dict):
+        return False
+    drain = state.get('drain') or {}
+    if (drain.get('phase') != 'released' or drain.get('result') != 'cancelled'
+            or (drain.get('waitForIdle') or {}).get('requestId') != wait_request_id):
+        return False
+    keys = ('revision', 'generation', 'attemptId')
+    if not all(pending.get(key) for key in keys):
+        return False
+    marker = {**{key: pending[key] for key in keys}, 'requestId': wait_request_id}
+    if pending.get('cancelledWait') == marker:
+        return False
+    pending['cancelledWait'] = marker
+    return True
+
+
+def cancelled_for_candidate(pending):
+    if not isinstance(pending, dict):
+        return False
+    cancelled = pending.get('cancelledWait')
+    return bool(isinstance(cancelled, dict) and cancelled
+                and all(pending.get(key) == cancelled.get(key)
+                        for key in ('revision', 'generation', 'attemptId')))
 
 
 def start(manager, args, origin):

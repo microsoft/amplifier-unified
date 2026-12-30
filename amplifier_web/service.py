@@ -5090,7 +5090,7 @@ class AppService:
                         updates = self.state.get("updates", {})
                         current_channel = self.state["settings"].get("updates", {}).get("channel", "recommended")
                         if options["channel"] != current_channel:
-                            from .safe_update import waiting as safe_update_waiting
+                            from .safe_update import idle_wait, waiting as safe_update_waiting
                             manager = self.update_manager
                             if (any(updates.get(key) for key in ("pendingRestart", "pendingReplacement"))
                                     or updates.get("phase") in {"checking", "staging", "validating", "activating"}
@@ -5100,6 +5100,8 @@ class AppService:
                                         manager.lock.locked() or manager.awaiting_restart()
                                         or getattr(manager, "_manual_handoff_commit_unknown", False)))):
                                 raise AppError("Let the current update finish before changing channels.")
+                            if origin not in {"ui", "user"} and (updates.get("pendingApp") or idle_wait(updates)):
+                                raise AppError("Change channels while an update is staged or waiting from Updates.", 403)
                             channel_changed = True
                     for key in ("autoCheck","autoInstall"):
                         if key in options and type(options[key]) is not bool: raise AppError("Update switches must be true or false.")
@@ -5123,30 +5125,37 @@ class AppService:
                 if channel_changed:
                     updates = self.state.get("updates", {})
                     new_channel = self.state["settings"]["updates"]["channel"]
+                    from .app_updates import application_state
                     from .safe_update import release_idle_wait
-                    released = release_idle_wait(updates, result="channel-changed")
-                    if updates.get("pendingApp") or released or updates.get("appAvailable"):
-                        updates["pendingApp"] = None
-                        updates["appAvailable"] = False
-                        if not updates.get("pending"):
-                            updates["error"] = None
-                            if updates.get("phase") in {"app-staged", "checked", "error", "interrupted"}:
-                                updates["phase"] = "idle"
-                        app_row = updates.get("application")
-                        if isinstance(app_row, dict):
-                            app_row = {
-                                k: v for k, v in app_row.items()
-                                if k not in {"latest", "revision", "releaseBehind", "consumerBundle", "releaseRecipe", "releaseSequence"}
-                            }
-                            app_row.update(channel=new_channel, status="not_checked", detail="Check your selected update channel.")
-                            updates["application"] = app_row
-                            updates["items"] = [
-                                app_row if row.get("id") == "application" else row
-                                for row in updates.get("items", [])
-                            ]
-                            updates["available"] = sum(row.get("status") == "update" for row in updates["items"])
-                        if self.update_manager:
-                            self.update_manager._derive_state()
+                    release_idle_wait(updates, result="channel-changed")
+                    updates["pendingApp"] = None
+                    updates["appAvailable"] = False
+                    updates["applicationCheckWarning"] = None
+                    updates["pendingAppCheckAt"] = None
+                    updates["lastCheck"] = None
+                    updates["lastAttempt"] = None
+                    updates["checkRetry"] = None
+                    if not updates.get("pendingRelease") and not updates.get("pendingSmartTools"):
+                        updates["error"] = None
+                        if updates.get("phase") in {"app-staged", "available", "checked", "error", "interrupted"}:
+                            updates["phase"] = "idle"
+                            updates["detail"] = None
+                    old_app = updates.get("application") if isinstance(updates.get("application"), dict) else {}
+                    fresh_app = application_state()
+                    if fresh_app.get("status") != "unsupported":
+                        fresh_app["channel"] = new_channel
+                        for keep in ("runningRevision", "installMode", "canInstall"):
+                            if keep in old_app:
+                                fresh_app[keep] = old_app[keep]
+                    updates["application"] = fresh_app
+                    updates["items"] = [
+                        fresh_app if row.get("id") == "application" else row
+                        for row in updates.get("items", [])
+                    ]
+                    updates["available"] = sum(row.get("status") == "update" for row in updates["items"])
+                    if self.update_manager:
+                        self.update_manager._derive_state()
+                        if self.state["settings"]["updates"].get("autoCheck", True):
                             self.update_manager.wakeup.set()
                 from .workspace_placement import defaults as workspace_root
                 self.state['workspaceDefaults'] = {'root': workspace_root(self), 'hostLabel': socket.gethostname()}

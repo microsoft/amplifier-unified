@@ -387,17 +387,56 @@ async def test_wait_for_idle_can_be_cancelled_while_superseding_release_download
     await w.service.dispatch('updates.cancelWait', action['cancelTarget'], command_id='cancel-mid-download')
     assert w.state['drain']['phase'] == 'released' and w.state['drain']['result'] == 'cancelled'
     assert not new_work_paused(w.service.state)
+    # Even if work finishes to idle while the superseding download completes, Cancel must prevent auto-restart.
+    w.service._session()['status'] = 'idle'
     resume_download.set()
     await tick_task
     assert w.state['pendingApp']['revision'] == 'b'*40
+    assert w.state['pendingApp']['cancelledWait']['requestId'] == 'wait-downloading'
     assert w.state['drain']['phase'] == 'released' and not new_work_paused(w.service.state)
+    assert not w.restarts and not w.promotions
+    await w.manager.tick()
+    assert not w.restarts and not w.promotions
 
 
-async def test_channel_switch_while_idle_waiting_clears_staged_candidate_and_releases_hold(waiting):
+async def test_persisted_idle_wait_remains_cancellable_after_host_restart(waiting, tmp_path):
+    from amplifier_web.errors import AppError
+    from amplifier_web.service import AppService
+    from amplifier_web.update_restart import target
+    from amplifier_web.updates import UpdateManager, new_work_paused
+    from test_service import Runtime
+    w = waiting
+    old_target = target(w.manager)
+    await w.service.dispatch('updates.waitForIdle', old_target, command_id='wait-survives-restart')
+    stale_cancel = dict(w.state['updateAction']['cancelTarget'])
+    await w.service.close()
+    reopened = AppService(w.service.data_dir, Runtime(), workspace=tmp_path)
+    reopened.update_manager = UpdateManager(reopened)
+    try:
+        assert reopened.instance_id != w.service.instance_id
+        reopened.state['updates']['application']['canInstall'] = True
+        await reopened.update_manager.publish()
+        assert new_work_paused(reopened.state)
+        action = reopened.state['updates']['updateAction']
+        assert action['phase'] == 'waiting' and action['canCancelWait'] is True
+        assert action['cancelTarget']['hostInstanceId'] == reopened.instance_id
+        with pytest.raises(AppError, match='changed or installation has begun'):
+            await reopened.dispatch('updates.cancelWait', stale_cancel, command_id='cancel-old-host')
+        await reopened.dispatch('updates.cancelWait', action['cancelTarget'], command_id='cancel-new-host')
+        assert reopened.state['updates']['drain']['phase'] == 'released'
+        assert not new_work_paused(reopened.state)
+    finally:
+        await reopened.close()
+
+
+async def test_channel_switch_while_idle_waiting_clears_staged_candidate_and_checks_new_channel(waiting, monkeypatch):
     from amplifier_web.state_records import load as load_saved_state
     from amplifier_web.update_restart import target
     from amplifier_web.updates import new_work_paused
     w = waiting
+    w.service.state['settings']['updates']['autoCheck'] = True
+    w.state['lastCheck'] = 9999999999.0
+    w.state['lastAttempt'] = 9999999999.0
     await w.service.dispatch('updates.waitForIdle', target(w.manager), command_id='wait-channel')
     assert new_work_paused(w.service.state)
     w.manager.wakeup.clear()
@@ -410,6 +449,22 @@ async def test_channel_switch_while_idle_waiting_clears_staged_candidate_and_rel
     assert w.manager.wakeup.is_set()
     saved = load_saved_state(w.service.db)['updates']
     assert saved['pendingApp'] is None and saved['drain']['phase'] == 'released'
+    checked_channels = []
+    async def fake_check(*, channel):
+        checked_channels.append(channel)
+        return {**w.state['application'], 'channel': channel, 'status': 'current', 'latest': '99.0.0'}
+    monkeypatch.setattr(app_updates, 'check', fake_check)
+    monkeypatch.setattr(w.manager, 'inventory_sources', AsyncMock(return_value=[]))
+    await w.manager.tick()
+    assert checked_channels == ['experimental']
+    # When autoCheck is disabled, channel switching must not schedule an automatic lookup.
+    w.service.state['settings']['updates']['autoCheck'] = False
+    checked_channels.clear()
+    w.manager.wakeup.clear()
+    await w.service.dispatch('settings.update', {'patch': {'updates': {'channel': 'preview'}}})
+    assert not w.manager.wakeup.is_set()
+    await w.manager.tick()
+    assert checked_channels == []
 
 
 async def test_safe_update_with_paused_worker_remains_pinned(waiting):
