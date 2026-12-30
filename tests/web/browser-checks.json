@@ -1448,6 +1448,7 @@
     "retry-and-work-sync-boundary",
     "approval-truncation",
     "new-chat-default",
+    "saved-chat-search",
     "last-reported-plan",
     "agent-chat-navigation",
     "agent-chat-navigation-settings",
