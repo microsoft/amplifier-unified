@@ -159,7 +159,7 @@ def definitions(schema, string):
         "coordination.decide": ("Retired. Legacy pending proposals cannot authorize new work.", schema({
             **sid, "proposalId": string(200), "decision": {"enum": ["allow", "deny"]},
         }, ["sessionId", "proposalId", "decision"])),
-        "coordination.send": ("Commit attributed task input to an exact existing root in this user's Unified installation, including other workspaces and managed chats. Discover IDs with coordination.list scope=all. No assignment, permissions, files or resume authority transfers. Auto (the default) delivers at the next supported model request boundary or when idle. Explicit queue waits for idle; notify never wakes. Preparation continues under service ownership. Read results, never replay uncertain input. For an agent-recorded dependency block, use ordinary auto/queue WITHOUT resume or humanInput: the recipient may inspect fresh input and deliberately resume its own task once the dependency is verified resolved. Human blocks, unknown block provenance and actual Stop remain protected. Reserve resume for a stopped/paused/failed commissioned same-workspace member after an explicit human instruction; use queue with resume={sourceMessageId, expectedInterruptionRevision}; the host binds the current human input and exact Stop/task/assignment boundaries. This admits one fresh input without resetting budgets, permissions or replaying old work. For explicit human repair of existing same-workspace schedules, scheduleRepair scopes the sourceMessageId and exact target IDs/revisions; the owner may resume those schedules unchanged.", schema(message, ["sessionId", "text"])),
+        "coordination.send": ("Commit attributed task input to an exact existing root in this user's Unified installation, including other workspaces and managed chats. Discover IDs with coordination.list scope=all. No assignment, permissions, files or resume authority transfers. Auto (the default) delivers at the next supported model request boundary or when idle. Explicit queue waits for idle; notify never wakes. Preparation continues under service ownership. Read results, never replay uncertain input. For an agent-recorded dependency block, use ordinary auto/queue WITHOUT resume or humanInput: the recipient may inspect fresh input and deliberately resume its own task once the dependency is verified resolved. When sender and recipient both have Full access, fresh auto/queue also wakes a stopped, interrupted, failed, paused or blocked chat WITHOUT resume or humanInput; its task stays held until it resumes it, and a later Stop or a safety halt still wins. Otherwise human blocks, unknown block provenance and actual Stop remain protected, so reserve resume for a stopped/paused/failed commissioned same-workspace member after an explicit human instruction; use queue with resume={sourceMessageId, expectedInterruptionRevision}; the host binds the current human input and exact Stop/task/assignment boundaries. This admits one fresh input without resetting budgets, permissions or replaying old work. For explicit human repair of existing same-workspace schedules, scheduleRepair scopes the sourceMessageId and exact target IDs/revisions; the owner may resume those schedules unchanged.", schema(message, ["sessionId", "text"])),
         "coordination.create": ("Commission a manager-owned durable worker without a browser; repeat for parallel deliverables. Inherits the calling manager's configuration and workspace, with a saved result return. Optional execution creates a clean isolated checkout and optional objective saves its goal before the brief runs. Optional isolation defaults to auto: when another active worker already runs in the same Git repository, the new worker automatically receives a clean managed worktree; pass isolation=worktree to always isolate or isolation=shared to share the checkout explicitly. Use session.handoff.start instead for genuinely independent work in a destination folder, without manager ownership or automatic return. Inspect this operation's requestId for its initial result. Returns before preparation; preserves selection and drafts. Set returnNotification:false only when no automatic return is wanted.", schema({
             "senderSessionId": string(200), "grantId": string(200), "title": {**string(100), "minLength": 1},
             "text": {**string(16000), "minLength": 1}, "references": references,
@@ -1387,14 +1387,19 @@ class Collaboration:
             resuming = peer_resume.pending(receipt)
             if resuming and (reason := peer_resume.guard(self.service, receipt, source, target)):
                 return reason
-            if target.get("status") == "stopping" or (
-                    target.get("status") in {"stopped", "interrupted", "error", "cancelled", "failed"} and not resuming):
+            from . import peer_recovery
+            recovering = peer_recovery.matches(self.service, receipt, source, target)
+            inactive = target.get("status") in peer_recovery.STOPPED
+            if target.get("status") == "stopping" or inactive and not (resuming or recovering):
                 return "The recipient is stopped or unavailable."
+            if inactive and recovering and (reason := peer_resume.safety_halt(target)):
+                return reason
             task = target.get("task") or self.service.coordination.task(target["id"])
             from .completed_followup import matches_request
             completed_followup = matches_request(self.service, receipt, task)
             if (task.get("status") in {"paused", "blocked", "completed", "cancelled"}
-                    and not resuming and not self.blocked_input(receipt, task) and not completed_followup):
+                    and not resuming and not self.blocked_input(receipt, task) and not completed_followup
+                    and not (recovering and task.get("status") in peer_recovery.HELD_TASKS)):
                 return "The recipient task is not active."
             task_binding = intake_task_binding(receipt)
             if not task_matches(task, task_binding) and not completed_followup:
@@ -1815,7 +1820,13 @@ class Collaboration:
         from .completed_followup import matches_request
         task = self.service._session(sid, hydrate=False).get("task") or self.service.coordination.task(sid)
         active = self.service._session(sid, hydrate=False).get('collaborationGeneration') or {}
+        from . import peer_recovery
+        recovery = (not reason and task.get('status') in peer_recovery.HELD_TASKS
+                    and peer_recovery.matches(self.service, receipt,
+                        self.service._session(receipt['senderSessionId'], hydrate=False),
+                        self.service._session(sid, hydrate=False)))
         return {"admitted": not reason, "reason": reason, "message": copy.deepcopy(message),
+                "recoveryInput": recovery,
                 "currentGenerationId": active.get('id') if not active.get('terminal') else None,
                 "humanResume": not reason and pending(receipt),
                 "blockedTaskInput": not reason and self.blocked_input(receipt, task),
@@ -2413,7 +2424,7 @@ class Collaboration:
                 configuration = requirement(action, args) is not None
             except ValueError as exc:
                 self.error(str(exc), 400)
-            self.source({}, origin, caller, allow_descendant=configuration)
+            source = self.source({}, origin, caller, allow_descendant=configuration)
             target = target or caller
             if target_key and not args.get("configurationTarget"):
                 args[target_key] = target
@@ -2424,6 +2435,10 @@ class Collaboration:
             if action == 'conversation.configure':
                 # The configuration owner captures Full, actual caller/target
                 # and peer ancestry before its commit. No other peer control.
+                return None
+            if action in {'session.warm', 'conversation.resume'} and self.service.access_mode.full(source):
+                # Preparing a chat sends nothing. Resume keeps its own exact
+                # pause checks and also requires a Full-access recipient.
                 return None
             if action == "conversation.send":
                 self.error("A user must explicitly authorize a current collaboration grant.")
@@ -2763,6 +2778,11 @@ class Collaboration:
                 task = target.get("task") or self.service.coordination.task(target["id"])
                 from .completed_followup import prepare as prepare_completed
                 completed_followup = prepare_completed(self.service, source, target, task, mode, args, creation=creation_owned)
+                recovery = None
+                if (mode in {'queue', 'auto'} and not creation_owned and not external_target
+                        and not any(args.get(key) for key in ('resume', 'resumeHandoff', 'scheduleRepair'))):
+                    from .peer_recovery import authority as recovery_authority
+                    recovery = recovery_authority(self.service, source, target)
                 blocked_input = (mode in {'queue', 'auto'} and source['id'] != target['id']
                     and not args.get('resume') and not args.get('scheduleRepair')
                     and dependency_blocked(task))
@@ -2848,6 +2868,7 @@ class Collaboration:
                     "taskId": task.get("id"), "taskRevision": task.get("revision"),
                     **({'blockedTaskInput': True} if blocked_input else {}),
                     **({'completedTaskFollowup': completed_followup} if completed_followup else {}),
+                    **({'peerRecovery': recovery} if recovery else {}),
                     'replyTaskContinuationEpoch': continuation_epoch(task),
                     # Dispatcher provenance is host-owned. Never copy actor
                     # claims from args, message prose, or the peer envelope.

@@ -4,6 +4,7 @@ import time
 import pytest
 from amplifier_web.service import AppError, AppService
 from amplifier_web.capacity import admission
+from test_access_mode import save as access
 from test_assignments import app, start, child, call, send, generation, until, agent_action, limits
 
 
@@ -302,3 +303,25 @@ async def test_later_confirmed_stop_recovers_unknown_receipt_without_rewriting_i
     assert result['result']['assignment']['members'] == before['members']
     assert app.collaboration.receipt('stop-recovery') == old
     assert app.runtime.inputs == inputs
+
+
+@pytest.mark.parametrize('mode', ['full', 'ask'])
+async def test_full_peer_resumes_a_stopped_assignment(app, mode):
+    source, peer = app.state['sessions']
+    await start(app)
+    await stop(app, source)
+    peer['status'] = source['status'] = 'idle'
+    app.runtime.workers = {}
+    await access(app, source, mode=mode)
+    await access(app, peer, mode=mode)
+    await generation(app, peer, 'peer-generation', ['peer-input'])
+    value = copy.deepcopy(app.assignments.current(source))
+    args = {'sessionId': source['id'], 'expectedRevision': value['revision']}
+    if mode == 'ask':
+        with pytest.raises(AppError):
+            await agent_action(app, peer, 'assignment.resume', args, 'peer-resume')
+        assert app.assignments.current(source) == value
+        return
+    await agent_action(app, peer, 'assignment.resume', args, 'peer-resume')
+    assert app.assignments.current(source)['status'] == 'active'
+    assert not app.runtime.inputs

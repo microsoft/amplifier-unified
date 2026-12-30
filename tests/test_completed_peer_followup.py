@@ -155,7 +155,7 @@ async def test_independent_full_manager_accepts_fresh_work_without_reopening_com
     assert app.collaboration.guard(receipt) == 'The recipient task changed.'
 
 
-@pytest.mark.parametrize('boundary', ['source-ask', 'target-ask', 'stop', 'paused', 'cancelled', 'other-owner'])
+@pytest.mark.parametrize('boundary', ['source-ask', 'target-ask', 'cancelled', 'other-owner'])
 async def test_independent_completion_does_not_bypass_current_authority(app, boundary):
     source, target = app.state['sessions']
     app.runtime.workers = {}
@@ -171,13 +171,13 @@ async def test_independent_completion_does_not_bypass_current_authority(app, bou
         await access(app, source, mode='ask')
     if boundary == 'target-ask':
         await access(app, target, mode='ask')
-    target['status'] = 'stopped' if boundary == 'stop' else 'idle'
+    target['status'] = 'idle'
     target['task'] = {'id': 'done', 'revision': 2,
-                      'status': boundary if boundary in {'paused', 'cancelled'} else 'completed'}
+                      'status': 'cancelled' if boundary == 'cancelled' else 'completed'}
     await agent_action(app, source, 'coordination.send', {
         'sessionId': target['id'], 'text': 'Fresh work.', 'mode': 'queue'}, 'not-authorized')
     await until(lambda: app.collaboration.receipt('not-authorized').get('delivery') == 'suppressed')
-    assert not app.collaboration.receipt('not-authorized').get('completedTaskFollowup') or boundary == 'stop'
+    assert not app.collaboration.receipt('not-authorized').get('completedTaskFollowup')
     assert not any(row[1] == 'not-authorized' for row in app.runtime.inputs)
 
 

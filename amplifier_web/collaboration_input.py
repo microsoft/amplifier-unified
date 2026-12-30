@@ -19,6 +19,10 @@ async def input_allowed(controls, permission):
         return await controls.tasks.peer_input_allowed(completed=True)
     if permission.get("blockedTaskInput") is True:
         return await controls.tasks.peer_input_allowed()
+    # A Full-access peer may wake a paused or blocked chat. This admits the
+    # input without reactivating the saved objective.
+    if permission.get("recoveryInput") is True:
+        return await controls.tasks.continuation_allowed(resume=True)
     return await controls.tasks.continuation_allowed()
 
 

@@ -763,6 +763,17 @@ outcomes, membership and current permissions still prevent admission. The owner
 can deliberately resume its task after inspecting the result under its existing
 authority. Re-observing the same result does not create another turn.
 
+**Full-access recovery.** When the sender and the recipient both have Full
+access, one fresh ordinary `auto` or `queue` input may wake a stopped,
+interrupted, failed, cancelled, paused or blocked recipient. This includes a
+chat that a person stopped or paused. It does not resume the saved objective.
+The same authority permits `session.warm`, `conversation.resume` of the exact
+saved pause, and `assignment.resume` of a settled stopped assignment. A Stop made
+after the request, a safety halt, `stopping`, native ownership, limits and
+unknown effects still refuse. Refused or suppressed requests are not replayed.
+Other refusals in this document for stopped, paused or blocked chats apply when
+this rule does not.
+
 New commissioned-task receipts also capture the requester's continuation epoch.
 An already admitted member can return evidence in a later root generation after
 the requester updates progress or commissions siblings within the same objective.
