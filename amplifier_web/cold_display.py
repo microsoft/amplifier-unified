@@ -5,7 +5,6 @@ payloads retire, after their exact bodies and references have committed. Reads
 and mutations keep the existing dict interface; no runtime is mounted to reload.
 """
 from collections import OrderedDict
-from collections import Counter
 import copy
 import hashlib
 import json
@@ -18,6 +17,120 @@ from .state_storage import resource
 MARKER = '_coldFields'
 SESSION_FIELDS = frozenset({'messages', 'execution', 'historyActivity', 'configuration'})
 CONTROL_FIELDS = frozenset({'modelCatalogs', 'catalog.inspect', 'configuration.inspect'})
+_CONTAINER_TYPES = frozenset({dict, list, tuple, set, frozenset})
+_SCALAR_TYPES = frozenset({str, int, float, bool, type(None)})
+
+
+def _json_str_bytes(value: str) -> int:
+    return len(json.dumps(value, ensure_ascii=False).encode('utf-8'))
+
+
+def _json_key_bytes(key) -> int:
+    kt = type(key)
+    if kt is str:
+        return _json_str_bytes(key)
+    if key is None:
+        return 6  # "null"
+    if kt is bool:
+        return 6 if key else 7  # "true" / "false"
+    if kt is int:
+        return len(str(key)) + 2
+    if kt is float:
+        return len(json.dumps(key)) + 2
+    if isinstance(key, str):
+        return _json_str_bytes(key)
+    if isinstance(key, int):
+        return len(str(int(key))) + 2
+    if isinstance(key, float):
+        return len(json.dumps(float(key))) + 2
+    raise TypeError(f'keys must be str, int, float, bool or None, not {kt.__name__}')
+
+
+def json_bytes_at_least(value, threshold: int, *, separators=None) -> bool:
+    """Return True as soon as the UTF-8 JSON encoding of ``value`` reaches ``threshold`` bytes.
+
+    Purely iterative with integer-only cycle tracking so early returns never
+    leave generator/closure references alive on ``value`` (critical for CPython
+    ``exclusively_owned()`` refcount checks).
+    """
+    if threshold <= 0:
+        return True
+    if separators is None:
+        item_sep_len, key_sep_len = 2, 2  # ', ' and ': '
+    else:
+        item_sep_len = len(separators[0].encode('utf-8'))
+        key_sep_len = len(separators[1].encode('utf-8'))
+
+    _POP = object()
+    total = 0
+    active: set[int] = set()
+    stack: list = [value]
+    while stack:
+        item = stack.pop()
+        if item is _POP:
+            active.discard(stack.pop())
+            continue
+        t = type(item)
+        if t is str:
+            if total + len(item) + 2 >= threshold:
+                return True
+            total += _json_str_bytes(item)
+        elif item is None:
+            total += 4
+        elif t is bool:
+            total += 4 if item else 5
+        elif t is int:
+            total += len(str(item))
+        elif t is float:
+            total += len(json.dumps(item))
+        elif t is dict or isinstance(item, dict):
+            oid = id(item)
+            if oid in active:
+                raise ValueError('Circular reference detected')
+            n = len(item)
+            total += 2
+            if n:
+                total += (n - 1) * item_sep_len + n * key_sep_len
+                if total >= threshold:
+                    return True
+                active.add(oid)
+                stack.append(oid)
+                stack.append(_POP)
+                for k, v in item.items():
+                    kt = type(k)
+                    if kt is str and total + len(k) + 2 >= threshold:
+                        return True
+                    total += _json_key_bytes(k)
+                    if total >= threshold:
+                        return True
+                    stack.append(v)
+        elif t is list or t is tuple or isinstance(item, (list, tuple)):
+            oid = id(item)
+            if oid in active:
+                raise ValueError('Circular reference detected')
+            n = len(item)
+            total += 2
+            if n:
+                total += (n - 1) * item_sep_len
+                if total >= threshold:
+                    return True
+                active.add(oid)
+                stack.append(oid)
+                stack.append(_POP)
+                stack.extend(reversed(item))
+        elif isinstance(item, str):
+            if total + len(item) + 2 >= threshold:
+                return True
+            total += _json_str_bytes(item)
+        elif isinstance(item, int):
+            total += len(str(int(item)))
+        elif isinstance(item, float):
+            total += len(json.dumps(float(item)))
+        else:
+            raise TypeError(f'Object of type {t.__name__} is not JSON serializable')
+        if total >= threshold:
+            return True
+    return False
 
 def load(db, reference):
     if reference.get('executionProjection') in {2, 3}:
@@ -82,22 +195,45 @@ def detached(row):
 
 
 def _graph(value):
-    objects, incoming, pending = {}, Counter({id(value): 1}), [value]
+    value_type = type(value)
+    if value_type not in _CONTAINER_TYPES:
+        return ({}, {}) if value_type in _SCALAR_TYPES else (None, None)
+    objects = {}
+    incoming = {id(value): 1}
+    pending = [value]
+    containers = _CONTAINER_TYPES
+    scalars = _SCALAR_TYPES
     while pending:
         current = pending.pop()
         identity = id(current)
         if identity in objects:
             continue
-        if type(current) not in (dict, list, tuple, set, frozenset):
-            continue
         objects[identity] = current
-        children = [*current.keys(), *current.values()] if type(current) is dict else list(current)
-        for child in children:
-            incoming[id(child)] += 1
-            if type(child) in (dict, list, tuple, set, frozenset):
-                pending.append(child)
-            elif type(child) not in (str, int, float, bool, type(None)):
-                return None, None  # unknown nested ownership stays resident
+        if type(current) is dict:
+            for k, v in current.items():
+                kt = type(k)
+                if kt in containers:
+                    kid = id(k)
+                    incoming[kid] = incoming.get(kid, 0) + 1
+                    pending.append(k)
+                elif kt not in scalars:
+                    return None, None  # unknown nested ownership stays resident
+                vt = type(v)
+                if vt in containers:
+                    vid = id(v)
+                    incoming[vid] = incoming.get(vid, 0) + 1
+                    pending.append(v)
+                elif vt not in scalars:
+                    return None, None  # unknown nested ownership stays resident
+        else:
+            for child in current:
+                ct = type(child)
+                if ct in containers:
+                    cid = id(child)
+                    incoming[cid] = incoming.get(cid, 0) + 1
+                    pending.append(child)
+                elif ct not in scalars:
+                    return None, None  # unknown nested ownership stays resident
     return objects, incoming
 
 
@@ -111,7 +247,8 @@ def exclusively_owned(row, key):
     if sys.implementation.name != 'cpython':
         return False
     value = dict.__getitem__(row, key)
-    if type(value) not in (dict, list, tuple, set, frozenset, str, int, float, bool, type(None)):
+    value_type = type(value)
+    if value_type not in _CONTAINER_TYPES and value_type not in _SCALAR_TYPES:
         return False
     objects, incoming = _graph(value)
     del value
@@ -413,17 +550,27 @@ class ColdDisplay:
         return row
 
     def _cool(self, row, fields, *, deferred_sqlite=None, deferred_sqlite_messages=None):
-        safe = {key for key in fields if dict.__contains__(row, key)
-                and exclusively_owned(row, key)}
+        sized = []
+        for key in fields:
+            if not dict.__contains__(row, key):
+                continue
+            try:
+                large = json_bytes_at_least(dict.__getitem__(row, key), self.MIN_BYTES)
+            except (TypeError, ValueError):
+                if not exclusively_owned(row, key):
+                    continue
+                raise
+            if large:
+                sized.append(key)
+        safe = {key for key in sized if exclusively_owned(row, key)}
+        if not safe:
+            return dict(dict.get(row, MARKER, {}))
         values = raw(row)
         references = dict(values.get(MARKER, {}))
         for key in fields:
             if key not in safe:
                 continue
             value = values[key]
-            encoded = json.dumps(value, ensure_ascii=False)
-            if len(encoded.encode()) < self.MIN_BYTES:
-                continue
             if key == 'execution':
                 from . import execution_store
                 from .session_projection import stored_execution
@@ -556,14 +703,29 @@ class ColdDisplay:
                     service.db.execute('BEGIN IMMEDIATE')
                 for sid, (row, stored_tree) in deferred_sqlite.items():
                     prev_ref = getattr(row, '_exposed_v3_ref', None)
-                    if prev_ref is not None and execution_store.matches_tree(
-                            service.db, prev_ref, stored_tree, owner=(sid,)):
-                        ref = execution_store.current_reference(service.db, prev_ref, owner=(sid,))
-                    else:
-                        try:
+                    existing_v3 = (
+                        prev_ref
+                        if execution_store.is_sqlite_reference(prev_ref)
+                        and prev_ref.get('$sqliteExecution') == sid
+                        else None
+                    )
+                    service.db.execute('SAVEPOINT exec_retire')
+                    try:
+                        if existing_v3 is not None:
+                            ref = execution_store.sync_tree(
+                                service.db, (sid,), stored_tree, existing_ref=existing_v3,
+                            )
+                        else:
                             ref = execution_store.import_tree(service.db, (sid,), stored_tree)
-                        except ValueError:
-                            ref = execution_reference(service.db, stored_tree)
+                        service.db.execute('RELEASE SAVEPOINT exec_retire')
+                    except ValueError:
+                        service.db.execute('ROLLBACK TO SAVEPOINT exec_retire')
+                        service.db.execute('RELEASE SAVEPOINT exec_retire')
+                        ref = execution_reference(service.db, stored_tree)
+                    except BaseException:
+                        service.db.execute('ROLLBACK TO SAVEPOINT exec_retire')
+                        service.db.execute('RELEASE SAVEPOINT exec_retire')
+                        raise
                     row[MARKER]['execution'] = ref
             if deferred_sqlite_messages:
                 from . import message_store
@@ -599,6 +761,10 @@ class ColdDisplay:
                 if record is not None:
                     for key in references:
                         dict.pop(record, key, None)
+            if 'execution' in body_refs:
+                for attr in ('_exposed_v3_ref', '_exposed_v3_seed'):
+                    if hasattr(row, attr):
+                        delattr(row, attr)
             from .session_projection import view_path
             service._view_cache.pop(str(view_path(service.data_dir, row)), None)
             service.projections.detail_bodies.pop(row['id'], None)

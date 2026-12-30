@@ -68,7 +68,8 @@ def should_externalize(workers) -> bool:
         return False
     if len(workers) >= EXTERNALIZE_MIN_ROWS:
         return True
-    return len(json.dumps(workers, ensure_ascii=False, separators=(',', ':')).encode('utf-8')) >= EXTERNALIZE_MIN_BYTES
+    from .cold_display import json_bytes_at_least
+    return json_bytes_at_least(workers, EXTERNALIZE_MIN_BYTES, separators=(',', ':'))
 
 
 def initialize(db) -> None:

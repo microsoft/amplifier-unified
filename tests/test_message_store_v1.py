@@ -606,3 +606,65 @@ def test_stray_row_repaired_on_sync_and_non_int_byte_len_raises_value_error(tmp_
     finally:
         app.db.close()
 
+
+def test_writer_between_metadata_and_body_reads_cannot_tear_the_window(tmp_path: Path, monkeypatch):
+    """Discriminating MVCC test: writer commits strictly between metadata SELECT and body SELECT."""
+    class _Rows:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def fetchall(self):
+            return self._rows
+
+    class _RacingConnection:
+        def __init__(self, con, race):
+            self._con, self._race, self.bodies = con, race, []
+
+        def execute(self, sql, *args):
+            rows = self._con.execute(sql, *args)
+            if "LENGTH(CAST(value AS BLOB)), row_hash" in sql and self._race is not None:
+                rows = _Rows(rows.fetchall())
+                race, self._race = self._race, None
+                race()  # concurrent committed writer lands after metadata, before bodies
+            elif "CASE WHEN LENGTH" in sql:
+                rows = _Rows(rows.fetchall())
+                self.bodies.extend(text for _, text in rows.fetchall() if isinstance(text, str))
+            return rows
+
+        def rollback(self):
+            self._con.rollback()
+
+        def close(self):
+            self._con.close()
+
+    app = AppService(tmp_path / "state", workspace=tmp_path, runtime=Runtime())
+    try:
+        sid = "sess-mvcc-race"
+        messages = [_make_message(i, payload_chars=20) for i in range(5)]
+        ref = message_store.sync_messages(app.db, sid, messages)
+        app.db.commit()
+        src = message_store.detach(app.db, ref, owner=sid)
+
+        def race():
+            bigger = copy.deepcopy(messages)
+            bigger[-1]["text"] = "Z" * (3 * 1024 * 1024)
+            message_store.sync_messages(app.db, sid, bigger, existing_ref=ref)
+            app.db.commit()
+
+        opened = []
+        real_open = message_store._open_readonly
+
+        def racing_open(path):
+            opened.append(_RacingConnection(real_open(path), race))
+            return opened[-1]
+
+        monkeypatch.setattr(message_store, "_open_readonly", racing_open)
+        with pytest.raises(ValueError, match="changed during selection"):
+            message_store.read_detached_window(
+                src, app.history.windows.reader, session_id=sid, fence=0, limit=5,
+            )
+        assert opened and opened[0].bodies, "body phase must have run after the concurrent commit"
+        assert max(len(text.encode("utf-8")) for text in opened[0].bodies) < 1024
+    finally:
+        app.db.close()
+
