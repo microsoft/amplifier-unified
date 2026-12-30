@@ -9,6 +9,7 @@ used to guess an identity.
 import json
 from pathlib import PurePosixPath
 
+from .automatic_history import identity as hidden_identity
 from .bundle_selection import BUNDLE_LABELS
 from .host.config import PRECONFIGURED_BUNDLES
 from .session_files import project_slug
@@ -18,6 +19,8 @@ from .session_navigation import is_top_level
 DEFAULT_AGENTS = frozenset({'work', 'amplifier'})
 MAX_PARTICIPANTS = 20
 MAX_FILTER_LENGTH = 200
+# Saved run evidence per chat. Indexed child sessions are counted separately.
+MAX_ROSTER = 200
 # Placeholders the runtime writes when it did not record an agent name.
 _UNNAMED = frozenset({'', 'worker', 'delegated work', 'resumed', 'unknown'})
 # Scalar record facts a summary reads. Reading them never loads a cold body.
@@ -60,6 +63,9 @@ def roster(workers, prior=None):
 
     Only child-session rows prove that an agent ran. Job rows are queued tool
     calls (the delegated child has its own row), so they are not counted.
+
+    At most ``MAX_ROSTER`` runs are kept, one per distinct agent first, so a
+    very long chat keeps its agent names and only its counts become minimums.
     """
     runs = {}
     for run, name in prior or ():
@@ -74,6 +80,12 @@ def roster(workers, prior=None):
             keys = ('agentName', 'agent_name', 'agent', *(('name',) if row.get('kind') == 'session' else ()))
             name = next((value for key in keys if (value := _agent(row.get(key)))), None)
             runs[str(run)] = name or runs.get(str(run))
+    if len(runs) > MAX_ROSTER:
+        first = {}
+        for run, name in runs.items():
+            first.setdefault(name and name.casefold(), run)
+        keep = set(list(dict.fromkeys([*first.values(), *runs]))[:MAX_ROSTER])
+        runs = {run: name for run, name in runs.items() if run in keep}
     return [[run, name] for run, name in runs.items()] or None
 
 
@@ -149,12 +161,18 @@ def _primary(record, labels):
     return _bundle(_get(record, 'recordedBundle' if _get(record, 'historyManaged') else 'bundle'), labels)
 
 
-def build(record, children=(), labels=None):
-    """Return ``(agentSummary, search terms)`` for one record and its child runs."""
+def build(record, children=(), labels=None, removed=()):
+    """Return ``(agentSummary, search terms)`` for one record and its child runs.
+
+    ``removed`` names runs whose child session was deleted or hidden.
+    ``agentRoster`` on the record, even when empty, marks a chat whose
+    delegations have been tracked since it was created.
+    """
     labels = labels or {}
     evidence = {}
     for run, name in [*(roster(_get(record, 'workers'), _get(record, 'agentRoster')) or ()), *children]:
-        evidence[run] = evidence.get(run) or name
+        if run not in removed:
+            evidence[run] = evidence.get(run) or name
     found = {}  # casefold ID -> [ID, label, count]
     external = _get(record, 'externalAgent')
     if isinstance(external, dict):
@@ -183,9 +201,9 @@ def build(record, children=(), labels=None):
     elif evidence or isinstance(external, dict):
         known = True
     else:
-        # Without a recorded identity, or for a read-only history, an empty
-        # list would claim more than the saved metadata knows.
-        known = bool(primary and not _get(record, 'historyReadOnlyReason')
+        # A recorded bundle does not show that delegations were captured. Only
+        # a tracked chat with a writable history may report that nobody joined.
+        known = bool(isinstance(_get(record, 'agentRoster'), list) and not _get(record, 'historyReadOnlyReason')
                      and _get(record, 'nativeAvailable') is not False)
     summary = {'primary': primary, 'participants': participants[:MAX_PARTICIPANTS], 'participantsKnown': known,
                'nonDefault': bool(participants or primary and not primary_keys & DEFAULT_AGENTS)}
@@ -242,37 +260,89 @@ def _aliases(identity, *rows):
     return {value for value in (identity, *rows) if isinstance(value, str) and value}
 
 
+def _visible_children(directory, identities):
+    """``(project, native ID)`` of the candidates the directory still shows.
+
+    The directory's effective rows own workspace hiding, chat hiding, deletion
+    receipts and local-over-native shadowing.
+    """
+    from .history_directory import PUBLIC_ID_BATCH
+    identities = sorted(identities)
+
+    def read():
+        found = set()
+        for start in range(0, len(identities), PUBLIC_ID_BATCH):
+            sql, params = directory.effective(public_ids=identities[start:start + PUBLIC_ID_BATCH],
+                                              fields=('native_id', 'native_project', 'session_kind'))
+            found.update((project, run) for project, run in directory.db.execute(
+                sql + " SELECT native_project,native_id FROM directory_rows WHERE session_kind='worker'", params))
+        return found
+
+    return directory.read_frame(read)
+
+
 def _directory_children(directory, parents):
-    """Indexed child rows of exactly these parents; no summary of another chat."""
+    """``(visible runs, removed runs)`` of the indexed children of these parents."""
     from .history_directory import COLUMNS
     if not parents:
-        return {}
+        return {}, {}
     keys = json.dumps(sorted(parents))
     native_keys = json.dumps(sorted({alias for names, _, _ in parents.values() for alias in names}))
-    candidates = []
+    candidates, identities = [], set()
     position = {name: COLUMNS.index(name) for name in (
-        'native_id', 'native_project', 'workspace', 'parent_id', 'native_parent_id', 'session_kind', 'summary')}
+        'id', 'native_id', 'native_project', 'workspace', 'parent_id', 'native_parent_id', 'session_kind', 'summary')}
     wanted_keys, wanted_native = set(json.loads(keys)), set(json.loads(native_keys))
     for row in directory._live_values.values():
         if row[position['session_kind']] == 'worker' and (
                 row[position['parent_id']] in wanted_keys or row[position['native_parent_id']] in wanted_native):
+            identities.add(row[position['id']])
             candidates.append((row[position['native_id']], row[position['parent_id']], row[position['native_parent_id']],
                                row[position['native_project']], row[position['workspace']],
                                record_agent(json.loads(row[position['summary']]))))
     for column, values in (('parent_id', keys), ('native_parent_id', native_keys)):
         # +session_kind keeps the parent index, not a whole-library kind scan.
-        for run, parent, native_parent, project, workspace, first, second in directory.db.execute(
-                "SELECT native_id,parent_id,native_parent_id,native_project,workspace,"
+        for public, run, parent, native_parent, project, workspace, first, second in directory.db.execute(
+                "SELECT id,native_id,parent_id,native_parent_id,native_project,workspace,"
                 "json_extract(summary,'$.agentName'),json_extract(summary,'$.agent_name') FROM history_local_rows "
                 f"WHERE +session_kind='worker' AND {column} IN (SELECT value FROM json_each(?))", (values,)):
+            identities.add(public)
             candidates.append((run, parent, native_parent, project, workspace, _agent(first) or _agent(second)))
     if directory._native_path:
-        for run, native_parent, project, workspace, name in directory.db.execute(
-                "SELECT identity,parent_id,project,workspace_path,json_extract(value,'$.agentName') "
+        for run, public, native_parent, project, workspace, name in directory.db.execute(
+                "SELECT identity,public_id,parent_id,project,workspace_path,json_extract(value,'$.agentName') "
                 "FROM history_native.native_rows WHERE namespace=? AND parent_id IN (SELECT value FROM json_each(?)) "
                 "AND +kind='worker'", (directory._native_namespace, native_keys)):
+            identities.update(value for value in (run, public) if value)
             candidates.append((run, None, native_parent, project, workspace, _agent(name)))
-    return _match_children(parents, candidates)
+    if not candidates:
+        return {}, {}
+    visible = _visible_children(directory, identities)
+    children = _match_children(parents, (row for row in candidates if (row[3], row[0]) in visible))
+    removed = {key: {run for run, _ in runs} - {run for run, _ in children.get(key, ())}
+               for key, runs in _match_children(parents, candidates).items()}
+    return children, removed
+
+
+def _removed_runs(directory, parents, records, removed):
+    """Add saved roster runs whose session was since deleted or hidden.
+
+    A deleted child may have no indexed row left, so each parent's saved roster
+    is checked against the same receipts and hidden list the directory applies.
+    """
+    saved = {key: runs for key, record in records.items()
+             if (runs := roster(_get(record, 'workers'), _get(record, 'agentRoster')))}
+    if not saved:
+        return removed
+    from .managed_deletion import CatalogSuppression
+    deleted = CatalogSuppression(directory.db)
+    state = directory._frozen_state if directory.snapshot else directory.service._state
+    hidden = set(state.get('hiddenNativeSessions', ()))
+    for key, runs in saved.items():
+        project = parents[key][1]
+        ids = deleted.ids.union(*([deleted.native.get(project, ())] if project else deleted.native.values()))
+        removed.setdefault(key, set()).update(
+            run for run, _ in runs if run in ids or project and hidden_identity(project, run) in hidden)
+    return removed
 
 
 def _native_records(directory, identities):
@@ -323,8 +393,10 @@ def directory_summaries(directory, rows, labels):
         record['sessionKind'] = row['session_kind'] if 'session_kind' in row else 'root'
         parents[row['id']] = (_aliases(row['id'], row['native_id'], record.get('nativeIdentity'),
                                        record.get('runtimeSessionId')), row['native_project'], row['workspace'])
-    children = _directory_children(directory, parents)
-    return {row['id']: build(records[row['id']], children.get(row['id'], ()), labels) for row in rows}
+    children, removed = _directory_children(directory, parents)
+    removed = _removed_runs(directory, parents, records, removed)
+    return {row['id']: build(records[row['id']], children.get(row['id'], ()), labels, removed.get(row['id'], ()))
+            for row in rows}
 
 
 def directory_matches(directory, sql, params, labels, predicates):
@@ -348,28 +420,41 @@ def directory_matches(directory, sql, params, labels, predicates):
     bundles = [value for value, in directory.db.execute(distinct, ('$.bundle', namespace, 'root')) if value]
     agents = [value for value, in directory.db.execute(distinct, ('$.agentName', namespace, 'worker'))
               if _agent(value) and value.casefold() != 'self']
+    agents = [value for value in agents
+              if any(predicate((value, _agent_label(_agent(value)))) for predicate in predicates)]
+    children = []
+    if agents:
+        # Parents count only the child rows the directory still shows.
+        child_sql, child_params = directory.effective(
+            fields=('native_project', 'native_parent_id', 'session_kind', 'summary'))
+        children = directory.db.execute(
+            child_sql + " SELECT DISTINCT native_project,native_parent_id,json_extract(summary,'$.agentName') "
+            "FROM directory_rows WHERE session_kind='worker' "
+            "AND json_extract(summary,'$.agentName') IN (SELECT value FROM json_each(?))",
+            (*child_params, json.dumps(agents))).fetchall()
     for predicate, result in zip(predicates, results):
         matched_bundles = [value for value in bundles
                            if predicate(build({'historyManaged': True, 'recordedBundle': value}, labels=labels)[1])]
-        matched_agents = [value for value in agents if predicate((value, _agent_label(_agent(value))))]
-        if not matched_bundles and not matched_agents:
+        matched_parents = [[project, parent] for project, parent, name in children
+                           if predicate((name, _agent_label(_agent(name))))]
+        if not matched_bundles and not matched_parents:
             continue
-        keys = ('SELECT project,{} FROM history_native.native_rows WHERE namespace=? AND kind=? '
-                'AND json_extract(value,?) IN (SELECT value FROM json_each(?))')
         query = (sql + " SELECT id FROM agent_candidates WHERE source='native' AND ("
-                 f"(native_project,native_id) IN ({keys.format('identity')}) OR "
-                 f"(native_project,native_id) IN ({keys.format('parent_id')}))")
+                 "(native_project,native_id) IN (SELECT project,identity FROM history_native.native_rows "
+                 "WHERE namespace=? AND kind='root' AND json_extract(value,'$.bundle') IN (SELECT value FROM json_each(?))) OR "
+                 "(native_project,native_id) IN "
+                 "(SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?)))")
         result.update(identity for identity, in directory.db.execute(query, (
-            *params, namespace, 'root', '$.bundle', json.dumps(matched_bundles),
-            namespace, 'worker', '$.agentName', json.dumps(matched_agents))))
+            *params, namespace, json.dumps(matched_bundles), json.dumps(matched_parents))))
     return results
 
 
 def summaries(state, rows, *, sessions=None, directory=None):
     """``{id: (agentSummary, terms)}`` for admitted conversation records.
 
-    ``sessions`` supplies resident child records (all of them by default);
-    ``directory`` adds indexed children that are not resident.
+    With a ``directory``, child sessions come only from its effective rows,
+    which include the resident ones. Without one, ``sessions`` supplies them
+    (all resident records by default).
     """
     rows = list(rows)
     labels = catalog_labels(state)
@@ -379,24 +464,36 @@ def summaries(state, rows, *, sessions=None, directory=None):
         project = _get(row, 'nativeProject') or (project_slug(workspace) if workspace and directory else None)
         parents[row['id']] = (_aliases(row['id'], _get(row, 'nativeIdentity'), _get(row, 'runtimeSessionId')),
                               project, workspace)
-    children = _match_children(parents, (
-        (native_id(child), _get(child, 'parentId'), _get(child, 'nativeParentId'), _get(child, 'nativeProject'),
-         _get(child, 'workspace'), record_agent(child))
-        for child in (state.get('sessions', ()) if sessions is None else sessions)
-        if _get(child, 'sessionKind') != 'internal' and not is_top_level(child)))
-    indexed, native = {}, {}
-    if directory is not None:
-        indexed = _directory_children(directory, parents)
+    native, removed = {}, {}
+    if directory is None:
+        hidden = set(state.get('hiddenNativeSessions', ()))
+        hidden_workspaces = set(state.get('hiddenNativeWorkspaces', ()))
+        resident = [child for child in (state.get('sessions', ()) if sessions is None else sessions)
+                    if _get(child, 'sessionKind') != 'internal' and not is_top_level(child)]
+        shown, gone = [], set()
+        for child in resident:
+            workspace = _get(child, 'workspace')
+            project = _get(child, 'nativeProject') or (project_slug(workspace) if workspace else '')
+            if (_get(child, 'workspaceId') in hidden_workspaces
+                    or hidden_identity(project, native_id(child)) in hidden):
+                gone.add(native_id(child))
+            else:
+                shown.append(child)
+        children = _match_children(parents, (
+            (native_id(child), _get(child, 'parentId'), _get(child, 'nativeParentId'), _get(child, 'nativeProject'),
+             _get(child, 'workspace'), record_agent(child)) for child in shown))
+        removed = dict.fromkeys(parents, gone)
+    else:
+        children, removed = _directory_children(directory, parents)
         native = _native_records(directory, [native_id(row) for row in rows
                                              if _get(row, 'historyManaged') and 'recordedBundle' not in row])
-    result = {}
+    records = {}
     for row in rows:
-        runs = {}
-        for run, name in [*children.get(row['id'], ()), *indexed.get(row['id'], ())]:
-            runs[run] = runs.get(run) or name
-        record = {key: _get(row, key) for key in _RECORD_KEYS}
+        record = records[row['id']] = {key: _get(row, key) for key in _RECORD_KEYS}
         if _get(row, 'historyManaged') and 'recordedBundle' not in row:
             saved = native.get((parents[row['id']][1], native_id(row)), {})
             record['recordedBundle'] = saved.get('recordedBundle')
-        result[row['id']] = build(record, runs.items(), labels)
-    return result
+    if directory is not None:
+        removed = _removed_runs(directory, parents, records, removed)
+    return {key: build(record, children.get(key, ()), labels, removed.get(key, ()))
+            for key, record in records.items()}

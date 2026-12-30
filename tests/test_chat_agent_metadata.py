@@ -1,4 +1,5 @@
 """Primary and participating agents on chat rows come from saved metadata only."""
+import asyncio
 import builtins
 import json
 from pathlib import Path
@@ -8,6 +9,7 @@ import pytest
 from amplifier_web import chat_agents, chat_navigation
 from amplifier_web.native_catalog import NativeCatalog
 from amplifier_web.service import ACTION_DEFINITIONS, AppError
+from amplifier_web.session_files import project_slug
 from test_automatic_history import app_factory, native_session, refresh_kind  # noqa: F401
 from test_chat_navigation import chat, state_fixture
 
@@ -102,10 +104,13 @@ def test_external_room_lists_only_agents_that_ran():
 
 
 @pytest.mark.parametrize('record,known', [
-    ({'bundle': 'work'}, True),
+    # A recorded bundle alone is no evidence that delegations were captured.
+    ({'bundle': 'work'}, False),
+    ({'bundle': 'work', 'workers': []}, False),
+    ({'bundle': 'work', 'agentRoster': []}, True),
     ({}, False),
-    ({'bundle': 'work', 'historyReadOnlyReason': 'This chat is read only.'}, False),
-    ({'bundle': 'work', 'nativeAvailable': False}, False),
+    ({'bundle': 'work', 'agentRoster': [], 'historyReadOnlyReason': 'This chat is read only.'}, False),
+    ({'bundle': 'work', 'agentRoster': [], 'nativeAvailable': False}, False),
     ({'workers': [worker('a', 'Worker')]}, False),
     ({'historyReadOnlyReason': 'Read only.', 'workers': [worker('a', 'reviewer')]}, True),
 ])
@@ -180,7 +185,7 @@ async def test_catalog_and_search_never_open_transcripts(app_factory, tmp_path, 
     rows = {row['title']: row['agentSummary'] for row in page(app)['items']}
     assert rows['Release planning'] == EXPECTED_LEAD
     assert rows['Quiet notes'] == {'primary': {'id': 'work', 'label': 'Amplifier'}, 'participants': [],
-                                   'participantsKnown': True, 'nonDefault': False}
+                                   'participantsKnown': False, 'nonDefault': False}
     assert rows['Old notes'] == {'primary': None, 'participants': [], 'participantsKnown': False,
                                  'nonDefault': False}
 
@@ -332,7 +337,8 @@ async def test_app_owned_chat_saved_before_the_roster_finds_its_indexed_children
     app = app_factory()
     await app.dispatch('session.create', {'title': 'Existing app chat'})
     owner = app._session()
-    assert not owner.get('historyManaged') and 'agentRoster' not in owner
+    owner.pop('agentRoster')  # A record saved before delegations were tracked.
+    assert not owner.get('historyManaged')
     # The host saves a delegated child into the shared store under its parent.
     native_session(Path(owner['workspace']), owner['id'] + '-child',
                    metadata={'parent_id': owner['id'], 'agent_name': 'explorer'})
@@ -340,3 +346,129 @@ async def test_app_owned_chat_saved_before_the_roster_finds_its_indexed_children
     forbid_transcript_reads()
     row = next(item for item in page(app)['items'] if item['id'] == owner['id'])
     assert row['agentSummary']['participants'] == [{'id': 'explorer', 'label': 'Explorer', 'count': 1}]
+
+
+async def test_only_tracked_chats_report_zero_participants(app_factory, forbid_transcript_reads):
+    app = app_factory()
+    await app.dispatch('session.create', {'title': 'Tracked chat'})
+    tracked = app._session()
+    # Saved before delegation tracking: a bundle and writable history, no evidence.
+    add_chat(app, 'legacy', bundle='work')
+    app._publish_full(reason='test')
+    forbid_transcript_reads()
+    rows = {row['id']: row['agentSummary'] for row in page(app)['items']}
+    assert rows['legacy']['primary'] == {'id': 'work', 'label': 'Amplifier'}
+    assert rows['legacy']['participants'] == [] and rows['legacy']['participantsKnown'] is False
+    assert rows[tracked['id']]['participants'] == [] and rows[tracked['id']]['participantsKnown'] is True
+    found = (await app.dispatch('chats.search', {'agent': 'work', 'scope': 'all'}))['result']['items']
+    assert {row['sessionId']: row['agentSummary']['participantsKnown'] for row in found} == {
+        'legacy': False, tracked['id']: True}
+
+
+async def test_saved_roster_is_bounded_and_keeps_every_agent_name(app):
+    workers = [worker(f'run-{i}', 'explorer') for i in range(chat_agents.MAX_ROSTER + 500)]
+    workers.append(worker('last', 'reviewer'))
+    saved = chat_agents.roster(workers)
+    assert len(saved) == chat_agents.MAX_ROSTER and ['last', 'reviewer'] in saved
+    row = add_chat(app, 'busy', bundle='work')
+    for item in workers[-chat_agents.MAX_ROSTER - 2:]:
+        await app.on_runtime_event('worker.updated', {**item, 'sessionId': 'busy'})
+    assert len(row['agentRoster']) == chat_agents.MAX_ROSTER
+    app._publish_full(reason='test')
+    row['workers'] = []
+    found = next(item for item in page(app)['items'] if item['id'] == 'busy')
+    assert [entry['id'] for entry in found['agentSummary']['participants']] == ['explorer', 'reviewer']
+
+
+def remove_child(app, workspace, identity, how):
+    """Suppress one child as history cleanup (hidden) or a deletion receipt does."""
+    project = project_slug(workspace)
+    if how == 'hidden':
+        app.history.hide_session({'id': identity, 'nativeIdentity': identity, 'nativeProject': project,
+                                  'workspace': str(workspace)})
+    else:
+        app.db.execute("INSERT INTO managed_deletions VALUES (?,?,'done',?)", (identity, 'receipt', json.dumps(
+            {'id': identity, 'ids': [identity], 'project': project, 'workspace': str(workspace),
+             'preserveWorkspace': True})))
+        app.db.commit()
+    app._publish_full(reason='test')
+
+
+async def agent_matches(app, agent):
+    filtered = page(app, navAgentFilter=agent)['items']
+    searched = (await app.dispatch('chats.search', {'agent': agent, 'scope': 'all'}))['result']['items']
+    typed = page(app, navFilter=agent)['items']
+    return ([row['id'] for row in filtered], [row['sessionId'] for row in searched], [row['id'] for row in typed])
+
+
+@pytest.mark.parametrize('how', ['hidden', 'deleted'])
+async def test_removed_child_of_a_saved_chat_no_longer_names_its_agent(app_factory, tmp_path, how):
+    app = await discovered(app_factory, tmp_path)
+    lead = next(row for row in page(app)['items'] if row['title'] == 'Release planning')['id']
+    assert await agent_matches(app, 'reviewer') == ([lead], [lead], [lead])
+    remove_child(app, tmp_path / 'cli-project', 'lead-3', how)
+    row = next(item for item in page(app)['items'] if item['id'] == lead)
+    assert row['agentSummary']['participants'] == [{'id': 'explorer', 'label': 'Explorer', 'count': 2}]
+    assert await agent_matches(app, 'reviewer') == ([], [], [])
+    assert (await agent_matches(app, 'explorer'))[:2] == ([lead], [lead])
+
+
+@pytest.mark.parametrize('indexed', [True, False])
+@pytest.mark.parametrize('how', ['hidden', 'deleted'])
+async def test_removed_child_is_dropped_from_the_saved_roster_too(app_factory, how, indexed):
+    app = app_factory()
+    await app.dispatch('session.create', {'title': 'Delegating chat'})
+    owner = app._session()
+    identity = owner['id'] + '-child'
+    await app.on_runtime_event('worker.updated', {
+        'sessionId': owner['id'], 'id': identity, 'kind': 'session', 'name': 'explorer', 'status': 'completed'})
+    if indexed:
+        native_session(Path(owner['workspace']), identity,
+                       metadata={'parent_id': owner['id'], 'agent_name': 'explorer'})
+        await refresh_kind(app, identity, 'worker')
+    app._publish_full(reason='test')
+    assert await agent_matches(app, 'explorer') == ([owner['id']], [owner['id']], [owner['id']])
+    remove_child(app, owner['workspace'], identity, how)
+    assert [run for run, _ in owner['agentRoster']] == [identity]  # The saved evidence remains.
+    row = next(item for item in page(app)['items'] if item['id'] == owner['id'])
+    assert row['agentSummary']['participants'] == [] and row['agentSummary']['participantsKnown'] is True
+    assert await agent_matches(app, 'explorer') == ([], [], [])
+    assert app.session_state(owner['id'])['sessions'][0]['agentSummary']['participants'] == []
+
+
+@pytest.mark.parametrize('args', [{'agent': 'explorer'}, {'query': 'Delegating'}])
+async def test_search_returns_the_summary_of_its_authorized_snapshot(app, monkeypatch, args):
+    row = add_chat(app, 'owner', title='Delegating chat', bundle='work', workers=[worker('a', 'explorer')])
+    app._publish_full(reason='test')
+    loop = asyncio.get_running_loop()
+    changed = []
+
+    async def change():
+        row['workers'] = [worker('b', 'reviewer')]
+        row['agentRoster'] = [['b', 'reviewer']]
+        app._publish_full(reason='Changed after the search was authorized')
+        changed.append(True)
+
+    def message_times(pairs):
+        asyncio.run_coroutine_threadsafe(change(), loop).result(timeout=10)
+        return {}
+
+    monkeypatch.setattr(app.recall, 'message_times', message_times)
+    found = (await app.dispatch('chats.search', {**args, 'scope': 'all'}))['result']['items']
+    assert changed and [item['sessionId'] for item in found] == ['owner']
+    assert found[0]['agentSummary']['participants'] == [{'id': 'explorer', 'label': 'Explorer', 'count': 1}]
+    assert page(app, navAgentFilter='explorer')['total'] == 0  # The change itself is live.
+
+
+async def test_search_by_agent_derives_summaries_once(app, monkeypatch):
+    add_chat(app, 'owner', bundle='work', workers=[worker('a', 'explorer')])
+    app._publish_full(reason='test')
+    real, calls = chat_agents.directory_summaries, []
+
+    def counted(*args, **kwargs):
+        calls.append(True)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(chat_agents, 'directory_summaries', counted)
+    found = (await app.dispatch('chats.search', {'agent': 'explorer', 'scope': 'all'}))['result']
+    assert found['total'] == 1 and len(calls) == 1

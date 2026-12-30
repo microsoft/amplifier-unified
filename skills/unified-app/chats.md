@@ -89,7 +89,10 @@ evidence or an explicitly authorized observation, not a claimed GUI workaround.
 
 Every chat row carries `agentSummary` from saved metadata. `primary` is null when
 no identity was recorded. `participantsKnown:false` means the list may be
-incomplete; do not report it as no participants. `chats.search` accepts `agent`,
+incomplete; do not report it as no participants. A chat with no recorded
+delegation reports `true` only when it was tracked from creation, so older and
+CLI chats report `false`. Deleted or hidden child chats are not counted, and
+counts in a very long chat are minimums. `chats.search` accepts `agent`,
 alone or with `query`, to find chats by agent.
 
 ## Adjust a requested library view

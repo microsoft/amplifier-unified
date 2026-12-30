@@ -2241,7 +2241,9 @@ class AppService:
         # constructor also builds historical import views under existing IDs.
         placement = ({'sessionKind': 'internal', 'sessionPurpose': args['purpose']} if args.get('purpose')
                      else {'sessionKind': 'root', 'workingDirectory': workspace,
-                           'executionRevision': 0, 'interruptionRevision': 0} if new_root else {})
+                           'executionRevision': 0, 'interruptionRevision': 0,
+                           # Delegations are tracked from the start, so none yet means none.
+                           'agentRoster': []} if new_root else {})
         if chosen and new_root and not args.get('inheritConfiguration'):
             from .provider_catalog import configured_binding
             placement['modelConnectionKey'] = configured_binding(self.data_dir, workspace, chosen['instance'],

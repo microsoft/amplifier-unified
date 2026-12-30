@@ -353,7 +353,7 @@ def _build_coverage(*, eligible_ids: set[str], fresh_indexed_ids: set[str], stal
 
 
 def _collect_scope_snapshot(service, args: dict[str, Any], *, origin: str, caller_session_id: str | None,
-                            archive_mode: str):
+                            archive_mode: str, filter_agent: bool = True):
     if origin not in {'ui', 'user'} and caller_session_id:
         from .owned_history import metadata
         metadata(service, caller_session_id)
@@ -374,7 +374,8 @@ def _collect_scope_snapshot(service, args: dict[str, Any], *, origin: str, calle
         include_children=args.get('includeChildren') is True,
     )
     agent = chat_agents.normalize_filter(args.get('agent'))
-    if agent:
+    summaries = None
+    if agent and filter_agent:
         summaries = _agent_summaries(service, candidates)
         candidates = [row for row in candidates if chat_agents.matches(summaries[row['sessionId']][1], agent)]
     recall_state = copy.deepcopy(service.recall.state)
@@ -386,7 +387,8 @@ def _collect_scope_snapshot(service, args: dict[str, Any], *, origin: str, calle
         or bool(discovery.get('issues'))
         or bool(discovery.get('issueCount'))
     )
-    return scope, target_ws_id, target_ws_path, candidates, recall_state, (discovery_loading, discovery_has_errors)
+    return (scope, target_ws_id, target_ws_path, candidates, recall_state,
+            (discovery_loading, discovery_has_errors), summaries)
 
 
 async def search(service, args: dict[str, Any], *, origin: str, caller_session_id: str | None = None) -> dict[str, Any]:
@@ -414,9 +416,11 @@ async def search(service, args: dict[str, Any], *, origin: str, caller_session_i
         raise AppError(f'limit must be between 1 and {MAX_LIMIT}.', 400)
 
     async with service.lock:
-        scope, target_ws_id, _, candidates, _, _ = _collect_scope_snapshot(
+        # Only message search uses this first window; browsing by agent derives
+        # its summaries once, in the authorized window below.
+        scope, target_ws_id, _, candidates, _, _, _ = _collect_scope_snapshot(
             service, args, origin=origin, caller_session_id=caller_session_id,
-            archive_mode=archive_mode,
+            archive_mode=archive_mode, filter_agent=bool(query),
         )
         unindexed = set(service.recall.unindexed)
 
@@ -458,7 +462,7 @@ async def search(service, args: dict[str, Any], *, origin: str, caller_session_i
     # Re-acquire service.lock after awaiting FTS5 to prevent TOCTOU leaks if a
     # session moved workspaces, was archived/deleted, or changed kind concurrently.
     async with service.lock:
-        scope, target_ws_id, _, current_candidates, recall_state, discovery = _collect_scope_snapshot(
+        scope, target_ws_id, _, current_candidates, recall_state, discovery, agents = _collect_scope_snapshot(
             service, args, origin=origin, caller_session_id=caller_session_id,
             archive_mode=archive_mode,
         )
@@ -485,75 +489,79 @@ async def search(service, args: dict[str, Any], *, origin: str, caller_session_i
             service, eligible_ids, indexed_signatures, by_session_id, recall_state, unindexed
         )
 
-    title_matches: dict[str, dict[str, Any]] = {}
-    for row in current_candidates:
-        if query and _matches((row['title'], row['description']), query):
-            title_matches[row['sessionId']] = row
+        title_matches: dict[str, dict[str, Any]] = {}
+        for row in current_candidates:
+            if query and _matches((row['title'], row['description']), query):
+                title_matches[row['sessionId']] = row
 
-    content_matches = {
-        sid: item for sid, item in raw_content_matches.items()
-        # A superseded snippet must not be presented as a current hit.
-        if sid in by_session_id and sid not in stale_ids
-    }
-
-    matched_ids = set(title_matches) | set(content_matches) if query else set(by_session_id)
-    combined: list[dict[str, Any]] = []
-    for sid in matched_ids:
-        meta = by_session_id[sid]
-        has_title = sid in title_matches
-        content = content_matches.get(sid)
-        if has_title and content is not None:
-            match_kind = 'both'
-        elif content is not None:
-            match_kind = 'content'
-        else:
-            match_kind = 'title' if query else 'agent'
-
-        content = content or {}
-        rank = content.get('rank')
-        role = content.get('role')
-        item = {
-            'sessionId': sid,
-            'title': meta['title'],
-            'workspacePath': meta['workspace'] or None,
-            'workspaceId': meta['workspaceId'],
-            'workspaceName': meta['workspaceName'] or None,
-            'workspaceLabel': meta['workspaceLabel'] or None,
-            'matchKind': match_kind,
-            'snippet': _clean_snippet(content.get('snippet')),
-            'messageId': content.get('messageId'),
-            'messageRole': role if role in ('user', 'assistant') else None,
-            'matchedAt': None,
-            'sourceRevision': content.get('sourceRevision'),
-            'archived': meta['archived'],
-            'updatedAt': meta['recentActivityAt'] or None,
-            'createdAt': meta['createdAt'] or None,
+        content_matches = {
+            sid: item for sid, item in raw_content_matches.items()
+            # A superseded snippet must not be presented as a current hit.
+            if sid in by_session_id and sid not in stale_ids
         }
-        if meta['managed']:
-            item['location'] = {'kind': 'managed'}
-        # Title/both matches sort by recency; content matches sort by FTS rank then recency.
-        combined.append((
-            0 if match_kind in ('both', 'agent') else 1 if match_kind == 'title' else 2,
-            float(rank) if (match_kind == 'content' and rank is not None) else 0.0,
-            -meta['recentActivityAt'],
-            meta['ordinal'],
-            sid,
-            item,
-        ))
 
-    combined.sort(key=lambda entry: (entry[0], entry[1], entry[2], entry[3], entry[4]))
-    ordered_items = [entry[5] for entry in combined]
-    total_matches = len(ordered_items)
-    page_items = ordered_items[offset:offset + limit]
-    next_offset = offset + limit if offset + limit < total_matches else None
+        matched_ids = set(title_matches) | set(content_matches) if query else set(by_session_id)
+        combined: list[dict[str, Any]] = []
+        for sid in matched_ids:
+            meta = by_session_id[sid]
+            has_title = sid in title_matches
+            content = content_matches.get(sid)
+            if has_title and content is not None:
+                match_kind = 'both'
+            elif content is not None:
+                match_kind = 'content'
+            else:
+                match_kind = 'title' if query else 'agent'
+
+            content = content or {}
+            rank = content.get('rank')
+            role = content.get('role')
+            item = {
+                'sessionId': sid,
+                'title': meta['title'],
+                'workspacePath': meta['workspace'] or None,
+                'workspaceId': meta['workspaceId'],
+                'workspaceName': meta['workspaceName'] or None,
+                'workspaceLabel': meta['workspaceLabel'] or None,
+                'matchKind': match_kind,
+                'snippet': _clean_snippet(content.get('snippet')),
+                'messageId': content.get('messageId'),
+                'messageRole': role if role in ('user', 'assistant') else None,
+                'matchedAt': None,
+                'sourceRevision': content.get('sourceRevision'),
+                'archived': meta['archived'],
+                'updatedAt': meta['recentActivityAt'] or None,
+                'createdAt': meta['createdAt'] or None,
+            }
+            if meta['managed']:
+                item['location'] = {'kind': 'managed'}
+            # Title/both matches sort by recency; content matches sort by FTS rank then recency.
+            combined.append((
+                0 if match_kind in ('both', 'agent') else 1 if match_kind == 'title' else 2,
+                float(rank) if (match_kind == 'content' and rank is not None) else 0.0,
+                -meta['recentActivityAt'],
+                meta['ordinal'],
+                sid,
+                item,
+            ))
+
+        combined.sort(key=lambda entry: (entry[0], entry[1], entry[2], entry[3], entry[4]))
+        ordered_items = [entry[5] for entry in combined]
+        total_matches = len(ordered_items)
+        page_items = ordered_items[offset:offset + limit]
+        next_offset = offset + limit if offset + limit < total_matches else None
+        # Summaries belong to the same snapshot that authorized these rows.
+        if agents is None:
+            agents = _agent_summaries(service, [by_session_id[item['sessionId']] for item in page_items])
+        for item in page_items:
+            item['agentSummary'] = agents[item['sessionId']][0]
+
     times = await asyncio.to_thread(
         service.recall.message_times,
         [(item['sessionId'], item['messageId']) for item in page_items if item['messageId']],
     )
-    agents = _agent_summaries(service, [by_session_id[item['sessionId']] for item in page_items])
     for item in page_items:
         item['matchedAt'] = times.get((item['sessionId'], item['messageId']))
-        item['agentSummary'] = agents[item['sessionId']][0]
 
     if not query:  # No messages were searched, so only discovery can be incomplete.
         fresh_indexed_ids, stale_ids, unindexed, recall_state = eligible_ids, set(), set(), {'status': 'ready'}
