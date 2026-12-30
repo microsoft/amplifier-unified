@@ -90,7 +90,7 @@ def canonical_local_expressions(columns, *, parent_expr='l.parent_id', coalesce_
         expression = (
             f'CASE WHEN {named} THEN n.title ELSE l.title END' if name == 'title' else
             f'CASE WHEN {name_current} THEN n.description ELSE l.description END' if name == 'description' else
-            f'CASE WHEN {historic} THEN COALESCE((SELECT available FROM history_directory_locations p WHERE p.path=n.workspace_path),n.available) ELSE l.available END' if name == 'available' else
+            f'CASE WHEN n.identity IS NOT NULL THEN COALESCE((SELECT available FROM history_directory_locations p WHERE p.path=n.workspace_path),n.available) ELSE l.available END' if name == 'available' else
             f'CASE WHEN {historic} THEN {parent_expr} ELSE l.parent_id END' if name == 'parent_id' else
             recent_expr if name == 'recent' else
             f'CASE WHEN {historic} THEN n.{canonical_fields[name]} ELSE l.{name} END' if name in canonical_fields else
@@ -507,7 +507,7 @@ def _scalars(row, state, ordinal, *, dormant_task_active=None, db=None, slug_cac
         json.dumps(value, separators=(',', ':'), ensure_ascii=False), 'local',
         uuid.uuid5(uuid.NAMESPACE_URL, f'amplifier-session:{proj}/{nid}').hex,
         uuid.uuid5(uuid.NAMESPACE_URL, f'amplifier-native:{proj}/{nid}').hex,
-        len(notice_rows), base['kind'], base['label'], int(bool(row.get('historyManaged'))),
+        len(notice_rows), base['kind'], base['label'], int(bool(row.get('historyManaged')) and not row.get('externalAgent')),
         row.get('titleSource'), row.get('nativeNameSource'), row.get('autoName'),
         row.get('nativeNameRevision', 0), row.get('nativeNamePolicyRevision', 0))
     generation = row.get('collaborationGeneration') or {}
@@ -805,11 +805,13 @@ class HistoryDirectory:
             'WHERE NOT l.history_managed '
             '  AND l.native_project IS NOT NULL AND l.native_id IS NOT NULL '
             '  AND ('
-            "    (n.has_name AND ("
-            "      COALESCE(n.title,'') != COALESCE(l.title,'')"
-            "      OR COALESCE(n.name_source,'') != COALESCE(l.name_source,'')"
-            "      OR COALESCE(n.auto_name,1) != COALESCE(l.auto_name,1)"
-            "    ) AND COALESCE(n.name_revision,0) >= COALESCE(l.name_revision,0))"
+            "    (n.has_name AND COALESCE(n.title,'') != COALESCE(l.title,'')"
+            '      AND COALESCE(n.name_revision,0) >= COALESCE(l.name_revision,0))'
+            "    OR (COALESCE(n.name_source,'') != COALESCE(l.name_source,'')"
+            '      AND COALESCE(n.name_revision,0) >= COALESCE(l.name_revision,0))'
+            '    OR (COALESCE(n.auto_name,1) != COALESCE(l.auto_name,1)'
+            '      AND COALESCE(n.name_revision,0) >= COALESCE(l.name_revision,0)'
+            '      AND COALESCE(n.name_policy_revision,0) >= COALESCE(l.name_policy_revision,0))'
             '    OR COALESCE(n.name_revision,0) > COALESCE(l.name_revision,0)'
             '    OR COALESCE(n.name_policy_revision,0) > COALESCE(l.name_policy_revision,0)'
             '  )',
@@ -825,11 +827,11 @@ class HistoryDirectory:
                 continue
             try:
                 row = json.loads(raw)
+                if not isinstance(row, dict) or not has_native_metadata(row):
+                    continue
+                native = NativeCatalog._row(project_id, native_id, native_raw)
             except (TypeError, ValueError):
                 continue
-            if not isinstance(row, dict) or not has_native_metadata(row):
-                continue
-            native = NativeCatalog._row(project_id, native_id, native_raw)
             name_changed, _ = merge_native_metadata(row, native, naming_proofs=naming_proofs)
             if name_changed:
                 changed.append(row)

@@ -123,6 +123,77 @@ async def test_dormant_native_overlay_uses_current_workspace_availability(app_fa
     assert not restored.runtime.started and not restored.runtime.sent
 
 
+async def test_dormant_amplifier_owned_chat_tracks_workspace_availability_disappear_and_restore(app_factory, tmp_path):
+    workspace = tmp_path / 'owned-ws'
+    workspace.mkdir()
+    app = app_factory()
+    local = app._new_session({'title': 'Owned Chat', 'workspace': str(workspace)})
+    sid = local['id']
+    local.update(historyManaged=False, workspaceAvailable=True)
+    native_session(workspace, sid, metadata={'name': 'Owned Chat', 'name_source': 'manual', 'name_revision': 1})
+    other = app._new_session({'title': 'Selected other', 'workspace': app.default_workspace})
+    app._state['sessions'].extend([local, other])
+    app._state['selectedSessionId'] = other['id']
+    app._save()
+    home = app.data_dir
+    await app.close()
+
+    # Folder disappears while chat is dormant.
+    moved = workspace.with_name('owned-ws-moved')
+    workspace.rename(moved)
+    index = NativeHistory(amplifier_home(), cache_path=home / 'native-catalog.sqlite3')
+    index.scan()
+    index.close()
+    restored = app_factory(home=home)
+    assert sid not in {row['id'] for row in restored._state['sessions']}
+    assert restored.directory.resolve(sid)['workspaceAvailable'] is False
+    await restored.close()
+
+    # Folder is restored while chat is saved unavailable and dormant.
+    moved.rename(workspace)
+    index = NativeHistory(amplifier_home(), cache_path=home / 'native-catalog.sqlite3')
+    index.scan()
+    index.close()
+    restored_again = app_factory(home=home)
+    assert sid not in {row['id'] for row in restored_again._state['sessions']}
+    assert restored_again.directory.resolve(sid)['workspaceAvailable'] is True
+    await restored_again.close()
+
+
+async def test_reconcile_dormant_native_names_applies_unnamed_equal_revision_policy_change(app_factory, tmp_path):
+    from pathlib import Path
+    app = app_factory()
+    workspace = Path(app.default_workspace)
+    local = app._new_session({'title': 'Untitled conversation', 'workspace': str(workspace)})
+    sid = local['id']
+    local.update(title='Untitled conversation', titleSource='automatic', autoName=True,
+                 historyManaged=False, nativeNameRevision=0, nativeNamePolicyRevision=0)
+    other = app._new_session({'title': 'Selected other', 'workspace': str(workspace)})
+    app._state['sessions'].extend([local, other])
+    app._state['selectedSessionId'] = other['id']
+    app._save()
+    home = app.data_dir
+    await app.close()
+
+    # Unnamed native metadata with explicit name_auto=False at equal (0, 0) revisions.
+    session_dir = native_session(workspace, sid, metadata={'name_auto': False, 'name_revision': 0, 'name_policy_revision': 0})
+    raw_meta = json.loads((session_dir / 'metadata.json').read_text())
+    raw_meta.pop('name', None)
+    (session_dir / 'metadata.json').write_text(json.dumps(raw_meta))
+    index = NativeHistory(amplifier_home(), cache_path=home / 'native-catalog.sqlite3')
+    index.scan()
+    index.close()
+
+    restarted = app_factory(home=home)
+    assert sid not in {row['id'] for row in restarted._state['sessions']}
+    assert restarted.directory.resolve(sid)['autoName'] is True
+    await restarted.history.refresh()
+    assert restarted.directory.resolve(sid)['autoName'] is False
+    # Second reconciliation is an idempotent no-op.
+    assert restarted.directory.reconcile_dormant_native_names(restarted._state) is False
+    await restarted.close()
+
+
 @pytest.mark.parametrize('native_meta', [
     {'name': 'Stale Native Generated Title', 'name_source': 'generated', 'name_revision': 1},
     {'name': 'Stale Native Manual Title', 'name_source': 'manual', 'name_revision': 5},

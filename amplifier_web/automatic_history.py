@@ -733,8 +733,6 @@ class AutomaticHistory:
                         locations_changed = self.service.directory.sync_locations(managed_paths,
                             [row.get('path') for row in snapshot['workspaces']] + [row.get('workspace') for row in snapshot['sessions']])
                         self.service.directory.refresh_native(incoming['sessions'], incoming['removed'], self.service._state, naming_proofs=naming_proofs)
-                        if full_merge:
-                            dormant_names_changed = self.service.directory.reconcile_dormant_native_names(self.service._state, naming_proofs=naming_proofs)
                     if delta_mode and self._local_revision != self.service._history_local_revision and not full_merge:
                         # Local actions can commit during the detached marker
                         # read above. Do not acknowledge an epoch we did not merge.
@@ -742,6 +740,8 @@ class AutomaticHistory:
                         full_merge = True
                         self._existing = None
                         managed_paths = await asyncio.to_thread(catalog_locations, snapshot)
+                    if directory_mode and full_merge:
+                        dormant_names_changed = self.service.directory.reconcile_dormant_native_names(self.service._state, naming_proofs=naming_proofs)
                     count(self.service, 'catalog.merge.full' if not delta_mode or full_merge
                           else 'catalog.merge.delta')
                     from .managed_deletion import CatalogSuppression
