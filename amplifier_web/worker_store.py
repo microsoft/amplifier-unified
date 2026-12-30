@@ -31,8 +31,8 @@ ACTIVE_WORKER_STATUSES = frozenset({'working', 'running', 'starting', 'queued', 
 EXTERNALIZE_MIN_ROWS = 8
 EXTERNALIZE_MIN_BYTES = 8192
 
-# Keyed SQLite worker store is enabled by default (supported rollback floor:
-# >= 0.145.5, which supports both execution v3 and worker v1 on layout 2).
+# Keyed SQLite worker store is enabled by default (writes bump storage_layout to
+# >= 2; SQLite messageProjection == 1 bumps storage_layout to 3).
 _ENABLED_VALUES = frozenset({'', 'sqlite', '1', 'true', 'on', 'enabled'})
 _DISABLED_VALUES = frozenset({'json', '0', 'false', 'off', 'legacy', 'disabled'})
 _ENABLED_OVERRIDE: bool | None = None

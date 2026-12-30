@@ -502,21 +502,37 @@ def persist(home, state, cache, *, session_ids=None, by_id=None, references=None
             else:
                 value['execution'] = tree
         messages = value.get('messages')
+        from . import message_store
         from .transcript_windows import INITIAL_MESSAGES
-        if (db is not None and isinstance(messages, list)
-                and (len(messages) > 100 or sum(len(message.get('text', '')) for message in messages
-                        if isinstance(message, dict) and isinstance(message.get('text'), str)) >= 16000)):
+        if db is not None and message_store.should_externalize(messages):
             from .cold_display import notifications
-            from .resource_files import put, put_prepared
-            # Storage projection only: live lists and borrowed nested aliases
-            # remain mutable. Only exact type-aware content equality against a
-            # detached committed snapshot may reuse prepared bytes. Resource
-            # adoption, file validation, cold readers and GC remain unchanged.
-            # Long small-message histories also need this content-checked
-            # committed snapshot: page length is not a provenance witness.
             from .media_saved_aliases import binding_hint
-            message_reference = (put_prepared(db, message_preparation.prepare(session, messages, pending_messages))
-                                 if message_preparation is not None else put(db, messages))
+            from .resource_files import put, put_prepared
+            prior_messages_ref = (references.get(session['id'], {}) if references is not None else {}).get(MARKER, {}).get('messages')
+            message_reference = None
+            if message_store.use_sqlite_messages() or message_store.is_sqlite_reference(prior_messages_ref):
+                if not db.in_transaction:
+                    db.execute('BEGIN')
+                db.execute('SAVEPOINT message_stage')
+                try:
+                    message_reference = message_store.sync_messages(
+                        db, session['id'], messages, existing_ref=prior_messages_ref,
+                    )
+                    db.execute('RELEASE SAVEPOINT message_stage')
+                except (ValueError, TypeError):
+                    db.execute('ROLLBACK TO SAVEPOINT message_stage')
+                    db.execute('RELEASE SAVEPOINT message_stage')
+                    message_reference = None
+            if message_reference is None:
+                # Legacy resource-file fallback (disabled flag or embedded $resource).
+                message_reference = (put_prepared(db, message_preparation.prepare(session, messages, pending_messages))
+                                     if message_preparation is not None else put(db, messages))
+            elif (message_preparation is not None
+                    and any(isinstance(row, dict) and (row.get('via') == 'peer' or row.get('inputOrigin') == 'peer')
+                            for row in messages)):
+                # Keep committed-snapshot peer attribution intact for resident peer chats
+                # without writing monolithic message files to artifacts/.
+                message_preparation.prepare(session, messages, pending_messages)
             value[MARKER] = {**value.get(MARKER, {}),
                              'messages': binding_hint(session, message_reference, messages)}
             value['_coldMessageCount'] = len(messages)

@@ -64,6 +64,7 @@ on:
       # case names a helper that prepares a bundle itself.
       - amplifier_web/*_probe.py
       - amplifier_web/*_validate.py
+      - amplifier_web/helper_worker.py
       - amplifier_web/setup.py
       - amplifier_web/registry.py
       - amplifier_web/portability.py

@@ -109,6 +109,7 @@ async def test_metadata_only_journal_keeps_unchanged_resident_history_out_of_sav
 @pytest.mark.parametrize('change', ['name', 'transcript', 'parent'])
 async def test_real_native_resident_changes_still_save_current_owner(
         tmp_path, app_factory, monkeypatch, change):
+    monkeypatch.setenv('AMPLIFIER_MESSAGE_STORE', 'json')
     app, workspace, paths, owner = await owned_history(tmp_path, app_factory, monkeypatch)
     if change == 'name':
         metadata_change(monkeypatch, app, workspace, paths, 'root', name='New canonical title')
@@ -136,6 +137,7 @@ async def test_real_native_resident_changes_still_save_current_owner(
 
 
 async def test_metadata_noop_does_not_drop_pending_runtime_scope(tmp_path, app_factory, monkeypatch):
+    monkeypatch.setenv('AMPLIFIER_MESSAGE_STORE', 'json')
     app, workspace, paths, owner = await owned_history(tmp_path, app_factory, monkeypatch)
     owner['messages'].append({'id': 'pending', 'role': 'assistant', 'text': 'Pending runtime answer'})
     app._publish_progress(session_ids={owner['id']}, record_only=True, detail_only=True)

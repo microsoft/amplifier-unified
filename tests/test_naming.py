@@ -226,3 +226,59 @@ def test_unified_names_after_the_first_completed_turn(monkeypatch, tmp_path, row
     namer = LiveSessionNaming(coordinator, tmp_path, lambda e: None)
     assert namer.hook is not None
     assert seen == [expected]
+
+
+async def test_naming_write_boundary_protects_external_chats_across_startup_and_actions(tmp_path):
+    from amplifier_foundation.session.metadata import SessionMetadataStore
+    from amplifier_web.host.storage import SessionStore
+    from amplifier_web.naming import apply_runtime_name, commit_generated, prepare_regeneration, reconcile_startup
+    from amplifier_web.service import AppError, AppService
+
+    class IdleRuntime:
+        async def start(self, *args, **kwargs): raise AssertionError('runtime should not start')
+        async def control(self, *args, **kwargs): raise AssertionError('runtime should not be controlled')
+        async def stop(self, *args, **kwargs): pass
+        async def close(self): pass
+
+    workspace = tmp_path / 'ws'
+    workspace.mkdir()
+    app = AppService(tmp_path / 'home', IdleRuntime(), workspace=workspace)
+    try:
+        ext = app._new_session({'title': 'Soren Chat', 'workspace': str(workspace)})
+        esid = ext['id']
+        ext['externalAgent'] = {'id': 'soren', 'label': 'Soren', 'transport': 'acp', 'remoteSessionId': 'remote-7'}
+        ext['messages'] = [{'id': 'm1', 'role': 'user', 'text': 'hello'}]
+        ext['naming'] = {'status': 'working'}
+        store = SessionStore.for_app(app.data_dir, workspace)
+        store.save(esid, [{'role': 'user', 'content': 'native'}], {'name': 'Colliding Native', 'name_source': 'generated', 'name_revision': 1})
+        colliding_dir = store.directory(esid)
+        app._state['sessions'].append(ext)
+        app._save()
+
+        # Startup reconciliation marks interrupted naming error without reading/overwriting from colliding native metadata.
+        reconcile_startup(app.data_dir, ext)
+        assert ext['title'] == 'Soren Chat'
+        assert ext['naming']['status'] == 'error'
+
+        # Toggling automatic naming works on external chats without mutating colliding native metadata.
+        result = await app.dispatch('session.naming', {'id': esid, 'automatic': False})
+        assert result['result']['automatic'] is False
+        assert app._session(esid, hydrate=False)['autoName'] is False
+        assert SessionMetadataStore(colliding_dir).read().get('name_auto') is None
+
+        # Regeneration is rejected cleanly on external chats without starting runtime or mutating native files.
+        with pytest.raises(AppError, match='external ACP participant'):
+            await app.dispatch('session.naming', {'id': esid, 'regenerate': True})
+        with pytest.raises(ValueError, match='unavailable for external agent chats'):
+            prepare_regeneration(app.data_dir, ext)
+        assert commit_generated(app.data_dir, ext, {'name': 'Overwritten', 'name_revision': 1, 'name_policy_revision': 0}) is False
+        assert SessionMetadataStore(colliding_dir).read()['name'] == 'Colliding Native'
+
+        # apply_runtime_name updates local fields while keeping colliding native metadata untouched.
+        ext['autoName'] = True
+        apply_runtime_name(app.data_dir, ext, {'name': 'Runtime External Title', 'description': 'Summary'})
+        assert ext['title'] == 'Runtime External Title'
+        assert ext['description'] == 'Summary'
+        assert SessionMetadataStore(colliding_dir).read()['name'] == 'Colliding Native'
+    finally:
+        await app.close()

@@ -685,6 +685,16 @@ class ProviderCatalog:
     def _fresh_record(self, loaded, failed):
         return failed is None and loaded is not None and (self.ttl is None or 0 <= self.clock() - loaded < self.ttl)
 
+    def fresh_entry(self, key, module):
+        """Return {'models', 'metadata'} for a fresh cached catalog matching module, or None."""
+        value, error, loaded, failed = self._retained_record(key)
+        if error or not self._fresh_record(loaded, failed) or not isinstance(value, dict):
+            return None
+        metadata = value.get('providerMetadata') or {}
+        if not isinstance(metadata, dict) or metadata.get('module') != module:
+            return None
+        return {'models': value.get('models') or [], 'metadata': metadata}
+
     def fast_model(self, key, module):
         """Return one fast/cheap model hint from a fresh cached catalog.
 

@@ -8,7 +8,10 @@ Pinned, Workspaces, and Recent; excluding hidden, collapsed, off-screen, and
 disabled rows). Press **Cmd+1–9** (macOS) or **Ctrl+1–9** (Windows/Linux) at
 any time while the sidebar is open—including immediately before the 400 ms
 reveal timer fires—to open that chat through the same guarded action as
-clicking its row. Duplicate rows across sections (such as a pinned chat that
+clicking its row. Numbers and frozen target assignments stay visible across
+repeated digit taps until **Cmd**/**Ctrl** is released (so you can hold
+**Cmd**/**Ctrl** and tap different numbers in sequence without releasing and
+re-pressing it). Duplicate rows across sections (such as a pinned chat that
 also appears in Recent) each receive their own number rather than being
 deduplicated by session ID. Background updates cannot change the DOM row or
 identity assigned to a number during a gesture; a removed or scrolled-out

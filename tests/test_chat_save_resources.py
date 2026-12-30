@@ -12,6 +12,12 @@ from test_automatic_history import app_factory
 from test_scoped_state_records import chats
 
 
+@pytest.fixture(autouse=True)
+def _legacy_json_message_store(monkeypatch):
+    """This file specifically covers the legacy $resource message-blob & MessagePreparation path."""
+    monkeypatch.setenv('AMPLIFIER_MESSAGE_STORE', 'json')
+
+
 def large_chat(app_factory):
     app, rows = chats(app_factory)
     row = rows[0]

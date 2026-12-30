@@ -27,6 +27,7 @@ on:
       - amplifier_web/host/session.py
       - amplifier_web/host/children.py
       - amplifier_web/provider_probe.py
+      - amplifier_web/helper_worker.py
       - amplifier_web/portability_probe.py
       - amplifier_web/provider_environment.py
       - amplifier_web/session_files.py

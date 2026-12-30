@@ -2,6 +2,7 @@
 from contextlib import contextmanager, ExitStack
 import io
 import json
+import logging
 import os
 import re
 from pathlib import Path
@@ -10,6 +11,11 @@ from amplifier_foundation.session.metadata import NAMING_FIELDS, SessionMetadata
 
 FIELDS = (*NAMING_FIELDS, 'naming_completed_inputs', 'name_auto', 'name_auto_revision', 'name_policy_revision', 'naming_refinement')
 PLACEHOLDERS = {'New chat', 'New conversation', 'A new conversation', 'Untitled conversation'}
+
+
+def has_native_metadata(session):
+    """True when a conversation mirrors display naming to a native Foundation session directory."""
+    return not session.get('externalAgent')
 
 
 TITLE_LIMIT = 64
@@ -66,7 +72,7 @@ def automatic_metadata(metadata):
 
 
 def set_automatic(home, session, enabled):
-    if session.get('externalAgent'):
+    if not has_native_metadata(session):
         session['autoName'] = enabled
         return
     from amplifier_foundation.session.metadata import metadata_lock
@@ -244,7 +250,7 @@ def adopt(directory, session=None):
 
 
 def refresh(home, session, *, migrate=False):
-    if session.get('externalAgent'):
+    if not has_native_metadata(session):
         return
     directory = directory_for(home, session)
     metadata = adopt(directory, session) if migrate else SessionMetadataStore(directory).read()
@@ -267,6 +273,8 @@ def prepare_regeneration(home, session):
     the snapshot, making our own initialization look like a concurrent edit.
     Existing choices are never overwritten; later edits still invalidate it.
     """
+    if not has_native_metadata(session):
+        raise ValueError('Automatic name regeneration is unavailable for external agent chats.')
     from .host.storage import SessionStore
     directory = directory_for(home, session)
     _, _, _, view = initial_name(directory)
@@ -280,7 +288,7 @@ def prepare_regeneration(home, session):
 
 def reassert_manual(home, session):
     """Atomically preserve an explicit manual title unless native metadata already holds a manual name or explicit auto opt-in."""
-    if (session.get('externalAgent') or session.get('historyManaged')
+    if (not has_native_metadata(session) or session.get('historyManaged')
             or session.get('autoName') is not False or session.get('titleSource') != 'manual'):
         return False
     title = (session.get('title') or '').strip()[:200]
@@ -316,7 +324,7 @@ def reassert_manual(home, session):
 
 
 def persist(home, session, *, shared_rename=False, expected_revision=None):
-    if session.get('externalAgent'):
+    if not has_native_metadata(session):
         return
     directory = directory_for(home, session)
     store = SessionMetadataStore(directory)
@@ -337,7 +345,9 @@ def persist(home, session, *, shared_rename=False, expected_revision=None):
 def rename(home, session, title):
     """Apply an explicit user rename uniformly and mirror to native metadata when applicable."""
     from .cold_display import raw as raw_record
-    cleaned = title.strip()
+    cleaned = title.strip() if isinstance(title, str) else ''
+    if not cleaned:
+        raise ValueError('Enter a title.')
     renamed = {**raw_record(session), 'title': cleaned, 'titleSource': 'manual', 'autoName': False}
     set_automatic(home, renamed, False)
     persist(home, renamed, shared_rename=True)
@@ -349,6 +359,49 @@ def rename(home, session, title):
     })
 
 
+def reconcile_startup(home, session):
+    """Reconcile interrupted naming state and native metadata during service startup."""
+    if session.get('naming', {}).get('status') == 'working':
+        session['naming'] = {'status': 'error', 'error': 'Name generation was interrupted. You can try again.'}
+    session.setdefault('titleSource', 'automatic' if automatic(session) else 'manual')
+    if not has_native_metadata(session):
+        return
+    try:
+        if session.get('autoName') is False and session.get('titleSource') == 'manual' and not session.get('historyManaged'):
+            reassert_manual(home, session)
+        refresh(home, session, migrate=True)
+    except (OSError, ValueError):
+        # A damaged session must not prevent the entire app starting.
+        # Native history diagnostics handle repair; never replace it
+        # with a stale display title during startup.
+        logging.getLogger(__name__).warning("Could not read a saved session name; original metadata retained.")
+
+
+def apply_runtime_name(home, session, payload):
+    """Apply a runtime naming event to a conversation and mirror to native metadata."""
+    name = payload.get('name')
+    description = payload.get('description')
+    if automatic(session) and isinstance(name, str) and name.strip():
+        session.update(title=name.strip()[:200], titleSource='generated')
+    if isinstance(description, str) and description.strip():
+        session['description'] = description.strip()[:1000]
+    persist(home, session, expected_revision=payload.get('nameRevision'))
+
+
+def commit_generated(home, session, candidate, *, base=None, explicit=False, directory=None):
+    """Commit a generated name candidate through the native metadata CAS and refresh display fields."""
+    if not has_native_metadata(session):
+        return False
+    target_dir = directory if directory is not None else directory_for(home, session)
+    same_base = base is None or all(
+        base.get(key, 0) == candidate.get(key, 0)
+        for key in ('name_revision', 'name_policy_revision')
+    )
+    accepted = bool(same_base and accept_generated(target_dir, candidate, explicit=explicit)[1])
+    refresh(home, session)
+    return accepted
+
+
 def merge_native_metadata(target, native, *, naming_proofs=None):
     """Merge canonical native catalog naming fields into a local session/summary dict.
 
@@ -356,7 +409,7 @@ def merge_native_metadata(target, native, *, naming_proofs=None):
     (such as ``description``) on the same freshness decision. External-agent
     conversations own their metadata and are never overlaid by native rows.
     """
-    if target.get('externalAgent'):
+    if not has_native_metadata(target):
         return False, False
     key = (native['nativeProject'], native['nativeIdentity'])
     confirmed = (

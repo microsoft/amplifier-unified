@@ -189,8 +189,86 @@ def test_check_runtime_contract_verified_catalog_normalization_retries_and_summa
         'scripts.consumer_release_handoff.delivery_policy',
         lambda root: (('linux-x86_64', 'darwin-aarch64', 'windows-x86_64'), True),
     )
-    with pytest.raises(ValueError, match='Recommended channel targets differ'):
+    with pytest.raises(ValueError, match='Experimental channel targets differ'):
         request.check_runtime_contract(tmp_path, api, delivery_mode='auto-retain-runtime', read=flaky_read)
+
+
+def test_runtime_contract_uses_experimental_when_recommended_lags_and_falls_back_when_empty(tmp_path, monkeypatch):
+    """When recommended lags experimental with an older runtime contract, experimental is the retention basis."""
+    exp_rev = 'e' * 40
+    rec_rev = 'a' * 40
+    _write_contract_checkout(tmp_path, reach=b'{"version":"0.6.5"}\n', deps=('httpx>=0.28',))
+    new_contract = release.source_runtime_contract(tmp_path)
+    exp_py = '[project]\nname = "amplifier-unified"\nversion = "0.145.6"\nrequires-python = ">=3.13"\ndependencies = ["httpx>=0.28"]\n'
+    rec_py = '[project]\nname = "amplifier-unified"\nversion = "0.145.5"\nrequires-python = ">=3.13"\ndependencies = ["httpx>=0.28", "olddep>=1.0"]\n'
+
+    public_assets = {}
+    exp_entries, rec_entries = {}, {}
+    for target in ('linux-x86_64', 'darwin-aarch64'):
+        for ver, rev, seq, reach_sha, dest in (
+            ('0.145.6', exp_rev, 131, new_contract['reachSelectionSha256'], exp_entries),
+            ('0.145.5', rec_rev, 130, '0' * 64, rec_entries),
+        ):
+            manifest = {
+                'version': ver, 'source': rev, 'target': target,
+                'build_inputs': {
+                    'reach': {'selectionSha256': reach_sha},
+                    'sandbox_engines': {'selectionSha256': new_contract['sandboxEnginesSelectionSha256']},
+                },
+                'files': [{'path': comp.site_packages(target) + '/amplifier_web/runtime_deps/pyproject.toml',
+                           'sha256': new_contract['workerSha256']}],
+            }
+            m_bytes = json.dumps(manifest).encode('utf-8')
+            m_url = f'{comp.RELEASE_URL}v{ver}/amplifier-unified-{ver}-{target}.manifest.json'
+            public_assets[m_url] = m_bytes
+            recipe = {
+                'schemaVersion': 2, 'kind': 'amplifier-release',
+                'version': ver, 'revision': rev, 'target': target, 'sequence': seq,
+                'application': {'url': f'{comp.RELEASE_URL}v{ver}/amplifier-application-{ver}.zip', 'sha256': '1' * 64, 'size': 10},
+                'runtime': {'url': f'{comp.RELEASE_URL}v{ver}/amplifier-runtime-{ver}-{target}.zip', 'sha256': '2' * 64, 'size': 20},
+                'manifest': {'url': m_url, 'sha256': _sha256(m_bytes), 'size': len(m_bytes)},
+            }
+            r_bytes = json.dumps(recipe).encode('utf-8')
+            r_url = f'{comp.RELEASE_URL}v{ver}/amplifier-release-{ver}-{target}-{seq}.json'
+            public_assets[r_url] = r_bytes
+            dest[target] = {'url': r_url, 'sha256': _sha256(r_bytes), 'size': len(r_bytes)}
+
+    catalog = {
+        'schemaVersion': 1, 'kind': 'amplifier-release-channels',
+        'channels': {'experimental': exp_entries, 'preview': rec_entries, 'recommended': rec_entries},
+    }
+
+    class _API:
+        def call(self, path):
+            if path == 'contents/channels.json?ref=release-channels':
+                return {'encoding': 'base64', 'content': base64.b64encode(json.dumps(catalog).encode()).decode()}
+            if path == f'contents/pyproject.toml?ref={exp_rev}':
+                return {'encoding': 'base64', 'content': base64.b64encode(exp_py.encode()).decode()}
+            if path == f'contents/pyproject.toml?ref={rec_rev}':
+                return {'encoding': 'base64', 'content': base64.b64encode(rec_py.encode()).decode()}
+            raise AssertionError(path)
+
+    monkeypatch.setattr(
+        'scripts.consumer_release_handoff.delivery_policy',
+        lambda root: (('linux-x86_64', 'darwin-aarch64'), True),
+    )
+
+    # Succeeds against experimental even though recommended lags with incompatible reach + dependencies!
+    ok = request.check_runtime_contract(
+        tmp_path, _API(), delivery_mode='auto-retain-runtime',
+        read=lambda url, *, limit: public_assets[url],
+    )
+    assert ok['status'] == 'compatible'
+    assert ok['basisChannel'] == 'experimental'
+    assert ok['targets'] == {'darwin-aarch64': '0.145.6', 'linux-x86_64': '0.145.6'}
+
+    # If experimental is empty, falls back to recommended and catches the mismatch against recommended!
+    catalog['channels']['experimental'] = {}
+    with pytest.raises(ValueError, match=r'reachSelectionSha256.*defer-for-runtime-refresh'):
+        request.check_runtime_contract(
+            tmp_path, _API(), delivery_mode='auto-retain-runtime',
+            read=lambda url, *, limit: public_assets[url],
+        )
 
 
 def test_check_runtime_contract_cli_resolves_repo_imports_in_bare_python(tmp_path):

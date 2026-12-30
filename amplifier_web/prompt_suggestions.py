@@ -27,6 +27,7 @@ from .chat_helpers import (
     resolve_helper_model,
 )
 from .errors import AppError
+from .helper_worker import HelperWorkerPool
 from .session_navigation import is_top_level
 
 # Set by the authenticated HTTP adapter for signed-in browser checks.
@@ -126,9 +127,10 @@ class PromptSuggestions:
     def __init__(self, service):
         self.service = service
         self.records = {}
-        self.draft_records: OrderedDict[str, dict] = OrderedDict()
+        self.draft_records: OrderedDict[tuple, dict] = OrderedDict()
         self.jobs = set()
         self.closed = False
+        self.helper_pool = HelperWorkerPool(self.service.data_dir)
         self._manager = None
         db = service.db
         for trigger in _LEGACY_TRIGGERS:
@@ -154,7 +156,11 @@ class PromptSuggestions:
         if self._manager is None:
             from .setup import SetupManager
             self._manager = SetupManager(
-                self.service.data_dir, global_only=True, allow_missing_workspace=True, catalog=catalog
+                self.service.data_dir,
+                global_only=True,
+                allow_missing_workspace=True,
+                catalog=catalog,
+                helper_pool=self.helper_pool,
             )
         elif catalog is not None:
             self._manager.catalog = catalog
@@ -567,6 +573,10 @@ class PromptSuggestions:
                     self.service.db.execute('DELETE FROM suggestion_cache WHERE session_id=?', (session_id,))
                 else:
                     self.service.db.execute('DELETE FROM suggestion_cache')
+        if session_id is None:
+            from .chat_helpers import clear_rejected_auto_efforts
+            clear_rejected_auto_efforts()
+            self.helper_pool.invalidate()
         targets = [session_id] if session_id else list(self.records)
         for sid in targets:
             record = self.records.pop(sid, None)
@@ -590,3 +600,5 @@ class PromptSuggestions:
         self.draft_records.clear()
         if self._manager is not None:
             await self._manager.close()
+        else:
+            await self.helper_pool.close()

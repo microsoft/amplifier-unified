@@ -58,7 +58,8 @@ def test_user_journeys_join_the_nightly_without_changing_existing_checks():
              | accent_contrast_browser_addition(plan['scenarios'])
              | canvas_reload_browser_addition(plan['scenarios'])
              | retry_and_work_sync_boundary_browser_addition(plan['scenarios'])
-             | approval_truncation_browser_addition(plan['scenarios']))
+             | approval_truncation_browser_addition(plan['scenarios'])
+             | new_chat_default_browser_addition(plan['scenarios']))
     assert user_journey_browser_additions(host['scenarios']) == additions
     assert host['scenarioOrder'][:len(USER_JOURNEYS)] == list(USER_JOURNEYS)
     assert [row['id'] for row in plan['scenarios']] == host['scenarioOrder']
@@ -166,7 +167,8 @@ def test_accessible_ux_composition_preserves_every_prior_owner():
              | accent_contrast_browser_addition(plan['scenarios'])
              | canvas_reload_browser_addition(plan['scenarios'])
              | retry_and_work_sync_boundary_browser_addition(plan['scenarios'])
-             | approval_truncation_browser_addition(plan['scenarios']))
+             | approval_truncation_browser_addition(plan['scenarios'])
+             | new_chat_default_browser_addition(plan['scenarios']))
     assert len(additions) == 32 and len(plan['scenarios']) == 215 + len(later)
     assert host['scenarioOrder'][-32:] == [row['id'] for row in accessible_ux_owners()]
     previous = [row['id'] for row in plan['scenarios'] if row['id'] not in additions | later]
@@ -264,6 +266,11 @@ def approval_truncation_browser_addition(rows, readiness_scripts=()):
         rows, readiness_scripts, 'approval-truncation', current=True)
 
 
+def new_chat_default_browser_addition(rows, readiness_scripts=()):
+    return selected_client_browser_addition(
+        rows, readiness_scripts, 'new-chat-default', current=True)
+
+
 def consumer_update_settings_browser_additions(rows, readiness_scripts=()):
     """Validate the three new client owners before excluding historical coverage."""
     scripts = {'settings-search': 'settings-search',
@@ -317,7 +324,8 @@ def test_consumer_update_and_settings_preserve_every_prior_owner_and_order():
                 | accent_contrast_browser_addition(plan['scenarios'])
                 | canvas_reload_browser_addition(plan['scenarios'])
                 | retry_and_work_sync_boundary_browser_addition(plan['scenarios'])
-                | approval_truncation_browser_addition(plan['scenarios']))
+                | approval_truncation_browser_addition(plan['scenarios'])
+                | new_chat_default_browser_addition(plan['scenarios']))
     previous = [row['id'] for row in plan['scenarios'] if row['id'] not in additions | journeys]
     # Accepted .41/d8e37b28 order: no existing owner is removed or moved.
     assert len(previous) == len(set(previous)) == 217
@@ -1777,6 +1785,7 @@ def test_linked_instances_has_one_client_owner_and_preserves_prior_order():
                  | canvas_reload_browser_addition(plan['scenarios'])
                  | retry_and_work_sync_boundary_browser_addition(plan['scenarios'])
                  | approval_truncation_browser_addition(plan['scenarios'])
+                 | new_chat_default_browser_addition(plan['scenarios'])
                  | accessible_ux_browser_additions(plan['scenarios']))
     previous = [name for name in host['scenarioOrder']
                 if name not in {'linked-instances', 'session-health-retry-preparation', 'peer-rollup'} | additions]
@@ -1891,6 +1900,7 @@ def browser_additions_after_update_configuration_hold(rows, readiness_scripts=()
             | canvas_reload_browser_addition(rows, readiness_scripts)
             | retry_and_work_sync_boundary_browser_addition(rows, readiness_scripts)
             | approval_truncation_browser_addition(rows, readiness_scripts)
+            | new_chat_default_browser_addition(rows, readiness_scripts)
             | accessible_ux_browser_additions(rows, readiness_scripts))
 
 
@@ -4836,7 +4846,8 @@ def test_current_composed_registry_owns_every_executable_and_both_mixed_suites()
                     | accent_contrast_browser_addition(plan['scenarios'])
                     | canvas_reload_browser_addition(plan['scenarios'])
                     | retry_and_work_sync_boundary_browser_addition(plan['scenarios'])
-                    | approval_truncation_browser_addition(plan['scenarios']))
+                    | approval_truncation_browser_addition(plan['scenarios'])
+                    | new_chat_default_browser_addition(plan['scenarios']))
     update_settings_ids = consumer_update_settings_browser_additions(plan['scenarios'])
     assert sum(row.get('cwd') == '.build/web-client' for row in plan['scenarios']) == 17 + len(preview_ids) + len(appearance_ids) + len(responsive_ids) + len(notices_ids) + len(shared_room_ids) + len(repair_ids) + len(layout_ids) + len(pass2_ids) + len(changelog_ids) + len(activity_ids) + len(context_ids) + len(suggestion_ids) + len(linked_ids) + len(queued_messages_browser_addition(plan['scenarios'])) + len(ux_client_ids) + len(sidebar_ids) + len(overflow_ids) + len(update_settings_ids)
     client_path = source_test('tests/input-status-browser.mjs').with_name('browser-checks.json')
@@ -5086,7 +5097,8 @@ def test_layout_pass2_assembly_retains_prior_order_and_binds_all_four_selected_o
                     | accent_contrast_browser_addition(plan['scenarios'])
                     | canvas_reload_browser_addition(plan['scenarios'])
                     | retry_and_work_sync_boundary_browser_addition(plan['scenarios'])
-                    | approval_truncation_browser_addition(plan['scenarios']))
+                    | approval_truncation_browser_addition(plan['scenarios'])
+                    | new_chat_default_browser_addition(plan['scenarios']))
     update_settings_ids = consumer_update_settings_browser_additions(plan['scenarios'])
     preceding_client_ids = [row['id'] for row in client['scenarios'] if row['id'] not in identities | changelog_ids | activity_ids | context_ids | suggestion_ids | linked_ids | queued_ids | ux_ids | sidebar_ids | overflow_ids | update_settings_ids | {'attachment-preview'}]
     assert preceding_client_ids == [

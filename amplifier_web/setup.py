@@ -233,15 +233,62 @@ def validate_matrix(value):
             if 'config' in candidate and not isinstance(candidate['config'],dict): raise ValueError('Candidate config must be a mapping.')
     return copy.deepcopy(value)
 
+def _finalize_probe_result(home, action, args, module, raw, credential_generation, result, returncode, stderr):
+    from .probe_diagnostics import HostProbeFailure, ProbeProcessFailure
+    from .provider_health import generation, record
+    if action != 'providers.schema' and generation(module, raw) == credential_generation:
+        api_observation = action != 'providers.models' or result.get('modelsProvenance') == 'provider-api'
+        if action in {'helper.complete', 'naming.complete'}:
+            helper_result = result.get('helper') or result.get('naming') or {}
+            api_observation = bool(helper_result.get('text')) and not helper_result.get('error')
+        if (not result.get('error') and api_observation) or result.get('authenticationRequired') is True:
+            record(home, args['id'], credential_generation, authentication_required=result.get('authenticationRequired') is True)
+    if result.get('error'):
+        if result.get('publicFailureCode') in HostProbeFailure.messages:
+            raise HostProbeFailure(result['publicFailureCode'])
+        error = ValueError(result['error'])
+        error.diagnostic = result.get('diagnostic', {'stage': 'probe', 'category': 'ProviderError'})
+        raise error
+    if returncode:
+        raise ProbeProcessFailure(returncode, stderr)
+    if action in {'helper.complete', 'naming.complete'}:
+        helper = result.get('helper') or result.get('naming') or {}
+        if helper.get('error'):
+            raise ValueError(helper['error'])
+        if action == 'naming.complete':
+            return {'text': helper.get('text', '')}
+        outcome = {'text': helper.get('text', ''), 'model': helper.get('model'), 'usage': helper.get('usage')}
+        if helper.get('effortFallback'):
+            outcome['effortFallback'] = True
+        return outcome
+    metadata = {'module': module, 'info': result['info'], 'configSchema': result['configSchema'], 'imageGeneration': result.get('imageGeneration'), 'supports': result.get('supports', {})}
+    if action == 'providers.models':
+        metadata['modelListInfo'] = result.get('modelListInfo')
+        metadata['info'] = copy.deepcopy(metadata['info'])
+        defaults = metadata['info'].get('defaults', {})
+        for name in ('model', 'default_model', 'reasoning_effort', 'priority'):
+            defaults.pop(name, None)
+    response = {'providerMetadata': metadata}
+    if action == 'providers.models':
+        response.update(models=result.get('models', []), modelsProviderId=args['id'], modelsSupported=result.get('modelsSupported', False), modelsProvenance=result.get('modelsProvenance'))
+    if action == 'providers.imageModels':
+        response.update(imageModels=result.get('imageModels', []), imageModelsProviderId=args['id'], imageModelsSupported=result.get('imageModelsSupported', False))
+    if action == 'providers.testMessage':
+        response['messageTest'] = {**result['messageTest'], 'providerId': args['id'], 'checkedAt': time.time()}
+    if action == 'providers.test':
+        response['test'] = {**result['test'], 'providerId': args['id']}
+    return response
+
+
 class SetupManager:
-    def __init__(self,home,*,store=None,runtime_operation=None,progress=None,auth_command=None,probe_command=None,catalog=None,allow_missing_workspace=False,global_only=False):
+    def __init__(self,home,*,store=None,runtime_operation=None,progress=None,auth_command=None,probe_command=None,catalog=None,helper_pool=None,allow_missing_workspace=False,global_only=False):
         from .provider_catalog import ProviderCatalog
         self.catalog=catalog or ProviderCatalog()
         self.global_only=global_only
         self.allow_missing_workspace=allow_missing_workspace
         self.home=Path(home); self.store=store or SettingsStore(home)
         self.runtime_operation=runtime_operation
-        self.progress=progress; self.auth_command=auth_command; self.probe_command=probe_command; self.logins={}
+        self.progress=progress; self.auth_command=auth_command; self.probe_command=probe_command; self.helper_pool=helper_pool; self.logins={}
         self._config_snapshot_tls=threading.local()
 
     def clean_start_snapshot(self):
@@ -573,11 +620,44 @@ class SetupManager:
 
     async def probe(self,action,args,workspace):
         from .runtime import probe_command
-        from .provider_health import generation, record
-        snapshot=self.probe_snapshot(action,args,workspace)
+        pool = getattr(self, 'helper_pool', None)
+        try:
+            snapshot=self.probe_snapshot(action,args,workspace)
+        except Exception:
+            if action == 'helper.complete' and pool is not None:
+                pool.invalidate()
+            raise
         module,raw,config,env=(snapshot[name] for name in ('module','raw','config','env'))
         credential_generation=snapshot['credentialGeneration']
         command=self.probe_command or await asyncio.to_thread(probe_command, Path(__file__).with_name('provider_probe.py'))
+        wait_limit = (max(10, min(120, int(args.get('timeout') or 60) + 30))
+                      if action in {'helper.complete', 'naming.complete'} else 90)
+        if action == 'helper.complete' and pool is not None and self.probe_command is None:
+            from .helper_worker import BUSY
+            helper_req = {
+                'action': 'helper.complete',
+                'model': args.get('model'),
+                'prompt': args['prompt'],
+            }
+            for field in ('systemPrompt', 'effort', 'effortAuto', 'maxOutputTokens', 'timeout'):
+                if args.get(field) is not None:
+                    helper_req[field] = args[field]
+            pooled = await pool.try_complete(
+                command=list(command),
+                connection_id=args.get('id'),
+                module=module,
+                config=config,
+                source=snapshot['source'],
+                fallback_source=KNOWN_PROVIDER_SOURCES.get(module),
+                registry_home=snapshot['registryHome'],
+                credential_generation=credential_generation,
+                env=env,
+                request_payload=helper_req,
+                wait_limit=wait_limit,
+            )
+            if pooled is not BUSY:
+                result, returncode, stderr = pooled
+                return _finalize_probe_result(self.home, action, args, module, raw, credential_generation, result, returncode, stderr)
         probe_workspace=Path(workspace)
         while not probe_workspace.is_dir() and probe_workspace.parent!=probe_workspace:
             probe_workspace=probe_workspace.parent
@@ -598,52 +678,17 @@ class SetupManager:
                 }
                 if action in {'helper.complete', 'naming.complete'}:
                     payload_data['prompt'] = args['prompt']
-                    for field in ('systemPrompt', 'effort', 'maxOutputTokens', 'timeout'):
+                    for field in ('systemPrompt', 'effort', 'effortAuto', 'maxOutputTokens', 'timeout'):
                         if args.get(field) is not None:
                             payload_data[field] = args[field]
                 payload = json.dumps(payload_data).encode()
-                wait_limit = (max(10, min(120, int(args.get('timeout') or 60) + 30))
-                              if action in {'helper.complete', 'naming.complete'} else 90)
                 output,stderr=await asyncio.wait_for(asyncio.gather(communicate(process,payload),stderr_task),wait_limit)
             except TimeoutError:
                 raise HostProbeFailure('timeout') from None
             try:result=json.loads(output)
             except (ValueError,UnicodeError):
                 raise ProbeProcessFailure(process.returncode, stderr) from None
-            if action!='providers.schema' and generation(module,raw)==credential_generation:
-                api_observation = action!='providers.models' or result.get('modelsProvenance')=='provider-api'
-                if action in {'helper.complete', 'naming.complete'}:
-                    helper_result = result.get('helper') or result.get('naming') or {}
-                    api_observation = bool(helper_result.get('text')) and not helper_result.get('error')
-                if (not result.get('error') and api_observation) or result.get('authenticationRequired') is True:
-                    record(self.home,args['id'],credential_generation,authentication_required=result.get('authenticationRequired') is True)
-            if result.get('error'):
-                if result.get('publicFailureCode') in HostProbeFailure.messages:
-                    raise HostProbeFailure(result['publicFailureCode'])
-                error = ValueError(result['error'])
-                error.diagnostic = result.get('diagnostic', {'stage':'probe','category':'ProviderError'})
-                raise error
-            if process.returncode:raise ProbeProcessFailure(process.returncode, stderr)
-            if action in {'helper.complete', 'naming.complete'}:
-                helper = result.get('helper') or result.get('naming') or {}
-                if helper.get('error'):
-                    raise ValueError(helper['error'])
-                if action == 'naming.complete':
-                    return {'text': helper.get('text', '')}
-                return {'text': helper.get('text', ''), 'model': helper.get('model'), 'usage': helper.get('usage')}
-            metadata={'module':module,'info':result['info'],'configSchema':result['configSchema'],'imageGeneration':result.get('imageGeneration'),'supports':result.get('supports',{})}
-            if action=='providers.models':
-                metadata['modelListInfo']=result.get('modelListInfo')
-                metadata['info']=copy.deepcopy(metadata['info'])
-                defaults=metadata['info'].get('defaults',{})
-                for name in ('model','default_model','reasoning_effort','priority'):
-                    defaults.pop(name,None)
-            response={'providerMetadata':metadata}
-            if action=='providers.models':response.update(models=result.get('models',[]),modelsProviderId=args['id'],modelsSupported=result.get('modelsSupported',False),modelsProvenance=result.get('modelsProvenance'))
-            if action=='providers.imageModels':response.update(imageModels=result.get('imageModels',[]),imageModelsProviderId=args['id'],imageModelsSupported=result.get('imageModelsSupported',False))
-            if action=='providers.testMessage':response['messageTest']={**result['messageTest'],'providerId':args['id'],'checkedAt':time.time()}
-            if action=='providers.test':response['test']={**result['test'],'providerId':args['id']}
-            return response
+            return _finalize_probe_result(self.home, action, args, module, raw, credential_generation, result, process.returncode, stderr)
         finally:
             await stop(process, stderr_task)
 
@@ -1586,3 +1631,5 @@ class SetupManager:
 
     async def close(self):
         await asyncio.gather(*(self.cancel_login(identity) for identity in list(self.logins)),return_exceptions=True)
+        if self.helper_pool is not None:
+            await self.helper_pool.close()

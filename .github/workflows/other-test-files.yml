@@ -74,6 +74,7 @@ on:
       - tests/test_context_continuity.py
       - tests/test_task_continuity.py
       - tests/test_native_recovery_budget.py
+      - tests/test_helper_worker.py
       - tests/test_history_save_retry.py
       - tests/test_host_dependencies.py
       - tests/test_host_windows_media.py
@@ -116,6 +117,7 @@ on:
       # step below runs the new file.
       - tests/test_windows_launcher_*.py
       - tests/test_windows_user_trial_probe.py
+      - tests/test_message_store_v1.py
       - tests/test_worker_store_v1.py
       - tests/test_workspace_placement_windows.py
   push:
@@ -190,6 +192,7 @@ jobs:
           tests/test_execution_store_v3.py
           tests/test_loaded_provenance.py
           tests/test_native_recovery_budget.py
+          tests/test_helper_worker.py
           tests/test_history_save_retry.py
           tests/test_host_dependencies.py
           tests/test_host_windows_media.py
@@ -234,6 +237,7 @@ jobs:
           tests/test_windows_launcher_ancestry.py
           tests/test_windows_launcher_task.py
           tests/test_windows_user_trial_probe.py
+          tests/test_message_store_v1.py
           tests/test_worker_store_v1.py
           tests/test_workspace_placement_windows.py
           """.split()

@@ -79,12 +79,23 @@ application releases that reuse compatible public runtimes.
    ```
 
    This tracks all three post-merge workflows (emitting JSON only on state
-   transitions) and confirms `release-channels/channels.json` reflects `vX.Y.Z`:
+   transitions) and confirms `release-channels/channels.json` reflects `vX.Y.Z`
+   on `experimental` (pass `--channel preview` or `--channel recommended` when
+   watching a multi-channel promotion):
    - **Publish application release** (`release.yml`) — tags and uploads immutable assets.
    - **Release smoke and nightly verification** (`post-release.yml`) — verifies installed packages.
-   - **Deliver application release** (`release-delivery.yml`) — composes and smoke-tests all six platforms, then promotes **Experimental**, **Preview**, and **Recommended** on `release-channels/channels.json`.
+   - **Deliver application release** (`release-delivery.yml`) — composes and smoke-tests all six platforms (retaining compatible runtimes from `experimental`, falling back to `recommended` if `experimental` is empty), then promotes **Experimental** on `release-channels/channels.json` by default.
+   - **Promote release channels** (`promote-release-channels.yml`) — advances an already-delivered release (`-f version=X.Y.Z -f channels=preview`, `-f channels=recommended`, or `-f channels=preview,recommended`) across all six platforms using a fresh `channels.json` compare-and-swap (leaving newer **Experimental** releases untouched), reusing its immutable recipes and verified smoke receipts, and automatically running `scripts/release.py advertise-composed` whenever **Recommended** is promoted. (You can also pass `-f channels=experimental,preview,recommended` on `release-delivery.yml` `workflow_dispatch` for an explicit single-pass multi-channel delivery, or use `scripts/promote_release_channel.py` for manual single-target catalog preparation.)
 
-   (`watch_release.py` also supports `pr <PR_NUMBER>` and `run <RUN_ID>`.)
+   (`watch_release.py` also supports `pr <PR_NUMBER>` and `run <RUN_ID>`. To inspect
+   current channel versions across Unified, native shells in `shells.json`, and
+   `components/web-client.source.json` drift or commit containment, run
+   `python scripts/release_composition_status.py` — pass `--query-client-web-head`
+   for live drift against `amplifier-client-web` `main`, and
+   `--check-repo <owner/repo> --check-commit <merge-sha>` to check channel
+   containment across composed repositories; GitHub ancestry checks expect the
+   actual merge commit on the target branch rather than an unmerged pre-squash
+   PR commit SHA.)
 
    A release is complete only when **Deliver application release** succeeds and
    writes its `delivery-completion.json` receipt.

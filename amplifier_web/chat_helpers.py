@@ -1,6 +1,7 @@
 """Unified app-global Chat helpers configuration, model resolution, and completion."""
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import json
 from pathlib import Path
@@ -15,6 +16,9 @@ DRAFT_HELPER_MAX_OUTPUT_TOKENS = 4096
 MAX_DRAFT_CHARS = 6000
 MAX_DECLINED_ITEMS = 5
 MAX_DECLINED_ITEM_CHARS = 1000
+_LOWEST_EFFORT_ORDER = ('none', 'minimal', 'low')
+_MAX_REJECTED_AUTO_EFFORTS = 256
+_REJECTED_AUTO_EFFORTS: OrderedDict[tuple[str, str, str], bool] = OrderedDict()
 
 DEFAULT_SUGGESTION_PROMPT = (
     'Suggest the single most useful next message the human could send in this conversation. '
@@ -191,9 +195,105 @@ def _ordinary_provider_rows(manager, workspace):
         return manager.provider_rows(workspace)
 
 
-def _catalog_key(manager, provider_id, workspace):
+def _catalog_key(manager, provider_id, workspace, *, binding=False):
     fn = getattr(manager, 'catalog_key', None)
-    return fn({'id': provider_id}, workspace) if callable(fn) else None
+    if not callable(fn):
+        return None
+    if binding:
+        try:
+            return fn({'id': provider_id}, workspace, binding=True)
+        except TypeError:
+            return fn({'id': provider_id}, workspace)
+    return fn({'id': provider_id}, workspace)
+
+
+def record_rejected_auto_effort(binding_key, model, effort):
+    """Remember that an automatic effort default was rejected for this connection + model."""
+    if not (isinstance(binding_key, str) and binding_key and isinstance(model, str) and model and isinstance(effort, str) and effort):
+        return
+    key = (binding_key, model, effort)
+    _REJECTED_AUTO_EFFORTS[key] = True
+    _REJECTED_AUTO_EFFORTS.move_to_end(key)
+    while len(_REJECTED_AUTO_EFFORTS) > _MAX_REJECTED_AUTO_EFFORTS:
+        _REJECTED_AUTO_EFFORTS.popitem(last=False)
+
+
+def is_rejected_auto_effort(binding_key, model, effort):
+    if not (isinstance(binding_key, str) and binding_key and isinstance(model, str) and model and isinstance(effort, str) and effort):
+        return False
+    return (binding_key, model, effort) in _REJECTED_AUTO_EFFORTS
+
+
+def clear_rejected_auto_efforts(binding_key=None):
+    """Clear recorded automatic-effort rejections (all or for one connection binding)."""
+    if binding_key is None:
+        _REJECTED_AUTO_EFFORTS.clear()
+        return
+    for key in [k for k in _REJECTED_AUTO_EFFORTS if k[0] == binding_key]:
+        _REJECTED_AUTO_EFFORTS.pop(key, None)
+
+
+def _fresh_catalog_entry(catalog, shared_catalog_key, module):
+    from .provider_catalog import model_key
+    if shared_catalog_key is None or catalog is None:
+        return None
+    if hasattr(catalog, 'fresh_entry'):
+        return catalog.fresh_entry(model_key(shared_catalog_key), module)
+    return None
+
+
+def _model_capabilities(entry, model):
+    if not isinstance(entry, dict) or not isinstance(model, str) or not model:
+        return set()
+    models = entry.get('models') if isinstance(entry.get('models'), list) else ()
+    target = model
+    info = (entry.get('metadata') or {}).get('modelListInfo')
+    if isinstance(info, dict) and isinstance(info.get('family_tracks'), list):
+        for track in info['family_tracks']:
+            if isinstance(track, dict) and track.get('id') == model and isinstance(track.get('resolved_model'), str):
+                target = track['resolved_model']
+                break
+    match = next((item for item in models
+                  if isinstance(item, dict) and (item.get('id') or item.get('name') or item.get('model')) == target), None)
+    caps = match.get('capabilities') if isinstance(match, dict) else None
+    return {cap for cap in caps if isinstance(cap, str)} if isinstance(caps, list) else set()
+
+
+def resolve_default_helper_effort(catalog, shared_catalog_key, module, model, *, binding_key=None):
+    """Choose the lowest safe automatic reasoning effort for a helper model.
+
+    Generic across providers (zero hardcoded provider/model IDs):
+    1. If the fresh catalog declares per-model supported reasoning efforts, pick the
+       lowest supported value in ('none', 'minimal', 'low') (or None if explicitly []
+       or none of those are supported).
+    2. If per-model efforts are undeclared, check whether the model advertises 'thinking'
+       or 'reasoning' capability and default to 'minimal'; otherwise return None.
+    3. Skip any automatic effort previously observed rejected for this connection binding
+       and model.
+    """
+    from .provider_catalog import model_request_efforts
+    if not isinstance(model, str) or not model:
+        return None, False
+    entry = _fresh_catalog_entry(catalog, shared_catalog_key, module)
+    if entry is None:
+        return None, False
+    declared = model_request_efforts(entry, model)
+    candidate = None
+    if declared is not None:
+        lowered = {value.lower(): value for value in declared if isinstance(value, str)}
+        for choice in _LOWEST_EFFORT_ORDER:
+            if choice in lowered:
+                candidate = lowered[choice]
+                break
+    else:
+        caps = _model_capabilities(entry, model)
+        if caps & {'thinking', 'reasoning'}:
+            candidate = 'minimal'
+    if candidate is None:
+        return None, False
+    if binding_key and is_rejected_auto_effort(binding_key, model, candidate):
+        return None, False
+    return candidate, True
 
 
 def _unconfigured_resolution(cfg):
@@ -204,13 +304,15 @@ def _unconfigured_resolution(cfg):
         'module': None,
         'model': cfg['model'] if cfg['mode'] == 'custom' else None,
         'effort': cfg['effort'],
+        'effortAuto': False,
+        'bindingKey': None,
         'basis': 'unconfigured',
         'configured': False,
     }
 
 
 def resolve_helper_model(manager, workspace=None):
-    """Resolve the active Chat helpers provider/model using provider-advertised capabilities.
+    """Resolve the active Chat helpers provider/model/effort using provider capabilities.
 
     Zero hardcoded model IDs:
     - mode == 'custom': uses the explicitly configured enabled provider + model
@@ -218,6 +320,8 @@ def resolve_helper_model(manager, workspace=None):
     - mode == 'auto': finds the default enabled connection (lowest priority),
       queries its cached catalog for a provider-advertised "fast" (preferring
       "cheap") model, and falls back to that connection's configured default_model.
+    - effort: uses explicit cfg['effort'] when set; otherwise picks the lowest
+      capability-supported effort automatically.
     """
     from .provider_catalog import model_key
 
@@ -227,20 +331,34 @@ def resolve_helper_model(manager, workspace=None):
             cfg = read_settings(manager, ws)
             rows = _ordinary_provider_rows(manager, ws)
             enabled = [row for row in rows if row.get('enabled')]
+            catalog = getattr(manager, 'catalog', None)
+
+            def finalize(mode, row, model, basis):
+                shared_key = _catalog_key(manager, row['id'], ws)
+                b_key = _catalog_key(manager, row['id'], ws, binding=True) or f"{row['id']}:{row['module']}"
+                if cfg['effort'] is not None:
+                    effort, effort_auto = cfg['effort'], False
+                else:
+                    effort, effort_auto = resolve_default_helper_effort(
+                        catalog, shared_key, row['module'], model, binding_key=b_key,
+                    )
+                return {
+                    'mode': mode,
+                    'provider': row['id'],
+                    'providerDisplayName': row.get('displayName') or row['id'],
+                    'module': row['module'],
+                    'model': model,
+                    'effort': effort,
+                    'effortAuto': effort_auto,
+                    'bindingKey': b_key,
+                    'basis': basis,
+                    'configured': True,
+                }
 
             if cfg['mode'] == 'custom':
                 row = next((r for r in enabled if r['id'] == cfg['provider']), None)
                 if row and cfg['model']:
-                    return {
-                        'mode': 'custom',
-                        'provider': row['id'],
-                        'providerDisplayName': row.get('displayName') or row['id'],
-                        'module': row['module'],
-                        'model': cfg['model'],
-                        'effort': cfg['effort'],
-                        'basis': 'custom',
-                        'configured': True,
-                    }
+                    return finalize('custom', row, cfg['model'], 'custom')
                 return {
                     'mode': 'custom',
                     'provider': cfg['provider'],
@@ -248,6 +366,8 @@ def resolve_helper_model(manager, workspace=None):
                     'module': row['module'] if row else None,
                     'model': cfg['model'],
                     'effort': cfg['effort'],
+                    'effortAuto': False,
+                    'bindingKey': None,
                     'basis': 'unconfigured',
                     'configured': False,
                 }
@@ -262,37 +382,18 @@ def resolve_helper_model(manager, workspace=None):
 
             _, chosen = min(enumerate(enabled), key=priority_key)
             shared_catalog_key = _catalog_key(manager, chosen['id'], ws)
-            catalog = getattr(manager, 'catalog', None)
             fast = (
                 catalog.fast_model(model_key(shared_catalog_key), chosen['module'])
                 if shared_catalog_key is not None and catalog is not None and hasattr(catalog, 'fast_model')
                 else None
             )
             if fast is not None:
-                return {
-                    'mode': 'auto',
-                    'provider': chosen['id'],
-                    'providerDisplayName': chosen.get('displayName') or chosen['id'],
-                    'module': chosen['module'],
-                    'model': fast['model'],
-                    'effort': cfg['effort'],
-                    'basis': 'provider-fast',
-                    'configured': True,
-                }
+                return finalize('auto', chosen, fast['model'], 'provider-fast')
 
             raw_cfg = chosen.get('config') or {}
             fallback = raw_cfg.get('default_model') or raw_cfg.get('model')
             model = fallback.strip() if isinstance(fallback, str) and fallback.strip() else None
-            return {
-                'mode': 'auto',
-                'provider': chosen['id'],
-                'providerDisplayName': chosen.get('displayName') or chosen['id'],
-                'module': chosen['module'],
-                'model': model,
-                'effort': cfg['effort'],
-                'basis': 'provider-default',
-                'configured': True,
-            }
+            return finalize('auto', chosen, model, 'provider-default')
     except (OSError, ValueError):
         return _unconfigured_resolution(_normalize_settings(None))
 
@@ -307,7 +408,19 @@ def describe(manager, workspace=None):
     except (OSError, ValueError):
         cfg = _normalize_settings(None)
         resolved = _unconfigured_resolution(cfg)
-    revision = digest(['chat-helpers-v1', cfg, resolved])
+    public_resolved = {
+        'provider': resolved['provider'],
+        'providerDisplayName': resolved['providerDisplayName'],
+        'model': resolved['model'],
+        'effort': resolved['effort'],
+        'effortAuto': bool(resolved.get('effortAuto', False)),
+        'basis': resolved['basis'],
+        'configured': resolved['configured'],
+    }
+    # Keep automatic effort (which may flip after a runtime effort fallback) out of
+    # the optimistic-concurrency revision so Settings saves never hit stale 409 conflicts.
+    revision_resolved = {k: v for k, v in public_resolved.items() if k not in {'effort', 'effortAuto'}}
+    revision = digest(['chat-helpers-v1', cfg, revision_resolved])
     return {
         'autoName': cfg['auto_name'],
         'continuousRenaming': cfg['continuous_renaming'],
@@ -318,14 +431,7 @@ def describe(manager, workspace=None):
         'effort': cfg['effort'],
         'suggestionPrompt': cfg['suggestion_prompt'],
         'defaultSuggestionPrompt': DEFAULT_SUGGESTION_PROMPT,
-        'resolved': {
-            'provider': resolved['provider'],
-            'providerDisplayName': resolved['providerDisplayName'],
-            'model': resolved['model'],
-            'effort': resolved['effort'],
-            'basis': resolved['basis'],
-            'configured': resolved['configured'],
-        },
+        'resolved': public_resolved,
         'revision': revision,
     }
 
@@ -696,12 +802,13 @@ async def complete_helper(setup, workspace, *, prompt, system_prompt=None,
     resolved = resolve_helper_model(setup, workspace)
     if not resolved['configured'] or not resolved['provider']:
         raise ValueError('Configure an AI connection before using Chat helpers.')
-    return await setup.probe(
+    result = await setup.probe(
         'helper.complete',
         {
             'id': resolved['provider'],
             'model': resolved['model'],
             'effort': resolved['effort'],
+            'effortAuto': bool(resolved.get('effortAuto', False)),
             'prompt': prompt,
             'systemPrompt': system_prompt,
             'maxOutputTokens': max_output_tokens,
@@ -709,6 +816,11 @@ async def complete_helper(setup, workspace, *, prompt, system_prompt=None,
         },
         str(workspace or setup.home),
     )
+    if (isinstance(result, dict) and result.get('effortFallback')
+            and resolved.get('effortAuto') and resolved.get('bindingKey')
+            and resolved.get('model') and resolved.get('effort')):
+        record_rejected_auto_effort(resolved['bindingKey'], resolved['model'], resolved['effort'])
+    return result
 
 
 def action_specs(schema, string):
