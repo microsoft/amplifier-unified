@@ -1265,7 +1265,7 @@ jobs:
       - name: Host request and durable-restore contracts
         run: |
           set -o pipefail
-          uv run --no-sync pytest -q tests/test_prompt_suggestions.py --junitxml=output/suggestion-readiness/host.xml 2>&1 | tee output/suggestion-readiness/host.log
+          uv run --no-sync pytest -q tests/test_prompt_suggestions.py tests/test_helper_worker.py --junitxml=output/suggestion-readiness/host.xml 2>&1 | tee output/suggestion-readiness/host.log
       - name: Client readiness contracts
         run: |
           set -o pipefail

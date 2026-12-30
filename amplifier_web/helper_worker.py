@@ -323,19 +323,26 @@ class HelperWorkerPool:
 
         return slot, None
 
-    def _start_cancelled_drain(self, slot: _WorkerSlot, req_id: str, deadline: float) -> None:
-        """Keep the worker warm after caller cancellation by draining its in-flight reply."""
+    def _start_cancelled_drain(self, slot: _WorkerSlot, req_id: str, read_task: asyncio.Task, deadline: float) -> None:
+        """Keep the worker warm after caller cancellation by draining its in-flight reply.
+
+        Transfers the already-started shielded ``read_task`` so cancellation between
+        the 4-byte length header and payload body never loses frame synchronization.
+        """
         async def drain():
             keep_alive = False
             try:
                 remaining = deadline - self._clock()
                 if remaining > 0 and not self._closed and not slot.retire_after_use and self._worker is slot:
-                    resp = await asyncio.wait_for(read_frame(slot.process.stdout), timeout=remaining)
+                    resp = await asyncio.wait_for(asyncio.shield(read_task), timeout=remaining)
                     if isinstance(resp, dict) and resp.get('id') == req_id and not self._closed and not slot.retire_after_use and self._worker is slot:
                         keep_alive = True
             except Exception:
                 keep_alive = False
             finally:
+                if not read_task.done():
+                    read_task.cancel()
+                    await asyncio.gather(read_task, return_exceptions=True)
                 if self._drain_task is asyncio.current_task():
                     self._drain_task = None
                 if not keep_alive:
@@ -349,6 +356,9 @@ class HelperWorkerPool:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
+            if not read_task.done():
+                read_task.cancel()
+            slot.retire_after_use = True
             self._in_use = False
             return
         task = loop.create_task(drain())
@@ -406,112 +416,115 @@ class HelperWorkerPool:
         handed_to_drain = False
         slot: _WorkerSlot | None = None
         try:
-            reused_slot = False
             existing = self._worker
             if existing is not None:
                 if existing.binding_key == key and self._is_alive(existing):
                     slot = existing
-                    reused_slot = True
                 else:
                     self._worker = None
                     self._schedule_retire(existing, graceful=True)
 
+            if slot is None:
+                slot, init_error = await self._spawn_and_init(
+                    key=key,
+                    command=command,
+                    env=env,
+                    init_payload=init_payload,
+                    deadline=deadline,
+                )
+                if init_error is not None:
+                    return init_error, 0, ''
+                if self._closed:
+                    await self._retire_slot(slot, graceful=True)
+                    return BUSY
+                if self._generation != start_generation:
+                    slot.retire_after_use = True
+                self._worker = slot
+
             req_id = uuid.uuid4().hex
             frame = {'id': req_id, **request_payload}
 
-            for attempt in range(2):
-                if slot is None:
-                    slot, init_error = await self._spawn_and_init(
-                        key=key,
-                        command=command,
-                        env=env,
-                        init_payload=init_payload,
-                        deadline=deadline,
-                    )
-                    if init_error is not None:
-                        return init_error, 0, ''
-                    if self._closed:
-                        await self._retire_slot(slot, graceful=True)
-                        return BUSY
-                    if self._generation != start_generation:
-                        slot.retire_after_use = True
-                    self._worker = slot
-                    reused_slot = False
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                if self._worker is slot:
+                    self._worker = None
+                self._schedule_retire(slot, graceful=False)
+                raise HostProbeFailure('timeout')
 
+            # Once write_frame() starts, bytes may already have reached the child
+            # even if drain() raises BrokenPipeError/ConnectionResetError; never replay.
+            try:
+                await asyncio.wait_for(write_frame(slot.process.stdin, frame), timeout=remaining)
+            except TimeoutError:
+                if self._worker is slot:
+                    self._worker = None
+                self._schedule_retire(slot, graceful=False)
+                raise HostProbeFailure('timeout') from None
+            except asyncio.CancelledError:
+                if self._worker is slot:
+                    self._worker = None
+                self._schedule_retire(slot, graceful=False)
+                raise
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                if self._worker is slot:
+                    self._worker = None
+                await self._retire_slot(slot, graceful=False)
+                stderr = await self._stderr_snapshot(slot)
+                rc = getattr(slot.process, 'returncode', None)
+                raise ProbeProcessFailure(rc if isinstance(rc, int) else 1, stderr) from None
+
+            # Shield one response-reading task so cancellation between header and body
+            # hands the exact in-progress reader to the background drain without desync.
+            read_task = asyncio.create_task(read_frame(slot.process.stdout))
+            try:
                 remaining = deadline - self._clock()
                 if remaining <= 0:
+                    raise TimeoutError()
+                reply = await asyncio.wait_for(asyncio.shield(read_task), timeout=remaining)
+            except asyncio.CancelledError:
+                if not self._closed and not slot.retire_after_use and self._worker is slot:
+                    handed_to_drain = True
+                    self._start_cancelled_drain(slot, req_id, read_task, deadline)
+                else:
+                    if not read_task.done():
+                        read_task.cancel()
+                        await asyncio.gather(read_task, return_exceptions=True)
                     if self._worker is slot:
                         self._worker = None
                     self._schedule_retire(slot, graceful=False)
-                    raise HostProbeFailure('timeout')
+                raise
+            except TimeoutError:
+                if not read_task.done():
+                    read_task.cancel()
+                    await asyncio.gather(read_task, return_exceptions=True)
+                if self._worker is slot:
+                    self._worker = None
+                self._schedule_retire(slot, graceful=False)
+                raise HostProbeFailure('timeout') from None
+            except Exception:
+                if not read_task.done():
+                    read_task.cancel()
+                    await asyncio.gather(read_task, return_exceptions=True)
+                if self._worker is slot:
+                    self._worker = None
+                await self._retire_slot(slot, graceful=False)
+                stderr = await self._stderr_snapshot(slot)
+                rc = getattr(slot.process, 'returncode', None)
+                raise ProbeProcessFailure(rc if isinstance(rc, int) else 1, stderr) from None
 
-                try:
-                    await asyncio.wait_for(write_frame(slot.process.stdin, frame), timeout=remaining)
-                except (BrokenPipeError, ConnectionResetError):
-                    # Pipe was already closed before this write could be delivered.
-                    # Only retry once when an idle warm slot died before dispatch.
-                    if self._worker is slot:
-                        self._worker = None
-                    self._schedule_retire(slot, graceful=False)
-                    slot = None
-                    if reused_slot and attempt == 0:
-                        continue
-                    stderr = ''
-                    raise ProbeProcessFailure(1, stderr) from None
-                except TimeoutError:
-                    if self._worker is slot:
-                        self._worker = None
-                    self._schedule_retire(slot, graceful=False)
-                    raise HostProbeFailure('timeout') from None
-                except asyncio.CancelledError:
-                    if self._worker is slot:
-                        self._worker = None
-                    self._schedule_retire(slot, graceful=False)
-                    raise
+            if reply is None or reply.get('id') != req_id:
+                if self._worker is slot:
+                    self._worker = None
+                await self._retire_slot(slot, graceful=False)
+                stderr = await self._stderr_snapshot(slot)
+                rc = getattr(slot.process, 'returncode', None)
+                raise ProbeProcessFailure(rc if isinstance(rc, int) else 1, stderr)
 
-                # Request bytes have been flushed to the child: never replay on crash/EOF.
-                try:
-                    remaining = deadline - self._clock()
-                    if remaining <= 0:
-                        raise TimeoutError()
-                    reply = await asyncio.wait_for(read_frame(slot.process.stdout), timeout=remaining)
-                except asyncio.CancelledError:
-                    if not self._closed and not slot.retire_after_use and self._worker is slot:
-                        handed_to_drain = True
-                        self._start_cancelled_drain(slot, req_id, deadline)
-                    else:
-                        if self._worker is slot:
-                            self._worker = None
-                        self._schedule_retire(slot, graceful=False)
-                    raise
-                except TimeoutError:
-                    if self._worker is slot:
-                        self._worker = None
-                    self._schedule_retire(slot, graceful=False)
-                    raise HostProbeFailure('timeout') from None
-                except Exception:
-                    if self._worker is slot:
-                        self._worker = None
-                    await self._retire_slot(slot, graceful=False)
-                    stderr = await self._stderr_snapshot(slot)
-                    rc = getattr(slot.process, 'returncode', None)
-                    raise ProbeProcessFailure(rc if isinstance(rc, int) else 1, stderr) from None
-
-                if reply is None or reply.get('id') != req_id:
-                    if self._worker is slot:
-                        self._worker = None
-                    await self._retire_slot(slot, graceful=False)
-                    stderr = await self._stderr_snapshot(slot)
-                    rc = getattr(slot.process, 'returncode', None)
-                    raise ProbeProcessFailure(rc if isinstance(rc, int) else 1, stderr)
-
-                if slot.retire_after_use or self._closed:
-                    if self._worker is slot:
-                        self._worker = None
-                    self._schedule_retire(slot, graceful=True)
-                return reply, 0, ''
-
-            raise ProbeProcessFailure(1, '')
+            if slot.retire_after_use or self._closed:
+                if self._worker is slot:
+                    self._worker = None
+                self._schedule_retire(slot, graceful=True)
+            return reply, 0, ''
         finally:
             if not handed_to_drain:
                 self._in_use = False
@@ -531,6 +544,13 @@ class HelperWorkerPool:
         if slot is None:
             return
         if self._in_use:
+            slot.retire_after_use = True
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            # No running loop right now: keep slot attached with retire_after_use=True
+            # so pool.close() or the next async call retires it cleanly without orphaning.
             slot.retire_after_use = True
             return
         self._worker = None

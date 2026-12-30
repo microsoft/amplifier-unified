@@ -37,7 +37,8 @@ def role_provider(providers, name):
     return key, value
 
 
-async def _call_mounted(hook, provider, prompt, *, model=None, effort=None, effort_auto=False, binding_key=None):
+async def _call_mounted(hook, provider, prompt, *, model=None, effort=None, effort_auto=False, binding_key=None, timeout=60.0):
+    import asyncio
     from amplifier_core import ChatRequest, Message
     import time as _time
     from ..chat_helpers import record_rejected_auto_effort
@@ -52,35 +53,39 @@ async def _call_mounted(hook, provider, prompt, *, model=None, effort=None, effo
     defaults = getattr(info, 'defaults', {}) or {}
     config = getattr(provider, 'config', {}) or {}
     auth_mode = defaults.get('auth_mode') or config.get('auth_mode')
-    deadline = _time.monotonic() + 60.0
+    deadline = _time.monotonic() + float(timeout)
 
-    def build_request(selected_effort):
+    async def invoke(selected_effort):
+        remaining = deadline - _time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('Naming provider timed out.')
         extra = {'reasoning_effort': selected_effort} if selected_effort else {}
-        return ChatRequest(
+        request = ChatRequest(
             messages=[Message(role='user', content=prompt)],
             model=model,
             metadata={'stream': False},
             max_output_tokens=None if auth_mode == 'chatgpt_plan' else 1024,
             **extra,
         )
+        return await asyncio.wait_for(stamped.complete(request, extended_thinking=False), remaining)
 
     # Deliberately do not copy the foreground output or reasoning selection.
     effort_fallback = False
     try:
-        reply = await stamped.complete(build_request(effort), extended_thinking=False)
+        reply = await invoke(effort)
     except Exception as exc:
         if not (effort_auto and effort and is_unsupported_effort_error(exc)):
             raise
         if (deadline - _time.monotonic()) <= 0.25:
             raise
-        reply = await stamped.complete(build_request(None), extended_thinking=False)
+        reply = await invoke(None)
         effort_fallback = True
     blocks = getattr(reply, 'content', None) or []
     text = ''.join(
         getattr(block, 'text', '') for block in blocks
         if getattr(block, 'type', 'text') == 'text' and isinstance(getattr(block, 'text', None), str)
     )
-    if not text:
+    if not text.strip():
         log.warning('The naming provider returned no text; the current name was kept.')
     elif effort_fallback and binding_key and model and effort:
         record_rejected_auto_effort(binding_key, model, effort)

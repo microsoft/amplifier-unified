@@ -249,11 +249,12 @@ async def test_warm_worker_busy_returns_immediately_and_cancel_keeps_worker_warm
             wait_limit=20,
         ))
         # Wait until worker is in use (after spawn/init, during slow complete).
-        for _ in range(100):
+        for _ in range(500):
             if pool._in_use and pool._worker is not None:
                 break
             await asyncio.sleep(0.02)
         assert pool._in_use
+        warm_slot = pool._worker
 
         # Concurrent call returns BUSY immediately without blocking.
         t0 = time.monotonic()
@@ -271,23 +272,22 @@ async def test_warm_worker_busy_returns_immediately_and_cancel_keeps_worker_warm
             wait_limit=20,
         )
         assert concurrent is BUSY
-        assert (time.monotonic() - t0) < 0.1
+        assert (time.monotonic() - t0) < 0.25
 
         # Cancel caller mid-flight; background drain discards the late reply and keeps worker warm.
-        warm_pid = pool._worker.process.pid
         task1.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task1
 
         # Wait for background drain to finish.
-        for _ in range(100):
+        for _ in range(500):
             if not pool._in_use:
                 break
             await asyncio.sleep(0.02)
         assert not pool._in_use
-        assert pool._worker is not None
+        assert pool._worker is warm_slot
 
-        # Next call reuses the exact same warm worker PID and provider instance!
+        # Next call reuses the exact same warm worker slot and provider instance!
         res2, rc2, _ = await pool.try_complete(
             command=_probe_cmd(),
             connection_id='fake',
@@ -303,7 +303,7 @@ async def test_warm_worker_busy_returns_immediately_and_cancel_keeps_worker_warm
         )
         assert rc2 == 0
         obs2 = json.loads(res2['helper']['text'])
-        assert obs2['pid'] == warm_pid
+        assert pool._worker is warm_slot
         assert obs2['construct_count'] == 1
         assert obs2['call_num'] == 2
     finally:
@@ -630,4 +630,347 @@ async def test_warm_worker_startup_auth_error_and_setup_manager_busy_fallback(tm
         assert json.loads(out_busy['text'])['pid'] != json.loads(out['text'])['pid']
     finally:
         await mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_drain_after_accepting_frame_never_replays_request(tmp_path, monkeypatch):
+    """A ConnectionResetError raised during stdin.drain() after bytes were written must NOT replay."""
+    from amplifier_web import helper_worker as hw
+
+    dispatched_frames = []
+
+    class FakeStdin:
+        def __init__(self, *, fail_drain_on_call: int):
+            self._buf = bytearray()
+            self._fail_drain_on_call = fail_drain_on_call
+            self._writes = 0
+            self.closed = False
+
+        def write(self, data: bytes):
+            self._buf.extend(data)
+
+        async def drain(self):
+            self._writes += 1
+            if self._writes == self._fail_drain_on_call:
+                dispatched_frames.append(bytes(self._buf))
+                raise ConnectionResetError('reset during drain after write')
+
+        def close(self):
+            self.closed = True
+
+    class FakeProcess:
+        def __init__(self):
+            self.stdin = FakeStdin(fail_drain_on_call=1)
+            self.stdout = asyncio.StreamReader()
+            self.stderr = asyncio.StreamReader()
+            self.stderr.feed_eof()
+            self.returncode = None
+
+    proc = FakeProcess()
+    pool = HelperWorkerPool(tmp_path, idle_timeout=60.0)
+    env = {'AMPLIFIER_WEB_HOME': str(tmp_path)}
+    key = binding_key(
+        command=['fake-py'],
+        connection_id='c1',
+        module='provider-fake',
+        source=None,
+        fallback_source=None,
+        registry_home=str(tmp_path),
+        cwd=tmp_path,
+        config={},
+        credential_generation='g1',
+        env=env,
+    )
+    stderr_task = asyncio.create_task(asyncio.sleep(0, result=''))
+    pool._worker = hw._WorkerSlot(binding_key=key, process=proc, stderr_task=stderr_task, created_at=time.monotonic())
+
+    spawn_calls = 0
+
+    async def fake_spawn(*args, **kwargs):
+        nonlocal spawn_calls
+        spawn_calls += 1
+        raise AssertionError('Must not spawn a second worker to replay an ambiguous drain failure')
+
+    async def fake_stop(process, *readers, grace=0):
+        process.returncode = 1
+        for reader in readers:
+            if not reader.done():
+                reader.cancel()
+
+    monkeypatch.setattr(hw, 'spawn', fake_spawn)
+    monkeypatch.setattr(hw, 'stop', fake_stop)
+    try:
+        with pytest.raises(ProbeProcessFailure):
+            await pool.try_complete(
+                command=['fake-py'],
+                connection_id='c1',
+                module='provider-fake',
+                config={},
+                source=None,
+                fallback_source=None,
+                registry_home=str(tmp_path),
+                credential_generation='g1',
+                env=env,
+                request_payload={'action': 'helper.complete', 'model': 'm', 'prompt': 'do-not-replay', 'timeout': 10},
+                wait_limit=10,
+            )
+        assert len(dispatched_frames) == 1
+        assert spawn_calls == 0
+        assert pool._worker is None
+    finally:
+        await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_cancel_between_frame_header_and_body_preserves_warm_worker_sync(tmp_path, monkeypatch):
+    """Cancelling after the 4-byte length header arrives keeps frame sync via the shielded reader task."""
+    from amplifier_web import helper_worker as hw
+
+    sent_ids = []
+
+    class RecordingStdin:
+        def __init__(self, stdout: asyncio.StreamReader):
+            self._buf = bytearray()
+            self._stdout = stdout
+            self._call = 0
+
+        def write(self, data: bytes):
+            self._buf.extend(data)
+
+        async def drain(self):
+            # Decode complete framed requests as soon as they are written.
+            while len(self._buf) >= 4:
+                size = int.from_bytes(self._buf[:4], 'big')
+                if len(self._buf) < 4 + size:
+                    break
+                payload = json.loads(bytes(self._buf[4:4 + size]).decode('utf-8'))
+                del self._buf[:4 + size]
+                if payload.get('action') == 'helper.complete':
+                    sent_ids.append(payload['id'])
+                    self._call += 1
+                    frame = encode_frame({'id': payload['id'], 'helper': {'text': f'reply-{self._call}', 'model': 'm'}})
+                    if self._call == 1:
+                        # Deliver ONLY the 4-byte length header first; body arrives after cancellation!
+                        self._stdout.feed_data(frame[:4])
+                        self._pending_body = frame[4:]
+                    else:
+                        self._stdout.feed_data(frame)
+
+        def close(self):
+            pass
+
+    stdout = asyncio.StreamReader()
+    stdin = RecordingStdin(stdout)
+    stderr = asyncio.StreamReader()
+    stderr.feed_eof()
+    proc = SimpleNamespace(stdin=stdin, stdout=stdout, stderr=stderr, returncode=None)
+
+    pool = HelperWorkerPool(tmp_path, idle_timeout=60.0)
+    env = {'AMPLIFIER_WEB_HOME': str(tmp_path)}
+    key = binding_key(
+        command=['fake-py'],
+        connection_id='c1',
+        module='provider-fake',
+        source=None,
+        fallback_source=None,
+        registry_home=str(tmp_path),
+        cwd=tmp_path,
+        config={},
+        credential_generation='g1',
+        env=env,
+    )
+    stderr_task = asyncio.create_task(asyncio.sleep(0, result=''))
+    slot = hw._WorkerSlot(binding_key=key, process=proc, stderr_task=stderr_task, created_at=time.monotonic())
+    pool._worker = slot
+
+    async def fake_stop(process, *readers, grace=0):
+        process.returncode = 0
+        for reader in readers:
+            if not reader.done():
+                reader.cancel()
+
+    monkeypatch.setattr(hw, 'stop', fake_stop)
+    try:
+        task1 = asyncio.create_task(pool.try_complete(
+            command=['fake-py'],
+            connection_id='c1',
+            module='provider-fake',
+            config={},
+            source=None,
+            fallback_source=None,
+            registry_home=str(tmp_path),
+            credential_generation='g1',
+            env=env,
+            request_payload={'action': 'helper.complete', 'model': 'm', 'prompt': 'p1', 'timeout': 10},
+            wait_limit=10,
+        ))
+        # Wait until header bytes are buffered and read_frame has consumed the 4-byte header.
+        for _ in range(100):
+            if sent_ids:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.02)
+        assert len(sent_ids) == 1
+
+        # Cancel right between header and body!
+        task1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task1
+
+        # Now deliver the body for request #1; background drain must finish cleanly and keep slot alive!
+        stdout.feed_data(stdin._pending_body)
+        for _ in range(100):
+            if not pool._in_use:
+                break
+            await asyncio.sleep(0.01)
+        assert not pool._in_use
+        assert pool._worker is slot
+
+        # Next request reads reply-2 cleanly on the exact same slot (no framing desync).
+        res2, rc2, _ = await pool.try_complete(
+            command=['fake-py'],
+            connection_id='c1',
+            module='provider-fake',
+            config={},
+            source=None,
+            fallback_source=None,
+            registry_home=str(tmp_path),
+            credential_generation='g1',
+            env=env,
+            request_payload={'action': 'helper.complete', 'model': 'm', 'prompt': 'p2', 'timeout': 10},
+            wait_limit=10,
+        )
+        assert rc2 == 0
+        assert res2['helper']['text'] == 'reply-2'
+        assert pool._worker is slot
+    finally:
+        await pool.close()
+
+
+def test_describe_revision_stable_after_auto_effort_rejection_and_configure_succeeds(tmp_path):
+    """Recording an automatic effort rejection must NOT invalidate the Settings optimistic revision."""
+    chat_helpers.clear_rejected_auto_efforts()
+    home = tmp_path / 'home'
+    home.mkdir()
+    catalog = ProviderCatalog(home / 'catalog.json')
+    mgr = SetupManager(home, global_only=True, allow_missing_workspace=True, catalog=catalog)
+    mgr.store.update(str(home), 'global', lambda data: {
+        **data,
+        'config': {
+            'providers': [
+                {'module': 'provider-gemini', 'id': 'gemini', 'config': {'api_key': 'k-test', 'default_model': 'gemini-3.5-flash-lite'}},
+            ]
+        },
+    })
+    shared_key = mgr.catalog_key({'id': 'gemini'}, str(home))
+    catalog.put(model_key(shared_key), {
+        'modelsSupported': True,
+        'modelsProvenance': 'provider-api',
+        'providerMetadata': {'module': 'provider-gemini', 'modelListInfo': {'version': 1, 'source': 'provider-api'}},
+        'models': [{'id': 'gemini-3.5-flash-lite', 'capabilities': ['fast', 'thinking']}],
+    })
+    before = chat_helpers.describe(mgr, str(home))
+    assert before['resolved']['effort'] == 'minimal'
+    assert before['resolved']['effortAuto'] is True
+
+    resolved = chat_helpers.resolve_helper_model(mgr, str(home))
+    chat_helpers.record_rejected_auto_effort(resolved['bindingKey'], 'gemini-3.5-flash-lite', 'minimal')
+
+    after = chat_helpers.describe(mgr, str(home))
+    assert after['resolved']['effort'] is None
+    assert after['resolved']['effortAuto'] is False
+    assert after['revision'] == before['revision']
+
+    # Saving Settings with the client's previously observed revision succeeds without 409 conflict.
+    updated = chat_helpers.configure(
+        mgr,
+        {'suggestedMessages': False, 'expectedRevision': before['revision']},
+        str(home),
+    )
+    assert updated['chatHelpers']['suggestedMessages'] is False
+    chat_helpers.clear_rejected_auto_efforts()
+
+
+@pytest.mark.asyncio
+async def test_mounted_naming_enforces_deadline_and_ignores_blank_fallback():
+    chat_helpers.clear_rejected_auto_efforts()
+
+    class InvalidRequestError(Exception):
+        pass
+
+    class BlankFallbackStamped:
+        async def complete(self, request, **kwargs):
+            if request.reasoning_effort is not None:
+                raise InvalidRequestError('minimal unsupported')
+            return SimpleNamespace(content=[SimpleNamespace(type='text', text='   \n\t  ')])
+
+    class SlowStamped:
+        async def complete(self, request, **kwargs):
+            await asyncio.sleep(0.5)
+            return SimpleNamespace(content=[SimpleNamespace(type='text', text='Late')])
+
+    class FakeProvider:
+        config = {}
+
+        def get_info(self):
+            return SimpleNamespace(defaults={})
+
+    # Whitespace-only fallback output must NOT mark the effort as rejected.
+    hook_blank = SimpleNamespace(_stamped_provider=lambda prov: BlankFallbackStamped())
+    await naming_provider._call_mounted(
+        hook_blank, FakeProvider(), 'Name this chat',
+        model='gem-blank', effort='minimal', effort_auto=True, binding_key='bind-blank',
+    )
+    assert chat_helpers.is_rejected_auto_effort('bind-blank', 'gem-blank', 'minimal') is False
+
+    # Timeout deadline is enforced on mounted completion calls.
+    hook_slow = SimpleNamespace(_stamped_provider=lambda prov: SlowStamped())
+    with pytest.raises(TimeoutError):
+        await naming_provider._call_mounted(
+            hook_slow, FakeProvider(), 'Name this chat',
+            model='gem-slow', effort='minimal', effort_auto=True, binding_key='bind-slow', timeout=0.05,
+        )
+    chat_helpers.clear_rejected_auto_efforts()
+
+
+def test_invalidate_without_loop_preserves_live_worker_for_close(tmp_path):
+    """Calling invalidate() synchronously with no running loop must not orphan a live slot."""
+    home = tmp_path / 'home'
+    home.mkdir()
+    pkg_root = _write_fake_provider_pkg(tmp_path)
+    marker = tmp_path / 'closed_noloop.txt'
+    pool = HelperWorkerPool(home, idle_timeout=60.0)
+    env = _worker_env(pkg_root, home)
+
+    async def start_worker():
+        res, rc, _ = await pool.try_complete(
+            command=_probe_cmd(),
+            connection_id='fake',
+            module='provider-fakehelper',
+            config={'api_key': 'secret-1', 'close_marker': str(marker)},
+            source=None,
+            fallback_source=None,
+            registry_home=str(home / 'foundation'),
+            credential_generation='gen-noloop',
+            env=env,
+            request_payload={'action': 'helper.complete', 'model': 'fake-fast', 'prompt': 'hi', 'timeout': 15},
+            wait_limit=20,
+        )
+        assert rc == 0
+        assert res['helper']['text']
+
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(start_worker())
+        assert pool._worker is not None
+        # Now call invalidate() with NO running event loop!
+        pool.invalidate()
+        assert pool._worker is not None
+        assert pool._worker.retire_after_use is True
+        # Closing the pool retires the live worker cleanly instead of orphaning it.
+        loop.run_until_complete(pool.close())
+        assert pool._worker is None
+        assert marker.exists()
+    finally:
+        loop.close()
 

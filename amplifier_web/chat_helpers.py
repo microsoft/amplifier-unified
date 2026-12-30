@@ -235,16 +235,11 @@ def clear_rejected_auto_efforts(binding_key=None):
 
 def _fresh_catalog_entry(catalog, shared_catalog_key, module):
     from .provider_catalog import model_key
-    if shared_catalog_key is None or catalog is None or not hasattr(catalog, '_retained_record'):
+    if shared_catalog_key is None or catalog is None:
         return None
-    key = model_key(shared_catalog_key)
-    value, error, loaded, failed = catalog._retained_record(key)
-    if error or not catalog._fresh_record(loaded, failed) or not isinstance(value, dict):
-        return None
-    metadata = value.get('providerMetadata') or {}
-    if not isinstance(metadata, dict) or metadata.get('module') != module:
-        return None
-    return {'models': value.get('models') or [], 'metadata': metadata}
+    if hasattr(catalog, 'fresh_entry'):
+        return catalog.fresh_entry(model_key(shared_catalog_key), module)
+    return None
 
 
 def _model_capabilities(entry, model):
@@ -422,7 +417,10 @@ def describe(manager, workspace=None):
         'basis': resolved['basis'],
         'configured': resolved['configured'],
     }
-    revision = digest(['chat-helpers-v1', cfg, public_resolved])
+    # Keep automatic effort (which may flip after a runtime effort fallback) out of
+    # the optimistic-concurrency revision so Settings saves never hit stale 409 conflicts.
+    revision_resolved = {k: v for k, v in public_resolved.items() if k not in {'effort', 'effortAuto'}}
+    revision = digest(['chat-helpers-v1', cfg, revision_resolved])
     return {
         'autoName': cfg['auto_name'],
         'continuousRenaming': cfg['continuous_renaming'],
