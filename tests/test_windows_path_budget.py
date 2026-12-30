@@ -648,9 +648,9 @@ def test_measured_application_depths_fit_under_the_longest_root():
 
 
 # Packaged consumer update layout on Windows (two-step fleet rollout):
-# - Legacy / Step 1 default (v0.145.x upgrade bridge):
+# - Legacy / Step 1 layout (v0.145.x upgrade bridge, retained for compatibility):
 #   ``<root>\app\updates\a\<32 hex>\payload\runtime\sources\<24 hex>\<file>``.
-# - Compact / Step 2 target (once hosts have the dual-format reader):
+# - Compact / Step 2 default (active once dual-format reader shipped in v0.145.31+):
 #   ``<root>\app\updates\a\<32 hex>\payload\runtime\<8 hex>\<file>``.
 # Reclaiming 24 characters via ``runtime/<8 hex>`` keeps even the deepest live
 # module file (``session_transcript_tool.py``, 125 chars) strictly under 259
@@ -685,14 +685,14 @@ def test_packaged_update_layout_path_budget():
     assert builder.WINDOWS_FOLDER_MAX_PATH == FOLDER_LIMIT == 247
     assert builder.WINDOWS_UPDATE_PAYLOAD_RELATIVE == PACKAGED_UPDATE_PAYLOAD_RELATIVE
     assert builder.WINDOWS_PAYLOAD_ROOT_MAX_LEN == length(PACKAGED_UPDATE_PAYLOAD_RELATIVE) == 114
-    # Step 1 fleet rollout: writer defaults to legacy 24-hex roots so v0.145.x hosts can upgrade.
-    assert builder.DEFAULT_COMPACT_ROOTS is False
+    # Step 2 fleet rollout: writer defaults to compact 8-hex roots (reclaiming 24 chars).
+    assert builder.DEFAULT_COMPACT_ROOTS is True
     assert builder.LEGACY_SOURCE_ROOT_PREFIX == 'runtime/sources/'
     assert builder.LEGACY_SOURCE_IDENTITY_LENGTH == 24
     assert builder.COMPACT_SOURCE_ROOT_PREFIX == 'runtime/'
     assert builder.COMPACT_SOURCE_IDENTITY_LENGTH == 8
-    assert builder.SOURCE_ROOT_PREFIX == 'runtime/sources/'
-    assert builder.SOURCE_IDENTITY_LENGTH == 24
+    assert builder.SOURCE_ROOT_PREFIX == 'runtime/'
+    assert builder.SOURCE_IDENTITY_LENGTH == 8
 
     assert len(PACKAGED_NON_MODULE_DEEPEST) == 74
     assert len(PACKAGED_MODULE_DEEPEST) == MODULE_DEPTH == 125
@@ -711,16 +711,21 @@ def test_packaged_update_layout_path_budget():
     assert length(init_rel, 38) == 221 and fits(FILE, init_rel, 38)
     assert length(init_rel) == 242 and fits(FILE, init_rel)
 
-    # Confirm the packaging helper agrees on exact worst-case file & folder lengths.
+    # Confirm the packaging helper agrees on exact worst-case file & folder lengths
+    # and enforces strict 259/247 checking by default with zero legacy-overage bypass.
     posix_compact_member = 'runtime/' + 'f' * 8 + '/' + PACKAGED_MODULE_DEEPEST.replace('\\', '/')
     assert builder.windows_packaged_path_lengths(posix_compact_member) == (257, 230)
+    assert builder.check_windows_path_budget([posix_compact_member]) == []
     assert builder.check_windows_path_budget([posix_compact_member], compact_roots=True) == []
 
     # Legacy Step-1 layout (runtime/sources/<24 hex>): +24 chars longer than compact.
-    # check_windows_path_budget(..., compact_roots=False) verifies the compact projection
-    # fits (257/230 <= 259/247) and reports the temporary legacy overage cleanly.
+    # Default check_windows_path_budget() is strict on actual emitted paths (no bypass);
+    # explicit compact_roots=False verifies the compact projection fits (257/230 <= 259/247)
+    # and reports the legacy-prefix overage cleanly.
     posix_legacy_member = 'runtime/sources/' + 'f' * 24 + '/' + PACKAGED_MODULE_DEEPEST.replace('\\', '/')
     assert builder.windows_packaged_path_lengths(posix_legacy_member) == (281, 254)
+    with pytest.raises(ValueError, match='exceeds Windows MAX_PATH budget'):
+        builder.check_windows_path_budget([posix_legacy_member])
     legacy_over = builder.check_windows_path_budget([posix_legacy_member], compact_roots=False)
     assert len(legacy_over) == 1 and 'file=281/259, folder=254/247' in legacy_over[0]
     with pytest.raises(ValueError, match='compact Windows MAX_PATH budget'):

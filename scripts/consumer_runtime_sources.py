@@ -26,16 +26,16 @@ LEGACY_SOURCE_IDENTITY_LENGTH = 24
 COMPACT_SOURCE_ROOT_PREFIX = "runtime/"
 COMPACT_SOURCE_IDENTITY_LENGTH = 8
 # Two-step fleet rollout for Windows MAX_PATH compatibility (#3230):
-# Existing installed v0.145.x hosts validate candidate manifests during update
-# staging with `re.fullmatch(r"runtime/sources/[a-f0-9]{24}", root)`.
-# - Step 1 (this release): ship the dual-format reader in consumer_runtime.py
-#   and host/components.py (accepting both `runtime/sources/<24 hex>` and
-#   `runtime/<8 hex>`) while keeping DEFAULT_COMPACT_ROOTS = False so existing
-#   installations upgrade cleanly. Every release build still enforces the
-#   compact 259/247 budget on pruned sources right now.
-# - Step 2 (follow-up release once hosts have the dual-format reader): flip
-#   DEFAULT_COMPACT_ROOTS = True to emit compact `runtime/<8 hex>` roots.
-DEFAULT_COMPACT_ROOTS = False
+# - Step 1 (PR #3350, shipped in v0.145.31–v0.145.34): shipped the dual-format
+#   reader in consumer_runtime.py and host/components.py accepting both legacy
+#   `runtime/sources/<24 hex>` and compact `runtime/<8 hex>` roots while
+#   emitting legacy roots by default so earlier v0.145.x hosts upgraded cleanly.
+# - Step 2 (active): emit compact `runtime/<8 hex>` roots by default (reclaiming
+#   24 chars so live default-installed module files stay strictly under 259/247
+#   chars at worst-case MaxRootLength) and enforce the strict 259/247 budget on
+#   actual emitted paths; explicit `compact_roots=False` remains supported for
+#   backward-compatibility testing and legacy-layout checks.
+DEFAULT_COMPACT_ROOTS = True
 SOURCE_ROOT_PREFIX = (
     COMPACT_SOURCE_ROOT_PREFIX if DEFAULT_COMPACT_ROOTS else LEGACY_SOURCE_ROOT_PREFIX
 )
@@ -959,17 +959,18 @@ def _format_budget_violations(violations: list[tuple[int, int, int, str]]) -> li
 def check_windows_path_budget(
     member_relatives: list[str],
     *,
-    compact_roots: bool = True,
+    compact_roots: bool = DEFAULT_COMPACT_ROOTS,
 ) -> list[str]:
     """Verify packaged runtime paths against the Windows MAX_PATH budget.
 
-    - ``compact_roots=True`` (strict): fails loudly if any packaged file exceeds
-      259 chars or its parent folder exceeds 247 chars at worst-case ``MaxRootLength``.
-    - ``compact_roots=False`` (Step-1 fleet-upgrade compatibility mode emitting
+    - ``compact_roots=True`` (default, strict): fails loudly if any actual
+      emitted packaged file exceeds 259 chars or its parent folder exceeds
+      247 chars at worst-case ``MaxRootLength``, with no legacy-overage bypass.
+    - ``compact_roots=False`` (explicit legacy compatibility mode emitting
       ``runtime/sources/<24 hex>``): still fails loudly if any pruned file would
       exceed 259/247 under the compact ``runtime/<8 hex>`` layout, and returns a
-      formatted list of any paths exceeding 259/247 solely due to the temporary
-      +24-char legacy prefix.
+      formatted list of any paths exceeding 259/247 solely due to the +24-char
+      legacy prefix.
     """
     if compact_roots:
         violations = find_windows_path_budget_violations(member_relatives)
