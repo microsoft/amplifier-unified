@@ -37,8 +37,13 @@ def role_provider(providers, name):
     return key, value
 
 
-async def _call_mounted(hook, provider, prompt, *, model=None, effort=None):
+async def _call_mounted(hook, provider, prompt, *, model=None, effort=None, effort_auto=False, binding_key=None, timeout=60.0):
+    import asyncio
     from amplifier_core import ChatRequest, Message
+    import time as _time
+    from ..chat_helpers import record_rejected_auto_effort
+    from ..provider_test import is_unsupported_effort_error
+
     stamped = hook._stamped_provider(provider)
     if stamped is None:
         raise ValueError('Naming cannot attribute the selected provider request; no call was sent.')
@@ -48,23 +53,42 @@ async def _call_mounted(hook, provider, prompt, *, model=None, effort=None):
     defaults = getattr(info, 'defaults', {}) or {}
     config = getattr(provider, 'config', {}) or {}
     auth_mode = defaults.get('auth_mode') or config.get('auth_mode')
-    extra = {'reasoning_effort': effort} if effort else {}
-    request = ChatRequest(
-        messages=[Message(role='user', content=prompt)],
-        model=model,
-        metadata={'stream': False},
-        max_output_tokens=None if auth_mode == 'chatgpt_plan' else 1024,
-        **extra,
-    )
+    deadline = _time.monotonic() + float(timeout)
+
+    async def invoke(selected_effort):
+        remaining = deadline - _time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('Naming provider timed out.')
+        extra = {'reasoning_effort': selected_effort} if selected_effort else {}
+        request = ChatRequest(
+            messages=[Message(role='user', content=prompt)],
+            model=model,
+            metadata={'stream': False},
+            max_output_tokens=None if auth_mode == 'chatgpt_plan' else 1024,
+            **extra,
+        )
+        return await asyncio.wait_for(stamped.complete(request, extended_thinking=False), remaining)
+
     # Deliberately do not copy the foreground output or reasoning selection.
-    reply = await stamped.complete(request, extended_thinking=False)
+    effort_fallback = False
+    try:
+        reply = await invoke(effort)
+    except Exception as exc:
+        if not (effort_auto and effort and is_unsupported_effort_error(exc)):
+            raise
+        if (deadline - _time.monotonic()) <= 0.25:
+            raise
+        reply = await invoke(None)
+        effort_fallback = True
     blocks = getattr(reply, 'content', None) or []
     text = ''.join(
         getattr(block, 'text', '') for block in blocks
         if getattr(block, 'type', 'text') == 'text' and isinstance(getattr(block, 'text', None), str)
     )
-    if not text:
+    if not text.strip():
         log.warning('The naming provider returned no text; the current name was kept.')
+    elif effort_fallback and binding_key and model and effort:
+        record_rejected_auto_effort(binding_key, model, effort)
     return text or None
 
 
@@ -75,7 +99,7 @@ async def complete(hook, prompt):
 
     # Prefer unified Chat helpers resolution when saved settings configure a provider.
     if home is not None:
-        from ..chat_helpers import resolve_helper_model
+        from ..chat_helpers import record_rejected_auto_effort, resolve_helper_model
         from ..provider_catalog import ProviderCatalog
         from ..setup import SetupManager
         try:
@@ -89,7 +113,10 @@ async def complete(hook, prompt):
             if target_id in providers:
                 return await _call_mounted(
                     hook, providers[target_id], prompt,
-                    model=resolved.get('model'), effort=resolved.get('effort'),
+                    model=resolved.get('model'),
+                    effort=resolved.get('effort'),
+                    effort_auto=bool(resolved.get('effortAuto', False)),
+                    binding_key=resolved.get('bindingKey'),
                 )
             result = await setup.probe(
                 'helper.complete',
@@ -97,12 +124,16 @@ async def complete(hook, prompt):
                     'id': target_id,
                     'model': resolved.get('model'),
                     'effort': resolved.get('effort'),
+                    'effortAuto': bool(resolved.get('effortAuto', False)),
                     'prompt': prompt,
                     'maxOutputTokens': 1024,
                     'timeout': 60,
                 },
                 str(workspace or home),
             )
+            if (result.get('effortFallback') and resolved.get('effortAuto')
+                    and resolved.get('bindingKey') and resolved.get('model') and resolved.get('effort')):
+                record_rejected_auto_effort(resolved['bindingKey'], resolved['model'], resolved['effort'])
             text = result.get('text') or ''
             if not text:
                 log.warning('The naming helper returned no text; the current name was kept.')
