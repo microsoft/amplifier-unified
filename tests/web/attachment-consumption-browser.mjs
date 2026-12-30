@@ -373,7 +373,7 @@ async function twoCycles(page,owner,other){
  await expect.poll(async()=>(await inspect(page)).sends.find(x=>x.inputId===first).returned,{timeout:10000}).toBe(true);
  await expect.poll(async()=>(await inspect(page)).attachments[owner]?.map(x=>x.id),{timeout:10000}).toEqual([b.id]);
  await expect(composer).toHaveDraft('Keep next draft B');await expect(composer).toBeEditable();
- await expect(page.locator('.a-composer img[alt="cycle-B.png"]')).toBeVisible();
+ await expect(page.locator('.a-composer button[aria-label="Preview cycle-B.png"] img')).toBeVisible();
  await cleanTrace(page,'A submission through acceptance/outbox retirement/re-enable');
  await original(page,a);await original(page,b);
 
@@ -384,7 +384,7 @@ async function twoCycles(page,owner,other){
  await frames(page);report.traces.push({label:'B accepted before RPC return',...await trace(page)});
  await control(page,{op:'finish',inputId:second});
  await expect.poll(async()=>(await inspect(page)).attachments[owner]?.map(x=>x.id),{timeout:10000}).toEqual([c.id]);
- await expect(page.locator('.a-composer img[alt="cycle-C.png"]')).toBeVisible();
+ await expect(page.locator('.a-composer button[aria-label="Preview cycle-C.png"] img')).toBeVisible();
  await expect(composer).toHaveDraft('Keep draft C after B');
  await cleanTrace(page,'Second B-to-C cycle');
  const saved=await observation(page,'two-cycle originals and owner');
@@ -415,14 +415,14 @@ async function twoCycles(page,owner,other){
  await expect(page.locator('.a-footer-status')).toContainText('Connected',{timeout:15000});
  await expect(page.locator('[data-part="connection-notice"]')).toHaveCount(0,{timeout:15000});
  report.transport.reconnectObserved=true;
- await expect(page.locator('.a-composer img[alt="cycle-C.png"]')).toBeVisible();
+ await expect(page.locator('.a-composer button[aria-label="Preview cycle-C.png"] img')).toBeVisible();
  await cleanTrace(page,'Actual state transport reconnect retains draft C');
  const oldClient=(await state(page)).client.id;
  // New document observer watches accepted IDs from its first tick, rather than
  // taking only a settled screenshot after client reattachment.
  await page.addInitScript(({owner,ids})=>window.addEventListener('DOMContentLoaded',()=>window.attachmentTrace.watch(owner,ids,true),{once:true}),{owner,ids:[a.id,b.id]});
  await page.reload();await expect(composer).toHaveDraft('Keep draft C after B');
- await expect(page.locator('.a-composer img[alt="cycle-C.png"]')).toBeVisible();
+ await expect(page.locator('.a-composer button[aria-label="Preview cycle-C.png"] img')).toBeVisible();
  assert.notEqual((await state(page)).client.id,oldClient);
  await expect.poll(async()=>(await inspect(page)).attachments[owner]?.map(x=>x.id),{timeout:10000}).toEqual([c.id]);
  await cleanTrace(page,'Reload/client reconnect does not restore consumed IDs');

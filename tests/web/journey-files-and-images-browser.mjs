@@ -70,17 +70,17 @@ try{await runJourney({name:'files-and-images',fixture:'empty_host_ui_server.py',
  });
  await step('Add a sketch to the message and look at it',async()=>{
   await adds('Add an image',sketch);
-  await expect(composer.getByRole('img',{name:'sketch.png',exact:true})).toBeVisible();
+  await expect(composer.getByRole('button',{name:'Preview sketch.png',exact:true})).toBeVisible();
   await looksAtSketch(composer.getByRole('button',{name:'Preview sketch.png',exact:true}).first());
  });
  await step('Attach two more files and take one off again',async()=>{
   await adds('Attach files',[notes,harbor]);
   await expect(composer.getByRole('link',{name:'notes.txt 1 KB',exact:true})).toBeVisible();
-  await expect(composer.getByRole('img',{name:'harbor.png',exact:true})).toBeVisible();
+  await expect(composer.getByRole('button',{name:'Preview harbor.png',exact:true})).toBeVisible();
   await composer.getByRole('button',{name:'Remove harbor.png',exact:true}).click();
-  await expect(composer.getByRole('img',{name:'harbor.png',exact:true})).toBeHidden();
+  await expect(composer.getByRole('button',{name:'Preview harbor.png',exact:true})).toBeHidden();
   await expect(composer.getByRole('link',{name:'notes.txt 1 KB',exact:true})).toBeVisible();
-  await expect(composer.getByRole('img',{name:'sketch.png',exact:true})).toBeVisible();
+  await expect(composer.getByRole('button',{name:'Preview sketch.png',exact:true})).toBeVisible();
  });
  await step('Send the message: the two files are on it and the answer names a picture',async()=>{
   await box.click();
@@ -90,7 +90,7 @@ try{await runJourney({name:'files-and-images',fixture:'empty_host_ui_server.py',
   await expect(sketchOnMessage).toBeVisible();
   await expect(notesOnMessage).toBeVisible();
   await expect(mine.getByRole('button',{name:'Preview harbor.png',exact:true})).toBeHidden();
-  await expect(composer.getByRole('img',{name:'sketch.png',exact:true})).toBeHidden();
+  await expect(composer.getByRole('button',{name:'Preview sketch.png',exact:true})).toBeHidden();
   await expect(answers).toHaveCount(1);
   await expect(pictureInAnswer).toBeVisible();
  });

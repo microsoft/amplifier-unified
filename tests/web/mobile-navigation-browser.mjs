@@ -86,7 +86,7 @@ const workReady=()=>page.waitForFunction(()=>{
    assert.ok(metrics.actions.every(row=>separate(metrics.title,row)&&(row.label==='Home'||separate(metrics.home,row))));
    assert.ok(metrics.actions.every((row,i)=>metrics.actions.slice(i+1).every(other=>separate(row,other))));
    assert.notEqual(metrics.home.display,'none');assert.ok(metrics.home.width>=44&&metrics.home.height>=44);
-   assert.deepEqual(metrics.actions.map(row=>row.label),['Amplifier Home',width<=640?'Open navigation':'Close navigation','Home','Back in navigation history','Forward in navigation history','Recent places','Settings','Chat','Open canvas']);
+   assert.deepEqual(metrics.actions.map(row=>row.label),[width<=640?'Open navigation':'Close navigation','Amplifier Home','Home','Back in navigation history','Forward in navigation history','Recent places','Settings','Chat','Open canvas']);
    // The header no longer offers computer control. Computer access lives inside
    // the composer's Add attachments menu, which keeps the same phone target rule.
    const addTrigger=page.locator('.a-composer').getByRole('button',{name:'Add attachments',exact:true});
