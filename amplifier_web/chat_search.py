@@ -6,6 +6,7 @@ import copy
 import json
 from typing import Any
 
+from . import chat_agents
 from .chat_navigation import _matches, timestamp
 from .errors import AppError
 from .navigation_summary import path_labels
@@ -24,9 +25,11 @@ def definitions(schema, string):
         'chats.search': (
             'Search registered saved conversations by title and indexed conversation message content without requiring an active sessionId. '
             'Combines registered chat metadata with Recall FTS5 full-text search and reports exact index coverage so unindexed chats are disclosed explicitly. '
+            'Supply query, agent, or both: agent keeps chats whose primary or participating agent ID or label matches it exactly (ignoring case). '
             'Passive read: never selects a chat, starts a model, or alters conversation state.',
             schema({
                 'query': {**string(MAX_QUERY_LENGTH), 'minLength': 1},
+                'agent': string(chat_agents.MAX_FILTER_LENGTH),
                 'scope': {'enum': ['workspace', 'all']},
                 'workspaceId': {**string(200), 'minLength': 1},
                 'workspace': string(4000),
@@ -35,7 +38,7 @@ def definitions(schema, string):
                 'includeArchived': {'type': 'boolean'},
                 'offset': {'type': 'integer', 'minimum': 0},
                 'limit': {'type': 'integer', 'minimum': 1, 'maximum': MAX_LIMIT},
-            }, ['query']),
+            }, []),
         ),
     }
 
@@ -144,17 +147,17 @@ def _eligible_chats(service, *, scope: str, target_workspace_id: str | None, tar
     if directory is not None:
         fields = ('id', 'session_kind', 'workspace', 'workspace_id', 'managed',
                   'title', 'description', 'recent', 'created', 'ordinal',
-                  'native_id', 'status')
+                  'native_id', 'status', 'native_project', 'source', 'history_managed')
         sql, params = directory.effective(state, fields=fields, roots_only=not include_children)
         rows = directory.db.execute(
-            sql + " SELECT id,session_kind,workspace,workspace_id,managed,title,description,recent,created,ordinal,native_id,status "
+            sql + f" SELECT {','.join(fields)} "
                   "FROM directory_rows WHERE session_kind IN (" + ('\'root\',\'worker\'' if include_children else '\'root\'')
                   + ") ORDER BY ordinal,id",
             params,
         ).fetchall()
         raw_rows = (
-            (sid, session_kind, ws_path, ws_id, bool(managed_flag), title, description, recent, created, ordinal, native_id, status)
-            for sid, session_kind, ws_path, ws_id, managed_flag, title, description, recent, created, ordinal, native_id, status in rows
+            (row[0], row[1], row[2], row[3], bool(row[4]), *row[5:12], dict(zip(fields, row)))
+            for row in rows
         )
     else:
         raw_rows = (
@@ -171,11 +174,12 @@ def _eligible_chats(service, *, scope: str, target_workspace_id: str | None, tar
                 ordinal,
                 session.get('runtimeSessionId') or session.get('nativeIdentity'),
                 session.get('status'),
+                session,
             )
             for ordinal, session in enumerate(state.get('sessions', []))
         )
 
-    for sid, session_kind, ws_path, ws_id, managed, title, description, recent, created, ordinal, native_id, status in raw_rows:
+    for sid, session_kind, ws_path, ws_id, managed, title, description, recent, created, ordinal, native_id, status, agent_row in raw_rows:
         if session_kind not in kinds:
             continue
         workspace = by_id.get(ws_id) or by_path.get(ws_path)
@@ -217,8 +221,18 @@ def _eligible_chats(service, *, scope: str, target_workspace_id: str | None, tar
             'ordinal': ordinal,
             'nativeId': native_id,
             'status': status or 'idle',
+            'agentRow': agent_row,
         })
     return candidates
+
+
+def _agent_summaries(service, candidates: list[dict[str, Any]]):
+    """``{sessionId: (agentSummary, terms)}`` from saved metadata only."""
+    rows = [row['agentRow'] for row in candidates]
+    directory = getattr(service, 'directory', None)
+    if directory is None:
+        return chat_agents.summaries(service.state, rows)
+    return chat_agents.directory_summaries(directory, rows, chat_agents.catalog_labels(service.state))
 
 
 def _fresh_indexed_ids(service, eligible_ids: set[str], indexed_signatures: dict[str, str],
@@ -339,7 +353,7 @@ def _build_coverage(*, eligible_ids: set[str], fresh_indexed_ids: set[str], stal
 
 
 def _collect_scope_snapshot(service, args: dict[str, Any], *, origin: str, caller_session_id: str | None,
-                            archive_mode: str):
+                            archive_mode: str, filter_agent: bool = True):
     if origin not in {'ui', 'user'} and caller_session_id:
         from .owned_history import metadata
         metadata(service, caller_session_id)
@@ -359,6 +373,11 @@ def _collect_scope_snapshot(service, args: dict[str, Any], *, origin: str, calle
         labels=labels,
         include_children=args.get('includeChildren') is True,
     )
+    agent = chat_agents.normalize_filter(args.get('agent'))
+    summaries = None
+    if agent and filter_agent:
+        summaries = _agent_summaries(service, candidates)
+        candidates = [row for row in candidates if chat_agents.matches(summaries[row['sessionId']][1], agent)]
     recall_state = copy.deepcopy(service.recall.state)
     discovery = service.state.get('sharedHistory', {})
     phase = discovery.get('reconciliation', {}).get('phase')
@@ -368,7 +387,8 @@ def _collect_scope_snapshot(service, args: dict[str, Any], *, origin: str, calle
         or bool(discovery.get('issues'))
         or bool(discovery.get('issueCount'))
     )
-    return scope, target_ws_id, target_ws_path, candidates, recall_state, (discovery_loading, discovery_has_errors)
+    return (scope, target_ws_id, target_ws_path, candidates, recall_state,
+            (discovery_loading, discovery_has_errors), summaries)
 
 
 async def search(service, args: dict[str, Any], *, origin: str, caller_session_id: str | None = None) -> dict[str, Any]:
@@ -376,7 +396,11 @@ async def search(service, args: dict[str, Any], *, origin: str, caller_session_i
     if not isinstance(raw_query, str):
         raise AppError('Search query must be a string.', 400)
     query = raw_query.strip()
-    if not query:
+    raw_agent = args.get('agent', '')
+    if not isinstance(raw_agent, str) or len(raw_agent) > chat_agents.MAX_FILTER_LENGTH:
+        raise AppError(f'agent must be text of at most {chat_agents.MAX_FILTER_LENGTH} characters.', 400)
+    agent = chat_agents.normalize_filter(raw_agent)
+    if not query and not agent:
         raise AppError('Enter a non-empty search query.', 400)
     if len(raw_query) > MAX_QUERY_LENGTH:
         raise AppError(f'Search query must be at most {MAX_QUERY_LENGTH} characters.', 400)
@@ -392,15 +416,18 @@ async def search(service, args: dict[str, Any], *, origin: str, caller_session_i
         raise AppError(f'limit must be between 1 and {MAX_LIMIT}.', 400)
 
     async with service.lock:
-        scope, target_ws_id, _, candidates, _, _ = _collect_scope_snapshot(
+        # Only message search uses this first window; browsing by agent derives
+        # its summaries once, in the authorized window below.
+        scope, target_ws_id, _, candidates, _, _, _ = _collect_scope_snapshot(
             service, args, origin=origin, caller_session_id=caller_session_id,
-            archive_mode=archive_mode,
+            archive_mode=archive_mode, filter_agent=bool(query),
         )
         unindexed = set(service.recall.unindexed)
 
-    pre_eligible_ids = {row['sessionId'] for row in candidates}
+    # Browsing by agent alone searches saved metadata, never the message index.
+    pre_eligible_ids = {row['sessionId'] for row in candidates} if query else set()
 
-    indexed_signatures = await asyncio.to_thread(service.recall.store.signatures)
+    indexed_signatures = await asyncio.to_thread(service.recall.store.signatures) if query else {}
 
     raw_content_matches: dict[str, dict[str, Any]] = {}
     search_limit_notice = None
@@ -435,7 +462,7 @@ async def search(service, args: dict[str, Any], *, origin: str, caller_session_i
     # Re-acquire service.lock after awaiting FTS5 to prevent TOCTOU leaks if a
     # session moved workspaces, was archived/deleted, or changed kind concurrently.
     async with service.lock:
-        scope, target_ws_id, _, current_candidates, recall_state, discovery = _collect_scope_snapshot(
+        scope, target_ws_id, _, current_candidates, recall_state, discovery, agents = _collect_scope_snapshot(
             service, args, origin=origin, caller_session_id=caller_session_id,
             archive_mode=archive_mode,
         )
@@ -462,67 +489,73 @@ async def search(service, args: dict[str, Any], *, origin: str, caller_session_i
             service, eligible_ids, indexed_signatures, by_session_id, recall_state, unindexed
         )
 
-    title_matches: dict[str, dict[str, Any]] = {}
-    for row in current_candidates:
-        if _matches((row['title'], row['description']), query):
-            title_matches[row['sessionId']] = row
+        title_matches: dict[str, dict[str, Any]] = {}
+        for row in current_candidates:
+            if query and _matches((row['title'], row['description']), query):
+                title_matches[row['sessionId']] = row
 
-    content_matches = {
-        sid: item for sid, item in raw_content_matches.items()
-        # A superseded snippet must not be presented as a current hit.
-        if sid in by_session_id and sid not in stale_ids
-    }
-
-    matched_ids = set(title_matches) | set(content_matches)
-    combined: list[dict[str, Any]] = []
-    for sid in matched_ids:
-        meta = by_session_id[sid]
-        has_title = sid in title_matches
-        content = content_matches.get(sid)
-        if has_title and content is not None:
-            match_kind = 'both'
-        elif content is not None:
-            match_kind = 'content'
-        else:
-            match_kind = 'title'
-
-        content = content or {}
-        rank = content.get('rank')
-        role = content.get('role')
-        item = {
-            'sessionId': sid,
-            'title': meta['title'],
-            'workspacePath': meta['workspace'] or None,
-            'workspaceId': meta['workspaceId'],
-            'workspaceName': meta['workspaceName'] or None,
-            'workspaceLabel': meta['workspaceLabel'] or None,
-            'matchKind': match_kind,
-            'snippet': _clean_snippet(content.get('snippet')),
-            'messageId': content.get('messageId'),
-            'messageRole': role if role in ('user', 'assistant') else None,
-            'matchedAt': None,
-            'sourceRevision': content.get('sourceRevision'),
-            'archived': meta['archived'],
-            'updatedAt': meta['recentActivityAt'] or None,
-            'createdAt': meta['createdAt'] or None,
+        content_matches = {
+            sid: item for sid, item in raw_content_matches.items()
+            # A superseded snippet must not be presented as a current hit.
+            if sid in by_session_id and sid not in stale_ids
         }
-        if meta['managed']:
-            item['location'] = {'kind': 'managed'}
-        # Title/both matches sort by recency; content matches sort by FTS rank then recency.
-        combined.append((
-            0 if match_kind == 'both' else 1 if match_kind == 'title' else 2,
-            float(rank) if (match_kind == 'content' and rank is not None) else 0.0,
-            -meta['recentActivityAt'],
-            meta['ordinal'],
-            sid,
-            item,
-        ))
 
-    combined.sort(key=lambda entry: (entry[0], entry[1], entry[2], entry[3], entry[4]))
-    ordered_items = [entry[5] for entry in combined]
-    total_matches = len(ordered_items)
-    page_items = ordered_items[offset:offset + limit]
-    next_offset = offset + limit if offset + limit < total_matches else None
+        matched_ids = set(title_matches) | set(content_matches) if query else set(by_session_id)
+        combined: list[dict[str, Any]] = []
+        for sid in matched_ids:
+            meta = by_session_id[sid]
+            has_title = sid in title_matches
+            content = content_matches.get(sid)
+            if has_title and content is not None:
+                match_kind = 'both'
+            elif content is not None:
+                match_kind = 'content'
+            else:
+                match_kind = 'title' if query else 'agent'
+
+            content = content or {}
+            rank = content.get('rank')
+            role = content.get('role')
+            item = {
+                'sessionId': sid,
+                'title': meta['title'],
+                'workspacePath': meta['workspace'] or None,
+                'workspaceId': meta['workspaceId'],
+                'workspaceName': meta['workspaceName'] or None,
+                'workspaceLabel': meta['workspaceLabel'] or None,
+                'matchKind': match_kind,
+                'snippet': _clean_snippet(content.get('snippet')),
+                'messageId': content.get('messageId'),
+                'messageRole': role if role in ('user', 'assistant') else None,
+                'matchedAt': None,
+                'sourceRevision': content.get('sourceRevision'),
+                'archived': meta['archived'],
+                'updatedAt': meta['recentActivityAt'] or None,
+                'createdAt': meta['createdAt'] or None,
+            }
+            if meta['managed']:
+                item['location'] = {'kind': 'managed'}
+            # Title/both matches sort by recency; content matches sort by FTS rank then recency.
+            combined.append((
+                0 if match_kind in ('both', 'agent') else 1 if match_kind == 'title' else 2,
+                float(rank) if (match_kind == 'content' and rank is not None) else 0.0,
+                -meta['recentActivityAt'],
+                meta['ordinal'],
+                sid,
+                item,
+            ))
+
+        combined.sort(key=lambda entry: (entry[0], entry[1], entry[2], entry[3], entry[4]))
+        ordered_items = [entry[5] for entry in combined]
+        total_matches = len(ordered_items)
+        page_items = ordered_items[offset:offset + limit]
+        next_offset = offset + limit if offset + limit < total_matches else None
+        # Summaries belong to the same snapshot that authorized these rows.
+        if agents is None:
+            agents = _agent_summaries(service, [by_session_id[item['sessionId']] for item in page_items])
+        for item in page_items:
+            item['agentSummary'] = agents[item['sessionId']][0]
+
     times = await asyncio.to_thread(
         service.recall.message_times,
         [(item['sessionId'], item['messageId']) for item in page_items if item['messageId']],
@@ -530,6 +563,8 @@ async def search(service, args: dict[str, Any], *, origin: str, caller_session_i
     for item in page_items:
         item['matchedAt'] = times.get((item['sessionId'], item['messageId']))
 
+    if not query:  # No messages were searched, so only discovery can be incomplete.
+        fresh_indexed_ids, stale_ids, unindexed, recall_state = eligible_ids, set(), set(), {'status': 'ready'}
     coverage = _build_coverage(
         eligible_ids=eligible_ids,
         fresh_indexed_ids=fresh_indexed_ids,
@@ -543,6 +578,7 @@ async def search(service, args: dict[str, Any], *, origin: str, caller_session_i
 
     return {
         'query': query,
+        **({'agent': agent} if agent else {}),
         'scope': scope,
         'workspaceId': target_ws_id,
         'archive': archive_mode,

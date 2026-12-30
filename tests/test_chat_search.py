@@ -752,7 +752,7 @@ async def test_chats_search_does_not_admit_or_decode_dormant_owners(tmp_path, mo
 ITEM_KEYS = {
     'sessionId', 'title', 'workspacePath', 'workspaceId', 'workspaceName', 'workspaceLabel',
     'matchKind', 'snippet', 'messageId', 'messageRole', 'matchedAt', 'sourceRevision',
-    'archived', 'updatedAt', 'createdAt',
+    'archived', 'updatedAt', 'createdAt', 'agentSummary',
 }
 
 

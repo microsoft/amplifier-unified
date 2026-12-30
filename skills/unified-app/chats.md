@@ -85,6 +85,16 @@ the command ID and identical payload; inspect its receipt instead of sending
 another command. User-visible rendering requires separate maintained browser
 evidence or an explicitly authorized observation, not a claimed GUI workaround.
 
+## Agents in a chat
+
+Every chat row carries `agentSummary` from saved metadata. `primary` is null when
+no identity was recorded. `participantsKnown:false` means the list may be
+incomplete; do not report it as no participants. A chat with no recorded
+delegation reports `true` only when it was tracked from creation, so older and
+CLI chats report `false`. Deleted or hidden child chats are not counted, and
+counts in a very long chat are minimums. `chats.search` accepts `agent`,
+alone or with `query`, to find chats by agent.
+
 ## Adjust a requested library view
 
 `/chatNavigation` and `/workspaceExplorer` describe the legacy default views;
@@ -92,7 +102,9 @@ independent shell modules have their own `shell.query` / `shell.view.update`
 state. Discover `view.update` for the defaults. Its chat patch accepts
 `navChatScope:"workspace"|"all"`, `navSort:"activity"|"created"|"name"` and
 `navFilter` (case-insensitive text or fnmatch over titles, descriptions, IDs and
-workspace paths/names). Page with `navChatPage:{...chatNavigation.scope,index}`,
+workspace paths/names, and agent IDs/labels). `navAgentFilter` keeps chats whose
+primary or participating agent ID or label matches it exactly, ignoring case;
+`""` clears it. Page with `navChatPage:{...chatNavigation.scope,index}`,
 using the current scope and a zero-based index. The workspace browsing fields
 and their one-based page numbering are described by the `view.update` schema.
 Browsing or filtering does not open a different chat.

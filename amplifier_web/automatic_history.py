@@ -30,7 +30,8 @@ INDEX_FIELDS = ('location', 'draft', 'id', 'title', 'titleSource', 'nativeNameSo
                 'runtimeSessionId', 'nativeIdentity', 'nativeProject', 'parentId', 'nativeParentId',
                 'nativeRevision', 'nativeBoundary', 'nativeBoundaryId', 'turnCount', 'shared',
                 'historyManaged', 'historyReadOnlyReason', 'draftAttachments', 'sessionKind', 'sessionPurpose',
-                'messageAnnotations', 'messageAnnotationRevision', 'messageReactionOrder', 'messageQuotes', 'nativeAvailable', 'agentCreated', 'collaboration', 'handoffProvenance', 'coordinationReference')
+                'messageAnnotations', 'messageAnnotationRevision', 'messageReactionOrder', 'messageQuotes', 'nativeAvailable', 'agentCreated', 'collaboration', 'handoffProvenance', 'coordinationReference',
+                'primaryAgent', 'agentRoster', 'recordedBundle', 'agentName')
 
 _DISCOVERY_ONLY_WORKSPACE_KEYS = frozenset({
     'id', 'name', 'path', 'available', 'nativeProject',
@@ -885,6 +886,8 @@ class AutomaticHistory:
                                         **({'sessionPurpose': row['sessionPurpose']} if row.get('sessionPurpose') else {}),
                                         'description': row.get('description', ''), 'shared': True,
                                         'historyReadOnlyReason': row.get('readOnlyReason'),
+                                        **{key: row[source] for key, source in (('recordedBundle', 'bundle'), ('agentName', 'agentName'))
+                                           if row.get(source)},
                                         'historyManaged': True, 'historyLoaded': False}
                             if hasattr(self.service, 'cold_display'):
                                 previous = self.service.cold_display.record(previous)

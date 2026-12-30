@@ -35,7 +35,7 @@ FIELDS = {
     'activityPresentation', 'runtimeSessionId', 'nativeIdentity', 'nativeProject', 'externalAgent', 'parentId', 'nativeParentId',
     'nativeRevision', 'turnCount', 'shared', 'historyManaged', 'historyLoaded',
     'historyLoading', 'sharedHistoryTotal', 'displayMessageCount', 'sessionKind', 'sessionPurpose', 'location', 'nativeAvailable',
-    'historyReadOnlyReason', 'status', 'configurationBusy', 'configurationPending', 'fileAccessPending',
+    'historyReadOnlyReason', 'primaryAgent', 'recordedBundle', 'agentName', 'agentRoster', 'status', 'configurationBusy', 'configurationPending', 'fileAccessPending',
     'preparation', 'pendingConfiguration', 'ownership', 'completion', 'manualUnread', 'unreadCompletion',
     'error', 'errorAt', 'approvals', 'questions', 'agentCreated', 'collaboration', 'handoffProvenance', 'coordinationReference',
     '_catalogId', '_catalogRecentAt', '_deleting', '_navigationInput', '_navigationWaiting', '_navigationEndedGeneration',
@@ -466,6 +466,11 @@ def summary(row, *, copy_values=True):
     moves = dict.get(row, 'worktreeHandoffs', ())
     handoffs = [item for item in reversed(moves[-16:])
                 if item.get('phase') in {'pending', 'unknown'}][:5]
+    from .chat_agents import roster
+    # Worker events maintain the roster; only a record saved before it did
+    # derives one from resident workers. List queries never load worker bodies.
+    if not value.get('agentRoster') and (runs := roster(dict.get(row, 'workers'))):
+        value['agentRoster'] = runs
     value['reviewHandoffs'] = {'items': [{key: item.get(key) for key in ('id', 'phase', 'updatedAt')}
                                         for item in handoffs[:4]], 'truncated': len(handoffs) > 4,
                               'historyLimited': len(moves) > 16}
@@ -1329,7 +1334,10 @@ class HistoryDirectory:
                 'updatedAt': raw.get('updatedAt', 0), 'nativeRevision': raw.get('transcriptRevision'),
                 'turnCount': raw.get('turnCount'), 'shared': True, 'historyManaged': True,
                 'historyLoaded': False, 'historyReadOnlyReason': raw.get('readOnlyReason'),
-                '_catalogId': values['id'], '_catalogRecentAt': values['recent']}
+                '_catalogId': values['id'], '_catalogRecentAt': values['recent'],
+                # ``bundle`` above may be the app default; keep what was recorded.
+                **{key: raw[source] for key, source in (('recordedBundle', 'bundle'), ('agentName', 'agentName'))
+                   if raw.get(source)}}
         else:
             row = raw
             if self._native_path and values['history_managed'] and not row.get('externalAgent'):
@@ -1341,7 +1349,7 @@ class HistoryDirectory:
                     row.update(updatedAt=canonical.get('updatedAt', 0), turnCount=canonical.get('turnCount'),
                                historyReadOnlyReason=canonical.get('readOnlyReason'), nativeAvailable=True)
                     if canonical.get('bundle'):
-                        row['bundle'] = canonical['bundle']
+                        row['bundle'] = row['recordedBundle'] = canonical['bundle']
                     # A loaded view owns its older stamp until the exact reader
                     # observes new bytes; replacing it would hide a real append.
                     if not row.get('historyLoaded') or 'nativeRevision' not in row:

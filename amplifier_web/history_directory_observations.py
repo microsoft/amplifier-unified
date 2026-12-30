@@ -77,6 +77,7 @@ def parts(row, *, blocked=False, task=None, db=None, activity_fact=None):
     session,workspace,notices = facts
     from .chat_navigation import navigation_activity, timestamp
     from .navigation_summary import activity
+    from .chat_agents import observation_fact
     defaults = {'description':'','status':'idle','sessionKind':
                 'internal' if session['role']=='internal' else 'root' if session['role']=='root' else 'worker'}
     navigation = ([bool(row.get(key,True)) if key=='workspaceAvailable' else
@@ -85,7 +86,8 @@ def parts(row, *, blocked=False, task=None, db=None, activity_fact=None):
                    for key in NAVIGATION_FIELDS],session['agentCreated'],
                   navigation_activity(row),activity_fact if activity_fact is not None else
                   activity(row,False,blocked=blocked,task=task,db=db,
-                           error_reviewed=any(item.get('id')=='session:'+row['id'] for item in notices)))
+                           error_reviewed=any(item.get('id')=='session:'+row['id'] for item in notices)),
+                  observation_fact(row))
     return (*tuple(encoded(value) for value in ((session,workspace),
         (session['role'],notices),Observations.count_facts(facts),navigation)),
         workspace_part(session, workspace, notices, navigation, row.get('nativeProject')),

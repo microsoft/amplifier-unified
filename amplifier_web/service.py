@@ -1160,6 +1160,9 @@ class AppService:
                                          if not key.startswith(input_status_prefix)}
         if session_id == self.state.get('selectedSessionId'):
             session['subagentCount'] = len(index.children(row))
+        from .chat_agents import summaries as agent_summaries
+        session['agentSummary'] = agent_summaries(self.state, [row], sessions=index.children(row),
+                                                  directory=self.directory)[row['id']][0]
         session['workers'] = [{key: value for key, value in worker.items() if key != 'reportReceipts'}
                               for worker in session.get('workers', [])]
         record = self.clients.current_record()
@@ -2239,7 +2242,9 @@ class AppService:
         # constructor also builds historical import views under existing IDs.
         placement = ({'sessionKind': 'internal', 'sessionPurpose': args['purpose']} if args.get('purpose')
                      else {'sessionKind': 'root', 'workingDirectory': workspace,
-                           'executionRevision': 0, 'interruptionRevision': 0} if new_root else {})
+                           'executionRevision': 0, 'interruptionRevision': 0,
+                           # Delegations are tracked from the start, so none yet means none.
+                           'agentRoster': []} if new_root else {})
         if chosen and new_root and not args.get('inheritConfiguration'):
             from .provider_catalog import configured_binding
             placement['modelConnectionKey'] = configured_binding(self.data_dir, workspace, chosen['instance'],
@@ -4684,7 +4689,7 @@ class AppService:
                 patch = dict(args["patch"])
                 from .settings_navigation import route_legacy
                 patch = route_legacy(self.state, patch)
-                allowed = {"mode", "panel", "draft", "scheme", "layout", "selectedWorkerId", "contextVisible", "commandsVisible", "notificationPermission", "themeDraft", "themeDraftName", "themePreview", "newSessionDraft", "sessionSetup", "workerDraft", "notice", "agentAction", "agentArgs", "bundleManager", "moduleEditor", "settingsSection", "maintenanceDraft", "providerEditor", "aiConnectionEditor", "routingEditor","registryDraft", "historyFilter", "runtimeDraft", "expandedExecutions", "executionExpanded", "executionDetails", "settingsExpanded", "settingsRootVisit", "settingsFilters", "locationPicker", "composerModel", "composerBundle", "bundleDefaultsDraft", "bundleSources", "canvasWidth", "canvasOverviewWidth", "navWidth", "canvasFocused", "canvasControlsPinned", "canvasControlsExpanded", "toolbarMenuOpen", "navPinned", "navExpanded", "navSectionsCollapsed", "navRecentView", "navPinnedPage", "navFilter", "navChatPage", "navChatScope", "navLocationFilter", "navWorkspacePath", "navWorkspaceFilter", "navWorkspacePage", "navWorkspaceAncestorsOpen", "subagentHistory", "workspaceDraft", "canvasDraft", "messageEdit", "smartToolsEditor", "feedbackDraft", "feedbackFollowupDraft", "feedbackCorrectionDraft", "feedbackLifecycleDraft", "diagnosticsDraft"}
+                allowed = {"mode", "panel", "draft", "scheme", "layout", "selectedWorkerId", "contextVisible", "commandsVisible", "notificationPermission", "themeDraft", "themeDraftName", "themePreview", "newSessionDraft", "sessionSetup", "workerDraft", "notice", "agentAction", "agentArgs", "bundleManager", "moduleEditor", "settingsSection", "maintenanceDraft", "providerEditor", "aiConnectionEditor", "routingEditor","registryDraft", "historyFilter", "runtimeDraft", "expandedExecutions", "executionExpanded", "executionDetails", "settingsExpanded", "settingsRootVisit", "settingsFilters", "locationPicker", "composerModel", "composerBundle", "bundleDefaultsDraft", "bundleSources", "canvasWidth", "canvasOverviewWidth", "navWidth", "canvasFocused", "canvasControlsPinned", "canvasControlsExpanded", "toolbarMenuOpen", "navPinned", "navExpanded", "navSectionsCollapsed", "navRecentView", "navPinnedPage", "navFilter", "navAgentFilter", "navChatPage", "navChatScope", "navLocationFilter", "navWorkspacePath", "navWorkspaceFilter", "navWorkspacePage", "navWorkspaceAncestorsOpen", "subagentHistory", "workspaceDraft", "canvasDraft", "messageEdit", "smartToolsEditor", "feedbackDraft", "feedbackFollowupDraft", "feedbackCorrectionDraft", "feedbackLifecycleDraft", "diagnosticsDraft"}
                 allowed.update({'navWorkspaceArchive', 'projectPermissionsDraft', 'planExpanded', 'settingsCanvas', 'setupJourney', 'navArchive', 'navCollection', 'navSort', 'navShowAgentCreated', 'navHidePinned', 'navRecentLimit', 'workSurface', 'workWorkspaceId', 'workWorkspaceTab', 'workspaceStarterEditor', 'configurationDrafts', 'workWorkspaceSettings'})
                 allowed.update({'workHomeView', 'workHomeFilter', 'workHomeScope', 'workHomeQuery', 'workHomePages', 'workHomeFilters'})
                 allowed.add('workWorkspaceChats')
@@ -6950,6 +6955,9 @@ class AppService:
                     session["workers"].append(worker)
                 from .coordination import observe_worker
                 observe_worker(worker, payload)
+                from .chat_agents import roster
+                if not payload.get('activityOnly') and (runs := roster(session['workers'], session.get('agentRoster'))):
+                    session['agentRoster'] = runs  # Outlives cold worker bodies for list queries.
                 self.operations.notify()
                 retrying = payload.get("phase") == "retrying"
                 activity = self._activity(session, "retrying" if retrying else "workers", "A worker is retrying a model request" if retrying else "Delegated work is reporting progress")

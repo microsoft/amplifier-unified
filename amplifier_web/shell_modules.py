@@ -88,7 +88,7 @@ DEFAULT = {'instances': [
 BUILTINS = {name: {'id': name, 'version': '1.0.0', 'apiVersion': API, 'profile': PROFILE, 'stateSchema': 'navigation-v1', 'capabilities': CAPABILITIES}
             for name in ['builtin.workspaces', 'builtin.chats']}
 BUILTINS.update(components.BUILTINS)
-VIEW_KEYS = {'navSimple', 'navSectionsCollapsed', 'navRecentView', 'navShowAgentCreated', 'navHidePinned', 'navRecentLimit', 'navPinnedPage', 'navSort', 'navGroup', 'navAge', 'navLocationFilter', 'navWorkspaceList', 'navStatusFilter', 'navArchive', 'navCollection', 'navWorkspaceMode', 'navWorkspaceArchive', 'navFilter', 'navChatScope', 'navChatPage', 'navWorkspacePath', 'navWorkspaceFilter', 'navWorkspacePage', 'navWorkspaceAncestorsOpen', 'workspaceDraft', 'locationPicker'}
+VIEW_KEYS = {'navSimple', 'navSectionsCollapsed', 'navRecentView', 'navShowAgentCreated', 'navHidePinned', 'navRecentLimit', 'navPinnedPage', 'navSort', 'navGroup', 'navAge', 'navLocationFilter', 'navWorkspaceList', 'navStatusFilter', 'navArchive', 'navCollection', 'navWorkspaceMode', 'navWorkspaceArchive', 'navFilter', 'navAgentFilter', 'navChatScope', 'navChatPage', 'navWorkspacePath', 'navWorkspaceFilter', 'navWorkspacePage', 'navWorkspaceAncestorsOpen', 'workspaceDraft', 'locationPicker'}
 VIEW_KEYS.add('navPinnedWorkspaceLocation')
 EDIT_STATE = {'type': 'object', 'additionalProperties': False, 'properties': {
     'mode': {'enum': ['add', 'rename', 'remove', 'chat-rename', 'chat-delete']}, 'id': {'type': 'string', 'maxLength': 200},
@@ -548,7 +548,7 @@ class ShellModules:
         workspace = next((row for row in state.get('workspaces', []) if row['id'] == workspace_id and row.get('available') is True), None)
         from amplifier_workspace_metadata import listing
         home_view = {**view, 'navChatScope': 'all', 'navArchive': 'active', 'navCollection': None,
-                     'navFilter': '', 'navStatusFilter': 'all', 'navLocationFilter': 'all', 'navSort': 'activity'}
+                     'navFilter': '', 'navAgentFilter': '', 'navStatusFilter': 'all', 'navLocationFilter': 'all', 'navSort': 'activity'}
         home_view.pop('navChatPage', None)
         pinned_scope = instance.get('scope', {}).get('mode') == 'pinned'
         home = None
@@ -875,7 +875,8 @@ class ShellModules:
             target = instance.get('hideWhen', {}).get('instanceId')
             if any(row['id'] == target and row['package'] == 'builtin.chats' for row in composition['instances']):
                 item = client['views'].setdefault(target, {'view': {}, 'dirty': False})
-                item['view'].update(navChatScope='workspace', navWorkspaceList=False, navFilter='', navStatusFilter='all')
+                item['view'].update(navChatScope='workspace', navWorkspaceList=False, navFilter='', navStatusFilter='all',
+                                    navAgentFilter='')
                 item['viewRevision'] = item.get('viewRevision', 0) + 1
                 self.put('client', identity, client)
                 self.notify(identity)

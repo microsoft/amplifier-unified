@@ -11,6 +11,7 @@ from contextvars import ContextVar
 from .session_navigation import is_top_level, is_agent_created
 from .managed_chats import is_managed
 from .navigation_summary import activity, path_labels, task_blocked
+from . import chat_agents
 
 class ChatPage(TypedDict):
     """Common navigation envelope; row and scope payloads keep their own owners."""
@@ -41,7 +42,7 @@ PAGE_SIZE = 100
 RECENT_LIMITS = (20, 40, 60, 80, 100)
 MAX_POST_ADMISSIONS = 16
 SIDEBAR_FILTER_KEYS = {'navSort', 'navArchive', 'navCollection', 'navLocationFilter',
-                       'navStatusFilter', 'navFilter', 'navChatPage', 'navGroup', 'navAge'}
+                       'navStatusFilter', 'navFilter', 'navAgentFilter', 'navChatPage', 'navGroup', 'navAge'}
 AGE_SECONDS = {'24h': 86400, '7d': 7*86400, '14d': 14*86400, '30d': 30*86400,
                '90d': 90*86400, '1y': 365*86400}
 DEFAULT_AGE = '7d'
@@ -398,6 +399,9 @@ def view_patch(patch):
         raise ValueError('navChatScope must be workspace or all.')
     if 'navFilter' in patch and (not isinstance(patch['navFilter'], str) or len(patch['navFilter']) > 500):
         raise ValueError('Chat search must be text of at most 500 characters.')
+    if 'navAgentFilter' in patch and (not isinstance(patch['navAgentFilter'], str)
+                                      or len(patch['navAgentFilter']) > chat_agents.MAX_FILTER_LENGTH):
+        raise ValueError('Agent filter must be text of at most 200 characters.')
     if 'navChatPage' in patch:
         page = patch['navChatPage']
         if not isinstance(page, dict) or type(page.get('index')) is not int or not 0 <= page['index'] <= 1_000_000:
@@ -409,6 +413,9 @@ def view_patch(patch):
                 raise ValueError('Invalid chat page scope.')
         if not isinstance(page.get('filter'), str) or len(page['filter']) > 500:
             raise ValueError('Invalid chat page search.')
+        agent = page.get('agentFilter', '')
+        if not isinstance(agent, str) or len(agent) > chat_agents.MAX_FILTER_LENGTH:
+            raise ValueError('Invalid chat page agent filter.')
     return patch
 
 
@@ -462,6 +469,9 @@ def catalog(state, *, indexed=None, pin_first=True, section=None):
     status_filter = view.get('navStatusFilter', 'all')
     if status_filter != 'all':
         scope['statusFilter'] = status_filter
+    agent_filter = chat_agents.normalize_filter(view.get('navAgentFilter'))
+    if agent_filter:
+        scope['agentFilter'] = agent_filter
     counts = dict.fromkeys(('attention', 'working', 'unread', 'idle'), 0)
     from .attention import reviewed_session_errors
     attention = state.get('attention', {})
@@ -475,7 +485,9 @@ def catalog(state, *, indexed=None, pin_first=True, section=None):
     if archive_filter != 'active':
         scope['archive'] = archive_filter
     rows = []
-    for session in roots if mode == 'all' else grouped.get(selected['id'], []) if selected else []:
+    candidates = roots if mode == 'all' else grouped.get(selected['id'], []) if selected else []
+    agents = chat_agents.summaries(state, candidates)
+    for session in candidates:
         is_archived = session['id'] in archived
         if (archive_filter == 'active' and is_archived) or (archive_filter == 'archived' and not is_archived):
             continue
@@ -492,7 +504,11 @@ def catalog(state, *, indexed=None, pin_first=True, section=None):
         title = session.get('title') or 'Untitled conversation'
         description = session.get('description') or ''
         shared_id = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
-        if not _matches((title, description, session['id'], shared_id, workspace['path'], workspace.get('name', '')), query):
+        agent_summary, agent_terms = agents[session['id']]
+        if not _matches((title, description, session['id'], shared_id, workspace['path'], workspace.get('name', ''),
+                         *agent_terms), query):
+            continue
+        if agent_filter and not chat_agents.matches(agent_terms, agent_filter):
             continue
         if age in AGE_SECONDS:
             at = navigation_activity(session)
@@ -513,6 +529,7 @@ def catalog(state, *, indexed=None, pin_first=True, section=None):
                      'runtimeSessionId': session.get('runtimeSessionId') or session.get('nativeIdentity'),
                      'createdAt': timestamp(session.get('createdAt')), 'pinned': session['id'] in pins,
                      'agentCreated': bool(is_agent_created(session)),
+                     'agentSummary': agent_summary,
                      **({'archived': True} if is_archived else {}),
                      'recentActivityAt': navigation_activity(session)})
     # Python's stable sort preserves source-array order for equal timestamps.
@@ -548,7 +565,8 @@ def snapshot(state: dict[str, Any], *, indexed=None, section: str | None = None)
             rows = [row for row in rows if scope['showAgentCreated']
                     or not row['agentCreated'] or row['id'] == scope['selectedSessionId']]
         if section in ('recent', 'shortcuts'):
-            unfiltered_total = len(catalog({**catalog_state, 'view': {**catalog_state['view'], 'navAge': 'all'}}, pin_first=False, section=section)[0])
+            unfiltered_total = len(catalog({**catalog_state, 'view': {**catalog_state['view'], 'navAge': 'all', 'navAgentFilter': ''}},
+                                           pin_first=False, section=section)[0])
             scope['hidePinned'] = view.get('navHidePinned') is True
             if scope['hidePinned']:
                 rows = [row for row in rows if not row['pinned']]
@@ -572,7 +590,9 @@ def snapshot(state: dict[str, Any], *, indexed=None, section: str | None = None)
     page_size = (40 if len(rows) > 50 else 50) if section else PAGE_SIZE
     mode = scope['mode']
     saved = view.get('navChatPage')
-    matched = isinstance(saved, dict) and saved.get('sort', 'activity') == scope.get('sort', 'activity') and all(saved.get(key) == value for key, value in scope.items())
+    matched = (isinstance(saved, dict) and saved.get('sort', 'activity') == scope.get('sort', 'activity')
+               and saved.get('agentFilter', '') == scope.get('agentFilter', '')
+               and all(saved.get(key) == value for key, value in scope.items()))
     inferred = next((i // page_size for i, row in enumerate(rows) if row['id'] == scope['selectedSessionId']), 0) if mode == 'workspace' and section != 'recent' else 0
     requested = saved['index'] if matched and type(saved.get('index')) is int else inferred
     if section == 'pinned':
