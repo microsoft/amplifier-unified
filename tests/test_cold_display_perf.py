@@ -344,3 +344,32 @@ async def test_retire_savepoint_rolls_back_partial_writes_on_value_and_runtime_e
         assert dict.get(row, cold_display.MARKER)["execution"]["executionProjection"] == 1
     finally:
         app.db.close()
+
+
+def test_refcount_ownership_calibration_detects_single_alias_on_current_python():
+    from amplifier_web import history_residency
+
+    # 1. cold_display.exclusively_owned(): single root alias and single nested alias must both return False.
+    row = {"field": {"nested": [1, 2, 3]}}
+    assert cold_display.exclusively_owned(row, "field") is True
+    root_alias = row["field"]
+    assert cold_display.exclusively_owned(row, "field") is False
+    del root_alias
+    assert cold_display.exclusively_owned(row, "field") is True
+    child_alias = row["field"]["nested"]
+    assert cold_display.exclusively_owned(row, "field") is False
+    del child_alias
+    assert cold_display.exclusively_owned(row, "field") is True
+
+    # 2. history_residency.exclusive(): matches retire()'s rows = [row]; row = rows[0] call shape.
+    rows = [{"id": "s1", "nested": {"k": "v"}}]
+    target = rows[0]
+    assert history_residency.exclusive(target) is True
+    extra_root = rows[0]
+    assert history_residency.exclusive(target) is False
+    del extra_root
+    assert history_residency.exclusive(target) is True
+    extra_child = target["nested"]
+    assert history_residency.exclusive(target) is False
+    del extra_child
+    assert history_residency.exclusive(target) is True
