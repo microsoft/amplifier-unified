@@ -65,9 +65,24 @@ This is separate from `context.inspect`, which reads retained foreground request
 observations, and from `task.get` / `runtime.control(task.get)`, which
 deliberately keep their cold saved-state behavior. It does not require
 body-recording consent: no messages, summaries, provider payloads, exception
-text, credentials or file contents are returned. The inspection never starts,
-resumes or restarts a worker, enters a model turn, acquires a writer, schedules
-maintenance, counts tokens, or clears Stop.
+text, credentials or file contents are returned. The host and worker both
+project a fixed field/value allowlist. The inspection never starts, resumes or
+restarts a worker, enters a model turn, acquires a writer, schedules
+maintenance, counts tokens, or clears Stop. It bypasses the worker's execution
+lock, so it can observe an active count without waiting for that count or a
+tool to complete.
+
+An inactive/loading/retiring worker returns `unavailable`; an unresponsive
+worker returns `inspection_timeout` after five seconds without cancelling its
+work or retaining an inspection busy fence. A worker or session change
+invalidates the observation. Older context modules and attempts without
+metadata report `unsupported` or `not_reported`. Neither means maintenance
+never ran. The observation is a snapshot, not a new maintenance request or a
+durable audit log. `checkpointSaved` records the module's persistence callback
+outcome, while `checkpointPublished` records its in-memory publication; neither
+alone establishes that a new summary reduced the next provider request.
+Restored checkpoints, foreground omission and newly completed compaction remain
+distinct evidence.
 
 ## Meaning and limits of retained requests
 
@@ -90,11 +105,12 @@ maintenance, counts tokens, or clears Stop.
   rendered as a fake arithmetic remainder. Cached input still occupies context.
 - Context-file wrappers (`<context_file paths="...">`) skip whitespace-only
   separators so empty `System 1` fragments do not clutter instructions.
-  `<system-reminder source="...">` tags inside user/developer messages are split
-  into named items in the **Reminders** category. Tool definitions are extracted
-  into **Tool definitions** (with compact bounded JSON schemas), and assistant
-  tool calls are deduplicated across `ToolCallBlock` and `message.tool_calls`
-  with structural redaction before serialization.
+  `<system-reminder source="...">` tags inside ephemeral reminder messages
+  (`metadata.ephemeral`) are split into named items in the **Reminders**
+  category. Tool definitions are extracted into **Tool definitions** (with
+  compact bounded JSON schemas), and assistant tool calls are deduplicated
+  across `ToolCallBlock` and `message.tool_calls` with structural redaction
+  before serialization.
 - Model window, request input allowance, and output reserve are independent. A
   window is shown only from an exact budget decision (`context_window_tokens`)
   or provider default metadata matching this exact model. If provider default

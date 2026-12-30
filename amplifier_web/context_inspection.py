@@ -8,6 +8,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
+
+_REMINDER_SOURCE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,119}$')
+_REMINDER_WRAPPER_TAGS = frozenset({'<system-reminders>', '</system-reminders>'})
 
 CATEGORIES = (
     ('instructions', 'Instructions & files'),
@@ -186,17 +190,24 @@ def bounded_schema(value, *, limit=MAX_ITEM_CHARS):
     return ''.join(parts)
 
 
-def _split_tagged_blocks(text, opening, closing, attr_end='">', max_attr=2000):
+def _split_tagged_blocks(text, opening, closing, attr_end='">', max_attr=2000, source_pattern=None):
     """Monotonic bounded wrapper parser; yields (source_or_none, body) spans."""
     position = 0
+    cursor = 0
     while True:
-        start = text.find(opening, position)
+        start = text.find(opening, cursor)
         if start < 0:
             break
         label_start = start + len(opening)
         label_end = text.find(attr_end, label_start, min(len(text), label_start + max_attr + len(attr_end)))
         if label_end < 0:
-            break
+            cursor = label_start
+            continue
+        candidate_source = text[label_start:label_end]
+        if source_pattern is not None and not source_pattern.match(candidate_source):
+            # Prose example like <system-reminder source="...">: skip past it monotonically.
+            cursor = label_end + len(attr_end)
+            continue
         body_start = label_end + len(attr_end)
         end = text.find(closing, body_start)
         if end < 0:
@@ -205,8 +216,9 @@ def _split_tagged_blocks(text, opening, closing, attr_end='">', max_attr=2000):
             prefix = text[position:start]
             if prefix.strip():
                 yield None, prefix
-        yield text[label_start:label_end], text[body_start:end]
+        yield candidate_source, text[body_start:end]
         position = end + len(closing)
+        cursor = position
     if position == 0:
         yield None, text
     elif position < len(text):
@@ -402,13 +414,14 @@ def snapshot_request(request, *, bodies=False, work=None):
             est = _measure_structured_chars(schema)
             est_total = (len(description) + 1 + est) if isinstance(description, str) and est is not None else None
             is_oversized = est_total is not None and est_total > MAX_ITEM_CHARS
+            is_budget = not is_oversized and est_total is not None and est_total > copy_budget
             bounded = True
             tool_entries.append({
                 'category': 'tooldefs', 'itemKind': 'tool_def', 'label': label,
                 'toolName': name_str if bodies else None,
                 'characters': est_total,
                 'oversized': is_oversized,
-                'unavailableCode': 'oversized_schema' if is_oversized else 'unsupported_message',
+                'unavailableCode': 'oversized_schema' if is_oversized else 'body_budget_bound' if is_budget else 'unsupported_message',
             })
 
     # 2. Walk messages: reserve a head slice for prefix instructions/summaries and
@@ -501,11 +514,23 @@ def snapshot_request(request, *, bodies=False, work=None):
                     scan_remaining -= len(text)
                     work['wrapperCharacters'] += len(text)
                     if '<system-reminder source="' in text:
-                        for source, span in _split_tagged_blocks(text, '<system-reminder source="', '</system-reminder>'):
+                        for source, span in _split_tagged_blocks(
+                            text, '<system-reminder source="', '</system-reminder>',
+                            source_pattern=_REMINDER_SOURCE_RE,
+                        ):
                             if source is not None:
                                 rem_label = f'Reminder · {source}' if bodies else 'Reminder'
                                 push_text(category, rem_label, span, item_kind='reminder', source=source if bodies else None)
                             else:
+                                cleaned = span.strip()
+                                if cleaned in _REMINDER_WRAPPER_TAGS:
+                                    continue
+                                if cleaned.startswith('<system-reminders>'):
+                                    cleaned = cleaned[len('<system-reminders>'):].strip()
+                                if cleaned.endswith('</system-reminders>'):
+                                    cleaned = cleaned[:-len('</system-reminders>')].strip()
+                                if not cleaned:
+                                    continue
                                 rem_label = 'Reminder · System guidance' if bodies else 'Reminder'
                                 push_text(category, rem_label, span, item_kind='reminder')
                     else:
