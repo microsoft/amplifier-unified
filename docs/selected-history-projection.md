@@ -144,10 +144,11 @@ service lock, including unpublished aliases; production callers use the passive
 path. An extra off-loop digest rejects changes observed during computation.
 
 Transport JSON encoding buffers small payloads in memory up to 512 KiB and
-spills larger payloads into at most 64 KiB file writes. Each batch reserves
-aggregate spool bytes before touching the file; input limits and stop checks
-still apply per fragment, with extra stop checks between slices of a large
-string fragment. Failure deletes any created partial artifact and always
+spills larger payloads to disk (flushing the initial up-to-512 KiB buffer on
+spill, then writing subsequent fragments in at most 64 KiB chunks). Each batch
+reserves aggregate spool bytes before touching the file; input limits and stop
+checks still apply per fragment, with extra stop checks between slices of a
+large string fragment. Failure deletes any created partial artifact and always
 releases that encoder's reserved bytes. This bounds additional batching storage,
 not the existing Python input or a JSON encoder's whole-string allocation.
 

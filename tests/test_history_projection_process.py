@@ -622,19 +622,22 @@ async def test_partial_inline_payload_eof_reclaims_parent_spool(tmp_path):
 
 def test_encode_unlink_failure_still_releases_input_budget(tmp_path, monkeypatch):
     from pathlib import Path as _Path
-    from amplifier_web import history_projection_process as transport
 
-    owner = ProcessProjector(tmp_path, _input_limit=80000)
+    # Low inline cap forces an actual spool spill so PermissionError fires on unlink.
+    owner = ProcessProjector(tmp_path, _input_limit=80000, _inline_pipe_limit=1024)
     orig_unlink = _Path.unlink
+    unlink_called = []
 
     def fail_unlink(self, *args, **kwargs):
         if str(self).endswith('.input'):
+            unlink_called.append(str(self))
             raise PermissionError('simulated unlink failure')
         return orig_unlink(self, *args, **kwargs)
 
     monkeypatch.setattr(_Path, 'unlink', fail_unlink)
-    with pytest.raises(transport._Limit, match='input_limit'):
+    with pytest.raises(PermissionError, match='simulated unlink failure'):
         owner._encode_request(tmp_path / 'fail.input', {'a': 'x' * 70000, 'b': 'y' * 20000})
+    assert unlink_called, 'Spill must actually attempt to unlink the created spool file'
     assert owner._input_bytes == 0
 
 if __name__ == '__main__' and sys.argv[1:2] in (['worker'], ['worker-small-output']):
