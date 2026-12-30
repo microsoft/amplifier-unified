@@ -20,6 +20,7 @@ from .history_projection_failure import STAGES, capture_failure
 
 INPUT_LIMIT = 32 * 1024 * 1024
 OUTPUT_LIMIT = 64 * 1024 * 1024
+INLINE_PIPE_LIMIT = 512 * 1024
 MEMORY_LIMIT = 768 * 1024 * 1024
 DESCRIPTOR_LIMIT = 4096
 RECEIPT_LIMIT = 256 * 1024
@@ -88,22 +89,70 @@ def memory_policy(limit):
     return check
 
 
-def write_json(path, value, limit):
+def _read_exact(stream, count: int) -> bytes:
+    """Read exactly ``count`` bytes from a binary stream, or raise EOFError."""
+    if count == 0:
+        return b''
+    chunks = []
+    remaining = count
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            raise EOFError('Unexpected EOF reading inline pipe payload')
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b''.join(chunks) if len(chunks) > 1 else chunks[0]
+
+
+def _encode_result(path, value, limit: int, inline_limit: int) -> tuple[int, str, bytes | None]:
+    """Encode JSON into memory while <= ``inline_limit``, spilling to ``path`` above it."""
     digest, count = hashlib.sha256(), 0
+    buf = bytearray() if inline_limit > 0 else None
     temporary = path.with_suffix('.writing')
+    stream = None
     try:
-        with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as stream:
-            for chunk in json.JSONEncoder(ensure_ascii=False, allow_nan=False,
-                                          separators=(',', ':')).iterencode(value):
-                data = chunk.encode('utf-8'); count += len(data)
-                if count > limit:
-                    raise OverflowError()
-                stream.write(data); digest.update(data)
+        encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+        for chunk in encoder.iterencode(value):
+            data = chunk.encode('utf-8')
+            count += len(data)
+            if count > limit:
+                raise OverflowError()
+            digest.update(data)
+            if buf is not None:
+                if count <= inline_limit:
+                    buf.extend(data)
+                    continue
+                stream = os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb')
+                if buf:
+                    stream.write(buf)
+                buf = None
+            if stream is None:
+                stream = os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb')
+            stream.write(data)
+        if buf is not None:
+            return count, digest.hexdigest(), bytes(buf)
+        if stream is None:
+            stream = os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb')
+        stream.close()
+        stream = None
         os.replace(temporary, path)
-        return count, digest.hexdigest()
+        return count, digest.hexdigest(), None
     except BaseException:
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
         temporary.unlink(missing_ok=True)
         raise
+
+
+def write_json(path, value, limit):
+    size, digest, _ = _encode_result(path, value, limit, 0)
+    return size, digest
+
+
+_DEFAULT_WRITE_JSON = write_json
 
 
 def source_receipt(value):
@@ -140,12 +189,15 @@ def run(spool, cache_home, *, model_factory=None, memory_limit=MEMORY_LIMIT,
     work = queue.Queue(maxsize=1)
     stopped = threading.Event()
     output_lock = threading.Lock()
-    def reply(value):
+    def reply(value, payload: bytes | None = None):
         line = json.dumps(value, separators=(',', ':')).encode() + b'\n'
         if len(line) > DESCRIPTOR_LIMIT:
             raise ValueError('Oversized descriptor')
         with output_lock:
-            sys.stdout.buffer.write(line); sys.stdout.buffer.flush()
+            sys.stdout.buffer.write(line)
+            if payload is not None:
+                sys.stdout.buffer.write(payload)
+            sys.stdout.buffer.flush()
 
     def compute():
         stage = 'setup_policy'
@@ -167,7 +219,12 @@ def run(spool, cache_home, *, model_factory=None, memory_limit=MEMORY_LIMIT,
                 factory = SelectedHistoryReadModel
             stage = 'setup_store'
             model = factory(cache_home)
-            reply({'type': 'ready'})
+            reply({
+                'type': 'ready',
+                'inlinePipe': True,
+                'inlineInputLimit': min(input_limit, INLINE_PIPE_LIMIT),
+                'inlineOutputLimit': min(output_limit, INLINE_PIPE_LIMIT),
+            })
         except (MemoryError, MemoryLimit) as exc:
             failed('memory_limit', exception=exc); return
         except Exception as exc:
@@ -178,6 +235,7 @@ def run(spool, cache_home, *, model_factory=None, memory_limit=MEMORY_LIMIT,
                 return
             identity = descriptor['id']
             source, target = spool / (identity + '.input'), spool / (identity + '.output')
+            inline_out_limit = min(descriptor.get('inlineOutputLimit', 0), output_limit, INLINE_PIPE_LIMIT)
             def check_budget():
                 if stopped.is_set():
                     raise InterruptedError()
@@ -186,8 +244,13 @@ def run(spool, cache_home, *, model_factory=None, memory_limit=MEMORY_LIMIT,
             try:
                 stage = 'input_decode'
                 check_budget()
-                with source.open('rb') as stream:
-                    data = stream.read(input_limit + 1)
+                inline_data = descriptor.pop('inlineData', None)
+                if inline_data is not None:
+                    data = inline_data
+                    del inline_data
+                else:
+                    with source.open('rb') as stream:
+                        data = stream.read(input_limit + 1)
                 if len(data) > input_limit:
                     raise OverflowError('input')
                 if hashlib.sha256(data).hexdigest() != descriptor['digest']:
@@ -200,16 +263,32 @@ def run(spool, cache_home, *, model_factory=None, memory_limit=MEMORY_LIMIT,
                 del inputs
                 check_budget()
                 stage = 'output_encode'
+                use_inline_out = inline_out_limit > 0 and write_json is _DEFAULT_WRITE_JSON
                 try:
-                    size, digest = write_json(target, result, output_limit)
+                    if use_inline_out:
+                        size, digest, out_payload = _encode_result(target, result, output_limit, inline_out_limit)
+                    else:
+                        size, digest = write_json(target, result, output_limit)
+                        out_payload = None
                 except OverflowError:
                     receipt = source_receipt(result) if result.get('status') == 'complete' else None
                     if receipt is None:
                         raise
-                    size, digest = write_json(target, receipt, min(output_limit, RECEIPT_LIMIT))
+                    if use_inline_out:
+                        size, digest, out_payload = _encode_result(
+                            target, receipt, min(output_limit, RECEIPT_LIMIT), inline_out_limit,
+                        )
+                    else:
+                        size, digest = write_json(target, receipt, min(output_limit, RECEIPT_LIMIT))
+                        out_payload = None
                 del result
                 check_budget()
-                reply({'type': 'result', 'id': identity, 'bytes': size, 'digest': digest})
+                if out_payload is not None:
+                    reply({'type': 'result', 'id': identity, 'bytes': size, 'digest': digest, 'inline': True},
+                          payload=out_payload)
+                    del out_payload
+                else:
+                    reply({'type': 'result', 'id': identity, 'bytes': size, 'digest': digest})
             except (MemoryError, MemoryLimit) as exc:
                 target.unlink(missing_ok=True)
                 failed('memory_limit', identity, exc)
@@ -237,11 +316,23 @@ def run(spool, cache_home, *, model_factory=None, memory_limit=MEMORY_LIMIT,
             value = json.loads(line)
             if value == {'stop': True}:
                 break
-            if (set(value) != {'id', 'digest'} or not IDENTITY.fullmatch(value['id'])
-                    or not re.fullmatch(r'[0-9a-f]{64}', value['digest'])):
+            if (not isinstance(value, dict)
+                    or not set(value).issubset({'id', 'digest', 'inlineBytes', 'inlineOutputLimit'})
+                    or not {'id', 'digest'}.issubset(value)
+                    or not isinstance(value['id'], str) or not IDENTITY.fullmatch(value['id'])
+                    or not isinstance(value['digest'], str) or not re.fullmatch(r'[0-9a-f]{64}', value['digest'])):
                 break
+            if 'inlineOutputLimit' in value:
+                out_lim = value['inlineOutputLimit']
+                if type(out_lim) is not int or not 0 <= out_lim <= INLINE_PIPE_LIMIT:
+                    break
+            if 'inlineBytes' in value:
+                inline_len = value['inlineBytes']
+                if type(inline_len) is not int or not 0 <= inline_len <= min(input_limit, INLINE_PIPE_LIMIT):
+                    break
+                value['inlineData'] = _read_exact(sys.stdin.buffer, inline_len)
             work.put_nowait(value)
-    except (ValueError, TypeError, KeyError, queue.Full):
+    except (EOFError, OSError, ValueError, TypeError, KeyError, queue.Full):
         pass
     finally:
         stopped.set()

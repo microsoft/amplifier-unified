@@ -19,7 +19,7 @@ import time
 import uuid
 
 from .history_projection_worker import (
-    DESCRIPTOR_LIMIT, INPUT_LIMIT, MEMORY_LIMIT, OUTPUT_LIMIT, source_receipt,
+    DESCRIPTOR_LIMIT, INLINE_PIPE_LIMIT, INPUT_LIMIT, MEMORY_LIMIT, OUTPUT_LIMIT, source_receipt,
 )
 
 from .history_projection_failure import capture_failure, sanitize_failure
@@ -115,13 +115,15 @@ class ProcessProjector:
     """
     def __init__(self, cache_home, *, _command=None, _timeout=120, _close_timeout=3,
                  _input_limit=INPUT_LIMIT, _output_limit=OUTPUT_LIMIT,
-                 _spool_limit=256 * 1024 * 1024, _max_jobs=8):
+                 _spool_limit=256 * 1024 * 1024, _max_jobs=8,
+                 _inline_pipe_limit=INLINE_PIPE_LIMIT):
         self.cache_home = Path(cache_home)
         self._command = tuple(_command) if _command else (sys.executable, '-B', '-s', '-m',
             'amplifier_web.history_projection_worker')
         self._timeout, self._close_timeout = _timeout, _close_timeout
         self._input_limit, self._output_limit = _input_limit, _output_limit
         self._input_budget = _spool_limit - _output_limit
+        self._inline_pipe_limit = max(0, min(int(_inline_pipe_limit), INLINE_PIPE_LIMIT))
         self._max_jobs = _max_jobs
         self._closed = False
         self._stop = threading.Event()
@@ -131,6 +133,9 @@ class ProcessProjector:
         self._root = None
         self._process = None
         self._worker_home = None
+        self._inline_pipe = False
+        self._worker_inline_input_limit = 0
+        self._worker_inline_output_limit = 0
         self._serial = asyncio.Lock()
         self._tasks = set()
         self._shared = {}
@@ -228,6 +233,91 @@ class ProcessProjector:
         # The read-model host still verifies authority before publication.
         return await asyncio.shield(task)
 
+    def _encode_request(self, path, inputs):
+        """Encode ``inputs`` into memory while <= ``_inline_pipe_limit``, else spill to ``path``."""
+        inline_cap = min(self._inline_pipe_limit, self._input_limit)
+        if inline_cap <= 0:
+            size, digest = self._encode(path, inputs)
+            return size, digest, None
+        size, charged, unreserved, digest = 0, 0, 0, hashlib.sha256()
+        buf = bytearray()
+        stream = None
+        try:
+            def reserve(nbytes):
+                nonlocal charged
+                if self._stop.is_set():
+                    raise _Limit('closed')
+                with self._bytes_lock:
+                    if self._input_bytes + nbytes > self._input_budget:
+                        raise _Limit('spool_limit')
+                    self._input_bytes += nbytes
+                    charged += nbytes
+
+            pending = bytearray()
+            encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False,
+                sort_keys=True, separators=(',', ':'))
+            for chunk in encoder.iterencode(inputs):
+                if self._stop.is_set():
+                    raise _Limit('closed')
+                data = chunk.encode('utf-8')
+                if size + len(data) > self._input_limit:
+                    raise _Limit('input_limit')
+                size += len(data)
+                if buf is not None:
+                    if size <= inline_cap:
+                        buf.extend(data)
+                        digest.update(data)
+                        unreserved += len(data)
+                        if unreserved >= _ENCODE_BATCH_BYTES:
+                            reserve(unreserved)
+                            unreserved = 0
+                        continue
+                    if unreserved:
+                        reserve(unreserved)
+                        unreserved = 0
+                    stream = os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb')
+                    if buf:
+                        stream.write(buf)
+                    buf = None
+                if len(pending) + len(data) > _ENCODE_BATCH_BYTES and pending:
+                    reserve(len(pending))
+                    stream.write(pending)
+                    digest.update(pending)
+                    pending.clear()
+                if len(data) >= _ENCODE_BATCH_BYTES:
+                    view = memoryview(data)
+                    for offset in range(0, len(data), _ENCODE_BATCH_BYTES):
+                        part = view[offset:offset + _ENCODE_BATCH_BYTES]
+                        reserve(len(part))
+                        stream.write(part)
+                        digest.update(part)
+                else:
+                    pending.extend(data)
+            if buf is not None:
+                if unreserved:
+                    reserve(unreserved)
+                return size, digest.hexdigest(), bytes(buf)
+            if pending:
+                reserve(len(pending))
+                stream.write(pending)
+                digest.update(pending)
+            stream.close()
+            stream = None
+            return size, digest.hexdigest(), None
+        except BaseException:
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+            path.unlink(missing_ok=True)
+            self._release(charged)
+            raise
+
+    def _write_inline_file(self, path, data):
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as stream:
+            stream.write(data)
+
     async def _project(self, inputs, key):
         path = None
         cleanup = []
@@ -241,16 +331,21 @@ class ProcessProjector:
                 return retry('worker_failed', capture_failure('spool_setup', exc))
             identity = uuid.uuid4().hex
             path = root / (identity + '.input')
-            cleanup.append(path)
-            size, digest = await _blocking(self._encode, path, inputs)
+            size, digest, inline_bytes = await _blocking(self._encode_request, path, inputs)
+            if inline_bytes is None:
+                cleanup.append(path)
+            else:
+                path = None
             if self._closed:
                 return retry('closed')
             token = (key, digest)
             shared = self._shared.get(token)
             if shared is not None:
-                await _blocking(path.unlink, missing_ok=True)
-                cleanup.clear()
-                path = None
+                if path is not None:
+                    await _blocking(path.unlink, missing_ok=True)
+                    cleanup.clear()
+                    path = None
+                inline_bytes = None
                 self._release(size); size = 0
                 return await asyncio.shield(shared)
             owner = True
@@ -260,7 +355,9 @@ class ProcessProjector:
                     return retry('closed')
                 try:
                     self._active = asyncio.current_task()
-                    return await asyncio.wait_for(self._roundtrip(path, identity, digest, cleanup), self._timeout)
+                    return await asyncio.wait_for(
+                        self._roundtrip(path, inline_bytes, identity, digest, cleanup), self._timeout,
+                    )
                 except TimeoutError:
                     await self._retire()
                     return retry('timeout')
@@ -320,23 +417,57 @@ class ProcessProjector:
             result = retry(message.get('reason'), message.get('failure'))
             await self._retire()
             return result
-        if message != {'type': 'ready'}:
-            raise ValueError('Invalid worker readiness')
-        return None
+        if message == {'type': 'ready'}:
+            self._inline_pipe = False
+            self._worker_inline_input_limit = 0
+            self._worker_inline_output_limit = 0
+            return None
+        if (message.get('type') == 'ready' and message.get('inlinePipe') is True
+                and set(message).issubset({'type', 'inlinePipe', 'inlineInputLimit', 'inlineOutputLimit'})):
+            in_lim = message.get('inlineInputLimit', INLINE_PIPE_LIMIT)
+            out_lim = message.get('inlineOutputLimit', INLINE_PIPE_LIMIT)
+            if (type(in_lim) is not int or not 0 <= in_lim <= INLINE_PIPE_LIMIT
+                    or type(out_lim) is not int or not 0 <= out_lim <= INLINE_PIPE_LIMIT):
+                raise ValueError('Invalid worker readiness')
+            self._inline_pipe = True
+            self._worker_inline_input_limit = in_lim
+            self._worker_inline_output_limit = out_lim
+            return None
+        raise ValueError('Invalid worker readiness')
 
-    async def _roundtrip(self, source, identity, digest, cleanup):
+    async def _roundtrip(self, source, inline_bytes, identity, digest, cleanup):
         failed = await self._start()
         if failed:
             return failed
         worker_home = self._worker_home
         target = worker_home / (identity + '.output')
         active = worker_home / (identity + '.input')
-        cleanup.extend((active, target))
+        inline_in_limit = min(self._inline_pipe_limit, self._worker_inline_input_limit) if self._inline_pipe else 0
+        inline_out_limit = (
+            min(self._inline_pipe_limit, self._output_limit, self._worker_inline_output_limit)
+            if self._inline_pipe else 0
+        )
         try:
-            await _blocking(os.replace, source, active)
-            descriptor = json.dumps({'id': identity, 'digest': digest}, separators=(',', ':')).encode() + b'\n'
-            self._process.stdin.write(descriptor)
-            await self._process.stdin.drain()
+            if inline_bytes is not None and self._inline_pipe and len(inline_bytes) <= inline_in_limit:
+                header = {'id': identity, 'digest': digest, 'inlineBytes': len(inline_bytes)}
+                if inline_out_limit > 0:
+                    header['inlineOutputLimit'] = inline_out_limit
+                descriptor = json.dumps(header, separators=(',', ':')).encode() + b'\n'
+                self._process.stdin.write(descriptor)
+                self._process.stdin.write(inline_bytes)
+                await self._process.stdin.drain()
+            else:
+                cleanup.extend((active, target))
+                if inline_bytes is not None:
+                    await _blocking(self._write_inline_file, active, inline_bytes)
+                else:
+                    await _blocking(os.replace, source, active)
+                header = {'id': identity, 'digest': digest}
+                if inline_out_limit > 0:
+                    header['inlineOutputLimit'] = inline_out_limit
+                descriptor = json.dumps(header, separators=(',', ':')).encode() + b'\n'
+                self._process.stdin.write(descriptor)
+                await self._process.stdin.drain()
             message = await self._message()
             if message.get('id') != identity:
                 raise ValueError('Wrong worker identity')
@@ -348,11 +479,22 @@ class ProcessProjector:
             if (message.get('type') != 'result' or type(message.get('bytes')) is not int
                     or not 0 <= message['bytes'] <= self._output_limit):
                 raise _Limit('output_limit')
-            # Complete the owned file lifecycle in one worker handoff. Separate
-            # unlinks amplify event-loop congestion after an already-fast query.
-            # Cancellation still settles that worker before paths/bytes retire.
-            result = await _blocking(self._decode_and_remove, target, message, tuple(cleanup))
-            cleanup.clear()
+            if message.get('inline') is True:
+                if not self._inline_pipe or message['bytes'] > inline_out_limit:
+                    raise _Limit('output_limit')
+                data = await self._process.stdout.readexactly(message['bytes'])
+                if len(data) > _ENCODE_BATCH_BYTES:
+                    result = await _blocking(self._decode_bytes, data, message)
+                else:
+                    result = self._decode_bytes(data, message)
+                if cleanup:
+                    await _blocking(_remove_paths, tuple(cleanup))
+                    cleanup.clear()
+            else:
+                if target not in cleanup:
+                    cleanup.append(target)
+                result = await _blocking(self._decode_and_remove, target, message, tuple(cleanup))
+                cleanup.clear()
             if result['status'] == 'retry' and result['reason'] in {
                     'memory_limit', 'output_limit', 'worker_failed', 'worker_stopped'}:
                 await self._retire()
@@ -367,9 +509,7 @@ class ProcessProjector:
         finally:
             _remove_paths(cleanup)
 
-    def _decode(self, path, message):
-        with path.open('rb') as stream:
-            data = stream.read(self._output_limit + 1)
+    def _decode_bytes(self, data, message):
         if len(data) > self._output_limit:
             raise _Limit('output_limit')
         if len(data) != message['bytes'] or hashlib.sha256(data).hexdigest() != message.get('digest'):
@@ -388,9 +528,17 @@ class ProcessProjector:
             return value
         return result
 
+    def _decode(self, path, message):
+        with path.open('rb') as stream:
+            data = stream.read(self._output_limit + 1)
+        return self._decode_bytes(data, message)
+
     async def _retire(self):
         process, self._process = self._process, None
         home, self._worker_home = self._worker_home, None
+        self._inline_pipe = False
+        self._worker_inline_input_limit = 0
+        self._worker_inline_output_limit = 0
         task = asyncio.create_task(self._dispose(process, home))
         try:
             await asyncio.shield(task)
