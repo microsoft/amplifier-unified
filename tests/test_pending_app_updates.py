@@ -235,3 +235,82 @@ async def test_selected_features_and_started_handoffs_are_not_retargeted(waiting
         w.state[boundary] = {'version': '99.0.0'}
     await w.manager.check()
     assert w.checks == 0 and len(w.installs) == 1
+
+
+async def test_wait_for_idle_refreshes_retargets_and_restarts_into_newer_release(waiting):
+    from amplifier_web import safe_update
+    from amplifier_web.update_restart import target
+    from amplifier_web.updates import new_work_paused
+    w = waiting
+    selected = target(w.manager)
+    await w.service.dispatch('updates.waitForIdle', selected, command_id='wait-one')
+    assert safe_update.idle_wait(w.state) and new_work_paused(w.service.state)
+    assert not safe_update.waiting(w.state)
+    assert w.state['currentStatus']['detail'] == 'Current work can finish; new work is paused until Amplifier restarts.'
+    await w.manager.tick()
+    assert w.checks == 1 and len(w.installs) == 2
+    assert w.state['pendingApp']['revision'] == 'b'*40
+    assert w.state['drain']['phase'] == 'waiting'
+    assert w.state['drain']['waitForIdle'] == {'requestId': 'wait-one'}
+    assert w.state['drain']['target']['revision'] == 'b'*40
+    assert w.state['drain']['attemptId'] == w.state['pendingApp']['attemptId']
+    assert w.state['updateAction']['cancelTarget']['revision'] == 'b'*40
+    assert w.state['updateAction']['cancelTarget']['requestId'] == 'wait-one'
+    assert not w.promotions and not w.restarts and new_work_paused(w.service.state)
+    w.service._session()['status'] = 'idle'
+    await w.manager.tick()
+    assert w.promotions == ['b'*40]
+    assert [r['version'] for r in w.restarts] == ['99.0.1']
+
+
+async def test_wait_for_idle_manual_check_wakes_loop_and_cancel_tracks_retargeted_release(waiting):
+    from amplifier_web.update_restart import target
+    from amplifier_web.updates import new_work_paused
+    w = waiting
+    await w.service.dispatch('updates.waitForIdle', target(w.manager), command_id='wait-manual')
+    w.manager.wakeup.clear()
+    await w.manager.command('check')
+    assert w.state['application']['revision'] == 'b'*40
+    assert w.manager.wakeup.is_set()
+    await w.manager.app()
+    assert w.state['pendingApp']['revision'] == 'b'*40
+    cancel_target = w.state['updateAction']['cancelTarget']
+    assert cancel_target['revision'] == 'b'*40 and cancel_target['requestId'] == 'wait-manual'
+    await w.service.dispatch('updates.cancelWait', cancel_target, command_id='cancel-manual')
+    assert w.state['drain']['phase'] == 'released' and not new_work_paused(w.service.state)
+
+
+async def test_wait_for_idle_failed_newer_stage_preserves_original_target_and_releases_hold(waiting):
+    from amplifier_web.update_restart import target
+    from amplifier_web.updates import new_work_paused
+    w = waiting
+    selected = target(w.manager)
+    await w.service.dispatch('updates.waitForIdle', selected, command_id='wait-fail')
+    w.fail_probe = True
+    with pytest.raises(RuntimeError, match='Synthetic'):
+        await w.manager.tick()
+    assert w.state['pendingApp'] == w.original
+    assert w.state['phase'] == 'error'
+    assert w.state['drain']['phase'] == 'released' and w.state['drain']['result'] == 'failed'
+    assert not new_work_paused(w.service.state)
+
+
+async def test_safe_update_with_paused_worker_remains_pinned(waiting):
+    from amplifier_web import safe_update
+    from amplifier_web.update_restart import target
+    w = waiting
+    await w.service.dispatch('updates.safeResume', target(w.manager), command_id='safe-one')
+    assert safe_update.waiting(w.state)
+    await w.manager.tick()
+    assert w.checks == 0 and len(w.installs) == 1
+    assert w.state['pendingApp'] == w.original
+
+
+async def test_pending_app_allows_read_only_application_check_with_pending_release_or_tools(waiting):
+    from amplifier_web.updates import availability_check_blocked
+    w = waiting
+    w.state['pendingRelease'] = {'identity': 'components'}
+    w.state['pendingSmartTools'] = [{'id': 'tool', 'previous': 'old'}]
+    assert not availability_check_blocked(w.manager, w.state, 'application')
+    await w.manager.command('check')
+    assert w.checks == 1 and w.state['application']['revision'] == 'b'*40

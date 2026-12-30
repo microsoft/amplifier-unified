@@ -66,8 +66,11 @@ def prepared_tool_activations(state):
 
 def availability_check_blocked(manager, state, tier):
     if (manager.closed or manager.awaiting_restart() or getattr(manager, '_releasing_update_inputs', False)
-            or state.get('pendingRelease')
             or (state.get('pendingApp') or {}).get('featureSelection')):
+        return True
+    if tier == 'application' and state.get('pendingApp'):
+        return False
+    if state.get('pendingRelease'):
         return True
     if prepared_tool_activations(state):
         return False

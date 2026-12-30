@@ -179,6 +179,8 @@ async def check_staged(manager):
             counts = {} if pending_app else {
                 'available': max(1, state.get('available', 0) + int(not state.get('appAvailable')))}
             await manager.publish(application=release, items=items, appAvailable=True, **counts)
+            if pending_app and supersedes_staged(release, pending_app):
+                manager.wakeup.set()
         await manager.publish(lastCheck=time.time(), applicationCheckWarning=None)
     finally:
         await manager.publish(applicationCheckPending=False, pendingAppCheckAt=time.time())
@@ -695,6 +697,8 @@ async def stage(manager, *, feature=None, request_id=None):
     except Exception:
         phase=manager.diagnostics.state.get('latest',{}).get('phase','stage')
         if manager.diagnostics.state.get('latest',{}).get('status')!='failed':manager.diagnostics.record(phase,'failed',errorType='ValueError')
+        from .safe_update import release_idle_wait
+        release_idle_wait(manager.service.state['updates'], result='failed')
         from .update_command_details import guidance
         await manager.publish(phase='error',error='Application update failed during '+phase.replace('-',' ')+'. The running host was retained.'+
                               guidance(manager.diagnostics.state.get('lastFailure', {})))
@@ -912,7 +916,9 @@ async def _stage_consumer(manager, release, extras):
 
 
 async def _publish_staged(manager, release):
+    from .safe_update import retarget_idle_wait
     from .update_health import PREPARED_WAITING
+    retarget_idle_wait(manager.service.state['updates'], release)
     await manager.publish(phase='app-staged', pendingApp=release, detail=PREPARED_WAITING)
 
 
