@@ -1,6 +1,7 @@
 """Fixture-only subprocess guard: exact, owned display readers are allowed."""
 import asyncio
 from contextvars import ContextVar
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -29,8 +30,22 @@ def install(cache_home, forbidden, observed):
             return False
         if tail[2] != '--spool' or tail[4] != '--cache-home' or tail[6:] != ('--memory-limit', '805306368'):
             return False
-        if kwargs != dict(stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                          stderr=asyncio.subprocess.DEVNULL, limit=4096):
+        expected_kwargs = dict(stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                               stderr=asyncio.subprocess.DEVNULL, limit=4096)
+        if 'env' in kwargs:
+            env = kwargs['env']
+            if type(env) is not dict:
+                return False
+            inherited = dict(os.environ)
+            allowed_envs = (
+                {**inherited, 'AMPLIFIER_PROJECTION_INLINE_PIPE': '1'},
+                {k: v for k, v in inherited.items() if k != 'AMPLIFIER_PROJECTION_INLINE_PIPE'},
+            )
+            if env not in allowed_envs:
+                return False
+            if {k: v for k, v in kwargs.items() if k != 'env'} != expected_kwargs:
+                return False
+        elif kwargs != expected_kwargs:
             return False
         try:
             spool, cache = Path(tail[3]), Path(tail[5])

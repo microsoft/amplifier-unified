@@ -131,21 +131,25 @@ The existing complete-reader lane is retained for independent subscriptions and
 explicit complete reads. On qualified Linux hosts it starts one lazy
 fresh-interpreter history worker. macOS and Windows retain its threaded reference reader
 until their native process-memory and lifecycle policies are qualified. Spawn
-compatibility alone is not platform acceptance. Only a detached
-projection input and private immutable spool paths cross that boundary. Input
+compatibility alone is not platform acceptance. Only a detached projection input, length-framed inline payloads up to 512 KiB
+(when enabled by the host via `AMPLIFIER_PROJECTION_INLINE_PIPE=1`), and private
+immutable spool paths for larger payloads cross that boundary. Input
 construction, encoding, decoding, hashing, source checks and comparisons run off
-the event loop. The service lock covers only the short final owner/fence check and
-publication. Published mutations invalidate an in-flight fence. This internal
-passive path requires host writers to publish or invalidate their mutations. The
-explicit standalone refresh API retains its exact reference-reader comparison
-under the service lock, including unpublished aliases; production callers use the
-passive path. An extra off-loop digest rejects changes observed during computation.
+the event loop (inline responses under 64 KiB decode directly in memory). The
+service lock covers only the short final owner/fence check and publication.
+Published mutations invalidate an in-flight fence. This internal passive path
+requires host writers to publish or invalidate their mutations. The explicit
+standalone refresh API retains its exact reference-reader comparison under the
+service lock, including unpublished aliases; production callers use the passive
+path. An extra off-loop digest rejects changes observed during computation.
 
-Transport JSON encoding groups small fragments into at most 64 KiB writes.
-Each write reserves aggregate spool bytes before touching the file; input limits
-and stop checks still apply per fragment, with extra stop checks between slices
-of a large string fragment. Failure deletes the partial artifact and releases
-only that encoder's reserved bytes. This bounds additional batching storage,
+Transport JSON encoding buffers small payloads in memory up to 512 KiB and
+spills larger payloads to disk (flushing the initial up-to-512 KiB buffer on
+spill, then writing subsequent fragments in at most 64 KiB chunks). Each batch
+reserves aggregate spool bytes before touching the file; input limits and stop
+checks still apply per fragment, with extra stop checks between slices of a
+large string fragment. Failure deletes any created partial artifact and always
+releases that encoder's reserved bytes. This bounds additional batching storage,
 not the existing Python input or a JSON encoder's whole-string allocation.
 
 The worker returns a complete tree for a cold generation, a small changed-node
