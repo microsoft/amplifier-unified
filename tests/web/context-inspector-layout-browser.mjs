@@ -28,7 +28,8 @@ try{
  const capture=async name=>{await page.screenshot({path:join(output,name+'.png')});report.screenshots.push(name+'.png')};
  const geometry=async name=>{const row=await panel.evaluate(el=>{
   const rect=n=>{const r=n.getBoundingClientRect(),s=getComputedStyle(n);return {top:r.top,bottom:r.bottom,width:r.width,height:r.height,scrollTop:n.scrollTop,scrollHeight:n.scrollHeight,clientHeight:n.clientHeight,scrollWidth:n.scrollWidth,clientWidth:n.clientWidth,overflowY:s.overflowY}};
-  return {panel:rect(el),outer:rect(el.closest('.a-resource-renderer')),nav:rect(el.querySelector('.a-context-nav')),reader:rect(el.querySelector('.a-context-reader')),pre:el.querySelector('pre')?rect(el.querySelector('pre')):null};
+  const bodyEl=el.querySelector('.a-context-body')||el.querySelector('pre');
+  return {panel:rect(el),outer:rect(el.closest('.a-resource-renderer')),nav:el.querySelector('.a-context-nav')?rect(el.querySelector('.a-context-nav')):null,reader:el.querySelector('.a-context-reader')?rect(el.querySelector('.a-context-reader')):null,pre:bodyEl?rect(bodyEl):null};
  });report.geometry.push({name,...row});return row};
  await panel.locator('.a-context-category').filter({hasText:'Instructions & files'}).click();
  await panel.locator('.a-context-item').filter({hasText:'source-00.md'}).click();
@@ -45,10 +46,10 @@ try{
   const measured=async name=>{
    const g=await geometry(name);
    const metrics=await panel.evaluate(el=>{
-    const rect=n=>n.getBoundingClientRect(),summary=rect(el.querySelector('.a-context-summary')),reader=rect(el.querySelector('.a-context-reader')),pre=rect(el.querySelector('pre')),nav=rect(el.querySelector('.a-context-reader-nav'));
+    const rect=n=>n.getBoundingClientRect(),summary=rect(el.querySelector('.a-context-summary')),reader=rect(el.querySelector('.a-context-reader')),pre=rect(el.querySelector('.a-context-body')||el.querySelector('pre')),nav=rect(el.querySelector('.a-context-reader-nav'));
     return {summaryHeight:summary.height,readerHeight:reader.height,readerTop:reader.top,preTop:pre.top,visibleTextHeight:Math.max(0,Math.min(pre.bottom,reader.bottom)-Math.max(pre.top,nav.bottom)),viewport:innerHeight};
    });report.geometry.push({name:name+'-reading',...metrics});
-   const overflow=await panel.evaluate(el=>[...el.querySelectorAll('.a-context-summary,.a-context-items,.a-context-reader,.a-context-evidence')].filter(n=>n.getClientRects().length).map(n=>({className:n.className,width:n.clientWidth,scroll:n.scrollWidth})));
+   const overflow=await panel.evaluate(el=>[...el.querySelectorAll('.a-context-summary,.a-context-items,.a-context-reader,.a-context-diagnostics')].filter(n=>n.getClientRects().length).map(n=>({className:n.className,width:n.clientWidth,scroll:n.scrollWidth})));
    report.geometry.push({name:name+'-horizontal',regions:overflow});
    assert.ok(overflow.every(r=>r.scroll<=r.width+1),JSON.stringify(overflow));
    assert.ok(g.outer.scrollHeight<=g.outer.clientHeight+1);
@@ -97,6 +98,7 @@ try{
   await expect(showSummary()).toBeVisible();
   await panel.getByRole('button',{name:'Back to items'}).click();
   await expect(panel.locator('.a-context-item').filter({hasText:'source-01.md'})).toBeFocused();
+  if(await showSummary().isVisible())await showSummary().click();
   await expect(panel.getByLabel('Observed request')).toBeVisible();
   await page.request.post(url+'/fixture/context',{data:{scenario:'long-list-unknown'}});
   await panel.getByRole('button',{name:'Refresh',exact:true}).click();
@@ -109,11 +111,13 @@ try{
   await showSummary().click();
   await expect(panel.locator('.a-context-window')).toContainText('Model window unknown');
   await expect(panel.locator('.a-context-capacity-track')).toHaveCount(0);
-  await panel.locator('.a-context-evidence summary').click();
+  await panel.getByRole('button',{name:'Limits & diagnostics',exact:true}).click();
   const summaryOverflow=await panel.locator('.a-context-summary').evaluate(el=>({width:el.clientWidth,scroll:el.scrollWidth}));
   assert.ok(summaryOverflow.scroll<=summaryOverflow.width+1,JSON.stringify(summaryOverflow));
+  const diagOverflow=await panel.locator('.a-context-diagnostics').evaluate(el=>({width:el.clientWidth,scroll:el.scrollWidth}));
+  assert.ok(diagOverflow.scroll<=diagOverflow.width+1,JSON.stringify(diagOverflow));
   await capture('unknown-summary-expanded-320');
-  await panel.locator('.a-context-evidence summary').click();
+  await panel.getByRole('button',{name:'Explorer',exact:true}).click();
   // A held passive refresh must retain focus and admit exactly one read.
   for(const target of ['Refresh','Observed request']){
    let release,entered,observed=0;const gate=new Promise(resolve=>release=resolve),held=new Promise(resolve=>entered=resolve);
@@ -260,17 +264,20 @@ try{
   report.checks.push('Open documents stays usable for non-inspector navigation; selected request/item/page survives');
   // All data is still from production capture; only scenario is synthetic.
   await page.request.post(url+'/fixture/context',{data:{scenario:'long-list-unknown'}});
-  await panel.getByRole('button',{name:'Expand request summary',exact:true}).click();
+  const expandBtn=panel.getByRole('button',{name:'Expand request summary',exact:true});
+  if(await expandBtn.isVisible())await expandBtn.click();
   await panel.getByRole('button',{name:'Refresh',exact:true}).click();
+  if(await expandBtn.isVisible())await expandBtn.click();
   await expect(panel.locator('.a-context-window')).toContainText('Model window unknown');
   await expect(panel.locator('.a-context-capacity-track')).toHaveCount(0);
   await capture('mobile-unknown-window');
   await expect.poll(()=>scrollTop(list)).toBeLessThan(2);
-  await panel.locator('.a-context-evidence summary').click();
-  await expect(panel.locator('.a-context-evidence')).toContainText('No preflight observation was retained in this provider/task interval. Its cause was not captured.');
-  await expect(panel.locator('.a-context-evidence')).not.toContainText('Preflight was observed in this provider/task interval');
+  if(await expandBtn.isVisible())await expandBtn.click();
+  await panel.getByRole('button',{name:'Limits & diagnostics',exact:true}).click();
+  await expect(panel.locator('.a-context-diagnostics')).toContainText('No preflight observation was retained in this provider/task interval. Its cause was not captured.');
+  await expect(panel.locator('.a-context-diagnostics')).not.toContainText('Preflight was observed in this provider/task interval');
   await capture('mobile-limit-evidence');
-  await panel.locator('.a-context-evidence summary').click();
+  await panel.getByRole('button',{name:'Explorer',exact:true}).click();
   await page.setViewportSize({width:1440,height:1000});
   await panel.locator('.a-context-category').filter({hasText:'Instructions & files'}).click();
   await panel.locator('.a-context-item').filter({hasText:'source-00.md'}).click();
