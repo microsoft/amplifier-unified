@@ -2,32 +2,8 @@
 
 Replaces monolithic immutable JSON blob rewrites of ``session['messages']`` into
 ``artifacts/`` on every active-turn save and cold retirement with per-row keyed
-SQLite storage and O(limit) SQLite reverse-window paging.
-
-Schema (inside ``app.sqlite3``):
-    session_message_incarnations(session_id TEXT PRIMARY KEY, next_incarnation INTEGER)
-    session_message_meta(session_id TEXT PRIMARY KEY, incarnation INTEGER,
-                         generation INTEGER, row_count INTEGER)
-    session_message_rows(session_id TEXT, seq INTEGER, message_id TEXT,
-                         row_hash TEXT, byte_len INTEGER, value TEXT,
-                         PRIMARY KEY (session_id, seq))
-
-Design invariants (matching ``worker_store.py`` & ``execution_store.py``):
-1. All mutations execute inside the caller's enclosing SQLite transaction (never
-   calling ``db.commit()`` or ``db.executescript()`` here) so message rows,
-   metadata, and the session manifest commit or roll back atomically.
-2. Any message containing an embedded ``$resource`` reference is rejected with
-   ``ValueError`` so artifact reachability GC never needs to scan
-   ``session_message_rows`` for nested resource pointers. Callers fall back to
-   legacy resource storage cleanly.
-3. Monotonic ``incarnation`` per session prevents stale references from ever
-   reading rows belonging to a newer incarnation after delete/re-import.
-4. ``generation`` bumps on any row/count change; detached readers and snapshots
-   re-verify ``(incarnation, generation, row_count)`` before and after reading so
-   interleaved commits never tear a page or list.
-5. Writing into ``session_message_*`` bumps ``storage_layout`` to version 3 inside
-   the same transaction so older releases that predate ``messageProjection == 1``
-   fail loud instead of misinterpreting the manifest.
+SQLite storage, verified integrity hashes, and bounded SQLite reverse-window
+paging.
 """
 from __future__ import annotations
 
@@ -36,17 +12,22 @@ import json
 import logging
 import os
 import sqlite3
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .saved_message_window import MAX_BYTES, MAX_RECORD
-from .transcript_window import _bounded_json
+from .saved_message_window import MAX_BYTES, MAX_RECORD, RAW_LIMIT
+from .transcript_window import _OBJECT_LIMIT, _Invalid, _bounded_json
 
 _LOG = logging.getLogger(__name__)
 PROJECTION_VERSION = 1
 ROW_COUNT_THRESHOLD = 100
 TEXT_BYTES_THRESHOLD = 16_000
+_STREAM_CHUNK_ROWS = 64
+_WINDOW_CHUNK_ROWS = 32
+_DEFAULT_MAX_SCAN_ROWS = 100_000
+_TAMPER_ERROR = 'The saved display payload changed. Its files were preserved.'
 
 _ENABLED_VALUES = frozenset({'', 'sqlite', '1', 'true', 'on', 'enabled'})
 _DISABLED_VALUES = frozenset({'json', '0', 'false', 'off', 'legacy', 'disabled'})
@@ -80,7 +61,7 @@ def is_sqlite_reference(reference: Any) -> bool:
     )
 
 
-def should_externalize(messages: list) -> bool:
+def should_externalize(messages: Any) -> bool:
     """Same threshold as legacy resource externalization for ``session['messages']``."""
     if not isinstance(messages, list):
         return False
@@ -100,42 +81,23 @@ def should_externalize(messages: list) -> bool:
 def initialize(db) -> None:
     """Create keyed SQLite message tables when absent (without implicit commit)."""
     db.execute(
-        '''
-        CREATE TABLE IF NOT EXISTS session_message_incarnations (
-            session_id TEXT PRIMARY KEY,
-            next_incarnation INTEGER NOT NULL DEFAULT 1
-        )
-        '''
+        'CREATE TABLE IF NOT EXISTS session_message_incarnations ('
+        'session_id TEXT PRIMARY KEY, next_incarnation INTEGER NOT NULL DEFAULT 1)'
     )
     db.execute(
-        '''
-        CREATE TABLE IF NOT EXISTS session_message_meta (
-            session_id TEXT PRIMARY KEY,
-            incarnation INTEGER NOT NULL,
-            generation INTEGER NOT NULL DEFAULT 1,
-            row_count INTEGER NOT NULL DEFAULT 0
-        )
-        '''
+        'CREATE TABLE IF NOT EXISTS session_message_meta ('
+        'session_id TEXT PRIMARY KEY, incarnation INTEGER NOT NULL, '
+        'generation INTEGER NOT NULL DEFAULT 1, row_count INTEGER NOT NULL DEFAULT 0)'
     )
     db.execute(
-        '''
-        CREATE TABLE IF NOT EXISTS session_message_rows (
-            session_id TEXT NOT NULL,
-            seq INTEGER NOT NULL,
-            message_id TEXT,
-            row_hash TEXT NOT NULL,
-            byte_len INTEGER NOT NULL,
-            value TEXT NOT NULL,
-            PRIMARY KEY (session_id, seq)
-        )
-        '''
+        'CREATE TABLE IF NOT EXISTS session_message_rows ('
+        'session_id TEXT NOT NULL, seq INTEGER NOT NULL, message_id TEXT, '
+        'row_hash TEXT NOT NULL, byte_len INTEGER NOT NULL, value TEXT NOT NULL, '
+        'PRIMARY KEY (session_id, seq))'
     )
     db.execute(
-        '''
-        CREATE INDEX IF NOT EXISTS session_message_rows_by_id
-            ON session_message_rows(session_id, message_id)
-            WHERE message_id IS NOT NULL
-        '''
+        'CREATE INDEX IF NOT EXISTS session_message_rows_by_id '
+        'ON session_message_rows(session_id, message_id) WHERE message_id IS NOT NULL'
     )
 
 
@@ -181,13 +143,25 @@ def _contains_resource_ref(value: Any) -> bool:
     return False
 
 
+def _hash_bytes(encoded: bytes) -> str:
+    return hashlib.blake2b(encoded, digest_size=16).hexdigest()
+
+
 def _encode_checked(row: Any) -> tuple[str, int, str]:
     if _contains_resource_ref(row):
         raise ValueError('SQLite message rows cannot contain embedded $resource references.')
     text = json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
     encoded = text.encode('utf-8')
-    digest = hashlib.blake2b(encoded, digest_size=16).hexdigest()
-    return text, len(encoded), digest
+    return text, len(encoded), _hash_bytes(encoded)
+
+
+def _verify_stored_bytes(text: str, byte_len: int, row_hash: str) -> bytes:
+    if not isinstance(text, str) or type(byte_len) is not int or not isinstance(row_hash, str):
+        raise ValueError(_TAMPER_ERROR)
+    encoded = text.encode('utf-8')
+    if len(encoded) != byte_len or _hash_bytes(encoded) != row_hash:
+        raise ValueError(_TAMPER_ERROR)
+    return encoded
 
 
 def _next_incarnation(db, sid: str) -> int:
@@ -211,12 +185,15 @@ def _verify_header(db, reference, *, owner=None, expected_generation: int | None
     incarnation = reference.get('incarnation')
     if type(incarnation) is not int or incarnation <= 0:
         raise ValueError('Message records require a valid incarnation.')
-    if not _table_exists(db, 'session_message_meta'):
-        raise ValueError('Message records belong to a different owner or unsupported format.')
-    row = db.execute(
-        'SELECT incarnation, generation, row_count FROM session_message_meta WHERE session_id=?',
-        (sid,),
-    ).fetchone()
+    try:
+        if not _table_exists(db, 'session_message_meta'):
+            raise ValueError('Message records belong to a different owner or unsupported format.')
+        row = db.execute(
+            'SELECT incarnation, generation, row_count FROM session_message_meta WHERE session_id=?',
+            (sid,),
+        ).fetchone()
+    except sqlite3.Error as exc:
+        raise ValueError('Saved message records are unavailable.') from exc
     if row is None or row[0] != incarnation:
         raise ValueError('Message records belong to a different owner or unsupported format.')
     if expected_generation is not None and row[1] != expected_generation:
@@ -229,9 +206,9 @@ def current_generation(db, reference, *, owner=None) -> int:
     return int(header[1])
 
 
-def reference_identity(db, reference, *, owner=None) -> str:
+def reference_identity(db, reference, *, owner=None, expected_generation: int | None = None) -> str:
     """Stable immutable token for a SQLite message reference at its current generation."""
-    sid, header = _verify_header(db, reference, owner=owner)
+    sid, header = _verify_header(db, reference, owner=owner, expected_generation=expected_generation)
     return f'sqlite-messages:{sid}:{header[0]}:{header[1]}'
 
 
@@ -264,16 +241,22 @@ def delete_sessions(db, session_ids) -> None:
 
 def _sync_in_place(db, session_id: str, meta, encoded_rows: list) -> dict:
     incarnation, generation, old_count = meta
-    existing_hashes = dict(db.execute(
-        'SELECT seq, row_hash FROM session_message_rows WHERE session_id=?',
-        (session_id,),
-    ).fetchall())
+    existing_rows = {
+        seq: (row_hash, byte_len, val)
+        for seq, row_hash, byte_len, val in db.execute(
+            'SELECT seq, row_hash, byte_len, value FROM session_message_rows WHERE session_id=?',
+            (session_id,),
+        ).fetchall()
+    }
     new_count = len(encoded_rows)
-    upserts = [
-        (session_id, seq, mid, row_hash, byte_len, text)
-        for seq, mid, row_hash, byte_len, text in encoded_rows
-        if existing_hashes.get(seq) != row_hash
-    ]
+    upserts = []
+    for seq, mid, row_hash, byte_len, text in encoded_rows:
+        stored = existing_rows.get(seq)
+        if stored is not None:
+            stored_hash, stored_len, stored_val = stored
+            if stored_hash == row_hash and stored_len == byte_len and stored_val == text:
+                continue
+        upserts.append((session_id, seq, mid, row_hash, byte_len, text))
     changed = bool(upserts)
     if upserts:
         db.executemany(
@@ -298,11 +281,7 @@ def _sync_in_place(db, session_id: str, meta, encoded_rows: list) -> dict:
 
 
 def sync_messages(db, session_id: str, messages: list, *, existing_ref: dict | None = None) -> dict:
-    """Diff-sync ``messages`` into SQLite inside the caller's enclosing transaction.
-
-    Only modified, added, or truncated rows are written. Unchanged rows incur
-    zero SQLite writes and preserve the existing incarnation & generation.
-    """
+    """Diff-sync ``messages`` into SQLite inside the caller's enclosing transaction."""
     if not isinstance(session_id, str) or not session_id:
         raise ValueError('Message records require a valid session ID.')
     if not isinstance(messages, list):
@@ -352,26 +331,29 @@ def sync_messages(db, session_id: str, messages: list, *, existing_ref: dict | N
 def load_messages(db, reference, *, owner=None, expected_generation: int | None = None) -> list:
     sid, header = _verify_header(db, reference, owner=owner, expected_generation=expected_generation)
     incarnation, generation, expected_count = header[0], header[1], header[2]
-    rows = db.execute(
-        'SELECT seq, value FROM session_message_rows WHERE session_id=? ORDER BY seq',
-        (sid,),
-    ).fetchall()
-    after = db.execute(
-        'SELECT incarnation, generation, row_count FROM session_message_meta WHERE session_id=?',
-        (sid,),
-    ).fetchone()
+    try:
+        rows = db.execute(
+            'SELECT seq, byte_len, row_hash, value FROM session_message_rows WHERE session_id=? ORDER BY seq',
+            (sid,),
+        ).fetchall()
+        after = db.execute(
+            'SELECT incarnation, generation, row_count FROM session_message_meta WHERE session_id=?',
+            (sid,),
+        ).fetchone()
+    except sqlite3.Error as exc:
+        raise ValueError('Saved message records are unavailable.') from exc
     if after is None or after[0] != incarnation or after[1] != generation:
         raise ValueError('Saved message records changed during selection.')
-    if len(rows) != expected_count or any(seq != idx for idx, (seq, _) in enumerate(rows)):
+    if len(rows) != expected_count or any(seq != idx for idx, (seq, _, _, _) in enumerate(rows)):
         raise ValueError('Saved message records are incomplete or out of sequence.')
-    return [json.loads(text) for _, text in rows]
-
-
-def matches_messages(db, reference, messages: list, *, owner=None) -> bool:
-    try:
-        return load_messages(db, reference, owner=owner) == messages
-    except ValueError:
-        return False
+    result = []
+    for _, byte_len, row_hash, text in rows:
+        encoded = _verify_stored_bytes(text, byte_len, row_hash)
+        try:
+            result.append(json.loads(encoded))
+        except json.JSONDecodeError as exc:
+            raise ValueError(_TAMPER_ERROR) from exc
+    return result
 
 
 def _db_file_path(db) -> str | None:
@@ -392,7 +374,7 @@ class SqliteMessageSource:
     incarnation: int
     generation: int
     row_count: int
-    inline_rows: tuple[tuple[int, int, str], ...] | None = None
+    inline_rows: tuple[tuple[int, int, str, str], ...] | None = None
 
     @property
     def identity(self) -> str:
@@ -403,9 +385,9 @@ class SqliteMessageSource:
         return ('sqlite', self.session_id, self.incarnation, self.generation, self.row_count)
 
 
-def detach(db, reference, *, owner=None) -> SqliteMessageSource:
+def detach(db, reference, *, owner=None, expected_generation: int | None = None) -> SqliteMessageSource:
     """Capture an off-thread readable handle on the owner thread."""
-    sid, header = _verify_header(db, reference, owner=owner)
+    sid, header = _verify_header(db, reference, owner=owner, expected_generation=expected_generation)
     incarnation, generation, row_count = int(header[0]), int(header[1]), int(header[2])
     path = _db_file_path(db)
     if path is not None:
@@ -413,14 +395,18 @@ def detach(db, reference, *, owner=None) -> SqliteMessageSource:
             db_path=path, session_id=sid, incarnation=incarnation,
             generation=generation, row_count=row_count, inline_rows=None,
         )
-    rows = tuple(
-        (int(seq), int(byte_len), text)
-        for seq, byte_len, text in db.execute(
-            'SELECT seq, byte_len, value FROM session_message_rows WHERE session_id=? ORDER BY seq',
-            (sid,),
-        ).fetchall()
-    )
-    if len(rows) != row_count or any(seq != idx for idx, (seq, _, _) in enumerate(rows)):
+    try:
+        rows = tuple(
+            (int(seq), int(byte_len), row_hash, text)
+            for seq, byte_len, row_hash, text in db.execute(
+                'SELECT seq, byte_len, row_hash, value FROM session_message_rows '
+                'WHERE session_id=? ORDER BY seq',
+                (sid,),
+            ).fetchall()
+        )
+    except sqlite3.Error as exc:
+        raise ValueError('Saved message records are unavailable.') from exc
+    if len(rows) != row_count or any(seq != idx for idx, (seq, _, _, _) in enumerate(rows)):
         raise ValueError('Saved message records are incomplete or out of sequence.')
     return SqliteMessageSource(
         db_path=None, session_id=sid, incarnation=incarnation,
@@ -428,8 +414,39 @@ def detach(db, reference, *, owner=None) -> SqliteMessageSource:
     )
 
 
+def detach_for_session(db, session) -> SqliteMessageSource | None:
+    """Owner- and generation-fenced SQLite message handle for a session record."""
+    reference = dict.get(session, '_coldFields', {}).get('messages')
+    if not is_sqlite_reference(reference):
+        return None
+    return detach(
+        db,
+        reference,
+        owner=dict.get(session, 'id'),
+        expected_generation=getattr(session, '_sqlite_messages_generation', None),
+    )
+
+
+def identity_for_session(db, session) -> str | None:
+    """Owner- and generation-fenced identity token for a cold message reference."""
+    reference = dict.get(session, '_coldFields', {}).get('messages')
+    if not isinstance(reference, dict):
+        return None
+    if is_sqlite_reference(reference):
+        return reference_identity(
+            db,
+            reference,
+            owner=dict.get(session, 'id'),
+            expected_generation=getattr(session, '_sqlite_messages_generation', None),
+        )
+    return reference.get('$resource')
+
+
 def _open_readonly(db_path: str) -> sqlite3.Connection:
-    return sqlite3.connect(Path(db_path).as_uri() + '?mode=ro', uri=True, timeout=5)
+    try:
+        return sqlite3.connect(Path(db_path).as_uri() + '?mode=ro', uri=True, timeout=5)
+    except sqlite3.Error as exc:
+        raise ValueError('Saved message records are unavailable.') from exc
 
 
 def detached_signature(source: SqliteMessageSource) -> tuple:
@@ -445,6 +462,8 @@ def detached_signature(source: SqliteMessageSource) -> tuple:
         if row is None:
             raise ValueError('Saved message records are unavailable.')
         return ('sqlite', source.session_id, int(row[0]), int(row[1]), int(row[2]))
+    except sqlite3.Error as exc:
+        raise ValueError('Saved message records are unavailable.') from exc
     finally:
         con.close()
 
@@ -465,57 +484,143 @@ def _check_live_header(con, source: SqliteMessageSource) -> None:
         raise ValueError('Saved message records changed during selection.')
 
 
-def load_detached_rows(source: SqliteMessageSource) -> list:
-    """Read all rows from a detached ``SqliteMessageSource`` with generation fencing."""
+def iter_detached_rows(
+    source: SqliteMessageSource,
+    *,
+    max_scan_bytes: int = MAX_BYTES,
+    max_rows: int = _DEFAULT_MAX_SCAN_ROWS,
+) -> Iterator[dict]:
+    """Bounded, integrity-checked streaming scan of a detached SQLite message source.
+
+    Enforces ``max_rows`` and ``max_scan_bytes`` before fetching row bodies and
+    streams rows in small chunks so callers never materialize full history in RAM.
+    """
+    if source.row_count > max_rows:
+        raise ValueError('Saved message scan exceeds the row budget.')
     if source.db_path is None:
         if source.inline_rows is None:
             raise ValueError('Saved message records are unavailable.')
-        return [json.loads(text) for _, _, text in source.inline_rows]
+        if len(source.inline_rows) != source.row_count:
+            raise ValueError('Saved message records are incomplete or out of sequence.')
+        scanned = 0
+        for expected_seq, (seq, byte_len, row_hash, text) in enumerate(source.inline_rows):
+            if seq != expected_seq:
+                raise ValueError('Saved message records are incomplete or out of sequence.')
+            scanned += byte_len
+            if scanned > max_scan_bytes:
+                raise ValueError('Saved message scan exceeds the byte budget.')
+            encoded = _verify_stored_bytes(text, byte_len, row_hash)
+            try:
+                row = json.loads(encoded)
+            except json.JSONDecodeError as exc:
+                raise ValueError(_TAMPER_ERROR) from exc
+            yield row
+        return
+
     con = _open_readonly(source.db_path)
     try:
         _check_live_header(con, source)
-        rows = con.execute(
-            'SELECT seq, value FROM session_message_rows WHERE session_id=? ORDER BY seq',
+        stats = con.execute(
+            'SELECT COUNT(*), COALESCE(SUM(byte_len), 0) '
+            'FROM session_message_rows WHERE session_id=?',
             (source.session_id,),
-        ).fetchall()
-        _check_live_header(con, source)
-        if len(rows) != source.row_count or any(seq != idx for idx, (seq, _) in enumerate(rows)):
+        ).fetchone()
+        count, total_bytes = int(stats[0]), int(stats[1])
+        if count != source.row_count:
             raise ValueError('Saved message records are incomplete or out of sequence.')
-        return [json.loads(text) for _, text in rows]
+        if count > max_rows:
+            raise ValueError('Saved message scan exceeds the row budget.')
+        if total_bytes > max_scan_bytes:
+            raise ValueError('Saved message scan exceeds the byte budget.')
+
+        next_seq = 0
+        scanned = 0
+        while next_seq < source.row_count:
+            batch = con.execute(
+                'SELECT seq, byte_len, row_hash, value FROM session_message_rows '
+                'WHERE session_id=? AND seq >= ? ORDER BY seq LIMIT ?',
+                (source.session_id, next_seq, _STREAM_CHUNK_ROWS),
+            ).fetchall()
+            if not batch:
+                raise ValueError('Saved message records are incomplete or out of sequence.')
+            for seq, byte_len, row_hash, text in batch:
+                if seq != next_seq:
+                    raise ValueError('Saved message records are incomplete or out of sequence.')
+                next_seq += 1
+                scanned += byte_len
+                if scanned > max_scan_bytes:
+                    raise ValueError('Saved message scan exceeds the byte budget.')
+                encoded = _verify_stored_bytes(text, byte_len, row_hash)
+                try:
+                    row = json.loads(encoded)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(_TAMPER_ERROR) from exc
+                yield row
+        _check_live_header(con, source)
+    except sqlite3.Error as exc:
+        raise ValueError('Saved message records are unavailable.') from exc
     finally:
         con.close()
 
 
-def _fetch_window_rows(
-    source: SqliteMessageSource, end: int, fetch_limit: int,
-) -> list[tuple[int, int, str]]:
+def _fetch_window_batch(
+    con, source: SqliteMessageSource, end: int, fetch_limit: int, byte_budget: int, examined_so_far: int,
+) -> list[tuple[int, int, str, str | None]]:
+    """Two-phase metadata-then-body fetch bounded strictly by ``byte_budget``."""
     if source.db_path is None:
         if source.inline_rows is None:
             raise ValueError('Saved message records are unavailable.')
         start = max(0, end - fetch_limit)
-        return list(reversed(source.inline_rows[start:end]))
-    con = _open_readonly(source.db_path)
-    try:
-        _check_live_header(con, source)
-        rows = con.execute(
-            'SELECT seq, byte_len, value FROM session_message_rows '
-            'WHERE session_id=? AND seq < ? ORDER BY seq DESC LIMIT ?',
-            (source.session_id, end, fetch_limit),
-        ).fetchall()
-        _check_live_header(con, source)
-        return [(int(seq), int(byte_len), text) for seq, byte_len, text in rows]
-    finally:
-        con.close()
+        return [
+            (seq, byte_len, row_hash, text if byte_len <= MAX_RECORD else None)
+            for seq, byte_len, row_hash, text in reversed(source.inline_rows[start:end])
+        ]
+    meta_rows = con.execute(
+        'SELECT seq, byte_len, row_hash FROM session_message_rows '
+        'WHERE session_id=? AND seq < ? ORDER BY seq DESC LIMIT ?',
+        (source.session_id, end, fetch_limit),
+    ).fetchall()
+    if not meta_rows:
+        return []
+    wanted_seqs: list[int] = []
+    selected_meta: list[tuple[int, int, str]] = []
+    used = 0
+    for idx, (seq, byte_len, row_hash) in enumerate(meta_rows):
+        seq_i = int(seq)
+        blen = int(byte_len) if isinstance(byte_len, int) else -1
+        eff = min(blen, MAX_RECORD + 1) if blen >= 0 else 0
+        if (examined_so_far + idx) > 0 and used + eff > byte_budget:
+            break
+        selected_meta.append((seq_i, blen, row_hash))
+        used += eff
+        if 0 <= blen <= MAX_RECORD:
+            wanted_seqs.append(seq_i)
+    bodies: dict[int, str] = {}
+    if wanted_seqs:
+        marks = ','.join('?' * len(wanted_seqs))
+        for seq, text in con.execute(
+            f'SELECT seq, value FROM session_message_rows '
+            f'WHERE session_id=? AND seq IN ({marks})',
+            [source.session_id, *wanted_seqs],
+        ).fetchall():
+            bodies[int(seq)] = text
+    return [
+        (seq_i, blen, row_hash, bodies.get(seq_i) if 0 <= blen <= MAX_RECORD else None)
+        for seq_i, blen, row_hash in selected_meta
+    ]
 
 
-def _parse_window_end(source: SqliteMessageSource, signer, session_id: str, revision: str, before: str | None) -> int:
+def _parse_window_end(
+    source: SqliteMessageSource, signer, session_id: str, revision: str, before: str | None,
+) -> int:
     if before is None:
         return source.row_count
     try:
         cursor = signer._parse(before)
-    except (ValueError, TypeError):
+    except (_Invalid, ValueError, TypeError):
         raise ValueError('The saved message cursor is no longer valid.') from None
-    if (cursor.get('kind') != 'saved-sqlite'
+    if (not isinstance(cursor, dict)
+            or cursor.get('kind') != 'saved-sqlite'
             or cursor.get('revision') != revision
             or cursor.get('sessionId') != session_id
             or type(cursor.get('end')) is not int
@@ -524,16 +629,70 @@ def _parse_window_end(source: SqliteMessageSource, signer, session_id: str, revi
     return cursor['end']
 
 
-def _decode_window_row(seq: int, byte_len: int, text: str) -> tuple[dict | None, dict | None]:
-    if byte_len > MAX_RECORD:
-        return None, {'index': seq, 'reason': 'oversized', 'bytes': byte_len}
-    try:
-        value = _bounded_json(text)
-    except (ValueError, json.JSONDecodeError):
-        return None, {'index': seq, 'reason': 'corrupt', 'bytes': byte_len}
-    if not isinstance(value, dict):
-        return None, {'index': seq, 'reason': 'corrupt', 'bytes': byte_len}
+def _decode_window_row(
+    seq: int, byte_len: int, row_hash: str, text: str | None,
+) -> tuple[dict | None, dict | None]:
+    if type(byte_len) is not int or byte_len < 0:
+        raise ValueError(_TAMPER_ERROR)
+    if byte_len > MAX_RECORD or text is None:
+        return None, {'start': seq, 'end': seq + 1, 'reason': 'record_limit'}
+    encoded = _verify_stored_bytes(text, byte_len, row_hash)
+    value = _bounded_json(encoded)
+    if value is _OBJECT_LIMIT:
+        return None, {'start': seq, 'end': seq + 1, 'reason': 'object_limit'}
+    if (not isinstance(value, dict)
+            or not isinstance(value.get('id'), str)
+            or not 0 < len(value['id']) <= 200):
+        raise ValueError('Invalid saved message identity.')
     return value, None
+
+
+def _scan_window_rows(
+    con, source: SqliteMessageSource, end: int, limit: int, contiguous: bool,
+) -> tuple[list[dict], list[dict], int, int]:
+    selected: list[dict] = []
+    gaps: list[dict] = []
+    scanned_bytes = 0
+    examined = 0
+    cursor_end = end
+    while cursor_end > 0 and len(selected) < limit and examined < RAW_LIMIT:
+        remaining_examined = RAW_LIMIT - examined
+        chunk_size = max(1, min(remaining_examined, limit - len(selected) + 4, _WINDOW_CHUNK_ROWS))
+        remaining_bytes = MAX_BYTES - scanned_bytes
+        if examined > 0 and remaining_bytes <= 0:
+            break
+        batch = _fetch_window_batch(con, source, cursor_end, chunk_size, max(remaining_bytes, 0), examined)
+        if not batch:
+            if examined > 0:
+                break
+            raise ValueError('Saved message records are incomplete or out of sequence.')
+        expected_seq = cursor_end - 1
+        stopped = False
+        for seq, byte_len, row_hash, text in batch:
+            if seq != expected_seq:
+                raise ValueError('Saved message records are incomplete or out of sequence.')
+            expected_seq -= 1
+            effective_bytes = min(byte_len, MAX_RECORD + 1) if isinstance(byte_len, int) and byte_len >= 0 else 0
+            if examined > 0 and scanned_bytes + effective_bytes > MAX_BYTES:
+                stopped = True
+                break
+            value, gap = _decode_window_row(seq, byte_len, row_hash, text)
+            examined += 1
+            scanned_bytes += effective_bytes
+            cursor_end = seq
+            if gap is not None:
+                gaps.append(gap)
+                if contiguous:
+                    stopped = True
+                    break
+            else:
+                selected.append(value)
+            if len(selected) >= limit or examined >= RAW_LIMIT:
+                stopped = True
+                break
+        if stopped:
+            break
+    return selected, gaps, cursor_end, scanned_bytes
 
 
 def read_detached_window(
@@ -546,47 +705,29 @@ def read_detached_window(
     limit: int = 100,
     contiguous: bool = False,
 ) -> dict:
-    """O(limit) reverse-window reader over SQLite ``session_message_rows``."""
+    """Bounded O(limit) reverse-window reader over SQLite ``session_message_rows``."""
+    if source.session_id != session_id:
+        raise ValueError('Message records belong to a different owner or unsupported format.')
     revision = _digest([
         session_id, source.identity, fence,
         source.incarnation, source.generation, source.row_count,
     ])
     end = _parse_window_end(source, signer, session_id, revision, before)
 
-    selected: list[dict] = []
-    gaps: list[dict] = []
-    used = 0
-    cursor_end = end
-    while cursor_end > 0 and len(selected) < limit:
-        chunk_size = max(1, min(limit - len(selected) + 4, 128))
-        batch = _fetch_window_rows(source, cursor_end, chunk_size)
-        if not batch:
-            raise ValueError('Saved message records are incomplete or out of sequence.')
-        expected_seq = cursor_end - 1
-        stopped = False
-        for seq, byte_len, text in batch:
-            if seq != expected_seq:
-                raise ValueError('Saved message records are incomplete or out of sequence.')
-            expected_seq -= 1
-            value, gap = _decode_window_row(seq, byte_len, text)
-            if gap is not None:
-                gaps.append(gap)
-                cursor_end = seq
-                if contiguous:
-                    stopped = True
-                    break
-                continue
-            if selected and used + byte_len > MAX_BYTES:
-                stopped = True
-                break
-            selected.append(value)
-            used += byte_len
-            cursor_end = seq
-            if len(selected) >= limit:
-                stopped = True
-                break
-        if stopped:
-            break
+    con = _open_readonly(source.db_path) if source.db_path is not None else None
+    try:
+        if con is not None:
+            _check_live_header(con, source)
+        selected, gaps, cursor_end, scanned_bytes = _scan_window_rows(
+            con, source, end, limit, contiguous,
+        )
+        if con is not None:
+            _check_live_header(con, source)
+    except sqlite3.Error as exc:
+        raise ValueError('Saved message records are unavailable.') from exc
+    finally:
+        if con is not None:
+            con.close()
 
     selected.reverse()
     gaps.reverse()
@@ -611,6 +752,13 @@ def read_detached_window(
         'scope': 'recent',
         'revision': revision,
         'windowKey': _digest([revision, cursor_end, end]),
-        'coverage': {'kind': 'saved-web', 'historyComplete': False},
+        'coverage': {
+            'kind': 'saved-web',
+            'validation': 'window',
+            'historyComplete': False,
+            'scannedBytes': scanned_bytes,
+            'rangeStart': cursor_end,
+            'rangeEnd': end,
+        },
         'unavailableRanges': gaps,
     }

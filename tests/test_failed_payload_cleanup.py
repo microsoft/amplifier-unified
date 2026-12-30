@@ -56,7 +56,7 @@ async def test_failed_save_then_restart_and_delete_cleans_unindexed_payloads(app
     workspace.mkdir()
     crashed = subprocess.run(
         [sys.executable, str(Path(__file__).resolve()), str(home), str(workspace)],
-        env={**os.environ, 'PYTHONPATH': os.pathsep.join(sys.path)},
+        env={**os.environ, 'PYTHONPATH': os.pathsep.join(sys.path), 'AMPLIFIER_MESSAGE_STORE': 'json'},
         capture_output=True, text=True, timeout=20,
     )
     assert crashed.returncode == 86, crashed.stdout + crashed.stderr

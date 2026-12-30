@@ -502,11 +502,9 @@ def persist(home, state, cache, *, session_ids=None, by_id=None, references=None
             else:
                 value['execution'] = tree
         messages = value.get('messages')
+        from . import message_store
         from .transcript_windows import INITIAL_MESSAGES
-        if (db is not None and isinstance(messages, list)
-                and (len(messages) > 100 or sum(len(message.get('text', '')) for message in messages
-                        if isinstance(message, dict) and isinstance(message.get('text'), str)) >= 16000)):
-            from . import message_store
+        if db is not None and message_store.should_externalize(messages):
             from .cold_display import notifications
             from .media_saved_aliases import binding_hint
             from .resource_files import put, put_prepared

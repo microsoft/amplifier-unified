@@ -284,3 +284,199 @@ def test_env_flag_can_opt_out_to_legacy_json_message_store(monkeypatch):
     assert message_store.use_sqlite_messages() is True
     monkeypatch.delenv("AMPLIFIER_MESSAGE_STORE", raising=False)
     assert message_store.use_sqlite_messages() is True
+
+
+def test_valid_json_corruption_refused_on_read_and_repaired_on_resave(tmp_path: Path):
+    app = AppService(tmp_path / "state", workspace=tmp_path, runtime=Runtime())
+    try:
+        sid = "sess-corrupt"
+        messages = [_make_message(i) for i in range(10)]
+        ref = message_store.sync_messages(app.db, sid, messages)
+        app.db.commit()
+
+        # Tamper row 0 with syntactically valid JSON of identical length while keeping row_hash unchanged.
+        orig_val = app.db.execute(
+            "SELECT value FROM session_message_rows WHERE session_id=? AND seq=0", (sid,)
+        ).fetchone()[0]
+        tampered = orig_val.replace("message-0-", "TAMPERD-0-", 1)
+        assert len(tampered.encode("utf-8")) == len(orig_val.encode("utf-8"))
+        app.db.execute(
+            "UPDATE session_message_rows SET value=? WHERE session_id=? AND seq=0",
+            (tampered, sid),
+        )
+        app.db.commit()
+
+        with pytest.raises(ValueError, match="display payload changed"):
+            message_store.load_messages(app.db, ref, owner=sid)
+
+        src = message_store.detach(app.db, ref, owner=sid)
+        with pytest.raises(ValueError, match="display payload changed"):
+            message_store.read_detached_window(src, app.history.windows.reader, session_id=sid, fence=0, limit=10)
+        with pytest.raises(ValueError, match="display payload changed"):
+            list(message_store.iter_detached_rows(src))
+
+        # Re-syncing the original canonical messages detects stored tamper and repairs it cleanly.
+        ref2 = message_store.sync_messages(app.db, sid, messages, existing_ref=ref)
+        app.db.commit()
+        assert message_store.load_messages(app.db, ref2, owner=sid) == messages
+    finally:
+        app.db.close()
+
+
+def test_window_bounds_object_depth_missing_id_invalid_cursor_and_raw_limit(tmp_path: Path, monkeypatch):
+    from amplifier_web import saved_message_window
+
+    app = AppService(tmp_path / "state", workspace=tmp_path, runtime=Runtime())
+    try:
+        sid = "sess-bounds"
+        # 1. Deeply nested JSON (70 levels) produces an object_limit gap rather than bypassing _bounded_json.
+        nested: dict = {"leaf": "ok"}
+        for _ in range(70):
+            nested = {"n": nested}
+        messages = [
+            _make_message(0),
+            {"id": "deep", "role": "assistant", "text": "deep", "nested": nested},
+            _make_message(2),
+        ]
+        ref = message_store.sync_messages(app.db, sid, messages)
+        app.db.commit()
+        src = message_store.detach(app.db, ref, owner=sid)
+        page = message_store.read_detached_window(src, app.history.windows.reader, session_id=sid, fence=0, limit=10)
+        assert [m["id"] for m in page["items"]] == ["m-0", "m-2"]
+        assert page["unavailableRanges"] == [{"start": 1, "end": 2, "reason": "object_limit"}]
+
+        # 2. Invalid/forged cursor raises ValueError (never internal _Invalid) and owner mismatch fails loud.
+        with pytest.raises(ValueError, match="cursor is no longer valid"):
+            message_store.read_detached_window(
+                src, app.history.windows.reader, session_id=sid, fence=0, before="not-a-valid-token", limit=5,
+            )
+        with pytest.raises(ValueError, match="different owner"):
+            message_store.read_detached_window(
+                src, app.history.windows.reader, session_id="wrong-owner", fence=0, limit=5,
+            )
+
+        # 3. Missing message ID is rejected cleanly.
+        sid_noid = "sess-noid"
+        ref_noid = message_store.sync_messages(app.db, sid_noid, [{"role": "user", "text": "no id"}])
+        app.db.commit()
+        src_noid = message_store.detach(app.db, ref_noid, owner=sid_noid)
+        with pytest.raises(ValueError, match="Invalid saved message identity"):
+            message_store.read_detached_window(
+                src_noid, app.history.windows.reader, session_id=sid_noid, fence=0, limit=5,
+            )
+
+        # 4. 600 oversized rows with limit=1 must stop at RAW_LIMIT (512) instead of scanning all 600.
+        monkeypatch.setattr(message_store, "MAX_RECORD", 10)
+        monkeypatch.setattr(message_store, "MAX_BYTES", 1024 * 1024)
+        sid_many = "sess-many-oversized"
+        many = [_make_message(i, payload_chars=20) for i in range(600)]
+        ref_many = message_store.sync_messages(app.db, sid_many, many)
+        app.db.commit()
+        src_many = message_store.detach(app.db, ref_many, owner=sid_many)
+        page_many = message_store.read_detached_window(
+            src_many, app.history.windows.reader, session_id=sid_many, fence=0, limit=1,
+        )
+        assert page_many["items"] == []
+        assert len(page_many["unavailableRanges"]) == saved_message_window.RAW_LIMIT
+        assert page_many["hasEarlier"] is True
+        assert page_many["before"] is not None
+    finally:
+        app.db.close()
+
+
+def test_detached_generation_fence_enforced_across_windows_media_and_diagnostics(tmp_path: Path):
+    from amplifier_web import media_message_identity, work_diagnostics
+
+    app = AppService(tmp_path / "state", workspace=tmp_path, runtime=Runtime())
+    try:
+        sid = "sess-alt-fences"
+        messages = [_make_message(i) for i in range(10)]
+        ref = message_store.sync_messages(app.db, sid, messages)
+        app.db.commit()
+
+        row = ColdRecord({"id": sid, MARKER: {"messages": ref}}, app.db)
+        det = detached(row)
+
+        # Advance generation to 2 with same count.
+        messages[0]["text"] = "gen-2-updated"
+        message_store.sync_messages(app.db, sid, messages, existing_ref=ref)
+        app.db.commit()
+
+        # TranscriptWindows._cold_source must honor det's generation fence (fail loud, never return gen 2).
+        with pytest.raises(ValueError, match="changed during selection"):
+            app.history.windows._cold_source(det)
+        # work_diagnostics.export_session must mark messages unavailable on stale detached generation.
+        exported = work_diagnostics.export_session(app, det)
+        assert "messages" in exported["exportAvailability"]["unavailableFields"]
+        assert "messages" not in exported
+        # media_message_identity.detached enforces session owner match.
+        with pytest.raises(ValueError, match="different owner"):
+            media_message_identity.detached(app.db, {"id": "other-session", "coldMessages": ref})
+    finally:
+        app.db.close()
+
+
+def test_peer_originals_and_in_memory_db_streaming_budget(tmp_path: Path):
+    import sqlite3
+
+    from amplifier_web.peer_originals import PeerOriginals
+
+    # Exercise :memory: DB inline_rows path + PeerOriginals byte budget enforcement.
+    mem = sqlite3.connect(":memory:")
+    try:
+        sid = "sess-mem"
+        msgs = [
+            {"id": f"m-{i}", "role": "user", "via": "peer", "inputId": f"in-{i}", "text": "a" * 300}
+            for i in range(10)
+        ]
+        ref = message_store.sync_messages(mem, sid, msgs)
+        mem.commit()
+        src = message_store.detach(mem, ref, owner=sid)
+        assert src.db_path is None and src.inline_rows is not None
+        assert list(message_store.iter_detached_rows(src)) == msgs
+
+        originals = PeerOriginals()
+        proof = originals.cold(src, [msgs[0]])
+        assert proof.originals["m-0"]["id"] == "m-0"
+        assert proof.id_counts["m-0"] == 1
+
+        # Enforcing a tight scan byte budget refuses cleanly before materializing all rows.
+        tight = PeerOriginals(max_scan_bytes=500)
+        with pytest.raises(ValueError, match="byte budget"):
+            tight.cold(src, [msgs[0]])
+    finally:
+        mem.close()
+
+
+def test_failed_retirement_rollback_keeps_hot_messages_and_allows_retry(tmp_path: Path, monkeypatch):
+    app = AppService(tmp_path / "state", workspace=tmp_path, runtime=Runtime())
+    try:
+        row = app._new_session({"workspace": str(tmp_path)})
+        sid = row["id"]
+        row["messages"] = [_make_message(i, payload_chars=400) for i in range(60)]
+        expected = copy.deepcopy(row["messages"])
+        app._state["sessions"].append(row)
+        app._publish(session_ids={sid})
+        app._state["selectedSessionId"] = None
+        monkeypatch.setattr(app.cold_display, "RECENT_LIMIT", 0)
+
+        def fail_save(**kwargs):
+            raise OSError("injected save fault")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(app, "_save", fail_save)
+            with pytest.raises(OSError, match="injected save fault"):
+                app.cold_display.retire(force=True)
+        # Resident messages survived intact and rollback left DB clean.
+        assert dict.__contains__(row, "messages")
+        assert row["messages"] == expected
+        assert not app.db.in_transaction
+
+        # Retry succeeds cleanly.
+        assert sid in app.cold_display.retire(force=True)
+        assert not dict.__contains__(row, "messages")
+        assert message_store.is_sqlite_reference(dict.get(row, MARKER)["messages"])
+        assert row["messages"] == expected
+    finally:
+        app.db.close()
+

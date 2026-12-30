@@ -94,6 +94,12 @@ def export_session(service, session):
                     service.db, ref, owner=value.get('id'),
                     expected_generation=getattr(session, '_sqlite_workers_generation', None),
                 )
+            elif field == 'messages' and ref.get('messageProjection') == 1:
+                from . import message_store
+                value[field] = message_store.load_messages(
+                    service.db, ref, owner=value.get('id'),
+                    expected_generation=getattr(session, '_sqlite_messages_generation', None),
+                )
             else:
                 value[field] = load(service.db, ref)
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):

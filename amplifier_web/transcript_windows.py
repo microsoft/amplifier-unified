@@ -283,22 +283,17 @@ class TranscriptWindows:
         if reference and not dict.__contains__(session, 'messages'):
             from . import message_store
             if message_store.is_sqlite_reference(reference):
-                return message_store.detach(self.service.db, reference)
+                return message_store.detach_for_session(self.service.db, session)
             from .resource_files import detach
             return detach(self.service.db, reference['$resource'])
         return None
 
     def _cold_identity(self, session):
-        reference = dict.get(session, '_coldFields', {}).get('messages')
-        if not isinstance(reference, dict):
-            return None
         from . import message_store
-        if message_store.is_sqlite_reference(reference):
-            try:
-                return message_store.reference_identity(self.service.db, reference)
-            except ValueError:
-                return None
-        return reference.get('$resource')
+        try:
+            return message_store.identity_for_session(self.service.db, session)
+        except ValueError:
+            return None
 
     def _saved_stamp(self, session):
         rows = session.get('messages', [])

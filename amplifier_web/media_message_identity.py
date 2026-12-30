@@ -69,7 +69,7 @@ def detached(db, value):
     if not isinstance(reference, dict):
         raise ValueError(ERROR)
     if message_store.is_sqlite_reference(reference):
-        return message_store.detach(db, reference)
+        return message_store.detach(db, reference, owner=value.get('id'))
     if '$resource' not in reference:
         raise ValueError(ERROR)
     return detach(db, reference['$resource'])

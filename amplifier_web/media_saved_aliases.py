@@ -336,6 +336,75 @@ def _indexed_evidence(text):
     return digest.hexdigest(), size
 
 
+def _discover_sqlite(source, value, message_id, facts):
+    """Streaming saved-display alias discovery over SQLite message rows.
+
+    Enforces the exact same identity, uniqueness, and body-matching rules as
+    ``discover(stream, ...)`` while retaining at most two claimant rows in RAM.
+    """
+    from . import message_store
+    from .automatic_history import display_identity
+
+    def _row_identity(row):
+        if type(row.get('nativeIndex')) is not int:
+            return row.get('id')
+        text = row.get('text', '')
+        if not isinstance(text, str):
+            raise ValueError(ERROR)
+        return display_identity(value, row['nativeIndex'], row.get('role') or '', text)
+
+    requested = []
+    for row in message_store.iter_detached_rows(source):
+        if not isinstance(row, dict):
+            raise ValueError(ERROR)
+        if row.get('id') == message_id:
+            if requested:
+                raise ValueError(ERROR)
+            requested.append(row)
+    matches = [fact for fact in facts if fact[0] == message_id]
+    if requested:
+        identity = _row_identity(requested[0])
+        matches = [fact for fact in facts if identity in (fact[0], fact[5])]
+    if len(matches) != 1 or matches[0][1] != 'assistant' or not matches[0][2]:
+        raise ValueError(ERROR)
+    fact = matches[0]
+    claimants = []
+    for row in message_store.iter_detached_rows(source):
+        if not isinstance(row, dict):
+            raise ValueError(ERROR)
+        if (row.get('id') in (message_id, fact[0]) or row.get('nativeIndex') == fact[3]
+                or row.get('nativeMessageId') == fact[0]):
+            if len(claimants) == 2:
+                raise ValueError(ERROR)
+            claimants.append(row)
+    aliases, canonical = set(), 0
+    for row in claimants:
+        if (not valid_id(row.get('id')) or row.get('role') != 'assistant'
+                or row.get('observation') or row.get('observation_id')
+                or type(row.get('nativeIndex')) is not int or row['nativeIndex'] != fact[3]
+                or row.get('nativeMessageId') not in (None, fact[0])
+                or not matches_body(fact, row, _row_identity(row))):
+            raise ValueError(ERROR)
+        if row['id'] == fact[0]:
+            canonical += 1
+        else:
+            if value.get('historyManaged') and row.get('source') == 'native':
+                raise ValueError(ERROR)
+            if aliases or any(item[0] == row['id'] for item in facts):
+                raise ValueError(ERROR)
+            aliases.add(row['id'])
+    if canonical > 1 or message_id != fact[0] and message_id not in aliases:
+        raise ValueError(ERROR)
+    if aliases:
+        count = 0
+        for row in message_store.iter_detached_rows(source):
+            if isinstance(row, dict) and row.get('id') in aliases:
+                count += 1
+                if count > 1:
+                    raise ValueError(ERROR)
+    return fact, tuple(aliases)
+
+
 class SavedAliases:
     """Small instance-local cache; worker lock coalesces concurrent discovery."""
     LIMIT = 32
@@ -348,7 +417,6 @@ class SavedAliases:
         with self.lock:
             from . import message_store
             if isinstance(source, message_store.SqliteMessageSource):
-                import io
                 signature = message_store.detached_signature(source)
                 if signature != source.signature:
                     raise ValueError('Saved message source changed.')
@@ -370,9 +438,7 @@ class SavedAliases:
                     self.cache.move_to_end(cache_key)
                     return fact, signature
                 self.cache.pop(cache_key, None)
-                rows = message_store.load_detached_rows(source)
-                encoded = json.dumps(rows, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-                fact, alias_ids = discover(io.BytesIO(encoded), value, message_id, facts)
+                fact, alias_ids = _discover_sqlite(source, value, message_id, facts)
                 if message_store.detached_signature(source) != signature:
                     raise ValueError('Saved message source changed.')
                 self.cache[cache_key] = (fact, signature, alias_ids)

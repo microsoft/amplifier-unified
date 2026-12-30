@@ -38,25 +38,43 @@ def qualified_bindings(proof):
     for row in [*proof['snapshot']['rows'], *proof.get('residentClaimants', [])]:
         bindings[row['id']] = hashlib.sha256((row.get('text') or '').encode()).hexdigest()
     if proof.get('detached') is not None:
-        def project(stream):
-            rows = []
-            for row in DisplayJSON(stream).rows():
-                if row.get('nativeIndex') == proof['fact'][3]:
-                    if len(rows) == 2:
+        from . import message_store
+        if isinstance(proof['detached'], message_store.SqliteMessageSource):
+            source = proof['detached']
+            signature = message_store.detached_signature(source)
+            if signature != proof['signature']:
+                raise ValueError('The saved assistant changed while qualifying its reference.')
+            saved = {}
+            matched = 0
+            for row in message_store.iter_detached_rows(source):
+                if isinstance(row, dict) and row.get('nativeIndex') == proof['fact'][3]:
+                    matched += 1
+                    if matched > 2:
                         raise ValueError('Ambiguous saved assistant binding.')
-                    rows.append(row)
-            result = {}
-            for row in rows:
-                digest = hashlib.sha256()
-                if 'textOffset' in row:
-                    stream.seek(row['textOffset'])
-                    DisplayJSON(stream).string(sink=lambda text: digest.update(text.encode()))
-                result[row['id']] = digest.hexdigest()
-            return result
-        saved, signature = project_detached(proof['detached'], project)
-        if signature != proof['signature']:
-            raise ValueError('The saved assistant changed while qualifying its reference.')
-        bindings.update(saved)
+                    saved[row['id']] = hashlib.sha256((row.get('text') or '').encode()).hexdigest()
+            if message_store.detached_signature(source) != proof['signature']:
+                raise ValueError('The saved assistant changed while qualifying its reference.')
+            bindings.update(saved)
+        else:
+            def project(stream):
+                rows = []
+                for row in DisplayJSON(stream).rows():
+                    if row.get('nativeIndex') == proof['fact'][3]:
+                        if len(rows) == 2:
+                            raise ValueError('Ambiguous saved assistant binding.')
+                        rows.append(row)
+                result = {}
+                for row in rows:
+                    digest = hashlib.sha256()
+                    if 'textOffset' in row:
+                        stream.seek(row['textOffset'])
+                        DisplayJSON(stream).string(sink=lambda text: digest.update(text.encode()))
+                    result[row['id']] = digest.hexdigest()
+                return result
+            saved, signature = project_detached(proof['detached'], project)
+            if signature != proof['signature']:
+                raise ValueError('The saved assistant changed while qualifying its reference.')
+            bindings.update(saved)
     return bindings
 
 
