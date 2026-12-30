@@ -412,8 +412,11 @@ class ClientPreferences:
             'supportedKeys': sorted(PREFERENCE_SPECS),
         }
 
-    def project(self, client_id: str) -> dict:
+    def project(self, client_id: str) -> dict | None:
         """Lightweight client-snapshot projection for web clients (never raises for attached clients)."""
+        record = self.service.clients.records.get(client_id) or {}
+        if record.get('deviceOwner') is not None or record.get('browserReportable') is False:
+            return None
         return self._observed(client_id)
 
     def _require_browser_report(self, args: dict, origin: str) -> str:

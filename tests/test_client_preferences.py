@@ -759,3 +759,104 @@ async def test_report_requires_a_signed_in_browser_that_owns_the_client(app):
         await _report(app, 'browser-a', values=dict(DEFAULTS))
     assert device.value.code == 'client_ownership'
     assert (await _agent(app, 'read', clientId='browser-a'))['result']['reported'] is False
+
+
+async def test_paired_device_client_projects_no_client_preferences(app):
+    """Paired-device clients cannot report browser localStorage and get clientPreferences: None."""
+    app.clients.attach('paired-web', kind='web', device='paired-device')
+    assert app.client_preferences.project('paired-web') is None
+    with app.clients.bind('paired-web'):
+        assert app.get_state()['clientPreferences'] is None
+
+
+async def test_http_projection_gates_client_preferences_by_browser_reportability(authenticated_client, tmp_path):
+    """Bearer-authenticated web clients get clientPreferences: None; signed-in cookie browsers get the full bridge projection."""
+    web_app = await create_app(
+        tmp_path / 'data',
+        preload_providers=False,
+        workspace=tmp_path,
+        runtime=Runtime(),
+        voice=False,
+        background_updates=False,
+        background_work=False,
+    )
+    service = web_app['service']
+    await service.dispatch('session.create', {'title': 'Projection gate test'})
+    client = await authenticated_client(web_app)
+    cookie = f'{SESSION_COOKIE}={new_session(web_app["session_secret"])}'
+    signed_in_headers = {'Authorization': '', 'Cookie': cookie}
+
+    # 1. Bearer-token HTTP client attaching, reading /api/state, and opening /api/events/ws gets clientPreferences: None.
+    bearer_attach = await client.post('/api/clients/attach', json={'clientId': 'bearer-web', 'kind': 'web', 'protocolVersion': 1})
+    assert bearer_attach.status == 200
+    bearer_attach_body = await bearer_attach.json()
+    assert bearer_attach_body['state']['clientPreferences'] is None
+    assert service.clients.records['bearer-web']['browserReportable'] is False
+
+    bearer_state = await client.get('/api/state', headers={'X-Amplifier-Client': 'bearer-web'})
+    assert bearer_state.status == 200
+    assert (await bearer_state.json())['clientPreferences'] is None
+
+    async with client.ws_connect('/api/events/ws?clientId=bearer-web') as ws:
+        frame = await ws.receive_json()
+        assert frame['event'] == 'state'
+        assert frame['data']['clientPreferences'] is None
+
+    # 2. Signed-in cookie browser attaching, reading /api/state, opening /api/events/ws, and reporting succeeds.
+    cookie_attach = await client.post(
+        '/api/clients/attach',
+        headers=signed_in_headers,
+        json={'clientId': 'cookie-web', 'kind': 'web', 'protocolVersion': 1},
+    )
+    assert cookie_attach.status == 200
+    cookie_attach_body = await cookie_attach.json()
+    assert cookie_attach_body['state']['clientPreferences']['clientId'] == 'cookie-web'
+    assert cookie_attach_body['state']['clientPreferences']['reported'] is False
+    assert cookie_attach_body['state']['clientPreferences']['values'] is None
+    assert service.clients.records['cookie-web']['browserReportable'] is True
+
+    cookie_state = await client.get('/api/state', headers={'X-Amplifier-Client': 'cookie-web', **signed_in_headers})
+    assert cookie_state.status == 200
+    assert (await cookie_state.json())['clientPreferences']['clientId'] == 'cookie-web'
+
+    async with client.ws_connect('/api/events/ws?clientId=cookie-web', headers=signed_in_headers) as ws:
+        frame = await ws.receive_json()
+        assert frame['event'] == 'state'
+        assert frame['data']['clientPreferences']['clientId'] == 'cookie-web'
+
+        report = await client.post(
+            '/api/actions',
+            headers={'X-Amplifier-Client': 'cookie-web', **signed_in_headers},
+            json={
+                'action': 'client.preferences.report',
+                'args': {
+                    'clientId': 'cookie-web',
+                    'generation': 1,
+                    'revision': 1,
+                    'storageVersion': 'v1',
+                    'values': {'enterReturnKey': 'send', 'sendScrollBehavior': 'follow'},
+                    'status': 'ready',
+                },
+            },
+        )
+        assert report.status == 200
+        report_body = await report.json()
+        assert report_body['accepted'] is True
+        assert report_body['result']['reported'] is True
+        assert report_body['result']['values']['enterReturnKey'] == 'send'
+        observed_prefs = None
+        for _ in range(5):
+            pushed = await ws.receive_json(timeout=2)
+            if pushed.get('event') == 'state' and (pushed['data'].get('clientPreferences') or {}).get('reported'):
+                observed_prefs = pushed['data']['clientPreferences']
+                break
+        assert observed_prefs is not None
+        assert observed_prefs['values']['enterReturnKey'] == 'send'
+
+    # 3. Switching auth context on an existing client invalidates cached snapshots cleanly.
+    downgraded = await client.get('/api/state', headers={'X-Amplifier-Client': 'cookie-web'})
+    assert downgraded.status == 200
+    assert (await downgraded.json())['clientPreferences'] is None
+    restored = await client.get('/api/state', headers={'X-Amplifier-Client': 'cookie-web', **signed_in_headers})
+    assert restored.status == 200
+    assert (await restored.json())['clientPreferences']['values']['enterReturnKey'] == 'send'
