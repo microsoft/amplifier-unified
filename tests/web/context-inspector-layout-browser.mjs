@@ -114,10 +114,10 @@ try{
   await panel.getByRole('button',{name:'Limits & diagnostics',exact:true}).click();
   const summaryOverflow=await panel.locator('.a-context-summary').evaluate(el=>({width:el.clientWidth,scroll:el.scrollWidth}));
   assert.ok(summaryOverflow.scroll<=summaryOverflow.width+1,JSON.stringify(summaryOverflow));
+  const diagOverflow=await panel.locator('.a-context-diagnostics').evaluate(el=>({width:el.clientWidth,scroll:el.scrollWidth}));
+  assert.ok(diagOverflow.scroll<=diagOverflow.width+1,JSON.stringify(diagOverflow));
   await capture('unknown-summary-expanded-320');
   await panel.getByRole('button',{name:'Explorer',exact:true}).click();
-  await panel.getByRole('button',{name:'Back to items'}).click();
-  if(await showSummary().isVisible())await showSummary().click();
   // A held passive refresh must retain focus and admit exactly one read.
   for(const target of ['Refresh','Observed request']){
    let release,entered,observed=0;const gate=new Promise(resolve=>release=resolve),held=new Promise(resolve=>entered=resolve);
