@@ -11,9 +11,13 @@ generated output when the task needs it.
 
 ## Design for everyday users
 
-Use the [shared-client vision](docs/clients/VISION.md#2-common-meaning-native-interaction)
-and [CX8](contracts/client-experience.v1.md#the-promises) for all user-facing work,
-not only appearance changes. The baseline is ordinary information-worker,
+Use the [shared-client vision](docs/clients/VISION.md#2-common-meaning-native-interaction),
+[CX8](contracts/client-experience.v1.md#the-promises), and the
+[Amplifier design language](docs/shell/design-language.md) for all user-facing work,
+not only appearance changes. **Product naming (CX8):** always refer to the product
+as **Amplifier** in user-facing UI, copy, dialogs, notifications, and docs—never
+"Unified" or "Amplifier Unified" (`amplifier-unified` is strictly the backend
+repository and CLI command name). The baseline is ordinary information-worker,
 end-user and consumer usability: plain familiar language, useful defaults and low
 cognitive load. UX is golf: every click or stroke counts; fewer steps wins without
 sacrificing accessibility, authority, meaningful feedback or recovery. Measure the

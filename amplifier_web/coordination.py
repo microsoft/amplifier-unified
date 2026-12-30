@@ -21,7 +21,7 @@ def definitions():
     target = {"sessionId": string(200), "workerId": string(200)}
     return {
         "coordination.review": ("Read a bounded page for reviewing saved workspace work before continuing. Does not load history, start workers, inspect files or change responsibility. The source must be the calling root; cursors stay bound to its workspace. Results are observations, never permission or a readiness certificate.", schema({"sessionId": string(200), "after": string(2048), "limit": {"type": "integer", "minimum": 1, "maximum": 20}}, ["sessionId"])),
-        "coordination.list": ("Find scoped root metadata by title or public/native ID without reading transcripts, selecting or starting work. query filters before paging. Default scope is caller workspace; scope=all explicitly reads registered own-history. Archived and managed roots are included; archive may narrow them. Follow nextOffset with the same filters and directoryRevision; changed catalogs refuse stale continuation. Discovery coverage is not proof of absence. includeWorkers adds saved worker details, not transcript search.", schema({"sessionId": string(200), "scope": SCOPE, "workspace": string(4000), "query": string(500), "archive": {"enum": ["all", "active", "archived"]}, "directoryRevision": string(64), "includeWorkers": {"type": "boolean"}, "offset": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}}, [])),
+        "coordination.list": ("Find scoped root metadata by title, participating agent, or public/native ID without reading transcripts, selecting or starting work. query and agent filter before paging. Default scope is caller workspace; scope=all explicitly reads registered own-history. Archived and managed roots are included; archive may narrow them. Follow nextOffset with the same filters and directoryRevision; changed catalogs refuse stale continuation. Discovery coverage is not proof of absence. includeWorkers adds saved worker details, not transcript search.", schema({"sessionId": string(200), "scope": SCOPE, "workspace": string(4000), "query": string(500), "agent": string(200), "archive": {"enum": ["all", "active", "archived"]}, "directoryRevision": string(64), "includeWorkers": {"type": "boolean"}, "offset": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}}, [])),
         "coordination.wait": ("Wait on up to eight explicit targets for a report or attention. Carry each nextCursor after consuming results; retries retain result IDs. Does not run or replay work.", schema({
             "scope": SCOPE,
             "targets": {"type": "array", "minItems": 1, "maxItems": 8, "items": schema({**target, "afterCursor": string(2048)}, ["sessionId"])},
@@ -31,6 +31,114 @@ def definitions():
         "coordination.followup": ("Send an explicit follow-up without changing selection or drafts. Agent messages to other registered roots use attributed coordination admission, including across workspaces; worker writes stay limited to the caller's own workers.", schema({**target, "text": string(100000)}, ["sessionId", "text"])),
         "coordination.interrupt": ("Request interruption of an explicit conversation or worker. A request does not prove cancellation or undo effects.", schema(target, ["sessionId"])),
     }
+
+
+def _agent_coverage(known_participants: int, unknown_participants: int) -> dict:
+    """Summarize honest participant-tracking coverage for agent-filtered discovery."""
+    total = known_participants + unknown_participants
+    complete = unknown_participants == 0
+    notice = None
+    if unknown_participants > 0:
+        noun = 'conversation' if total == 1 else 'conversations'
+        verb = (
+            'does not have complete participant history'
+            if unknown_participants == 1
+            else 'do not have complete participant history'
+        )
+        notice = (
+            f'{unknown_participants} of {total} {noun} {verb} '
+            '(participantsKnown=false), so some agent matches may be missing.'
+        )
+    return {
+        'complete': complete,
+        'totalSessions': total,
+        'knownParticipantsSessions': known_participants,
+        'unknownParticipantsSessions': unknown_participants,
+        'notice': notice,
+    }
+
+
+def _filter_and_measure_agent_candidates(directory, predicates, params, labels, agent, *, has_query=False):
+    """Filter scoped root candidates by agent and report participantsKnown coverage.
+
+    Uses ``chat_agents`` metadata-only helpers. Never opens transcripts or loads
+    cold record bodies; unadmitted native rows with no indexed worker children
+    have ``participantsKnown=False`` and are counted in SQL without decoding.
+    """
+    from . import chat_agents
+    from .history_directory import COLUMNS
+
+    fields = {'id', 'native_id', 'native_project', 'workspace', 'source', 'history_managed', 'session_kind'}
+    if has_query:
+        fields.update(('title', 'description', 'alias_id'))
+    sql, base = directory.effective(fields=fields, roots_only=True)
+    candidate_sql = sql + ', agent_candidates AS (SELECT * FROM directory_rows WHERE ' + ' AND '.join(predicates) + ')'
+    candidate_params = (*base, *params)
+
+    [matched_ids] = chat_agents.directory_matches(
+        directory, candidate_sql, candidate_params, labels,
+        [lambda terms: chat_agents.matches(terms, agent)],
+    )
+
+    cursor = directory.db.execute(
+        candidate_sql + " SELECT id,native_id,native_project,workspace,source,history_managed "
+                        "FROM agent_candidates WHERE source!='native'",
+        candidate_params,
+    )
+    col_names = [col[0] for col in cursor.description]
+    local_rows = [dict(zip(col_names, row)) for row in cursor.fetchall()]
+    local_summaries = chat_agents.directory_summaries(directory, local_rows, labels) if local_rows else {}
+    known = sum(1 for summary, _ in local_summaries.values() if summary['participantsKnown'])
+    unknown = len(local_rows) - known
+
+    if directory._native_path:
+        native_total = directory.db.execute(
+            candidate_sql + " SELECT COUNT(*) FROM agent_candidates WHERE source='native'",
+            candidate_params,
+        ).fetchone()[0]
+        if native_total > 0:
+            kind_pos = COLUMNS.index('session_kind')
+            parent_pos = COLUMNS.index('parent_id')
+            native_parent_pos = COLUMNS.index('native_parent_id')
+            live_parents = sorted({
+                value for row in directory._live_values.values()
+                if row[kind_pos] == 'worker'
+                for value in (row[parent_pos], row[native_parent_pos])
+                if value
+            })
+            child_checks = [
+                "EXISTS(SELECT 1 FROM history_native.native_rows n "
+                "WHERE n.namespace=? AND n.parent_id=a.native_id AND +n.kind='worker')",
+                "EXISTS(SELECT 1 FROM history_local_rows l "
+                "WHERE l.parent_id=a.id AND +l.session_kind='worker')",
+                "EXISTS(SELECT 1 FROM history_local_rows l "
+                "WHERE l.native_parent_id=a.native_id AND +l.session_kind='worker')",
+            ]
+            extra_params = [directory._native_namespace]
+            if live_parents:
+                encoded_parents = json.dumps(live_parents)
+                child_checks.append(
+                    "a.id IN (SELECT value FROM json_each(?)) "
+                    "OR a.native_id IN (SELECT value FROM json_each(?))"
+                )
+                extra_params.extend((encoded_parents, encoded_parents))
+            native_cursor = directory.db.execute(
+                candidate_sql
+                + " SELECT a.id,a.native_id,a.native_project,a.workspace,a.source,a.history_managed "
+                + "FROM agent_candidates a WHERE a.source='native' AND ("
+                + " OR ".join(child_checks) + ")",
+                (*candidate_params, *extra_params),
+            )
+            native_cols = [col[0] for col in native_cursor.description]
+            native_with_children = [dict(zip(native_cols, row)) for row in native_cursor.fetchall()]
+            native_known = 0
+            if native_with_children:
+                native_summaries = chat_agents.directory_summaries(directory, native_with_children, labels)
+                native_known = sum(1 for summary, _ in native_summaries.values() if summary['participantsKnown'])
+            known += native_known
+            unknown += native_total - native_known
+
+    return matched_ids, _agent_coverage(known, unknown)
 
 
 def observe_worker(worker, payload):
@@ -203,7 +311,7 @@ class Coordination:
             archived = set(self.service._state.get('conversationOrganization', {}).get('archived', {}))
             binding = [reader.observation_revision['navigation'], owner, sorted(archived),
                        {key: args.get(key) for key in
-                        ('scope', 'workspace', 'sessionId', 'query', 'archive', 'includeWorkers')}]
+                        ('scope', 'workspace', 'sessionId', 'query', 'agent', 'archive', 'includeWorkers')}]
             token = hashlib.sha256(json.dumps(binding, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
             if args.get('directoryRevision') not in (None, token):
                 raise ValueError('Saved chat directory or lookup filters changed. Restart at offset 0.')
@@ -223,9 +331,13 @@ class Coordination:
         if owner and workspace and scope != 'all' and workspace != owner.get('workspace'):
             raise ValueError('Workspace is outside the requested history scope. Use explicit scope=all for registered own-history.')
         offset, limit = args.get("offset", 0), args.get("limit", 100)
+        from . import chat_agents
         from .chat_navigation import _matches
         query = args.get('query', '').strip()
+        agent = chat_agents.normalize_filter(args.get('agent'))
         archive = args.get('archive', 'all')
+        agent_coverage = None
+        page_summaries = None
         def eligible(row):
             return ((archive == 'all' or (row['id'] in archived) == (archive == 'archived'))
                     and (not query or _matches([row.get(key) for key in
@@ -237,7 +349,20 @@ class Coordination:
             if metadata is None:
                 from .errors import AppError
                 raise AppError('Conversation not found.', 404)
-            sessions = [metadata] if (not workspace or metadata.get('workspace') == workspace) and eligible(metadata) else []
+            base_match = (not workspace or metadata.get('workspace') == workspace) and eligible(metadata)
+            if base_match:
+                page_summaries = chat_agents.summaries(self.service._state, [metadata], directory=directory)
+                summary, terms = page_summaries[metadata['id']]
+                if agent:
+                    known = 1 if summary['participantsKnown'] else 0
+                    agent_coverage = _agent_coverage(known, 1 - known)
+                    sessions = [metadata] if chat_agents.matches(terms, agent) else []
+                else:
+                    sessions = [metadata]
+            else:
+                if agent:
+                    agent_coverage = _agent_coverage(0, 0)
+                sessions = []
             sessions = sessions[offset:offset + limit + 1]
         else:
             # Scope is part of the indexed query, before offset/limit. A
@@ -261,11 +386,30 @@ class Coordination:
             if archive != 'all':
                 directory.db.create_function('discovery_archived', 1, lambda identity: int(identity in archived), deterministic=True)
                 predicates.append('discovery_archived(id)' if archive == 'archived' else 'NOT discovery_archived(id)')
-            sessions = directory.select(' AND '.join(predicates), params,
-                offset=offset, limit=limit + 1)
+            if agent:
+                matched_ids, agent_coverage = _filter_and_measure_agent_candidates(
+                    directory, predicates, params, chat_agents.catalog_labels(self.service._state),
+                    agent, has_query=bool(query),
+                )
+                if matched_ids:
+                    predicates.append('id IN (SELECT value FROM json_each(?))')
+                    params.append(json.dumps(sorted(matched_ids)))
+                    sessions = directory.select(' AND '.join(predicates), params,
+                        offset=offset, limit=limit + 1)
+                else:
+                    sessions = []
+            else:
+                sessions = directory.select(' AND '.join(predicates), params,
+                    offset=offset, limit=limit + 1)
         more = len(sessions) > limit
         sessions = sessions[:limit]
-        include_workers = args.get("includeWorkers", not bool(caller))
+        include_workers = (
+            args.get("includeWorkers") is True
+            if "includeWorkers" in args
+            else (not bool(caller) and not bool(agent))
+        )
+        if sessions and page_summaries is None:
+            page_summaries = chat_agents.summaries(self.service._state, sessions, directory=directory)
         residents = {row['id']: row for row in self.service.state['sessions']}
         items = []
         for session_number, metadata in enumerate(sessions):
@@ -284,10 +428,11 @@ class Coordination:
             task = self.task(session['id'])
             if session['id'] not in self.service.state.get('runtimeControl', {}):
                 from .state_records import load_owner
-                from .cold_display import ColdRecord
                 _, control = load_owner(self.service.db, session['id'])
-                task = ColdRecord(control or {}, self.service.db).get('task.get', {}).get('task') or {}
-            for target in [{"sessionId": session["id"]}, *({"sessionId": session["id"], "workerId": worker["id"]} for worker in session.get("workers", []) if include_workers)]:
+                raw_task = dict.get(control, 'task.get') if isinstance(control, dict) else None
+                task = raw_task.get('task') if isinstance(raw_task, dict) and isinstance(raw_task.get('task'), dict) else {}
+            workers = session.get("workers", []) if include_workers else ()
+            for target in [{"sessionId": session["id"]}, *({"sessionId": session["id"], "workerId": worker["id"]} for worker in workers)]:
                 item = self.snapshot(target, include_results=False, session=session, task=task,
                                      live=session['id'] in residents)
                 if not target.get("workerId"):
@@ -299,6 +444,7 @@ class Coordination:
                                 parentId=metadata.get('nativeParentId') or metadata.get('parentId'))
                     from .session_identity import reference
                     item['sessionRef'] = reference(metadata)
+                    item['agentSummary'] = page_summaries[metadata['id']][0]
                 if caller and session["id"] != caller:
                     permitted = session.get('sessionKind', 'root') == 'root' and not target.get("workerId")
                     modes = ["auto", "notify", "queue"]
@@ -312,8 +458,10 @@ class Coordination:
                 items.append({key: value for key, value in item.items() if key not in {"results", "identity", "wakeable"}})
                 if len(items) >= args.get("limit", 100):
                     return {"items": items, "truncated": more if not include_workers else True,
-                            "nextOffset": offset + session_number + 1 if more or include_workers else None}
-        return {"items": items, "truncated": more, "nextOffset": offset + limit if more else None}
+                            "nextOffset": offset + session_number + 1 if more or include_workers else None,
+                            **({"agentCoverage": agent_coverage} if agent_coverage is not None else {})}
+        return {"items": items, "truncated": more, "nextOffset": offset + limit if more else None,
+                **({"agentCoverage": agent_coverage} if agent_coverage is not None else {})}
 
     async def wait(self, args, caller=None):
         targets = args["targets"]
