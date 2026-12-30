@@ -8069,4 +8069,6 @@ class AppService:
         await self.recall.close()
         if getattr(self, 'status_emitter', None):
             await self.status_emitter.close()
+        if getattr(self, 'directory', None) is not None:
+            self.directory.close()
         self.db.close()
