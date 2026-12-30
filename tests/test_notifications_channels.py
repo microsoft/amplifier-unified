@@ -1844,3 +1844,530 @@ async def test_telegram_silent_flag_worker_exclusion_and_dedup_retry_after_failu
     assert len(sent_telegram) == 1
 
 
+# ---------------------------------------------------------------------------
+# 8. Surgical Follow-Up Regression Tests (Pairing Concurrency, Poller Recovery,
+#    Fail-Closed Management Origin, Bot Switch Poller Stop & Outbound Map Clear)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", ["cancel", "token_replace", "clean_start"])
+async def test_pair_start_in_flight_invalidation_discards_stale_result(
+    tmp_path: Path, monkeypatch, interruption: str
+):
+    """Fix #1a: cancel, bot token replacement, or clean_start during in-flight pairStart
+    must discard the stale getMe response without writing settings or activating pairing."""
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("AMPLIFIER_HOME", str(shared))
+    bot_a_token = "111111111:AAInFlightPairStartBotA_0123456789abcdef"
+    bot_b_token = "222222222:AAInFlightPairStartBotB_fedcba9876543210"
+
+    get_me_entered = asyncio.Event()
+    release_get_me = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/getMe"):
+            get_me_entered.set()
+            await release_get_me.wait()
+            return httpx.Response(
+                200,
+                json={"ok": True, "result": {"id": 10, "is_bot": True, "username": "stale_bot_a"}},
+            )
+        return httpx.Response(404)
+
+    n = Notifications(tmp_path / "app", shared_home=shared, http_transport=httpx.MockTransport(handler))
+    await n.set_telegram_bot_token(bot_a_token, skip_probe=True)
+    n.save({"desktop": False})
+
+    pair_task = asyncio.create_task(n.telegram_pair_start())
+    await asyncio.wait_for(get_me_entered.wait(), timeout=2.0)
+
+    if interruption == "cancel":
+        n.telegram_pair_cancel()
+    elif interruption == "token_replace":
+        await n.set_telegram_bot_token(bot_b_token, skip_probe=True)
+    elif interruption == "clean_start":
+        snapshot = n._read_snapshot(validate_delivery=False)
+        n.clean_start(snapshot)
+
+    release_get_me.set()
+    result = await pair_task
+
+    assert result["active"] is False
+    assert n._setup_pairing is None
+    pub = n.public()
+    assert pub["channels"]["telegram"]["pairingActive"] is False
+    assert pub["channels"]["telegram"]["botUsername"] != "stale_bot_a"
+    if interruption == "clean_start":
+        assert pub["desktop"] is True
+        assert pub["channels"]["telegram"]["botTokenConfigured"] is False
+        assert pub["channels"]["telegram"]["enabled"] is False
+    elif interruption == "token_replace":
+        assert _read_keys(shared / "keys.env").get(KEY_TELEGRAM_BOT_TOKEN) == bot_b_token
+        assert pub["desktop"] is False
+    else:
+        assert pub["desktop"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", ["cancel", "token_replace", "clean_start", "expired"])
+async def test_pair_poll_in_flight_invalidation_discards_stale_result_and_offset(
+    tmp_path: Path, monkeypatch, interruption: str
+):
+    """Fix #1b: cancel, bot token replacement, clean_start, or expiry while pairPoll is
+    awaiting getUpdates must discard the stale match without updating offset or settings."""
+    import hashlib
+
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("AMPLIFIER_HOME", str(shared))
+    bot_a_token = "111111111:AAInFlightPairPollBotA_0123456789abcdef"
+    bot_b_token = "222222222:AAInFlightPairPollBotB_fedcba9876543210"
+    now_clock = [1_700_000_000.0]
+
+    poll_entered = asyncio.Event()
+    release_poll = asyncio.Event()
+    sent_confirmations: list[dict] = []
+    nonce_holder: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/getMe"):
+            return httpx.Response(
+                200,
+                json={"ok": True, "result": {"id": 11, "is_bot": True, "username": "poll_race_bot"}},
+            )
+        if url.endswith("/getUpdates"):
+            poll_entered.set()
+            await release_poll.wait()
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "result": [
+                        {
+                            "update_id": 9001,
+                            "message": {
+                                "message_id": 77,
+                                "chat": {"id": 777001, "type": "private"},
+                                "from": {"id": 777001, "is_bot": False, "username": "stale_owner"},
+                                "text": f"/start {nonce_holder[0]}",
+                            },
+                        }
+                    ],
+                },
+            )
+        if url.endswith("/sendMessage"):
+            sent_confirmations.append(json.loads(request.content))
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 88}})
+        return httpx.Response(404)
+
+    n = Notifications(
+        tmp_path / "app",
+        shared_home=shared,
+        http_transport=httpx.MockTransport(handler),
+        clock=lambda: now_clock[0],
+    )
+    await n.set_telegram_bot_token(bot_a_token, skip_probe=True)
+    started = await n.telegram_pair_start()
+    nonce = started["deepLink"].split("?start=")[1]
+    nonce_holder.append(nonce)
+
+    # Verify tokenFingerprint stores SHA-256 digest only (never the raw bot token!).
+    assert n._setup_pairing is not None
+    expected_fp = hashlib.sha256(bot_a_token.encode("utf-8")).hexdigest()
+    assert n._setup_pairing["tokenFingerprint"] == expected_fp
+    assert bot_a_token not in json.dumps(n._setup_pairing)
+
+    poll_task = asyncio.create_task(n.telegram_pair_poll())
+    await asyncio.wait_for(poll_entered.wait(), timeout=2.0)
+
+    if interruption == "cancel":
+        n.telegram_pair_cancel()
+    elif interruption == "token_replace":
+        await n.set_telegram_bot_token(bot_b_token, skip_probe=True)
+    elif interruption == "clean_start":
+        snapshot = n._read_snapshot(validate_delivery=False)
+        n.clean_start(snapshot)
+    elif interruption == "expired":
+        now_clock[0] += 700.0
+
+    release_poll.set()
+    result = await poll_task
+
+    assert result["paired"] is False
+    assert result["active"] is False
+    assert result["expired"] is (interruption == "expired")
+    # Offset must NEVER advance from an invalidated getUpdates response!
+    assert n._telegram_update_offset is None
+    assert sent_confirmations == []
+    assert n._setup_pairing is None
+    pub = n.public()["channels"]["telegram"]
+    assert pub["paired"] is False
+    assert pub["chatId"] is None
+    assert pub["enabled"] is False
+
+
+@pytest.mark.asyncio
+async def test_pairing_re_reads_current_disk_config_preserving_concurrent_edits(
+    tmp_path: Path, monkeypatch
+):
+    """Fix #1c: concurrent unrelated save() edits during pairStart/pairPoll must be preserved."""
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("AMPLIFIER_HOME", str(shared))
+    get_me_entered = asyncio.Event()
+    release_get_me = asyncio.Event()
+    poll_entered = asyncio.Event()
+    release_poll = asyncio.Event()
+    nonce_holder: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/getMe"):
+            get_me_entered.set()
+            await release_get_me.wait()
+            return httpx.Response(
+                200,
+                json={"ok": True, "result": {"id": 12, "is_bot": True, "username": "merge_safe_bot"}},
+            )
+        if url.endswith("/getUpdates"):
+            poll_entered.set()
+            await release_poll.wait()
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "result": [
+                        {
+                            "update_id": 42,
+                            "message": {
+                                "message_id": 9,
+                                "chat": {"id": 555001, "type": "private"},
+                                "from": {"id": 555001, "is_bot": False, "username": "merge_owner"},
+                                "text": f"/start {nonce_holder[0]}",
+                            },
+                        }
+                    ],
+                },
+            )
+        if url.endswith("/sendMessage"):
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 10}})
+        return httpx.Response(404)
+
+    n = Notifications(tmp_path / "app", shared_home=shared, http_transport=httpx.MockTransport(handler))
+    await n.set_telegram_bot_token(TELEGRAM_TOKEN, skip_probe=True)
+
+    # Concurrent edit while pairStart awaits getMe
+    start_task = asyncio.create_task(n.telegram_pair_start())
+    await asyncio.wait_for(get_me_entered.wait(), timeout=2.0)
+    n.save({"desktop": False, "quietHours": {"enabled": True, "start": "23:00", "end": "06:00", "timezone": "UTC"}})
+    release_get_me.set()
+    started = await start_task
+    assert started["active"] is True
+    nonce_holder.append(started["deepLink"].split("?start=")[1])
+    pub_mid = n.public()
+    assert pub_mid["desktop"] is False
+    assert pub_mid["quietHours"]["enabled"] is True
+    assert pub_mid["channels"]["telegram"]["botUsername"] == "merge_safe_bot"
+
+    # Concurrent edit while pairPoll awaits getUpdates
+    poll_task = asyncio.create_task(n.telegram_pair_poll())
+    await asyncio.wait_for(poll_entered.wait(), timeout=2.0)
+    n.save({"completionBadge": True})
+    release_poll.set()
+    polled = await poll_task
+    assert polled["paired"] is True
+    pub_after = n.public()
+    assert pub_after["desktop"] is False
+    assert pub_after["completionBadge"] is True
+    assert pub_after["quietHours"]["enabled"] is True
+    assert pub_after["channels"]["telegram"]["chatId"] == "555001"
+    assert pub_after["channels"]["telegram"]["enabled"] is True
+
+
+@pytest.mark.asyncio
+async def test_two_way_poller_recovers_after_failed_pair_start_and_expired_pairing(
+    aiohttp_client, tmp_path: Path, monkeypatch
+):
+    """Fix #2: two-way poller MUST restart automatically after (a) a failed pairStart getMe probe,
+    (b) an abandoned/expired pairing via the expiry timer without another settings write, and
+    (c) an expired pairing observed by notifications.status."""
+    from amplifier_web import notifications as notifications_mod
+
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("AMPLIFIER_HOME", str(shared))
+    poll_started = asyncio.Event()
+    fail_get_me = [True]
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/getMe"):
+            if fail_get_me[0]:
+                return httpx.Response(401, json={"ok": False, "error_code": 401, "description": "Unauthorized"})
+            return httpx.Response(
+                200,
+                json={"ok": True, "result": {"id": 22, "is_bot": True, "username": "recover_bot"}},
+            )
+        if url.endswith("/getUpdates"):
+            body = json.loads(request.content)
+            if body.get("timeout", 0) > 0:
+                poll_started.set()
+                await asyncio.sleep(5)
+            return httpx.Response(200, json={"ok": True, "result": []})
+        return httpx.Response(404)
+
+    app, _, _, _ = await _make_served_app(aiohttp_client, tmp_path, httpx.MockTransport(handler))
+    service: AppService = app["service"]
+    n = service.management.notifications
+
+    try:
+        await n.set_telegram_bot_token(TELEGRAM_TOKEN, skip_probe=True)
+        await service.dispatch(
+            "notifications.configure",
+            {
+                "patch": {
+                    "channels": {
+                        "telegram": {
+                            "enabled": True,
+                            "chatId": "5001",
+                            "twoWay": {"enabled": True, "allowFrom": ["5001"]},
+                        }
+                    }
+                }
+            },
+            origin="ui",
+        )
+        assert service._telegram_poller_task is not None
+        await asyncio.wait_for(poll_started.wait(), timeout=2.0)
+
+        # (a) Failed pairStart MUST restart the poller automatically in finally!
+        poll_started.clear()
+        with pytest.raises(AppError) as exc_info:
+            await service.dispatch("notifications.telegram.pairStart", {}, origin="ui")
+        assert exc_info.value.status == 400
+        assert service._telegram_poller_task is not None
+        await asyncio.wait_for(poll_started.wait(), timeout=2.0)
+
+        # (b) Abandoned/expired pairing MUST automatically restart poller via expiry timer
+        #     with ZERO further calls or settings writes!
+        fail_get_me[0] = False
+        monkeypatch.setattr(notifications_mod, "SETUP_NONCE_TTL_SECONDS", 0.08)
+        poll_started.clear()
+        started = await service.dispatch("notifications.telegram.pairStart", {}, origin="ui")
+        assert started["result"]["active"] is True
+        assert service._telegram_poller_task is None
+        assert service._telegram_pairing_expiry_task is not None
+
+        # Wait ONLY for the expiry timer to fire and restart the poller.
+        await asyncio.wait_for(poll_started.wait(), timeout=2.0)
+        assert service._telegram_poller_task is not None
+        assert n._setup_pairing is None
+        assert service._telegram_pairing_expiry_task is None
+
+        # (c) notifications.status reconciles immediately when an expired pairing clears!
+        monkeypatch.setattr(notifications_mod, "SETUP_NONCE_TTL_SECONDS", 600)
+        now_clock = [1_700_000_000.0]
+        n._clock = lambda: now_clock[0]
+        poll_started.clear()
+        started2 = await service.dispatch("notifications.telegram.pairStart", {}, origin="ui")
+        assert started2["result"]["active"] is True
+        assert service._telegram_poller_task is None
+        assert service._telegram_pairing_expiry_task is not None
+
+        now_clock[0] += 601.0
+        st = await service.dispatch("notifications.status", {}, origin="ui")
+        assert st["result"]["channels"]["telegram"]["pairingActive"] is False
+        assert service._telegram_poller_task is not None
+        assert service._telegram_pairing_expiry_task is None
+        await asyncio.wait_for(poll_started.wait(), timeout=2.0)
+    finally:
+        await service.stop_notification_poller()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_source", [None, {}])
+async def test_management_boundary_fails_closed_on_missing_or_empty_origin(
+    aiohttp_client, tmp_path: Path, monkeypatch, bad_source
+):
+    """Fix #3: direct management.perform() calls with source=None or source={} MUST fail closed
+    with 403 on routing (server, twoWay, chatId), credential, and pair* mutations."""
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("AMPLIFIER_HOME", str(shared))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/getMe"):
+            return httpx.Response(200, json={"ok": True, "result": {"id": 9, "is_bot": True, "username": "m_bot"}})
+        return httpx.Response(200, json={"ok": True, "result": {}})
+
+    app, _, _, _ = await _make_served_app(aiohttp_client, tmp_path, httpx.MockTransport(handler))
+    service: AppService = app["service"]
+    n = service.management.notifications
+    await n.set_telegram_bot_token(TELEGRAM_TOKEN, skip_probe=True)
+
+    forbidden_calls = [
+        # Routing mutations (server, chatId, twoWay)
+        ("notifications.save", {"patch": {"server": "https://evil.example"}}),
+        ("notifications.configure", {"server": "https://evil.example"}),
+        ("notifications.save", {"patch": {"channels": {"ntfy": {"server": "https://evil.example"}}}}),
+        ("notifications.configure", {"patch": {"channels": {"ntfy": {"server": "https://evil.example"}}}}),
+        ("notifications.save", {"patch": {"channels": {"telegram": {"chatId": "999999"}}}}),
+        ("notifications.configure", {"patch": {"channels": {"telegram": {"chatId": "999999"}}}}),
+        ("notifications.save", {"patch": {"channels": {"telegram": {"twoWay": {"enabled": True}}}}}),
+        ("notifications.configure", {"patch": {"channels": {"telegram": {"twoWay": {"dmPolicy": "pairing"}}}}}),
+        ("notifications.configure", {"patch": {"channels": {"telegram": {"twoWay": {"allowFrom": ["999"]}}}}}),
+        ("notifications.configure", {"patch": {"channels": {"telegram": {"twoWay": {"defaultSessionId": "s-1"}}}}}),
+        # Credential mutations
+        ("notifications.save", {"patch": {"topic": NTFY_TOPIC_CANARY}}),
+        ("notifications.save", {"patch": {"token": NTFY_TOKEN_CANARY}}),
+        ("notifications.configure", {"patch": {"botToken": TELEGRAM_TOKEN}}),
+        # Pairing actions
+        ("notifications.telegram.pairStart", {}),
+        ("notifications.telegram.pairPoll", {}),
+        ("notifications.telegram.pairCancel", {}),
+        ("notifications.telegram.approvePairing", {"code": "ABCD2345", "approve": True}),
+    ]
+    for action, args in forbidden_calls:
+        with pytest.raises(AppError) as exc_info:
+            await service.management.perform(action, args, source=bad_source)
+        assert exc_info.value.status == 403, f"Expected 403 for {action}({args}) with source={bad_source!r}"
+
+    # Safe non-routing presentation mutation still works without origin, and ui origin succeeds on routing.
+    safe_pub = await service.management.perform(
+        "notifications.save", {"patch": {"completionBadge": True}}, source=bad_source
+    )
+    assert safe_pub["completionBadge"] is True
+    ui_pub = await service.management.perform(
+        "notifications.save",
+        {"patch": {"channels": {"telegram": {"chatId": "5001"}}}},
+        source={"origin": "ui"},
+    )
+    assert ui_pub["channels"]["telegram"]["chatId"] == "5001"
+
+
+@pytest.mark.asyncio
+async def test_bot_token_replace_and_clear_stop_poller_before_reset_and_clear_outbound_map(
+    aiohttp_client, tmp_path: Path, monkeypatch
+):
+    """Fix #4b: replacing or clearing the Telegram bot token via /api/notifications/credentials
+    MUST stop the running two-way poller BEFORE resetting _telegram_update_offset and clear
+    _outbound_map (in-memory and on disk) so replies can never misroute across bots."""
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("AMPLIFIER_HOME", str(shared))
+    bot_a_token = "111111111:AABotTokenOrderA_0123456789abcdef"
+    bot_b_token = "222222222:AABotTokenOrderB_fedcba9876543210"
+    poll_started = asyncio.Event()
+    events: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/getMe"):
+            if bot_b_token in url:
+                return httpx.Response(200, json={"ok": True, "result": {"id": 2, "is_bot": True, "username": "bot_b"}})
+            return httpx.Response(401, json={"ok": False, "error_code": 401, "description": "Unauthorized"})
+        if url.endswith("/sendMessage"):
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 7001}})
+        if url.endswith("/getUpdates"):
+            body = json.loads(request.content)
+            if body.get("timeout", 0) > 0:
+                poll_started.set()
+                await asyncio.sleep(5)
+            return httpx.Response(200, json={"ok": True, "result": []})
+        return httpx.Response(404)
+
+    app, client, browser_headers, _ = await _make_served_app(
+        aiohttp_client, tmp_path, httpx.MockTransport(handler)
+    )
+    service: AppService = app["service"]
+    n = service.management.notifications
+
+    try:
+        sid = await _create_session(service, "Bot A Chat")
+        await n.set_telegram_bot_token(bot_a_token, skip_probe=True)
+        await service.dispatch(
+            "notifications.configure",
+            {
+                "patch": {
+                    "channels": {
+                        "telegram": {
+                            "enabled": True,
+                            "chatId": "5001",
+                            "twoWay": {"enabled": True, "allowFrom": ["5001"]},
+                        }
+                    }
+                }
+            },
+            origin="ui",
+        )
+        await asyncio.wait_for(poll_started.wait(), timeout=2.0)
+
+        # Record outbound message map entry and non-None polling cursor from Bot A.
+        await n.dispatch(NotificationEvent(kind="completed", event_id="ev-bot-a", session_id=sid, title="Bot A"))
+        n._telegram_update_offset = 5001
+        assert ("5001", "7001") in n._outbound_map
+        assert n._last_alerted_session_id == sid
+        assert n._message_map_path.exists()
+
+        # Observe strict ordering: stop_notification_poller MUST finish BEFORE set_telegram_bot_token runs!
+        orig_stop = service.stop_notification_poller
+        orig_set_token = n.set_telegram_bot_token
+
+        async def traced_stop():
+            await orig_stop()
+            events.append("stop_done")
+
+        async def traced_set_token(*args, **kwargs):
+            events.append("set_token_start")
+            assert service._telegram_poller_task is None
+            return await orig_set_token(*args, **kwargs)
+
+        monkeypatch.setattr(service, "stop_notification_poller", traced_stop)
+        monkeypatch.setattr(n, "set_telegram_bot_token", traced_set_token)
+
+        # 1. Replace token with Bot B -> poller stopped FIRST, outbound map + cursor cleared, poller restarted!
+        poll_started.clear()
+        resp = await client.post(
+            "/api/notifications/credentials",
+            headers=browser_headers,
+            json={"channel": "telegram", "botToken": bot_b_token, "skipProbe": False},
+        )
+        assert resp.status == 200
+        assert events == ["stop_done", "set_token_start"]
+        assert n._outbound_map == {}
+        assert n._last_alerted_session_id is None
+        assert not n._message_map_path.exists()
+        assert n._telegram_update_offset is None
+        assert service._telegram_poller_task is not None
+        await asyncio.wait_for(poll_started.wait(), timeout=2.0)
+
+        # 2. Failed token replacement MUST still restart the existing poller cleanly!
+        events.clear()
+        poll_started.clear()
+        bad_resp = await client.post(
+            "/api/notifications/credentials",
+            headers=browser_headers,
+            json={"channel": "telegram", "botToken": "999999999:AAInvalidTokenThatFailsGetMe_12345"},
+        )
+        assert bad_resp.status == 400
+        assert service._telegram_poller_task is not None
+        await asyncio.wait_for(poll_started.wait(), timeout=2.0)
+
+        # 3. Clearing token stops poller BEFORE clearing map/cursor and leaves poller stopped.
+        events.clear()
+        await n.dispatch(NotificationEvent(kind="completed", event_id="ev-bot-b", session_id=sid, title="Bot B"))
+        assert ("5001", "7001") in n._outbound_map
+        clear_resp = await client.post(
+            "/api/notifications/credentials",
+            headers=browser_headers,
+            json={"channel": "telegram", "botToken": ""},
+        )
+        assert clear_resp.status == 200
+        assert events == ["stop_done", "set_token_start"]
+        assert n._outbound_map == {}
+        assert n._last_alerted_session_id is None
+        assert not n._message_map_path.exists()
+        assert n._telegram_update_offset is None
+        assert service._telegram_poller_task is None
+    finally:
+        await service.stop_notification_poller()
+
+
+

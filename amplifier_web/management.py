@@ -1989,14 +1989,19 @@ class Management:
                             current['configurationBusy'] = False
                         self.service._publish_progress(session_ids={session['id']}, record_only=True)
         elif action in {'notifications.get', 'notifications.status'}:
+            had_setup_pairing = self.notifications._setup_pairing is not None
             public = self.notifications.public()
             await self.publish(notificationSettings=public)
+            if had_setup_pairing and self.notifications._setup_pairing is None:
+                reconcile = getattr(self.service, 'reconcile_notification_poller', None)
+                if callable(reconcile):
+                    reconcile()
             return public
         elif action in {'notifications.save', 'notifications.configure'}:
             from .errors import AppError
             from .notifications import contains_routing_fields, contains_secret_fields
             origin = (source or {}).get('origin')
-            is_non_human = source is not None and origin not in {'ui', 'user'}
+            is_non_human = origin not in {'ui', 'user'}
             patch = args['patch'] if isinstance(args.get('patch'), dict) else {
                 k: v for k, v in args.items() if k != 'patch'
             }
@@ -2040,7 +2045,12 @@ class Management:
             stop_poller = getattr(self.service, 'stop_notification_poller', None)
             if callable(stop_poller):
                 await stop_poller()
-            result = await self.notifications.telegram_pair_start()
+            try:
+                result = await self.notifications.telegram_pair_start()
+            finally:
+                reconcile = getattr(self.service, 'reconcile_notification_poller', None)
+                if callable(reconcile):
+                    reconcile()
             await self.publish(notificationSettings=self.notifications.public())
             return result
         elif action == 'notifications.telegram.pairPoll':

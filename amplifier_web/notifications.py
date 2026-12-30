@@ -9,6 +9,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import errno
+import hashlib
 import json
 import logging
 import os
@@ -40,8 +41,12 @@ from .host.config import (
 from .shared_settings import atomic_write
 
 _LOG = logging.getLogger(__name__)
-_WINDOWS = os.name == "nt"
 _TELEGRAM_URL_TOKEN_RE = re.compile(r"/bot\d{5,20}:[A-Za-z0-9_-]{20,128}(?=/|$|\?)")
+
+
+def _token_fingerprint(token: str) -> str:
+    """Return a non-secret SHA-256 hex digest of a Telegram bot token (never the token itself)."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest() if token else ""
 
 
 def _redact_telegram_url(value: Any) -> Any:
@@ -452,7 +457,7 @@ def _write_notify_keys(
     to_set = {k: v for k, v in updates.items() if v}
     to_remove = {k for k, v in updates.items() if not v}
 
-    if _WINDOWS and to_set:
+    if os.name == "nt" and to_set:
         validate_key_environment(to_set)
 
     # If we are only removing keys and keys.env does not exist, clean memory only.
@@ -471,7 +476,7 @@ def _write_notify_keys(
         raise ValueError("Refusing to use a symlinked secret lock file.")
 
     with ExitStack() as stack:
-        if _WINDOWS:
+        if os.name == "nt":
             from .windows_files import directory
 
             pinned = stack.enter_context(directory(keys_path.parent, owned_root=owned_root, create=True))
@@ -489,7 +494,7 @@ def _write_notify_keys(
             _prepare_posix_lock(lock_path)
 
         stack.enter_context(FileLock(str(lock_path), timeout=10))
-        if _WINDOWS:
+        if os.name == "nt":
             try:
                 existing_raw = pinned.read_private(keys_path.name, limit=1024 * 1024).decode("utf-8")
                 lines = existing_raw.splitlines()
@@ -522,7 +527,7 @@ def _write_notify_keys(
         text = ("\n".join(kept) + "\n") if kept else ""
 
         with _KEY_ENV_LOCK:
-            if _WINDOWS:
+            if os.name == "nt":
                 pinned.publish_private(keys_path.name, text.encode("utf-8"), replace=True)
             else:
                 atomic_write(keys_path, text, private=True)
@@ -798,6 +803,10 @@ class Notifications:
         self._dedup: OrderedDict[tuple[str, str, str], float] = OrderedDict()
         # Per-channel health summary: {at, status, errorCode, detail}
         self._last_delivery: dict[str, dict[str, Any]] = {}
+        # Monotonic epoch incremented on clean_start(), set_telegram_bot_token(),
+        # telegram_pair_cancel(), and new telegram_pair_start() calls so stale in-flight
+        # pairing probes/polls cannot overwrite concurrent changes or clean start.
+        self._state_epoch: int = 0
         # Active 2-stroke Telegram owner setup pairing state (in-memory, 10m TTL).
         self._setup_pairing: dict[str, Any] | None = None
         # Pending two-way DM pairing requests keyed by 8-char code (1h TTL, max 3).
@@ -834,7 +843,7 @@ class Notifications:
     # ------------------------------------------------------------------
 
     def _read_raw(self) -> dict[str, Any]:
-        if _WINDOWS:
+        if os.name == "nt":
             from . import windows_files
 
             try:
@@ -1018,10 +1027,17 @@ class Notifications:
         state = self._setup_pairing
         if not state:
             return False
-        if self._clock() > state["expiresAt"]:
+        if self._clock() >= state["expiresAt"]:
             self._setup_pairing = None
             return False
         return True
+
+    def setup_pairing_expires_at(self) -> float | None:
+        """Return the active setup pairing expiresAt timestamp, or None if inactive/expired."""
+        if not self._has_active_setup_pairing():
+            return None
+        assert self._setup_pairing is not None
+        return float(self._setup_pairing["expiresAt"])
 
     def _prune_dm_pairings(self) -> None:
         now = self._clock()
@@ -1511,6 +1527,15 @@ class Notifications:
     # Write-only credential management (called from browser-only HTTP route)
     # ------------------------------------------------------------------
 
+    def _clear_outbound_map(self) -> None:
+        self._outbound_map.clear()
+        self._last_alerted_session_id = None
+        try:
+            if self._message_map_path.exists() and not self._message_map_path.is_symlink():
+                self._message_map_path.unlink()
+        except OSError:
+            pass
+
     async def set_telegram_bot_token(
         self,
         bot_token: str | None,
@@ -1519,7 +1544,10 @@ class Notifications:
     ) -> dict[str, Any]:
         """Validate, optionally probe getMe, and store/clear Telegram bot token in keys.env."""
         if bot_token is None or bot_token == "":
+            self._state_epoch += 1
             self._setup_pairing = None
+            self._dm_pairings.clear()
+            self._clear_outbound_map()
             self._telegram_update_offset = None
             self._two_way_watermark = None
             self._backlog_synced = False
@@ -1552,8 +1580,11 @@ class Notifications:
         if bot_username is not None:
             normalized["channels"]["telegram"]["botUsername"] = bot_username
         self._persist_v2(raw, normalized, key_updates={KEY_TELEGRAM_BOT_TOKEN: cleaned})
-        # Reset polling cursor & pairing state whenever the bot token is set/replaced.
+        # Reset polling cursor, pairing state, and outbound routing map whenever the bot token is set/replaced.
+        self._state_epoch += 1
         self._setup_pairing = None
+        self._dm_pairings.clear()
+        self._clear_outbound_map()
         self._telegram_update_offset = None
         self._two_way_watermark = None
         self._backlog_synced = False
@@ -1636,7 +1667,7 @@ class Notifications:
         return self._read_snapshot(validate_delivery=True)
 
     def _read_snapshot(self, *, validate_delivery: bool = True) -> dict[str, Any]:
-        if _WINDOWS:
+        if os.name == "nt":
             from .clean_start_reset import private_snapshot
 
             snapshot = private_snapshot(self.path, self.path.parent.parent)
@@ -1749,20 +1780,15 @@ class Notifications:
             {k: None for k in NOTIFY_ENV_KEYS},
         )
 
+        self._state_epoch += 1
         self._setup_pairing = None
         self._dm_pairings.clear()
-        self._outbound_map.clear()
-        self._last_alerted_session_id = None
+        self._clear_outbound_map()
         self._last_delivery.clear()
         self._dedup.clear()
         self._telegram_update_offset = None
         self._two_way_watermark = None
         self._backlog_synced = False
-        try:
-            if self._message_map_path.exists() and not self._message_map_path.is_symlink():
-                self._message_map_path.unlink()
-        except OSError:
-            pass
 
         if not expected["present"]:
             return self.public()
@@ -2045,22 +2071,40 @@ class Notifications:
         secrets = self._read_secrets(raw)
         bot_token = secrets["telegramBotToken"]
         if not bot_token:
+            self._setup_pairing = None
             raise ValueError("Configure a Telegram bot token in Amplifier settings before pairing.")
 
+        # Clear any prior setup pairing and capture (epoch, nonce, token_fp) BEFORE awaiting Telegram.
+        self._setup_pairing = None
+        self._state_epoch += 1
+        captured_epoch = self._state_epoch
+        captured_token_fp = _token_fingerprint(bot_token)
+        nonce = "amp_" + _secrets.token_urlsafe(16)
+
         bot_username = await self._probe_telegram_get_me(bot_token)
-        # Persist discovered botUsername (preserving/migrating any legacy v1 ntfy keys).
-        normalized = self._normalize_v2(raw)
+
+        # Re-verify epoch and token fingerprint AFTER the await; discard cleanly if invalidated
+        # by cancel, bot token replacement, clean_start, or a newer pairStart.
+        current_raw = self._read_raw()
+        current_secrets = self._read_secrets(current_raw)
+        current_token_fp = _token_fingerprint(current_secrets["telegramBotToken"])
+        if self._state_epoch != captured_epoch or current_token_fp != captured_token_fp:
+            return {"active": False, "cancelled": True}
+
+        # Re-read and update ONLY the current on-disk config (never persist a pre-await snapshot!).
+        normalized = self._normalize_v2(current_raw)
         if normalized["channels"]["telegram"]["botUsername"] != bot_username:
             normalized["channels"]["telegram"]["botUsername"] = bot_username
-            self._persist_v2(raw, normalized)
+            self._persist_v2(current_raw, normalized)
 
-        nonce = "amp_" + _secrets.token_urlsafe(16)
         deep_link = f"https://t.me/{bot_username}?start={nonce}"
         qr_svg = _generate_qr_svg(deep_link)
         now = self._clock()
         expires_at = now + SETUP_NONCE_TTL_SECONDS
         self._setup_pairing = {
             "nonce": nonce,
+            "epoch": captured_epoch,
+            "tokenFingerprint": captured_token_fp,
             "botUsername": bot_username,
             "deepLink": deep_link,
             "qrSvg": qr_svg,
@@ -2081,7 +2125,7 @@ class Notifications:
         state = self._setup_pairing
         if not state:
             return {"paired": False, "active": False, "expired": False}
-        if self._clock() > state["expiresAt"]:
+        if self._clock() >= state["expiresAt"]:
             self._setup_pairing = None
             return {"paired": False, "active": False, "expired": True}
 
@@ -2091,6 +2135,15 @@ class Notifications:
         if not bot_token:
             self._setup_pairing = None
             raise ValueError("Configure a Telegram bot token in Amplifier settings before pairing.")
+
+        captured_epoch = state.get("epoch", self._state_epoch)
+        captured_nonce = state["nonce"]
+        captured_token_fp = _token_fingerprint(bot_token)
+        if self._state_epoch != captured_epoch or (
+            state.get("tokenFingerprint") and state["tokenFingerprint"] != captured_token_fp
+        ):
+            self._setup_pairing = None
+            return {"paired": False, "active": False, "expired": False}
 
         channel = self.channels["telegram"]
         assert isinstance(channel, TelegramChannel)
@@ -2111,8 +2164,25 @@ class Notifications:
                     )
                     raise AppError(_safe_detail(code), 400, code=code)
 
+                # Re-verify epoch, nonce, token fingerprint, and expiry AFTER awaiting Telegram
+                # before updating _telegram_update_offset or persisting any settings!
+                current_state = self._setup_pairing
+                current_raw = self._read_raw()
+                current_secrets = self._read_secrets(current_raw)
+                current_token_fp = _token_fingerprint(current_secrets["telegramBotToken"])
+                if (
+                    current_state is None
+                    or self._state_epoch != captured_epoch
+                    or current_state.get("nonce") != captured_nonce
+                    or current_token_fp != captured_token_fp
+                ):
+                    return {"paired": False, "active": False, "expired": False}
+                if self._clock() >= current_state["expiresAt"]:
+                    self._setup_pairing = None
+                    return {"paired": False, "active": False, "expired": True}
+
                 updates = data.get("result") if isinstance(data.get("result"), list) else []
-                expected_text = f"/start {state['nonce']}"
+                expected_text = f"/start {captured_nonce}"
                 matched_chat_id: str | None = None
                 matched_owner_id: str | None = None
                 matched_owner_label: str | None = None
@@ -2147,7 +2217,7 @@ class Notifications:
 
                 if max_update_id is not None:
                     next_offset = max_update_id + 1
-                    state["updateOffset"] = next_offset
+                    current_state["updateOffset"] = next_offset
                     self._telegram_update_offset = next_offset
 
                 if matched_chat_id is None or matched_owner_id is None:
@@ -2155,14 +2225,15 @@ class Notifications:
                         "paired": False,
                         "active": True,
                         "expired": False,
-                        "botUsername": state["botUsername"],
-                        "deepLink": state["deepLink"],
-                        "expiresAt": state["expiresAt"],
+                        "botUsername": current_state["botUsername"],
+                        "deepLink": current_state["deepLink"],
+                        "expiresAt": current_state["expiresAt"],
                     }
 
-                bot_username = state["botUsername"]
-                # Atomically save paired chatId, ownerLabel, allowlist, and enable Telegram.
-                normalized = self._normalize_v2(raw)
+                bot_username = current_state["botUsername"]
+                # Atomically apply only the pairing fields onto CURRENT on-disk configuration
+                # (never persisting a pre-await snapshot!).
+                normalized = self._normalize_v2(current_raw)
                 tg = normalized["channels"]["telegram"]
                 tg["chatId"] = matched_chat_id
                 tg["ownerLabel"] = matched_owner_label
@@ -2170,8 +2241,8 @@ class Notifications:
                 tg["enabled"] = True
                 tg["twoWay"]["allowFrom"] = [matched_owner_id]
                 tg["twoWay"]["dmPolicy"] = "allowlist"
-                self.validate_delivery(normalized, secrets=secrets)
-                self._persist_v2(raw, normalized)
+                self.validate_delivery(normalized, secrets=current_secrets)
+                self._persist_v2(current_raw, normalized)
                 self._setup_pairing = None
 
                 # Send friendly confirmation message in Telegram (best-effort).
@@ -2195,6 +2266,7 @@ class Notifications:
 
     def telegram_pair_cancel(self) -> dict[str, Any]:
         """Cancel active setup pairing state."""
+        self._state_epoch += 1
         self._setup_pairing = None
         return {"cancelled": True, "active": False}
 
@@ -2202,14 +2274,18 @@ class Notifications:
     # Opt-in Two-Way Telegram Inbound Handling & Pairing Approval
     # ------------------------------------------------------------------
 
-    def should_run_two_way_poller(self) -> bool:
-        if self._has_active_setup_pairing():
-            return False
+    def is_two_way_configured(self) -> bool:
+        """Return True if Telegram two-way polling is enabled and a bot token is present."""
         raw = self._read_raw()
         config = self._normalize_v2(raw)
         secrets = self._read_secrets(raw)
         tg = config["channels"]["telegram"]
         return bool(tg["enabled"] and tg["twoWay"]["enabled"] and secrets["telegramBotToken"])
+
+    def should_run_two_way_poller(self) -> bool:
+        if self._has_active_setup_pairing():
+            return False
+        return self.is_two_way_configured()
 
     def _mint_dm_pairing_code(self) -> str:
         for _ in range(32):
@@ -2641,9 +2717,20 @@ def install_routes(app: Any) -> None:
             skip_probe = payload.get("skipProbe", False)
             if type(skip_probe) is not bool:
                 raise AppError("skipProbe must be true or false.", 400)
-            result = await notifications.set_telegram_bot_token(
-                payload["botToken"], skip_probe=skip_probe
-            )
+            stop_poller = getattr(service, "stop_notification_poller", None)
+            reconcile = getattr(service, "reconcile_notification_poller", None)
+            try:
+                # Stop the running two-way poller BEFORE resetting _telegram_update_offset
+                # and clearing _outbound_map so an in-flight poll cannot restore the old bot's
+                # offset or misroute replies across bots.
+                if callable(stop_poller):
+                    await stop_poller()
+                result = await notifications.set_telegram_bot_token(
+                    payload["botToken"], skip_probe=skip_probe
+                )
+            finally:
+                if callable(reconcile):
+                    reconcile()
         elif channel == "ntfy":
             extra = set(payload) - {"channel", "topic", "token"}
             if extra:
@@ -2654,19 +2741,15 @@ def install_routes(app: Any) -> None:
                 topic=payload["topic"] if "topic" in payload else ...,
                 token=payload["token"] if "token" in payload else ...,
             )
+            reconcile = getattr(service, "reconcile_notification_poller", None)
+            if callable(reconcile):
+                reconcile()
         else:
             raise AppError("Unsupported notification channel.", 400)
 
         async with service.lock:
             service.state["notificationSettings"] = result["notificationSettings"]
             service._publish_changes(globals={"notificationSettings"})
-        if channel == "telegram":
-            stop_poller = getattr(service, "stop_notification_poller", None)
-            if callable(stop_poller):
-                await stop_poller()
-        reconcile = getattr(service, "reconcile_notification_poller", None)
-        if callable(reconcile):
-            reconcile()
         return web.json_response(
             {"accepted": True, **result},
             headers={"Cache-Control": "no-store"},

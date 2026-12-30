@@ -676,6 +676,8 @@ class AppService:
         self.update_manager = None
         self.management = None
         self._telegram_poller_task = None
+        self._telegram_pairing_expiry_task = None
+        self._telegram_pairing_expiry_at = None
         self.smart_tools = None
         self.computers = Computers(self)
         self._deep_verification_grants: set[str] = set()
@@ -7476,27 +7478,91 @@ class AppService:
             if claimed or previous!=bool(session.get('configurationPending')):self._publish_progress(session_ids={identity}, record_only=True)
         if claimed:await self._refresh_claimed_configuration(*claimed)
 
+    def _cancel_telegram_pairing_expiry_task(self):
+        task = self._telegram_pairing_expiry_task
+        self._telegram_pairing_expiry_task = None
+        self._telegram_pairing_expiry_at = None
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    def _schedule_telegram_pairing_expiry(self, expires_at):
+        if self._close_started or not self.management or expires_at is None:
+            self._cancel_telegram_pairing_expiry_task()
+            return
+        current = self._telegram_pairing_expiry_task
+        if (
+            current is not None
+            and not current.done()
+            and self._telegram_pairing_expiry_at == expires_at
+        ):
+            return
+        self._cancel_telegram_pairing_expiry_task()
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        notifications = self.management.notifications
+        self._telegram_pairing_expiry_at = expires_at
+
+        async def _wait_and_reconcile():
+            try:
+                while not self._close_started:
+                    remaining = float(expires_at) - float(notifications._clock())
+                    if remaining <= 0:
+                        break
+                    await asyncio.sleep(remaining)
+                if not self._close_started:
+                    self.reconcile_notification_poller()
+            except asyncio.CancelledError:
+                raise
+            finally:
+                if self._telegram_pairing_expiry_task is asyncio.current_task():
+                    self._telegram_pairing_expiry_task = None
+                    self._telegram_pairing_expiry_at = None
+
+        self._telegram_pairing_expiry_task = asyncio.create_task(_wait_and_reconcile())
+
     def reconcile_notification_poller(self):
         """Start or stop the background Telegram two-way long-poll task per current config."""
         if self._close_started or not self.management:
             return
-        should_run = self.management.notifications.should_run_two_way_poller()
+        notifications = self.management.notifications
+        should_run = notifications.should_run_two_way_poller()
         current = self._telegram_poller_task
         if should_run:
+            self._cancel_telegram_pairing_expiry_task()
             if current is None or current.done():
                 try:
                     asyncio.get_running_loop()
                 except RuntimeError:
                     return
                 self._telegram_poller_task = asyncio.create_task(
-                    self.management.notifications.run_two_way_poller(self)
+                    notifications.run_two_way_poller(self)
                 )
-        elif current is not None and not current.done():
-            current.cancel()
-            self._telegram_poller_task = None
+        else:
+            if current is not None:
+                if not current.done():
+                    current.cancel()
+                self._telegram_poller_task = None
+            expires_at = notifications.setup_pairing_expires_at()
+            if expires_at is not None and notifications.is_two_way_configured():
+                self._schedule_telegram_pairing_expiry(expires_at)
+            else:
+                self._cancel_telegram_pairing_expiry_task()
 
     async def stop_notification_poller(self):
-        """Cleanly cancel and await the Telegram two-way long-poll task on shutdown."""
+        """Cleanly cancel and await the Telegram two-way long-poll and pairing-expiry tasks."""
+        expiry_task = self._telegram_pairing_expiry_task
+        self._telegram_pairing_expiry_task = None
+        self._telegram_pairing_expiry_at = None
+        if (
+            expiry_task is not None
+            and not expiry_task.done()
+            and expiry_task is not asyncio.current_task()
+        ):
+            expiry_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await expiry_task
         task = self._telegram_poller_task
         self._telegram_poller_task = None
         if task is not None and not task.done():
