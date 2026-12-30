@@ -32,16 +32,19 @@ it for an unchanged dependency set. A failed lookup is explicit; neither GitHub'
 Latest marker nor another channel is a fallback. End users need no GitHub account,
 CLI, API access or package-registry connection.
 
-For the [hosted application release](../RELEASING.md), merging the authored
-release request expresses that recommendation conditional on all declared
-platform checks and the original installed-package smoke passing. The hosted
-owner publishes immutable compositions first, checks their exact public recipes
-on native runners, then advances all three channels in one catalog commit. It
-retains the original catalog parent and refuses a competing write. This removes
-an unnecessary intermediate Experimental promotion from the routine app path;
-explicit native/installer trials can still use the staged promotion path. Runtime
-compatibility and installed native replacement evidence remain required where
-their inputs change.
+For the [hosted application release](../RELEASING.md), automatic delivery
+publishes immutable compositions first, checks their exact public recipes on
+native runners, confirms the original installed-package smoke, and advances
+**Experimental** across all declared platforms in one catalog commit. It retains
+the original catalog parent and refuses a competing write. **Preview** and **Recommended** advance through staged promotion
+(`.github/workflows/promote-release-channels.yml` /
+`scripts/release_delivery.py promote-staged` or
+`scripts/promote_release_channel.py`) once their qualification or soak gates
+pass, or via an explicit `channels` override on `workflow_dispatch` when a
+maintainer or release owner intentionally promotes multiple channels together
+(legacy old-reader advertisement runs whenever **Recommended** is promoted).
+Runtime compatibility and installed native replacement evidence remain required
+where their inputs change.
 
 The recipe binds the declared supported runtime as well as the application. A new
 runtime can retain the same application. Custom sources and authored pins keep

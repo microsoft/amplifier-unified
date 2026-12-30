@@ -858,7 +858,7 @@ def check_runtime_contract(root, api, *, delivery_mode='auto-retain-runtime',
     from amplifier_web import consumer_bundles as bundles
     from amplifier_web import consumer_composition as composition
     from scripts.consumer_release_handoff import delivery_policy
-    from scripts.release_delivery import channels, read_asset
+    from scripts.release_delivery import channels, read_asset, retention_basis
 
     payload = api.call('contents/channels.json?ref=release-channels')
     if not isinstance(payload, dict) or payload.get('encoding') != 'base64' or not isinstance(payload.get('content'), str):
@@ -866,16 +866,16 @@ def check_runtime_contract(root, api, *, delivery_mode='auto-retain-runtime',
     raw_catalog = base64.b64decode(payload['content'])
     listing = channels.catalog(channels.decode(raw_catalog))
     declared_targets, independent = delivery_policy(root)
-    recommended = listing['channels'].get('recommended') or {}
-    if independent and set(recommended) != set(declared_targets):
-        missing = sorted(set(declared_targets) - set(recommended))
-        extra = sorted(set(recommended) - set(declared_targets))
+    basis_channel, basis_entries = retention_basis(listing)
+    if independent and set(basis_entries) != set(declared_targets):
+        missing = sorted(set(declared_targets) - set(basis_entries))
+        extra = sorted(set(basis_entries) - set(declared_targets))
         raise ValueError(
-            f'Recommended channel targets differ from declared targets (missing={missing}, extra={extra}); '
+            f'{basis_channel.capitalize()} channel targets differ from declared targets (missing={missing}, extra={extra}); '
             'cannot safely auto-retain promoted runtimes.'
         )
-    if not recommended:
-        raise ValueError('Recommended channel has no promoted runtimes to retain.')
+    if not basis_entries:
+        raise ValueError(f'{basis_channel.capitalize()} channel has no promoted runtimes to retain.')
 
     base_read = read or channels.read_public
     retrying_read = lambda url, *, limit: _read_public_with_retry(url, limit=limit, read=base_read, sleep=sleep)
@@ -883,8 +883,8 @@ def check_runtime_contract(root, api, *, delivery_mode='auto-retain-runtime',
     read_py = fetch_pyproject or (lambda rev: _fetch_repo_pyproject(api, rev))
     promoted_pyprojects = {}
     checked_targets = {}
-    for target in sorted(recommended):
-        chosen = recommended[target]
+    for target in sorted(basis_entries):
+        chosen = basis_entries[target]
         recipe = composition.validate_recipe(
             channels.decode(read_asset(chosen, read=retrying_read)),
             target=target,
@@ -918,7 +918,7 @@ def check_runtime_contract(root, api, *, delivery_mode='auto-retain-runtime',
             _write_step_summary(f'### Retained runtime contract mismatch\n\n{message}\n')
             raise ValueError(message)
         checked_targets[target] = recipe['version']
-    return {'status': 'compatible', 'deliveryMode': delivery_mode, 'targets': checked_targets}
+    return {'status': 'compatible', 'deliveryMode': delivery_mode, 'basisChannel': basis_channel, 'targets': checked_targets}
 
 
 def main():

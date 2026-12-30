@@ -91,16 +91,22 @@ per-target recipe sequences need not match. An OS-specific app fix still receive
 a recipe and native smoke on every target; compatible runtime packages keep their
 exact existing bytes and signing proof.
 
-The routine hosted delivery freezes its public runtime selections and sequence
-once, publishes the six compositions, and runs the same native package checks
-against their exact public recipes before changing any channel. Its merged
-release request is the release owner's conditional recommendation. On all-target
-and original installed-package smoke success, it updates Experimental, Preview
-and Recommended together in one fast-forward and verifies ordinary public
-readback. This removes an intermediate partial Experimental transition from the
-routine path. The following staged path remains useful for an explicitly scoped
-native/installer qualification or a diagnostic; those effects are not repeated
-by the hosted routine.
+The routine hosted delivery freezes its public runtime selections (retaining
+compatible runtimes from **Experimental**, falling back to **Recommended** if
+Experimental is empty) and sequence once, publishes the six compositions, and
+runs the same native package checks against their exact public recipes before
+changing any channel. On all-target and original installed-package smoke
+success, it updates **Experimental** across all declared platforms in one
+fast-forward and verifies ordinary public readback. **Preview** and
+**Recommended** advance afterward through staged promotion
+(`.github/workflows/promote-release-channels.yml` /
+`scripts/release_delivery.py promote-staged` or
+`scripts/promote_release_channel.py`) — reusing the release's immutable recipes
+and public-package smoke receipts with a fresh `channels.json` compare-and-swap
+so newer Experimental deliveries stay untouched — or together via an explicit
+`channels` override on `workflow_dispatch`. The following manual staged path
+remains useful for an explicitly scoped native/installer qualification or a
+diagnostic; those effects are not repeated by the hosted routine.
 
 1. Run the existing `package_consumer_composition.py release` for every declared
    target, selecting each qualified runtime and its input digest. Publish their
@@ -210,9 +216,13 @@ channel promotion and installer readiness remain separate receipts.
 For reused runtimes, `release.py advertise-composed` validates the complete
 archives through their distinct composition, public-byte, native-smoke and
 Recommended-selection evidence. It does not manufacture a new original native
-producer receipt. The hosted delivery invokes this existing advertisement owner
-last; an unconfirmed bridge keeps its final completion open. The original
-`advertise` path for original complete native producers remains unchanged.
+producer receipt. Hosted delivery (when **Recommended** is selected) and staged
+promotion (`.github/workflows/promote-release-channels.yml` whenever
+**Recommended** is promoted) invoke this existing advertisement owner last;
+Experimental-only and Preview-only promotions defer legacy advertisement until
+Recommended is promoted, and an unconfirmed bridge keeps Recommended completion
+open. The original `advertise` path for original complete native producers
+remains unchanged.
 
 Fence a channel write with its exact Git parent and retained catalog. Do not
 refresh the ordinary public URL solely to recheck an unchanged parent immediately
