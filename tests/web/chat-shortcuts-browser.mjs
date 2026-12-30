@@ -130,8 +130,17 @@ try{
  const ninth=frozen.find(row=>row.number===9);await act('session.pin',{id:ninth.id,pinned:true});
  await expect.poll(()=>rows.first().getAttribute('data-session-id')).toBe(ninth.id);
  await expect(rail.locator('[data-sidebar-section="recent"] .a-nav-chat[data-session-id="'+ninth.id+'"] kbd')).toHaveText('9');
- await page.keyboard.press('Digit2');await release();
+ await page.keyboard.press('Digit2');
  await expect.poll(()=>page.evaluate(()=>window.amplifier.getState().selectedSessionId)).toBe(frozen.find(row=>row.number===2).id);
+ // Holding primary keeps numbers visible across repeated digit switches until primary is released.
+ await expect(badges).toHaveCount(9);
+ await page.keyboard.press('Digit3');
+ await expect.poll(()=>page.evaluate(()=>window.amplifier.getState().selectedSessionId)).toBe(frozen.find(row=>row.number===3).id);
+ await expect(badges).toHaveCount(9);
+ await page.keyboard.press('Digit2');
+ await expect.poll(()=>page.evaluate(()=>window.amplifier.getState().selectedSessionId)).toBe(frozen.find(row=>row.number===2).id);
+ await expect(badges).toHaveCount(9);
+ await release();
  const chosen=await page.evaluate(()=>window.amplifier.getState().selectedSessionId);
  // Pinning row #1 too so both Pinned and Recent duplicates are simultaneously visible in the viewport
  // proves duplicates each receive their own distinct number (no session-ID deduplication).

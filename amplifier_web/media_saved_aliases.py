@@ -47,8 +47,11 @@ def binding_hint(session, reference, rows):
             bindings.append({name: row[name] for name in SCALAR_FIELDS
                              if name in row and type(row[name]) in (str, int, bool, type(None))
                              and (not isinstance(row[name], str) or len(row[name]) <= 200)})
+    ref_id = reference.get('$resource')
+    if ref_id is None and reference.get('messageProjection') == 1:
+        ref_id = f"sqlite-messages:{reference['$sqliteMessages']}:{reference['incarnation']}"
     return {**reference, 'mediaBindings': {
-        'resource': reference['$resource'], 'scope': native_scope(session),
+        'resource': ref_id, 'scope': native_scope(session),
         'project': dict.get(session, 'nativeProject'),
         'revision': copy.deepcopy(dict.get(session, 'nativeRevision')), 'bindings': bindings}}
 
@@ -333,6 +336,75 @@ def _indexed_evidence(text):
     return digest.hexdigest(), size
 
 
+def _discover_sqlite(source, value, message_id, facts):
+    """Streaming saved-display alias discovery over SQLite message rows.
+
+    Enforces the exact same identity, uniqueness, and body-matching rules as
+    ``discover(stream, ...)`` while retaining at most two claimant rows in RAM.
+    """
+    from . import message_store
+    from .automatic_history import display_identity
+
+    def _row_identity(row):
+        if type(row.get('nativeIndex')) is not int:
+            return row.get('id')
+        text = row.get('text', '')
+        if not isinstance(text, str):
+            raise ValueError(ERROR)
+        return display_identity(value, row['nativeIndex'], row.get('role') or '', text)
+
+    requested = []
+    for row in message_store.iter_detached_rows(source, max_scan_bytes=None):
+        if not isinstance(row, dict):
+            raise ValueError(ERROR)
+        if row.get('id') == message_id:
+            if requested:
+                raise ValueError(ERROR)
+            requested.append(row)
+    matches = [fact for fact in facts if fact[0] == message_id]
+    if requested:
+        identity = _row_identity(requested[0])
+        matches = [fact for fact in facts if identity in (fact[0], fact[5])]
+    if len(matches) != 1 or matches[0][1] != 'assistant' or not matches[0][2]:
+        raise ValueError(ERROR)
+    fact = matches[0]
+    claimants = []
+    for row in message_store.iter_detached_rows(source, max_scan_bytes=None):
+        if not isinstance(row, dict):
+            raise ValueError(ERROR)
+        if (row.get('id') in (message_id, fact[0]) or row.get('nativeIndex') == fact[3]
+                or row.get('nativeMessageId') == fact[0]):
+            if len(claimants) == 2:
+                raise ValueError(ERROR)
+            claimants.append(row)
+    aliases, canonical = set(), 0
+    for row in claimants:
+        if (not valid_id(row.get('id')) or row.get('role') != 'assistant'
+                or row.get('observation') or row.get('observation_id')
+                or type(row.get('nativeIndex')) is not int or row['nativeIndex'] != fact[3]
+                or row.get('nativeMessageId') not in (None, fact[0])
+                or not matches_body(fact, row, _row_identity(row))):
+            raise ValueError(ERROR)
+        if row['id'] == fact[0]:
+            canonical += 1
+        else:
+            if value.get('historyManaged') and row.get('source') == 'native':
+                raise ValueError(ERROR)
+            if aliases or any(item[0] == row['id'] for item in facts):
+                raise ValueError(ERROR)
+            aliases.add(row['id'])
+    if canonical > 1 or message_id != fact[0] and message_id not in aliases:
+        raise ValueError(ERROR)
+    if aliases:
+        count = 0
+        for row in message_store.iter_detached_rows(source, max_scan_bytes=None):
+            if isinstance(row, dict) and row.get('id') in aliases:
+                count += 1
+                if count > 1:
+                    raise ValueError(ERROR)
+    return fact, tuple(aliases)
+
+
 class SavedAliases:
     """Small instance-local cache; worker lock coalesces concurrent discovery."""
     LIMIT = 32
@@ -343,6 +415,36 @@ class SavedAliases:
 
     def resolve(self, source, value, message_id, revision, facts):
         with self.lock:
+            from . import message_store
+            if isinstance(source, message_store.SqliteMessageSource):
+                signature = message_store.detached_signature(source)
+                if signature != source.signature:
+                    raise ValueError('Saved message source changed.')
+                cache_key = (
+                    source.db_path, source.identity, message_id,
+                    json.dumps(
+                        {name: item for name, item in value.items()
+                         if name not in ('rows', 'claimants')},
+                        sort_keys=True, ensure_ascii=False,
+                    ),
+                    tuple(revision),
+                )
+                cached = self.cache.get(cache_key)
+                if cached and cached[1] == signature:
+                    fact = cached[0]
+                    if ([item for item in facts if item[0] == fact[0]] != [fact]
+                            or any(item[0] in cached[2] for item in facts)):
+                        raise ValueError(ERROR)
+                    self.cache.move_to_end(cache_key)
+                    return fact, signature
+                self.cache.pop(cache_key, None)
+                fact, alias_ids = _discover_sqlite(source, value, message_id, facts)
+                if message_store.detached_signature(source) != signature:
+                    raise ValueError('Saved message source changed.')
+                self.cache[cache_key] = (fact, signature, alias_ids)
+                while len(self.cache) > self.LIMIT:
+                    self.cache.popitem(last=False)
+                return fact, signature
             # Validate pointer/path evidence even on a hit. Inline classification
             # comes from indexed content, not whether SQLite is file-backed.
             signature = detached_signature(source)

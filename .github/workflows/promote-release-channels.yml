@@ -1,0 +1,92 @@
+name: Promote release channels
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Already-delivered release version to promote (e.g. 0.145.30 or v0.145.30)
+        type: string
+        required: true
+      channels:
+        description: Comma-separated channels to promote (e.g. preview, recommended, or preview,recommended)
+        type: string
+        required: true
+      delivery_run_id:
+        description: Optional original Deliver application release run ID (auto-discovered if omitted)
+        type: string
+        required: false
+permissions:
+  contents: read
+concurrency:
+  # Share the application-delivery transaction group with Deliver application
+  # release so channel pointer updates never race on channels.json.
+  group: application-delivery
+  cancel-in-progress: false
+jobs:
+  promote:
+    if: github.repository == 'microsoft/amplifier-unified' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency:
+      group: release-channels-write
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - name: Promote verified release recipes to selected channels
+        id: promote
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROMOTE_VERSION: ${{ inputs.version }}
+          PROMOTE_CHANNELS: ${{ inputs.channels }}
+          PROMOTE_DELIVERY_RUN_ID: ${{ inputs.delivery_run_id }}
+        run: |
+          args=(
+            promote-staged
+            --version "$PROMOTE_VERSION"
+            --channels "$PROMOTE_CHANNELS"
+            --output "$RUNNER_TEMP/promotion-result/delivery.json"
+            --github-output "$GITHUB_OUTPUT"
+          )
+          if [[ -n "$PROMOTE_DELIVERY_RUN_ID" ]]; then
+            args+=(--delivery-run-id "$PROMOTE_DELIVERY_RUN_ID")
+          fi
+          python -B scripts/release_delivery.py "${args[@]}"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.promote.outputs.includes_recommended == 'true'
+        with:
+          ref: ${{ steps.promote.outputs.revision }}
+          path: release-source
+          persist-credentials: false
+      - name: Confirm complete legacy update availability
+        if: steps.promote.outputs.includes_recommended == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ steps.promote.outputs.version }}
+          RELEASE_REVISION: ${{ steps.promote.outputs.revision }}
+        run: |
+          cd "$GITHUB_WORKSPACE/release-source"
+          python -B "$GITHUB_WORKSPACE/scripts/release.py" advertise-composed --repository microsoft/amplifier-unified --tag "v$RELEASE_VERSION" --revision "$RELEASE_REVISION" --delivery "$RUNNER_TEMP/promotion-result/delivery.json" --dist "$RUNNER_TEMP/promotion-evidence" > "$RUNNER_TEMP/promotion-result/legacy-advertisement.json"
+      - name: Record complete channel promotion
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INCLUDES_RECOMMENDED: ${{ steps.promote.outputs.includes_recommended }}
+        run: |
+          bridge_args=()
+          if [[ "$INCLUDES_RECOMMENDED" == "true" ]]; then
+            bridge_args=(--bridge "$RUNNER_TEMP/promotion-result/legacy-advertisement.json")
+          fi
+          python -B scripts/release_delivery.py complete --delivery "$RUNNER_TEMP/promotion-result/delivery.json" "${bridge_args[@]}" --output "$RUNNER_TEMP/promotion-result/delivery-completion.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: channel-promotion-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/promotion-result/
+          if-no-files-found: ignore

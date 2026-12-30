@@ -275,8 +275,68 @@ class PeerOriginals:
         selection.selected.clear()  # Cache only counts and selected immutable bytes.
         return selection, bodies
 
+    def _cold_sqlite(self, source, wanted):
+        import json
+        from . import message_store
+        with self.lock:
+            signature = message_store.detached_signature(source)
+            if signature != source.signature:
+                raise ValueError('Peer original source changed.')
+            revision = (source.identity, signature)
+            key = (revision, wanted)
+            entry = self.cache.get(key)
+            if entry is None:
+                for prior, candidate in reversed(self.cache.items()):
+                    if (prior[0] == revision and set(wanted[0]).issubset(prior[1][0])
+                            and set(wanted[1]).issubset(prior[1][1])):
+                        key, entry = prior, candidate
+                        break
+            if entry is None:
+                selection = _Selection(wanted)
+                for row in message_store.iter_detached_rows(
+                    source, max_scan_bytes=self.max_scan_bytes, max_rows=self.max_rows,
+                ):
+                    selection.add(_metadata(row), row)
+                selected = list(selection.selected.values())
+                bounded, gaps, start = resident_rows(selected, len(selected), MAX_WANTED)
+                if gaps or start or len(bounded) != len(selected):
+                    raise ValueError('Peer originals exceed the retained record/object budget.')
+                bodies = {
+                    row['id']: json.dumps(row, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+                    for row in bounded
+                }
+                selection.selected.clear()
+                entry = (selection, bodies)
+                if message_store.detached_signature(source) != signature:
+                    raise ValueError('Peer original source changed.')
+            selection, bodies = entry
+            result = Proof(
+                _decode({mid: raw for mid, raw in bodies.items() if mid in wanted[0]}),
+                {mid: selection.ids[mid] for mid in wanted[0]},
+                {iid: selection.inputs[iid] for iid in wanted[1]},
+                {iid: selection.native[iid] for iid in wanted[1]},
+                revision,
+            )
+            if message_store.detached_signature(source) != signature:
+                raise ValueError('Peer original source changed.')
+            if key in self.cache:
+                self.cache.move_to_end(key)
+            else:
+                size = sum(map(len, bodies.values()))
+                if self.max_entries and size <= self.max_cache_bytes:
+                    while self.cache and (len(self.cache) >= self.max_entries
+                                          or self.retained_bytes + size > self.max_cache_bytes):
+                        _, (_, removed) = self.cache.popitem(last=False)
+                        self.retained_bytes -= sum(map(len, removed.values()))
+                    self.cache[key] = entry
+                    self.retained_bytes += size
+            return result
+
     def cold(self, source, wanted_rows):
         wanted = requested_identities(wanted_rows)
+        from . import message_store
+        if isinstance(source, message_store.SqliteMessageSource):
+            return self._cold_sqlite(source, wanted)
         with self.lock:
             signature = detached_signature(source)
             if len(source.indexed) > self.max_scan_bytes:

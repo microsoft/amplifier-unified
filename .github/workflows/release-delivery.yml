@@ -13,6 +13,10 @@ on:
         description: Optional JSON map of target -> {run_id, attempt?, repository?, artifact?} for fresh native runtimes
         type: string
         required: false
+      channels:
+        description: Optional comma-separated channels to promote (defaults to experimental; e.g. experimental,preview,recommended)
+        type: string
+        required: false
 permissions:
   contents: read
 concurrency:
@@ -48,6 +52,7 @@ jobs:
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
+          DELIVERY_CHANNELS: ${{ github.event_name == 'workflow_dispatch' && inputs.channels || '' }}
         run: python -B scripts/release_delivery.py resolve --output "$RUNNER_TEMP/publisher.json" --github-output "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
@@ -85,6 +90,7 @@ jobs:
           ARTIFACTS_READ_TOKEN: ${{ github.event_name == 'workflow_dispatch' && inputs.native_candidates != '' && secrets.CONSUMER_ARTIFACTS_READ_TOKEN || github.token }}
           DELIVERY_IDENTITY: ${{ needs.resolve.outputs.identity }}
           DELIVERY_NATIVE_CANDIDATES: ${{ github.event_name == 'workflow_dispatch' && inputs.native_candidates || '' }}
+          DELIVERY_CHANNELS: ${{ github.event_name == 'workflow_dispatch' && inputs.channels || '' }}
         run: |
           python -B scripts/release_delivery.py plan --source-root "$GITHUB_WORKSPACE/release-source" --output "$RUNNER_TEMP/release-delivery-plan.json" --github-output "$GITHUB_OUTPUT"
           echo "artifact=delivery-plan-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
@@ -178,11 +184,14 @@ jobs:
         with:
           pattern: release-delivery-${{ github.run_id }}-*
           path: ${{ runner.temp }}/delivery-evidence
-      - name: Confirm original wheel smoke and promote every platform together
+      - name: Confirm original wheel smoke and promote selected channels across every platform
+        id: promote
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python -B scripts/release_delivery.py promote --plan "$RUNNER_TEMP/delivery-plan/release-delivery-plan.json" --evidence "$RUNNER_TEMP/delivery-evidence" --output "$RUNNER_TEMP/delivery-result/delivery.json"
+          DELIVERY_CHANNELS: ${{ github.event_name == 'workflow_dispatch' && inputs.channels || '' }}
+        run: python -B scripts/release_delivery.py promote --plan "$RUNNER_TEMP/delivery-plan/release-delivery-plan.json" --evidence "$RUNNER_TEMP/delivery-evidence" --output "$RUNNER_TEMP/delivery-result/delivery.json" --github-output "$GITHUB_OUTPUT"
       - name: Confirm complete legacy update availability
+        if: steps.promote.outputs.includes_recommended == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
@@ -193,7 +202,13 @@ jobs:
       - name: Record complete delivery
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python -B scripts/release_delivery.py complete --delivery "$RUNNER_TEMP/delivery-result/delivery.json" --bridge "$RUNNER_TEMP/delivery-result/legacy-advertisement.json" --output "$RUNNER_TEMP/delivery-result/delivery-completion.json"
+          INCLUDES_RECOMMENDED: ${{ steps.promote.outputs.includes_recommended }}
+        run: |
+          bridge_args=()
+          if [[ "$INCLUDES_RECOMMENDED" == "true" ]]; then
+            bridge_args=(--bridge "$RUNNER_TEMP/delivery-result/legacy-advertisement.json")
+          fi
+          python -B scripts/release_delivery.py complete --delivery "$RUNNER_TEMP/delivery-result/delivery.json" "${bridge_args[@]}" --output "$RUNNER_TEMP/delivery-result/delivery-completion.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:

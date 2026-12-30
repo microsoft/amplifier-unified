@@ -1067,9 +1067,29 @@ async def test_corrupt_cold_body_fails_before_mutating_takeover_or_voice_delegat
         take_row = app._session('take')
         take_row['ownership'] = {'status': 'blocked', 'reason': 'busy'}
         take_row['error'] = 'original error'
-        take_path = root(app.db) / (dict.get(take_row, MARKER)['messages']['$resource'] + '.json')
-        take_saved = take_path.read_bytes()
-        take_path.write_text('[{"id":"tampered","text":"bad"}]')
+        take_ref = dict.get(take_row, MARKER)['messages']
+        if take_ref.get('messageProjection') == 1:
+            take_sid = take_ref['$sqliteMessages']
+            take_saved = app.db.execute(
+                'SELECT value FROM session_message_rows WHERE session_id=? AND seq=0', (take_sid,)
+            ).fetchone()[0]
+            app.db.execute(
+                'UPDATE session_message_rows SET value=? WHERE session_id=? AND seq=0',
+                ('{"id":"tampered","text":"bad"}', take_sid),
+            )
+            app.db.commit()
+            def _restore_take():
+                app.db.execute(
+                    'UPDATE session_message_rows SET value=? WHERE session_id=? AND seq=0',
+                    (take_saved, take_sid),
+                )
+                app.db.commit()
+        else:
+            take_path = root(app.db) / (take_ref['$resource'] + '.json')
+            take_saved = take_path.read_bytes()
+            take_path.write_text('[{"id":"tampered","text":"bad"}]')
+            def _restore_take():
+                take_path.write_bytes(take_saved)
 
         class _FakeRuntime:
             workers, _preparations = {}, {}
@@ -1086,7 +1106,7 @@ async def test_corrupt_cold_body_fails_before_mutating_takeover_or_voice_delegat
         assert take_row['ownership'] == {'status': 'blocked', 'reason': 'busy'}
         assert take_row['error'] == 'original error'
         assert not scheduled
-        take_path.write_bytes(take_saved)
+        _restore_take()
         res = await app.dispatch('session.takeover', {'id': 'take'})
         assert res['accepted'] is True
         assert not dict.__contains__(take_row, 'messages')
@@ -1154,26 +1174,43 @@ async def test_corrupt_cold_body_fails_before_mutating_bundle_worktree_question_
 
         def _damage(row, field):
             meta = dict.get(row, MARKER)[field]
+            if meta.get('messageProjection') == 1:
+                sid_ref = meta['$sqliteMessages']
+                saved_val = app.db.execute(
+                    'SELECT value FROM session_message_rows WHERE session_id=? AND seq=0', (sid_ref,)
+                ).fetchone()[0]
+                app.db.execute(
+                    'UPDATE session_message_rows SET value=? WHERE session_id=? AND seq=0',
+                    ('{"id":"tampered","text":"bad"}', sid_ref),
+                )
+                app.db.commit()
+                def _restore():
+                    app.db.execute(
+                        'UPDATE session_message_rows SET value=? WHERE session_id=? AND seq=0',
+                        (saved_val, sid_ref),
+                    )
+                    app.db.commit()
+                return _restore
             path = root(app.db) / (meta['$resource'] + '.json')
             saved = path.read_bytes()
             path.write_text('[{"id":"tampered","text":"bad"}]')
-            return path, saved
+            return lambda: path.write_bytes(saved)
 
         # 1. bundle.switch must leave no configurationBusy / bundleChange on corrupt messages.
         sw_row = app._session('sw')
         assert not dict.__contains__(sw_row, 'messages')
-        sw_path, sw_saved = _damage(sw_row, 'messages')
+        sw_restore = _damage(sw_row, 'messages')
         with pytest.raises(ValueError, match='display payload changed'):
             await bundle_perform(app.management, 'bundle.switch', {'sessionId': 'sw', 'bundle': 'work'})
         assert dict.get(sw_row, 'configurationBusy') is None
         assert dict.get(sw_row, 'bundleChange') is None
-        sw_path.write_bytes(sw_saved)
+        sw_restore()
         assert app.management.configuration_idle(sw_row)
 
         # 2. worktree.handoff must leave no pending receipt / configurationBusy on corrupt configuration.
         wt_row = app._session('wt')
         assert not dict.__contains__(wt_row, 'configuration')
-        wt_path, wt_saved = _damage(wt_row, 'configuration')
+        wt_restore = _damage(wt_row, 'configuration')
         launched = []
         monkeypatch.setattr(app.worktrees, 'launch', lambda record, session: launched.append(record['id']))
         with pytest.raises(ValueError, match='display payload changed'):
@@ -1182,7 +1219,7 @@ async def test_corrupt_cold_body_fails_before_mutating_bundle_worktree_question_
         assert not dict.get(wt_row, 'configurationBusy')
         assert not app.worktrees.receipts('wt')
         assert not launched
-        wt_path.write_bytes(wt_saved)
+        wt_restore()
 
         # 3. question.answer must leave question pending at revision 1 on corrupt configuration.
         question = (await app.dispatch('question.create', {
@@ -1194,7 +1231,7 @@ async def test_corrupt_cold_body_fails_before_mutating_bundle_worktree_question_
             ctx.setattr(app.cold_display, 'RECENT_LIMIT', 0)
             app.cold_display.retire(force=True)
         qa_row = app._session('qa')
-        qa_path, qa_saved = _damage(qa_row, 'configuration')
+        qa_restore = _damage(qa_row, 'configuration')
         qa_args = {'sessionId': 'qa', 'id': question['id'], 'expectedRevision': 1, 'optionId': 'short'}
         with pytest.raises(ValueError, match='display payload changed'):
             await app.dispatch('question.answer', qa_args, command_id='answer-stage10')
@@ -1203,7 +1240,7 @@ async def test_corrupt_cold_body_fails_before_mutating_bundle_worktree_question_
         assert dict.get(qa_row, 'status') == 'idle'
         assert app.db.execute("SELECT 1 FROM commands WHERE id='answer-stage10'").fetchone() is None
         assert not runtime.sent
-        qa_path.write_bytes(qa_saved)
+        qa_restore()
         answered = (await app.dispatch('question.answer', qa_args, command_id='answer-stage10'))['result']
         assert answered['status'] == 'answered'
 
@@ -1268,9 +1305,28 @@ async def test_corrupt_cold_body_fails_before_claiming_scheduled_run(tmp_path, m
             app.cold_display.retire(force=True)
         cold_row = app._session(sid)
         assert not dict.__contains__(cold_row, 'messages')
-        path = root(app.db) / (dict.get(cold_row, MARKER)['messages']['$resource'] + '.json')
-        saved = path.read_bytes()
-        path.write_text('[{"id":"tampered","text":"bad"}]')
+        cold_ref = dict.get(cold_row, MARKER)['messages']
+        if cold_ref.get('messageProjection') == 1:
+            saved_val = app.db.execute(
+                'SELECT value FROM session_message_rows WHERE session_id=? AND seq=0', (sid,)
+            ).fetchone()[0]
+            app.db.execute(
+                'UPDATE session_message_rows SET value=? WHERE session_id=? AND seq=0',
+                ('{"id":"tampered","text":"bad"}', sid),
+            )
+            app.db.commit()
+            def _restore_sched():
+                app.db.execute(
+                    'UPDATE session_message_rows SET value=? WHERE session_id=? AND seq=0',
+                    (saved_val, sid),
+                )
+                app.db.commit()
+        else:
+            path = root(app.db) / (cold_ref['$resource'] + '.json')
+            saved = path.read_bytes()
+            path.write_text('[{"id":"tampered","text":"bad"}]')
+            def _restore_sched():
+                path.write_bytes(saved)
 
         now[0] = due_before + 1
         with pytest.raises(ValueError, match='display payload changed'):
@@ -1290,7 +1346,7 @@ async def test_corrupt_cold_body_fails_before_claiming_scheduled_run(tmp_path, m
         assert not runtime.inputs
 
         # Repairing the cold body lets the next tick claim and admit normally.
-        path.write_bytes(saved)
+        _restore_sched()
         await app.schedules.tick()
         assert len(runtime.inputs) == 1
         runs = app.schedules.store.runs(sid, created['id'])
@@ -1336,8 +1392,16 @@ async def test_corrupt_handoff_sender_cold_body_fails_one_schedule_without_stall
             app.cold_display.retire(force=True)
         cold_sender = app._session(sender['id'])
         assert not dict.__contains__(cold_sender, 'messages')
-        path = root(app.db) / (dict.get(cold_sender, MARKER)['messages']['$resource'] + '.json')
-        path.write_text('[{"id":"tampered","text":"bad"}]')
+        sender_ref = dict.get(cold_sender, MARKER)['messages']
+        if sender_ref.get('messageProjection') == 1:
+            app.db.execute(
+                'UPDATE session_message_rows SET value=? WHERE session_id=? AND seq=0',
+                ('{"id":"tampered","text":"bad"}', sender['id']),
+            )
+            app.db.commit()
+        else:
+            path = root(app.db) / (sender_ref['$resource'] + '.json')
+            path.write_text('[{"id":"tampered","text":"bad"}]')
 
         now[0] = max(stored['nextDue'], app.schedules.store.get(healthy_sid, healthy_sched['id'])['nextDue']) + 1
         await app.schedules.tick()

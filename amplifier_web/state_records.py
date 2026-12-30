@@ -132,10 +132,10 @@ def save(db, state, references, session_ids, global_keys=()):
         changed = db.execute(UPSERT, (kind, identity, json.dumps(value))).rowcount
         if kind == 'global' and changed:
             changed_globals.add(identity)
-    # Reclaim SQLite execution & worker rows whenever an admitted session is
+    # Reclaim SQLite execution, worker & message rows whenever an admitted session is
     # deleted, dropped (non-customized native), or leaves SQLite storage.
     # O(1) no-op when tables are empty (zero overhead with flags off).
-    from . import execution_store, worker_store
+    from . import execution_store, message_store, worker_store
     if session_ids and execution_store.has_any_rows(db):
         stale_v3 = [
             identity for identity in session_ids
@@ -154,6 +154,15 @@ def save(db, state, references, session_ids, global_keys=()):
         ]
         if stale_workers:
             worker_store.delete_sessions(db, stale_workers)
+    if session_ids and message_store.has_any_rows(db):
+        stale_messages = [
+            identity for identity in session_ids
+            if not message_store.is_sqlite_reference(
+                (references.get(identity) or {}).get('_coldFields', {}).get('messages')
+            )
+        ]
+        if stale_messages:
+            message_store.delete_sessions(db, stale_messages)
     if session_ids:
         from . import streaming_preview
         if streaming_preview.has_any_rows(db):

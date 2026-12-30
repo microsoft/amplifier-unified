@@ -418,3 +418,64 @@ def test_floor_reader_shapes_are_preserved_for_every_complete_composed_archive(c
         (staged / manifest['python']).write_bytes(b'changed')
         with pytest.raises(ValueError):
             bundles.validate_bundle(staged, expected_sha256=selected['recipe']['manifest']['sha256'], target=target)
+
+
+def test_advertise_composed_supports_staged_recommended_promotion_when_experimental_moved_ahead(composed, monkeypatch):
+    """Staged Recommended promotion succeeds on a newer main tooling SHA even when experimental moved ahead."""
+    c = composed
+    promo_sha = 'f' * 40
+    c.tooling_source[0] = promo_sha
+    c.native_run.update(status='completed', conclusion='success')
+    promo_run = {
+        'id': 301, 'run_attempt': 1, 'head_sha': promo_sha, 'head_branch': 'main',
+        'path': delivery.STAGED_PROMOTION_WORKFLOW, 'status': 'in_progress', 'conclusion': None,
+        'event': 'workflow_dispatch',
+        'repository': {'full_name': delivery.REPOSITORY},
+        'head_repository': {'full_name': delivery.REPOSITORY},
+    }
+    orig_api = delivery.checks.gh
+
+    def staged_api(*args):
+        if args[-1].endswith('/runs/301'):
+            return promo_run
+        return orig_api(*args)
+
+    monkeypatch.setattr(delivery.checks, 'gh', staged_api)
+
+    # Simulate experimental advancing to v1.2.0 while recommended selects v1.1.0,
+    # AND stale record['publicReadback'] still reflecting an earlier experimental-only snapshot.
+    live_listing = copy.deepcopy(c.record['publicReadback']['catalog'])
+    live_listing['channels']['experimental'] = {}
+    live_raw = delivery.encoded(live_listing)
+    orig_read = channels.read_public
+
+    def live_read(url, **kwargs):
+        if url == channels.CATALOG_URL:
+            return live_raw
+        return orig_read(url, **kwargs)
+
+    monkeypatch.setattr(channels, 'read_public', live_read)
+
+    c.record['promotedChannels'] = ['recommended']
+    c.record['promotion'] = {'id': 301, 'attempt': 1, 'revision': promo_sha}
+    # Deliberately make record['publicReadback'] disagree with live experimental to verify recommended-only check.
+    c.record['publicReadback'] = {'catalog': c.plan['catalogBefore']['catalog'], 'sha256': '0' * 64}
+    c.save()
+
+    result = advertise(c)
+    assert result['advertised'] is True
+    assert result['provenance'] == 'hosted-composition'
+    assert result['targets'] == sorted(c.targets)
+
+    # Untrusted staged promotion workflow must still fail closed.
+    promo_run['path'] = '.github/workflows/untrusted.yml'
+    with pytest.raises(ValueError, match='canonical promotion workflow'):
+        advertise(c)
+    promo_run['path'] = delivery.STAGED_PROMOTION_WORKFLOW
+
+    # Live recommended NOT pointing to v1.1.0 must fail closed.
+    bad_listing = copy.deepcopy(live_listing)
+    del bad_listing['channels']['recommended'][c.targets[0]]
+    live_raw = delivery.encoded(bad_listing)
+    with pytest.raises(ValueError, match='Recommended does not select'):
+        advertise(c)

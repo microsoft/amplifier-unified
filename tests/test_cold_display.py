@@ -91,6 +91,7 @@ async def test_private_client_subscription_protects_only_its_own_history(app, mo
 
 
 def test_failed_cold_write_keeps_hot_body(app, monkeypatch):
+    monkeypatch.setenv('AMPLIFIER_MESSAGE_STORE', 'json')
     row = add_history(app,'disk-fault')
     before = copy.deepcopy(row)
     monkeypatch.setattr(app.cold_display,'RECENT_LIMIT',0)
@@ -128,6 +129,7 @@ def test_delete_messages_retires_derived_summaries(app):
 
 
 def test_hydrate_a_save_b_preserves_committed_resource_root(app, monkeypatch):
+    monkeypatch.setenv('AMPLIFIER_MESSAGE_STORE', 'json')
     from amplifier_web.resource_files import retained_references, collect
     a,b=add_history(app,'gc-a'),add_history(app,'gc-b')
     monkeypatch.setattr(app.cold_display,'RECENT_LIMIT',0)
@@ -214,6 +216,7 @@ def test_control_root_alias_authority_keeps_identity(app,monkeypatch):
 
 
 def test_unreadable_cold_body_refuses_without_empty_replacement(app,monkeypatch):
+    monkeypatch.setenv('AMPLIFIER_MESSAGE_STORE', 'json')
     from amplifier_web.resource_files import root
     row=add_history(app,'missing-body')
     monkeypatch.setattr(app.cold_display,'RECENT_LIMIT',0)
@@ -281,6 +284,7 @@ def test_mapping_clear_popitem_union_and_length_resolve_virtual_fields(app,monke
 
 
 def test_valid_json_corruption_is_refused_without_adopting_wrong_history(app,monkeypatch):
+    monkeypatch.setenv('AMPLIFIER_MESSAGE_STORE', 'json')
     from amplifier_web.resource_files import root
     row=add_history(app,'corrupt-body')
     monkeypatch.setattr(app.cold_display,'RECENT_LIMIT',0)
@@ -322,6 +326,7 @@ def test_cold_right_hand_union_cannot_export_a_destructive_marker(app,monkeypatc
 
 
 def test_native_catalog_cold_references_remain_gc_roots_without_full_view(app,monkeypatch):
+    monkeypatch.setenv('AMPLIFIER_MESSAGE_STORE', 'json')
     from amplifier_web.resource_files import retained_references,collect
     row=add_history(app,'native-cold')
     row.update(historyManaged=True,nativeProject='fixture-project',nativeIdentity='native-cold')
@@ -373,6 +378,7 @@ def test_cold_configuration_does_not_skip_live_turn_anchor_normalization(app,mon
 
 
 async def test_managed_deletion_plan_owns_cold_payload_blobs(app,monkeypatch):
+    monkeypatch.setenv('AMPLIFIER_MESSAGE_STORE', 'json')
     from amplifier_web.managed_deletion import plan
     await app.dispatch('session.create',{'location':{'kind':'managed'},'title':'To remove'})
     sid=app.state['selectedSessionId']
@@ -397,6 +403,7 @@ async def test_managed_deletion_plan_owns_cold_payload_blobs(app,monkeypatch):
 
 
 async def test_deleting_one_chat_preserves_a_shared_cold_payload(app,monkeypatch):
+    monkeypatch.setenv('AMPLIFIER_MESSAGE_STORE', 'json')
     from amplifier_web.managed_deletion import plan
     await app.dispatch('session.create',{'location':{'kind':'managed'},'title':'To remove'})
     first=app._session()
