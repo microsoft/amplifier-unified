@@ -409,14 +409,8 @@ def _insert_local_rows(directory) -> None:
     native_path = directory._native_path
     ns = directory._native_namespace
     if native_path:
-        from .history_directory import canonical_local_expressions, has_external_table
-        external_expr = (
-            'EXISTS(SELECT 1 FROM history_local_external e WHERE e.id=l.id)'
-            if has_external_table(db) else '0'
-        )
-        local_exprs = canonical_local_expressions(
-            INDEX_COLUMNS, external_expr=external_expr, coalesce_recent=True,
-        )
+        from .history_directory import canonical_local_expressions
+        local_exprs = canonical_local_expressions(INDEX_COLUMNS, coalesce_recent=True)
         db.execute(
             f'''INSERT INTO temp.effective_root_index(row_key,{cols})
                 SELECT 'L:'||merged.id,{cols} FROM (
@@ -616,16 +610,8 @@ def build_materialized_root_cte(
         if directory._native_path:
             from .history_directory import canonical_local_expressions
             needed_live_raw = set(selected_cols) | {'id', 'session_kind', 'source', 'base_activity_kind', 'base_activity_label'}
-            live_external = sorted(getattr(directory, '_live_external', ()))
-            if live_external:
-                ctes.append('live_external_ids AS MATERIALIZED (SELECT value AS id FROM json_each(?))')
-                params.append(json.dumps(live_external, separators=(',', ':')))
-                external_expr = 'l.id IN (SELECT id FROM live_external_ids)'
-            else:
-                external_expr = '0'
             live_raw_cols = canonical_local_expressions(
                 [name for name in INDEX_COLUMNS if name in needed_live_raw],
-                external_expr=external_expr,
                 coalesce_recent=True,
             )
             ctes.append(

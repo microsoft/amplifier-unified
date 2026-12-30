@@ -105,7 +105,6 @@ def capture_inputs(directory, state, operation, args, fence, *, workspace_captur
         'view': {name: value for name, value in state.get('view', {}).items() if name in VIEW_FIELDS},
         **({'_navigationListClock': state['_navigationListClock']} if '_navigationListClock' in state else {})}))
     inputs = budget.copy({'operation': operation, 'args': args, 'live': directory._live_values,
-        'liveExternal': sorted(getattr(directory, '_live_external', ())),
         'native': {'path': directory._native_path, 'namespace': directory._native_namespace},
         'durable': fence[0], 'files': fence[-1]})
     inputs['notices'] = []
