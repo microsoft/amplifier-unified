@@ -410,9 +410,9 @@ def test_pool_invalidate_without_running_event_loop_does_not_raise(tmp_path):
     pool.invalidate()  # Safe synchronously outside any event loop.
 
 
-def test_default_helper_effort_resolution_and_connection_scoped_rejections(tmp_path):
+def test_default_helper_effort_resolution_and_connection_scoped_rejections():
     chat_helpers.clear_rejected_auto_efforts()
-    catalog = ProviderCatalog(tmp_path / 'catalog.json')
+    catalog = ProviderCatalog()
 
     def put_catalog(key_str, module, models, request_efforts=None):
         info = {'version': 1, 'source': 'provider-api'}
@@ -852,7 +852,7 @@ def test_describe_revision_stable_after_auto_effort_rejection_and_configure_succ
     chat_helpers.clear_rejected_auto_efforts()
     home = tmp_path / 'home'
     home.mkdir()
-    catalog = ProviderCatalog(home / 'catalog.json')
+    catalog = ProviderCatalog()
     mgr = SetupManager(home, global_only=True, allow_missing_workspace=True, catalog=catalog)
     mgr.store.update(str(home), 'global', lambda data: {
         **data,
@@ -973,4 +973,3 @@ def test_invalidate_without_loop_preserves_live_worker_for_close(tmp_path):
         assert marker.exists()
     finally:
         loop.close()
-
