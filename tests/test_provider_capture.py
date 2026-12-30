@@ -44,7 +44,6 @@ async def test_unavailable_ticket_has_fixed_disposition_not_changed_request(tmp_
     await surface.complete(value);await observer.drain()
     row=observer.store.read()['selected']
     assert row['budget']=={} and row['budgetStatus']=='ticket_unavailable'
-    assert row['budgetBinding']['scopedPreflightCount']==0
     assert row['budgetBinding']['fitTicket']=={'observed':True,'status':'ticket_unavailable','reason':reason}
 
 
@@ -71,11 +70,8 @@ async def test_owner_serialization_shared_one_complete_final_encoding_no_work(tm
     assert header['budgetBinding']['association']=='fitted_owner_ticket'
     assert ticket.fitted is None and ticket.decision is None
     assert not list(observer.store.directory.glob('*.txt'))
-    from amplifier_web.context_inspection import fingerprint_request
-    baseline_work={};baseline=fingerprint_request(value,{},work=baseline_work)
     evidence('passive-ticket-work-'+str(size),{'size':size,'retainedCandidates':4,
-        'postAdmissionEncoding':counts,'fittedRepresentationShared':True,'providerCalls':len(provider.calls),
-        'baselineBoundedFallback':baseline.public(),'baselineWork':baseline_work})
+        'postAdmissionEncoding':counts,'fittedRepresentationShared':True,'providerCalls':len(provider.calls)})
 
 
 @pytest.mark.parametrize('mutation',['metadata-suffix','admission-nested','options','option-type','unsupported'])
@@ -239,7 +235,6 @@ async def test_nested_admission_same_actual_request_cannot_steal_claim(tmp_path,
     await surface.complete(value);await observer.drain()
     assert len(provider.calls)==2
     assert sum(h['budgetStatus']=='captured' for h in observer.store.index())==1
-    assert observer.budgets==[]  # No second fallback copy of the same receipt.
 
 
 async def test_parallel_tasks_same_provider_keep_their_own_fit(tmp_path):

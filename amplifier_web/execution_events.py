@@ -265,8 +265,7 @@ class ExecutionEvents:
         purpose=CALL_PURPOSE.get()
         if purpose:parent,turn=None,purpose.get('turnId',turn)
         call_id = "llm:"+str(uuid.uuid4())
-        from .provider_capture import claim, consume, observe, entry_trace, public_trace
-        trace = observe(entry_trace, self, provider, request, purpose)
+        from .provider_capture import claim, consume, observe
         capture = observe(claim, self, sid, provider, request, call_id) if not purpose else None
         info = provider.get_info()
         if inspect.isawaitable(info):
@@ -316,9 +315,8 @@ class ExecutionEvents:
                     row['turnModelSettings'] = settings
         captured_budget = (observe(consume, capture, self, row, provider, request, request_options)
                            if observer is not None else None)
-        diagnostic = observe(public_trace, trace, capture, captured_budget)
         safe_begin(observer, row, request, provider, request_options,
-                   defaults, captured_budget, diagnostic)
+                   defaults, captured_budget)
         return row
 
     async def provider_call(self, sid, provider, request, invoke, *, label=None, run_id=None,
@@ -438,17 +436,6 @@ class ExecutionEvents:
             return await self.provider_call(sid, provider, request,
                 lambda: original(request, **kwargs), run_id=run_id, request_options=kwargs, foreground=True)
 
-        original_budget = getattr(provider, 'request_budget', None)
-        @wraps(original_budget)
-        async def request_budget(request, **kwargs):
-            decision = original_budget(request, **kwargs)
-            decision = await decision if inspect.isawaitable(decision) else decision
-            from .context_inspection_adapter import safe_observe
-            from .provider_capture import observe, owns_budget
-            if not observe(owns_budget, self, provider, request):
-                await safe_observe(self.context_inspectors.get(sid), 'budget', request, kwargs, decision, provider)
-            return decision
-
         original_compact = getattr(provider, "compact_context", None)
         async def compact_context(request, **kwargs):
             return await self.provider_call(sid, provider, request,
@@ -556,8 +543,6 @@ class ExecutionEvents:
         # protocol. No SDK internals or request payloads are inspected.
         try:
             provider.complete = complete
-            if callable(original_budget):
-                provider.request_budget = request_budget
             if callable(original_compact):
                 provider.compact_context = compact_context
             if callable(original_image):
@@ -574,8 +559,6 @@ class ExecutionEvents:
             wrapper = ObservedProvider()
             wrapper.original = provider
             wrapper.complete = complete
-            if callable(original_budget):
-                wrapper.request_budget = request_budget
             if callable(original_compact):
                 wrapper.compact_context = compact_context
             if callable(original_image):

@@ -118,9 +118,7 @@ async def test_production_transform_retains_modern_and_legacy_budget(tmp_path,le
         assert row['limits']['modelWindow']==20000
         assert row['budget']['measurement']['input_tokens']==100
         assert state.transports==state.budgets and state.calls==1
-        assert inspector.budgets==[]
         assert state.no_work_binding
-        assert row['budgetBinding']['scopedPreflightCount']==0
         assert row['budgetBinding']['fitTicket']['observed'] is True
         evidence(f'production-{legacy}-{immutable}-{size}',{
             'chain':['SelectedProvider','SurfaceProvider','WorkRecoveringProvider',type(observed).__name__],
@@ -160,7 +158,6 @@ async def test_production_small_nested_call_does_not_borrow_legacy_budget(tmp_pa
         await selected.complete(value);await inspector.drain()
         rows=inspector.store.index();assert len(rows)==2
         assert sum(row['budgetStatus']=='captured' for row in rows)==1
-        assert inspector.budgets==[]
 
 
 @pytest.mark.parametrize('legacy',[False,True])
