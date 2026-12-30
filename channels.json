@@ -2,98 +2,98 @@
   "channels": {
     "experimental": {
       "darwin-aarch64": {
-        "sha256": "c7040ec22a7df525c5c7266d069288c9b064c598df02200d56e7c56659755308",
+        "sha256": "e4fd545366ac848205f597e66e346ab945a81004027699ca0a97d28a488975b9",
         "size": 966,
-        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.30/amplifier-release-0.145.30-darwin-aarch64-155.json"
+        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.31/amplifier-release-0.145.31-darwin-aarch64-156.json"
       },
       "darwin-x86_64": {
-        "sha256": "c3eaf0b2d0ff051b31a5aea8141b4e9fa03858d3f7cbd0a303cd09a25fae9e65",
+        "sha256": "d020017dce5c7845a9a2e374539f4e2f08dabe68e59b2d15d6b57da107463baf",
         "size": 963,
-        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.30/amplifier-release-0.145.30-darwin-x86_64-155.json"
+        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.31/amplifier-release-0.145.31-darwin-x86_64-156.json"
       },
       "linux-aarch64": {
-        "sha256": "fc4f4b076a847e4816a99681c7deec4f9d9cdeaba9a35447a7d23d1d05e6c18a",
+        "sha256": "aa9330481510cbcb4bea89c193482e8f95af93d7bc15cb6a1cfa161cc6de69ab",
         "size": 963,
-        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.30/amplifier-release-0.145.30-linux-aarch64-155.json"
+        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.31/amplifier-release-0.145.31-linux-aarch64-156.json"
       },
       "linux-x86_64": {
-        "sha256": "8410872b6dbed1643c997d037f95134e3659bcb71b8a0aa632ee74798bf2b95b",
+        "sha256": "5db3a8268c7e2df669978e2917d11682dda8a4896856de6c4ad563181e3833b5",
         "size": 960,
-        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.30/amplifier-release-0.145.30-linux-x86_64-155.json"
+        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.31/amplifier-release-0.145.31-linux-x86_64-156.json"
       },
       "windows-aarch64": {
-        "sha256": "3dd049a1a5d7c1f38de90af4c4bbd8396c2977f7d9ea11bc57a568a3a113c006",
+        "sha256": "24576c831eeb695b966ec4a19f83d24757fcc8227c40c656d9743ed9dac09de6",
         "size": 992,
-        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.30/amplifier-release-0.145.30-windows-aarch64-155.json"
+        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.31/amplifier-release-0.145.31-windows-aarch64-156.json"
       },
       "windows-x86_64": {
-        "sha256": "1db3672c9d4139fa3026dcd59ebd66db74d1d8aba7bf27b11224e1e02eb2356a",
+        "sha256": "f45d580dcf364e8537dad056bc33ac0457ed2039507ad937de5dfc948a3bdea5",
         "size": 989,
-        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.30/amplifier-release-0.145.30-windows-x86_64-155.json"
+        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.31/amplifier-release-0.145.31-windows-x86_64-156.json"
       }
     },
     "preview": {
       "darwin-aarch64": {
-        "sha256": "c7040ec22a7df525c5c7266d069288c9b064c598df02200d56e7c56659755308",
+        "sha256": "e4fd545366ac848205f597e66e346ab945a81004027699ca0a97d28a488975b9",
         "size": 966,
-        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.30/amplifier-release-0.145.30-darwin-aarch64-155.json"
+        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.31/amplifier-release-0.145.31-darwin-aarch64-156.json"
       },
       "darwin-x86_64": {
-        "sha256": "c3eaf0b2d0ff051b31a5aea8141b4e9fa03858d3f7cbd0a303cd09a25fae9e65",
+        "sha256": "d020017dce5c7845a9a2e374539f4e2f08dabe68e59b2d15d6b57da107463baf",
         "size": 963,
-        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.30/amplifier-release-0.145.30-darwin-x86_64-155.json"
+        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.31/amplifier-release-0.145.31-darwin-x86_64-156.json"
       },
       "linux-aarch64": {
-        "sha256": "fc4f4b076a847e4816a99681c7deec4f9d9cdeaba9a35447a7d23d1d05e6c18a",
+        "sha256": "aa9330481510cbcb4bea89c193482e8f95af93d7bc15cb6a1cfa161cc6de69ab",
         "size": 963,
-        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.30/amplifier-release-0.145.30-linux-aarch64-155.json"
+        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.31/amplifier-release-0.145.31-linux-aarch64-156.json"
       },
       "linux-x86_64": {
-        "sha256": "8410872b6dbed1643c997d037f95134e3659bcb71b8a0aa632ee74798bf2b95b",
+        "sha256": "5db3a8268c7e2df669978e2917d11682dda8a4896856de6c4ad563181e3833b5",
         "size": 960,
-        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.30/amplifier-release-0.145.30-linux-x86_64-155.json"
+        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.31/amplifier-release-0.145.31-linux-x86_64-156.json"
       },
       "windows-aarch64": {
-        "sha256": "3dd049a1a5d7c1f38de90af4c4bbd8396c2977f7d9ea11bc57a568a3a113c006",
+        "sha256": "24576c831eeb695b966ec4a19f83d24757fcc8227c40c656d9743ed9dac09de6",
         "size": 992,
-        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.30/amplifier-release-0.145.30-windows-aarch64-155.json"
+        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.31/amplifier-release-0.145.31-windows-aarch64-156.json"
       },
       "windows-x86_64": {
-        "sha256": "1db3672c9d4139fa3026dcd59ebd66db74d1d8aba7bf27b11224e1e02eb2356a",
+        "sha256": "f45d580dcf364e8537dad056bc33ac0457ed2039507ad937de5dfc948a3bdea5",
         "size": 989,
-        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.30/amplifier-release-0.145.30-windows-x86_64-155.json"
+        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.31/amplifier-release-0.145.31-windows-x86_64-156.json"
       }
     },
     "recommended": {
       "darwin-aarch64": {
-        "sha256": "c7040ec22a7df525c5c7266d069288c9b064c598df02200d56e7c56659755308",
+        "sha256": "e4fd545366ac848205f597e66e346ab945a81004027699ca0a97d28a488975b9",
         "size": 966,
-        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.30/amplifier-release-0.145.30-darwin-aarch64-155.json"
+        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.31/amplifier-release-0.145.31-darwin-aarch64-156.json"
       },
       "darwin-x86_64": {
-        "sha256": "c3eaf0b2d0ff051b31a5aea8141b4e9fa03858d3f7cbd0a303cd09a25fae9e65",
+        "sha256": "d020017dce5c7845a9a2e374539f4e2f08dabe68e59b2d15d6b57da107463baf",
         "size": 963,
-        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.30/amplifier-release-0.145.30-darwin-x86_64-155.json"
+        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.31/amplifier-release-0.145.31-darwin-x86_64-156.json"
       },
       "linux-aarch64": {
-        "sha256": "fc4f4b076a847e4816a99681c7deec4f9d9cdeaba9a35447a7d23d1d05e6c18a",
+        "sha256": "aa9330481510cbcb4bea89c193482e8f95af93d7bc15cb6a1cfa161cc6de69ab",
         "size": 963,
-        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.30/amplifier-release-0.145.30-linux-aarch64-155.json"
+        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.31/amplifier-release-0.145.31-linux-aarch64-156.json"
       },
       "linux-x86_64": {
-        "sha256": "8410872b6dbed1643c997d037f95134e3659bcb71b8a0aa632ee74798bf2b95b",
+        "sha256": "5db3a8268c7e2df669978e2917d11682dda8a4896856de6c4ad563181e3833b5",
         "size": 960,
-        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.30/amplifier-release-0.145.30-linux-x86_64-155.json"
+        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.31/amplifier-release-0.145.31-linux-x86_64-156.json"
       },
       "windows-aarch64": {
-        "sha256": "3dd049a1a5d7c1f38de90af4c4bbd8396c2977f7d9ea11bc57a568a3a113c006",
+        "sha256": "24576c831eeb695b966ec4a19f83d24757fcc8227c40c656d9743ed9dac09de6",
         "size": 992,
-        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.30/amplifier-release-0.145.30-windows-aarch64-155.json"
+        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.31/amplifier-release-0.145.31-windows-aarch64-156.json"
       },
       "windows-x86_64": {
-        "sha256": "1db3672c9d4139fa3026dcd59ebd66db74d1d8aba7bf27b11224e1e02eb2356a",
+        "sha256": "f45d580dcf364e8537dad056bc33ac0457ed2039507ad937de5dfc948a3bdea5",
         "size": 989,
-        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.30/amplifier-release-0.145.30-windows-x86_64-155.json"
+        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.145.31/amplifier-release-0.145.31-windows-x86_64-156.json"
       }
     }
   },
