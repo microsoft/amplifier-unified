@@ -423,7 +423,8 @@ class Worker:
             call_id = self._current_job_call()
         if not isinstance(call_id, str) or not call_id:
             return None
-        captured = self.job_assignments.get(call_id)
+        entry = self.job_assignments.get(call_id)
+        captured = entry.get('assignment') if isinstance(entry, dict) and not entry.get('conflicted') else None
         gate = getattr(self, 'activation_gate', None)
         runtime = getattr(self, 'runtime', None)
         if (not isinstance(captured, dict)
@@ -899,21 +900,25 @@ class Worker:
         if root_generation and event.get('type') == 'job.queued' and event.get('call_id'):
             call_id = event['call_id']
             if call_id in self.job_assignments:
-                self.job_assignments[call_id] = None
+                self.job_assignments[call_id] = {
+                    'assignment': None, 'jobId': None, 'tool': None, 'conflicted': True}
             else:
                 captured = self._capture_generation_assignment()
                 if captured is not None:
-                    if isinstance(event.get('job_id'), str) and event['job_id']:
-                        captured['jobId'] = event['job_id']
-                    if isinstance(event.get('tool'), str) and event['tool']:
-                        captured['tool'] = event['tool']
-                    self.job_assignments[call_id] = captured
+                    self.job_assignments[call_id] = {
+                        'assignment': captured,
+                        'jobId': event['job_id'] if isinstance(event.get('job_id'), str) and event['job_id'] else None,
+                        'tool': event['tool'] if isinstance(event.get('tool'), str) and event['tool'] else None,
+                        'conflicted': False,
+                    }
                     while len(self.job_assignments) > 256:
                         self.job_assignments.pop(next(iter(self.job_assignments)))
         elif root_generation and event.get('type') in {'job.returned', 'job.failed', 'job.cancelled'} and event.get('call_id'):
             call_id = event['call_id']
             existing = self.job_assignments.get(call_id)
-            if existing is None or not existing.get('jobId') or event.get('job_id') == existing.get('jobId'):
+            if (not isinstance(existing, dict)
+                    or (not existing.get('conflicted')
+                        and (not existing.get('jobId') or event.get('job_id') == existing.get('jobId')))):
                 self.job_assignments.pop(call_id, None)
         loop = self.session.coordinator.get("orchestrator") if self.session else None
         if event.get("type", "").startswith("job.") and loop:

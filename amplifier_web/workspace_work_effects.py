@@ -249,14 +249,23 @@ def check(invocation, sid, args):
             return {**result, 'code': 'work_execution_scope_invalid',
                     'reason': 'The admitted native child execution is no longer current.'}
         queued_token = None
-        if not dormant and '_childOrigin' not in binding and args['toolName'] == 'delegate':
+        if '_childOrigin' not in binding and '_jobCallId' in binding:
+            if dormant:
+                return {**result, 'code': 'work_execution_scope_invalid',
+                        'reason': 'The originating background job execution scope is no longer valid.'}
             live_active = target.get('collaborationGeneration') or {}
-            if live_active.get('terminal') or live_active.get('id') != binding.get('_generationId'):
-                queued = queued_delegate_generation(
+            job_call_id = binding.get('_jobCallId')
+            if (args['toolName'] == 'delegate'
+                    or live_active.get('terminal')
+                    or live_active.get('id') != binding.get('_generationId')):
+                queued = (queued_delegate_generation(
                     invocation.service, target,
-                    call_id=args['toolCallId'], tool_name=args['toolName'])
-                if queued is not None:
-                    queued_token = QUEUED_DELEGATE.set((target['id'], queued))
+                    call_id=job_call_id, tool_name=args['toolName'])
+                    if job_call_id == args['toolCallId'] else None)
+                if queued is None:
+                    return {**result, 'code': 'work_execution_scope_invalid',
+                            'reason': 'The originating background job execution scope is no longer valid.'}
+                queued_token = QUEUED_DELEGATE.set((target['id'], queued))
         try:
             applicable, reason = applicability(invocation, target)
             result.update(applicable=applicable, reason=reason)

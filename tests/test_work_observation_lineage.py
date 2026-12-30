@@ -675,8 +675,11 @@ async def test_case_5_background_delegate_race_against_real_host_work_effects(ap
         await _emit_normalized(app, child['id'], {
             'type': 'job.queued', 'job_id': 'job-bg-1', 'call_id': 'call-bg-1',
             'agent': 'worker', 'tool': 'delegate'})
-        assert worker.job_assignments['call-bg-1']['generationId'] == g1_id
-        assert worker.job_assignments['call-bg-1']['inputIds'] == [req_id]
+        assert worker.job_assignments['call-bg-1']['assignment']['generationId'] == g1_id
+        assert worker.job_assignments['call-bg-1']['assignment']['inputIds'] == [req_id]
+        assert worker.job_assignments['call-bg-1']['jobId'] == 'job-bg-1'
+        assert worker.job_assignments['call-bg-1']['tool'] == 'delegate'
+        assert worker.job_assignments['call-bg-1']['conflicted'] is False
 
         # Parent finishes G1 on BOTH worker and real host BEFORE the background delegate runs check/spawn.
         await worker.runtime.emit('generation.finished', disposition='manager_turn_finished', text='waiting')
@@ -855,7 +858,7 @@ async def test_case_5_worker_stale_or_invalid_job_call_never_falls_back_to_g2(tm
         await worker.runtime.emit('generation.started', generation_id='gen-1', initial_input_id='input-parent-1')
         await worker.runtime.emit('input.delivered', input_id='input-parent-1')
         await worker.runtime.emit('job.queued', job_id='job-old', call_id='call-bg-old', tool='delegate')
-        assert worker.job_assignments['call-bg-old']['generationId'] == 'gen-1'
+        assert worker.job_assignments['call-bg-old']['assignment']['generationId'] == 'gen-1'
 
         if invalidation == 'settled':
             await worker.runtime.emit('job.returned', job_id='job-old', call_id='call-bg-old')
@@ -952,6 +955,132 @@ async def test_case_5_job_cleanup_stop_invalidation_and_fail_fast_admission(tmp_
         await worker.runtime.emit('generation.started', generation_id='gen-empty', initial_input_id='x')
         with pytest.raises(ValueError, match='No active execution generation or delivered inputs'):
             capture_install()
+    finally:
+        await parent.cleanup()
+
+
+@pytest.mark.parametrize('access_mode', ['ask', 'full'])
+@pytest.mark.parametrize('invalidation', ['settled', 'conflicted', 'stopped', 'unverified'])
+async def test_case_5_invalidated_bg_delegate_rejected_when_standalone_human_g2_is_running(
+    app, monkeypatch, access_mode, invalidation,
+):
+    owner = app.state['sessions'][0]
+    item = await prepared_work(app, owner, f'stale-bg-vs-g2-{access_mode}-{invalidation}')
+    created, child = await assert_available_commission(
+        app, owner, item, f'stale-bg-vs-g2-{access_mode}-{invalidation}-comm')
+    req_id = created['initialInputId']
+    g1_id = child['collaborationGeneration']['id']
+    g1_required = (await current_work(app, child))['required']
+    if access_mode == 'full':
+        await save_access_mode(app, child, mode='full', identity=f'full-bg-g2-{invalidation}')
+
+    owner_row = {'process': SimpleNamespace(returncode=None), 'runtimeOwnerId': f'owner-bg-g2-{access_mode}-{invalidation}'}
+    monkeypatch.setattr(app.runtime, 'workers', {child['id']: owner_row}, raising=False)
+
+    call_id = 'call-bg-stale'
+    if invalidation in {'settled', 'conflicted', 'stopped'}:
+        await _emit_normalized(app, child['id'], {
+            'type': 'job.queued', 'job_id': 'job-bg-1', 'call_id': call_id, 'agent': 'qa', 'tool': 'delegate'})
+    if invalidation == 'conflicted':
+        await _emit_normalized(app, child['id'], {
+            'type': 'job.queued', 'job_id': 'job-bg-2', 'call_id': call_id, 'agent': 'qa', 'tool': 'delegate'})
+
+    await _emit_normalized(app, child['id'], {
+        'type': 'generation.finished', 'generation_id': g1_id, 'input_ids': [req_id],
+        'disposition': 'manager_turn_finished', 'active_job_ids': ['job-bg-1']})
+    if invalidation == 'settled':
+        await _emit_normalized(app, child['id'], {
+            'type': 'job.returned', 'job_id': 'job-bg-1', 'call_id': call_id, 'agent': 'qa'})
+    elif invalidation == 'stopped':
+        await app.dispatch('conversation.stop', {'sessionId': child['id']},
+                           command_id=f'stop-bg-g2-{access_mode}')
+
+    # Start a standalone human follow-up G2 (non-Work foreground generation).
+    await app.on_runtime_event('runtime.status', {'sessionId': child['id'], 'status': 'idle'})
+    human_cmd = f'human-g2-{access_mode}-{invalidation}'
+    await app.dispatch('conversation.send', {'sessionId': child['id'], 'text': 'Standalone human follow-up.'},
+                       origin='ui', command_id=human_cmd)
+    g2_id = f'gen-human-g2-{access_mode}-{invalidation}'
+    interruption = child.get('interruptionRevision', 0)
+    await _emit_normalized(app, child['id'], {
+        'type': 'generation.started', 'generation_id': g2_id,
+        'initial_input_id': human_cmd, 'interruptionRevision': interruption})
+    await _emit_normalized(app, child['id'], {
+        'type': 'input.delivered', 'input_id': human_cmd, 'generation_id': g2_id,
+        'delivery': 'new_turn', 'interruptionRevision': interruption})
+    assert child['collaborationGeneration']['id'] == g2_id
+    assert applicability(app.work_invocation, child) == (False, None)
+
+    # Invalidated background delegate check WITH _jobCallId MUST reject immediately with
+    # work_execution_scope_invalid instead of falling through to foreground G2's non-Work applicability.
+    bg_args = {'toolName': 'delegate', 'toolInput': {'agent': 'qa', 'instruction': 'Run QA'}, 'toolCallId': call_id}
+    bg_binding = {
+        **transport(child, generation_id=g1_id, inputs=[req_id]),
+        '_runtimeOwnerId': owner_row['runtimeOwnerId'],
+        '_jobCallId': call_id,
+        '_workOrigin': trusted_fixture(child, g1_required, bg_args),
+    }
+    bg_decision = await app.app_bridge('work.effect.check', {**bg_args, **bg_binding}, child['id'])
+    assert bg_decision['allowed'] is False
+    assert bg_decision['code'] == 'work_execution_scope_invalid'
+    assert bg_decision['effectAuthorized'] is False
+
+    # Ordinary standalone human G2 tool calls WITHOUT _jobCallId still succeed!
+    for fg_args in (
+        tool_args(),
+        {'toolName': 'delegate', 'toolInput': {'agent': 'qa', 'instruction': 'Foreground delegate'}, 'toolCallId': 'call-fg-g2'},
+    ):
+        fg_binding = {
+            **transport(child),
+            '_runtimeOwnerId': owner_row['runtimeOwnerId'],
+        }
+        fg_decision = await app.app_bridge('work.effect.check', {**fg_args, **fg_binding}, child['id'])
+        assert fg_decision['applicable'] is False
+        assert fg_decision['allowed'] is True
+        assert fg_decision['effectAuthorized'] is False
+
+
+async def test_case_5_job_captured_assignment_passes_execution_suspension_child_assignment(tmp_path, monkeypatch):
+    from amplifier_module_loop_live.scope import JOB_CALL
+    from amplifier_web.execution_suspension import child_assignment
+
+    _, parent, worker, _, _ = await _setup_worker_child_fixture(tmp_path, monkeypatch)
+    try:
+        await worker.runtime.emit('generation.started', generation_id='gen-susp-1', initial_input_id='input-parent-1')
+        await worker.runtime.emit('input.delivered', input_id='input-parent-1')
+        await worker.runtime.emit('job.queued', job_id='job-susp-1', call_id='call-susp-1', tool='delegate')
+
+        entry = worker.job_assignments['call-susp-1']
+        assert entry['jobId'] == 'job-susp-1'
+        assert entry['tool'] == 'delegate'
+        assert entry['conflicted'] is False
+        assert 'jobId' not in entry['assignment']
+        assert 'tool' not in entry['assignment']
+        assert child_assignment(entry['assignment']) == entry['assignment']
+
+        await worker.runtime.emit('generation.finished', disposition='manager_turn_finished', text='waiting')
+        parent.coordinator._tool_dispatch_contexts = {asyncio.current_task(): {'tool_call_id': 'call-susp-1'}}
+        capture_install = parent.coordinator.get_capability('web.app_access.install')
+        job_token = JOB_CALL.set('call-susp-1')
+        try:
+            job_scope = worker._job_assignment('call-susp-1')
+            assert job_scope is not None
+            assert 'jobId' not in job_scope and 'tool' not in job_scope
+            assert child_assignment(job_scope) == job_scope
+
+            captured_assignment, _ = capture_install()
+            assert 'jobId' not in captured_assignment and 'tool' not in captured_assignment
+            assert child_assignment(captured_assignment) == captured_assignment
+        finally:
+            JOB_CALL.reset(job_token)
+            parent.coordinator._tool_dispatch_contexts.clear()
+
+        # Duplicate job.queued with the same call_id marks conflicted=True and fails closed.
+        await worker.runtime.emit('job.queued', job_id='job-susp-2', call_id='call-susp-1', tool='delegate')
+        assert worker.job_assignments['call-susp-1']['conflicted'] is True
+        assert worker._job_assignment('call-susp-1') is None
+        await worker.runtime.emit('job.returned', job_id='job-susp-1', call_id='call-susp-1')
+        assert worker._job_assignment('call-susp-1') is None
     finally:
         await parent.cleanup()
 

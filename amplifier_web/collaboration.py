@@ -2027,7 +2027,7 @@ class Collaboration:
         if active.get("id") != payload.get("generation_id") or active.get("terminal"):
             return changed
         active["terminal"] = True
-        _record_generation_terminal(session, active["id"])
+        _record_generation_terminal(session, active.get("id"))
         self.service._task(self.drain(session['id']))
         active["completed"] = (payload.get("event") == "generation.finished"
             and payload.get("disposition") == "manager_turn_finished"
