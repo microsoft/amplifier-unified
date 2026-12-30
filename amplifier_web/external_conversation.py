@@ -424,18 +424,11 @@ class ExternalConversations:
     def guard(self, session, action, args, *, admitted=False):
         if not is_external(session):
             return
-        if (action == 'call.start' or action == 'worker.spawn'
-                or action.startswith('worker.') and args.get('sessionId') == session['id']
-                or action in {'runtime.control', 'context.recovery.request', 'context.recovery.status',
-                              'configuration.inspect', 'configuration.apply',
-                              'bundle.switch', 'bundle.preview', 'bundle.fork', 'bundle.save', 'bundle.export'}
-                or action in {'conversation.configure', 'message.edit',
-                              'session.fork', 'session.recover', 'session.takeover', 'history.export'}
-                or action == 'session.naming' and args.get('regenerate')):
-            raise AppError('This operation is not supported by the external ACP participant.', 409)
+        from .participant_capabilities import unsupported_action_error
+        reason = unsupported_action_error(session, action, args)
+        if reason is not None:
+            raise AppError(reason, 409)
         if action == 'conversation.retry':
-            if is_shared(session):
-                raise AppError('This operation is not supported by shared external conversations.', 409)
             from .message_delivery import find_message
             message = find_message(session, args['inputId'])
             if message is None or message.get('delivery', {}).get('status') == 'accepted':

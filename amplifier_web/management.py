@@ -253,7 +253,8 @@ class Management:
         if not sid:
             return
         session = next((row for row in self.service.state.get('sessions', []) if row.get('id') == sid), None)
-        if not session or session.get('externalAgent'):
+        from .participant_capabilities import capabilities_for
+        if not session or not capabilities_for(session).bundle_config:
             return
         from .conversation_models import request_browse
         await request_browse(self, session)
@@ -1287,11 +1288,12 @@ class Management:
         from .new_chat import (history_from_other_bundle, inherited_candidate, inherited_selection_path,
                                load_inherited_selection, native_identity,
                                normalize_inherited_selection, save_inherited_selection)
+        from .participant_capabilities import capabilities_for
         home = self.service.data_dir
         async with self.service.lock:
             updated, ordered = set(), {}
             for session in self.service.state.get('sessions', []):
-                if (session.get('externalAgent') or session.get('deleting') or session.get('_deleting')
+                if (not capabilities_for(session).bundle_config or session.get('deleting') or session.get('_deleting')
                         or session.get('sessionKind', 'root') != 'root'
                         or session.get('selection') or session.get('pendingModelSelection')):
                     continue

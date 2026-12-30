@@ -407,7 +407,8 @@ def inherited_candidate(home, session):
     worker saved beside the chat wins over the record's copy. Evidence that
     predates an explicit choice, reset or bundle change never pins the chat again.
     """
-    if (session.get('externalAgent') or session.get('deleting') or session.get('_deleting')
+    from .participant_capabilities import capabilities_for
+    if (not capabilities_for(session).bundle_config or session.get('deleting') or session.get('_deleting')
             or session.get('sessionKind', 'root') != 'root'
             or session.get('selection') or session.get('pendingModelSelection')
             or session.get('replaceSavedSelection')

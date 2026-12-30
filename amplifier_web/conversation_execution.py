@@ -26,7 +26,8 @@ def _turn(session):
 
 
 def _authority(service, session, origin, caller):
-    if session.get("externalAgent") or session.get("sessionKind", "root") != "root":
+    from .participant_capabilities import capabilities_for
+    if not capabilities_for(session).native_runtime or session.get("sessionKind", "root") != "root":
         raise AppError("Pause and Resume belong to this app's root conversations.", 409)
     if session.get("ownership", {}).get("status") in {"blocked", "yielding", "yielded", "yield-failed", "taking-over"}:
         raise AppError("This conversation is controlled elsewhere. Request ownership before continuing.", 409)

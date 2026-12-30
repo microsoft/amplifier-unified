@@ -32,7 +32,8 @@ def accept_report(service, session, payload):
         session['bundle'] = payload['report']['root_bundle']
     effective = reported_selection(service, session)
     session['_inheritedTracked'] = True
-    if (effective and not session.get('externalAgent') and session.get('sessionKind', 'root') == 'root'
+    from .participant_capabilities import capabilities_for
+    if (effective and capabilities_for(session).bundle_config and session.get('sessionKind', 'root') == 'root'
             and not session.get('selection') and not session.get('pendingModelSelection')
             and not payload['report'].get('selection')):
         # A current mounted report is what this chat now inherits.

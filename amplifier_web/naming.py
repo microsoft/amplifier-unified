@@ -15,7 +15,8 @@ PLACEHOLDERS = {'New chat', 'New conversation', 'A new conversation', 'Untitled 
 
 def has_native_metadata(session):
     """True when a conversation mirrors display naming to a native Foundation session directory."""
-    return not session.get('externalAgent')
+    from .participant_capabilities import capabilities_for
+    return capabilities_for(session).auto_naming
 
 
 TITLE_LIMIT = 64
