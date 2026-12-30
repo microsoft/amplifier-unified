@@ -844,14 +844,6 @@ class HistoryDirectory:
             '  ON n.namespace=? AND n.project=l.native_project AND n.identity=l.native_id '
             'WHERE NOT l.history_managed '
             '  AND l.native_project IS NOT NULL AND l.native_id IS NOT NULL '
-            "  AND CASE WHEN json_valid(l.summary) THEN json_extract(l.summary, '$.externalAgent') END IS NULL "
-            "  AND NOT ("
-            "    COALESCE(n.name_source,'') != 'manual'"
-            "    AND NOT (COALESCE(n.has_name, 0) AND COALESCE(n.name_source,'') = '')"
-            '    AND COALESCE(n.name_policy_revision,0) = 0'
-            "    AND COALESCE(l.title_source,'') = 'manual'"
-            '    AND COALESCE(l.auto_name, 1) = 0'
-            '  ) '
             '  AND ('
             "    (n.has_name AND COALESCE(n.title,'') != COALESCE(l.title,'')"
             '      AND COALESCE(n.name_revision,0) >= COALESCE(l.name_revision,0))'
@@ -862,7 +854,15 @@ class HistoryDirectory:
             '      AND COALESCE(n.name_policy_revision,0) >= COALESCE(l.name_policy_revision,0))'
             '    OR COALESCE(n.name_revision,0) > COALESCE(l.name_revision,0)'
             '    OR COALESCE(n.name_policy_revision,0) > COALESCE(l.name_policy_revision,0)'
-            '  )',
+            '  ) '
+            '  AND NOT ('
+            "    COALESCE(n.name_source,'') != 'manual'"
+            "    AND NOT (COALESCE(n.has_name, 0) AND COALESCE(n.name_source,'') = '')"
+            '    AND COALESCE(n.name_policy_revision,0) = 0'
+            "    AND COALESCE(l.title_source,'') = 'manual'"
+            '    AND COALESCE(l.auto_name, 1) = 0'
+            '  ) '
+            "  AND CASE WHEN json_valid(l.summary) THEN json_extract(l.summary, '$.externalAgent') END IS NULL",
             (self._native_namespace,),
         ).fetchall()
         if not rows:

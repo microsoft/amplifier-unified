@@ -4003,7 +4003,7 @@ async def test_default_runtime_probe_names_metadata_failure_without_private_payl
         assert [row['class'] for row in facts['errors']] == ['OSError', 'PermissionError']
         outer, cause = facts['errors']
         assert cause['errno'] == 13 and cause['winerror'] == 5
-        assert {('naming_metadata_set' if writer == 'persist' else 'naming_policy'),
+        assert {('naming_metadata_set' if writer == 'persist' else 'naming_rename'),
                 'naming_metadata_save', 'naming_atomic_write'} <= {
                     frame['source'] for frame in outer['frames']}
         # The same error wrapper must distinguish temp creation, writing and

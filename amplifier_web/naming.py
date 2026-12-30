@@ -385,25 +385,29 @@ def rename(home, session, title):
             from datetime import datetime, UTC
             native_name = cleaned[:200].strip()
             with metadata_lock(store.history.session_dir):
-                current = store.read()
-                revision = _revision(current.get('name_revision', 0))
-                policy_revision = _revision(current.get('name_policy_revision', 0))
-                name_changed = (current.get('name'), current.get('name_source')) != (native_name, 'manual')
-                next_revision = revision + 1 if name_changed else revision
-                current.update(
-                    name_auto=False,
-                    name_auto_revision=next_revision,
-                    name_policy_revision=policy_revision + 1,
-                )
-                if name_changed:
+                if not store.history.exists():
+                    current = None
+                else:
+                    current = store.read()
+                    revision = _revision(current.get('name_revision', 0))
+                    policy_revision = _revision(current.get('name_policy_revision', 0))
+                    name_changed = (current.get('name'), current.get('name_source')) != (native_name, 'manual')
+                    next_revision = revision + 1 if name_changed else revision
                     current.update(
-                        name=native_name,
-                        name_source='manual',
-                        name_revision=next_revision,
-                        name_updated_at=datetime.now(UTC).isoformat(),
+                        name_auto=False,
+                        name_auto_revision=next_revision,
+                        name_policy_revision=policy_revision + 1,
                     )
-                store.history._save_metadata_unlocked(current)
-            _apply_native_metadata(renamed, current)
+                    if name_changed:
+                        current.update(
+                            name=native_name,
+                            name_source='manual',
+                            name_revision=next_revision,
+                            name_updated_at=datetime.now(UTC).isoformat(),
+                        )
+                    store.history._save_metadata_unlocked(current)
+            if current is not None:
+                _apply_native_metadata(renamed, current)
     session.update({
         key: renamed[key]
         for key in ('title', 'titleSource', 'nativeNameSource', 'nativeNameRevision',

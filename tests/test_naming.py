@@ -314,6 +314,7 @@ def test_atomic_rename_single_write_and_initial_policy_and_fallback_helpers(tmp_
     assert writes[0]['name_revision'] == 2
     assert writes[0]['name_auto_revision'] == 2
     assert writes[0]['name_policy_revision'] == 1
+    assert isinstance(writes[0].get('name_updated_at'), str) and writes[0]['name_updated_at']
     assert session['title'] == 'Chosen Name'
     assert session['autoName'] is False
     assert session['nativeNameRevision'] == 2
@@ -326,6 +327,21 @@ def test_atomic_rename_single_write_and_initial_policy_and_fallback_helpers(tmp_
     assert writes[0]['name_revision'] == 2
     assert writes[0]['name_auto_revision'] == 2
     assert writes[0]['name_policy_revision'] == 2
+
+    # Titles longer than 200 chars truncate to 200 chars in native metadata, and missing native dirs are not created.
+    writes.clear()
+    long_title = 'x' * 220
+    rename(tmp_path / 'home', session, long_title)
+    assert len(writes) == 1
+    assert writes[0]['name'] == 'x' * 200
+    assert session['title'] == 'x' * 200
+
+    writes.clear()
+    uncheckpointed = {'id': 's-missing', 'workspace': str(workspace), 'title': 'New chat'}
+    rename(tmp_path / 'home', uncheckpointed, 'Draft Name')
+    assert writes == []
+    assert uncheckpointed['title'] == 'Draft Name'
+    assert not store.directory('s-missing').exists()
 
     # ensure_initial_policy sets name_auto once and is idempotent; SessionStore alias delegates to it.
     store.save('s-policy', [{'role': 'user', 'content': 'hi'}], {'name': 'Auto', 'name_revision': 3})

@@ -198,8 +198,9 @@ async def test_reconcile_dormant_native_names_applies_unnamed_equal_revision_pol
     await restarted.close()
 
 
-async def test_reconcile_dormant_native_names_handles_null_local_auto_name_and_skips_optout_in_sql(app_factory, tmp_path):
+async def test_reconcile_dormant_native_names_handles_null_local_auto_name_and_skips_optout_in_sql(app_factory, tmp_path, monkeypatch):
     from pathlib import Path
+    from amplifier_web.native_catalog import NativeCatalog
     app = app_factory()
     workspace = Path(app.default_workspace)
     null_auto = app._new_session({'title': 'Same Title', 'workspace': str(workspace)})
@@ -211,8 +212,12 @@ async def test_reconcile_dormant_native_names_handles_null_local_auto_name_and_s
     optout_sid = optout['id']
     optout.update(title='Manual Optout', titleSource='manual', autoName=False, historyManaged=False,
                   nativeNameRevision=1, nativeNamePolicyRevision=0)
+    gen_optout = app._new_session({'title': 'Generated Old', 'workspace': str(workspace)})
+    gen_sid = gen_optout['id']
+    gen_optout.update(title='Generated Old', titleSource='generated', autoName=False, historyManaged=False,
+                      nativeNameRevision=1, nativeNamePolicyRevision=0)
     other = app._new_session({'title': 'Selected other', 'workspace': str(workspace)})
-    app._state['sessions'].extend([null_auto, optout, other])
+    app._state['sessions'].extend([null_auto, optout, gen_optout, other])
     app._state['selectedSessionId'] = other['id']
     app._save()
     home = app.data_dir
@@ -226,18 +231,38 @@ async def test_reconcile_dormant_native_names_handles_null_local_auto_name_and_s
         'name': 'Generated Overwrite Attempt', 'name_source': 'generated',
         'name_revision': 2, 'name_policy_revision': 0,
     })
+    native_session(workspace, gen_sid, metadata={
+        'name': 'Generated Newer', 'name_source': 'generated',
+        'name_revision': 2, 'name_policy_revision': 0,
+    })
     index = NativeHistory(amplifier_home(), cache_path=home / 'native-catalog.sqlite3')
     index.scan()
     index.close()
 
     restarted = app_factory(home=home)
     assert restarted.directory.resolve(null_sid).get('autoName') is None
+    decoded_ids = []
+    original_row = NativeCatalog._row
+
+    def spy_row(project_id, native_id, native_raw):
+        decoded_ids.append(native_id)
+        return original_row(project_id, native_id, native_raw)
+
+    monkeypatch.setattr(NativeCatalog, '_row', staticmethod(spy_row))
     await restarted.history.refresh()
+    # SQL opt-out filter must exclude manual opt-out rows before decoding NativeCatalog._row,
+    # while still admitting non-manual (titleSource='generated', autoName=False) and NULL autoName rows.
+    assert optout_sid not in decoded_ids
+    assert null_sid in decoded_ids
+    assert gen_sid in decoded_ids
     assert restarted.directory.resolve(null_sid)['autoName'] is True
+    assert restarted.directory.resolve(gen_sid)['title'] == 'Generated Newer'
     assert restarted.directory.resolve(optout_sid)['title'] == 'Manual Optout'
     assert restarted.directory.resolve(optout_sid)['autoName'] is False
-    # Re-running reconcile returns False without touching opt-out rows.
+    # Re-running reconcile returns False and decodes zero rows.
+    decoded_ids.clear()
     assert restarted.directory.reconcile_dormant_native_names(restarted._state) is False
+    assert decoded_ids == []
     await restarted.close()
 
 

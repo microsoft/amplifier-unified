@@ -76,6 +76,7 @@ CODE_LABELS = {
     "service_dispatch_action": ("amplifier_web.service", "AppService._dispatch"),
     "naming_persist": ("amplifier_web.naming", "persist"),
     "naming_policy": ("amplifier_web.naming", "set_automatic"),
+    "naming_rename": ("amplifier_web.naming", "rename"),
     "naming_metadata_set": ("amplifier_foundation.session.metadata", "SessionMetadataStore.set_name"),
     "naming_metadata_save": ("amplifier_foundation.session.history", "SessionHistoryStore._save_metadata_unlocked"),
     "naming_metadata_write": ("amplifier_foundation.session.history", "SessionHistoryStore._write_prepared"),
