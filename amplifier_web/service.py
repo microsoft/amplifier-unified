@@ -4138,13 +4138,9 @@ class AppService:
             elif action == "session.rename":
                 if not args["title"].strip():
                     raise AppError("Enter a title.")
-                session=self._session(args['id'], hydrate=False)
-                from .cold_display import raw as raw_record
-                from .naming import persist, set_automatic
-                renamed = {**raw_record(session), 'title':args['title'].strip(), 'titleSource':'manual','autoName':False}
-                set_automatic(self.data_dir, renamed, False)
-                persist(self.data_dir,renamed,shared_rename=True)
-                session.update({key:renamed[key] for key in ('title','titleSource','nativeNameSource','nativeNameRevision','nativeNamePolicyRevision','description','autoName') if key in renamed})
+                session = self._session(args['id'], hydrate=False)
+                from .naming import rename as rename_session
+                rename_session(self.data_dir, session, args['title'])
             elif action == 'session.takeover':
                 session = self._session(args['id'])
                 if not self.runtime:

@@ -895,20 +895,11 @@ class AutomaticHistory:
                                 previous['recentActivityAt'] = recent; changed = True
                                 if previous.get('historyManaged') and previous.get('status') not in BUSY:
                                     previous['navigationActivityAt'] = recent
-                            confirmed_name = (previous.get('nativeNameRevision', 0), previous.get('nativeNamePolicyRevision', 0), previous.get('title')) in naming_proofs.get((row['nativeProject'], row['nativeIdentity']), ())
-                            local_manual_optout = (
-                                row.get('nameSource') != 'manual'
-                                and not (row.get('name') and not row.get('nameSource'))
-                                and row.get('namePolicyRevision', 0) == 0
-                                and previous.get('titleSource') == 'manual'
-                                and previous.get('autoName') is False
-                                and not previous.get('historyManaged')
-                            )
-                            name_current = not local_manual_optout and (confirmed_name or row.get('nameRevision', 0) >= previous.get('nativeNameRevision', 0))
-                            policy_current = not local_manual_optout and (confirmed_name or name_current and row.get('namePolicyRevision', 0) >= previous.get('nativeNamePolicyRevision', 0))
+                            from .naming import merge_native_metadata
+                            name_changed, name_current = merge_native_metadata(previous, row, naming_proofs=naming_proofs)
+                            if name_changed:
+                                changed = True
                             for key_name, value in {'nativeProject': row['nativeProject'], 'nativeIdentity': row['nativeIdentity'],
-                                                    **({'nativeNameSource': row.get('nameSource'), 'nativeNameRevision': row.get('nameRevision', 0)} if name_current else {}),
-                                                    **({'autoName': row.get('autoName', row.get('nameSource') != 'manual'), 'nativeNamePolicyRevision': row.get('namePolicyRevision', 0)} if policy_current else {}),
                                                     'workspaceId': row['workspaceId'],
                                                     # An app-declared internal job (e.g. terminal
                                                     # tool calls) is never promoted to a chat.
@@ -917,21 +908,11 @@ class AutomaticHistory:
                                                     'workspaceAvailable': managed_paths[row['workspace']] if managed else workspaces.get(row['workspaceId'], {}).get('available', False)}.items():
                                 if previous.get(key_name) != value:
                                     previous[key_name] = value; changed = True
-                            if name_current and (row.get('name') or (previous.get('historyManaged') and previous.get('titleSource') != 'manual')):
-                                title = row.get('name') or row.get('title') or previous['title']
-                                if title != previous['title']:
-                                    previous['title'] = title; changed = True
-                                # Native catalog names are not local UI overrides.
-                                # Keeping this provenance avoids persisting the
-                                # entire discovered library after each refresh.
-                                source = ('manual' if previous.get('titleSource') == 'manual' else 'native') if previous.get('historyManaged') else row.get('nameSource') or 'manual'
-                                if row.get('name') and previous.get('titleSource') != source:
-                                    previous['titleSource'] = source; changed = True
                             if previous.get('historyManaged') and previous.get('historyReadOnlyReason') != row.get('readOnlyReason'):
                                 previous['historyReadOnlyReason'] = row.get('readOnlyReason'); changed = True
                             if previous.get('historyManaged'):
                                 metadata = {'workspace': row.get('workspace'),
-                                            **({'description': row.get('description', ''), 'nativeNameSource': row.get('nameSource')} if name_current else {}),
+                                            **({'description': row.get('description', '')} if name_current else {}),
                                             'createdAt': row.get('createdAt', 0), 'updatedAt': row.get('updatedAt', 0),
                                             'turnCount': row.get('turnCount'), 'nativeParentId': row.get('parentId')}
                                 if not row.get('parentId'):
