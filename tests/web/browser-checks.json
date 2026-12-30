@@ -1447,6 +1447,7 @@
     "canvas-reload",
     "retry-and-work-sync-boundary",
     "approval-truncation",
+    "new-chat-default",
     "last-reported-plan",
     "agent-chat-navigation",
     "agent-chat-navigation-settings",

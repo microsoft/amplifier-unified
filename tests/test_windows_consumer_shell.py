@@ -3600,8 +3600,6 @@ def test_shortcut_properties_give_distinct_app_ids_and_exclude_utility_shortcuts
     assert props["Amplifier.lnk"][1] is False
     for name in ("Amplifier status.lnk", "Stop Amplifier.lnk", "Uninstall Amplifier.lnk"):
         assert props[name][1] is True
-    # Legacy primary shortcut shares the same App identity.
-    assert shell.shortcut_properties(root, "Amplifier Unified.lnk") == props["Amplifier.lnk"]
     # Verify exact Win32/Win64 COM ABI layout of PROPERTYKEY and PROPVARIANT.
     assert ctypes.sizeof(shell._PROPERTYKEY) == 20
     expected_pv_size = 8 + 2 * ctypes.sizeof(ctypes.c_void_p)
@@ -3615,3 +3613,34 @@ def test_shortcut_properties_give_distinct_app_ids_and_exclude_utility_shortcuts
     assert pv_bool.vt == 11 and pv_bool.value.boolVal == -1
     pv_ui4 = shell._propvariant_ui4(1)
     assert pv_ui4.vt == 19 and pv_ui4.value.ulVal == 1
+
+
+def test_native_shortcuts_persist_start_menu_properties(native_uninstall):
+    """Native Windows COM round-trip: reopened shortcuts retain AppUserModel properties."""
+    native = native_uninstall
+    ident = shell.identity(native.root)
+    expected = {
+        "Amplifier.lnk": {
+            "appId": f"Amplifier.App.{ident}",
+            "excludeFromNewInstall": False,
+            "startPinOption": None,
+        },
+        "Amplifier status.lnk": {
+            "appId": f"Amplifier.Status.{ident}",
+            "excludeFromNewInstall": True,
+            "startPinOption": 1,
+        },
+        "Stop Amplifier.lnk": {
+            "appId": f"Amplifier.Stop.{ident}",
+            "excludeFromNewInstall": True,
+            "startPinOption": 1,
+        },
+        "Uninstall Amplifier.lnk": {
+            "appId": f"Amplifier.Uninstall.{ident}",
+            "excludeFromNewInstall": True,
+            "startPinOption": 1,
+        },
+    }
+    for name, want in expected.items():
+        with shell.shell_link() as link:
+            assert link.properties(native.folder / name) == want

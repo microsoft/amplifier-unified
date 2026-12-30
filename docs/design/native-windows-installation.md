@@ -917,12 +917,22 @@ start settle a write that was interrupted. The result of each run is saved in
 setup's install receipt. A version that is not of the form `d.d.d` is not
 written.
 
-**Windows icons.** Newly created Start-menu shortcuts and Apps-list entries use
-Amplifier's shipped `favicon.ico` from the stable launcher package. The shell
-owner reads back each shortcut's target, arguments and icon before recording its
-exact bytes; the registry receipt includes the exact `DisplayIcon`. Earlier
-iconless receipts keep their original shape for version updates and removal.
-This does not rewrite existing shortcuts or add a taskbar window. Non-destructive
+**Windows icons and Start-menu identity.** Newly created Start-menu shortcuts
+and Apps-list entries use Amplifier's shipped `favicon.ico` from the stable
+launcher package. When `install()` creates the four Start-menu shortcuts, it
+sets distinct `System.AppUserModel.ID` values (`Amplifier.<Role>.<id>`) on each
+shortcut and marks the three utility shortcuts (`Amplifier status.lnk`,
+`Stop Amplifier.lnk`, `Uninstall Amplifier.lnk`) with
+`System.AppUserModel.ExcludeFromShowInNewInstall = True` and
+`System.AppUserModel.StartPinOption = 1` (`NoPinOnInstall`) so Windows 11
+"Recently added" resolves to `Amplifier.lnk` rather than deduplicating all four
+`pythonw.exe` targets onto a utility shortcut. The shell owner reads back each
+shortcut's target, arguments and icon before recording its exact bytes; the
+registry receipt includes the exact `DisplayIcon`. Earlier iconless receipts
+keep their original shape for version updates and removal. This applies to fresh
+installations, legacy `Amplifier Unified.lnk` migrations, and recovery paths
+that invoke `install()`; `preserve()` does not rewrite existing current-branded
+shortcuts or add a taskbar window. Non-destructive
 `preserve()` pins each private shortcut read-only (`pin_private`) and verifies its
 exact target and arguments before updating `DisplayVersion`, without refusing
 shortcuts whose non-binding `.lnk` metadata bytes drifted after installation.
@@ -1213,9 +1223,10 @@ connection untrusted, it:
    confirmation. For a new identity the launcher passes the exact in-memory
    certificate it created, not a copy read back from a file. The confirmation
    follows the person's OK on the launcher's message, so Windows lets it open in
-   front. The launcher also asks Windows to bring it forward and never answers
-   it; that request has no effect when the person has moved to another window
-   in between.
+   front. The launcher also asks Windows (up to five bounded attempts per dialog
+   handle until foreground ownership succeeds) to restore, mark topmost, and
+   bring the dialog forward, and never answers it; Windows can still decline
+   foreground activation if the person has moved to another window in between.
 3. Requires that the store really holds the root, then repeats its own check: a
    TLS handshake against the Windows roots must return the pinned server
    certificate. Only then does it request a browser grant.
@@ -2257,7 +2268,7 @@ Each has a record of its packages.
   the lock all match. When that environment no longer matches, the
   preparation leaves it as it is and builds another one.
 
-Five of the six services that the connection page offers have their module
+Five of the seven services that the connection page offers have their module
 in the worker's own project: their check prepares nothing while the worker
 environment holds that module. The limit is for "OpenAI Compatible API",
 Azure OpenAI, Ollama and vLLM (the app gives each of these four its source

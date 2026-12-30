@@ -65,7 +65,6 @@ _VARIANT_TRUE = -1
 _START_PIN_NO_PIN_ON_INSTALL = 1
 _LINK_ROLES = {
     "Amplifier.lnk": ("App", False),
-    "Amplifier Unified.lnk": ("App", False),
     "Amplifier status.lnk": ("Status", True),
     "Stop Amplifier.lnk": ("Stop", True),
     "Uninstall Amplifier.lnk": ("Uninstall", True),
@@ -214,32 +213,49 @@ def shell_link():
                 if icon is not None and call(pointer, 17, C.c_long, [W.LPCWSTR, C.c_int], str(icon), 0) != 0:
                     raise OSError("The Windows shortcut icon could not be set.")
                 if app_id is not None or exclude_from_new_install:
-                    keepalive = []
                     props = []
                     if app_id is not None:
-                        text = str(app_id)
-                        keepalive.append(text)
                         props.append((_property_key(_APP_USER_MODEL_FMTID, _PKEY_APP_USER_MODEL_ID),
-                                      _propvariant_lpwstr(text)))
+                                      _propvariant_lpwstr(str(app_id))))
                     if exclude_from_new_install:
                         props.append((_property_key(_APP_USER_MODEL_FMTID, _PKEY_EXCLUDE_FROM_NEW_INSTALL),
                                       _propvariant_bool(True)))
                         props.append((_property_key(_APP_USER_MODEL_FMTID, _PKEY_START_PIN_OPTION),
                                       _propvariant_ui4(_START_PIN_NO_PIN_ON_INSTALL)))
-                    else:
-                        props.append((_property_key(_APP_USER_MODEL_FMTID, _PKEY_EXCLUDE_FROM_NEW_INSTALL),
-                                      _PROPVARIANT()))
-                        props.append((_property_key(_APP_USER_MODEL_FMTID, _PKEY_START_PIN_OPTION),
-                                      _PROPVARIANT()))
                     for key, pv in props:
                         if call(prop_store, 6, C.c_long, [C.POINTER(_PROPERTYKEY), C.POINTER(_PROPVARIANT)],
                                 C.byref(key), C.byref(pv)) != 0:
                             raise OSError("The Windows shortcut Start-menu properties could not be set.")
                     if call(prop_store, 7, C.c_long, []) != 0:
                         raise OSError("The Windows shortcut Start-menu properties could not be committed.")
-                    del keepalive
                 if call(persist, 6, C.c_long, [W.LPCWSTR, W.BOOL], str(path), True) != 0:
                     raise OSError("The Windows shortcut could not be saved.")
+            def properties(self, path):
+                if call(persist, 5, C.c_long, [W.LPCWSTR, W.DWORD], str(path), 0) != 0:
+                    raise OSError("The Windows shortcut could not be read.")
+                ole.PropVariantClear.argtypes = [C.POINTER(_PROPVARIANT)]
+                ole.PropVariantClear.restype = C.c_long
+                def get_prop(pid):
+                    key = _property_key(_APP_USER_MODEL_FMTID, pid)
+                    pv = _PROPVARIANT()
+                    if call(prop_store, 5, C.c_long, [C.POINTER(_PROPERTYKEY), C.POINTER(_PROPVARIANT)],
+                            C.byref(key), C.byref(pv)) != 0:
+                        raise OSError("The Windows shortcut Start-menu property could not be read.")
+                    try:
+                        if pv.vt == _VT_LPWSTR:
+                            return pv.value.pwszVal
+                        if pv.vt == _VT_BOOL:
+                            return bool(pv.value.boolVal)
+                        if pv.vt == _VT_UI4:
+                            return int(pv.value.ulVal)
+                        return None
+                    finally:
+                        ole.PropVariantClear(C.byref(pv))
+                return {
+                    "appId": get_prop(_PKEY_APP_USER_MODEL_ID),
+                    "excludeFromNewInstall": bool(get_prop(_PKEY_EXCLUDE_FROM_NEW_INSTALL)),
+                    "startPinOption": get_prop(_PKEY_START_PIN_OPTION),
+                }
             def read(self, path, *, with_icon=False):
                 if call(persist, 5, C.c_long, [W.LPCWSTR, W.DWORD], str(path), 0) != 0:
                     raise OSError("The Windows shortcut could not be read.")
