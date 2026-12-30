@@ -741,7 +741,7 @@ class AutomaticHistory:
                         self._existing = None
                         managed_paths = await asyncio.to_thread(catalog_locations, snapshot)
                     if directory_mode and full_merge:
-                        dormant_names_changed = self.service.directory.reconcile_dormant_native_names(self.service._state, naming_proofs=naming_proofs)
+                        dormant_names_changed = self.service.directory.reconcile_dormant_native_names(self.service._state)
                     count(self.service, 'catalog.merge.full' if not delta_mode or full_merge
                           else 'catalog.merge.delta')
                     from .managed_deletion import CatalogSuppression

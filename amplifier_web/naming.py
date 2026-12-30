@@ -56,6 +56,16 @@ def fallback_title(text, limit=TITLE_LIMIT):
     return cut.rstrip(' ,;:-–—') + '…'
 
 
+def _revision(value):
+    return value if type(value) is int and value >= 0 else 0
+
+
+def apply_fallback_title(session, text):
+    """Replace a placeholder conversation title with a readable interim title from user text."""
+    if session.get('title') in PLACEHOLDERS:
+        session['title'] = fallback_title(text) or text[:TITLE_LIMIT]
+
+
 def automatic(session):
     if 'autoName' in session:
         return bool(session['autoName'])
@@ -249,11 +259,8 @@ def adopt(directory, session=None):
     return store.read()
 
 
-def refresh(home, session, *, migrate=False):
-    if not has_native_metadata(session):
-        return
-    directory = directory_for(home, session)
-    metadata = adopt(directory, session) if migrate else SessionMetadataStore(directory).read()
+def _apply_native_metadata(session, metadata):
+    """Project canonical native metadata fields onto a conversation record."""
     if metadata.get('name'):
         session['nativeNameRevision'] = metadata.get('name_revision', 0)
         session['nativeNamePolicyRevision'] = metadata.get('name_policy_revision', 0)
@@ -263,6 +270,31 @@ def refresh(home, session, *, migrate=False):
         session['autoName'] = automatic_metadata(metadata)
     if 'description' in metadata:
         session['description'] = metadata['description']
+
+
+def ensure_initial_policy(directory, enabled):
+    """Initialize native `name_auto` policy once under the metadata lock if unset."""
+    if enabled is None:
+        return
+    from amplifier_foundation.session.metadata import metadata_lock
+    store = SessionMetadataStore(directory)
+    with metadata_lock(directory):
+        current = store.read()
+        if 'name_auto' not in current:
+            current.update(
+                name_auto=enabled,
+                name_auto_revision=_revision(current.get('name_revision', 0)),
+                name_policy_revision=1,
+            )
+            store.history._save_metadata_unlocked(current)
+
+
+def refresh(home, session, *, migrate=False):
+    if not has_native_metadata(session):
+        return
+    directory = directory_for(home, session)
+    metadata = adopt(directory, session) if migrate else SessionMetadataStore(directory).read()
+    _apply_native_metadata(session, metadata)
     return metadata
 
 
@@ -275,13 +307,12 @@ def prepare_regeneration(home, session):
     """
     if not has_native_metadata(session):
         raise ValueError('Automatic name regeneration is unavailable for external agent chats.')
-    from .host.storage import SessionStore
     directory = directory_for(home, session)
     _, _, _, view = initial_name(directory)
     current = SessionMetadataStore(directory).read()
     enabled = automatic_metadata(current) if current.get('name') else view.get('autoName', automatic(session))
     adopt(directory, session)
-    SessionStore._initial_naming_policy(directory, enabled)
+    ensure_initial_policy(directory, enabled)
     refresh(home, session)
     return read(directory)
 
@@ -305,10 +336,8 @@ def reassert_manual(home, session):
                 or (current.get('name') and not current.get('name_source'))
                 or current.get('name_auto') is True):
             return False  # A concurrent CLI/manual, unclassified legacy, or explicit auto opt-in wins; caller refreshes.
-        revision = current.get('name_revision', 0)
-        revision = revision if type(revision) is int and revision >= 0 else 0
-        policy_revision = current.get('name_policy_revision', 0)
-        policy_revision = policy_revision if type(policy_revision) is int and policy_revision >= 0 else 0
+        revision = _revision(current.get('name_revision', 0))
+        policy_revision = _revision(current.get('name_policy_revision', 0))
         now = datetime.now(UTC).isoformat()
         current.update(
             name=title,
@@ -343,14 +372,42 @@ def persist(home, session, *, shared_rename=False, expected_revision=None):
 
 
 def rename(home, session, title):
-    """Apply an explicit user rename uniformly and mirror to native metadata when applicable."""
+    """Apply an explicit user rename uniformly and mirror atomically to native metadata when applicable."""
     from .cold_display import raw as raw_record
     cleaned = title.strip() if isinstance(title, str) else ''
     if not cleaned:
         raise ValueError('Enter a title.')
     renamed = {**raw_record(session), 'title': cleaned, 'titleSource': 'manual', 'autoName': False}
-    set_automatic(home, renamed, False)
-    persist(home, renamed, shared_rename=True)
+    if has_native_metadata(renamed):
+        store = SessionMetadataStore(directory_for(home, renamed))
+        if store.history.exists():
+            from amplifier_foundation.session.metadata import metadata_lock
+            from datetime import datetime, UTC
+            native_name = cleaned[:200].strip()
+            with metadata_lock(store.history.session_dir):
+                if not store.history.exists():
+                    current = None
+                else:
+                    current = store.read()
+                    revision = _revision(current.get('name_revision', 0))
+                    policy_revision = _revision(current.get('name_policy_revision', 0))
+                    name_changed = (current.get('name'), current.get('name_source')) != (native_name, 'manual')
+                    next_revision = revision + 1 if name_changed else revision
+                    current.update(
+                        name_auto=False,
+                        name_auto_revision=next_revision,
+                        name_policy_revision=policy_revision + 1,
+                    )
+                    if name_changed:
+                        current.update(
+                            name=native_name,
+                            name_source='manual',
+                            name_revision=next_revision,
+                            name_updated_at=datetime.now(UTC).isoformat(),
+                        )
+                    store.history._save_metadata_unlocked(current)
+            if current is not None:
+                _apply_native_metadata(renamed, current)
     session.update({
         key: renamed[key]
         for key in ('title', 'titleSource', 'nativeNameSource', 'nativeNameRevision',

@@ -282,3 +282,80 @@ async def test_naming_write_boundary_protects_external_chats_across_startup_and_
         assert SessionMetadataStore(colliding_dir).read()['name'] == 'Colliding Native'
     finally:
         await app.close()
+
+
+def test_atomic_rename_single_write_and_initial_policy_and_fallback_helpers(tmp_path, monkeypatch):
+    from amplifier_foundation.session.metadata import SessionMetadataStore
+    from amplifier_web.host.storage import SessionStore
+    from amplifier_web.naming import apply_fallback_title, ensure_initial_policy, rename
+
+    workspace = tmp_path / 'ws'
+    workspace.mkdir()
+    store = SessionStore.for_app(tmp_path / 'home', workspace)
+    store.save('s-atomic', [{'role': 'user', 'content': 'hi'}], {'name': 'Initial Auto', 'name_source': 'generated', 'name_revision': 1})
+    directory = store.directory('s-atomic')
+
+    # Single atomic write on rename: _save_metadata_unlocked runs once and aligns name_auto_revision == name_revision.
+    writes = []
+    history_cls = type(SessionMetadataStore(directory).history)
+    original_save = history_cls._save_metadata_unlocked
+
+    def spy_save(self, metadata):
+        writes.append(dict(metadata))
+        return original_save(self, metadata)
+
+    monkeypatch.setattr(history_cls, '_save_metadata_unlocked', spy_save)
+    session = {'id': 's-atomic', 'workspace': str(workspace), 'title': 'Initial Auto', 'titleSource': 'generated', 'autoName': True}
+    rename(tmp_path / 'home', session, '  Chosen Name  ')
+    assert len(writes) == 1
+    assert writes[0]['name'] == 'Chosen Name'
+    assert writes[0]['name_source'] == 'manual'
+    assert writes[0]['name_auto'] is False
+    assert writes[0]['name_revision'] == 2
+    assert writes[0]['name_auto_revision'] == 2
+    assert writes[0]['name_policy_revision'] == 1
+    assert isinstance(writes[0].get('name_updated_at'), str) and writes[0]['name_updated_at']
+    assert session['title'] == 'Chosen Name'
+    assert session['autoName'] is False
+    assert session['nativeNameRevision'] == 2
+    assert session['nativeNamePolicyRevision'] == 1
+
+    # Re-renaming to the same manual name does not bump name_revision, still advances policy revision in one write.
+    writes.clear()
+    rename(tmp_path / 'home', session, 'Chosen Name')
+    assert len(writes) == 1
+    assert writes[0]['name_revision'] == 2
+    assert writes[0]['name_auto_revision'] == 2
+    assert writes[0]['name_policy_revision'] == 2
+
+    # Titles longer than 200 chars truncate to 200 chars in native metadata, and missing native dirs are not created.
+    writes.clear()
+    long_title = 'x' * 220
+    rename(tmp_path / 'home', session, long_title)
+    assert len(writes) == 1
+    assert writes[0]['name'] == 'x' * 200
+    assert session['title'] == 'x' * 200
+
+    writes.clear()
+    uncheckpointed = {'id': 's-missing', 'workspace': str(workspace), 'title': 'New chat'}
+    rename(tmp_path / 'home', uncheckpointed, 'Draft Name')
+    assert writes == []
+    assert uncheckpointed['title'] == 'Draft Name'
+    assert not store.directory('s-missing').exists()
+
+    # ensure_initial_policy sets name_auto once and is idempotent; SessionStore alias delegates to it.
+    store.save('s-policy', [{'role': 'user', 'content': 'hi'}], {'name': 'Auto', 'name_revision': 3})
+    pdir = store.directory('s-policy')
+    ensure_initial_policy(pdir, False)
+    meta = SessionMetadataStore(pdir).read()
+    assert meta['name_auto'] is False and meta['name_auto_revision'] == 3 and meta['name_policy_revision'] == 1
+    SessionStore._initial_naming_policy(pdir, True)
+    assert SessionMetadataStore(pdir).read()['name_auto'] is False
+
+    # apply_fallback_title replaces placeholders only.
+    placeholder = {'title': 'New chat'}
+    apply_fallback_title(placeholder, 'Investigate slow directory queries')
+    assert placeholder['title'] == 'Investigate slow directory queries'
+    custom = {'title': 'Pinned Title'}
+    apply_fallback_title(custom, 'Should not replace')
+    assert custom['title'] == 'Pinned Title'
