@@ -42,7 +42,13 @@ async def _make_chat(
     return row['id'], msg_ids
 
 
+def _finish_discovery(app: AppService):
+    # These apps never start the background reader that clears its startup flag.
+    app.state['sharedHistory']['loading'] = False
+
+
 async def _refresh_without_session(app: AppService):
+    _finish_discovery(app)
     res = await app.dispatch('recall.refresh', {})
     assert res['accepted'] is True
     if app.recall.task is not None:
@@ -110,7 +116,7 @@ async def test_chats_search_title_content_both_with_snippet_and_message_id(tmp_p
 
         # matchKind semantics
         assert items[title_only_id]['matchKind'] == 'title'
-        assert items[title_only_id]['snippet'] is None
+        assert items[title_only_id]['snippet'] == ''
         assert items[title_only_id]['messageId'] is None
 
         assert items[content_only_id]['matchKind'] == 'content'
@@ -126,7 +132,7 @@ async def test_chats_search_title_content_both_with_snippet_and_message_id(tmp_p
 
         # Workspace identity is included on every hit
         for item in result['items']:
-            assert item['workspace'] == str(ws_a)
+            assert item['workspacePath'] == str(ws_a)
             assert item['workspaceId']
             assert item['workspaceName']
 
@@ -262,7 +268,7 @@ async def test_partial_and_cold_index_coverage_honesty(tmp_path):
         assert cov_cold['totalSessions'] == 2
         assert cov_cold['unindexedSessions'] == 2
         assert cov_cold['indexingInProgress'] is False
-        assert isinstance(cov_cold['notice'], str) and 'recall.refresh' in cov_cold['notice']
+        assert isinstance(cov_cold['notice'], str) and 'Refresh the index' in cov_cold['notice']
 
         # 2. Partial index: index only title_hit with its real current signature (content_hit still unindexed)
         from amplifier_recall.store import digest
@@ -280,7 +286,7 @@ async def test_partial_and_cold_index_coverage_honesty(tmp_path):
         assert cov_partial['indexedSessions'] == 1
         assert cov_partial['totalSessions'] == 2
         assert cov_partial['unindexedSessions'] == 1
-        assert isinstance(cov_partial['notice'], str) and 'incomplete' in cov_partial['notice'].lower()
+        assert isinstance(cov_partial['notice'], str) and 'refresh the index' in cov_partial['notice']
 
         # 3. Indexing in progress state is reflected honestly
         app.recall.state['status'] = 'indexing'
@@ -383,7 +389,12 @@ async def test_sessionless_recall_status_and_refresh_on_empty_library(tmp_path):
         after = await app.dispatch('recall.status', {})
         assert after['result']['status'] == 'ready'
 
+        # An empty list is not complete while saved conversations are still loading.
+        cold = await app.dispatch('chats.search', {'query': 'anything', 'scope': 'all'})
+        assert cold['result']['coverage']['complete'] is False
+
         # Library search on empty library returns empty items and complete=True
+        _finish_discovery(app)
         empty_search = await app.dispatch('chats.search', {'query': 'anything', 'scope': 'all'})
         assert empty_search['result']['items'] == []
         assert empty_search['result']['total'] == 0
@@ -437,7 +448,7 @@ async def test_negative_controls_validation_and_archived_filtering(tmp_path):
         # Negative controls: nonexistent workspaceId
         with pytest.raises(AppError) as missing_ws:
             await app.dispatch('chats.search', {'query': 'quartz', 'scope': 'workspace', 'workspaceId': 'does-not-exist'})
-        assert missing_ws.value.status == 404
+        assert missing_ws.value.status == 400
 
         # Negative controls: conflicting archive + includeArchived
         with pytest.raises(AppError, match='Conflicting'):
@@ -671,7 +682,7 @@ async def test_chats_search_discloses_stale_messages_and_post_restart_unchecked_
         assert stale['coverage']['indexedSessions'] == 1
         assert stale['coverage']['totalSessions'] == 2
         assert stale['coverage']['unindexedSessions'] == 1
-        assert isinstance(stale['coverage']['notice'], str) and 'recall.refresh' in stale['coverage']['notice']
+        assert isinstance(stale['coverage']['notice'], str) and 'Refresh the index' in stale['coverage']['notice']
     finally:
         await app.close()
 
@@ -682,7 +693,7 @@ async def test_chats_search_discloses_stale_messages_and_post_restart_unchecked_
         restarted = (await app2.dispatch('chats.search', {'query': 'emerald', 'scope': 'all'}))['result']
         assert restarted['items'] == []
         assert restarted['coverage']['complete'] is False
-        assert isinstance(restarted['coverage']['notice'], str) and 'recall.refresh' in restarted['coverage']['notice']
+        assert isinstance(restarted['coverage']['notice'], str) and 'Refresh the index' in restarted['coverage']['notice']
 
         # Even when all stored signatures match after restart, unchecked status must still disclose
         await _refresh_without_session(app2)
@@ -699,7 +710,7 @@ async def test_chats_search_discloses_stale_messages_and_post_restart_unchecked_
         assert restarted_clean['coverage']['complete'] is False
         assert restarted_clean['coverage']['status'] == 'not_checked'
         assert isinstance(restarted_clean['coverage']['notice'], str)
-        assert 'recall.refresh' in restarted_clean['coverage']['notice']
+        assert 'Refresh the index' in restarted_clean['coverage']['notice']
 
         # Refreshing restores complete=True
         await _refresh_without_session(app3)
@@ -738,3 +749,310 @@ async def test_chats_search_does_not_admit_or_decode_dormant_owners(tmp_path, mo
         await app.close()
 
 
+ITEM_KEYS = {
+    'sessionId', 'title', 'workspacePath', 'workspaceId', 'workspaceName', 'workspaceLabel',
+    'matchKind', 'snippet', 'messageId', 'messageRole', 'matchedAt', 'sourceRevision',
+    'archived', 'updatedAt', 'createdAt',
+}
+
+
+def _client_payload(query, ws_id, ws_path, **overrides):
+    return {
+        'query': query, 'scope': 'workspace', 'workspace': ws_path, 'workspaceId': ws_id,
+        'includeArchived': False, 'includeChildren': False, 'offset': 0, 'limit': 20, **overrides,
+    }
+
+
+def _evict(app, keep_id):
+    app._save()
+    app.state['sessions'] = [row for row in app.state['sessions'] if row['id'] == keep_id]
+    app.state['selectedSessionId'] = keep_id
+
+
+async def test_exact_client_payload_returns_contracted_item_fields(tmp_path):
+    ws = tmp_path / 'contract-ws'
+    ws.mkdir()
+    app = AppService(tmp_path / 'app', workspace=ws, runtime=Runtime())
+    try:
+        ws_id = app.state['workspaces'][0]['id']
+        content_id, message_ids = await _make_chat(
+            app, title='Notes', text='Opening line.',
+            extra_messages=[('assistant', 'The onyx value is stored.')],
+        )
+        title_id, _ = await _make_chat(app, title='Onyx title only', text='Nothing relevant.')
+        created = next(m for m in app._session(content_id)['messages'] if m['id'] == message_ids[1])['createdAt']
+        await _refresh_without_session(app)
+
+        response = await app.dispatch('chats.search', _client_payload('onyx', ws_id, str(ws)))
+        items = {item['sessionId']: item for item in response['result']['items']}
+        assert set(items) == {content_id, title_id}
+        for item in items.values():
+            assert set(item) == ITEM_KEYS
+            assert item['workspacePath'] == str(ws)
+            assert item['workspaceId'] == ws_id
+            assert isinstance(item['workspaceName'], str) and isinstance(item['workspaceLabel'], str)
+            assert isinstance(item['snippet'], str)
+            assert isinstance(item['updatedAt'], float)
+
+        content = items[content_id]
+        assert content['messageRole'] == 'assistant'
+        assert content['matchedAt'] == created
+        assert 'onyx' in content['snippet']
+        title = items[title_id]
+        assert title['snippet'] == ''
+        assert title['messageRole'] is None and title['matchedAt'] is None and title['messageId'] is None
+
+        # A zero activity time is reported as unknown, not the epoch.
+        app._session(title_id).update(recentActivityAt=0, navigationActivityAt=0)
+        app._publish()
+        again = await app.dispatch('chats.search', _client_payload('onyx title', ws_id, str(ws)))
+        assert again['result']['items'][0]['updatedAt'] is None
+    finally:
+        await app.close()
+
+
+async def test_message_times_backfill_once_and_follow_source_removal(tmp_path):
+    ws = tmp_path / 'times-ws'
+    ws.mkdir()
+    app = AppService(tmp_path / 'app', workspace=ws, runtime=Runtime())
+    try:
+        sid, _ = await _make_chat(app, title='Notes', text='Peridot reading.')
+        await _refresh_without_session(app)
+        # An index written before times were kept is read once more.
+        with app.recall.store.lock, app.recall.store.db:
+            app.recall.store.db.execute('DELETE FROM recall_message_times')
+        assert (await _refresh_without_session(app))['updated'] == 1
+        assert (await _refresh_without_session(app))['updated'] == 0
+        hit = (await app.dispatch('chats.search', {'query': 'peridot'}))['result']['items'][0]
+        assert isinstance(hit['matchedAt'], float)
+
+        app.recall.store.delete_sources([sid])
+        assert app.recall.store.db.execute('SELECT COUNT(*) FROM recall_message_times').fetchone()[0] == 0
+    finally:
+        await app.close()
+
+
+async def test_include_children_and_workspace_argument_guards(tmp_path):
+    ws_a = tmp_path / 'child-a'
+    ws_b = tmp_path / 'child-b'
+    ws_a.mkdir()
+    ws_b.mkdir()
+    app = AppService(tmp_path / 'app', workspace=ws_a, runtime=Runtime())
+    try:
+        ws_a_id = app.state['workspaces'][0]['id']
+        ws_b_id = await _add_workspace(app, ws_b, 'ChildBeta')
+        parent, _ = await _make_chat(app, title='Citrine parent', text='Parent body.', workspace_id=ws_a_id)
+
+        def child(identity, kind, path, workspace_id):
+            return {
+                'id': identity, 'parentId': parent, 'nativeParentId': parent, 'sessionKind': kind,
+                'workspace': str(path), 'workspaceId': workspace_id, 'title': f'Citrine {identity}',
+                'messages': [], 'status': 'idle', 'createdAt': 1, 'updatedAt': 1,
+            }
+
+        app.state['sessions'].extend([
+            child('citrine-worker', 'worker', ws_a, ws_a_id),
+            child('citrine-internal', 'internal', ws_a, ws_a_id),
+            child('citrine-elsewhere', 'worker', ws_b, ws_b_id),
+        ])
+        app._publish()
+
+        async def ids(**args):
+            result = (await app.dispatch('chats.search', _client_payload('citrine', ws_a_id, str(ws_a), **args)))['result']
+            return {item['sessionId'] for item in result['items']}
+
+        assert await ids() == {parent}
+        assert await ids(includeChildren=True) == {parent, 'citrine-worker'}
+
+        agent = await app.app_bridge(
+            'dispatch', {'action': 'chats.search', 'args': {'query': 'citrine', 'includeChildren': True}}, parent)
+        assert {item['sessionId'] for item in agent['result']['items']} == {parent, 'citrine-worker'}
+
+        # Path alone resolves through the registry.
+        by_path = (await app.dispatch('chats.search', {'query': 'citrine', 'workspace': str(ws_a)}))['result']
+        assert by_path['workspaceId'] == ws_a_id
+        assert [item['sessionId'] for item in by_path['items']] == [parent]
+
+        rejected = (
+            {'workspace': str(ws_b), 'workspaceId': ws_a_id},
+            {'workspace': str(tmp_path / 'unregistered'), 'workspaceId': ws_a_id},
+            {'workspace': str(tmp_path / 'unregistered')},
+            {'workspace': ''},
+            {'workspaceId': 'does-not-exist'},
+            {'workspace': str(ws_a), 'scope': 'all'},
+        )
+        for args in rejected:
+            with pytest.raises(AppError) as error:
+                await app.dispatch('chats.search', {'query': 'citrine', **args})
+            assert error.value.status == 400, args
+
+        with pytest.raises(AppError) as forbidden:
+            await app.app_bridge(
+                'dispatch', {'action': 'chats.search', 'args': {'query': 'citrine', 'workspace': str(ws_b)}}, parent)
+        assert forbidden.value.status == 403
+    finally:
+        await app.close()
+
+
+async def test_truncated_or_failed_message_scan_and_loading_are_incomplete(tmp_path, monkeypatch):
+    from amplifier_web import chat_search
+
+    ws = tmp_path / 'scan-ws'
+    ws.mkdir()
+    app = AppService(tmp_path / 'app', workspace=ws, runtime=Runtime())
+    try:
+        await _make_chat(app, title='Heavy', text='Spinel one.',
+                         extra_messages=[('assistant', f'Spinel {n}.') for n in range(5)])
+        await _make_chat(app, title='Other', text='Unrelated.')
+        await _refresh_without_session(app)
+
+        async def search(**args):
+            return (await app.dispatch('chats.search', {'query': 'spinel', 'scope': 'all', **args}))['result']
+
+        assert (await search())['coverage']['complete'] is True
+
+        original = app.recall.store.search
+        limits = []
+
+        def record(query, allowed, offset=0, limit=20):
+            limits.append(limit)
+            return original(query, allowed, offset, limit)
+
+        monkeypatch.setattr(app.recall.store, 'search', record)
+        await search(offset=100_000, limit=50)
+        assert limits and set(limits) == {chat_search.FTS_PAGE_SIZE} and chat_search.FTS_PAGE_SIZE <= 200
+
+        monkeypatch.setattr(chat_search, 'FTS_PAGE_SIZE', 2)
+        monkeypatch.setattr(chat_search, 'MAX_FTS_ROWS', 4)
+        capped = (await search())['coverage']
+        assert capped['complete'] is False
+        assert 'some results may be missing' in capped['notice']
+
+        def fail(*args, **kwargs):
+            raise ValueError('index unavailable')
+
+        monkeypatch.setattr(app.recall.store, 'search', fail)
+        failed = (await search())['coverage']
+        assert failed['complete'] is False
+        assert 'partial' in failed['notice']
+
+        monkeypatch.setattr(app.recall.store, 'search', original)
+        monkeypatch.undo()
+        app.state.setdefault('sharedHistory', {}).update(loading=True)
+        loading = (await search())['coverage']
+        assert loading['complete'] is False
+        assert 'still loading' in loading['notice']
+    finally:
+        await app.close()
+
+
+async def test_dormant_change_during_refresh_is_stale_and_suppressed(tmp_path, monkeypatch):
+    import threading
+
+    ws = tmp_path / 'window-ws'
+    ws.mkdir()
+    app = AppService(tmp_path / 'app', workspace=ws, runtime=Runtime())
+    try:
+        changed_id, _ = await _make_chat(app, title='Notes', text='Old tourmaline reading.')
+        keep_id, _ = await _make_chat(app, title='Keep', text='Unrelated.')
+        loop = asyncio.get_running_loop()
+        original = app.recall.store.replace
+        appended = []
+
+        def replace_then_change(session, signature, revision, rows):
+            count = original(session, signature, revision, rows)
+            if session['id'] == changed_id and not appended:
+                done = threading.Event()
+
+                def change():
+                    app._message(app._session(changed_id), 'user', 'Superseding reading.', 'text', inputOrigin='ui')
+                    app._publish()
+                    appended.append(True)
+                    done.set()
+
+                loop.call_soon_threadsafe(change)
+                assert done.wait(timeout=5)
+            return count
+
+        monkeypatch.setattr(app.recall.store, 'replace', replace_then_change)
+        status = await _refresh_without_session(app)
+        assert appended and status['startedAt'] <= status['checkedAt']
+        _evict(app, keep_id)
+
+        result = (await app.dispatch('chats.search', {'query': 'tourmaline', 'scope': 'all'}))['result']
+        assert result['items'] == []
+        assert result['coverage']['complete'] is False
+        assert result['coverage']['unindexedSessions'] == 1
+        assert 'changed since' in result['coverage']['notice']
+    finally:
+        await app.close()
+
+
+async def test_passive_recall_status_and_refresh_never_admit_dormant_owners(tmp_path, monkeypatch):
+    ws = tmp_path / 'passive-ws'
+    ws.mkdir()
+    app = AppService(tmp_path / 'app', workspace=ws, runtime=Runtime())
+    try:
+        dormant, _ = await _make_chat(app, title='Dormant', text='Dormant body.')
+        keep, _ = await _make_chat(app, title='Keep', text='Active body.')
+        _evict(app, keep)
+        monkeypatch.setattr(app, '_admit_session', lambda *a, **kw: pytest.fail('recall admitted a dormant owner'))
+
+        for action in ('recall.status', 'recall.refresh'):
+            assert (await app.dispatch(action, {'sessionId': dormant}))['accepted'] is True
+            agent = await app.dispatch(action, {'sessionId': dormant}, origin='agent', caller_session_id=dormant)
+            assert agent['accepted'] is True
+            if app.recall.task is not None:
+                await app.recall.task
+        assert [row['id'] for row in app.state['sessions']] == [keep]
+    finally:
+        await app.close()
+
+
+async def test_agent_recall_progress_hides_errors_outside_its_history(tmp_path, monkeypatch):
+    ws_a = tmp_path / 'errors-a'
+    ws_b = tmp_path / 'errors-b'
+    ws_a.mkdir()
+    ws_b.mkdir()
+    app = AppService(tmp_path / 'app', workspace=ws_a, runtime=Runtime())
+    try:
+        ws_a_id = app.state['workspaces'][0]['id']
+        ws_b_id = await _add_workspace(app, ws_b, 'ErrorsBeta')
+        caller, _ = await _make_chat(app, title='Caller', text='Caller.', workspace_id=ws_a_id)
+        own, _ = await _make_chat(app, title='Own', text='Own.', workspace_id=ws_a_id)
+        other, _ = await _make_chat(app, title='Other', text='Other.', workspace_id=ws_b_id)
+        for identity, kind in (('hidden-internal', 'internal'), ('hidden-worker', 'worker')):
+            app.state['sessions'].append({
+                'id': identity, 'sessionKind': kind, 'workspace': str(ws_a), 'workspaceId': ws_a_id,
+                'title': identity, 'messages': [], 'status': 'idle', 'createdAt': 1, 'updatedAt': 1,
+            })
+        app._publish()
+
+        broken = {own, other, 'hidden-internal', 'hidden-worker'}
+        original = app.recall.source
+
+        def source(identity):
+            if identity in broken:
+                raise ValueError('unreadable')
+            return original(identity)
+
+        monkeypatch.setattr(app.recall, 'source', source)
+
+        refreshed = await app.app_bridge('dispatch', {'action': 'recall.refresh', 'args': {}}, caller)
+        await app.recall.task
+        status = await app.app_bridge('dispatch', {'action': 'recall.status', 'args': {}}, caller)
+        waited = await app.app_bridge('dispatch', {'action': 'recall.wait', 'args': {'waitMs': 0}}, caller)
+        searched = await app.app_bridge('dispatch', {'action': 'recall.search', 'args': {'query': 'own'}}, caller)
+        ui = (await app.dispatch('recall.status', {}))['result']
+        assert {row['sessionId'] for row in ui['errors']} == broken
+
+        for response in (status, waited):
+            assert [row['sessionId'] for row in response['result']['errors']] == [own]
+            assert response['result']['errorCount'] == 1
+        assert [row['sessionId'] for row in searched['result']['coverage']['errors']] == [own]
+        for response in (refreshed, status, waited, searched):
+            # The bridge's separate app snapshot is not the recall result.
+            text = str(response['result'])
+            assert not any(identity in text for identity in ('hidden-internal', 'hidden-worker', other))
+    finally:
+        await app.close()

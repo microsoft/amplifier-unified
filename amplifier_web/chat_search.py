@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 from typing import Any
 
-from .chat_navigation import _matches
+from .chat_navigation import _matches, timestamp
 from .errors import AppError
 from .navigation_summary import path_labels
 from .session_navigation import is_top_level
@@ -14,6 +15,8 @@ MAX_QUERY_LENGTH = 500
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 50
 MAX_SNIPPET_LENGTH = 300
+FTS_PAGE_SIZE = 200
+MAX_FTS_ROWS = 2000
 
 
 def definitions(schema, string):
@@ -26,6 +29,8 @@ def definitions(schema, string):
                 'query': {**string(MAX_QUERY_LENGTH), 'minLength': 1},
                 'scope': {'enum': ['workspace', 'all']},
                 'workspaceId': {**string(200), 'minLength': 1},
+                'workspace': string(4000),
+                'includeChildren': {'type': 'boolean'},
                 'archive': {'enum': ['active', 'archived', 'all']},
                 'includeArchived': {'type': 'boolean'},
                 'offset': {'type': 'integer', 'minimum': 0},
@@ -35,12 +40,8 @@ def definitions(schema, string):
     }
 
 
-def _clean_snippet(text: Any) -> str | None:
-    if not isinstance(text, str):
-        return None
-    cleaned = ' '.join(text.split())
-    if not cleaned:
-        return None
+def _clean_snippet(text: Any) -> str:
+    cleaned = ' '.join(text.split()) if isinstance(text, str) else ''
     if len(cleaned) <= MAX_SNIPPET_LENGTH:
         return cleaned
     clipped = cleaned[:MAX_SNIPPET_LENGTH - 1].rsplit(' ', 1)[0]
@@ -63,21 +64,24 @@ def _resolve_target_workspace(service, args: dict[str, Any], *, origin: str, cal
     scope = args.get('scope', 'workspace')
     if scope not in {'workspace', 'all'}:
         raise AppError('Choose workspace or all search scope.', 400)
-    requested_workspace_id = args.get('workspaceId')
+    requested_id = args.get('workspaceId')
+    requested_path = args.get('workspace')
     if scope == 'all':
-        if requested_workspace_id is not None:
-            raise AppError('workspaceId cannot be combined with scope=all.', 400)
+        for name, value in (('workspaceId', requested_id), ('workspace', requested_path)):
+            if value is not None:
+                raise AppError(f'{name} cannot be combined with scope=all.', 400)
         return scope, None, None
 
-    if requested_workspace_id is not None:
-        ws = by_id.get(requested_workspace_id)
+    if requested_id is not None or requested_path is not None:
+        ws = by_id.get(requested_id) if requested_id is not None else by_path.get(requested_path)
         if ws is None:
-            raise AppError('Choose a registered available workspace.', 404)
+            raise AppError('Choose a registered available workspace.', 400)
+        if requested_path is not None and ws['path'] != requested_path:
+            raise AppError('workspaceId and workspace refer to different workspaces.', 400)
         if origin not in {'ui', 'user'} and caller_session_id:
             from .owned_history import metadata
             caller = metadata(service, caller_session_id)
-            caller_ws_path = caller.get('workspace')
-            if caller_ws_path != ws['path']:
+            if caller.get('workspace') != ws['path']:
                 raise AppError(
                     'Workspace search is outside the calling conversation workspace. Use explicit scope=all for registered own-history.',
                     403,
@@ -125,8 +129,13 @@ def _resolve_archive_mode(args: dict[str, Any]) -> str:
 
 def _eligible_chats(service, *, scope: str, target_workspace_id: str | None, target_workspace_path: str | None,
                     archive_mode: str, by_id: dict[str, dict[str, Any]], by_path: dict[str, dict[str, Any]],
-                    labels: dict[str, str]) -> list[dict[str, Any]]:
-    """Collect registered top-level non-internal chats in the resolved scope without admitting dormant owners."""
+                    labels: dict[str, str], include_children: bool = False) -> list[dict[str, Any]]:
+    """Collect registered non-internal chats in the resolved scope without admitting dormant owners.
+
+    Child (worker) chats are included only on request and pass the same
+    workspace, archive and ownership guards as top-level chats.
+    """
+    kinds = {'root', 'worker'} if include_children else {'root'}
     state = service.state
     archived_map = state.get('conversationOrganization', {}).get('archived', {})
     directory = getattr(service, 'directory', None)
@@ -136,10 +145,11 @@ def _eligible_chats(service, *, scope: str, target_workspace_id: str | None, tar
         fields = ('id', 'session_kind', 'workspace', 'workspace_id', 'managed',
                   'title', 'description', 'recent', 'created', 'ordinal',
                   'native_id', 'status')
-        sql, params = directory.effective(state, fields=fields, roots_only=True)
+        sql, params = directory.effective(state, fields=fields, roots_only=not include_children)
         rows = directory.db.execute(
             sql + " SELECT id,session_kind,workspace,workspace_id,managed,title,description,recent,created,ordinal,native_id,status "
-                  "FROM directory_rows WHERE session_kind='root' ORDER BY ordinal,id",
+                  "FROM directory_rows WHERE session_kind IN (" + ('\'root\',\'worker\'' if include_children else '\'root\'')
+                  + ") ORDER BY ordinal,id",
             params,
         ).fetchall()
         raw_rows = (
@@ -150,7 +160,7 @@ def _eligible_chats(service, *, scope: str, target_workspace_id: str | None, tar
         raw_rows = (
             (
                 session['id'],
-                session.get('sessionKind', 'root'),
+                'internal' if session.get('sessionKind') == 'internal' else 'root' if is_top_level(session) else 'worker',
                 session.get('workspace'),
                 session.get('workspaceId'),
                 isinstance(session.get('location'), dict) and session['location'].get('kind') == 'managed',
@@ -163,11 +173,10 @@ def _eligible_chats(service, *, scope: str, target_workspace_id: str | None, tar
                 session.get('status'),
             )
             for ordinal, session in enumerate(state.get('sessions', []))
-            if is_top_level(session)
         )
 
     for sid, session_kind, ws_path, ws_id, managed, title, description, recent, created, ordinal, native_id, status in raw_rows:
-        if session_kind != 'root':
+        if session_kind not in kinds:
             continue
         workspace = by_id.get(ws_id) or by_path.get(ws_path)
         if workspace is None and not managed:
@@ -213,15 +222,29 @@ def _eligible_chats(service, *, scope: str, target_workspace_id: str | None, tar
 
 
 def _fresh_indexed_ids(service, eligible_ids: set[str], indexed_signatures: dict[str, str],
-                       by_session_id: dict[str, dict[str, Any]], recall_state: dict[str, Any]) -> tuple[set[str], int]:
-    """Determine which eligible sessions have up-to-date index entries without hydrating dormant owners."""
+                       by_session_id: dict[str, dict[str, Any]], recall_state: dict[str, Any]) -> tuple[set[str], set[str]]:
+    """Split indexed sessions into fresh and known-stale without hydrating dormant owners."""
     from .recall import source_signature
     from amplifier_recall.store import digest
 
     resident_by_id = {row['id']: row for row in service.state.get('sessions', ()) if row['id'] in eligible_ids}
-    checked_at = recall_state.get('checkedAt')
+    # Start of the last completed pass: a change after it may not be indexed,
+    # even when the pass finished later.
+    started_at = recall_state.get('startedAt')
     fresh: set[str] = set()
-    stale_count = 0
+    stale: set[str] = set()
+
+    # The navigation position can be held back while work is pending, so also
+    # read the saved raw activity time of dormant owners.
+    saved_activity: dict[str, float] = {}
+    directory = getattr(service, 'directory', None)
+    dormant = [sid for sid in eligible_ids if sid in indexed_signatures and sid not in resident_by_id]
+    if directory is not None and started_at is not None and dormant:
+        saved_activity = {
+            sid: timestamp(at) or 0.0 for sid, at in directory.db.execute(
+                "SELECT id,json_extract(summary,'$.recentActivityAt') FROM history_local_rows "
+                "WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(dormant),))
+        }
 
     for sid in eligible_ids:
         stored_sig = indexed_signatures.get(sid)
@@ -233,81 +256,68 @@ def _fresh_indexed_ids(service, eligible_ids: set[str], indexed_signatures: dict
             try:
                 current_sig = digest([source_signature(resident), service.recall.metadata_rows(sid)])
             except Exception:
-                stale_count += 1
+                stale.add(sid)
                 continue
-            if current_sig == stored_sig:
-                fresh.add(sid)
-            else:
-                stale_count += 1
+            (fresh if current_sig == stored_sig else stale).add(sid)
             continue
-        # Dormant owner: avoid hydrating/decoding; check recentActivityAt against last verified refresh.
-        recent_at = by_session_id[sid].get('recentActivityAt', 0.0)
-        if checked_at is not None and recent_at > float(checked_at):
-            stale_count += 1
+        # Dormant owner: avoid hydrating/decoding.
+        recent_at = max(by_session_id[sid]['recentActivityAt'], saved_activity.get(sid, 0.0))
+        if started_at is not None and recent_at > float(started_at):
+            stale.add(sid)
         else:
             fresh.add(sid)
-    return fresh, stale_count
+    return fresh, stale
 
 
 def _build_coverage(*, eligible_ids: set[str], fresh_indexed_ids: set[str], stale_sessions: int,
-                    recall_state: dict[str, Any], discovery_has_errors: bool) -> dict[str, Any]:
+                    recall_state: dict[str, Any], discovery_loading: bool, discovery_has_errors: bool,
+                    search_limit_notice: str | None) -> dict[str, Any]:
     total_sessions = len(eligible_ids)
     indexed_sessions = len(eligible_ids & fresh_indexed_ids)
     unindexed_sessions = total_sessions - indexed_sessions
     status = recall_state.get('status', 'not_checked')
     indexing_in_progress = status == 'indexing'
     unchecked = (status == 'not_checked' and total_sessions > 0)
-    error_count = int(recall_state.get('errorCount') or len(recall_state.get('errors') or ()))
+    discovery_incomplete = discovery_loading or discovery_has_errors
 
     complete = (
         unindexed_sessions == 0
         and not indexing_in_progress
         and not unchecked
-        and not discovery_has_errors
+        and not discovery_incomplete
+        and not search_limit_notice
         and status not in {'failed', 'interrupted', 'partial'}
     )
-    if total_sessions == 0 and status == 'not_checked' and not discovery_has_errors:
-        complete = True
 
     notice = None
     if indexing_in_progress:
         notice = (
-            f'Message search indexing is in progress ({indexed_sessions} of {total_sessions} '
-            f'conversations indexed). Unindexed conversations may not appear in message-content results yet.'
+            f'Search index update is in progress ({indexed_sessions} of {total_sessions} conversations ready). '
+            'Some message matches may be missing until it finishes.'
         )
     elif unindexed_sessions > 0:
-        if stale_sessions > 0 and stale_sessions == unindexed_sessions:
+        if stale_sessions == unindexed_sessions:
             notice = (
-                f'Message content index is out of date ({stale_sessions} of {total_sessions} '
-                f'conversations changed since last index). Missing content matches do not mean '
-                f'a conversation does not exist; run recall.refresh to re-index.'
+                f'{stale_sessions} of {total_sessions} conversations changed since the search index was updated. '
+                'Refresh the index to search their messages.'
             )
         elif indexed_sessions == 0:
-            notice = (
-                f'Message content has not been indexed yet ({unindexed_sessions} of {total_sessions} '
-                f'conversations unindexed). Showing title matches only; run recall.refresh to index message content.'
-            )
+            notice = 'Messages are not searchable yet, so only titles were searched. Refresh the index to include messages.'
         else:
             notice = (
-                f'Message content search is incomplete ({indexed_sessions} of {total_sessions} '
-                f'conversations indexed; {unindexed_sessions} unindexed). Missing content matches do not mean '
-                f'a conversation does not exist; run recall.refresh to finish indexing.'
+                'Search index is still updating \u2014 refresh the index to include all conversations '
+                f'({indexed_sessions} of {total_sessions} ready).'
             )
     elif unchecked:
-        notice = (
-            f'Message content index has not been verified since startup ({indexed_sessions} of {total_sessions} '
-            f'conversations previously indexed). Recent changes may be missing; run recall.refresh to verify.'
-        )
+        notice = 'The search index has not been checked since startup. Refresh the index to include recent changes.'
     elif status in {'failed', 'interrupted', 'partial'}:
-        notice = (
-            f'Message content indexing finished with status "{status}"'
-            + (f' ({error_count} source error{"s" if error_count != 1 else ""})' if error_count else '')
-            + '. Run recall.refresh to retry indexing.'
-        )
+        notice = 'The last search index update did not finish for every conversation. Refresh the index to try again.'
+    elif discovery_loading:
+        notice = 'Saved conversations are still loading, so some may be missing from these results.'
     elif discovery_has_errors:
-        notice = (
-            'History discovery reported errors; some saved conversations may not be indexed or listed yet.'
-        )
+        notice = 'Some saved conversations could not be loaded, so results may be incomplete.'
+    if search_limit_notice:
+        notice = f'{notice} {search_limit_notice}' if notice else search_limit_notice
 
     return {
         'complete': complete,
@@ -339,17 +349,18 @@ def _collect_scope_snapshot(service, args: dict[str, Any], *, origin: str, calle
         by_id=by_id,
         by_path=by_path,
         labels=labels,
+        include_children=args.get('includeChildren') is True,
     )
     recall_state = copy.deepcopy(service.recall.state)
     discovery = service.state.get('sharedHistory', {})
     phase = discovery.get('reconciliation', {}).get('phase')
+    discovery_loading = bool(discovery.get('loading')) or (phase is not None and phase != 'complete')
     discovery_has_errors = (
         bool(discovery.get('error'))
         or bool(discovery.get('issues'))
         or bool(discovery.get('issueCount'))
-        or (phase is not None and phase != 'complete')
     )
-    return scope, target_ws_id, target_ws_path, candidates, recall_state, discovery_has_errors
+    return scope, target_ws_id, target_ws_path, candidates, recall_state, (discovery_loading, discovery_has_errors)
 
 
 async def search(service, args: dict[str, Any], *, origin: str, caller_session_id: str | None = None) -> dict[str, Any]:
@@ -383,33 +394,31 @@ async def search(service, args: dict[str, Any], *, origin: str, caller_session_i
     indexed_signatures = await asyncio.to_thread(service.recall.store.signatures)
 
     raw_content_matches: dict[str, dict[str, Any]] = {}
+    search_limit_notice = None
     if pre_eligible_ids:
         # Page through FTS5 results so heavily matching conversations cannot
-        # crowd out distinct-conversation hits beyond the first batch.
+        # crowd out distinct-conversation hits beyond the first batch. The scan
+        # is bounded independently of the caller's page position.
         fts_offset = 0
-        fts_page_size = max(100, (offset + limit) * 4)
-        max_fts_rows = 2000
-        while fts_offset < max_fts_rows and len(raw_content_matches) < len(pre_eligible_ids):
+        while len(raw_content_matches) < len(pre_eligible_ids):
+            if fts_offset >= MAX_FTS_ROWS:
+                search_limit_notice = (
+                    'There are too many matching messages to check them all, so some results may be missing. '
+                    'Try a more specific search.'
+                )
+                break
             try:
                 fts = await asyncio.to_thread(
-                    service.recall.store.search, query, pre_eligible_ids, fts_offset, fts_page_size
+                    service.recall.store.search, query, pre_eligible_ids, fts_offset, FTS_PAGE_SIZE
                 )
             except ValueError:
+                search_limit_notice = 'Message search could not finish, so results may be partial.'
                 break
-            batch = fts.get('items', [])
-            if not batch:
-                break
-            for item in batch:
+            for item in fts.get('items', []):
                 sid = item.get('sessionId')
-                if sid not in pre_eligible_ids:
-                    continue
                 # Keep only actual conversation messages (exclude synthetic task/output records)
-                source_kind = item.get('sourceKind', 'message')
-                if source_kind != 'message':
-                    continue
-                if sid in raw_content_matches:
-                    continue
-                raw_content_matches[sid] = item
+                if sid in pre_eligible_ids and item.get('sourceKind', 'message') == 'message':
+                    raw_content_matches.setdefault(sid, item)
             if fts.get('nextOffset') is None:
                 break
             fts_offset = fts['nextOffset']
@@ -417,7 +426,7 @@ async def search(service, args: dict[str, Any], *, origin: str, caller_session_i
     # Re-acquire service.lock after awaiting FTS5 to prevent TOCTOU leaks if a
     # session moved workspaces, was archived/deleted, or changed kind concurrently.
     async with service.lock:
-        scope, target_ws_id, _, current_candidates, recall_state, discovery_has_errors = _collect_scope_snapshot(
+        scope, target_ws_id, _, current_candidates, recall_state, discovery = _collect_scope_snapshot(
             service, args, origin=origin, caller_session_id=caller_session_id,
             archive_mode=archive_mode,
         )
@@ -437,7 +446,7 @@ async def search(service, args: dict[str, Any], *, origin: str, caller_session_i
             by_session_id = {sid: by_session_id[sid] for sid in eligible_ids}
             current_candidates = [row for row in current_candidates if row['sessionId'] in eligible_ids]
 
-        fresh_indexed_ids, stale_sessions = _fresh_indexed_ids(
+        fresh_indexed_ids, stale_ids = _fresh_indexed_ids(
             service, eligible_ids, indexed_signatures, by_session_id, recall_state
         )
 
@@ -448,7 +457,8 @@ async def search(service, args: dict[str, Any], *, origin: str, caller_session_i
 
     content_matches = {
         sid: item for sid, item in raw_content_matches.items()
-        if sid in by_session_id
+        # A superseded snippet must not be presented as a current hit.
+        if sid in by_session_id and sid not in stale_ids
     }
 
     matched_ids = set(title_matches) | set(content_matches)
@@ -464,28 +474,26 @@ async def search(service, args: dict[str, Any], *, origin: str, caller_session_i
         else:
             match_kind = 'title'
 
-        snippet = _clean_snippet(content.get('snippet')) if content is not None else None
-        message_id = content.get('messageId') if content is not None else None
-        rank = content.get('rank') if content is not None else None
-
+        content = content or {}
+        rank = content.get('rank')
+        role = content.get('role')
         item = {
             'sessionId': sid,
             'title': meta['title'],
-            'workspace': meta['workspace'],
+            'workspacePath': meta['workspace'] or None,
             'workspaceId': meta['workspaceId'],
-            'workspaceName': meta['workspaceName'],
-            'workspaceLabel': meta['workspaceLabel'],
+            'workspaceName': meta['workspaceName'] or None,
+            'workspaceLabel': meta['workspaceLabel'] or None,
             'matchKind': match_kind,
-            'snippet': snippet,
-            'messageId': message_id,
+            'snippet': _clean_snippet(content.get('snippet')),
+            'messageId': content.get('messageId'),
+            'messageRole': role if role in ('user', 'assistant') else None,
+            'matchedAt': None,
+            'sourceRevision': content.get('sourceRevision'),
             'archived': meta['archived'],
-            'recentActivityAt': meta['recentActivityAt'],
-            'createdAt': meta['createdAt'],
+            'updatedAt': meta['recentActivityAt'] or None,
+            'createdAt': meta['createdAt'] or None,
         }
-        if content is not None and content.get('role'):
-            item['messageRole'] = content['role']
-        if content is not None and content.get('sourceRevision') is not None:
-            item['sourceRevision'] = content['sourceRevision']
         if meta['managed']:
             item['location'] = {'kind': 'managed'}
         # Title/both matches sort by recency; content matches sort by FTS rank then recency.
@@ -503,13 +511,21 @@ async def search(service, args: dict[str, Any], *, origin: str, caller_session_i
     total_matches = len(ordered_items)
     page_items = ordered_items[offset:offset + limit]
     next_offset = offset + limit if offset + limit < total_matches else None
+    times = await asyncio.to_thread(
+        service.recall.message_times,
+        [(item['sessionId'], item['messageId']) for item in page_items if item['messageId']],
+    )
+    for item in page_items:
+        item['matchedAt'] = times.get((item['sessionId'], item['messageId']))
 
     coverage = _build_coverage(
         eligible_ids=eligible_ids,
         fresh_indexed_ids=fresh_indexed_ids,
-        stale_sessions=stale_sessions,
+        stale_sessions=len(stale_ids),
         recall_state=recall_state,
-        discovery_has_errors=discovery_has_errors,
+        discovery_loading=discovery[0],
+        discovery_has_errors=discovery[1],
+        search_limit_notice=search_limit_notice,
     )
 
     return {
