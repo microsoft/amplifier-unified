@@ -629,17 +629,24 @@ async def test_telegram_two_stroke_owner_pairing_security_and_success(tmp_path: 
     assert pub["ownerLabel"] == "@alice_owner"
     assert pub["twoWay"]["allowFrom"] == ["777001"]
     assert pub["twoWay"]["dmPolicy"] == "allowlist"
-    assert pub["pairing"] is None
+    assert pub["pairingActive"] is False
+    assert "pairing" not in pub
     assert len(sent_messages) == 1
     assert "Amplifier" in sent_messages[0]["text"]
     assert "Unified" not in sent_messages[0]["text"]
 
-    # pairCancel clears active pairing state.
-    await n.telegram_pair_start()
-    assert n.public()["channels"]["telegram"]["pairing"] is not None
+    # pairCancel clears active pairing state, and public state NEVER exposes nonce/deepLink/qrSvg.
+    started_again = await n.telegram_pair_start()
+    pub_during = n.public()
+    assert pub_during["channels"]["telegram"]["pairingActive"] is True
+    assert "pairing" not in pub_during["channels"]["telegram"]
+    _assert_no_secret_leak(
+        [started_again["deepLink"], started_again["qrSvg"], started_again["deepLink"].split("?start=")[1]],
+        pub_during,
+    )
     cancelled = n.telegram_pair_cancel()
     assert cancelled == {"cancelled": True, "active": False}
-    assert n.public()["channels"]["telegram"]["pairing"] is None
+    assert n.public()["channels"]["telegram"]["pairingActive"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -1270,4 +1277,570 @@ async def test_app_control_actions_end_to_end_and_notification_error_hygiene(
     await service.dispatch("notifications.telegram.pairStart", {}, origin="ui")
     p_cancel = await service.dispatch("notifications.telegram.pairCancel", {}, origin="ui")
     assert p_cancel["result"] == {"cancelled": True, "active": False}
+
+
+# ---------------------------------------------------------------------------
+# 7. PR Review Regression Tests (Lazy httpx, Clean Start, v1 Migration,
+#    Polling Cursor/Backlog/Re-pairing, Agent Origin Fencing, Silent & Dedup)
+# ---------------------------------------------------------------------------
+
+
+def test_notifications_module_imports_cleanly_without_httpx():
+    """Fix #1: windows-private-config-tls runs without httpx installed."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; sys.modules['httpx'] = None; "
+        "import amplifier_web.notifications as mod; "
+        "assert hasattr(mod, 'Notifications')"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Import without httpx failed: {proc.stderr}"
+
+
+def test_clean_start_from_v1_legacy_file_keeps_keys_env_empty_and_clears_topic(
+    tmp_path: Path, monkeypatch
+):
+    """Fix #2a: clean_start() from unmigrated v1 file must NOT re-migrate inline secrets to keys.env."""
+    shared = tmp_path / "shared"
+    shared.mkdir(parents=True, mode=0o700)
+    monkeypatch.setenv("AMPLIFIER_HOME", str(shared))
+    app_dir = tmp_path / "app"
+    cfg_path = app_dir / "config" / "notifications.json"
+    cfg_path.parent.mkdir(parents=True, mode=0o700)
+    legacy_v1 = {
+        "desktop": False,
+        "enabled": True,
+        "server": "https://ntfy.legacy.example",
+        "topic": NTFY_TOPIC_CANARY,
+        "token": NTFY_TOKEN_CANARY,
+        "preview": True,
+        "completionBadge": True,
+        "needsInput": True,
+    }
+    cfg_path.write_text(json.dumps(legacy_v1), encoding="utf-8")
+    cfg_path.chmod(0o600)
+
+    n = Notifications(app_dir, shared_home=shared)
+    n._telegram_update_offset = 4242
+    snap = n.reset_snapshot()
+
+    pub = n.clean_start(snap)
+    assert pub["topicConfigured"] is False
+    assert pub["tokenConfigured"] is False
+    assert pub["enabled"] is False
+    assert pub["channels"]["ntfy"]["enabled"] is False
+    assert pub["desktop"] is True
+    assert pub["needsInput"] is False
+    assert pub["preview"] is False
+    assert pub["previewMode"] == "minimal"
+    assert n._telegram_update_offset is None
+
+    keys_path = shared / "keys.env"
+    if keys_path.exists():
+        assert _read_keys(keys_path) == {}
+    _assert_no_secret_leak([NTFY_TOPIC_CANARY, NTFY_TOKEN_CANARY], cfg_path.read_text(encoding="utf-8"))
+    # Subsequent reset_snapshot() must succeed cleanly!
+    post_snap = n.reset_snapshot()
+    assert post_snap["present"] is True
+
+
+@pytest.mark.asyncio
+async def test_clean_start_from_enabled_v2_with_nondefault_presentation_and_stale_snapshot_guard(
+    tmp_path: Path, monkeypatch
+):
+    """Fix #2b: clean_start() validates expected BEFORE deleting keys.env, succeeds from
+    enabled v2 + non-default presentation flags, resets offset, and allows subsequent reset_snapshot()."""
+    shared = tmp_path / "shared"
+    shared.mkdir(parents=True, mode=0o700)
+    monkeypatch.setenv("AMPLIFIER_HOME", str(shared))
+    keys_path = shared / "keys.env"
+    keys_path.write_text("KEEP_ME=1\n", encoding="utf-8")
+    keys_path.chmod(0o600)
+
+    n = Notifications(tmp_path / "app", shared_home=shared)
+    await n.set_telegram_bot_token(TELEGRAM_TOKEN, skip_probe=True)
+    await n.set_ntfy_credentials(topic=NTFY_TOPIC_CANARY, token=NTFY_TOKEN_CANARY)
+    n.save({
+        "desktop": False,
+        "needsInput": True,
+        "completionBadge": True,
+        "preview": True,
+        "channels": {
+            "ntfy": {"enabled": True, "server": "https://ntfy.example.com"},
+            "telegram": {"enabled": True, "chatId": "998877", "twoWay": {"enabled": True}},
+        },
+    })
+    n._telegram_update_offset = 777
+    snap = n.reset_snapshot()
+
+    # Stale expected snapshot MUST fail BEFORE deleting any keys.env entries!
+    stale_snap = {**snap, "text": "{}"}
+    with pytest.raises(ValueError, match="Start fresh"):
+        n.clean_start(stale_snap)
+    assert _read_keys(keys_path)[KEY_TELEGRAM_BOT_TOKEN] == TELEGRAM_TOKEN
+    assert _read_keys(keys_path)[KEY_NTFY_TOPIC] == NTFY_TOPIC_CANARY
+    assert _read_keys(keys_path)[KEY_NTFY_TOKEN] == NTFY_TOKEN_CANARY
+    assert n._telegram_update_offset == 777
+
+    # Also verify clean_start succeeds even if SetupManager.clean_start already emptied keys.env
+    # before notifications.clean_start(snap) runs!
+    keys_path.write_text("KEEP_ME=1\n", encoding="utf-8")
+    pub = n.clean_start(snap)
+    assert pub["desktop"] is True
+    assert pub["needsInput"] is False
+    assert pub["completionBadge"] is False
+    assert pub["preview"] is False
+    assert pub["channels"]["ntfy"]["enabled"] is False
+    assert pub["channels"]["telegram"]["enabled"] is False
+    assert pub["channels"]["telegram"]["twoWay"]["enabled"] is False
+    assert pub["topicConfigured"] is False
+    assert pub["tokenConfigured"] is False
+    assert pub["channels"]["telegram"]["botTokenConfigured"] is False
+    assert n._telegram_update_offset is None
+    assert _read_keys(keys_path) == {"KEEP_ME": "1"}
+
+    # Subsequent reset_snapshot() must succeed cleanly!
+    next_snap = n.reset_snapshot()
+    assert next_snap["present"] is True
+
+
+@pytest.mark.asyncio
+async def test_unmigrated_v1_ntfy_preserved_when_setting_telegram_bot_token(
+    tmp_path: Path, monkeypatch
+):
+    """Fix #3: set_telegram_bot_token() on unmigrated v1 notifications.json migrates
+    inline ntfy topic/token into keys.env BEFORE rewriting notifications.json as v2."""
+    shared = tmp_path / "shared"
+    shared.mkdir(parents=True, mode=0o700)
+    monkeypatch.setenv("AMPLIFIER_HOME", str(shared))
+    app_dir = tmp_path / "app"
+    cfg_path = app_dir / "config" / "notifications.json"
+    cfg_path.parent.mkdir(parents=True, mode=0o700)
+    cfg_path.write_text(
+        json.dumps({
+            "desktop": True,
+            "enabled": True,
+            "server": "https://ntfy.legacy.example",
+            "topic": NTFY_TOPIC_CANARY,
+            "token": NTFY_TOKEN_CANARY,
+        }),
+        encoding="utf-8",
+    )
+    cfg_path.chmod(0o600)
+
+    captured_ntfy: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "ntfy.legacy.example" in str(request.url):
+            captured_ntfy.append(request)
+            return httpx.Response(200, text="ok")
+        return httpx.Response(200, json={"ok": True, "result": {"id": 1, "is_bot": True, "username": "mig_bot"}})
+
+    n = Notifications(app_dir, shared_home=shared, http_transport=httpx.MockTransport(handler))
+    await n.set_telegram_bot_token(TELEGRAM_TOKEN, skip_probe=True)
+
+    # Inline v1 ntfy secrets must be safely migrated to keys.env and stripped from notifications.json!
+    keys = _read_keys(shared / "keys.env")
+    assert keys[KEY_TELEGRAM_BOT_TOKEN] == TELEGRAM_TOKEN
+    assert keys[KEY_NTFY_TOPIC] == NTFY_TOPIC_CANARY
+    assert keys[KEY_NTFY_TOKEN] == NTFY_TOKEN_CANARY
+    _assert_no_secret_leak([NTFY_TOPIC_CANARY, NTFY_TOKEN_CANARY, TELEGRAM_TOKEN], cfg_path.read_text(encoding="utf-8"))
+
+    # ntfy delivery remains completely intact!
+    res = await n.test_channel("ntfy")
+    assert res.status == "sent"
+    assert len(captured_ntfy) == 1
+    assert captured_ntfy[0].headers.get("authorization") == f"Bearer {NTFY_TOKEN_CANARY}"
+    assert json.loads(captured_ntfy[0].content)["topic"] == NTFY_TOPIC_CANARY
+
+
+@pytest.mark.asyncio
+async def test_bot_switch_resets_cursor_and_guards_against_stale_backlog(
+    aiohttp_client, tmp_path: Path, monkeypatch
+):
+    """Fix #4a & #4b: switching bots resets telegram_update_offset and drops stale backlog."""
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("AMPLIFIER_HOME", str(shared))
+    now_clock = [1_700_000_000.0]
+
+    bot_a_token = "111111111:AAFakeBotA_0123456789abcdefghijk"
+    bot_b_token = "222222222:AAFakeBotB_0123456789abcdefghijk"
+
+    bot_a_requests: list[dict] = []
+    bot_b_requests: list[dict] = []
+    bot_a_updates = [
+        {
+            "update_id": 5000,
+            "message": {
+                "message_id": 1,
+                "date": int(now_clock[0] + 1),
+                "chat": {"id": 5001, "type": "private"},
+                "from": {"id": 5001, "is_bot": False, "username": "owner"},
+                "text": "Fresh message on Bot A",
+            },
+        },
+    ]
+    bot_b_backlog = [
+        {
+            "update_id": 10,
+            "message": {
+                "message_id": 10,
+                "date": int(now_clock[0] - 600),  # Stale!
+                "chat": {"id": 5001, "type": "private"},
+                "from": {"id": 5001, "is_bot": False, "username": "owner"},
+                "text": "STALE OLD BACKLOG 1",
+            },
+        },
+        {
+            "update_id": 11,
+            "message": {
+                "message_id": 11,
+                "date": int(now_clock[0] - 120),  # Stale!
+                "chat": {"id": 5001, "type": "private"},
+                "from": {"id": 5001, "is_bot": False, "username": "owner"},
+                "text": "STALE OLD BACKLOG 2",
+            },
+        },
+    ]
+    bot_b_fresh = [
+        {
+            "update_id": 12,
+            "message": {
+                "message_id": 12,
+                "date": int(now_clock[0] + 50),  # Fresh!
+                "chat": {"id": 5001, "type": "private"},
+                "from": {"id": 5001, "is_bot": False, "username": "owner"},
+                "text": "Fresh message on Bot B",
+            },
+        },
+    ]
+    bot_b_phase = [0]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/sendMessage"):
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 888}})
+        if url.endswith("/getUpdates"):
+            body = json.loads(request.content)
+            if bot_a_token in url:
+                bot_a_requests.append(body)
+                batch = list(bot_a_updates)
+                bot_a_updates.clear()
+                return httpx.Response(200, json={"ok": True, "result": batch})
+            if bot_b_token in url:
+                bot_b_requests.append(body)
+                if bot_b_phase[0] == 0:
+                    bot_b_phase[0] = 1
+                    return httpx.Response(200, json={"ok": True, "result": list(bot_b_backlog)})
+                if bot_b_phase[0] == 1:
+                    bot_b_phase[0] = 2
+                    return httpx.Response(200, json={"ok": True, "result": list(bot_b_fresh)})
+                return httpx.Response(200, json={"ok": True, "result": []})
+        return httpx.Response(200, json={"ok": True, "result": {}})
+
+    transport = httpx.MockTransport(handler)
+    app, _, _, _ = await _make_served_app(aiohttp_client, tmp_path, transport)
+    service: AppService = app["service"]
+    n = service.management.notifications
+    n._clock = lambda: now_clock[0]
+    sid = await _create_session(service, "Cursor Chat")
+
+    await n.set_telegram_bot_token(bot_a_token, skip_probe=True)
+    n.save({
+        "channels": {
+            "telegram": {
+                "enabled": True,
+                "chatId": "5001",
+                "twoWay": {
+                    "enabled": True,
+                    "dmPolicy": "allowlist",
+                    "allowFrom": ["5001"],
+                    "defaultSessionId": sid,
+                },
+            }
+        }
+    })
+
+    # Poll Bot A -> advances offset to 5001 and delivers fresh Bot A message.
+    async with n._make_client() as client:
+        res_a = await n.poll_two_way_once(service=service, client=client)
+    assert len(res_a) == 1 and res_a[0]["handled"] is True
+    assert n._telegram_update_offset == 5001
+
+    # Switch to Bot B (lower update ID range 10..12) -> offset MUST reset to None!
+    now_clock[0] += 10.0
+    await n.set_telegram_bot_token(bot_b_token, skip_probe=True)
+    assert n._telegram_update_offset is None
+
+    # First poll on Bot B drains stale backlog with NO old offset (not 5001!) and ZERO injection!
+    async with n._make_client() as client:
+        res_b_drain = await n.poll_two_way_once(service=service, client=client)
+        assert res_b_drain == []
+        assert "offset" not in bot_b_requests[0]
+        assert bot_b_requests[0]["timeout"] == 0
+        assert n._telegram_update_offset == 12
+
+        # Next poll sends offset=12 and delivers fresh Bot B message!
+        res_b_fresh = await n.poll_two_way_once(service=service, client=client)
+    assert bot_b_requests[1]["offset"] == 12
+    assert len(res_b_fresh) == 1 and res_b_fresh[0]["handled"] is True
+
+    user_texts = [m.get("text") for m in service._session(sid)["messages"] if m.get("role") == "user"]
+    assert "Fresh message on Bot A" in user_texts
+    assert "Fresh message on Bot B" in user_texts
+    assert "STALE OLD BACKLOG 1" not in user_texts
+    assert "STALE OLD BACKLOG 2" not in user_texts
+
+
+@pytest.mark.asyncio
+async def test_repairing_pauses_two_way_poller_and_resumes_after_cancel_or_completion(
+    aiohttp_client, tmp_path: Path, monkeypatch
+):
+    """Fix #4c: pairStart pauses two-way poller so pairPoll owns getUpdates exclusively."""
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("AMPLIFIER_HOME", str(shared))
+    poll_started = asyncio.Event()
+    updates_queue: list[dict] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/getMe"):
+            return httpx.Response(200, json={"ok": True, "result": {"id": 5, "is_bot": True, "username": "repair_bot"}})
+        if url.endswith("/sendMessage"):
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 600}})
+        if url.endswith("/getUpdates"):
+            body = json.loads(request.content)
+            if body.get("timeout", 0) > 0:
+                poll_started.set()
+                await asyncio.sleep(5)
+                return httpx.Response(200, json={"ok": True, "result": []})
+            batch = list(updates_queue)
+            updates_queue.clear()
+            return httpx.Response(200, json={"ok": True, "result": batch})
+        return httpx.Response(404)
+
+    app, _, _, _ = await _make_served_app(aiohttp_client, tmp_path, httpx.MockTransport(handler))
+    service: AppService = app["service"]
+    n = service.management.notifications
+
+    await n.set_telegram_bot_token(TELEGRAM_TOKEN, skip_probe=True)
+    await service.dispatch(
+        "notifications.configure",
+        {
+            "patch": {
+                "channels": {
+                    "telegram": {
+                        "enabled": True,
+                        "chatId": "5001",
+                        "twoWay": {"enabled": True, "allowFrom": ["5001"]},
+                    }
+                }
+            }
+        },
+        origin="ui",
+    )
+    assert service._telegram_poller_task is not None
+    await asyncio.wait_for(poll_started.wait(), timeout=2.0)
+
+    # pairStart MUST pause/stop the background two-way poller!
+    started = await service.dispatch("notifications.telegram.pairStart", {}, origin="ui")
+    assert n.should_run_two_way_poller() is False
+    assert service._telegram_poller_task is None
+    assert service.state["notificationSettings"]["channels"]["telegram"]["pairingActive"] is True
+    assert "pairing" not in service.state["notificationSettings"]["channels"]["telegram"]
+
+    # pairCancel resumes two-way poller cleanly!
+    poll_started.clear()
+    await service.dispatch("notifications.telegram.pairCancel", {}, origin="ui")
+    assert n.should_run_two_way_poller() is True
+    assert service._telegram_poller_task is not None
+
+    # Clean shutdown.
+    await service.stop_notification_poller()
+    assert service._telegram_poller_task is None
+
+
+@pytest.mark.asyncio
+async def test_agent_origin_fencing_routing_pairing_schema_and_public_allowlist(
+    aiohttp_client, tmp_path: Path, monkeypatch
+):
+    """Fix #5: strict origin in {'ui', 'user'} gating, schema hygiene, and public() allowlist."""
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("AMPLIFIER_HOME", str(shared))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/getMe"):
+            return httpx.Response(200, json={"ok": True, "result": {"id": 9, "is_bot": True, "username": "fence_bot"}})
+        if str(request.url).endswith("/sendMessage"):
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 12}})
+        return httpx.Response(200, json={"ok": True, "result": {}})
+
+    app, _, _, _ = await _make_served_app(aiohttp_client, tmp_path, httpx.MockTransport(handler))
+    service: AppService = app["service"]
+    n = service.management.notifications
+
+    # Schema advertisement must NOT expose botToken, topic, or token!
+    configure_props = ACTION_DEFINITIONS["notifications.configure"][1]["properties"]
+    assert "botToken" not in configure_props
+    assert "topic" not in configure_props
+    assert "token" not in configure_props
+
+    await n.set_telegram_bot_token(TELEGRAM_TOKEN, skip_probe=True)
+    await n.set_ntfy_credentials(topic=NTFY_TOPIC_CANARY, token=NTFY_TOKEN_CANARY)
+    await service.dispatch(
+        "notifications.configure",
+        {"patch": {"channels": {"telegram": {"enabled": True, "chatId": "5001"}}}},
+        origin="ui",
+    )
+
+    # All 4 pairing actions MUST return 403 for origin='agent'!
+    for pairing_action, pairing_args in (
+        ("notifications.telegram.pairStart", {}),
+        ("notifications.telegram.pairPoll", {}),
+        ("notifications.telegram.pairCancel", {}),
+        ("notifications.telegram.approvePairing", {"code": "ABCD2345", "approve": True}),
+    ):
+        with pytest.raises(AppError) as exc_info:
+            await service.dispatch(pairing_action, pairing_args, origin="agent")
+        assert exc_info.value.status == 403, f"Expected 403 for agent calling {pairing_action}"
+
+    # All routing/security mutations MUST return 403 for origin='agent'!
+    for bad_action, bad_args in (
+        ("notifications.configure", {"server": "https://evil.attacker.example"}),
+        ("notifications.configure", {"patch": {"server": "https://evil.attacker.example"}}),
+        ("notifications.configure", {"patch": {"channels": {"ntfy": {"server": "https://evil.attacker.example"}}}}),
+        ("notifications.save", {"patch": {"channels": {"ntfy": {"server": "https://evil.attacker.example"}}}}),
+        ("notifications.configure", {"patch": {"channels": {"telegram": {"chatId": "999999"}}}}),
+        ("notifications.configure", {"patch": {"channels": {"telegram": {"twoWay": {"enabled": True}}}}}),
+        ("notifications.configure", {"patch": {"channels": {"telegram": {"twoWay": {"dmPolicy": "pairing"}}}}}),
+        ("notifications.configure", {"patch": {"channels": {"telegram": {"twoWay": {"allowFrom": ["999"]}}}}}),
+        ("notifications.configure", {"patch": {"channels": {"telegram": {"twoWay": {"defaultSessionId": "s-1"}}}}}),
+        ("notifications.save", {"patch": {"channels": {"telegram": {"twoWay": {"enabled": True}}}}}),
+    ):
+        with pytest.raises(AppError) as exc_info:
+            await service.dispatch(bad_action, bad_args, origin="agent")
+        assert exc_info.value.status == 403, f"Expected 403 for agent calling {bad_action} with {bad_args}"
+
+    # Safe non-routing preferences, status, and test MUST remain agent-accessible!
+    st = await service.dispatch("notifications.status", {}, origin="agent")
+    assert st["accepted"] is True
+    cfg_ok = await service.dispatch(
+        "notifications.configure",
+        {
+            "patch": {
+                "desktop": False,
+                "needsInput": True,
+                "completionBadge": True,
+                "previewMode": "summary",
+                "quietHours": {"enabled": True, "start": "23:00", "end": "06:00", "timezone": "UTC", "allowUrgent": True},
+                "channels": {
+                    "ntfy": {"enabled": True, "triggers": {"completed": True, "needsInput": True, "failed": True}},
+                    "telegram": {"enabled": True, "silent": True, "triggers": {"completed": False}},
+                },
+            }
+        },
+        origin="agent",
+    )
+    assert cfg_ok["accepted"] is True
+    assert "operationId" not in cfg_ok  # Fix #6b: synchronous configure has no dangling operationId!
+    assert cfg_ok["result"]["channels"]["telegram"]["silent"] is True
+    assert cfg_ok["result"]["channels"]["telegram"]["triggers"]["completed"] is False
+
+    test_ok = await service.dispatch("notifications.test", {"channel": "telegram"}, origin="agent")
+    assert test_ok["accepted"] is True
+    assert test_ok["result"]["status"] == "sent"
+
+    # Hand-edited unknown top-level keys (e.g. botToken) MUST NEVER leak through Notifications.public()!
+    raw_on_disk = json.loads(n.path.read_text(encoding="utf-8"))
+    raw_on_disk["botToken"] = "999999999:HAND_EDITED_SECRET_SHOULD_NOT_LEAK"
+    raw_on_disk["unexpectedSecretKey"] = "top-secret-value"
+    n.path.write_text(json.dumps(raw_on_disk), encoding="utf-8")
+    pub = n.public()
+    assert "botToken" not in pub
+    assert "unexpectedSecretKey" not in pub
+    _assert_no_secret_leak(["HAND_EDITED_SECRET_SHOULD_NOT_LEAK", "top-secret-value"], pub)
+
+
+@pytest.mark.asyncio
+async def test_telegram_silent_flag_worker_exclusion_and_dedup_retry_after_failure(
+    aiohttp_client, tmp_path: Path, monkeypatch
+):
+    """Fix #6: Telegram silent -> disable_notification, worker sub-agent exclusion,
+    and failed sends are NOT recorded in dedup LRU so retries succeed."""
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("AMPLIFIER_HOME", str(shared))
+    sent_telegram: list[dict] = []
+    fail_once = [True]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/sendMessage"):
+            if fail_once[0]:
+                fail_once[0] = False
+                raise httpx.ReadTimeout("transient network failure", request=request)
+            sent_telegram.append(json.loads(request.content))
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 55}})
+        return httpx.Response(200, json={"ok": True, "result": {}})
+
+    app, _, _, _ = await _make_served_app(aiohttp_client, tmp_path, httpx.MockTransport(handler))
+    service: AppService = app["service"]
+    n = service.management.notifications
+    await n.set_telegram_bot_token(TELEGRAM_TOKEN, skip_probe=True)
+    n.save({"channels": {"telegram": {"enabled": True, "silent": True, "chatId": "5001"}}})
+
+    # 1. Failed send must NOT be recorded as duplicate -> retry succeeds with disable_notification=True!
+    ev = NotificationEvent(kind="completed", event_id="retry-ev-1", session_id="s-1", title="Retry Test")
+    r_fail = await n.dispatch(ev)
+    assert r_fail[0].status == "error"
+    assert r_fail[0].error_code == "timeout"
+
+    r_retry = await n.dispatch(ev)
+    assert r_retry[0].status == "sent"
+    assert len(sent_telegram) == 1
+    assert sent_telegram[0]["disable_notification"] is True
+
+    # 2. Third dispatch AFTER a successful send IS suppressed as duplicate!
+    r_dup = await n.dispatch(ev)
+    assert r_dup[0].status == "skipped"
+    assert len(sent_telegram) == 1
+
+    # 3. sessionKind == 'worker' sessions MUST be excluded from notifications!
+    sid_worker = await _create_session(service, "Worker Session")
+    worker_session = service._session(sid_worker)
+    worker_session["sessionKind"] = "worker"
+    worker_session.pop("parentSessionId", None)
+
+    await service.on_runtime_event(
+        "runtime.generation",
+        {"sessionId": sid_worker, "rootSessionId": sid_worker, "event": "generation.finished", "generation_id": "g-worker-ok"},
+    )
+    await service.on_runtime_event(
+        "runtime.generation",
+        {"sessionId": sid_worker, "rootSessionId": sid_worker, "event": "generation.failed", "generation_id": "g-worker-fail"},
+    )
+    await service.on_runtime_event(
+        "approval.requested",
+        {"sessionId": sid_worker, "id": "appr-worker-1", "prompt": "Worker approval"},
+    )
+    await service.dispatch(
+        "question.create",
+        {
+            "sessionId": sid_worker,
+            "prompt": "Worker question?",
+            "allowFreeText": True,
+            "required": True,
+            "dependency": "Worker",
+        },
+        origin="ui",
+    )
+    await asyncio.gather(*list(service.tasks), return_exceptions=True)
+    # Still only the 1 message from earlier!
+    assert len(sent_telegram) == 1
+
 

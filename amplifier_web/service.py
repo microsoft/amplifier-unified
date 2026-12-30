@@ -230,7 +230,7 @@ ACTION_DEFINITIONS = {
     "notifications.get": ("Inspect notification delivery preferences",schema()),
     "notifications.status": ("Inspect notification delivery preferences, channel status, quiet hours, and Telegram pairing status",schema()),
     "notifications.save": ("Configure Amplifier browser, ntfy, and Telegram notification preferences",schema({"patch":{"type":"object"}})),
-    "notifications.configure": ("Configure Amplifier notification preferences, triggers, quiet hours, and opt-in two-way Telegram settings. Credentials (botToken, token, topic) must be entered in Amplifier settings, never by agents.",schema({
+    "notifications.configure": ("Configure Amplifier notification preferences, triggers, quiet hours, and channel toggles. Credentials (botToken, token, topic) must be saved via POST /api/notifications/credentials; routing targets and two-way settings require a human UI session.",schema({
         "patch":{"type":"object"},
         "desktop":{"type":"boolean"},
         "needsInput":{"type":"boolean"},
@@ -241,9 +241,6 @@ ACTION_DEFINITIONS = {
         "channels":{"type":"object"},
         "enabled":{"type":"boolean"},
         "server":string(4000),
-        "topic":string(512),
-        "token":string(512),
-        "botToken":string(512),
     },[])),
     "notifications.test": ("Send a test notification to a configured channel (bypasses quiet hours)",schema({"channel":{"enum":["telegram","ntfy"]}},["channel"])),
     "notifications.telegram.pairStart": ("Start 2-stroke Telegram owner pairing; returns a deep link and inline SVG QR code",schema()),
@@ -2646,6 +2643,30 @@ class AppService:
             command_id = command_id or str(uuid.uuid4())
         if action not in ACTION_DEFINITIONS:
             raise AppError("Unknown action: " + action, 404)
+        if action.startswith("notifications.") and origin not in {"ui", "user"}:
+            from .notifications import (
+                HUMAN_ONLY_NOTIFICATION_ACTIONS,
+                contains_routing_fields,
+                contains_secret_fields,
+            )
+            if action in HUMAN_ONLY_NOTIFICATION_ACTIONS:
+                raise AppError(
+                    "Telegram pairing and authorization actions require a human UI session.",
+                    403,
+                )
+            if action in {"notifications.save", "notifications.configure"}:
+                if contains_secret_fields(args):
+                    raise AppError(
+                        "Notification credentials (botToken, token, topic) cannot be set by an agent. "
+                        "Update them in Amplifier notification settings.",
+                        403,
+                    )
+                if contains_routing_fields(args):
+                    raise AppError(
+                        "Notification routing targets (ntfy server, Telegram chatId, two-way settings) "
+                        "require a human UI session.",
+                        403,
+                    )
         try:
             validate(args, ACTION_DEFINITIONS[action][1])
             if action == "canvas.view":
@@ -4431,7 +4452,7 @@ class AppService:
                     and self.management is not None
                 ):
                     q_session = self._session(diagnostic_result['sessionId'], hydrate=False)
-                    if q_session.get('sessionKind', 'root') != 'internal' and not q_session.get('parentSessionId'):
+                    if q_session.get('sessionKind', 'root') not in {'internal', 'worker'} and not q_session.get('parentSessionId'):
                         from .notifications import NotificationEvent
                         pending.append((
                             self._notify_event,
@@ -5003,14 +5024,30 @@ class AppService:
                     raise AppError(message, status) from None
             elif action.startswith(("bundle.","bundles.","configuration.","runtime.","permissions.","history.","maintenance.","notifications.","providers.","routing.","modules.","sources.","locations.")) or action in {'context.recovery.request', 'context.recovery.status'}:
                 if not self.management: raise AppError("Management service is unavailable.")
-                if action in {'notifications.save', 'notifications.configure'} and origin == 'agent':
-                    from .notifications import contains_secret_fields
-                    if contains_secret_fields(args):
+                if action.startswith('notifications.') and origin not in {'ui', 'user'}:
+                    from .notifications import (
+                        HUMAN_ONLY_NOTIFICATION_ACTIONS,
+                        contains_routing_fields,
+                        contains_secret_fields,
+                    )
+                    if action in HUMAN_ONLY_NOTIFICATION_ACTIONS:
                         raise AppError(
-                            "Notification credentials (botToken, token, topic) cannot be set by an agent. "
-                            "Update them in Amplifier notification settings.",
+                            "Telegram pairing and authorization actions require a human UI session.",
                             403,
                         )
+                    if action in {'notifications.save', 'notifications.configure'}:
+                        if contains_secret_fields(args):
+                            raise AppError(
+                                "Notification credentials (botToken, token, topic) cannot be set by an agent. "
+                                "Update them in Amplifier notification settings.",
+                                403,
+                            )
+                        if contains_routing_fields(args):
+                            raise AppError(
+                                "Notification routing targets (ntfy server, Telegram chatId, two-way settings) "
+                                "require a human UI session.",
+                                403,
+                            )
                 if action in {'context.recovery.request', 'context.recovery.status'}:
                     managed_action = 'runtime.control'
                     managed_args = {'sessionId': args['sessionId'], 'operation': action,
@@ -5355,7 +5392,7 @@ class AppService:
             if action in {'configuration.operation.reconcile', 'configuration.operation.resume', 'configuration.operation.cancel'}:
                 receipt['configurationRecovery'] = {'action': action, 'sessionId': args['sessionId'],
                     'operationId': args['operationId'], 'expectedRevision': args['expectedRevision']}
-            if action in {"locations.create", "notifications.save", "notifications.configure", "history.cleanup", "maintenance.reset", "context.recovery.request", "context.recovery.status"} or (action == "runtime.control" and args.get("operation") in {"context.recovery.request", "context.recovery.status"}) or action.startswith("providers.") or action.startswith("smartTools.") and action != "smartTools.context" or action.startswith('permissions.') and args.get('scope') == 'session':
+            if action in {"locations.create", "notifications.save", "history.cleanup", "maintenance.reset", "context.recovery.request", "context.recovery.status"} or (action == "runtime.control" and args.get("operation") in {"context.recovery.request", "context.recovery.status"}) or action.startswith("providers.") or action.startswith("smartTools.") and action != "smartTools.context" or action.startswith('permissions.') and args.get('scope') == 'session':
                 receipt["operationId"] = command_id
             if action in {"feedback.submit", "feedback.get", "feedback.comment", "feedback.reconcile", "feedback.update", "feedback.close", "feedback.reopen",
                           "feedback.attachments.review", "feedback.attachments.add", "feedback.attachments.reconcile"}:
@@ -7014,7 +7051,7 @@ class AppService:
                         and not scheduled_generation
                         and not payload.get('replay')
                         and not payload.get('historical')
-                        and session.get('sessionKind', 'root') != 'internal'
+                        and session.get('sessionKind', 'root') not in {'internal', 'worker'}
                         and not session.get('parentSessionId')
                     ):
                         from .notifications import NotificationEvent
@@ -7046,7 +7083,7 @@ class AppService:
                         and not scheduled_generation
                         and not payload.get('replay')
                         and not payload.get('historical')
-                        and session.get('sessionKind', 'root') != 'internal'
+                        and session.get('sessionKind', 'root') not in {'internal', 'worker'}
                         and not session.get('parentSessionId')
                     ):
                         from .cold_display import cold_snapshot
@@ -7140,7 +7177,7 @@ class AppService:
                     and not payload.get('replay')
                     and not payload.get('historical')
                     and payload.get('sessionId', session['id']) == session['id']
-                    and session.get('sessionKind', 'root') != 'internal'
+                    and session.get('sessionKind', 'root') not in {'internal', 'worker'}
                     and not session.get('parentSessionId')
                 ):
                     from .notifications import NotificationEvent

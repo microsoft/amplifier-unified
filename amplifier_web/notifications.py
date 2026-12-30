@@ -17,13 +17,16 @@ import re
 import secrets as _secrets
 import shlex
 import stat
+import sys
 import time
-from typing import Any, Callable, Iterable
+from typing import TYPE_CHECKING, Any, Callable, Iterable
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from filelock import FileLock
-import httpx
+
+if TYPE_CHECKING:
+    import httpx
 
 from .errors import AppError
 from .host.config import (
@@ -44,9 +47,12 @@ _TELEGRAM_URL_TOKEN_RE = re.compile(r"/bot\d{5,20}:[A-Za-z0-9_-]{20,128}(?=/|$|\
 def _redact_telegram_url(value: Any) -> Any:
     if isinstance(value, str):
         return _TELEGRAM_URL_TOKEN_RE.sub("/bot<REDACTED>", value) if "/bot" in value else value
-    if isinstance(value, httpx.URL):
-        text = str(value)
-        return _TELEGRAM_URL_TOKEN_RE.sub("/bot<REDACTED>", text) if "/bot" in text else value
+    for mod_name in ("httpx", "httpcore"):
+        mod = sys.modules.get(mod_name)
+        url_cls = getattr(mod, "URL", None) if mod is not None else None
+        if url_cls is not None and isinstance(value, url_cls):
+            text = str(value)
+            return _TELEGRAM_URL_TOKEN_RE.sub("/bot<REDACTED>", text) if "/bot" in text else value
     return value
 
 
@@ -148,6 +154,12 @@ _ALLOWED_TOP_LEVEL_PATCH_KEYS = frozenset({
     "token",
 })
 _SECRET_FIELD_NAMES = frozenset({"botToken", "token", "topic"})
+HUMAN_ONLY_NOTIFICATION_ACTIONS = frozenset({
+    "notifications.telegram.pairStart",
+    "notifications.telegram.pairPoll",
+    "notifications.telegram.pairCancel",
+    "notifications.telegram.approvePairing",
+})
 
 _SAFE_ERROR_DETAILS: dict[str, str] = {
     "unauthorized": "Authentication failed. Check your saved notification credentials in Amplifier.",
@@ -217,7 +229,11 @@ def _safe_detail(error_code: str) -> str:
 
 
 def _classify_httpx_exception(exc: BaseException) -> str:
-    if isinstance(exc, httpx.TimeoutException):
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    httpx_mod = sys.modules.get("httpx")
+    timeout_cls = getattr(httpx_mod, "TimeoutException", None) if httpx_mod is not None else None
+    if timeout_cls is not None and isinstance(exc, timeout_cls):
         return "timeout"
     return "network_error"
 
@@ -260,6 +276,32 @@ def contains_secret_fields(payload: Any) -> bool:
         for channel_cfg in channels.values():
             if isinstance(channel_cfg, dict) and (_SECRET_FIELD_NAMES & set(channel_cfg)):
                 return True
+    return False
+
+
+def contains_routing_fields(payload: Any) -> bool:
+    """Return True if a notifications.configure/save payload mutates routing or security fields.
+
+    Agents are fenced from changing:
+    - ntfy server URL (prevents redirecting ntfy Bearer tokens to an attacker host)
+    - Telegram chatId
+    - Telegram twoWay settings (enabled, dmPolicy, allowFrom, defaultSessionId)
+    """
+    if not isinstance(payload, dict):
+        return False
+    if "server" in payload:
+        return True
+    patch = payload.get("patch")
+    if isinstance(patch, dict) and contains_routing_fields(patch):
+        return True
+    channels = payload.get("channels")
+    if isinstance(channels, dict):
+        ntfy = channels.get("ntfy")
+        if isinstance(ntfy, dict) and "server" in ntfy:
+            return True
+        telegram = channels.get("telegram")
+        if isinstance(telegram, dict) and ({"chatId", "twoWay"} & set(telegram)):
+            return True
     return False
 
 
@@ -646,6 +688,7 @@ class TelegramChannel(OutboundChannel):
             chat_id=str(chat_id),
             text=text,
             client=client,
+            disable_notification=bool(cfg.get("silent", False)),
         )
 
     async def send_raw_text(
@@ -656,12 +699,14 @@ class TelegramChannel(OutboundChannel):
         text: str,
         client: httpx.AsyncClient,
         reply_to_message_id: int | str | None = None,
+        disable_notification: bool = False,
     ) -> DeliveryResult:
         url = f"{self.api_base}/bot{bot_token}/sendMessage"
         payload: dict[str, Any] = {
             "chat_id": chat_id,
             "text": text[:4000],
             "disable_web_page_preview": True,
+            "disable_notification": bool(disable_notification),
         }
         if reply_to_message_id is not None:
             payload["reply_to_message_id"] = reply_to_message_id
@@ -761,6 +806,8 @@ class Notifications:
         self._outbound_map: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
         self._last_alerted_session_id: str | None = None
         self._telegram_update_offset: int | None = None
+        self._two_way_watermark: float | None = None
+        self._backlog_synced: bool = False
         self._load_outbound_map()
 
     def _shared_home(self) -> Path:
@@ -774,6 +821,9 @@ class Notifications:
         return self._shared_home() / "keys.env"
 
     def _make_client(self, *, timeout: float = 15.0) -> httpx.AsyncClient:
+        import httpx
+
+        _install_httpx_token_log_filter()
         kwargs: dict[str, Any] = {"timeout": timeout}
         if self._http_transport is not None:
             kwargs["transport"] = self._http_transport
@@ -914,6 +964,7 @@ class Notifications:
         )
         telegram = {
             "enabled": raw_tg["enabled"] if isinstance(raw_tg.get("enabled"), bool) else False,
+            "silent": raw_tg["silent"] if isinstance(raw_tg.get("silent"), bool) else False,
             "chatId": chat_id,
             "ownerLabel": owner_label,
             "botUsername": bot_username,
@@ -963,20 +1014,14 @@ class Notifications:
             "token": secrets["ntfyToken"],
         }
 
-    def _public_setup_pairing(self) -> dict[str, Any] | None:
+    def _has_active_setup_pairing(self) -> bool:
         state = self._setup_pairing
         if not state:
-            return None
+            return False
         if self._clock() > state["expiresAt"]:
             self._setup_pairing = None
-            return None
-        return {
-            "active": True,
-            "botUsername": state["botUsername"],
-            "deepLink": state["deepLink"],
-            "qrSvg": state["qrSvg"],
-            "expiresAt": state["expiresAt"],
-        }
+            return False
+        return True
 
     def _prune_dm_pairings(self) -> None:
         now = self._clock()
@@ -985,7 +1030,7 @@ class Notifications:
             self._dm_pairings.pop(code, None)
 
     def public(self) -> dict[str, Any]:
-        """Return sanitized public notification state (ZERO secrets)."""
+        """Return sanitized public notification state (ZERO secrets, explicit allowlist)."""
         raw = self._read_raw()
         normalized = self._normalize_v2(raw)
         secrets = self._read_secrets(raw)
@@ -1009,7 +1054,9 @@ class Notifications:
             }
             for req in sorted(self._dm_pairings.values(), key=lambda r: r["createdAt"])
         ]
-        result: dict[str, Any] = {
+        # Explicit allowlist only: never copy unknown top-level keys (e.g., a hand-edited
+        # botToken) and never broadcast setup-pairing nonce/deepLink/qrSvg to public state.
+        return {
             "schemaVersion": 2,
             # Top-level backward-compat fields:
             "desktop": normalized["desktop"],
@@ -1033,11 +1080,13 @@ class Notifications:
                 },
                 "telegram": {
                     "enabled": telegram["enabled"],
+                    "silent": telegram["silent"],
                     "botTokenConfigured": bot_token_configured,
                     "botUsername": telegram["botUsername"],
                     "chatId": telegram["chatId"],
                     "ownerLabel": telegram["ownerLabel"],
                     "paired": bool(telegram["chatId"]),
+                    "pairingActive": self._has_active_setup_pairing(),
                     "triggers": dict(telegram["triggers"]),
                     "twoWay": {
                         "enabled": telegram["twoWay"]["enabled"],
@@ -1046,15 +1095,10 @@ class Notifications:
                         "defaultSessionId": telegram["twoWay"]["defaultSessionId"],
                         "pendingPairings": pending_pairings,
                     },
-                    "pairing": self._public_setup_pairing(),
                     "lastDelivery": self._last_delivery.get("telegram"),
                 },
             },
         }
-        for key, value in normalized.items():
-            if key not in _KNOWN_V2_KEYS and key not in result:
-                result[key] = value
-        return result
 
     # ------------------------------------------------------------------
     # Validation & Persistence (migrates legacy ntfy topic/token -> keys.env)
@@ -1103,6 +1147,8 @@ class Notifications:
         if tg is not None:
             if "enabled" in tg and type(tg["enabled"]) is not bool:
                 raise ValueError("Notification switches must be true or false")
+            if "silent" in tg and type(tg["silent"]) is not bool:
+                raise ValueError("Notification switches must be true or false")
             chat_id = tg.get("chatId")
             if chat_id is not None:
                 if not isinstance(chat_id, str) or not CHAT_ID_RE.fullmatch(chat_id):
@@ -1140,12 +1186,108 @@ class Notifications:
                 raise ValueError("Notification switches must be true or false")
         return dict(triggers_patch)
 
+    @staticmethod
+    def _default_v2() -> dict[str, Any]:
+        return {
+            "schemaVersion": 2,
+            "desktop": PRESENTATION_DEFAULTS["desktop"],
+            "preview": PRESENTATION_DEFAULTS["preview"],
+            "previewMode": "minimal",
+            "completionBadge": PRESENTATION_DEFAULTS["completionBadge"],
+            "needsInput": PRESENTATION_DEFAULTS["needsInput"],
+            "quietHours": dict(DEFAULT_QUIET_HOURS),
+            "channels": {
+                "ntfy": {
+                    "enabled": False,
+                    "server": "https://ntfy.sh",
+                    "triggers": dict(DEFAULT_TRIGGERS),
+                },
+                "telegram": {
+                    "enabled": False,
+                    "silent": False,
+                    "chatId": None,
+                    "ownerLabel": None,
+                    "botUsername": None,
+                    "triggers": dict(DEFAULT_TRIGGERS),
+                    "twoWay": {
+                        "enabled": False,
+                        "dmPolicy": "allowlist",
+                        "allowFrom": [],
+                        "defaultSessionId": None,
+                    },
+                },
+            },
+        }
+
+    @staticmethod
+    def _extract_legacy_ntfy_updates(
+        raw: dict[str, Any],
+        *,
+        existing_updates: dict[str, str | None] | None = None,
+    ) -> dict[str, str | None]:
+        """Collect legacy inline v1 ntfy topic/token values to migrate into keys.env."""
+        updates: dict[str, str | None] = dict(existing_updates or {})
+        raw_channels = raw.get("channels") if isinstance(raw.get("channels"), dict) else {}
+        raw_ntfy_inline = raw_channels.get("ntfy") if isinstance(raw_channels.get("ntfy"), dict) else {}
+        if KEY_NTFY_TOPIC not in updates:
+            legacy_topic = (
+                raw.get("topic")
+                if isinstance(raw.get("topic"), str) and raw.get("topic")
+                else (
+                    raw_ntfy_inline.get("topic")
+                    if isinstance(raw_ntfy_inline.get("topic"), str) and raw_ntfy_inline.get("topic")
+                    else None
+                )
+            )
+            if legacy_topic:
+                updates[KEY_NTFY_TOPIC] = legacy_topic
+        if KEY_NTFY_TOKEN not in updates:
+            legacy_token = (
+                raw.get("token")
+                if isinstance(raw.get("token"), str) and raw.get("token")
+                else (
+                    raw_ntfy_inline.get("token")
+                    if isinstance(raw_ntfy_inline.get("token"), str) and raw_ntfy_inline.get("token")
+                    else None
+                )
+            )
+            if legacy_token:
+                updates[KEY_NTFY_TOKEN] = legacy_token
+        return updates
+
+    def _persist_v2(
+        self,
+        raw: dict[str, Any],
+        normalized: dict[str, Any],
+        *,
+        key_updates: dict[str, str | None] | None = None,
+    ) -> None:
+        """Single migration-aware persistence helper for all v2 notifications.json writes.
+
+        Migrates any legacy inline v1 ntfy topic/token into private keys.env BEFORE
+        rewriting notifications.json as v2 (which never stores plaintext credentials).
+        """
+        explicit_keys = set(key_updates or {})
+        merged_updates = self._extract_legacy_ntfy_updates(raw, existing_updates=key_updates)
+        if merged_updates:
+            try:
+                existing_keys = _read_keys(self._keys_env_path())
+            except Exception:
+                existing_keys = {}
+            for k in (KEY_NTFY_TOPIC, KEY_NTFY_TOKEN):
+                if k not in explicit_keys and k in merged_updates and existing_keys.get(k):
+                    merged_updates.pop(k, None)
+        if merged_updates:
+            _write_notify_keys(self._keys_env_path(), self._shared_home(), merged_updates)
+        write_private(self.path, json.dumps(normalized), owned_root=self.path.parent.parent)
+
     def save(
         self,
         patch: dict[str, Any],
         *,
         expected: dict[str, Any] | None = None,
         allow_credentials: bool = True,
+        allow_routing: bool = True,
     ) -> dict[str, Any]:
         if not isinstance(patch, dict):
             raise ValueError("Notification preferences patch must be an object.")
@@ -1154,6 +1296,10 @@ class Notifications:
         if not allow_credentials and contains_secret_fields(patch):
             raise ValueError(
                 "Notification credentials can only be changed through the browser credentials endpoint."
+            )
+        if not allow_routing and contains_routing_fields(patch):
+            raise ValueError(
+                "Notification routing and two-way settings can only be changed from a human UI session."
             )
 
         if expected is not None:
@@ -1174,20 +1320,11 @@ class Notifications:
                 raise ValueError("preview and previewMode cannot conflict")
 
         normalized = self._normalize_v2(raw)
+        was_two_way_enabled = bool(normalized["channels"]["telegram"]["twoWay"]["enabled"])
         secrets = self._read_secrets(raw)
 
-        # Track whether legacy inline ntfy topic/token existed in raw json so we migrate them.
+        # Explicit credential mutations (legacy inline topic/token are migrated by _persist_v2).
         key_updates: dict[str, str | None] = {}
-        raw_channels = raw.get("channels") if isinstance(raw.get("channels"), dict) else {}
-        raw_ntfy_inline = raw_channels.get("ntfy") if isinstance(raw_channels.get("ntfy"), dict) else {}
-        if isinstance(raw.get("topic"), str) and raw.get("topic") and "topic" not in patch:
-            key_updates[KEY_NTFY_TOPIC] = raw["topic"]
-        elif isinstance(raw_ntfy_inline.get("topic"), str) and raw_ntfy_inline.get("topic"):
-            key_updates[KEY_NTFY_TOPIC] = raw_ntfy_inline["topic"]
-        if isinstance(raw.get("token"), str) and raw.get("token") and "token" not in patch:
-            key_updates[KEY_NTFY_TOKEN] = raw["token"]
-        elif isinstance(raw_ntfy_inline.get("token"), str) and raw_ntfy_inline.get("token"):
-            key_updates[KEY_NTFY_TOKEN] = raw_ntfy_inline["token"]
 
         # Apply top-level presentation keys.
         for key in ("desktop", "completionBadge", "needsInput"):
@@ -1281,12 +1418,16 @@ class Notifications:
                 tp = ch_patch["telegram"]
                 if not isinstance(tp, dict):
                     raise ValueError("telegram channel config must be an object.")
-                if set(tp) - {"enabled", "chatId", "ownerLabel", "botUsername", "triggers", "twoWay"}:
+                if set(tp) - {"enabled", "silent", "chatId", "ownerLabel", "botUsername", "triggers", "twoWay"}:
                     raise ValueError("Unknown telegram channel preference.")
                 if "enabled" in tp:
                     if type(tp["enabled"]) is not bool:
                         raise ValueError("Notification switches must be true or false")
                     telegram["enabled"] = tp["enabled"]
+                if "silent" in tp:
+                    if type(tp["silent"]) is not bool:
+                        raise ValueError("Notification switches must be true or false")
+                    telegram["silent"] = tp["silent"]
                 if "chatId" in tp:
                     cid = tp["chatId"]
                     if cid is None or cid == "":
@@ -1353,12 +1494,17 @@ class Notifications:
         normalized["channels"] = {"ntfy": ntfy, "telegram": telegram}
         self.validate_delivery(normalized, secrets=secrets)
 
-        # Write credentials to private keys.env BEFORE writing notifications.json
-        # (which never persists plaintext topic/token/botToken).
-        if key_updates:
-            _write_notify_keys(self._keys_env_path(), self._shared_home(), key_updates)
+        # Persist keys.env (including any legacy v1 ntfy migration) BEFORE writing v2 JSON.
+        self._persist_v2(raw, normalized, key_updates=key_updates)
 
-        write_private(self.path, json.dumps(normalized), owned_root=self.path.parent.parent)
+        # Update stale-backlog watermark whenever two-way opt-in toggles.
+        now_two_way_enabled = bool(telegram["twoWay"]["enabled"])
+        if now_two_way_enabled and not was_two_way_enabled:
+            self._two_way_watermark = self._clock()
+            self._backlog_synced = False
+        elif not now_two_way_enabled and was_two_way_enabled:
+            self._two_way_watermark = None
+            self._backlog_synced = False
         return self.public()
 
     # ------------------------------------------------------------------
@@ -1373,18 +1519,22 @@ class Notifications:
     ) -> dict[str, Any]:
         """Validate, optionally probe getMe, and store/clear Telegram bot token in keys.env."""
         if bot_token is None or bot_token == "":
-            _write_notify_keys(
-                self._keys_env_path(),
-                self._shared_home(),
-                {KEY_TELEGRAM_BOT_TOKEN: None},
-            )
             self._setup_pairing = None
+            self._telegram_update_offset = None
+            self._two_way_watermark = None
+            self._backlog_synced = False
             raw = self._read_raw()
             if raw:
                 normalized = self._normalize_v2(raw)
                 normalized["channels"]["telegram"]["enabled"] = False
                 normalized["channels"]["telegram"]["botUsername"] = None
-                write_private(self.path, json.dumps(normalized), owned_root=self.path.parent.parent)
+                self._persist_v2(raw, normalized, key_updates={KEY_TELEGRAM_BOT_TOKEN: None})
+            else:
+                _write_notify_keys(
+                    self._keys_env_path(),
+                    self._shared_home(),
+                    {KEY_TELEGRAM_BOT_TOKEN: None},
+                )
             return {"botUsername": None, "notificationSettings": self.public()}
 
         if not isinstance(bot_token, str):
@@ -1397,16 +1547,16 @@ class Notifications:
         if not skip_probe:
             bot_username = await self._probe_telegram_get_me(cleaned)
 
-        _write_notify_keys(
-            self._keys_env_path(),
-            self._shared_home(),
-            {KEY_TELEGRAM_BOT_TOKEN: cleaned},
-        )
         raw = self._read_raw()
         normalized = self._normalize_v2(raw)
         if bot_username is not None:
             normalized["channels"]["telegram"]["botUsername"] = bot_username
-        write_private(self.path, json.dumps(normalized), owned_root=self.path.parent.parent)
+        self._persist_v2(raw, normalized, key_updates={KEY_TELEGRAM_BOT_TOKEN: cleaned})
+        # Reset polling cursor & pairing state whenever the bot token is set/replaced.
+        self._setup_pairing = None
+        self._telegram_update_offset = None
+        self._two_way_watermark = None
+        self._backlog_synced = False
         return {"botUsername": normalized["channels"]["telegram"]["botUsername"], "notificationSettings": self.public()}
 
     async def set_ntfy_credentials(
@@ -1431,8 +1581,6 @@ class Notifications:
                 key_updates[KEY_NTFY_TOPIC] = topic
             else:
                 raise AppError("Topics use letters, numbers, dashes and underscores.", 400)
-        elif isinstance(raw.get("topic"), str) and raw.get("topic"):
-            key_updates[KEY_NTFY_TOPIC] = raw["topic"]
 
         if token is not ...:
             if token is None or token == "":
@@ -1443,18 +1591,14 @@ class Notifications:
                 key_updates[KEY_NTFY_TOKEN] = token
             else:
                 raise AppError("Invalid ntfy token.", 400)
-        elif isinstance(raw.get("token"), str) and raw.get("token"):
-            key_updates[KEY_NTFY_TOKEN] = raw["token"]
 
         try:
             self.validate_delivery(normalized, secrets=secrets)
         except ValueError as exc:
             raise AppError(str(exc), 400) from None
 
-        if key_updates:
-            _write_notify_keys(self._keys_env_path(), self._shared_home(), key_updates)
-        # Always rewrite v2 json so any legacy inline topic/token is stripped.
-        write_private(self.path, json.dumps(normalized), owned_root=self.path.parent.parent)
+        # Migrate any remaining legacy inline topic/token and rewrite clean v2 JSON.
+        self._persist_v2(raw, normalized, key_updates=key_updates)
         return {"notificationSettings": self.public()}
 
     async def _probe_telegram_get_me(self, bot_token: str) -> str:
@@ -1489,6 +1633,9 @@ class Notifications:
 
     def reset_snapshot(self) -> dict[str, Any]:
         """Read one private bounded preference file, retaining an absence witness."""
+        return self._read_snapshot(validate_delivery=True)
+
+    def _read_snapshot(self, *, validate_delivery: bool = True) -> dict[str, Any]:
         if _WINDOWS:
             from .clean_start_reset import private_snapshot
 
@@ -1496,7 +1643,7 @@ class Notifications:
             raw = snapshot["content"]
             if raw is None:
                 return {"present": False, "parent": snapshot["parents"], "text": None, "identity": None}
-            self._reset_value(raw)
+            self._reset_value(raw, validate_delivery=validate_delivery)
             return {
                 "present": True,
                 "parent": snapshot["parents"],
@@ -1536,7 +1683,7 @@ class Notifications:
             raw = stream.read(1024 * 1024 + 1)
         if len(raw) != info.st_size or len(raw) > 1024 * 1024:
             raise ValueError("Notification preferences changed while being read.")
-        self._reset_value(raw)
+        self._reset_value(raw, validate_delivery=validate_delivery)
         return {
             "present": True,
             "parent": stamp,
@@ -1551,13 +1698,15 @@ class Notifications:
             },
         }
 
-    def _reset_value(self, raw: bytes) -> None:
+    def _reset_value(self, raw: bytes, *, validate_delivery: bool = True) -> None:
         value = json.loads(raw)
         if not isinstance(value, dict):
             raise ValueError("Notification preferences are not an object.")
         if any(key in value and type(value[key]) is not bool for key in PRESENTATION_DEFAULTS):
             raise ValueError("Notification switches must be true or false.")
-        if any(value.get(key, default) != default for key, default in PRESENTATION_DEFAULTS.items()):
+        if validate_delivery and any(
+            value.get(key, default) != default for key, default in PRESENTATION_DEFAULTS.items()
+        ):
             normalized = self._normalize_v2(value)
             secrets = self._read_secrets(value)
             self.validate_delivery(normalized, secrets=secrets)
@@ -1579,75 +1728,84 @@ class Notifications:
         return result
 
     def clean_start(self, expected: dict[str, Any]) -> dict[str, Any]:
-        """Clear notifications.json AND remove all 3 AMPLIFIER_NOTIFY_* keys from keys.env."""
-        if self.reset_snapshot() != expected:
+        """Clear notifications.json AND remove all 3 AMPLIFIER_NOTIFY_* keys from keys.env.
+
+        Order of operations:
+        1. Validate `expected` against the current raw snapshot BEFORE mutating keys.env
+           (without re-validating obsolete delivery credentials, which SetupManager.clean_start
+           may already have wiped).
+        2. Delete AMPLIFIER_NOTIFY_TELEGRAM_BOT_TOKEN, AMPLIFIER_NOTIFY_NTFY_TOPIC, and
+           AMPLIFIER_NOTIFY_NTFY_TOKEN from keys.env.
+        3. Reset in-memory pairing, cursor, dedup, and outbound message map state.
+        4. Write fresh default v2 notifications.json directly (bypassing v1 migration and
+           obsolete delivery validation).
+        """
+        if self._read_snapshot(validate_delivery=False) != expected:
             raise ValueError("Notification settings changed. Preview Start fresh again.")
-        self._setup_pairing = None
-        self._dm_pairings.clear()
-        self._outbound_map.clear()
-        self._last_alerted_session_id = None
-        self._last_delivery.clear()
-        try:
-            if self._message_map_path.exists():
-                self._message_map_path.unlink()
-        except OSError:
-            pass
 
         _write_notify_keys(
             self._keys_env_path(),
             self._shared_home(),
             {k: None for k in NOTIFY_ENV_KEYS},
         )
+
+        self._setup_pairing = None
+        self._dm_pairings.clear()
+        self._outbound_map.clear()
+        self._last_alerted_session_id = None
+        self._last_delivery.clear()
+        self._dedup.clear()
+        self._telegram_update_offset = None
+        self._two_way_watermark = None
+        self._backlog_synced = False
+        try:
+            if self._message_map_path.exists() and not self._message_map_path.is_symlink():
+                self._message_map_path.unlink()
+        except OSError:
+            pass
+
         if not expected["present"]:
             return self.public()
-        result = self.save(
-            {
-                **PRESENTATION_DEFAULTS,
-                "previewMode": "minimal",
-                "quietHours": dict(DEFAULT_QUIET_HOURS),
-                "channels": {
-                    "ntfy": {
-                        "enabled": False,
-                        "server": "https://ntfy.sh",
-                        "triggers": dict(DEFAULT_TRIGGERS),
-                    },
-                    "telegram": {
-                        "enabled": False,
-                        "chatId": None,
-                        "ownerLabel": None,
-                        "botUsername": None,
-                        "triggers": dict(DEFAULT_TRIGGERS),
-                        "twoWay": {
-                            "enabled": False,
-                            "dmPolicy": "allowlist",
-                            "allowFrom": [],
-                            "defaultSessionId": None,
-                        },
-                    },
-                },
-            },
-            expected=expected,
+
+        write_private(
+            self.path,
+            json.dumps(self._default_v2()),
+            owned_root=self.path.parent.parent,
         )
         from .reset_retention import _sync_directory
 
         _sync_directory(self.path.parent)
-        return result
+        return self.public()
 
     # ------------------------------------------------------------------
     # Deduplication, Health & Fanout Dispatch
     # ------------------------------------------------------------------
 
-    def _dedup_check_and_record(self, channel_id: str, kind: str, event_id: str) -> bool:
-        """Return True if duplicate; otherwise record in bounded LRU (cap 2048)."""
+    def _is_duplicate(self, channel_id: str, kind: str, event_id: str) -> bool:
+        """Return True if this (channel, kind, event_id) was already delivered."""
         if kind == "test" or not event_id:
             return False
         key = (channel_id, kind, event_id)
         if key in self._dedup:
             self._dedup.move_to_end(key)
             return True
+        return False
+
+    def _record_dedup(self, channel_id: str, kind: str, event_id: str) -> None:
+        """Record a successfully delivered event in bounded LRU (cap 2048)."""
+        if kind == "test" or not event_id:
+            return
+        key = (channel_id, kind, event_id)
         self._dedup[key] = self._clock()
+        self._dedup.move_to_end(key)
         while len(self._dedup) > DEDUP_MAX_ENTRIES:
             self._dedup.popitem(last=False)
+
+    def _dedup_check_and_record(self, channel_id: str, kind: str, event_id: str) -> bool:
+        """Return True if duplicate; otherwise record in bounded LRU (cap 2048)."""
+        if self._is_duplicate(channel_id, kind, event_id):
+            return True
+        self._record_dedup(channel_id, kind, event_id)
         return False
 
     def _record_health(self, result: DeliveryResult) -> None:
@@ -1784,7 +1942,7 @@ class Notifications:
                     )
                 )
                 continue
-            if self._dedup_check_and_record(channel.channel_id, event.kind, event.event_id):
+            if self._is_duplicate(channel.channel_id, event.kind, event.event_id):
                 results.append(
                     DeliveryResult(
                         channel=channel.channel_id,
@@ -1827,6 +1985,9 @@ class Notifications:
             else:
                 res = outcome
             self._record_health(res)
+            # Only record confirmed successful sends in dedup LRU so transient failures can recover on retry.
+            if res.status == "sent":
+                self._record_dedup(ch.channel_id, event.kind, event.event_id)
             if (
                 ch.channel_id == "telegram"
                 and res.status == "sent"
@@ -1887,11 +2048,11 @@ class Notifications:
             raise ValueError("Configure a Telegram bot token in Amplifier settings before pairing.")
 
         bot_username = await self._probe_telegram_get_me(bot_token)
-        # Persist discovered botUsername without requiring a separate save.
+        # Persist discovered botUsername (preserving/migrating any legacy v1 ntfy keys).
         normalized = self._normalize_v2(raw)
         if normalized["channels"]["telegram"]["botUsername"] != bot_username:
             normalized["channels"]["telegram"]["botUsername"] = bot_username
-            write_private(self.path, json.dumps(normalized), owned_root=self.path.parent.parent)
+            self._persist_v2(raw, normalized)
 
         nonce = "amp_" + _secrets.token_urlsafe(16)
         deep_link = f"https://t.me/{bot_username}?start={nonce}"
@@ -2010,7 +2171,7 @@ class Notifications:
                 tg["twoWay"]["allowFrom"] = [matched_owner_id]
                 tg["twoWay"]["dmPolicy"] = "allowlist"
                 self.validate_delivery(normalized, secrets=secrets)
-                write_private(self.path, json.dumps(normalized), owned_root=self.path.parent.parent)
+                self._persist_v2(raw, normalized)
                 self._setup_pairing = None
 
                 # Send friendly confirmation message in Telegram (best-effort).
@@ -2042,6 +2203,8 @@ class Notifications:
     # ------------------------------------------------------------------
 
     def should_run_two_way_poller(self) -> bool:
+        if self._has_active_setup_pairing():
+            return False
         raw = self._read_raw()
         config = self._normalize_v2(raw)
         secrets = self._read_secrets(raw)
@@ -2082,7 +2245,7 @@ class Notifications:
             allow_from.append(req["senderId"])
         normalized["channels"]["telegram"]["twoWay"]["allowFrom"] = allow_from
         self.validate_delivery(normalized, secrets=secrets)
-        write_private(self.path, json.dumps(normalized), owned_root=self.path.parent.parent)
+        self._persist_v2(raw, normalized)
 
         bot_token = secrets["telegramBotToken"]
         if bot_token and req.get("chatId"):
@@ -2308,19 +2471,13 @@ class Notifications:
             "sessionId": session["id"],
         }
 
-    async def poll_two_way_once(
+    async def _fetch_telegram_updates(
         self,
         *,
-        service: Any,
+        bot_token: str,
         client: httpx.AsyncClient,
-        timeout: int = 25,
+        timeout: int,
     ) -> list[dict[str, Any]]:
-        """Execute one Telegram getUpdates long-poll iteration and handle updates."""
-        raw = self._read_raw()
-        secrets = self._read_secrets(raw)
-        bot_token = secrets["telegramBotToken"]
-        if not bot_token or not self.should_run_two_way_poller():
-            return []
         channel = self.channels["telegram"]
         assert isinstance(channel, TelegramChannel)
         url = f"{channel.api_base}/bot{bot_token}/getUpdates"
@@ -2338,16 +2495,81 @@ class Notifications:
         data = response.json()
         if not isinstance(data, dict) or data.get("ok") is not True:
             raise RuntimeError("network_error")
-        updates = data.get("result") if isinstance(data.get("result"), list) else []
-        outcomes: list[dict[str, Any]] = []
-        for update in updates:
-            if isinstance(update, dict):
-                uid = update.get("update_id")
-                if isinstance(uid, int):
-                    self._telegram_update_offset = uid + 1
-                outcomes.append(
-                    await self.handle_telegram_update(update, service=service, client=client)
+        updates = data.get("result")
+        return [u for u in updates if isinstance(u, dict)] if isinstance(updates, list) else []
+
+    async def poll_two_way_once(
+        self,
+        *,
+        service: Any,
+        client: httpx.AsyncClient,
+        timeout: int = 25,
+    ) -> list[dict[str, Any]]:
+        """Execute one Telegram getUpdates poll iteration and handle updates.
+
+        When starting fresh (offset is None or backlog not yet synced since opt-in/token
+        change), performs a quick timeout=0 cursor-advance pass that advances offset past
+        any updates predating the startup/opt-in watermark without injecting stale backlog.
+        """
+        if self._has_active_setup_pairing():
+            return []
+        raw = self._read_raw()
+        secrets = self._read_secrets(raw)
+        bot_token = secrets["telegramBotToken"]
+        if not bot_token or not self.should_run_two_way_poller():
+            return []
+
+        if not self._backlog_synced:
+            watermark = self._two_way_watermark
+            if watermark is None:
+                watermark = self._clock()
+                self._two_way_watermark = watermark
+            outcomes: list[dict[str, Any]] = []
+            for _ in range(5):
+                updates = await self._fetch_telegram_updates(
+                    bot_token=bot_token,
+                    client=client,
+                    timeout=0,
                 )
+                for update in updates:
+                    uid = update.get("update_id")
+                    if isinstance(uid, int):
+                        self._telegram_update_offset = uid + 1
+                    msg = update.get("message")
+                    msg_date = msg.get("date") if isinstance(msg, dict) else None
+                    # Drop/skip stale backlog predating the opt-in/startup watermark.
+                    if not isinstance(msg_date, (int, float)) or msg_date < watermark:
+                        continue
+                    outcomes.append(
+                        await self.handle_telegram_update(update, service=service, client=client)
+                    )
+                if len(updates) < 100:
+                    break
+            self._backlog_synced = True
+            return outcomes
+
+        updates = await self._fetch_telegram_updates(
+            bot_token=bot_token,
+            client=client,
+            timeout=timeout,
+        )
+        outcomes = []
+        watermark = self._two_way_watermark
+        for update in updates:
+            uid = update.get("update_id")
+            if isinstance(uid, int):
+                self._telegram_update_offset = uid + 1
+            msg = update.get("message")
+            msg_date = msg.get("date") if isinstance(msg, dict) else None
+            if (
+                watermark is not None
+                and isinstance(msg_date, (int, float))
+                and msg_date < watermark
+            ):
+                continue
+            outcomes.append(
+                await self.handle_telegram_update(update, service=service, client=client)
+            )
         return outcomes
 
     async def run_two_way_poller(self, service: Any) -> None:
@@ -2438,6 +2660,10 @@ def install_routes(app: Any) -> None:
         async with service.lock:
             service.state["notificationSettings"] = result["notificationSettings"]
             service._publish_changes(globals={"notificationSettings"})
+        if channel == "telegram":
+            stop_poller = getattr(service, "stop_notification_poller", None)
+            if callable(stop_poller):
+                await stop_poller()
         reconcile = getattr(service, "reconcile_notification_poller", None)
         if callable(reconcile):
             reconcile()
