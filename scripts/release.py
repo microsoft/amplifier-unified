@@ -964,10 +964,16 @@ def advertise_composed(root, repository, tag, revision, dist, delivery):
         if key in {'wheel', 'sdist'} and app['assets'].get(name) != artifact['sha256']:
             raise ValueError('Application readiness differs from the original composition')
         facts[name] = artifact
-    public_catalog_raw = channels.read_public(channels.CATALOG_URL)
-    public_catalog = channels.catalog(channels.decode(public_catalog_raw))
-    if set(public_catalog['channels']['recommended']) != targets:
-        raise ValueError('Recommended does not select this exact native-qualified recipe')
+    # An edge cache can still serve the catalog from before the promotion, even
+    # after another read saw the new one. Other channels may have moved on.
+    try:
+        public_catalog = delivery_owner.public_readback(
+            {target: record['targets'][target].get('artifact') for target in targets}, channel='recommended',
+            read=channels.read_public)['catalog']
+    except RuntimeError as error:
+        raise ValueError('Recommended does not select this exact native-qualified recipe: the public catalog '
+                         'stayed stale or different through the propagation wait. Resume; do not republish.') from error
+    public_catalog_raw = delivery_owner.encoded(public_catalog)
     catalog_read = lambda url: public_catalog_raw if url == channels.CATALOG_URL else channels.read_public(url)
     readiness, original_evidence = [], {}
     for target in sorted(targets):
