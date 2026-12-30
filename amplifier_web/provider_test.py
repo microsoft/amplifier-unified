@@ -96,14 +96,38 @@ async def test_message(provider, config, model, info=None):
     return result
 
 
+_EFFORT_ERROR_TYPES = frozenset({'ConfigurationError', 'InvalidRequestError'})
+_NON_EFFORT_ERROR_TYPES = frozenset({'AuthenticationError', 'RateLimitError', 'PermissionError', 'TimeoutError'})
+
+
+def is_unsupported_effort_error(exc: BaseException) -> bool:
+    """True when an exception is a structured invalid-request/configuration error (or HTTP 400).
+
+    Used only when an automatic helper effort default was injected without explicit user
+    selection so providers/models rejecting that effort retry once with reasoning_effort omitted.
+    Never matches auth, rate-limit, permission, or timeout failures.
+    """
+    mro_names = {cls.__name__ for cls in type(exc).__mro__}
+    if mro_names & _NON_EFFORT_ERROR_TYPES:
+        return False
+    if mro_names & _EFFORT_ERROR_TYPES:
+        return True
+    return getattr(exc, 'status_code', None) == 400
+
+
 async def helper_completion(provider, config, model, prompt, *, system_prompt=None,
-                            effort=None, max_output_tokens=2048, timeout=30, info=None):
+                            effort=None, effort_auto=False, max_output_tokens=2048,
+                            timeout=30, info=None):
     """One bounded Chat helpers completion: no tools, no streaming, no extended thinking.
 
     Shared by automatic naming and suggested messages. Omits ``max_output_tokens`` on
     ``chatgpt_plan`` (which rejects output limits) and defaults to 2048 tokens so
     mandatory-thinking models (e.g. Gemini 3/4) are not starved of public text output.
-    Returns ``{'text', 'model', 'usage'}`` or a redacted ``{'error'}``.
+    When ``effort_auto=True`` and the provider rejects the automatic effort with a
+    structured ConfigurationError/InvalidRequestError or HTTP 400, retries once without
+    ``reasoning_effort`` within the same deadline and marks ``effortFallback=True`` only
+    when the fallback returns usable text.
+    Returns ``{'text', 'model', 'usage', ...}`` or a redacted ``{'error'}``.
     """
     from amplifier_core.message_models import ChatRequest, Message
     model = model or config.get('default_model') or config.get('model') or None
@@ -112,8 +136,13 @@ async def helper_completion(provider, config, model, prompt, *, system_prompt=No
     if system_prompt:
         messages.append(Message(role='system', content=system_prompt))
     messages.append(Message(role='user', content=prompt))
-    extra = {'reasoning_effort': effort} if effort else {}
-    try:
+    deadline = time.monotonic() + float(timeout)
+
+    async def invoke(selected_effort):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        extra = {'reasoning_effort': selected_effort} if selected_effort else {}
         request = ChatRequest(
             model=model,
             messages=messages,
@@ -122,12 +151,27 @@ async def helper_completion(provider, config, model, prompt, *, system_prompt=No
             max_output_tokens=None if auth_mode == 'chatgpt_plan' else max_output_tokens,
             **extra,
         )
-        reply = await asyncio.wait_for(provider.complete(request, extended_thinking=False), timeout)
+        return await asyncio.wait_for(provider.complete(request, extended_thinking=False), remaining)
+
+    def extract_text(reply):
         blocks = getattr(reply, 'content', None) or []
-        text = ''.join(
+        return ''.join(
             getattr(block, 'text', '') for block in blocks
             if getattr(block, 'type', 'text') == 'text' and isinstance(getattr(block, 'text', None), str)
         )
+
+    effort_fallback = False
+    try:
+        try:
+            reply = await invoke(effort)
+        except Exception as exc:
+            if not (effort_auto and effort and is_unsupported_effort_error(exc)):
+                raise
+            if (deadline - time.monotonic()) <= 0.25:
+                raise
+            reply = await invoke(None)
+            effort_fallback = True
+        text = extract_text(reply)
         if not text.strip():
             return {'error': 'The helper model returned no text.'}
         usage = getattr(reply, 'usage', None)
@@ -141,11 +185,14 @@ async def helper_completion(provider, config, model, prompt, *, system_prompt=No
              and math.isfinite(v) and v >= 0}
             if isinstance(usage, dict) else None
         )
-        return {
+        outcome = {
             'text': text,
             'model': getattr(reply, 'model', None) or model,
             'usage': usage or None,
         }
+        if effort_fallback:
+            outcome['effortFallback'] = True
+        return outcome
     except Exception as exc:
         return {'error': safe_text(
             f'The helper model did not respond within {timeout} seconds.'

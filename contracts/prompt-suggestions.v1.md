@@ -651,3 +651,27 @@ sanitized multi-line Markdown for explicit draft assistance).
   even when automatic suggestions are Off. Draft-assistance completions request
   4,096 output tokens with a 60-second deadline (ghost completions keep 2,048
   output tokens / 30 seconds).
+
+### Warm helper worker and automatic lowest-effort resolution
+
+- **Warm helper worker:** `PromptSuggestions` owns a single lazily-started
+  `HelperWorkerPool` (`provider_probe.py --helper-worker` over 4-byte
+  length-prefixed binary JSON frames) scoped to the app data directory (`cwd`),
+  binding every provider/config/credential/source/runtime/environment input, with
+  a 10-minute idle timeout and 30-minute maximum age. Concurrent helper calls
+  while the warm slot is occupied fall back immediately to one-shot `probe()`.
+  Caller cancellation drains the single in-flight reply under its original
+  deadline so the worker stays warm when typing cancels an automatic suggestion;
+  post-dispatch EOF or crash never replays an ambiguous model completion.
+  Ephemeral `SetupManager` instances remain one-shot.
+- **Automatic lowest-effort default:** When no explicit Chat Helpers reasoning
+  effort (`cfg['effort']`) is saved, `resolve_helper_model()` selects the lowest
+  capability-declared effort in `('none', 'minimal', 'low')` (or `'minimal'` when
+  per-model efforts are undeclared and the model advertises `'thinking'` or
+  `'reasoning'`). If a provider rejects an automatic effort with a structured
+  `ConfigurationError`/`InvalidRequestError` or HTTP 400, the completion retries
+  once without `reasoning_effort` within the same deadline and records the
+  rejection per `(connection_binding, model, effort)` only when that fallback
+  succeeds. Explicit user `effort` is never overridden or retried. Only explicit
+  `cfg['effort']` participates in `suggestion_cache` `sourceKey` so catalog
+  refreshes do not unnecessarily invalidate cached suggestions.
