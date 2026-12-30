@@ -33,9 +33,8 @@ _LOG = logging.getLogger(__name__)
 COLLECTIONS = ('nodes', 'turns', 'retiredUsageNodes')
 PAGE_ROWS = 128
 
-# Keyed SQLite execution store is enabled by default now that the Stage 2A.0
-# storage_layout downgrade fence has shipped in tagged releases (>= 0.145.5
-# supports both execution v3 and worker v1 cleanly). Set
+# Keyed SQLite execution store is enabled by default (writes bump storage_layout
+# to >= 2; SQLite messageProjection == 1 bumps storage_layout to 3). Set
 # AMPLIFIER_EXECUTION_STORE=json (or 0/false/off/legacy/disabled) to opt out
 # for new v1/v2 owners; existing v3 owners continue updating in v3 safely.
 _ENABLED_VALUES = frozenset({'', 'sqlite', '1', 'true', 'on', 'enabled'})

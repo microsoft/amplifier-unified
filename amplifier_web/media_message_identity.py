@@ -44,6 +44,7 @@ def snapshot(session, message_id):
     return {**{key: copy.deepcopy(dict.get(session, key)) for key in FIELDS},
             'sessionKind': copy.deepcopy(dict.get(session, 'sessionKind', 'root')),
             'coldMessages': copy.deepcopy(dict.get(session, '_coldFields', {}).get('messages')),
+            'coldMessagesGeneration': getattr(session, '_sqlite_messages_generation', None),
             'claimants': [{key: copy.deepcopy(row.get(key)) for key in
                            ('id', 'role', 'nativeIndex', 'nativeMessageId', 'source', 'text',
                             'observation', 'observation_id')} for row in aliases],
@@ -61,11 +62,22 @@ def canonical_required(value):
 
 def detached(db, value):
     """SQLite capture only, on the owner thread while app.lock is held."""
+    from . import message_store
     from .resource_files import detach
     reference = value.get('coldMessages')
-    if reference is not None and (not isinstance(reference, dict) or '$resource' not in reference):
+    if reference is None:
+        return None
+    if not isinstance(reference, dict):
         raise ValueError(ERROR)
-    return detach(db, reference['$resource']) if reference is not None else None
+    if message_store.is_sqlite_reference(reference):
+        return message_store.detach(
+            db, reference,
+            owner=value.get('id'),
+            expected_generation=value.get('coldMessagesGeneration'),
+        )
+    if '$resource' not in reference:
+        raise ValueError(ERROR)
+    return detach(db, reference['$resource'])
 
 
 def check_claimants(value, message_id, fact, rows, canonical_ids):
@@ -146,9 +158,14 @@ def resolve(value, message_id, saved=None, aliases=None):
         if aliases is None:
             raise ValueError(ERROR)
         fact, signature = aliases.resolve(saved, value, message_id, before or [], facts)
+        from . import message_store
         from .resource_files import detached_signature
-        if (before is None or revision(value) != before
-                or detached_signature(saved) != signature):
+        current_sig = (
+            message_store.detached_signature(saved)
+            if isinstance(saved, message_store.SqliteMessageSource)
+            else detached_signature(saved)
+        )
+        if before is None or revision(value) != before or current_sig != signature:
             raise ValueError(ERROR)
         return {'snapshot': value, 'fact': fact, 'revision': before,
                 'detached': saved, 'signature': signature,

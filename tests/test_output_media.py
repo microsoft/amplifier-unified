@@ -1914,7 +1914,8 @@ async def test_real_cold_alias_producers_and_reopen(media_app, monkeypatch, prod
         assert dict.get(session, 'messages') == original_messages
     assert cold_display.load(app.db, reference) == original_messages
     hint = reference['mediaBindings']
-    assert hint['resource'] == reference['$resource'] and hint['scope'] == session['nativeIdentity']
+    expected_ref = reference.get('$resource') or f"sqlite-messages:{reference['$sqliteMessages']}:{reference['incarnation']}"
+    assert hint['resource'] == expected_ref and hint['scope'] == session['nativeIdentity']
     assert hint['revision'] == session['nativeRevision']
     assert hint['project'] == session['nativeProject']
     assert all('text' not in row for row in hint['bindings'])

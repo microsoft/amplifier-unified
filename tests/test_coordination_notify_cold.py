@@ -53,10 +53,15 @@ async def dormant(app, tmp_path, monkeypatch, *, native=False):
 def record_loads(monkeypatch):
     calls = []
     original = cold_display.load
+    original_messages = cold_display._load_messages
     def load(db, ref):
-        calls.append(ref.get('$resource') or ref.get('$sqliteExecution') or ref.get('$sqliteWorkers'))
+        calls.append(ref.get('$resource') or ref.get('$sqliteExecution') or ref.get('$sqliteWorkers') or ref.get('$sqliteMessages'))
         return original(db, ref)
+    def load_messages(row, db, ref):
+        calls.append(ref.get('$sqliteMessages') or ref.get('$resource'))
+        return original_messages(row, db, ref)
     monkeypatch.setattr(cold_display, 'load', load)
+    monkeypatch.setattr(cold_display, '_load_messages', load_messages)
     return calls
 
 
@@ -68,7 +73,7 @@ async def test_notify_keeps_unrelated_cold_fields_and_commits_once(app, tmp_path
     calls = record_loads(monkeypatch)
     result = await send(app, mode='notify')
     assert result['accepted'] and result['delivery'] == 'notified'
-    assert calls == [refs['messages']['$resource']]
+    assert calls == [refs['messages'].get('$resource') or refs['messages'].get('$sqliteMessages')]
     assert dict.get(target, '_coldFields') == {k:v for k,v in refs.items() if k != 'messages'}
     assert dict.get(app.state['runtimeControl'][target['id']], '_coldFields') == controls
     assert target['messages'][:-1] == before
@@ -205,6 +210,7 @@ async def test_notify_failed_save_does_not_duplicate_on_retry(app, tmp_path, mon
 
 
 async def test_notify_requires_exact_message_resource_and_retry_is_single(app, tmp_path, monkeypatch):
+    monkeypatch.setenv('AMPLIFIER_MESSAGE_STORE', 'json')
     _, target, refs, _, _ = await dormant(app, tmp_path, monkeypatch)
     key = refs['messages']['$resource']
     saved = app.db.execute('SELECT value FROM state_resources WHERE id=?', (key,)).fetchone()[0]

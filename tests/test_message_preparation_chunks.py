@@ -93,6 +93,7 @@ def test_long_owners_and_provisional_replacements_keep_shared_memory_bound():
 
 async def test_long_preparation_failed_save_does_not_acknowledge_or_hide_retry(
         tmp_path, monkeypatch):
+    monkeypatch.setenv('AMPLIFIER_MESSAGE_STORE', 'json')
     from amplifier_web.service import AppService
     from amplifier_web import session_projection
     from amplifier_web.cold_display import load, MARKER

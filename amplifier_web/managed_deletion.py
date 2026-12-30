@@ -810,10 +810,11 @@ def _retained_sqlite_attachments(db, excluded_session_ids, candidates):
         return set()
     excluded = set(excluded_session_ids)
     found = set()
-    from . import execution_store, worker_store
+    from . import execution_store, message_store, worker_store
     try:
         for table, has_rows in (
             ('session_worker_rows', worker_store.has_any_rows(db)),
+            ('session_message_rows', message_store.has_any_rows(db)),
             ('execution_rows', execution_store.has_any_rows(db)),
         ):
             if not remaining or not has_rows:
@@ -1046,6 +1047,8 @@ def _cleanup_db(db, plan, *, skip_resources=False):
         for table, column in (
             ('suggestion_cache', 'session_id'),
             ('streaming_preview', 'session_id'),
+            ('session_message_rows', 'session_id'),
+            ('session_message_meta', 'session_id'),
             ('automatic_naming_attempts', 'id'),
             ('feedback_excerpts', 'session_id'),
             ('publishing_targets', 'session'),
