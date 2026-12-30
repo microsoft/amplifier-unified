@@ -19,7 +19,8 @@ from amplifier_core.message_models import ChatRequest, Message, ToolSpec
 from amplifier_web.context_inspection_adapter import ContextInspection
 from amplifier_web.execution_events import ExecutionEvents
 from amplifier_web.session_files import capture_dir
-from test_context_inspection import Provider, config
+from amplifier_web.surface_delivery import SurfaceProvider
+from test_context_inspection import Provider, NoWorkDelivery, config
 
 
 async def main(home):
@@ -36,7 +37,7 @@ async def main(home):
     events = ExecutionEvents(sid, lambda event: None)
     events.context_inspectors[sid] = observer
     raw = Provider()
-    provider = events.instrument_provider(sid, raw)
+    provider = SurfaceProvider(events.instrument_provider(sid, raw), NoWorkDelivery())
     async def capture(scenario='normal'):
         config(home, recording=scenario != 'partial')
         value = ChatRequest(model='fixture', max_output_tokens=200, messages=[

@@ -253,7 +253,8 @@ class Management:
         if not sid:
             return
         session = next((row for row in self.service.state.get('sessions', []) if row.get('id') == sid), None)
-        if not session or session.get('externalAgent'):
+        from .participant_capabilities import capabilities_for
+        if not session or not capabilities_for(session).bundle_config:
             return
         from .conversation_models import request_browse
         await request_browse(self, session)
@@ -506,7 +507,7 @@ class Management:
     async def provider_status(self,action,args,command_id,phase,error=None):
         await self.command_transition(action,args,command_id,phase,error,active=False)
 
-    async def command_transition(self,action,args,command_id,phase,error=None,*,active=True,preference_effect=None):
+    async def command_transition(self,action,args,command_id,phase,error=None,*,active=True,preference_effect=None,result=None):
         """Publish status, provider status and durable receipt atomically."""
         preference_effect = ('none' if preference_effect == 'none' and phase == 'error'
             and action == 'maintenance.reset' and args.get('parts') == ['preferences']
@@ -527,7 +528,7 @@ class Management:
                 if phase in {'queued','working'} or previous.get('commandId')==command_id:
                     operations[key]={'phase':phase,'error':error,'commandId':command_id,'envVar':args.get('envVar',''),'updatedAt':time.time(),'configurationTarget':args.get('configurationTarget')}
             if active:self.service.state['management']={'phase':phase,'operation':action,'error':error}
-            if phase in {'ready','error'}:self._record_completion(command_id,phase,error,preference_effect=preference_effect)
+            if phase in {'ready','error'}:self._record_completion(command_id,phase,error,preference_effect=preference_effect,result=result)
             self.service._publish_changes(globals={'actionStatus','setup','management','managementResults'})
             if phase in {'ready','error'}:
                 callbacks,self.after_publication=self.after_publication,[]
@@ -553,7 +554,7 @@ class Management:
             return await self.list_bundles(args, command_id)
         if action == 'providers.list':
             return await self.list_providers(args, command_id)
-        independent=(action in {'bundle.preview','configuration.defaults','providers.list','providers.decisionModels','providers.chatHelpers','providers.credentials','providers.schema','providers.models','providers.imageModels','providers.test','providers.testMessage','routing.list','routing.show'}
+        independent=(action in {'bundle.preview','configuration.defaults','providers.list','providers.decisionModels','providers.chatHelpers','providers.credentials','providers.schema','providers.models','providers.imageModels','providers.test','providers.testMessage','routing.list','routing.show','notifications.test'}
                      or action == 'runtime.control' and args.get('operation') == 'configuration.catalog'
                      or configuration_operation is None and bool((source or {}).get('continuation')))
         try:
@@ -567,6 +568,7 @@ class Management:
             guarded=None
             reset_completed=False
             preference_effect=None
+            performed=None
             phase,error='ready',None
             try:
                 await self.command_transition(action,args,command_id,'working')
@@ -612,7 +614,8 @@ class Management:
                             if session['id']==guarded:session['configurationBusy']=False
                         self.service._publish_progress(session_ids={guarded}, record_only=True)
                 if not reset_completed:
-                    await self.command_transition(action,args,command_id,phase,error,preference_effect=preference_effect)
+                    await self.command_transition(action,args,command_id,phase,error,preference_effect=preference_effect,
+                        result=performed if action=='notifications.test' else None)
         finally:
             if not independent:self.lock.release()
 
@@ -728,10 +731,12 @@ class Management:
                 self._record_completion(command_id, phase, error)
             self.service._publish_changes(globals=changed)
 
-    def _record_completion(self, identity, phase, error=None, *, preference_effect=None):
+    def _record_completion(self, identity, phase, error=None, *, preference_effect=None, result=None):
         if identity:
             results = self.service.state.setdefault('managementResults', {})
             results[identity] = {'phase': phase, 'error': error}
+            if result is not None:
+                results[identity]['result'] = result
             if phase == 'error' and preference_effect == 'none':
                 results[identity]['preferenceEffect'] = 'none'
             while len(results) > 100:
@@ -1287,11 +1292,12 @@ class Management:
         from .new_chat import (history_from_other_bundle, inherited_candidate, inherited_selection_path,
                                load_inherited_selection, native_identity,
                                normalize_inherited_selection, save_inherited_selection)
+        from .participant_capabilities import capabilities_for
         home = self.service.data_dir
         async with self.service.lock:
             updated, ordered = set(), {}
             for session in self.service.state.get('sessions', []):
-                if (session.get('externalAgent') or session.get('deleting') or session.get('_deleting')
+                if (not capabilities_for(session).bundle_config or session.get('deleting') or session.get('_deleting')
                         or session.get('sessionKind', 'root') != 'root'
                         or session.get('selection') or session.get('pendingModelSelection')):
                     continue
@@ -2028,13 +2034,24 @@ class Management:
                 reconcile()
             return public
         elif action == 'notifications.test':
-            delivery = await self.notifications.test_channel(args['channel'])
+            channel = args.get('channel', 'all')
+            report, deliveries = await self.notifications.test_delivery_with_results(channel=channel)
             public = self.notifications.public()
+            errors = [d for d in deliveries if d.status == 'error']
+            sent = [d for d in deliveries if d.status == 'sent']
+            if errors:
+                notification_error = errors[0].detail
+            elif sent:
+                notification_error = None
+            else:
+                notification_error = self.service.state.get('notificationError')
             await self.publish(
                 notificationSettings=public,
-                notificationError=delivery.detail if delivery.status == 'error' else None,
+                notificationError=notification_error,
             )
-            return delivery.to_dict()
+            if channel in {'ntfy', 'telegram'} and deliveries:
+                return {**deliveries[0].to_dict(), **report}
+            return report
         elif action == 'notifications.telegram.pairStart':
             from .errors import AppError
             if (source or {}).get('origin') not in {'ui', 'user'}:

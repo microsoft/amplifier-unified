@@ -196,6 +196,7 @@ class Diagnostics:
         db=sqlite3.connect(self.path,timeout=5)
         db.row_factory=sqlite3.Row
         db.execute('PRAGMA synchronous=NORMAL')
+        db.execute('PRAGMA temp_store=MEMORY')
         try:
             with db: yield db
         finally: db.close()

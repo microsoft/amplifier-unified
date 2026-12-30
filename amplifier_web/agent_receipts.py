@@ -38,7 +38,7 @@ def compact_receipt(result, *, action, session_id, revision, client_id=None, com
     operation_id = result.get('operationId')
     management_action = action.startswith(('permissions.', 'providers.', 'configuration.',
                                           'bundles.', 'modules.', 'sources.', 'locations.',
-                                          'context.recovery.')) or action == 'runtime.control'
+                                          'context.recovery.')) or action in {'runtime.control', 'notifications.test'}
     if management_action and isinstance(operation_id, str) and operation_id:
         paths.append('/managementResults/' + _pointer(operation_id))
         paths.extend(_recovery_paths(action, operation, session_id))

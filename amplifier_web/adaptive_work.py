@@ -68,7 +68,7 @@ def status_page(service, state, context, status, *, query='', index=0,
     scope, workspace = context['scope'], context['workspace']
     filters = {'navChatScope': 'workspace' if scope not in ('all', 'managed') else 'all',
                'navLocationFilter': 'managed' if scope == 'managed' else 'all',
-               'navFilter': query, 'navArchive': 'active', 'navSort': 'activity',
+               'navFilter': query, 'navAgentFilter': '', 'navArchive': 'active', 'navSort': 'activity',
                'navAge': age, 'navShowAgentCreated': show_agent_created,
                'navHidePinned': hide_pinned, 'navStatusFilter': status}
     scoped = {**state, 'selectedWorkspaceId': workspace['id'] if workspace else None}

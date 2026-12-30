@@ -849,6 +849,7 @@ class NativeHistory:
                 'nativeIdentity': directory.name, 'nativeProject': slug,
                 'name': name, 'title': name or f'Conversation {directory.name[:8]}', 'description': _text(meta.get('description')) or '',
                 'bundle': bundle, 'parentId': parent, 'sessionKind': kind,
+                **({'agentName': agent} if (agent := _text(meta.get('agent_name'))) else {}),
                 **({'sessionPurpose': meta['session_purpose']} if kind == 'internal'
                    and isinstance(meta.get('session_purpose'), str)
                    and re.fullmatch(r'[a-z][a-z0-9_.-]{0,79}', meta['session_purpose']) else {}),

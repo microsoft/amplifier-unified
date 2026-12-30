@@ -24,8 +24,6 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from filelock import FileLock
-
 if TYPE_CHECKING:
     import httpx
 
@@ -41,7 +39,7 @@ from .host.config import (
 from .shared_settings import atomic_write
 
 _LOG = logging.getLogger(__name__)
-_TELEGRAM_URL_TOKEN_RE = re.compile(r"/bot\d{5,20}:[A-Za-z0-9_-]{20,128}(?=/|$|\?)")
+_TELEGRAM_URL_TOKEN_RE = re.compile(r"/bot[0-9]{1,20}:[A-Za-z0-9_-]+(?=/|$|\?)")
 
 
 def _token_fingerprint(token: str) -> str:
@@ -90,6 +88,27 @@ PRESENTATION_DEFAULTS = {
     "completionBadge": False,
     "needsInput": False,
 }
+# Flat delivery defaults retained for backward compatibility with #3402/v1 files.
+DELIVERY_DEFAULTS = {
+    "enabled": False,
+    "server": "https://ntfy.sh",
+    "topic": "",
+    "token": "",
+    "telegramEnabled": False,
+    "telegramBotToken": "",
+    "telegramChatId": "",
+    "quietHoursEnabled": False,
+    "quietHoursStart": "22:00",
+    "quietHoursEnd": "07:00",
+    "quietHoursTimezone": "",
+}
+DEFAULTS = {
+    "desktop": True,
+    "preview": False,
+    "completionBadge": False,
+    **DELIVERY_DEFAULTS,
+}
+PRIVATE_KEYS = ("topic", "token", "telegramBotToken", "telegramChatId")
 DEFAULT_TRIGGERS = {
     "completed": True,
     "needsInput": True,
@@ -115,10 +134,11 @@ KEY_NTFY_TOKEN = "AMPLIFIER_NOTIFY_NTFY_TOKEN"
 NOTIFY_ENV_KEYS = (KEY_TELEGRAM_BOT_TOKEN, KEY_NTFY_TOPIC, KEY_NTFY_TOKEN)
 
 TELEGRAM_API_BASE = "https://api.telegram.org"
-TELEGRAM_BOT_TOKEN_RE = re.compile(r"^\d{5,20}:[A-Za-z0-9_-]{20,128}$")
-NTFY_TOPIC_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
-CHAT_ID_RE = re.compile(r"^-?\d{1,32}$")
-CLOCK_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+TELEGRAM_BOT_TOKEN_RE = re.compile(r"[0-9]{1,20}:[A-Za-z0-9_-]{1,256}")
+NTFY_TOPIC_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
+CHAT_ID_RE = re.compile(r"-?[0-9]{1,32}")
+OUTBOUND_CHAT_ID_RE = re.compile(r"-?[0-9]{1,32}|@[A-Za-z0-9_]{5,64}")
+CLOCK_HHMM_RE = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])")
 
 PAIRING_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 PAIRING_CODE_LENGTH = 8
@@ -127,9 +147,22 @@ DM_PAIRING_TTL_SECONDS = 3600
 DM_PAIRING_MAX_PENDING = 3
 
 DEDUP_MAX_ENTRIES = 2048
+SENT_LIMIT = DEDUP_MAX_ENTRIES
 OUTBOUND_MESSAGE_MAP_MAX = 1024
 PREVIEW_SUMMARY_MAX_CHARS = 180
+MESSAGE_LIMIT = 1000
+TITLE_LIMIT = 200
+GENERIC_MESSAGE = "Your Amplifier response is ready."
+TEST_MESSAGE = "Test notification from Amplifier."
 MAX_CREDENTIALS_BODY_BYTES = 16_384
+
+_REDACTIONS = (
+    (re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=:-]{6,}"), r"\1 [redacted]"),
+    (re.compile(r"(?i)bot[0-9]{1,20}:[A-Za-z0-9_-]+"), "bot[redacted]"),
+    (re.compile(r"(?<![0-9])[0-9]{8,}:[A-Za-z0-9_-]{30,}"), "[redacted]"),
+    (re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{6,}"), "[redacted]"),
+    (re.compile(r"(?<![A-Za-z0-9])(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{6,}"), "[redacted]"),
+)
 
 _LINE_BREAK_CHARS = (
     "\n",
@@ -157,8 +190,16 @@ _ALLOWED_TOP_LEVEL_PATCH_KEYS = frozenset({
     "server",
     "topic",
     "token",
+    # Backward-compatible #3402 flat Telegram & quiet-hours keys:
+    "telegramEnabled",
+    "telegramBotToken",
+    "telegramChatId",
+    "quietHoursEnabled",
+    "quietHoursStart",
+    "quietHoursEnd",
+    "quietHoursTimezone",
 })
-_SECRET_FIELD_NAMES = frozenset({"botToken", "token", "topic"})
+_SECRET_FIELD_NAMES = frozenset({"botToken", "token", "topic", "telegramBotToken"})
 HUMAN_ONLY_NOTIFICATION_ACTIONS = frozenset({
     "notifications.telegram.pairStart",
     "notifications.telegram.pairPoll",
@@ -184,12 +225,38 @@ _KNOWN_V2_KEYS = frozenset({
     "previewMode",
     "quietHours",
     "channels",
-    # Legacy v1 keys (never persisted as raw top-level in v2):
+    # Legacy v1 & #3402 flat keys (lifted into v2; never persisted as raw top-level in v2):
     "enabled",
     "server",
     "topic",
     "token",
+    "telegramEnabled",
+    "telegramBotToken",
+    "telegramChatId",
+    "quietHoursEnabled",
+    "quietHoursStart",
+    "quietHoursEnd",
+    "quietHoursTimezone",
 })
+
+
+class DeliveryError(RuntimeError):
+    """A delivery failure whose text is safe to show and log."""
+
+
+def redact_preview(text: str, *, secrets: Iterable[Any] = ()) -> str:
+    """Remove saved and recognizable credentials before text leaves this computer.
+
+    ``secrets`` are removed verbatim whatever their length: a short saved token
+    cannot be told apart from ordinary text by its shape alone.
+    """
+    # One pass, longest first, so one secret cannot leave part of another behind.
+    known = sorted({s for s in secrets if isinstance(s, str) and s}, key=len, reverse=True)
+    if known:
+        text = re.sub("|".join(map(re.escape, known)), "[redacted]", text)
+    for pattern, replacement in _REDACTIONS:
+        text = pattern.sub(replacement, text)
+    return text
 
 
 @dataclass(frozen=True)
@@ -289,12 +356,12 @@ def contains_routing_fields(payload: Any) -> bool:
 
     Agents are fenced from changing:
     - ntfy server URL (prevents redirecting ntfy Bearer tokens to an attacker host)
-    - Telegram chatId
+    - Telegram chatId / telegramChatId
     - Telegram twoWay settings (enabled, dmPolicy, allowFrom, defaultSessionId)
     """
     if not isinstance(payload, dict):
         return False
-    if "server" in payload:
+    if "server" in payload or "telegramChatId" in payload:
         return True
     patch = payload.get("patch")
     if isinstance(patch, dict) and contains_routing_fields(patch):
@@ -310,25 +377,24 @@ def contains_routing_fields(payload: Any) -> bool:
     return False
 
 
-def _parse_hhmm(value: str) -> int:
+def _parse_hhmm(value: Any) -> int:
     if not isinstance(value, str):
-        raise ValueError("Quiet hours start and end must use HH:MM format.")
-    match = CLOCK_HHMM_RE.fullmatch(value.strip())
+        raise ValueError("Quiet hours use 24-hour HH:MM times")
+    match = CLOCK_HHMM_RE.fullmatch(value)
     if not match:
-        raise ValueError("Quiet hours start and end must use 24-hour HH:MM format.")
+        raise ValueError("Quiet hours use 24-hour HH:MM times")
     return int(match.group(1)) * 60 + int(match.group(2))
 
 
 def _resolve_timezone(tz_name: Any) -> ZoneInfo | None:
-    if not isinstance(tz_name, str) or not tz_name.strip():
-        raise ValueError("Quiet hours timezone must be 'local' or an IANA timezone name.")
-    cleaned = tz_name.strip()
-    if cleaned == "local":
+    if not isinstance(tz_name, str):
+        raise ValueError("Enter an IANA time zone such as America/Los_Angeles, or leave it blank")
+    if tz_name in {"", "local"}:
         return None
     try:
-        return ZoneInfo(cleaned)
-    except ZoneInfoNotFoundError as exc:
-        raise ValueError(f"Unknown quiet hours timezone: {cleaned}") from exc
+        return ZoneInfo(tz_name)
+    except (ZoneInfoNotFoundError, KeyError, ValueError, OSError):
+        raise ValueError("Enter an IANA time zone such as America/Los_Angeles, or leave it blank") from None
 
 
 def is_quiet_hours_active(quiet_hours: dict[str, Any] | None, *, now: datetime | None = None) -> bool:
@@ -343,41 +409,89 @@ def is_quiet_hours_active(quiet_hours: dict[str, Any] | None, *, now: datetime |
         return False
     if start_min == end_min:
         return False
-    current = now if now is not None else datetime.now(timezone.utc)
-    if current.tzinfo is None:
-        current = current.replace(tzinfo=timezone.utc)
-    local_now = current.astimezone(tz) if tz is not None else current.astimezone()
+    if now is None:
+        local_now = datetime.now(tz)
+    elif now.tzinfo is not None:
+        local_now = now.astimezone(tz)
+    else:
+        local_now = now
     cur_min = local_now.hour * 60 + local_now.minute
     if start_min < end_min:
         return start_min <= cur_min < end_min
     return cur_min >= start_min or cur_min < end_min
 
 
+def in_quiet_hours(value: dict[str, Any], now: datetime | None = None) -> bool:
+    """Whether automatic pushes are paused. The end minute is not quiet.
+
+    Accepts either flat #3402 keys (``quietHoursEnabled`` etc.) or a nested v2
+    ``quietHours`` object. A naive ``now`` is already wall time in the configured zone.
+    """
+    if not isinstance(value, dict):
+        return False
+    if isinstance(value.get("quietHours"), dict) and "quietHoursEnabled" not in value:
+        qh = value["quietHours"]
+        enabled = bool(qh.get("enabled"))
+        start_raw = qh.get("start", DEFAULT_QUIET_HOURS["start"])
+        end_raw = qh.get("end", DEFAULT_QUIET_HOURS["end"])
+        tz_raw = qh.get("timezone", "")
+    else:
+        enabled = bool(value.get("quietHoursEnabled"))
+        start_raw = value.get("quietHoursStart", DELIVERY_DEFAULTS["quietHoursStart"])
+        end_raw = value.get("quietHoursEnd", DELIVERY_DEFAULTS["quietHoursEnd"])
+        tz_raw = value.get("quietHoursTimezone", "")
+    if not enabled:
+        return False
+    start = _parse_hhmm(start_raw)
+    end = _parse_hhmm(end_raw)
+    zone = _resolve_timezone(tz_raw)
+    if now is None:
+        now = datetime.now(zone)
+    elif now.tzinfo is not None:
+        now = now.astimezone(zone)
+    current = now.hour * 60 + now.minute
+    if start <= end:
+        return start <= current < end
+    return current >= start or current < end
+
+
 def format_notification_body(
     event: NotificationEvent,
     *,
     preview_mode: str = "minimal",
+    secrets: Iterable[Any] = (),
 ) -> tuple[str, str]:
     """Build (title, body) enforcing strict redaction rules.
 
-    - `minimal` (default): generic redacted copy for all events.
-    - `summary`: up to 180-char single-line excerpt for `completed` ONLY.
+    - `minimal` (default): generic redacted copy and generic title ('Amplifier')
+      so nothing from the conversation leaves this computer.
+    - `summary`: up to 180-char single-line credential-redacted excerpt for
+      `completed` ONLY; title is also credential-redacted before truncation.
       `needs_input` and `failed` ALWAYS stay redacted!
     """
-    raw_title = (event.title or "Amplifier").strip() if isinstance(event.title, str) else "Amplifier"
-    title = (raw_title or "Amplifier")[:200]
     if event.kind == "test":
-        return title, "Test notification from Amplifier."
+        return "Amplifier", TEST_MESSAGE
+    if preview_mode != "summary":
+        if event.kind == "needs_input":
+            return "Amplifier", "Amplifier needs your input."
+        if event.kind == "failed":
+            return "Amplifier", "An Amplifier task failed and needs attention."
+        return "Amplifier", GENERIC_MESSAGE
+
+    raw_title = (event.title or "Amplifier").strip() if isinstance(event.title, str) else "Amplifier"
+    # Redact before truncating so a cut cannot leave part of a credential behind.
+    title = (redact_preview(raw_title or "Amplifier", secrets=secrets))[:TITLE_LIMIT] or "Amplifier"
     if event.kind == "needs_input":
         return title, "Amplifier needs your input."
     if event.kind == "failed":
         return title, "An Amplifier task failed and needs attention."
-    if preview_mode == "summary" and isinstance(event.summary, str) and event.summary.strip():
-        compact = " ".join(event.summary.split())
+    if isinstance(event.summary, str) and event.summary.strip():
+        redacted = redact_preview(event.summary, secrets=secrets)
+        compact = " ".join(redacted.split())
         if len(compact) > PREVIEW_SUMMARY_MAX_CHARS:
             compact = compact[: PREVIEW_SUMMARY_MAX_CHARS - 1].rstrip() + "…"
         return title, compact
-    return title, "Your Amplifier response is ready."
+    return title, GENERIC_MESSAGE
 
 
 def _generate_qr_svg(data: str) -> str:
@@ -492,6 +606,8 @@ def _write_notify_keys(
                 except OSError:
                     pass
             _prepare_posix_lock(lock_path)
+
+        from filelock import FileLock
 
         stack.enter_context(FileLock(str(lock_path), timeout=10))
         if os.name == "nt":
@@ -608,9 +724,10 @@ class NtfyChannel(OutboundChannel):
                 error_code="unauthorized",
                 detail="Set an ntfy notification topic in Amplifier settings before sending.",
             )
-        title, body = format_notification_body(event, preview_mode=preview_mode)
+        saved_secrets = (secrets.get("telegramBotToken", ""), secrets.get("ntfyToken", ""))
+        title, body = format_notification_body(event, preview_mode=preview_mode, secrets=saved_secrets)
         headers = {"Authorization": f"Bearer {token}"} if token else {}
-        payload = {"topic": topic, "title": title, "message": body[:1000]}
+        payload = {"topic": topic, "title": title, "message": body[:MESSAGE_LIMIT]}
         try:
             response = await client.post(
                 server,
@@ -672,7 +789,7 @@ class TelegramChannel(OutboundChannel):
         cfg = config.get("channels", {}).get("telegram", {})
         bot_token = secrets.get("telegramBotToken") or ""
         chat_id = cfg.get("chatId")
-        if not bot_token:
+        if not isinstance(bot_token, str) or not TELEGRAM_BOT_TOKEN_RE.fullmatch(bot_token):
             return DeliveryResult(
                 channel=self.channel_id,
                 status="error",
@@ -686,8 +803,12 @@ class TelegramChannel(OutboundChannel):
                 error_code="chat_not_found",
                 detail="Pair a Telegram chat in Amplifier settings before sending.",
             )
-        title, body = format_notification_body(event, preview_mode=preview_mode)
-        text = f"{title}\n\n{body}" if title else body
+        saved_secrets = (bot_token, secrets.get("ntfyToken", ""))
+        title, body = format_notification_body(event, preview_mode=preview_mode, secrets=saved_secrets)
+        if body == GENERIC_MESSAGE and title == "Amplifier":
+            text = GENERIC_MESSAGE
+        else:
+            text = (f"{title}\n\n{body}" if title else body)[:MESSAGE_LIMIT]
         return await self.send_raw_text(
             bot_token=bot_token,
             chat_id=str(chat_id),
@@ -706,6 +827,14 @@ class TelegramChannel(OutboundChannel):
         reply_to_message_id: int | str | None = None,
         disable_notification: bool = False,
     ) -> DeliveryResult:
+        if not isinstance(bot_token, str) or not TELEGRAM_BOT_TOKEN_RE.fullmatch(bot_token):
+            return DeliveryResult(
+                channel=self.channel_id,
+                status="error",
+                status_code=None,
+                error_code="unauthorized",
+                detail=_safe_detail("unauthorized"),
+            )
         url = f"{self.api_base}/bot{bot_token}/sendMessage"
         payload: dict[str, Any] = {
             "chat_id": chat_id,
@@ -716,7 +845,7 @@ class TelegramChannel(OutboundChannel):
         if reply_to_message_id is not None:
             payload["reply_to_message_id"] = reply_to_message_id
         try:
-            response = await client.post(url, json=payload, timeout=15.0)
+            response = await client.post(url, json=payload, timeout=15.0, follow_redirects=False)
         except Exception as exc:
             # CRITICAL: Never log or include exc text or request URL (contains /bot<token>/).
             code = _classify_httpx_exception(exc)
@@ -792,7 +921,7 @@ class Notifications:
         self._shared_home_source = shared_home
         self._http_transport = http_transport
         self._clock = clock or time.time
-        self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
+        self._now_fn = now_fn
 
         self.channels: dict[str, OutboundChannel] = {
             "ntfy": NtfyChannel(),
@@ -801,6 +930,8 @@ class Notifications:
 
         # Bounded LRU deduplication replacing unbounded set().
         self._dedup: OrderedDict[tuple[str, str, str], float] = OrderedDict()
+        # In-flight guard so concurrent gather() calls deduplicate while failed retries still recover.
+        self._in_flight: set[tuple[str, str, str]] = set()
         # Per-channel health summary: {at, status, errorCode, detail}
         self._last_delivery: dict[str, dict[str, Any]] = {}
         # Monotonic epoch incremented on clean_start(), set_telegram_bot_token(),
@@ -859,6 +990,9 @@ class Notifications:
             return loaded if isinstance(loaded, dict) else {}
         return {}
 
+    def _current_now(self) -> datetime | None:
+        return self._now_fn() if callable(self._now_fn) else None
+
     def _read_secrets(self, raw: dict[str, Any] | None = None) -> dict[str, str]:
         raw = raw if raw is not None else self._read_raw()
         keys_path = self._keys_env_path()
@@ -874,14 +1008,15 @@ class Notifications:
         )
         legacy_topic = raw.get("topic") if isinstance(raw.get("topic"), str) else legacy_ntfy.get("topic")
         legacy_token = raw.get("token") if isinstance(raw.get("token"), str) else legacy_ntfy.get("token")
+        legacy_bot_token = raw.get("telegramBotToken") if isinstance(raw.get("telegramBotToken"), str) else ""
         return {
-            "telegramBotToken": keys.get(KEY_TELEGRAM_BOT_TOKEN) or "",
+            "telegramBotToken": keys.get(KEY_TELEGRAM_BOT_TOKEN) or legacy_bot_token,
             "ntfyTopic": keys.get(KEY_NTFY_TOPIC) or (legacy_topic if isinstance(legacy_topic, str) else ""),
             "ntfyToken": keys.get(KEY_NTFY_TOKEN) or (legacy_token if isinstance(legacy_token, str) else ""),
         }
 
     def _normalize_v2(self, raw: dict[str, Any]) -> dict[str, Any]:
-        """Non-destructively migrate v1 or partial dict into canonical v2 structure."""
+        """Non-destructively migrate v1, #3402 flat, or partial dict into canonical v2 structure."""
         desktop = raw["desktop"] if isinstance(raw.get("desktop"), bool) else True
         completion_badge = (
             raw["completionBadge"] if isinstance(raw.get("completionBadge"), bool) else False
@@ -898,11 +1033,28 @@ class Notifications:
             preview_mode = "summary" if preview else "minimal"
 
         raw_quiet = raw.get("quietHours") if isinstance(raw.get("quietHours"), dict) else {}
+        qh_tz_raw = (
+            raw_quiet["timezone"]
+            if isinstance(raw_quiet.get("timezone"), str)
+            else (raw["quietHoursTimezone"] if isinstance(raw.get("quietHoursTimezone"), str) else DEFAULT_QUIET_HOURS["timezone"])
+        )
         quiet_hours = {
-            "enabled": raw_quiet["enabled"] if isinstance(raw_quiet.get("enabled"), bool) else DEFAULT_QUIET_HOURS["enabled"],
-            "start": raw_quiet["start"] if isinstance(raw_quiet.get("start"), str) else DEFAULT_QUIET_HOURS["start"],
-            "end": raw_quiet["end"] if isinstance(raw_quiet.get("end"), str) else DEFAULT_QUIET_HOURS["end"],
-            "timezone": raw_quiet["timezone"] if isinstance(raw_quiet.get("timezone"), str) else DEFAULT_QUIET_HOURS["timezone"],
+            "enabled": (
+                raw_quiet["enabled"]
+                if isinstance(raw_quiet.get("enabled"), bool)
+                else (raw["quietHoursEnabled"] if isinstance(raw.get("quietHoursEnabled"), bool) else DEFAULT_QUIET_HOURS["enabled"])
+            ),
+            "start": (
+                raw_quiet["start"]
+                if isinstance(raw_quiet.get("start"), str)
+                else (raw["quietHoursStart"] if isinstance(raw.get("quietHoursStart"), str) else DEFAULT_QUIET_HOURS["start"])
+            ),
+            "end": (
+                raw_quiet["end"]
+                if isinstance(raw_quiet.get("end"), str)
+                else (raw["quietHoursEnd"] if isinstance(raw.get("quietHoursEnd"), str) else DEFAULT_QUIET_HOURS["end"])
+            ),
+            "timezone": qh_tz_raw if qh_tz_raw != "" else "local",
             "allowUrgent": (
                 raw_quiet["allowUrgent"]
                 if isinstance(raw_quiet.get("allowUrgent"), bool)
@@ -955,10 +1107,10 @@ class Notifications:
             if isinstance(raw_two_way.get("defaultSessionId"), str) and raw_two_way["defaultSessionId"].strip()
             else None
         )
-        chat_id_raw = raw_tg.get("chatId")
+        chat_id_raw = raw_tg["chatId"] if "chatId" in raw_tg else raw.get("telegramChatId")
         chat_id = (
-            str(chat_id_raw).strip()
-            if isinstance(chat_id_raw, (str, int)) and not isinstance(chat_id_raw, bool) and str(chat_id_raw).strip()
+            str(chat_id_raw)
+            if isinstance(chat_id_raw, (str, int)) and not isinstance(chat_id_raw, bool) and str(chat_id_raw) != ""
             else None
         )
         owner_label = (
@@ -971,8 +1123,13 @@ class Notifications:
             if isinstance(raw_tg.get("botUsername"), str) and raw_tg["botUsername"].strip()
             else None
         )
+        tg_enabled = (
+            raw_tg["enabled"]
+            if isinstance(raw_tg.get("enabled"), bool)
+            else (raw["telegramEnabled"] if isinstance(raw.get("telegramEnabled"), bool) else False)
+        )
         telegram = {
-            "enabled": raw_tg["enabled"] if isinstance(raw_tg.get("enabled"), bool) else False,
+            "enabled": tg_enabled,
             "silent": raw_tg["silent"] if isinstance(raw_tg.get("silent"), bool) else False,
             "chatId": chat_id,
             "ownerLabel": owner_label,
@@ -1010,17 +1167,26 @@ class Notifications:
         return result
 
     def read(self) -> dict[str, Any]:
-        """Return effective normalized v2 config with hydrated backward-compat ntfy fields."""
+        """Return effective normalized v2 config with hydrated backward-compat fields."""
         raw = self._read_raw()
         normalized = self._normalize_v2(raw)
         secrets = self._read_secrets(raw)
         ntfy = normalized["channels"]["ntfy"]
+        telegram = normalized["channels"]["telegram"]
+        qh = normalized["quietHours"]
         return {
             **normalized,
             "enabled": ntfy["enabled"],
             "server": ntfy["server"],
             "topic": secrets["ntfyTopic"],
             "token": secrets["ntfyToken"],
+            "telegramEnabled": telegram["enabled"],
+            "telegramBotToken": secrets["telegramBotToken"],
+            "telegramChatId": telegram["chatId"] or "",
+            "quietHoursEnabled": qh["enabled"],
+            "quietHoursStart": qh["start"],
+            "quietHoursEnd": qh["end"],
+            "quietHoursTimezone": "" if qh["timezone"] == "local" else qh["timezone"],
         }
 
     def _has_active_setup_pairing(self) -> bool:
@@ -1053,13 +1219,15 @@ class Notifications:
         self._prune_dm_pairings()
         ntfy = normalized["channels"]["ntfy"]
         telegram = normalized["channels"]["telegram"]
+        qh = normalized["quietHours"]
         quiet = {
-            **normalized["quietHours"],
-            "activeNow": is_quiet_hours_active(normalized["quietHours"], now=self._now_fn()),
+            **qh,
+            "activeNow": is_quiet_hours_active(qh, now=self._current_now()),
         }
         topic_configured = bool(secrets["ntfyTopic"])
         token_configured = bool(secrets["ntfyToken"])
         bot_token_configured = bool(secrets["telegramBotToken"])
+        chat_id_configured = bool(telegram["chatId"])
         pending_pairings = [
             {
                 "code": req["code"],
@@ -1074,7 +1242,7 @@ class Notifications:
         # botToken) and never broadcast setup-pairing nonce/deepLink/qrSvg to public state.
         return {
             "schemaVersion": 2,
-            # Top-level backward-compat fields:
+            # Top-level backward-compat fields (v1 ntfy + #3402 Telegram/quiet-hours):
             "desktop": normalized["desktop"],
             "needsInput": normalized.get("needsInput", False),
             "completionBadge": normalized["completionBadge"],
@@ -1084,6 +1252,13 @@ class Notifications:
             "server": ntfy["server"],
             "topicConfigured": topic_configured,
             "tokenConfigured": token_configured,
+            "telegramEnabled": telegram["enabled"],
+            "telegramBotTokenConfigured": bot_token_configured,
+            "telegramChatIdConfigured": chat_id_configured,
+            "quietHoursEnabled": qh["enabled"],
+            "quietHoursStart": qh["start"],
+            "quietHoursEnd": qh["end"],
+            "quietHoursTimezone": "" if qh["timezone"] == "local" else qh["timezone"],
             "quietHours": quiet,
             "channels": {
                 "ntfy": {
@@ -1101,7 +1276,7 @@ class Notifications:
                     "botUsername": telegram["botUsername"],
                     "chatId": telegram["chatId"],
                     "ownerLabel": telegram["ownerLabel"],
-                    "paired": bool(telegram["chatId"]),
+                    "paired": chat_id_configured,
                     "pairingActive": self._has_active_setup_pairing(),
                     "triggers": dict(telegram["triggers"]),
                     "twoWay": {
@@ -1148,33 +1323,61 @@ class Notifications:
         if enabled and not topic:
             raise ValueError("Set a notification topic before enabling delivery")
 
-        # Validate quietHours if present.
-        if "quietHours" in value and isinstance(value["quietHours"], dict):
-            qh = value["quietHours"]
+        # Validate quietHours (both nested v2 and any flat #3402 overrides).
+        qh = value.get("quietHours") if isinstance(value.get("quietHours"), dict) else {}
+        if qh:
             for key in ("enabled", "allowUrgent"):
                 if key in qh and type(qh[key]) is not bool:
                     raise ValueError("Quiet hours switches must be true or false")
-            _parse_hhmm(qh.get("start", DEFAULT_QUIET_HOURS["start"]))
-            _parse_hhmm(qh.get("end", DEFAULT_QUIET_HOURS["end"]))
+            q_start = _parse_hhmm(qh.get("start", DEFAULT_QUIET_HOURS["start"]))
+            q_end = _parse_hhmm(qh.get("end", DEFAULT_QUIET_HOURS["end"]))
             _resolve_timezone(qh.get("timezone", "local"))
+            if qh.get("enabled") and q_start == q_end:
+                raise ValueError("Choose different quiet hours start and end times")
+        if any(k in value for k in ("quietHoursEnabled", "quietHoursStart", "quietHoursEnd", "quietHoursTimezone")):
+            if "quietHoursEnabled" in value and type(value["quietHoursEnabled"]) is not bool:
+                raise ValueError("Notification switches must be true or false")
+            f_start = _parse_hhmm(value.get("quietHoursStart", DELIVERY_DEFAULTS["quietHoursStart"]))
+            f_end = _parse_hhmm(value.get("quietHoursEnd", DELIVERY_DEFAULTS["quietHoursEnd"]))
+            _resolve_timezone(value.get("quietHoursTimezone", ""))
+            if value.get("quietHoursEnabled") and f_start == f_end:
+                raise ValueError("Choose different quiet hours start and end times")
 
-        # Validate telegram channel if present.
-        tg = channels.get("telegram") if isinstance(channels.get("telegram"), dict) else None
-        if tg is not None:
+        # Validate telegram channel (nested v2 and/or flat #3402 keys).
+        tg = channels.get("telegram") if isinstance(channels.get("telegram"), dict) else {}
+        has_flat_tg = any(k in value for k in ("telegramEnabled", "telegramBotToken", "telegramChatId"))
+        if tg or has_flat_tg:
             if "enabled" in tg and type(tg["enabled"]) is not bool:
+                raise ValueError("Notification switches must be true or false")
+            if "telegramEnabled" in value and type(value["telegramEnabled"]) is not bool:
                 raise ValueError("Notification switches must be true or false")
             if "silent" in tg and type(tg["silent"]) is not bool:
                 raise ValueError("Notification switches must be true or false")
-            chat_id = tg.get("chatId")
-            if chat_id is not None:
-                if not isinstance(chat_id, str) or not CHAT_ID_RE.fullmatch(chat_id):
-                    raise ValueError("Invalid Telegram chat ID.")
-            bot_token = secrets.get("telegramBotToken", "") if secrets is not None else ""
-            if tg.get("enabled"):
-                if not bot_token:
-                    raise ValueError("Configure a Telegram bot token before enabling Telegram notifications.")
-                if not chat_id:
-                    raise ValueError("Pair a Telegram chat before enabling Telegram notifications.")
+
+            chat_id = tg.get("chatId") if "chatId" in tg else value.get("telegramChatId")
+            if "telegramChatId" in value and (not tg or value["telegramChatId"] != (tg.get("chatId") or "")):
+                chat_id = value["telegramChatId"]
+            if chat_id is not None and chat_id != "":
+                if not isinstance(chat_id, str) or not OUTBOUND_CHAT_ID_RE.fullmatch(chat_id):
+                    raise ValueError("Enter a numeric Telegram chat ID or an @channel name")
+
+            bot_token = (
+                secrets.get("telegramBotToken", "")
+                if secrets is not None
+                else (value.get("telegramBotToken", "") if "telegramBotToken" in value else "")
+            )
+            if bot_token != "":
+                if not isinstance(bot_token, str) or not TELEGRAM_BOT_TOKEN_RE.fullmatch(bot_token):
+                    raise ValueError(
+                        "Enter a Telegram bot token as digits, a colon and the token, without spaces"
+                    )
+
+            tg_enabled = bool(value.get("telegramEnabled")) if "telegramEnabled" in value else bool(tg.get("enabled"))
+            if tg and "enabled" in tg:
+                tg_enabled = bool(tg["enabled"]) or bool(value.get("telegramEnabled"))
+            if tg_enabled and not (bot_token and chat_id):
+                raise ValueError("Set a Telegram bot token and chat ID before enabling delivery")
+
             two_way = tg.get("twoWay") if isinstance(tg.get("twoWay"), dict) else {}
             if "enabled" in two_way and type(two_way["enabled"]) is not bool:
                 raise ValueError("Notification switches must be true or false")
@@ -1241,7 +1444,7 @@ class Notifications:
         *,
         existing_updates: dict[str, str | None] | None = None,
     ) -> dict[str, str | None]:
-        """Collect legacy inline v1 ntfy topic/token values to migrate into keys.env."""
+        """Collect legacy inline v1/#3402 secret values (topic, token, telegramBotToken) to migrate into keys.env."""
         updates: dict[str, str | None] = dict(existing_updates or {})
         raw_channels = raw.get("channels") if isinstance(raw.get("channels"), dict) else {}
         raw_ntfy_inline = raw_channels.get("ntfy") if isinstance(raw_channels.get("ntfy"), dict) else {}
@@ -1269,6 +1472,14 @@ class Notifications:
             )
             if legacy_token:
                 updates[KEY_NTFY_TOKEN] = legacy_token
+        if KEY_TELEGRAM_BOT_TOKEN not in updates:
+            legacy_bot_token = (
+                raw.get("telegramBotToken")
+                if isinstance(raw.get("telegramBotToken"), str) and raw.get("telegramBotToken")
+                else None
+            )
+            if legacy_bot_token:
+                updates[KEY_TELEGRAM_BOT_TOKEN] = legacy_bot_token
         return updates
 
     def _persist_v2(
@@ -1280,8 +1491,9 @@ class Notifications:
     ) -> None:
         """Single migration-aware persistence helper for all v2 notifications.json writes.
 
-        Migrates any legacy inline v1 ntfy topic/token into private keys.env BEFORE
-        rewriting notifications.json as v2 (which never stores plaintext credentials).
+        Migrates any legacy inline v1/#3402 secrets (ntfy topic/token, telegramBotToken)
+        into private keys.env BEFORE rewriting notifications.json as v2 (which never
+        stores plaintext credentials).
         """
         explicit_keys = set(key_updates or {})
         merged_updates = self._extract_legacy_ntfy_updates(raw, existing_updates=key_updates)
@@ -1290,7 +1502,7 @@ class Notifications:
                 existing_keys = _read_keys(self._keys_env_path())
             except Exception:
                 existing_keys = {}
-            for k in (KEY_NTFY_TOPIC, KEY_NTFY_TOKEN):
+            for k in (KEY_NTFY_TOPIC, KEY_NTFY_TOKEN, KEY_TELEGRAM_BOT_TOKEN):
                 if k not in explicit_keys and k in merged_updates and existing_keys.get(k):
                     merged_updates.pop(k, None)
         if merged_updates:
@@ -1325,9 +1537,27 @@ class Notifications:
         else:
             raw = self._read_raw()
 
-        for key in ("desktop", "enabled", "preview", "completionBadge", "needsInput"):
+        for key in (
+            "desktop",
+            "enabled",
+            "preview",
+            "completionBadge",
+            "needsInput",
+            "telegramEnabled",
+            "quietHoursEnabled",
+        ):
             if key in patch and type(patch[key]) is not bool:
                 raise ValueError("Notification switches must be true or false")
+
+        for key in (
+            "telegramBotToken",
+            "telegramChatId",
+            "quietHoursStart",
+            "quietHoursEnd",
+            "quietHoursTimezone",
+        ):
+            if key in patch and type(patch[key]) is not str:
+                raise ValueError("Notification connection and schedule settings must be text")
 
         if "previewMode" in patch:
             if patch["previewMode"] not in {"minimal", "summary"}:
@@ -1338,8 +1568,9 @@ class Notifications:
         normalized = self._normalize_v2(raw)
         was_two_way_enabled = bool(normalized["channels"]["telegram"]["twoWay"]["enabled"])
         secrets = self._read_secrets(raw)
+        old_bot_token = secrets["telegramBotToken"]
 
-        # Explicit credential mutations (legacy inline topic/token are migrated by _persist_v2).
+        # Explicit credential mutations (legacy inline topic/token/telegramBotToken are migrated by _persist_v2).
         key_updates: dict[str, str | None] = {}
 
         # Apply top-level presentation keys.
@@ -1353,7 +1584,16 @@ class Notifications:
             normalized["preview"] = patch["preview"]
             normalized["previewMode"] = "summary" if patch["preview"] else "minimal"
 
-        # Apply quietHours patch.
+        # Apply flat #3402 quietHours keys first, then structured v2 quietHours if provided.
+        qh = dict(normalized["quietHours"])
+        if "quietHoursEnabled" in patch:
+            qh["enabled"] = patch["quietHoursEnabled"]
+        if "quietHoursStart" in patch:
+            qh["start"] = patch["quietHoursStart"]
+        if "quietHoursEnd" in patch:
+            qh["end"] = patch["quietHoursEnd"]
+        if "quietHoursTimezone" in patch:
+            qh["timezone"] = patch["quietHoursTimezone"] or "local"
         if "quietHours" in patch:
             qh_patch = patch["quietHours"]
             if not isinstance(qh_patch, dict):
@@ -1363,7 +1603,10 @@ class Notifications:
             for k in ("enabled", "allowUrgent"):
                 if k in qh_patch and type(qh_patch[k]) is not bool:
                     raise ValueError("Notification switches must be true or false")
-            normalized["quietHours"] = {**normalized["quietHours"], **qh_patch}
+            qh = {**qh, **qh_patch}
+            if qh.get("timezone") == "":
+                qh["timezone"] = "local"
+        normalized["quietHours"] = qh
 
         # Apply flat v1 ntfy keys.
         ntfy = dict(normalized["channels"]["ntfy"])
@@ -1395,6 +1638,19 @@ class Notifications:
             **telegram["twoWay"],
             "allowFrom": list(telegram["twoWay"]["allowFrom"]),
         }
+
+        # Apply flat #3402 Telegram keys.
+        if "telegramEnabled" in patch:
+            telegram["enabled"] = patch["telegramEnabled"]
+        if "telegramBotToken" in patch:
+            bot_tok = patch["telegramBotToken"]
+            secrets["telegramBotToken"] = bot_tok
+            key_updates[KEY_TELEGRAM_BOT_TOKEN] = bot_tok or None
+            if not bot_tok:
+                telegram["botUsername"] = None
+        if "telegramChatId" in patch:
+            flat_cid = patch["telegramChatId"]
+            telegram["chatId"] = flat_cid if flat_cid != "" else None
 
         # Apply structured v2 channels patch.
         if "channels" in patch:
@@ -1448,10 +1704,12 @@ class Notifications:
                     cid = tp["chatId"]
                     if cid is None or cid == "":
                         telegram["chatId"] = None
-                    elif isinstance(cid, (str, int)) and not isinstance(cid, bool):
-                        telegram["chatId"] = str(cid).strip()
+                    elif isinstance(cid, str):
+                        telegram["chatId"] = cid
+                    elif isinstance(cid, int) and not isinstance(cid, bool):
+                        telegram["chatId"] = str(cid)
                     else:
-                        raise ValueError("Invalid Telegram chat ID.")
+                        raise ValueError("Enter a numeric Telegram chat ID or an @channel name")
                 if "ownerLabel" in tp:
                     ol = tp["ownerLabel"]
                     if ol is None or ol == "":
@@ -1510,8 +1768,17 @@ class Notifications:
         normalized["channels"] = {"ntfy": ntfy, "telegram": telegram}
         self.validate_delivery(normalized, secrets=secrets)
 
-        # Persist keys.env (including any legacy v1 ntfy migration) BEFORE writing v2 JSON.
+        # Persist keys.env (including any legacy v1/#3402 migration) BEFORE writing v2 JSON.
         self._persist_v2(raw, normalized, key_updates=key_updates)
+
+        if KEY_TELEGRAM_BOT_TOKEN in key_updates and secrets["telegramBotToken"] != old_bot_token:
+            self._state_epoch += 1
+            self._setup_pairing = None
+            self._dm_pairings.clear()
+            self._clear_outbound_map()
+            self._telegram_update_offset = None
+            self._two_way_watermark = None
+            self._backlog_synced = False
 
         # Update stale-backlog watermark whenever two-way opt-in toggles.
         now_two_way_enabled = bool(telegram["twoWay"]["enabled"])
@@ -1638,7 +1905,7 @@ class Notifications:
         url = f"{channel.api_base}/bot{bot_token}/getMe"
         try:
             async with self._make_client(timeout=15.0) as client:
-                response = await client.get(url, timeout=15.0)
+                response = await client.get(url, timeout=15.0, follow_redirects=False)
         except Exception as exc:
             code = _classify_httpx_exception(exc)
             raise AppError(_safe_detail(code), 400, code=code) from None
@@ -1943,7 +2210,7 @@ class Notifications:
         # Quiet hours check (test ALWAYS bypasses quiet hours).
         quiet_active = (
             event.kind != "test"
-            and is_quiet_hours_active(config["quietHours"], now=self._now_fn())
+            and is_quiet_hours_active(config["quietHours"], now=self._current_now())
         )
         is_urgent = event.urgent or event.kind in {"needs_input", "failed"}
         quiet_suppress = quiet_active and not (
@@ -1952,10 +2219,14 @@ class Notifications:
 
         results: list[DeliveryResult] = []
         to_send: list[OutboundChannel] = []
+        in_flight_keys: list[tuple[str, str, str]] = []
         for channel in targets:
+            key = (channel.channel_id, event.kind, event.event_id)
             if only_channel is None and not channel.is_enabled(config):
+                self._record_dedup(channel.channel_id, event.kind, event.event_id)
                 continue
             if only_channel is None and not channel.is_configured(config, secrets):
+                self._record_dedup(channel.channel_id, event.kind, event.event_id)
                 continue
             if not channel.wants_event(config, event):
                 results.append(
@@ -1967,6 +2238,7 @@ class Notifications:
                 )
                 continue
             if quiet_suppress:
+                self._record_dedup(channel.channel_id, event.kind, event.event_id)
                 results.append(
                     DeliveryResult(
                         channel=channel.channel_id,
@@ -1975,7 +2247,9 @@ class Notifications:
                     )
                 )
                 continue
-            if self._is_duplicate(channel.channel_id, event.kind, event.event_id):
+            if self._is_duplicate(channel.channel_id, event.kind, event.event_id) or (
+                event.kind != "test" and bool(event.event_id) and key in self._in_flight
+            ):
                 results.append(
                     DeliveryResult(
                         channel=channel.channel_id,
@@ -1984,6 +2258,9 @@ class Notifications:
                     )
                 )
                 continue
+            if event.kind != "test" and event.event_id:
+                self._in_flight.add(key)
+                in_flight_keys.append(key)
             to_send.append(channel)
 
         if not to_send:
@@ -1992,20 +2269,24 @@ class Notifications:
         captured_epoch = self._state_epoch
         captured_telegram_token_fp = _token_fingerprint(secrets["telegramBotToken"])
 
-        async with self._make_client(timeout=15.0) as client:
-            outcomes = await asyncio.gather(
-                *(
-                    ch.send(
-                        event,
-                        config,
-                        secrets,
-                        client=client,
-                        preview_mode=preview_mode,
-                    )
-                    for ch in to_send
-                ),
-                return_exceptions=True,
-            )
+        try:
+            async with self._make_client(timeout=15.0) as client:
+                outcomes = await asyncio.gather(
+                    *(
+                        ch.send(
+                            event,
+                            config,
+                            secrets,
+                            client=client,
+                            preview_mode=preview_mode,
+                        )
+                        for ch in to_send
+                    ),
+                    return_exceptions=True,
+                )
+        finally:
+            for key in in_flight_keys:
+                self._in_flight.discard(key)
 
         tg_chat_id = config["channels"]["telegram"].get("chatId")
         for ch, outcome in zip(to_send, outcomes):
@@ -2054,6 +2335,74 @@ class Notifications:
             )
         return results[0]
 
+    async def test_delivery_with_results(
+        self, channel: str = "all"
+    ) -> tuple[dict[str, Any], list[DeliveryResult]]:
+        """Send a fixed test message now, including during quiet hours.
+
+        ``all`` covers channels that are turned on. Naming a channel also tests
+        saved credentials that are not yet turned on. Returns both the #3402-compatible
+        per-channel report dict and the underlying DeliveryResult list.
+        """
+        if channel not in ("all", *self.channels):
+            raise ValueError("Choose all, ntfy or telegram")
+        raw = self._read_raw()
+        config = self._normalize_v2(raw)
+        secrets = self._read_secrets(raw)
+        quiet = is_quiet_hours_active(config["quietHours"], now=self._current_now())
+        rows: dict[str, dict[str, Any]] = {}
+        pending: list[str] = []
+        for name, adapter in self.channels.items():
+            configured = adapter.is_configured(config, secrets)
+            enabled = adapter.is_enabled(config)
+            if channel not in ("all", name):
+                detail = "Not requested."
+            elif not configured:
+                detail = "Not set up."
+            elif channel == "all" and not enabled:
+                detail = "Turned off. Test this channel by name to send anyway."
+            else:
+                detail = ""
+                pending.append(name)
+            rows[name] = {
+                "configured": configured,
+                "enabled": enabled,
+                "status": "skipped",
+                "detail": detail,
+            }
+        deliveries: list[DeliveryResult] = []
+        if pending:
+            deliveries = list(
+                await asyncio.gather(*(self.test_channel(name) for name in pending))
+            )
+            for name, res in zip(pending, deliveries):
+                rows[name].update(
+                    status="sent" if res.status == "sent" else "failed",
+                    detail=(
+                        "Test notification accepted for delivery."
+                        if res.status == "sent"
+                        else (res.detail or "Notification delivery failed.")
+                    ),
+                )
+        elif channel in self.channels:
+            # Explicit single-channel test when not configured: produce an error DeliveryResult for v2 callers.
+            res = await self.test_channel(channel)
+            deliveries = [res]
+            rows[channel].update(
+                status="skipped" if not rows[channel]["configured"] else "failed",
+            )
+        report = {
+            "testedAt": float(self._clock()),
+            "quietHoursActive": quiet,
+            "channels": rows,
+        }
+        return report, deliveries
+
+    async def test_delivery(self, channel: str = "all") -> dict[str, Any]:
+        """Send a fixed test message now, including during quiet hours."""
+        report, _ = await self.test_delivery_with_results(channel=channel)
+        return report
+
     async def send(self, session: dict[str, Any], generation: dict[str, Any]) -> list[DeliveryResult]:
         """Backward-compatible wrapper dispatching a completion event."""
         identity = generation.get("generation_id")
@@ -2067,9 +2416,14 @@ class Notifications:
             summary=generation.get("text") if isinstance(generation, dict) else None,
         )
         results = await self.dispatch(event)
-        errors = [r for r in results if r.status == "error"]
-        if errors:
-            raise RuntimeError(errors[0].detail)
+        attempted = [r for r in results if r.status in {"sent", "error"}]
+        errors = [r for r in attempted if r.status == "error"]
+        if attempted and len(errors) == len(attempted):
+            summary = " ".join(
+                f"{'Telegram' if r.channel == 'telegram' else r.channel} delivery failed: {r.detail}"
+                for r in errors
+            )
+            raise DeliveryError(f"Notification delivery failed. {summary}") from None
         return results
 
     # ------------------------------------------------------------------
@@ -2166,7 +2520,7 @@ class Notifications:
 
         try:
             async with self._make_client(timeout=15.0) as client:
-                response = await client.post(url, json=params, timeout=15.0)
+                response = await client.post(url, json=params, timeout=15.0, follow_redirects=False)
                 data = response.json() if response.status_code == 200 else {}
                 if response.status_code != 200 or not isinstance(data, dict) or data.get("ok") is not True:
                     code = _classify_telegram_http(
@@ -2575,7 +2929,7 @@ class Notifications:
         if self._telegram_update_offset is not None:
             payload["offset"] = self._telegram_update_offset
 
-        response = await client.post(url, json=payload, timeout=float(timeout) + 10.0)
+        response = await client.post(url, json=payload, timeout=float(timeout) + 10.0, follow_redirects=False)
         if response.status_code != 200:
             code = _classify_telegram_http(response.status_code)
             raise RuntimeError(code)

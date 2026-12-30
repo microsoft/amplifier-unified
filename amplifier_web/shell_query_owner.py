@@ -24,7 +24,8 @@ QUERY_GLOBALS = frozenset({'workspaces', 'pinnedSessionIds', 'pinnedWorkspaceIds
 WORKSPACE_FIELDS = frozenset({'id', 'path', 'name', 'available', 'archived'})
 VIEW_FIELDS = frozenset({'navChatScope', 'navSort', 'navFilter', 'navStatusFilter',
     'navLocationFilter', 'navArchive', 'navCollection', 'navChatPage', 'navPinnedPage',
-    'navShowAgentCreated', 'navHidePinned', 'navRecentLimit', 'navRecentRevision', 'navWorkspaceArchive', 'navGroup', 'navAge'})
+    'navShowAgentCreated', 'navHidePinned', 'navRecentLimit', 'navRecentRevision', 'navWorkspaceArchive', 'navGroup', 'navAge',
+    'navAgentFilter'})
 
 
 class InputLimit(ValueError):
@@ -100,6 +101,9 @@ def capture_inputs(directory, state, operation, args, fence, *, workspace_captur
         archived[budget.copy(identity)] = None
         budget.charge(8)
     frozen['conversationOrganization'] = {'archived': archived}
+    from .chat_agents import catalog_labels
+    if labels := catalog_labels(state):
+        frozen['registeredBundles'] = [budget.copy({'name': name, 'label': label}) for name, label in labels.items()]
     frozen.update(budget.copy({'selectedSessionId': state.get('selectedSessionId'),
         'selectedWorkspaceId': state.get('selectedWorkspaceId'), 'revision': state.get('revision', 0),
         'view': {name: value for name, value in state.get('view', {}).items() if name in VIEW_FIELDS},

@@ -470,6 +470,38 @@ def _bash_command_safety_entry(registries=None):
     return _complete_actions(entry)
 
 
+def _notification_delivery_entry(notifications=None):
+    """Host-owned delivery settings that have no Settings control in the client."""
+    base_crumbs = (
+        list(notifications['breadcrumbs'])
+        if notifications
+        else ['Settings', *_FALLBACK_PAGES['notifications']]
+    )
+    label = 'Telegram, quiet hours and delivery test (agent actions)'
+    entry = {
+        'id': 'notifications.delivery-actions',
+        'label': label,
+        'breadcrumbs': [*base_crumbs, label],
+        'pageId': 'notifications',
+        'scope': 'app',
+        'keywords': ['telegram', 'bot token', 'chat id', 'quiet hours', 'do not disturb', 'test notification', 'two-way', 'pairing'],
+        'readActions': ['notifications.get', 'notifications.status'],
+        'writeActions': ['notifications.save', 'notifications.configure', 'notifications.test'],
+        'guidance': (
+            'Use notifications.status/notifications.get to inspect and notifications.configure/notifications.save '
+            'for non-secret preferences (triggers, quietHours, previewMode, channel switches). '
+            'notifications.test sends a test message even during quiet hours. '
+            'Credentials (botToken, token, topic) are write-only in private keys.env via browser POST /api/notifications/credentials; '
+            'routing targets, Telegram owner pairing, and opt-in two-way reply controls require a human UI session.'
+        ),
+    }
+    if notifications:
+        for field in ('categoryId', 'categoryTitle', 'parent'):
+            if notifications.get(field):
+                entry[field] = notifications[field]
+    return _complete_actions(entry)
+
+
 def _fallback_entries():
     entries = []
     for page, labels in _FALLBACK_PAGES.items():
@@ -529,6 +561,7 @@ def _fallback_entries():
             'writeActions': list(writes),
         }))
     entries.append(_bash_command_safety_entry())
+    entries.append(_notification_delivery_entry())
     for target in NON_SETTINGS_NAVIGATION_TARGETS:
         entries.append(_complete_actions(copy.deepcopy(target)))
     return entries
@@ -733,6 +766,11 @@ def _entries_from_categories(value):
         registries = next((row for row in entries if row['id'] == 'registries'), None)
         seen.add('registries.bash-command-safety')
         entries.append(_bash_command_safety_entry(registries))
+
+    notifications = next((row for row in entries if row['id'] == 'notifications'), None)
+    if notifications and 'notifications.delivery-actions' not in seen:
+        seen.add('notifications.delivery-actions')
+        entries.append(_notification_delivery_entry(notifications))
 
     for target in NON_SETTINGS_NAVIGATION_TARGETS:
         if target['id'] not in seen:

@@ -84,6 +84,9 @@ def overview(state, session_id, *, positions=None):
         session=state['sessions'][index];base=f'/sessions/{(positions or {}).get(selected,index)}'
         core['session']={key:session.get(key) for key in ['id','title','status','bundle','workspace','workspaceId','sessionKind','sessionPurpose','nativeParentId','historyLoaded','historyReadOnlyReason','sharedHistoryOffset','sharedHistoryUserTurnOffset','sharedHistoryTotal','recentActivityAt']}
         core['session']['pinned'] = selected in state.get('pinnedSessionIds', [])
+        from .chat_agents import summaries
+        core['session']['agentSummary'] = (session.get('agentSummary')
+                                           or summaries(state, [session])[session['id']][0])
         core['session'].update({'$statePath':base,'activity':_preview(session.get('activity',{}),base+'/activity',1500),
             'workers':_preview(session.get('workers',[]),base+'/workers',1500),
             'questions':_preview(session.get('questions',[]),base+'/questions',2500),

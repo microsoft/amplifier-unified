@@ -214,10 +214,11 @@ async def enroll(manager):
     staged = target(manager)
     if not staged or any(staged.get(k) != v for k, v in drain['target'].items()):
         return
+    from .participant_capabilities import capabilities_for
     for sid in list(getattr(service.runtime, 'workers', {})):
         session = service._session(sid, hydrate=False)
         if (sid not in drain['workers'] and session.get('status') == 'working'
-                and not session.get('externalAgent') and not service.assignments.blocked(session)):
+                and capabilities_for(session).update_drain_pause and not service.assignments.blocked(session)):
             await request_pause(manager, sid)
 
 

@@ -9,6 +9,7 @@ from typing import Any
 from .chat_navigation import (ChatPageResult, PAGE_SIZE, valid_recent_limit, _matches,
                               AGE_SECONDS, DEFAULT_AGE, list_clock, list_group, group_row)
 from .navigation_summary import path_labels
+from . import chat_agents
 
 
 def _rows(directory, sql, params):
@@ -211,6 +212,8 @@ def _chat_query(directory, state, section, *, activity_counts=True, now=None):
     if archive != 'active': scope['archive'] = archive
     status = view.get('navStatusFilter', 'all')
     if status != 'all': scope['statusFilter'] = status
+    agent_filter = chat_agents.normalize_filter(view.get('navAgentFilter'))
+    if agent_filter: scope['agentFilter'] = agent_filter
     grouped = section in {'search', 'workspace'}
     group = view.get('navGroup', 'recent')
     age = view.get('navAge', DEFAULT_AGE) if section == 'shortcuts' else (view.get('navAge', 'all') if section == 'recent' else 'all')
@@ -224,10 +227,28 @@ def _chat_query(directory, state, section, *, activity_counts=True, now=None):
         params.append(selected['id'] if selected else None)
     if location == 'managed': where.append('managed')
     if archive != 'all': where.append('archived' if archive == 'archived' else 'NOT archived')
+    query_agents, filtered_agents = set(), set()
+    if query or agent_filter:
+        # Agent identities are not scalar columns. Match them from indexed
+        # metadata among the chats this query can return, never transcripts.
+        predicates = [*([lambda terms: _matches(terms, query)] if query else []),
+                      *([lambda terms: chat_agents.matches(terms, agent_filter)] if agent_filter else [])]
+        found = chat_agents.directory_matches(directory,
+            sql + ', agent_candidates AS (SELECT * FROM navigation_rows WHERE ' + ' AND '.join(where) + ')',
+            params, chat_agents.catalog_labels(state), predicates)
+        query_agents = found[0] if query else query_agents
+        filtered_agents = found[-1] if agent_filter else filtered_agents
     if query:
-        where.append('directory_match(?,title,description,id,COALESCE(native_id,id),resolved_workspace,workspace_name)')
-        params.append(query)
+        where.append('(directory_match(?,title,description,id,COALESCE(native_id,id),resolved_workspace,workspace_name)'
+                     ' OR id IN (SELECT value FROM json_each(?)))')
+        params += [query, json.dumps(sorted(query_agents))]
     unfiltered_where, unfiltered_params, filter_where, filter_params = list(where), list(params), [], []
+    if agent_filter:
+        matched = ('id IN (SELECT value FROM json_each(?))', json.dumps(sorted(filtered_agents)))
+        where.append(matched[0])
+        params.append(matched[1])
+        filter_where.append(matched[0])
+        filter_params.append(matched[1])
     if age in AGE_SECONDS:
         where.append('(recent>0 AND recent>=?)')
         params.append(now-AGE_SECONDS[age])
@@ -312,6 +333,11 @@ def _chat_query(directory, state, section, *, activity_counts=True, now=None):
     return sql, params, scope, counts, order, workspaces, total, unfiltered_total
 
 
+def _chat_rows(directory, state, rows, labels):
+    agents = chat_agents.directory_summaries(directory, rows, chat_agents.catalog_labels(state))
+    return [{**_chat_row(directory, row, labels), 'agentSummary': agents[row['id']][0]} for row in rows]
+
+
 def _chat_row(directory, row, labels):
     row = dict(row)
     metadata = directory.decode(row)
@@ -346,7 +372,9 @@ def chats(directory, state: dict[str, Any], *, section: str | None = None) -> Ch
     else:
         size = (40 if total > 50 else 50) if section else PAGE_SIZE
         saved = view.get('navChatPage')
-        matched = isinstance(saved, dict) and saved.get('sort', 'activity') == scope.get('sort', 'activity') and all(saved.get(k) == v for k,v in scope.items())
+        matched = (isinstance(saved, dict) and saved.get('sort', 'activity') == scope.get('sort', 'activity')
+                   and saved.get('agentFilter', '') == scope.get('agentFilter', '')
+                   and all(saved.get(k) == v for k,v in scope.items()))
         saved_page = matched and type(saved.get('index')) is int
         inferred = 0
         if not saved_page and scope['mode'] == 'workspace' and section not in {'recent', 'pinned'} and scope['selectedSessionId']:
@@ -366,7 +394,7 @@ def chats(directory, state: dict[str, Any], *, section: str | None = None) -> Ch
         f'SELECT * FROM filtered ORDER BY {order} LIMIT ? OFFSET ?',
         [*params, end - start, start],
     )
-    result['items'] = [_chat_row(directory, row, labels) for row in rows]
+    result['items'] = _chat_rows(directory, state, rows, labels)
     if section in {'search', 'workspace'}:
         result['items'] = [group_row(row, scope['group'], now) for row in result['items']]
     return result
@@ -460,7 +488,7 @@ def pinned_navigation(directory, state, workspaces):
         'SELECT * FROM filtered WHERE id IN (SELECT value FROM json_each(?))',
         [*params, json.dumps(chat_ids)],
     )
-    chats = {f'session:{row["id"]}': _chat_row(directory, row, labels) for row in rows}
+    chats = {f'session:{row["id"]}': row for row in _chat_rows(directory, state, rows, labels)}
     items = [
         {'id': key, 'kind': key.split(':', 1)[0], 'row': chats[key] if key in chats else workspace_rows[key]}
         for key in ids

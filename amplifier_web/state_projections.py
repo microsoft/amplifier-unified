@@ -231,10 +231,13 @@ class StateProjections:
 
     @classmethod
     def chat_scope(cls, state):
+        from .chat_agents import catalog_labels
         return (state.get('selectedSessionId'), state.get('selectedWorkspaceId'),
                 cls.view_scope(state, ('navChatScope', 'navSort', 'navFilter', 'navStatusFilter', 'navLocationFilter',
                                       'navArchive', 'navCollection', 'navChatPage', 'navPinnedPage', 'navShowAgentCreated',
-                                      'navHidePinned', 'navRecentLimit', 'navRecentRevision', 'navGroup', 'navAge')))
+                                      'navHidePinned', 'navRecentLimit', 'navRecentRevision', 'navGroup', 'navAge',
+                                      'navAgentFilter'))
+                + json.dumps(catalog_labels(state), sort_keys=True))
 
     @classmethod
     def workspace_scope(cls, state, *, local_filters=False):
@@ -316,7 +319,9 @@ class StateProjections:
         from .chat_navigation import catalog, registry, snapshot
         view = state.get('view', {})
         workspace = None if view.get('navChatScope') == 'all' else state.get('selectedWorkspaceId')
-        filters = {key: view.get(key) for key in ('navChatScope', 'navSort', 'navFilter', 'navStatusFilter', 'navLocationFilter', 'navArchive', 'navCollection', 'navGroup', 'navAge')}
+        filters = {key: view.get(key) for key in ('navChatScope', 'navSort', 'navFilter', 'navStatusFilter', 'navLocationFilter', 'navArchive', 'navCollection', 'navGroup', 'navAge', 'navAgentFilter')}
+        from .chat_agents import catalog_labels
+        filters['agentLabels'] = catalog_labels(state)
         from .chat_navigation import list_clock, DEFAULT_AGE
         filters['listClock'] = state.get('_navigationListClock', list_clock()) if section in {'search', 'workspace'} or (section == 'shortcuts' and view.get('navAge', DEFAULT_AGE) != 'all') or (section == 'recent' and view.get('navAge', 'all') != 'all') else None
         if section:

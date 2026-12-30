@@ -242,7 +242,7 @@ ACTION_DEFINITIONS = {
         "enabled":{"type":"boolean"},
         "server":string(4000),
     },[])),
-    "notifications.test": ("Send a test notification to a configured channel (bypasses quiet hours)",schema({"channel":{"enum":["telegram","ntfy"]}},["channel"])),
+    "notifications.test": ("Send a test notification to turned-on channels or one named configured channel (bypasses quiet hours). Read per-channel results in the return payload or at /managementResults/<operationId>; it never includes credentials.",schema({"channel":{"enum":["all","ntfy","telegram"],"default":"all"}},[])),
     "notifications.telegram.pairStart": ("Start 2-stroke Telegram owner pairing; returns a deep link and inline SVG QR code",schema()),
     "notifications.telegram.pairPoll": ("Poll once for a matching /start <nonce> message from the Telegram owner",schema()),
     "notifications.telegram.pairCancel": ("Cancel an active Telegram owner pairing session",schema()),
@@ -802,7 +802,7 @@ class AppService:
             session['executionSuspensionSupported'] = False  # Live capability is not restart authority.
             restore_observation(session)
             restore(session)
-            self.external_conversations.restore(session)
+            self.adapter_for(session).restore(session)
             settle_stream(session)
             session["configurationBusy"]=False
             if session.get("bundleChange", {}).get("phase") == "working":
@@ -1189,6 +1189,9 @@ class AppService:
                                          if not key.startswith(input_status_prefix)}
         if session_id == self.state.get('selectedSessionId'):
             session['subagentCount'] = len(index.children(row))
+        from .chat_agents import summaries as agent_summaries
+        session['agentSummary'] = agent_summaries(self.state, [row], sessions=index.children(row),
+                                                  directory=self.directory)[row['id']][0]
         session['workers'] = [{key: value for key, value in worker.items() if key != 'reportReceipts'}
                               for worker in session.get('workers', [])]
         record = self.clients.current_record()
@@ -2075,7 +2078,7 @@ class AppService:
                 session['executionSuspensionSupported'] = False
                 restore_observation(session)
                 restore(session)
-                self.external_conversations.restore(session)
+                self.adapter_for(session).restore(session)
                 settle_stream(session)
                 restore_voice_usage(session)
                 from .execution import restore_suspension
@@ -2268,7 +2271,9 @@ class AppService:
         # constructor also builds historical import views under existing IDs.
         placement = ({'sessionKind': 'internal', 'sessionPurpose': args['purpose']} if args.get('purpose')
                      else {'sessionKind': 'root', 'workingDirectory': workspace,
-                           'executionRevision': 0, 'interruptionRevision': 0} if new_root else {})
+                           'executionRevision': 0, 'interruptionRevision': 0,
+                           # Delegations are tracked from the start, so none yet means none.
+                           'agentRoster': []} if new_root else {})
         if chosen and new_root and not args.get('inheritConfiguration'):
             from .provider_catalog import configured_binding
             placement['modelConnectionKey'] = configured_binding(self.data_dir, workspace, chosen['instance'],
@@ -2641,7 +2646,7 @@ class AppService:
         if action == 'runtime.control' and args.get('operation', '').startswith(('task.', 'capacity.')):
             action, args = args['operation'], {**args.get('args', {}), 'sessionId': args.get('sessionId')}
         defer_publish = action == 'smartTools.appCall' and not include_state
-        if action.startswith(("smartTools.","providers.")) or action in {'updates.featureInstall', 'updates.safeResume', 'updates.forceRestart', 'updates.reconcileManualHandoff', 'updates.waitForIdle', 'updates.cancelWait', 'context.recovery.request', 'context.recovery.status'} or (action == 'runtime.control' and args.get('operation') in {'context.recovery.request', 'context.recovery.status'}) or action.startswith('permissions.') and args.get('scope') == 'session':
+        if action.startswith(("smartTools.","providers.")) or action in {'updates.featureInstall', 'updates.safeResume', 'updates.forceRestart', 'updates.reconcileManualHandoff', 'updates.waitForIdle', 'updates.cancelWait', 'context.recovery.request', 'context.recovery.status', 'notifications.test'} or (action == 'runtime.control' and args.get('operation') in {'context.recovery.request', 'context.recovery.status'}) or action.startswith('permissions.') and args.get('scope') == 'session':
             command_id = command_id or str(uuid.uuid4())
         if action not in ACTION_DEFINITIONS:
             raise AppError("Unknown action: " + action, 404)
@@ -3611,16 +3616,10 @@ class AppService:
                         raise AppError('Restore this project folder before continuing its chat.', 409)
             if expected_revision is not None and expected_revision != self.state["revision"]:
                 raise AppError("The app changed. Refresh its state and retry.", 409)
-            external_scoped = (action.startswith('conversation.') or action in {
-                'call.start', 'worker.spawn', 'worker.stop', 'worker.steer', 'worker.message',
-                'runtime.control', 'context.recovery.request', 'context.recovery.status',
-                'configuration.inspect', 'configuration.apply',
-                'bundle.switch', 'bundle.preview', 'bundle.fork', 'bundle.save', 'bundle.export',
-                'message.edit', 'history.export', 'session.fork', 'session.recover',
-                'session.takeover', 'session.naming'})
-            if external_scoped:
+            from .participant_capabilities import capabilities_for, is_external_guarded_action
+            if is_external_guarded_action(action):
                 external_target = checked_session or args.get('sessionId') or (args.get('id') if action.startswith('session.') else None) or self.state.get('selectedSessionId')
-                if external_target and self._session(external_target, hydrate=False).get('externalAgent'):
+                if external_target and not capabilities_for(self._session(external_target, hydrate=False)).native_runtime:
                     self.external_conversations.guard(self._session(external_target), action, args)
             if recovery_operation == 'context.recovery.request':
                 # Fail closed now. A queued request could otherwise become
@@ -4028,8 +4027,9 @@ class AppService:
                     # A folder whose path Windows cannot hold in the chat's saved files. Answer here, before
                     # anything is made: the session store could not even create its folder for this chat.
                     from .session_files import chat_files_identity, chat_folder_too_long
-                    too_long = None if session.get('externalAgent') else chat_folder_too_long(
-                        session.get('workspace'), chat_files_identity(session))
+                    session_caps = capabilities_for(session)
+                    too_long = (chat_folder_too_long(session.get('workspace'), chat_files_identity(session))
+                                if session_caps.native_history_io else None)
                     if too_long:
                         raise ValueError(too_long + ' No chat was started.')
                     handoff_creation = self.handoffs.execution(
@@ -4080,7 +4080,7 @@ class AppService:
                             resolve_new_chat_default,
                             validate_new_chat_default,
                         )
-                        if (not session.get('externalAgent') and not session.get('selection')
+                        if (session_caps.bundle_config and not session.get('selection')
                                 and session.get('sessionKind', 'root') == 'root'
                                 and not args.get('inheritConfiguration') and not args.get('purpose')):
                             managed_chat = is_managed(session)
@@ -4104,8 +4104,8 @@ class AppService:
                                     if established and established.get('model'):
                                         session['inheritedSelection'] = established
                         else:
-                            initial = (None if session.get('externalAgent') else
-                                       initial_model(self.state, args, session['workspace'], session['bundle']))
+                            initial = (initial_model(self.state, args, session['workspace'], session['bundle'])
+                                       if session_caps.bundle_config else None)
                         if initial:
                             session['initialModel'] = initial
                 except ValueError as exc:
@@ -4116,7 +4116,7 @@ class AppService:
                     if args.get('agentCreated') is True and session.get('sessionKind', 'root') == 'root':
                         session['agentCreated'] = True
                     from .attachments import compact_images_for_new_chat
-                    if (session.get('sessionKind') == 'root' and not session.get('externalAgent')
+                    if (session.get('sessionKind') == 'root' and session_caps.native_history_io
                             and origin in {'ui', 'user'} and not args.get('inheritConfiguration')
                             and not caller_session_id and compact_images_for_new_chat(self.data_dir, session['workspace'], session['id'])):
                         session['composerImageReferences'] = True
@@ -4157,14 +4157,15 @@ class AppService:
                 self.state["view"]["workSurface"] = "chat"
                 self.state["view"]["unreadVisit"] = session.get("manualUnread")
                 self.state["view"]["draft"] = session.get('draft', '')
-                if not session.get('externalAgent') and (session.get('nativeProject') or bundled):
+                session_caps = capabilities_for(session)
+                if session_caps.native_history_io and (session.get('nativeProject') or bundled):
                     pending.append((self.history.refresh_session, (session['id'],)))
-                if not session.get('externalAgent') and getattr(self, 'management', None) is not None:
+                if session_caps.bundle_config and getattr(self, 'management', None) is not None:
                     from .conversation_models import request_browse
                     pending.append((request_browse, (self.management, session)))
             elif action == "session.warm":
                 session = self._session(args['id'], hydrate=False)
-                if not session.get('externalAgent'):
+                if capabilities_for(session).native_runtime:
                     pending.append((self.warmup.schedule, (session['id'],)))
             elif action == 'runtime.retention.update':
                 if not callable(getattr(self.runtime, 'configure_retention', None)):
@@ -4518,10 +4519,11 @@ class AppService:
                 # Receipt replay and fresh admission have already been checked
                 # under this same action lock, after all pre-admission waits.
                 # Missing browser rows are not authority to retarget fresh input.
+                send_caps = capabilities_for(session)
                 if 'expectedSource' in args:
                     source = {'workspace': session.get('workspace'),
                               'nativeIdentity': session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']}
-                    if session.get('externalAgent') or args['expectedSource'] != source:
+                    if not send_caps.native_runtime or args['expectedSource'] != source:
                         raise AppError('The conversation source changed. Nothing was sent. The original submission remains saved.',
                                        409, code='source_changed')
                 from .queued_delivery import steering_now
@@ -4530,7 +4532,7 @@ class AppService:
                     raise AppError('Next message settings changed. Review them before sending.', 409)
                 allowance = args.get('recoveryAllowance')
                 if allowance is not None:
-                    if (args['sessionId'] != session['id'] or session.get('externalAgent') or update_message
+                    if (args['sessionId'] != session['id'] or not send_caps.native_runtime or update_message
                             or session.get('pendingModelSelection') or session.get('pendingBundleSelection')):
                         raise AppError('A recovery allowance requires a fresh ordinary Send in the original chat with its current settings.', 409)
                 from .conversation_steering import target as steering_target, recover_failed_generation
@@ -4553,18 +4555,15 @@ class AppService:
                     if not attachments:
                         raise AppError("Enter a message or attach a file.")
                     text = 'Please review the attached files.'
-                if not self.runtime and not session.get('externalAgent'):
-                    raise AppError("The Amplifier runtime is unavailable.")
-                if args.get('recipientAgentId') and not session.get('externalAgent'):
-                    raise AppError('Choose a participant only in an external-agent conversation.')
+                adapter = self.adapter_for(session)
+                adapter.check_send_ready(session, args)
                 stopped_generation = (recover_failed_generation(self, session, recovery_boundary)
-                    if not session.get('externalAgent') and origin == 'ui' and not update_message and args.get('expectedGenerationId') is None else None)
+                    if adapter.capabilities.native_runtime and origin == 'ui' and not update_message and args.get('expectedGenerationId') is None else None)
                 # Ordinary input is conversation-addressed. Only explicit
                 # anchored callers consult the host's observed generation.
                 target_generation = (steering_target(session, args.get('expectedGenerationId'))
-                    if not session.get('externalAgent') and args.get('expectedGenerationId') is not None else None)
-                from .external_conversation import is_shared
-                shared_room = is_shared(session)
+                    if adapter.capabilities.native_runtime and args.get('expectedGenerationId') is not None else None)
+                shared_room = adapter.shared
                 input_id = command_id or str(uuid.uuid4())
                 from .chat_navigation import recent_activity, prepare_human_post, promote_human_post
                 # Origin is chosen by the host adapter, never role/via/action args.
@@ -4578,8 +4577,7 @@ class AppService:
                 message['interruptionRevision'] = session.get('interruptionRevision', 0)
                 if allowance is not None:
                     message['recoveryAllowance'] = copy.deepcopy(allowance)
-                if session.get('externalAgent'):
-                    self.external_conversations.capture_recipient(session, message, args.get('recipientAgentId'))
+                adapter.prepare_send(session, message, args)
                 handoff = self.handoffs.execution(action, args, origin, command_id, caller_session_id)
                 if handoff is not None:
                     message['handoffOrigin'] = self.handoffs.lineage(handoff)
@@ -4604,22 +4602,14 @@ class AppService:
                         # lifetime. Preparation is not new-generation admission.
                         if not session.get('failure'):
                             session.pop("error", None)
-                    if session.get('externalAgent'):
-                        if not shared_room:
-                            ensure_turn(session,input_id,text)
-                        self.external_conversations.admit(session, message)
+                    adapter.admit_send(session, message, text, input_id)
                 if not update_message:
-                    # Shared publication has no single native turn. Its owner
-                    # resolves participants under the lock; retain only this
-                    # accepted input's cancellation boundary across dispatch.
-                    from .cold_display import cold_snapshot
-                    dispatch_session = ({'id': session['id'], 'externalAgent': {'participation': 'shared'},
-                                         'interruptionRevision': session.get('interruptionRevision', 0)}
-                                        if shared_room else cold_snapshot(session))
+                    dispatch_session = adapter.dispatch_snapshot(session)
                     pending.append((self._send, (dispatch_session, text, input_id, previous_activity, args.get('preserveDraft', False))))
             elif action == "conversation.retry":
                 from .message_delivery import find_message, latest_user_input
                 session = self._session(args['sessionId'], hydrate=False)
+                adapter = self.adapter_for(session)
                 message = find_message(session, args['inputId'])
                 if message is None:
                     raise AppError('This message is not saved in this conversation.', 404)
@@ -4639,8 +4629,7 @@ class AppService:
                         raise AppError('Wait for the current delivery or work to settle before resending.', 409)
                     if message.get('delivery', {}).get('status') != 'failed' and not args.get('confirmUncertain'):
                         raise AppError('Delivery is uncertain. Confirm that sending again may repeat earlier work.', 409, code='delivery_uncertain')
-                    if not session.get('externalAgent') and (not self.runtime or not hasattr(self.runtime, 'retry')):
-                        raise AppError('This runtime does not support message recovery.', 409)
+                    adapter.check_retry_ready(session)
                     before = {'status': session['status'], 'error': session.get('error'),
                               'delivery': message['delivery']['status'], 'currentTurnId': current_execution(session).get('currentTurnId'),
                               'turn': copy.deepcopy(execution_record(session, 'turns', {'id': args['inputId']})),
@@ -4657,8 +4646,7 @@ class AppService:
                     turn.pop('endedAt', None)
                     turn.pop('runtimeOwnerId', None)
                     turn.pop('generationId', None)
-                    if session.get('externalAgent'):
-                        self.external_conversations.admit(session, message)
+                    adapter.admit_retry(session, message)
                     from .cold_display import cold_snapshot
                     pending.append((self._retry_message, (cold_snapshot(session), message['text'], args['inputId'], before)))
             elif action == "conversation.stop":
@@ -4672,12 +4660,7 @@ class AppService:
                 session["lastInterruption"] = {"commandId": command_id, "at": time.time(), "origin": origin}
                 from .message_queue import hold as hold_message_queue
                 hold_message_queue(session)
-                if session.get('externalAgent'):
-                    from .external_queue import clear
-                    clear(self, session)
-                    self.external_returns.cancel_pending_on_stop(session)
-                if session.get('externalAgent', {}).get('status') not in {'unknown', 'error'}:
-                    session["status"] = "stopping"
+                self.adapter_for(session).prepare_stop(session)
                 from .input_status import interrupt as interrupt_input_status
                 interrupt_input_status(session)
                 pending.append((self._stop, (session["id"], boundary,
@@ -4778,7 +4761,7 @@ class AppService:
                 patch = dict(args["patch"])
                 from .settings_navigation import route_legacy
                 patch = route_legacy(self.state, patch)
-                allowed = {"mode", "panel", "draft", "scheme", "layout", "selectedWorkerId", "contextVisible", "commandsVisible", "notificationPermission", "themeDraft", "themeDraftName", "themePreview", "newSessionDraft", "sessionSetup", "workerDraft", "notice", "agentAction", "agentArgs", "bundleManager", "moduleEditor", "settingsSection", "maintenanceDraft", "providerEditor", "aiConnectionEditor", "routingEditor","registryDraft", "historyFilter", "runtimeDraft", "expandedExecutions", "executionExpanded", "executionDetails", "settingsExpanded", "settingsRootVisit", "settingsFilters", "locationPicker", "composerModel", "composerBundle", "bundleDefaultsDraft", "bundleSources", "canvasWidth", "canvasOverviewWidth", "navWidth", "canvasFocused", "canvasControlsPinned", "canvasControlsExpanded", "toolbarMenuOpen", "navPinned", "navExpanded", "navSectionsCollapsed", "navRecentView", "navPinnedPage", "navFilter", "navChatPage", "navChatScope", "navLocationFilter", "navWorkspacePath", "navWorkspaceFilter", "navWorkspacePage", "navWorkspaceAncestorsOpen", "subagentHistory", "workspaceDraft", "canvasDraft", "messageEdit", "smartToolsEditor", "feedbackDraft", "feedbackFollowupDraft", "feedbackCorrectionDraft", "feedbackLifecycleDraft", "diagnosticsDraft"}
+                allowed = {"mode", "panel", "draft", "scheme", "layout", "selectedWorkerId", "contextVisible", "commandsVisible", "notificationPermission", "themeDraft", "themeDraftName", "themePreview", "newSessionDraft", "sessionSetup", "workerDraft", "notice", "agentAction", "agentArgs", "bundleManager", "moduleEditor", "settingsSection", "maintenanceDraft", "providerEditor", "aiConnectionEditor", "routingEditor","registryDraft", "historyFilter", "runtimeDraft", "expandedExecutions", "executionExpanded", "executionDetails", "settingsExpanded", "settingsRootVisit", "settingsFilters", "locationPicker", "composerModel", "composerBundle", "bundleDefaultsDraft", "bundleSources", "canvasWidth", "canvasOverviewWidth", "navWidth", "canvasFocused", "canvasControlsPinned", "canvasControlsExpanded", "toolbarMenuOpen", "navPinned", "navExpanded", "navSectionsCollapsed", "navRecentView", "navPinnedPage", "navFilter", "navAgentFilter", "navChatPage", "navChatScope", "navLocationFilter", "navWorkspacePath", "navWorkspaceFilter", "navWorkspacePage", "navWorkspaceAncestorsOpen", "subagentHistory", "workspaceDraft", "canvasDraft", "messageEdit", "smartToolsEditor", "feedbackDraft", "feedbackFollowupDraft", "feedbackCorrectionDraft", "feedbackLifecycleDraft", "diagnosticsDraft"}
                 allowed.update({'navWorkspaceArchive', 'projectPermissionsDraft', 'planExpanded', 'settingsCanvas', 'setupJourney', 'navArchive', 'navCollection', 'navSort', 'navShowAgentCreated', 'navHidePinned', 'navRecentLimit', 'workSurface', 'workWorkspaceId', 'workWorkspaceTab', 'workspaceStarterEditor', 'configurationDrafts', 'workWorkspaceSettings'})
                 allowed.update({'workHomeView', 'workHomeFilter', 'workHomeScope', 'workHomeQuery', 'workHomePages', 'workHomeFilters'})
                 allowed.add('workWorkspaceChats')
@@ -5394,7 +5377,7 @@ class AppService:
             if action in {'configuration.operation.reconcile', 'configuration.operation.resume', 'configuration.operation.cancel'}:
                 receipt['configurationRecovery'] = {'action': action, 'sessionId': args['sessionId'],
                     'operationId': args['operationId'], 'expectedRevision': args['expectedRevision']}
-            if action in {"locations.create", "notifications.save", "history.cleanup", "maintenance.reset", "context.recovery.request", "context.recovery.status"} or (action == "runtime.control" and args.get("operation") in {"context.recovery.request", "context.recovery.status"}) or action.startswith("providers.") or action.startswith("smartTools.") and action != "smartTools.context" or action.startswith('permissions.') and args.get('scope') == 'session':
+            if action in {"locations.create", "notifications.save", "notifications.test", "history.cleanup", "maintenance.reset", "context.recovery.request", "context.recovery.status"} or (action == "runtime.control" and args.get("operation") in {"context.recovery.request", "context.recovery.status"}) or action.startswith("providers.") or action.startswith("smartTools.") and action != "smartTools.context" or action.startswith('permissions.') and args.get('scope') == 'session':
                 receipt["operationId"] = command_id
             if action in {"feedback.submit", "feedback.get", "feedback.comment", "feedback.reconcile", "feedback.update", "feedback.close", "feedback.reopen",
                           "feedback.attachments.review", "feedback.attachments.add", "feedback.attachments.reconcile"}:
@@ -5513,12 +5496,23 @@ class AppService:
                         command_id=values[2],
                         source=values[4] if len(values) > 4 else None,
                     )
-                except AppError:
+                except AppError as exc:
+                    if action == 'notifications.test' and command_id:
+                        async with self.lock:
+                            self.management._record_completion(command_id, 'error', str(exc))
+                            self._publish_changes(globals={'managementResults'})
                     raise
                 except ValueError as exc:
+                    if action == 'notifications.test' and command_id:
+                        async with self.lock:
+                            self.management._record_completion(command_id, 'error', str(exc))
+                            self._publish_changes(globals={'managementResults'})
                     raise AppError(str(exc), 400) from None
                 result['result'] = performed
                 async with self.lock:
+                    if action == 'notifications.test' and command_id:
+                        self.management._record_completion(command_id, 'ready', None, result=performed)
+                        self._publish_changes(globals={'managementResults'})
                     receipt['result'] = performed
                     receipt['revision'] = self.state['revision']
                     if command_id:
@@ -5666,10 +5660,12 @@ class AppService:
             from .worker_diagnostics import diagnostic_reference
             await self.on_runtime_event("runtime.error", {"sessionId": sid, "error": str(exc), **diagnostic_reference(exc)})
 
+    def adapter_for(self, session):
+        from .participant_adapter import adapter_for
+        return adapter_for(self, session)
+
     async def history_page(self, session_id, before, limit):
-        if self._session(session_id, hydrate=False).get('externalAgent'):
-            return
-        await self.history.load(session_id, before=before, limit=limit, canonical=True)
+        await self.adapter_for(self._session(session_id, hydrate=False)).load_history_page(session_id, before, limit)
 
     async def _edit_current(self, source):
         edit = source['historyEdit']
@@ -5716,9 +5712,9 @@ class AppService:
             raise AppError(str(exc),409,code=receipt['code']) from exc
 
     async def _check_delivery(self, sid, input_id):
-        if self._session(sid, hydrate=False).get('externalAgent'):
-            async with self.lock:
-                return self.external_conversations.delivery(self._session(sid), input_id)
+        return await self.adapter_for(self._session(sid, hydrate=False)).check_delivery(sid, input_id)
+
+    async def _check_native_delivery(self, sid, input_id):
         from .message_delivery import find_message, receipt_delivery, receipt_mapping
         from .session_files import validate_id
 
@@ -5850,6 +5846,7 @@ class AppService:
     async def _retry_message(self, session, text, input_id, before):
         from .message_delivery import find_message, receipt_delivery
         from .update_drain import UpdateDeferred
+        adapter = self.adapter_for(session)
         try:
             result = await self._send(session, text, input_id, preserve_draft=True, retry=True,
                                       known_undelivered=before['delivery'] == 'failed')
@@ -5857,28 +5854,11 @@ class AppService:
             # This retry never reached the transport. Its original admission may still be uncertain.
             waiting = True
         except AppError as exc:
-            if not session.get('externalAgent'):
-                raise
-            # External admission failed before launching a turn (e.g. endpoint
-            # changed or settings edit started between dispatch and send).
-            async with self.lock:
-                current = self._session(session['id'], hydrate=False)
-                if (current.get('externalAgent', {}).get('activeInputId') == input_id
-                        and session['id'] not in self.external_conversations.turns):
-                    current['externalAgent'].pop('activeInputId', None)
-                    current['externalAgent'].pop('activeAgentId', None)
-                    self._delivery(current, input_id, before['delivery'])
-                    self._restore_unstarted_retry(current, session, input_id, before,
-                                                  'Resend was not started. Your saved message was preserved.')
-                    self._publish_changes(sessions={session['id']})
-            raise AppError(str(exc), exc.status, code='external_retry_rejected',
-                           receipt={'delivery': before['delivery'], 'inputId': input_id, 'sessionId': session['id']}) from exc
+            await adapter.on_retry_error(session, input_id, before, exc)
         else:
-            if session.get('externalAgent'):
-                delivery = result.get('delivery', 'sending') if isinstance(result, dict) else 'sending'
-                return {'delivery': delivery, 'resent': delivery == 'sending'}
-            if not (isinstance(result, dict) and result.get('duplicate')):
-                return {'delivery': 'accepted', 'resent': True}
+            retry_result = adapter.interpret_retry_result(result)
+            if retry_result is not None:
+                return retry_result
             waiting = False
         async with self.lock:
             current = self._session(session['id'], hydrate=False)
@@ -5905,13 +5885,8 @@ class AppService:
         # Reconcile their canonical record even after its message left the view.
         if status == 'accepted' and (questions := getattr(self, 'questions', None)):
             questions.accept_delivery(session['id'], input_id)
-        elif (session.get('externalAgent') and status in {'unknown', 'failed'}
-              and (questions := getattr(self, 'questions', None))):
-            record = questions.for_input(session['id'], input_id)
-            if record and record['delivery']['status'] in {'sending', 'queued'}:
-                record['delivery']['status'] = 'unknown' if status == 'unknown' else 'rejected'
-                questions.store.put(record)
-                questions.sync({session['id']})
+        else:
+            self.adapter_for(session).on_delivery_status(session, input_id, status)
         message = next((row for row in session['messages'] if row.get('inputId') == input_id and row.get('role') == 'user'), None)
         row = self.db.execute('SELECT receipt FROM commands WHERE id=?', (input_id,)).fetchone()
         parsed_receipt = receipt_mapping(row[0]) if row else None
@@ -5970,9 +5945,12 @@ class AppService:
             self.db.execute('UPDATE commands SET receipt=? WHERE id=?', (json.dumps(receipt), message['inputId']))
 
     async def _send(self, session, text, input_id, previous_activity=None, preserve_draft=False, retry=False, known_undelivered=False):
-        if session.get('externalAgent'):
-            return await self.external_conversations.send(
-                session, text, input_id, preserve_draft, retry=retry, known_undelivered=known_undelivered)
+        return await self.adapter_for(session).send(
+            session, text, input_id, previous_activity=previous_activity,
+            preserve_draft=preserve_draft, retry=retry, known_undelivered=known_undelivered,
+        )
+
+    async def _send_native(self, session, text, input_id, previous_activity=None, preserve_draft=False, retry=False, known_undelivered=False):
         if not self.runtime:
             raise AppError("The Amplifier runtime is unavailable.")
         from .message_delivery import find_message, receipt_delivery
@@ -6408,8 +6386,9 @@ class AppService:
     async def _stop(self, sid, boundary=None, current=None):
         if current is not None and not current():
             return
-        if self._session(sid, hydrate=False).get('externalAgent'):
-            return await asyncio.gather(self.computers.interrupt(sid), self.external_conversations.stop(sid))
+        return await self.adapter_for(self._session(sid, hydrate=False)).stop(sid, boundary=boundary, current=current)
+
+    async def _stop_native(self, sid, boundary=None, current=None):
         # The Stop revision is already durable. Release invalidated inbox slots
         # even while the actual worker interruption is slow or unavailable.
         await self.collaboration.drain(sid)
@@ -7135,6 +7114,9 @@ class AppService:
                     session["workers"].append(worker)
                 from .coordination import observe_worker
                 observe_worker(worker, payload)
+                from .chat_agents import roster
+                if not payload.get('activityOnly') and (runs := roster(session['workers'], session.get('agentRoster'))):
+                    session['agentRoster'] = runs  # Outlives cold worker bodies for list queries.
                 self.operations.notify()
                 retrying = payload.get("phase") == "retrying"
                 activity = self._activity(session, "retrying" if retrying else "workers", "A worker is retrying a model request" if retrying else "Delegated work is reporting progress")
@@ -7465,8 +7447,9 @@ class AppService:
         # Ordinary requests must keep their existing admission-lock order.
         # An extra no-op lock turn lets later maintenance overtake queued input.
         try:
+            from .participant_capabilities import capabilities_for
             session = self._session(identity, hydrate=False)
-            if session.get('externalAgent') or not session.get('configurationPending'):return
+            if not capabilities_for(session).bundle_config or not session.get('configurationPending'):return
         except AppError:return
         async with self.lock:
             try:session=self._session(identity, hydrate=hydrate)
@@ -8406,4 +8389,6 @@ class AppService:
         await self.recall.close()
         if getattr(self, 'status_emitter', None):
             await self.status_emitter.close()
+        if getattr(self, 'directory', None) is not None:
+            self.directory.close()
         self.db.close()
