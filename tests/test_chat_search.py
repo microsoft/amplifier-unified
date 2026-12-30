@@ -1,0 +1,530 @@
+"""Regression tests for library-level chats.search and sessionless recall status/refresh."""
+from __future__ import annotations
+
+import asyncio
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+
+from amplifier_web.service import ACTION_DEFINITIONS, ACTION_POLICIES, AppError, AppService
+from amplifier_web.workspace_work_effects import SAFE_ACTIONS
+from test_service import Runtime
+
+
+async def _add_workspace(app: AppService, path: Path, name: str) -> str:
+    path.mkdir(parents=True, exist_ok=True)
+    result = await app.dispatch('workspace.add', {'path': str(path), 'name': name})
+    ws = next(row for row in app.state['workspaces'] if row['path'] == str(path))
+    assert result['accepted'] is True
+    return ws['id']
+
+
+async def _make_chat(
+    app: AppService,
+    *,
+    title: str,
+    text: str,
+    workspace_id: str | None = None,
+    extra_messages: list[tuple[str, str]] | None = None,
+) -> tuple[str, list[str]]:
+    if workspace_id is not None:
+        await app.dispatch('workspace.select', {'id': workspace_id})
+    await app.dispatch('session.create', {'title': title})
+    row = app._session()
+    msg_ids = []
+    msg = app._message(row, 'user', text, 'text', inputOrigin='ui')
+    msg_ids.append(msg['id'])
+    for role, body in (extra_messages or ()):
+        extra = app._message(row, role, body, 'text', inputOrigin='ui')
+        msg_ids.append(extra['id'])
+    app._publish()
+    return row['id'], msg_ids
+
+
+async def _refresh_without_session(app: AppService):
+    res = await app.dispatch('recall.refresh', {})
+    assert res['accepted'] is True
+    if app.recall.task is not None:
+        await app.recall.task
+    status = await app.dispatch('recall.status', {})
+    assert status['accepted'] is True
+    assert status['result']['status'] == 'ready'
+    return status['result']
+
+
+def test_chats_search_and_recall_policies_registered():
+    assert 'chats.search' in ACTION_DEFINITIONS
+    assert ACTION_POLICIES.get('chats.search', {}).get('access') == 'peer_read'
+    assert ACTION_POLICIES.get('recall.status', {}).get('access') == 'peer_read'
+    assert ACTION_POLICIES.get('recall.refresh', {}).get('access') == 'peer_read'
+    assert 'chats.search' in SAFE_ACTIONS
+    assert 'sessionId' not in ACTION_DEFINITIONS['chats.search'][1]['required']
+    assert ACTION_DEFINITIONS['recall.status'][1]['required'] == []
+    assert ACTION_DEFINITIONS['recall.refresh'][1]['required'] == []
+
+
+async def test_chats_search_title_content_both_with_snippet_and_message_id(tmp_path):
+    ws_a = tmp_path / 'alpha'
+    ws_a.mkdir()
+    app = AppService(tmp_path / 'app', workspace=ws_a, runtime=Runtime())
+    try:
+        title_only_id, _ = await _make_chat(
+            app,
+            title='Zephyr architecture notes',
+            text='Ordinary discussion about server queues.',
+        )
+        content_only_id, content_msgs = await _make_chat(
+            app,
+            title='Weekly sync',
+            text='We decided to migrate the cache to zephyr storage next sprint.',
+            extra_messages=[('assistant', 'Confirmed the zephyr rollout timeline.')],
+        )
+        both_id, both_msgs = await _make_chat(
+            app,
+            title='Zephyr migration checklist',
+            text='Verify zephyr backup integrity before cutover.',
+        )
+        unrelated_id, _ = await _make_chat(
+            app,
+            title='Unrelated planning',
+            text='Nothing matching here.',
+        )
+
+        # Ensure library-level recall refresh + status work without sessionId
+        await _refresh_without_session(app)
+
+        # Clear selection so no active sessionId is needed
+        app.state['selectedSessionId'] = None
+
+        response = await app.dispatch('chats.search', {'query': 'zephyr', 'scope': 'all'})
+        assert response['accepted'] is True
+        result = response['result']
+        assert result['query'] == 'zephyr'
+        assert result['scope'] == 'all'
+        assert result['total'] == 3
+        items = {item['sessionId']: item for item in result['items']}
+        assert set(items) == {title_only_id, content_only_id, both_id}
+        assert unrelated_id not in items
+
+        # matchKind semantics
+        assert items[title_only_id]['matchKind'] == 'title'
+        assert items[title_only_id]['snippet'] is None
+        assert items[title_only_id]['messageId'] is None
+
+        assert items[content_only_id]['matchKind'] == 'content'
+        assert isinstance(items[content_only_id]['snippet'], str)
+        assert 'zephyr' in items[content_only_id]['snippet'].lower()
+        assert '<' not in items[content_only_id]['snippet']
+        assert items[content_only_id]['messageId'] in content_msgs
+
+        assert items[both_id]['matchKind'] == 'both'
+        assert isinstance(items[both_id]['snippet'], str)
+        assert 'zephyr' in items[both_id]['snippet'].lower()
+        assert items[both_id]['messageId'] in both_msgs
+
+        # Workspace identity is included on every hit
+        for item in result['items']:
+            assert item['workspace'] == str(ws_a)
+            assert item['workspaceId']
+            assert item['workspaceName']
+
+        # Ranking places 'both' first, then 'title', then 'content'
+        assert [item['matchKind'] for item in result['items']] == ['both', 'title', 'content']
+
+        # Complete coverage metadata after full refresh
+        coverage = result['coverage']
+        assert coverage['complete'] is True
+        assert coverage['indexedSessions'] == 4
+        assert coverage['totalSessions'] == 4
+        assert coverage['unindexedSessions'] == 0
+        assert coverage['indexingInProgress'] is False
+        assert coverage['notice'] is None
+
+        # Passive guarantee: no chat selected and no runtime calls made
+        assert app.state['selectedSessionId'] is None
+        assert app.runtime.sent == []
+    finally:
+        await app.close()
+
+
+async def test_workspace_vs_all_isolation_and_internal_exclusion(tmp_path):
+    ws_a = tmp_path / 'workspace-a'
+    ws_b = tmp_path / 'workspace-b'
+    ws_unregistered = tmp_path / 'unregistered'
+    ws_a.mkdir()
+    ws_b.mkdir()
+    ws_unregistered.mkdir()
+
+    app = AppService(tmp_path / 'app', workspace=ws_a, runtime=Runtime())
+    try:
+        ws_a_id = app.state['workspaces'][0]['id']
+        ws_b_id = await _add_workspace(app, ws_b, 'Beta')
+
+        chat_a, _ = await _make_chat(app, title='Cobalt alpha', text='Shared cobalt token in alpha.', workspace_id=ws_a_id)
+        chat_b, _ = await _make_chat(app, title='Cobalt beta', text='Shared cobalt token in beta.', workspace_id=ws_b_id)
+
+        # Inject a worker session, an internal session, and an out-of-registry session
+        worker_session = {
+            'id': 'worker-cobalt-1',
+            'parentId': chat_a,
+            'nativeParentId': chat_a,
+            'sessionKind': 'worker',
+            'workspace': str(ws_a),
+            'workspaceId': ws_a_id,
+            'title': 'Cobalt worker child',
+            'messages': [{'id': 'm-worker', 'role': 'user', 'text': 'Cobalt secret worker message', 'at': 1}],
+            'status': 'idle',
+            'createdAt': 1,
+            'updatedAt': 1,
+        }
+        internal_session = {
+            'id': 'internal-cobalt-1',
+            'sessionKind': 'internal',
+            'workspace': str(ws_a),
+            'workspaceId': ws_a_id,
+            'title': 'Cobalt internal job',
+            'messages': [{'id': 'm-internal', 'role': 'user', 'text': 'Cobalt internal payload', 'at': 1}],
+            'status': 'idle',
+            'createdAt': 1,
+            'updatedAt': 1,
+        }
+        unregistered_session = {
+            'id': 'unreg-cobalt-1',
+            'sessionKind': 'root',
+            'workspace': str(ws_unregistered),
+            'workspaceId': 'missing-ws',
+            'title': 'Cobalt unregistered',
+            'messages': [{'id': 'm-unreg', 'role': 'user', 'text': 'Cobalt unregistered payload', 'at': 1}],
+            'status': 'idle',
+            'createdAt': 1,
+            'updatedAt': 1,
+        }
+        app.state['sessions'].extend([worker_session, internal_session, unregistered_session])
+        app._publish()
+        # Index directly into recall store as well to prove search filters FTS hits
+        app.recall.store.replace(
+            {'id': worker_session['id'], 'title': worker_session['title'], 'workspace': worker_session['workspace']},
+            'sig-worker', 'rev-worker', worker_session['messages'],
+        )
+        app.recall.store.replace(
+            {'id': internal_session['id'], 'title': internal_session['title'], 'workspace': internal_session['workspace']},
+            'sig-int', 'rev-int', internal_session['messages'],
+        )
+        app.recall.store.replace(
+            {'id': unregistered_session['id'], 'title': unregistered_session['title'], 'workspace': unregistered_session['workspace']},
+            'sig-unreg', 'rev-unreg', unregistered_session['messages'],
+        )
+
+        await _refresh_without_session(app)
+
+        # Workspace-scoped search for workspace A returns ONLY chat_a
+        await app.dispatch('workspace.select', {'id': ws_a_id})
+        res_a = (await app.dispatch('chats.search', {'query': 'cobalt', 'scope': 'workspace'}))['result']
+        assert [row['sessionId'] for row in res_a['items']] == [chat_a]
+        assert res_a['workspaceId'] == ws_a_id
+        assert res_a['coverage']['totalSessions'] == 1
+        assert res_a['coverage']['indexedSessions'] == 1
+
+        # Explicit workspaceId selects workspace B without mutating selectedWorkspaceId
+        res_b = (await app.dispatch('chats.search', {'query': 'cobalt', 'scope': 'workspace', 'workspaceId': ws_b_id}))['result']
+        assert [row['sessionId'] for row in res_b['items']] == [chat_b]
+        assert res_b['workspaceId'] == ws_b_id
+        assert app.state['selectedWorkspaceId'] == ws_a_id
+
+        # All-workspaces search returns chat_a and chat_b, never worker/internal/unregistered
+        res_all = (await app.dispatch('chats.search', {'query': 'cobalt', 'scope': 'all'}))['result']
+        returned_ids = {row['sessionId'] for row in res_all['items']}
+        assert returned_ids == {chat_a, chat_b}
+        assert 'worker-cobalt-1' not in returned_ids
+        assert 'internal-cobalt-1' not in returned_ids
+        assert 'unreg-cobalt-1' not in returned_ids
+    finally:
+        await app.close()
+
+
+async def test_partial_and_cold_index_coverage_honesty(tmp_path):
+    ws = tmp_path / 'cold-ws'
+    ws.mkdir()
+    app = AppService(tmp_path / 'app', workspace=ws, runtime=Runtime())
+    try:
+        title_hit, _ = await _make_chat(app, title='Obsidian roadmap', text='General notes.')
+        content_hit, _ = await _make_chat(app, title='Operations log', text='Found obsidian crystal in storage.')
+
+        # 1. Cold index (never refreshed): title match returned, content match absent, coverage explicitly incomplete
+        cold = (await app.dispatch('chats.search', {'query': 'obsidian', 'scope': 'all'}))['result']
+        assert [item['sessionId'] for item in cold['items']] == [title_hit]
+        assert cold['items'][0]['matchKind'] == 'title'
+        cov_cold = cold['coverage']
+        assert cov_cold['complete'] is False
+        assert cov_cold['indexedSessions'] == 0
+        assert cov_cold['totalSessions'] == 2
+        assert cov_cold['unindexedSessions'] == 2
+        assert cov_cold['indexingInProgress'] is False
+        assert isinstance(cov_cold['notice'], str) and 'recall.refresh' in cov_cold['notice']
+
+        # 2. Partial index: index only title_hit (content_hit still unindexed)
+        row_title = app._session(title_hit)
+        app.recall.store.replace(
+            {'id': title_hit, 'title': row_title['title'], 'workspace': row_title['workspace']},
+            'sig-1', 'rev-1', row_title['messages'],
+        )
+        partial = (await app.dispatch('chats.search', {'query': 'obsidian', 'scope': 'all'}))['result']
+        assert [item['sessionId'] for item in partial['items']] == [title_hit]
+        cov_partial = partial['coverage']
+        assert cov_partial['complete'] is False
+        assert cov_partial['indexedSessions'] == 1
+        assert cov_partial['totalSessions'] == 2
+        assert cov_partial['unindexedSessions'] == 1
+        assert isinstance(cov_partial['notice'], str) and 'incomplete' in cov_partial['notice'].lower()
+
+        # 3. Indexing in progress state is reflected honestly
+        app.recall.state['status'] = 'indexing'
+        in_progress = (await app.dispatch('chats.search', {'query': 'obsidian', 'scope': 'all'}))['result']
+        assert in_progress['coverage']['complete'] is False
+        assert in_progress['coverage']['indexingInProgress'] is True
+        assert isinstance(in_progress['coverage']['notice'], str) and 'in progress' in in_progress['coverage']['notice'].lower()
+
+        # 4. Full refresh completes coverage and surfaces content_hit
+        await _refresh_without_session(app)
+        warm = (await app.dispatch('chats.search', {'query': 'obsidian', 'scope': 'all'}))['result']
+        assert {item['sessionId'] for item in warm['items']} == {title_hit, content_hit}
+        assert warm['coverage']['complete'] is True
+        assert warm['coverage']['indexedSessions'] == 2
+        assert warm['coverage']['unindexedSessions'] == 0
+        assert warm['coverage']['notice'] is None
+    finally:
+        await app.close()
+
+
+async def test_no_session_id_and_app_control_agent_parity(tmp_path):
+    ws_a = tmp_path / 'agent-a'
+    ws_b = tmp_path / 'agent-b'
+    ws_a.mkdir()
+    ws_b.mkdir()
+    app = AppService(tmp_path / 'app', workspace=ws_a, runtime=Runtime())
+    try:
+        ws_a_id = app.state['workspaces'][0]['id']
+        ws_b_id = await _add_workspace(app, ws_b, 'AgentBeta')
+
+        caller_id, _ = await _make_chat(app, title='Caller chat', text='Starting agent check.', workspace_id=ws_a_id)
+        peer_a, _ = await _make_chat(app, title='Peer A', text='Found amethyst calibration value.', workspace_id=ws_a_id)
+        peer_b, _ = await _make_chat(app, title='Peer B', text='Found amethyst reference in beta.', workspace_id=ws_b_id)
+
+        # Agent can invoke recall.refresh and recall.status via app_bridge without passing sessionId
+        refreshed = await app.app_bridge('dispatch', {'action': 'recall.refresh', 'args': {}}, caller_id)
+        assert refreshed['accepted'] is True
+        if app.recall.task is not None:
+            await app.recall.task
+        status = await app.app_bridge('dispatch', {'action': 'recall.status', 'args': {}}, caller_id)
+        assert status['accepted'] is True
+        assert status['result']['status'] == 'ready'
+
+        # Agent can invoke chats.search via app_bridge (app_control dispatch path)
+        # Default scope='workspace' isolates to caller's workspace (ws_a)
+        agent_ws = await app.app_bridge('dispatch', {'action': 'chats.search', 'args': {'query': 'amethyst'}}, caller_id)
+        assert agent_ws['accepted'] is True
+        assert [row['sessionId'] for row in agent_ws['result']['items']] == [peer_a]
+        assert agent_ws['result']['workspaceId'] == ws_a_id
+
+        # Agent cannot specify another workspaceId under scope='workspace'
+        with pytest.raises(AppError, match='outside the calling conversation workspace') as exc_info:
+            await app.app_bridge(
+                'dispatch',
+                {'action': 'chats.search', 'args': {'query': 'amethyst', 'scope': 'workspace', 'workspaceId': ws_b_id}},
+                caller_id,
+            )
+        assert exc_info.value.status == 403
+
+        # Agent with explicit scope='all' sees registered own-history across workspaces
+        agent_all = await app.app_bridge(
+            'dispatch',
+            {'action': 'chats.search', 'args': {'query': 'amethyst', 'scope': 'all'}},
+            caller_id,
+        )
+        assert {row['sessionId'] for row in agent_all['result']['items']} == {peer_a, peer_b}
+
+        # Direct agent dispatch without caller_session_id is rejected (no unauthenticated agent bypass)
+        with pytest.raises(AppError, match='calling conversation') as unauth_exc:
+            await app.dispatch('chats.search', {'query': 'amethyst', 'scope': 'all'}, origin='agent')
+        assert unauth_exc.value.status == 403
+
+        # UI library search with zero selected chats and zero open sessions works
+        app.state['selectedSessionId'] = None
+        ui_res = await app.dispatch('chats.search', {'query': 'amethyst', 'scope': 'all'})
+        assert {row['sessionId'] for row in ui_res['result']['items']} == {peer_a, peer_b}
+    finally:
+        await app.close()
+
+
+async def test_sessionless_recall_status_and_refresh_on_empty_library(tmp_path):
+    ws = tmp_path / 'empty-ws'
+    ws.mkdir()
+    app = AppService(tmp_path / 'app', workspace=ws, runtime=Runtime())
+    try:
+        # Remove any default session so there are zero chats open
+        app.state['sessions'].clear()
+        app.state['selectedSessionId'] = None
+        app._publish()
+
+        status = await app.dispatch('recall.status', {})
+        assert status['accepted'] is True
+        assert status['result']['status'] in {'not_checked', 'ready'}
+
+        refresh = await app.dispatch('recall.refresh', {})
+        assert refresh['accepted'] is True
+        if app.recall.task is not None:
+            await app.recall.task
+
+        after = await app.dispatch('recall.status', {})
+        assert after['result']['status'] == 'ready'
+
+        # Library search on empty library returns empty items and complete=True
+        empty_search = await app.dispatch('chats.search', {'query': 'anything', 'scope': 'all'})
+        assert empty_search['result']['items'] == []
+        assert empty_search['result']['total'] == 0
+        assert empty_search['result']['coverage']['complete'] is True
+        assert empty_search['result']['coverage']['totalSessions'] == 0
+    finally:
+        await app.close()
+
+
+async def test_negative_controls_validation_and_archived_filtering(tmp_path):
+    ws = tmp_path / 'neg-ws'
+    ws.mkdir()
+    app = AppService(tmp_path / 'app', workspace=ws, runtime=Runtime())
+    try:
+        active_id, _ = await _make_chat(app, title='Active quartz chat', text='Quartz active body.')
+        archived_id, _ = await _make_chat(app, title='Archived quartz chat', text='Quartz archived body.')
+        await app.dispatch('session.archive', {'id': archived_id})
+        await _refresh_without_session(app)
+
+        # Default (archive='active') excludes archived chats
+        active_only = (await app.dispatch('chats.search', {'query': 'quartz', 'scope': 'all'}))['result']
+        assert [row['sessionId'] for row in active_only['items']] == [active_id]
+        assert active_only['archive'] == 'active'
+        assert active_only['items'][0]['archived'] is False
+
+        # archive='archived' returns only archived chats
+        archived_only = (await app.dispatch('chats.search', {'query': 'quartz', 'scope': 'all', 'archive': 'archived'}))['result']
+        assert [row['sessionId'] for row in archived_only['items']] == [archived_id]
+        assert archived_only['items'][0]['archived'] is True
+
+        # archive='all' and includeArchived=True both return active + archived
+        both_a = (await app.dispatch('chats.search', {'query': 'quartz', 'scope': 'all', 'archive': 'all'}))['result']
+        both_b = (await app.dispatch('chats.search', {'query': 'quartz', 'scope': 'all', 'includeArchived': True}))['result']
+        assert {row['sessionId'] for row in both_a['items']} == {active_id, archived_id}
+        assert {row['sessionId'] for row in both_b['items']} == {active_id, archived_id}
+
+        # Negative controls: empty / whitespace / oversized queries
+        for bad_query in ('', '   ', '\t\n', 'x' * 501):
+            with pytest.raises(AppError):
+                await app.dispatch('chats.search', {'query': bad_query})
+
+        # Negative controls: invalid scope
+        with pytest.raises(AppError):
+            await app.dispatch('chats.search', {'query': 'quartz', 'scope': 'invalid'})
+
+        # Negative controls: workspaceId combined with scope='all'
+        ws_id = app.state['workspaces'][0]['id']
+        with pytest.raises(AppError, match='workspaceId cannot be combined'):
+            await app.dispatch('chats.search', {'query': 'quartz', 'scope': 'all', 'workspaceId': ws_id})
+
+        # Negative controls: nonexistent workspaceId
+        with pytest.raises(AppError) as missing_ws:
+            await app.dispatch('chats.search', {'query': 'quartz', 'scope': 'workspace', 'workspaceId': 'does-not-exist'})
+        assert missing_ws.value.status == 404
+
+        # Negative controls: conflicting archive + includeArchived
+        with pytest.raises(AppError, match='Conflicting'):
+            await app.dispatch('chats.search', {'query': 'quartz', 'archive': 'active', 'includeArchived': True})
+
+        # Negative controls: unknown additional property rejected by schema
+        with pytest.raises(AppError):
+            await app.dispatch('chats.search', {'query': 'quartz', 'unknownField': 1})
+
+        # Negative controls: invalid limit/offset
+        with pytest.raises(AppError):
+            await app.dispatch('chats.search', {'query': 'quartz', 'limit': 0})
+        with pytest.raises(AppError):
+            await app.dispatch('chats.search', {'query': 'quartz', 'limit': 51})
+        with pytest.raises(AppError):
+            await app.dispatch('chats.search', {'query': 'quartz', 'offset': -1})
+
+        # Negative controls: punctuation-only query does not crash FTS5
+        punct = (await app.dispatch('chats.search', {'query': '???', 'scope': 'all'}))['result']
+        assert punct['items'] == []
+    finally:
+        await app.close()
+
+
+async def test_chats_search_pagination_and_deterministic_ordering(tmp_path):
+    ws = tmp_path / 'page-ws'
+    ws.mkdir()
+    app = AppService(tmp_path / 'app', workspace=ws, runtime=Runtime())
+    try:
+        ids = []
+        for idx in range(5):
+            sid, _ = await _make_chat(app, title=f'Topaz thread {idx}', text=f'Topaz detail {idx}.')
+            ids.append(sid)
+        await _refresh_without_session(app)
+
+        p1 = (await app.dispatch('chats.search', {'query': 'topaz', 'scope': 'all', 'offset': 0, 'limit': 2}))['result']
+        p2 = (await app.dispatch('chats.search', {'query': 'topaz', 'scope': 'all', 'offset': 2, 'limit': 2}))['result']
+        p3 = (await app.dispatch('chats.search', {'query': 'topaz', 'scope': 'all', 'offset': 4, 'limit': 2}))['result']
+
+        assert p1['total'] == 5 and len(p1['items']) == 2 and p1['nextOffset'] == 2
+        assert p2['total'] == 5 and len(p2['items']) == 2 and p2['nextOffset'] == 4
+        assert p3['total'] == 5 and len(p3['items']) == 1 and p3['nextOffset'] is None
+
+        # Combined pagination
+        combined = [row['sessionId'] for row in (*p1['items'], *p2['items'], *p3['items'])]
+        assert len(combined) == 5
+        assert set(combined) == set(ids)
+    finally:
+        await app.close()
+
+
+async def test_recall_status_and_refresh_with_invalid_session_id_still_rejected(tmp_path):
+    ws = tmp_path / 'invalid-sid-ws'
+    ws.mkdir()
+    app = AppService(tmp_path / 'app', workspace=ws, runtime=Runtime())
+    try:
+        with pytest.raises(AppError):
+            await app.dispatch('recall.status', {'sessionId': 'nonexistent-session-id'})
+        with pytest.raises(AppError):
+            await app.dispatch('recall.refresh', {'sessionId': 'nonexistent-session-id'})
+    finally:
+        await app.close()
+
+
+async def test_chats_search_plain_text_snippet_and_deleted_chat_excluded(tmp_path):
+    ws = tmp_path / 'snippet-ws'
+    ws.mkdir()
+    app = AppService(tmp_path / 'app', workspace=ws, runtime=Runtime())
+    try:
+        keep_id, _ = await _make_chat(
+            app,
+            title='Notes',
+            text='Check   the\n\nmultiline   beryl\tartifact   carefully.',
+        )
+        drop_id, _ = await _make_chat(
+            app,
+            title='Temporary',
+            text='Another beryl entry that will be deleted.',
+        )
+        await _refresh_without_session(app)
+
+        # Delete drop_id using the real session.delete action
+        deleted = await app.dispatch('session.delete', {'id': drop_id})
+        assert deleted['accepted'] is True
+
+        res = (await app.dispatch('chats.search', {'query': 'beryl', 'scope': 'all'}))['result']
+        assert [row['sessionId'] for row in res['items']] == [keep_id]
+        snippet = res['items'][0]['snippet']
+        assert snippet is not None
+        assert '\n' not in snippet and '\t' not in snippet and '  ' not in snippet
+        assert 'beryl' in snippet.lower()
+    finally:
+        await app.close()
+

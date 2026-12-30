@@ -55,6 +55,7 @@ SAFE_ACTIONS = frozenset({
     'worktree.inspect', 'worktree.status',
     'memory.status', 'memory.list', 'memory.read', 'memory.source',
     'recall.status', 'recall.search', 'recall.read',
+    'chats.search',
     'permissions.get', 'runtime.dependencies', 'canvas.versions.inspect',
     'history.list', 'history.shared.list', 'history.shared.view',
     'assignment.brief', 'assignment.read', 'assignment.tasks.list', 'assignment.tasks.read',

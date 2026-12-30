@@ -23,8 +23,8 @@ def definitions(schema, string):
         'memory.consolidate': ('Consolidate eligible idle user conversations in this workspace within the opted-in daily model-call cap. Optional sourceSessionId selects one source in this workspace. Runs in the background. No conversation input or task continuation is sent.', schema({**common,'sourceSessionId':string(200)}, ['sessionId'])),
         'memory.context': ('Preview the relevant saved references eligible for the current user input. Lexical retrieval is bounded and preserves provenance; preview does not start a model.', schema(common, ['sessionId'])),
         'memory.source': ('Verify and read the original host-attributed human evidence for a consolidated memory. Withdrawn or changed sources fail visibly.', schema({**common,'id':string(200)}, ['sessionId','id'])),
-        'recall.status': ('Inspect derived index coverage. Does not select conversations or start a model.', schema(common)),
-        'recall.refresh': ('Index registered conversation text in the background. Originals are read-only. Check coverage and wait before claiming a complete search.', schema(common)),
+        'recall.status': ('Inspect derived index coverage without requiring an open chat. Does not select conversations or start a model.', schema(common, [])),
+        'recall.refresh': ('Index registered conversation text in the background without requiring an open chat. Originals are read-only. Check coverage and wait before claiming a complete search.', schema(common, [])),
         'recall.wait': ('Wait for an index progress revision, without sending input or changing the draft.', schema({**common, 'afterRevision': {'type':'integer','minimum':0}, 'waitMs': {'type':'integer','minimum':0,'maximum':60000}}, ['sessionId'])),
         'recall.search': ('Rank indexed message matches with source references. Lexical AND search; a partial index is not the entire library. Read an exact result to verify current source revision before citing it as current. Internal jobs require includeInternal for diagnostic searches.', schema({**common, **scope, **page, 'query': {**string(500),'minLength':1}, 'includeChildren': {'type':'boolean'}, 'includeInternal': {'type':'boolean'}}, ['sessionId','query'])),
         'recall.read': ('Read a bounded source message at its exact indexed revision and explicit search scope (workspace by default). Changed, removed or out-of-scope sources fail visibly; never selects or resumes work.', schema({**common, **scope, 'sourceSessionId':string(200),'messageId':string(200),'sourceRevision':{}, 'offset':page['offset'], 'limit':{'type':'integer','minimum':1,'maximum':4000}}, ['sessionId','sourceSessionId','messageId','sourceRevision'])),
@@ -293,92 +293,99 @@ class Recall:
         try:
             if action in {'memory.configure', 'memory.create', 'memory.update', 'memory.delete'}:
                 return await self.mutation(action, args, origin, command_id, caller)
-            async with self.app.lock:
-                session = copy.deepcopy(self.app._session(args.get('sessionId')))
             if action == 'recall.refresh':
-                self.start()
+                async with self.app.lock:
+                    if args.get('sessionId'):
+                        self.app._session(args.get('sessionId'), hydrate=False)
+                    self.start()
                 await asyncio.sleep(0)
                 result = copy.deepcopy(self.state)
             elif action == 'recall.status':
-                result = copy.deepcopy(self.state)
-            elif action == 'recall.wait':
-                event = self.changed
-                if args.get('afterRevision') == self.state['revision']:
-                    try:
-                        await asyncio.wait_for(event.wait(), args.get('waitMs',30000)/1000)
-                    except TimeoutError:
-                        pass
-                result = copy.deepcopy(self.state)
-            elif action == 'recall.search':
-                scope = selected(args)
                 async with self.app.lock:
-                    allowed = self.registered_ids(session, args)
-                result = await asyncio.to_thread(self.store.search,args['query'],allowed,args.get('offset',0),args.get('limit',20))
-                retained=[]
-                for item in result.get('items', []):
-                    try:
-                        require(self.app,session['id'],item['sessionId'],scope)
-                    except AppError:
-                        continue
-                    item['reference']['scope'] = scope
-                    retained.append(item)
-                result['items']=retained
-                result.update(coverage=copy.deepcopy(self.state), scope=scope, sourceFreshness='indexed_snapshot; verify with recall.read')
-            elif action == 'recall.read':
-                scope = selected(args)
+                    if args.get('sessionId'):
+                        self.app._session(args.get('sessionId'), hydrate=False)
+                    result = copy.deepcopy(self.state)
+            else:
                 async with self.app.lock:
-                    require(self.app,session['id'],args['sourceSessionId'],scope)
-                    source = copy.deepcopy(self.app._session(args['sourceSessionId']))
-                    metadata=self.metadata_rows(source['id'])
-                signature = digest([await asyncio.to_thread(source_signature,source),metadata])
-                indexed = await asyncio.to_thread(self.store.signatures)
-                if indexed.get(source['id']) != signature:
-                    raise ValueError('The source changed since indexing. Refresh and search again; stale text was not returned.')
-                result = await asyncio.to_thread(self.store.message,source['id'],args['messageId'],args.get('offset',0),min(4000,args.get('limit',4000)))
-                if result['sourceRevision'] != args['sourceRevision']:
-                    raise ValueError('The requested source revision no longer matches the index.')
-                require(self.app,session['id'],source['id'],scope)
-                result['scope'] = scope
-                result['verifiedAt'] = time.time()
-            elif action == 'memory.list':
-                scopes = self.scopes(session)
-                if args.get('scope')=='all':
-                    scopes = None
-                elif args.get('scope','available')!='available':
-                    scopes = [pair for pair in scopes if pair[0]==args['scope']]
-                result = await asyncio.to_thread(self.store.list_memories,scopes,args.get('offset',0),args.get('limit',20))
-            elif action == 'memory.read':
-                result = await asyncio.to_thread(self.store.memory,args['id'])
-                if not args.get('allScopes') and (result['scope'],result['target']) not in self.scopes(session):
-                    raise ValueError('The memory is outside this task/workspace scope.')
-                result['versions'] = await asyncio.to_thread(self.store.versions,args['id'])
-                result['historyLimit'] = 50
-            elif action in {'memory.status', 'memory.consolidate', 'memory.context', 'memory.source'}:
-                if action == 'memory.status':
-                    result = self.personalization.status(session)
-                elif action == 'memory.context':
-                    result = await self.personalization.context(session['id'])
-                elif action == 'memory.source':
-                    note = self.store.memory(args['id'])
-                    if (note['scope'], note['target']) not in self.scopes(session):
-                        raise ValueError('The memory is outside this task/workspace scope.')
+                    session = copy.deepcopy(self.app._session(args.get('sessionId')))
+                if action == 'recall.wait':
+                    event = self.changed
+                    if args.get('afterRevision') == self.state['revision']:
+                        try:
+                            await asyncio.wait_for(event.wait(), args.get('waitMs',30000)/1000)
+                        except TimeoutError:
+                            pass
+                    result = copy.deepcopy(self.state)
+                elif action == 'recall.search':
+                    scope = selected(args)
                     async with self.app.lock:
-                        result = self.personalization.verified_source(note, self.personalization.data.settings(session.get('workspace') or ''))
-                    if result is None:
-                        raise ValueError('This explicit note has no consolidated human source.')
-                else:
-                    fingerprint = digest([action, args, origin])
-                    if command_id and self.store.receipt(command_id, fingerprint) is not None:
-                        return {'accepted': True, 'result': {**self.personalization.status(session), 'duplicate': True}}
-                    source_id = args.get('sourceSessionId')
-                    source = self.registered(source_id) if source_id else None
-                    if source_id and (source is None or source.get('workspace') != session.get('workspace')):
-                        raise ValueError('Choose a source conversation in this workspace.')
-                    self.personalization.start(session, [source_id] if source_id else None)
-                    if command_id:
-                        with self.store.atomic():
-                            self.store.db.execute('INSERT INTO memory_receipts VALUES (?,?,?)', (command_id, fingerprint, '{}'))
-                    result = self.personalization.status(session)
+                        allowed = self.registered_ids(session, args)
+                    result = await asyncio.to_thread(self.store.search,args['query'],allowed,args.get('offset',0),args.get('limit',20))
+                    retained=[]
+                    for item in result.get('items', []):
+                        try:
+                            require(self.app,session['id'],item['sessionId'],scope)
+                        except AppError:
+                            continue
+                        item['reference']['scope'] = scope
+                        retained.append(item)
+                    result['items']=retained
+                    result.update(coverage=copy.deepcopy(self.state), scope=scope, sourceFreshness='indexed_snapshot; verify with recall.read')
+                elif action == 'recall.read':
+                    scope = selected(args)
+                    async with self.app.lock:
+                        require(self.app,session['id'],args['sourceSessionId'],scope)
+                        source = copy.deepcopy(self.app._session(args['sourceSessionId']))
+                        metadata=self.metadata_rows(source['id'])
+                    signature = digest([await asyncio.to_thread(source_signature,source),metadata])
+                    indexed = await asyncio.to_thread(self.store.signatures)
+                    if indexed.get(source['id']) != signature:
+                        raise ValueError('The source changed since indexing. Refresh and search again; stale text was not returned.')
+                    result = await asyncio.to_thread(self.store.message,source['id'],args['messageId'],args.get('offset',0),min(4000,args.get('limit',4000)))
+                    if result['sourceRevision'] != args['sourceRevision']:
+                        raise ValueError('The requested source revision no longer matches the index.')
+                    require(self.app,session['id'],source['id'],scope)
+                    result['scope'] = scope
+                    result['verifiedAt'] = time.time()
+                elif action == 'memory.list':
+                    scopes = self.scopes(session)
+                    if args.get('scope')=='all':
+                        scopes = None
+                    elif args.get('scope','available')!='available':
+                        scopes = [pair for pair in scopes if pair[0]==args['scope']]
+                    result = await asyncio.to_thread(self.store.list_memories,scopes,args.get('offset',0),args.get('limit',20))
+                elif action == 'memory.read':
+                    result = await asyncio.to_thread(self.store.memory,args['id'])
+                    if not args.get('allScopes') and (result['scope'],result['target']) not in self.scopes(session):
+                        raise ValueError('The memory is outside this task/workspace scope.')
+                    result['versions'] = await asyncio.to_thread(self.store.versions,args['id'])
+                    result['historyLimit'] = 50
+                elif action in {'memory.status', 'memory.consolidate', 'memory.context', 'memory.source'}:
+                    if action == 'memory.status':
+                        result = self.personalization.status(session)
+                    elif action == 'memory.context':
+                        result = await self.personalization.context(session['id'])
+                    elif action == 'memory.source':
+                        note = self.store.memory(args['id'])
+                        if (note['scope'], note['target']) not in self.scopes(session):
+                            raise ValueError('The memory is outside this task/workspace scope.')
+                        async with self.app.lock:
+                            result = self.personalization.verified_source(note, self.personalization.data.settings(session.get('workspace') or ''))
+                        if result is None:
+                            raise ValueError('This explicit note has no consolidated human source.')
+                    else:
+                        fingerprint = digest([action, args, origin])
+                        if command_id and self.store.receipt(command_id, fingerprint) is not None:
+                            return {'accepted': True, 'result': {**self.personalization.status(session), 'duplicate': True}}
+                        source_id = args.get('sourceSessionId')
+                        source = self.registered(source_id) if source_id else None
+                        if source_id and (source is None or source.get('workspace') != session.get('workspace')):
+                            raise ValueError('Choose a source conversation in this workspace.')
+                        self.personalization.start(session, [source_id] if source_id else None)
+                        if command_id:
+                            with self.store.atomic():
+                                self.store.db.execute('INSERT INTO memory_receipts VALUES (?,?,?)', (command_id, fingerprint, '{}'))
+                        result = self.personalization.status(session)
             return {'accepted':True,'result':result}
         except (ValueError,KeyError) as exc:
             raise AppError(str(exc),409) from exc
