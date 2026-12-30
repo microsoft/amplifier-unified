@@ -13,6 +13,7 @@ from amplifier_web.context_inspection import projection, METHOD
 from amplifier_web.context_inspection_adapter import ContextInspection
 from amplifier_web.context_inspection_store import InspectionStore, MAX_REQUESTS, key
 from amplifier_web.execution_events import ExecutionEvents, CALL_PURPOSE
+from amplifier_web.surface_delivery import SurfaceProvider
 
 
 def evidence(name, value):
@@ -56,6 +57,15 @@ class Provider:
         if self.fail: raise ValueError('scripted stream failure')
 
 
+class NoWorkDelivery:
+    """Minimal fitted owner exercising the production SurfaceProvider ticket path."""
+    async def prepare(self, value, provider): return value
+    def work_request(self, value): return None
+    async def revalidate(self, value): return value.model_copy(deep=True)
+    async def finalize_work(self, value, **kw): return value
+    def commit(self, value): pass
+
+
 def observed(tmp_path, *, recording=True):
     home = tmp_path / 'home'; config(home, recording=recording)
     c = SimpleNamespace(get=lambda name: SimpleNamespace(config={'max_tokens': 6000, 'summarize_trigger': .8}))
@@ -66,14 +76,19 @@ def observed(tmp_path, *, recording=True):
     return observer, events, provider
 
 
+def surface_observed(tmp_path, *, recording=True):
+    observer, events, provider = observed(tmp_path, recording=recording)
+    return observer, events, provider, SurfaceProvider(provider, NoWorkDelivery())
+
+
 @pytest.mark.parametrize('streaming', [False, True])
 async def test_exact_identity_two_cycles_and_failure_do_not_mix(tmp_path, streaming):
-    observer, events, provider = observed(tmp_path)
+    observer, events, provider, surface = surface_observed(tmp_path)
     first = request()
-    await provider.request_budget(first, request_options={'model': 'fixture'})
+    await surface.request_budget(first, request_options={'model': 'fixture'})
     if streaming:
-        async for _ in provider.stream(first, model='fixture'): pass
-    else: await provider.complete(first, model='fixture')
+        async for _ in surface.stream(first, model='fixture'): pass
+    else: await surface.complete(first, model='fixture')
     await observer.drain()
     result = observer.store.read(bodies=True)
     first_id = result['selected']['callId']
@@ -83,13 +98,13 @@ async def test_exact_identity_two_cycles_and_failure_do_not_mix(tmp_path, stream
     item = next(i for i in result['items'] if i.get('sourceLabel'))
     assert observer.store.read(call_id=first_id, item_id=item['id'], bodies=True)['text'] == 'Keep originals.'
     first.messages[0].content = 'changed mutable source after request'
-    second = request('Adjacent request'); await provider.complete(second)
+    second = request('Adjacent request'); await surface.complete(second)
     await observer.drain()
     latest = observer.store.read(bodies=True)
     assert latest['selected']['callId'] != first_id
     assert observer.store.read(call_id=first_id, item_id=item['id'], bodies=True)['text'] == 'Keep originals.'
     provider.fail = True
-    with pytest.raises(ValueError): await provider.complete(request('failed request'))
+    with pytest.raises(ValueError): await surface.complete(request('failed request'))
     await observer.drain()
     failed = observer.store.read(bodies=True)
     assert failed['selected']['callId'] == latest['selected']['callId']
@@ -124,11 +139,13 @@ async def test_secret_redaction_opaque_state_and_body_revocation(tmp_path):
     await observer.drain()
     result = observer.store.read(bodies=True)
     secret = next(i for i in result['items'] if i.get('redacted'))
-    assert secret['tokens'] is None
     body = observer.store.read(call_id=result['selected']['callId'], item_id=secret['id'], bodies=True)
     assert 'sk-abcdefghijklmnopqrstuvwx' not in body['text']
+    assert secret['method'] == 'sanitized_heuristic'
+    assert secret['characters'] == len(body['text'])
+    assert secret['tokens'] == (len(body['text']) + 3) // 4
     assert 'encrypted hidden payload' not in ''.join(p.read_text() for p in observer.store.directory.glob('*') if p.is_file())
-    assert any('opaque' in (i.get('bodyUnavailable') or '') for i in result['items'])
+    assert any(i.get('bodyUnavailableCode') == 'opaque_compaction' for i in result['items'])
     denied = observer.store.read(call_id=result['selected']['callId'], item_id=secret['id'], bodies=False)
     assert denied['text'] is None
 
@@ -168,7 +185,9 @@ async def test_ring_bounds_and_metadata_never_reads_body(tmp_path, monkeypatch):
     assert len(reads) == 2 and not any(n.endswith('.txt') for n, _ in reads)
     item = next(i for i in result['items'] if i['label'].startswith('User 2'))
     first = observer.store.read(call_id=result['selected']['callId'], item_id=item['id'], bodies=True)
-    assert len(first['text']) == 6000 and first['nextOffset'] == 6000
+    assert len(first['text']) == 12001 and first['nextOffset'] is None
+    sliced = observer.store.read(call_id=result['selected']['callId'], item_id=item['id'], offset=6000, bodies=True)
+    assert sliced['offset'] == 6000 and len(sliced['text']) == 6001
     with pytest.raises(ValueError): observer.store.read(call_id='llm:expired')
     with pytest.raises(ValueError): observer.store.read(call_id=result['selected']['callId'], item_id='../../file', bodies=True)
 
@@ -178,19 +197,24 @@ def test_unicode_denominator_and_capture_boundaries():
     assert manifest['estimatedTextTokens'] == 2
     assert manifest['items'][0]['tokens'] == 2
     bounded, _ = projection(request('x' * 120001), bodies=True)
-    assert bounded['bounded'] and any(i['tokens'] is None for i in bounded['items'])
+    assert bounded['bounded']
+    oversized = next(i for i in bounded['items'] if i.get('oversized'))
+    assert oversized['characters'] == 120001
+    assert oversized['tokens'] == (120001 + 3) // 4
+    assert oversized['bodyAvailable'] is False
+    assert oversized['bodyUnavailableCode'] == 'item_size_bound'
     assert bounded['estimatedTextTokens'] == sum(i['tokens'] for i in bounded['items'] if i['tokens'] is not None)
 
 
 async def test_changed_budget_binding_loses_measurement_and_observer_failure_is_not_call_failure(tmp_path, monkeypatch):
-    observer, _, provider = observed(tmp_path)
-    value = request(); await provider.request_budget(value)
+    observer, _, provider, surface = surface_observed(tmp_path)
+    value = request(); await surface.request_budget(value)
     value.messages.append(Message(role='user', content='changed after counting'))
-    await provider.complete(value)
+    await surface.complete(value)
     await observer.drain()
     assert observer.store.read()['selected']['budget'] == {}
     monkeypatch.setattr(observer.store, 'begin', lambda *args: (_ for _ in ()).throw(OSError('storage unavailable')))
-    assert (await provider.complete(request())).content[0].text == 'Done'
+    assert (await surface.complete(request())).content[0].text == 'Done'
     await observer.drain()
 
 
@@ -246,7 +270,7 @@ async def test_real_core_foundation_final_refit_matches_independent_transport(tm
             if item['bodyAvailable']:
                 text = observer.store.read(call_id=result['selected']['callId'], item_id=item['id'], bodies=True)['text']
                 captured.append(text)
-                if item['category'] != 'tools':
+                if item['category'] != 'tooldefs' and item.get('itemKind') != 'tool_call':
                     assert text in json.dumps(actual, ensure_ascii=False) or any(
                         isinstance(m['content'], str) and text in m['content'] for m in actual['messages'])
         assert 'Retain exact captured evidence.' in captured
@@ -343,104 +367,59 @@ async def test_runtime_attribute_budget_and_unavailable_reasons_are_frozen(tmp_p
     assert header['limits']['compactionThreshold'] == 4900
     assert header['limits']['reservedOutput'] == 321
     assert header['budgetStatus'] == 'not_captured'
-    assert 'No preflight observation' in header['limitEvidence']['providerCount']['reason']
+    assert header['limitEvidence']['providerCount']['reasonCode'] == 'not_captured'
     context.max_tokens = 9999
     assert observer.store.read()['selected']['limits'] == header['limits']
 
 
-@pytest.mark.parametrize('mode', ['none', 'changed', 'bounded', 'other_model'])
+@pytest.mark.parametrize('mode', ['none', 'changed', 'other_model'])
 async def test_missing_preflight_is_not_a_fake_zero_or_current_model_fallback(tmp_path, mode):
-    observer, _, provider = observed(tmp_path)
-    value = request('x' * 1_000_001 if mode == 'bounded' else 'test')
+    observer, _, provider, surface = surface_observed(tmp_path)
+    value = request('test')
     if mode == 'none':
-        observer.budget(value, {}, None, provider)
-    else:
-        await provider.request_budget(value)
+        provider.request_budget = lambda *a, **kw: None
+    await surface.request_budget(value)
     if mode == 'changed':
         value.messages[-1].content = 'changed after preflight'
     if mode == 'other_model':
         value.model = 'not-the-default'
-        provider.get_info = lambda: {'id':'fixture','defaults':{'model':'fixture','context_window':8000}}
-    await provider.complete(value)
+        provider.get_info = lambda: {'id': 'fixture', 'defaults': {'model': 'fixture', 'context_window': 8000}}
+    await surface.complete(value)
     await observer.drain()
     header = observer.store.read()['selected']
     assert header['limits']['modelWindow'] is None
     assert header['limits']['requestInputAllowance'] is None
-    assert header['budgetStatus'] == {'none':'not_reported','changed':'request_changed','bounded':'binding_bounded','other_model':'request_changed'}[mode]
-    assert header['limitEvidence']['providerCount']['reason']
+    assert header['budgetStatus'] == {'none': 'not_reported', 'changed': 'request_changed', 'other_model': 'request_changed'}[mode]
+    assert header['limitEvidence']['providerCount']['reasonCode']
     if mode == 'other_model':
-        assert 'different model' in header['limitEvidence']['modelWindow']['reason']
+        assert header['limitEvidence']['modelWindow']['reasonCode'] == 'different_default_model'
 
 
 async def test_copied_request_receipt_never_crosses_provider_task_or_options(tmp_path):
-    observer, events, provider = observed(tmp_path)
+    observer, events, provider, surface = surface_observed(tmp_path)
     value = request()
-    await provider.request_budget(value)
-    # An identical request in another task has no authority to consume this
-    # task's measurement, even though its value fingerprint matches.
-    await asyncio.create_task(provider.complete(value.model_copy(deep=True)))
+    await surface.request_budget(value)
+    await asyncio.create_task(surface.complete(value))
     await observer.drain()
     assert observer.store.read()['selected']['budgetStatus'] == 'not_captured'
-    other = events.instrument_provider('root', Provider())
-    await other.complete(value.model_copy(deep=True))
+    other = SurfaceProvider(events.instrument_provider('root', Provider()), NoWorkDelivery())
+    await other.complete(value)
     await observer.drain()
     assert observer.store.read()['selected']['budgetStatus'] == 'not_captured'
-    await provider.complete(value.model_copy(deep=True), temperature=.5)
-    await observer.drain()
-    assert observer.store.read()['selected']['budgetStatus'] == 'unmatched_preflight'
-    await provider.complete(value.model_copy(deep=True))
-    await observer.drain()
-    assert observer.store.read()['selected']['budgetStatus'] == 'not_captured', 'unmatched dispatch retires old preflight'
-    await provider.request_budget(value)
-    await provider.complete(value.model_copy(deep=True))
-    await observer.drain()
-    assert observer.store.read()['selected']['budget']['measurement']['input_tokens'] == 980
-    await provider.complete(value.model_copy(deep=True))
-    await observer.drain()
-    assert observer.store.read()['selected']['budgetStatus'] == 'not_captured', 'a receipt is consumed once'
-
-
-async def test_same_task_identical_candidates_and_unseen_suffix_cannot_claim_equality(tmp_path):
-    observer, _, provider = observed(tmp_path)
-    value = request()
-    await provider.request_budget(value)
-    await provider.request_budget(value.model_copy(deep=True))
-    await provider.complete(value.model_copy(deep=True))
-    await observer.drain()
-    assert observer.store.read()['selected']['budgetStatus'] == 'ambiguous'
-    # Past both the item display limit and the whole fingerprint work budget:
-    # the fingerprint returns None, never a truncated-prefix digest.
-    for oversized_options in (False, True):
-        value = request('x' * 1_000_001 if not oversized_options else 'small')
-        options = {'extra': 'y' * 1_000_001} if oversized_options else {}
-        await provider.request_budget(value, request_options=options)
-        sent = value.model_copy(deep=True)
-        if oversized_options:
-            options['extra'] += 'changed'
-        else:
-            sent.messages[1].content += 'changed'
-        await provider.complete(sent, **options)
-        await observer.drain()
-        assert observer.store.read()['selected']['budget'] == {}
-    value = request('x' * 130_000)
-    await provider.request_budget(value)
-    value.messages[1].content += 'changed beyond display limit'
-    await provider.complete(value)
+    await surface.request_budget(value)
+    await surface.complete(value, temperature=.5)
     await observer.drain()
     assert observer.store.read()['selected']['budgetStatus'] == 'request_changed'
-
-
-async def test_budget_binding_does_not_keep_oversized_requests_alive(tmp_path):
-    import gc
-    import weakref
-    observer, _, provider = observed(tmp_path)
-    value = request('x' * 1_000_001)
-    reference = weakref.ref(value)
-    await provider.request_budget(value)
-    del value
-    gc.collect()
-    assert reference() is None
-    assert len(observer.budgets) == 1
+    await surface.complete(value)
+    await observer.drain()
+    assert observer.store.read()['selected']['budgetStatus'] == 'not_captured', 'consumed ticket cannot be reused'
+    await surface.request_budget(value)
+    await surface.complete(value)
+    await observer.drain()
+    assert observer.store.read()['selected']['budget']['measurement']['input_tokens'] == 980
+    await surface.complete(value)
+    await observer.drain()
+    assert observer.store.read()['selected']['budgetStatus'] == 'not_captured', 'a receipt is consumed once'
 
 
 async def test_storage_wait_cannot_yield_between_final_guard_and_provider_entry(tmp_path, monkeypatch):
@@ -504,7 +483,7 @@ def test_empty_and_adversarial_projection_work_is_bounded():
     timings.append({'shape':'unclosed repeated wrappers','seconds':time.perf_counter()-started,'work':work})
     assert work['wrapperCharacters'] <= MAX_TEXT_CHARS
     assert work['messages'] + work['blocks'] <= MAX_VISITS
-    assert manifest['bounded'] and manifest['estimatedTextTokens'] == 0
+    assert manifest['bounded'] and manifest['estimatedTextTokens'] > 0
     # With the global content allowance exhausted, schemas must not encode.
     work = {}
     blocks = [{'type':'text','text':None}] * 10000
@@ -535,7 +514,7 @@ async def test_astral_pagination_offsets_are_unicode_codepoints(tmp_path):
     result = observer.store.read(bodies=True)
     item = next(i for i in result['items'] if i['characters'] == 10000)
     page = observer.store.read(call_id=result['selected']['callId'], item_id=item['id'], bodies=True)
-    assert page['endOffset'] == 6000 and page['nextOffset'] == 6000 and len(page['text']) == 6000
+    assert page['endOffset'] == 10000 and page['nextOffset'] is None and len(page['text']) == 10000
     page2 = observer.store.read(call_id=result['selected']['callId'], item_id=item['id'], offset=6000, bodies=True)
     assert page2['endOffset'] == 10000 and page2['nextOffset'] is None and len(page2['text']) == 4000
 

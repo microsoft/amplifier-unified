@@ -14,8 +14,6 @@ try{
  browser=await chromium.launch({headless:true});
  page=await browser.newPage({viewport:{width:1440,height:1100},reducedMotion:'reduce',extraHTTPHeaders:{Authorization:'Bearer fixture-browser-control-token'}});
  const errors=[],requests=[];page.on('pageerror',e=>errors.push(e.message));page.on('request',req=>{try{const data=req.postDataJSON();if(data?.action==='context.inspect')requests.push(data.args)}catch{}});
- // The page state and the shell state arrive separately. presentation() below
- // reads the shell state, so wait for both.
  await page.goto(url);await page.waitForFunction(()=>window.amplifier?.getState()?.selectedSessionId&&window.amplifier.getShellState()?.effectiveComposition);
  const fixtureState=await (await page.request.get(url+'/fixture/context')).json();
  const action=(action,args)=>page.evaluate(([action,args])=>window.amplifier.dispatch(action,args),[action,args]);
@@ -37,8 +35,17 @@ try{
  record('native compact Canvas current-document control, no superseded modal');
  assert.ok(requests.length===1);record('sidebar did not read history or prompt bodies before open');
  const initial=await panel.getAttribute('data-selected-call');assert.ok(initial.startsWith('llm:'));
- assert.equal(await panel.locator('.a-context-stack').innerText(),'');record('clean bar has no painted numeric labels');
+ // Elevated composition bar & legend are immediately visible without expanding <details>.
+ assert.equal(await panel.locator('.a-context-stack').innerText(),'');record('elevated clean bar has no painted numeric labels');
  await expect(panel.locator('.a-context-legend')).toContainText('of known text');
+ // Explorer and Limits & diagnostics are genuinely separate views (never rendered together).
+ await panel.getByRole('button',{name:'Limits & diagnostics',exact:true}).click();
+ await expect(panel.locator('.a-context-diagnostics')).toBeVisible();
+ await expect(panel.locator('.a-context-explore')).toHaveCount(0);
+ await panel.getByRole('button',{name:'Explorer',exact:true}).click();
+ await expect(panel.locator('.a-context-explore')).toBeVisible();
+ await expect(panel.locator('.a-context-diagnostics')).toHaveCount(0);
+ record('Explorer and Limits & diagnostics render as two separate views');
  await page.getByRole('button',{name:'Focus canvas',exact:true}).click();
  await expect(canvas).toHaveAttribute('data-navigation','tabs');
  await expect(canvas.getByRole('tab',{name:'Context inspector',exact:true})).toHaveAttribute('aria-selected','true');
@@ -46,9 +53,14 @@ try{
  await page.screenshot({path:path.join(artifacts,'overview-light.png'),fullPage:true,animations:'disabled'});
  await panel.locator('.a-context-category').filter({hasText:'Instructions & files'}).click();
  await panel.locator('.a-context-item').filter({hasText:'AGENTS.md'}).click();
- await expect(panel.getByLabel('Captured text')).toContainText('Keep original documents.');
+ await expect(panel.getByLabel('Captured text',{exact:true})).toContainText('Keep original documents.');
+ await expect(panel.getByRole('button',{name:'Copy item text',exact:true})).toBeVisible();
+ await expect(panel.getByRole('button',{name:'Raw source',exact:true})).toBeVisible();
+ await panel.getByRole('button',{name:'Raw source',exact:true}).click();
+ await expect(panel.getByRole('button',{name:'Raw source',exact:true})).toHaveAttribute('aria-pressed','true');
+ await panel.getByRole('button',{name:'Raw source',exact:true}).click();
  await expect(panel.locator('.a-context-share').nth(0)).toContainText('of known text in this category');
- await expect(panel.locator('.a-context-share').nth(1)).toContainText('of all known text in this request');record('category, selected captured file, both denominators and verbatim reader');
+ await expect(panel.locator('.a-context-share').nth(1)).toContainText('of all known text in this request');record('category, selected captured file, formatted/raw toggle, copy, and denominators');
  assert.ok(requests.at(-1).callId===initial&&requests.at(-1).itemId!=null);record('selected text call is identity bound');
  await expect(panel.locator('.a-context-reader h3')).toHaveText('AGENTS.md');
  await panel.getByText('Provenance, bytes & measurement',{exact:true}).click();await expect(panel.locator('.a-context-reader')).toContainText('/synthetic/source-store/objects/');
@@ -56,9 +68,10 @@ try{
  await page.screenshot({path:path.join(artifacts,'desktop-light.png'),fullPage:true,animations:'disabled'});
  const search=panel.getByRole('searchbox');await search.fill('no-such-item');await expect(panel.getByText('No matching items. Try another name.')).toBeVisible();await search.fill('');record('empty search does not renormalize percentages');
  await panel.getByRole('button',{name:'All categories',exact:true}).click();await panel.locator('.a-context-category').filter({hasText:'Conversation & results'}).click();
- await panel.locator('.a-context-item').filter({hasText:'User 2'}).click();await expect(panel.getByRole('button',{name:'Next page'})).toBeEnabled();await panel.getByRole('button',{name:'Next page'}).click();await expect(panel.locator('.a-context-pagination')).toContainText('6001');record('selected content is paginated');
- // Use the actual native divider, then full-window mode; resizing must not
- // restart reads, reset pagination, or turn a narrow pane into a clipped split.
+ await panel.locator('.a-context-item').filter({hasText:'User 2'}).click();
+ await expect(panel.getByLabel('Captured text',{exact:true})).toContainText('Compare the rollout alternatives');
+ assert.equal(await panel.locator('.a-context-pagination').count(),0);record('normal-sized item loads completely in one read without dead pagination');
+ // Native divider + full-window resize retain selection without extra reads.
  await page.getByRole('button',{name:'Exit canvas focus',exact:true}).click();
  const divider=page.getByRole('separator',{name:'Resize canvas'});
  await divider.focus();await divider.press('Home');
@@ -66,7 +79,7 @@ try{
  const readsBeforeResize=requests.length,geometry=[];
  for(const key of ['End','Home','End']){
   await divider.press(key);
-  await expect(panel.locator('.a-context-pagination')).toContainText('6001');
+  await expect(panel.getByLabel('Captured text',{exact:true})).toContainText('Compare the rollout alternatives');
   geometry.push(await panel.evaluate(el=>({width:el.clientWidth,scroll:el.scrollWidth,columns:getComputedStyle(el.querySelector('.a-context-explore')).gridTemplateColumns})));
  }
  await page.getByRole('button',{name:'Focus canvas',exact:true}).click();
@@ -78,7 +91,7 @@ try{
  await writeFile(path.join(artifacts,'resize-geometry.json'),JSON.stringify({geometry,panes,readsBeforeResize,readsAfterResize:requests.length},null,2));
  await panel.locator('.a-context-reader').scrollIntoViewIfNeeded();
  await page.screenshot({path:path.join(artifacts,'wide-reader.png'),fullPage:true,animations:'disabled'});
- record('native keyboard resize and full-width master/detail retain request/item/page without reads');
+ record('native keyboard resize and full-width master/detail retain request/item without reads');
  await page.setViewportSize({width:390,height:844});
  await presentation({scheme:'dark'});
  await expect(page.locator('#amp-one')).toHaveAttribute('data-theme-scheme','dark');
@@ -86,58 +99,52 @@ try{
  assert.ok(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth));
  await page.screenshot({path:path.join(artifacts,'narrow-dark-reader.png'),fullPage:true,animations:'disabled'});record('390px content has no horizontal overflow');
  await page.setViewportSize({width:320,height:740});
- await expect(panel.locator('.a-context-pagination')).toContainText('6001');
  await panel.getByRole('heading',{name:'User 2',exact:true}).scrollIntoViewIfNeeded();
  assert.ok(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth));
  await expect(panel.locator('.a-context-nav')).not.toBeVisible();
  await page.screenshot({path:path.join(artifacts,'mobile-320-reader.png'),fullPage:true,animations:'disabled'});
  await page.setViewportSize({width:390,height:844});
- record('320px and 390px container single-column preserves paged reader');
- await panel.getByRole('button',{name:'Back to items'}).click();await expect(panel.locator('.a-context-item').first()).toBeFocused();record('keyboard return focus');
- await panel.locator('.a-context-item').first().press('/');await expect(search).toBeFocused();record('slash focuses search');
- const ensureSummary=async()=>{const btn=panel.getByRole('button',{name:'Expand request summary',exact:true});if(await btn.isVisible())await btn.click()};
+ record('320px and 390px container single-column preserves reader');
+ await panel.getByRole('button',{name:'Back to items'}).click();await expect(panel.locator('.a-context-item').filter({hasText:'User 2'})).toBeFocused();record('keyboard return focus');
+ await panel.locator('.a-context-item').filter({hasText:'User 2'}).press('/');await expect(search).toBeFocused();record('slash focuses search');
+ await panel.getByRole('button',{name:'Expand request summary',exact:true}).click();
  let failRead=true;
  await page.route('**/api/actions',async route=>{const payload=route.request().postDataJSON();if(failRead&&payload?.action==='context.inspect'){failRead=false;await route.abort('failed')}else await route.continue()});
- await ensureSummary();
- await panel.getByRole('button',{name:'Refresh',exact:true}).click();await expect(panel.getByRole('alert')).toBeVisible();
+ await panel.getByRole('button',{name:'Refresh',exact:true}).click();await expect(panel.getByRole('alert').first()).toBeVisible();
  await expect(panel).toHaveAttribute('data-selected-call',initial);
  await page.unrouteAll({behavior:'wait'});await panel.getByRole('button',{name:'Try again',exact:true}).click();await expect(panel.getByRole('alert')).toHaveCount(0);record('manual refresh error retains exact useful view and retry recovers');
- await page.request.post(url+'/fixture/context',{data:{scenario:'partial'}});await ensureSummary();await panel.getByRole('button',{name:'Refresh',exact:true}).click();
- await ensureSummary();
+ await page.request.post(url+'/fixture/context',{data:{scenario:'partial'}});await panel.getByRole('button',{name:'Refresh',exact:true}).click();
  await expect(panel).not.toHaveAttribute('data-selected-call',initial);await expect(panel).toContainText('Model window unknown');
- await panel.locator('.a-context-category').filter({hasText:'Instructions & files'}).click();await panel.locator('.a-context-item').first().click();await expect(panel).toContainText('No current file is substituted.');assert.equal(await panel.getByLabel('Captured text').count(),0);record('new no-record cycle has real estimates, unknown window and no body');
+ await panel.locator('.a-context-category').filter({hasText:'Instructions & files'}).click();await panel.locator('.a-context-item').first().click();await expect(panel).toContainText('No current file is substituted.');assert.equal(await panel.getByLabel('Captured text',{exact:true}).count(),0);record('new no-record cycle has real estimates, unknown window and no body');
  await page.screenshot({path:path.join(artifacts,'narrow-partial.png'),fullPage:true,animations:'disabled'});
  await panel.getByRole('button',{name:'Back to items'}).click();
  const after=await (await page.request.get(url+'/fixture/context')).json();assert.equal(after.providerCalls,2);record('reads and refresh made no provider calls');
- await page.request.post(url+'/fixture/context',{data:{scenario:'unicode'}});await ensureSummary();await panel.getByRole('button',{name:'Refresh',exact:true}).click();
+ await page.request.post(url+'/fixture/context',{data:{scenario:'unicode'}});
+ await panel.getByRole('button',{name:'Expand request summary',exact:true}).click();
+ await panel.getByRole('button',{name:'Refresh',exact:true}).click();
  await panel.locator('.a-context-category').filter({hasText:'Conversation & results'}).click();await panel.locator('.a-context-item').filter({hasText:'User 2'}).click();
- await expect(panel.locator('.a-context-pagination')).toContainText('1–6000 of 10000');
- await panel.getByRole('button',{name:'Next page'}).click();await expect(panel.locator('.a-context-pagination')).toContainText('6001–10000 of 10000');record('astral characters retain Unicode page ranges');
- await ensureSummary();
+ await expect(panel.getByLabel('Captured text',{exact:true})).toContainText('😀😀😀');record('astral characters render cleanly in single read');
+ await panel.getByRole('button',{name:'Expand request summary',exact:true}).click();
  await page.request.post(url+'/fixture/context',{data:{scenario:'known-window-no-usage'}});await panel.getByRole('button',{name:'Refresh',exact:true}).click();
- await ensureSummary();
  await expect(panel.locator('.a-context-capacity')).toContainText('Model window 8,000');
  await expect(panel.locator('.a-context-capacity')).toContainText('Input usage unavailable');
  await expect(panel.locator('.a-context-capacity-track')).toHaveCount(0);record('known model window remains visible with missing usage and no invented fraction');
  let release,entered;const gate=new Promise(resolve=>{release=resolve}),held=new Promise(resolve=>{entered=resolve});let delay=true;
  await page.route('**/api/actions',async route=>{const payload=route.request().postDataJSON();if(delay&&payload?.action==='context.inspect'){delay=false;const response=await route.fetch();entered();await gate;await route.fulfill({response})}else await route.continue()});
- await ensureSummary();
  await panel.getByRole('button',{name:'Refresh',exact:true}).click();await held;
  await action('session.select',{id:fixtureState.emptyId});await action('canvas.show',{kind:'context-inspector',sessionId:fixtureState.emptyId});
- await expect(panel.getByRole('heading',{name:'No completed request observation'})).toBeVisible();assert.equal(await panel.getByLabel('Captured text').count(),0);record('cross-chat empty state does not retain old reader');
+ await expect(panel.getByRole('heading',{name:'No completed request observation'})).toBeVisible();assert.equal(await panel.getByLabel('Captured text',{exact:true}).count(),0);record('cross-chat empty state does not retain old reader');
  release();await page.unrouteAll({behavior:'wait'});await expect(panel.getByRole('heading',{name:'No completed request observation'})).toBeVisible();record('late previous-chat response cannot replace new selection');
  await page.setViewportSize({width:1440,height:1100});await presentation({scheme:'light'});
  await page.screenshot({path:path.join(artifacts,'empty-light.png'),fullPage:true,animations:'disabled'});
  await action('session.select',{id:fixtureState.sessionId});await action('canvas.select',{id:inspectorId});
  await panel.locator('.a-context-category').filter({hasText:'Conversation & results'}).click();
  await panel.locator('.a-context-item').filter({hasText:'User 2'}).click();
- await panel.getByRole('button',{name:'Next page'}).click();
- await expect(panel.locator('.a-context-pagination')).toContainText('6001');
  await page.getByRole('tab',{name:'Keep this document',exact:true}).click();
  await expect(page.locator('.a-canvas-workspace')).toContainText('Original document');
  await page.getByRole('tab',{name:'Context inspector',exact:true}).click();
  await expect(panel).toBeVisible();
- await expect(panel.locator('.a-context-pagination')).toContainText('6001');
+ await expect(panel.locator('.a-context-reader h3')).toHaveText('User 2');
  await page.locator('#canvas-toggle').click();
  await expect(panel).not.toBeVisible();
  await page.getByRole('button',{name:'Open canvas',exact:true}).click();

@@ -573,8 +573,7 @@ class SurfaceProvider:
             raise
         ticket = capture.observe(capture.begin_fit, self, request, cached, request_options, kwargs)
         try:
-            with capture.fitting(ticket, self.original, cached):
-                decision = await self._budget(budget, cached, request_options=request_options, **kwargs)
+            decision = await self._budget(budget, cached, request_options=request_options, **kwargs)
             capture.finish_fit(ticket, decision)
             return decision
         except BaseException:
@@ -596,7 +595,6 @@ class SurfaceProvider:
                 self._overflow_feedback.forget(request)
                 from . import provider_capture as capture
                 ticket = capture.observe(capture.take, self, request)
-                trace = capture.observe(capture.describe_take, self, request, ticket)
                 projection = []
                 try:
                     request = await self._prepare(request, commit=True, projection_out=projection,
@@ -618,7 +616,7 @@ class SurfaceProvider:
                     token = WORK_ATTEMPT.set((self.delivery, attempt) if attempt else None)
                     try:
                         from .request_projection import dispatch as projection_dispatch
-                        with projection_dispatch(self.original, request, *projection, kwargs), capture.dispatch(ticket, self.original, request, trace):
+                        with projection_dispatch(self.original, request, *projection, kwargs), capture.dispatch(ticket, self.original, request):
                             return await operation()
                     finally:
                         WORK_ATTEMPT.reset(token)
@@ -692,8 +690,7 @@ class SurfaceProvider:
                 try:
                     if require_measurement and _accepts_exact_count(method):
                         kwargs['require_measurement'] = True
-                    with capture.fitting(ticket, self.original, request):
-                        decision = await actual(method, request, request_options=request_options, **kwargs)
+                    decision = await actual(method, request, request_options=request_options, **kwargs)
                     capture.finish_fit(ticket, decision)
                     return decision
                 except BaseException:
@@ -711,7 +708,6 @@ class SurfaceProvider:
         self._overflow_feedback.forget(request)
         from . import provider_capture as capture
         ticket = capture.observe(capture.take, self, request)
-        trace = capture.observe(capture.describe_take, self, request, ticket)
         projection = []
         try:
             request = await self._prepare(request, commit=True, projection_out=projection,
@@ -732,7 +728,7 @@ class SurfaceProvider:
                                                    kwargs, kwargs, self.original)
         try:
             from .request_projection import dispatch as projection_dispatch
-            with projection_dispatch(self.original, request, *projection, kwargs), capture.dispatch(ticket, self.original, request, trace):
+            with projection_dispatch(self.original, request, *projection, kwargs), capture.dispatch(ticket, self.original, request):
                 if observe_dispatch is not None:
                     observe_dispatch(request)
                 response = await self.original.complete(request, **kwargs)

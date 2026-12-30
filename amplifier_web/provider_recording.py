@@ -66,57 +66,68 @@ def apply_provider_recording(plan, *, enabled=None, home=None):
     return plan
 
 
-def redact_request(value, *, limit=MAX_CAPTURE_CHARS):
-    """Bound stored content and scrub recognizable secrets before CI sees it."""
+def make_redactor():
+    """Compile one secret snapshot reusable across multiple items in a single capture."""
     from .worker_diagnostics import diagnostic_redactor
     from .provider_recording_media import child_context, element_context, fingerprint
     redact_diagnostic = diagnostic_redactor()
-    remaining, truncated = limit, False
-    def visit(item, depth=0, context=None):
-        nonlocal remaining, truncated
-        if remaining <= 0 or depth > 24:
-            truncated = True
-            return '[capture limit]'
-        remaining -= 16
-        image = fingerprint(item, context)
-        if image is not None:
-            return visit(image, depth + 1)
-        if isinstance(item, str):
-            # Scrub a bounded window, including a small lookahead for a token
-            # spanning the cutoff. Never copy an unbounded inline image/audio.
-            window = item[:max(0, remaining) + 512]
-            safe = redact_diagnostic(window)
-            safe = _TOKEN_ASSIGNMENT.sub(r'\1"[REDACTED]"', safe)
-            if len(item) > remaining or len(safe) > remaining:
+
+    def redact(value, *, limit=MAX_CAPTURE_CHARS):
+        remaining, truncated = limit, False
+
+        def visit(item, depth=0, context=None):
+            nonlocal remaining, truncated
+            if remaining <= 0 or depth > 24:
                 truncated = True
-                safe = safe[:max(0, remaining)] + '[capture limit]'
-            remaining -= len(safe)
-            return safe
-        if isinstance(item, dict):
-            result = {}
-            for key, child in item.items():
-                if remaining <= 0:
+                return '[capture limit]'
+            remaining -= 16
+            image = fingerprint(item, context)
+            if image is not None:
+                return visit(image, depth + 1)
+            if isinstance(item, str):
+                # Scrub a bounded window, including a small lookahead for a token
+                # spanning the cutoff. Never copy an unbounded inline image/audio.
+                window = item[:max(0, remaining) + 512]
+                safe = redact_diagnostic(window)
+                safe = _TOKEN_ASSIGNMENT.sub(r'\1"[REDACTED]"', safe)
+                if len(item) > remaining or len(safe) > remaining:
                     truncated = True
-                    result['__capture_limit__'] = True
-                    break
-                name = redact_diagnostic(str(key)[:200])
-                remaining -= len(name)
-                result[name] = '[REDACTED]' if _SECRET_KEY.search(name) else visit(child, depth + 1, child_context(item, key, context))
-            return result
-        if isinstance(item, (list, tuple)):
-            result = []
-            for child in item:
-                if remaining <= 0:
-                    truncated = True
-                    result.append('[capture limit]')
-                    break
-                result.append(visit(child, depth + 1, element_context(context)))
-            return result
-        if item is None or isinstance(item, (bool, int, float)):
-            return item
-        return '[unsupported capture value]'
-    result = visit(value, context='root')
-    return result, truncated
+                    safe = safe[:max(0, remaining)] + '[capture limit]'
+                remaining -= len(safe)
+                return safe
+            if isinstance(item, dict):
+                result = {}
+                for key, child in item.items():
+                    if remaining <= 0:
+                        truncated = True
+                        result['__capture_limit__'] = True
+                        break
+                    name = redact_diagnostic(str(key)[:200])
+                    remaining -= len(name)
+                    result[name] = '[REDACTED]' if _SECRET_KEY.search(name) else visit(child, depth + 1, child_context(item, key, context))
+                return result
+            if isinstance(item, (list, tuple)):
+                result = []
+                for child in item:
+                    if remaining <= 0:
+                        truncated = True
+                        result.append('[capture limit]')
+                        break
+                    result.append(visit(child, depth + 1, element_context(context)))
+                return result
+            if item is None or isinstance(item, (bool, int, float)):
+                return item
+            return '[unsupported capture value]'
+
+        result = visit(value, context='root')
+        return result, truncated
+
+    return redact
+
+
+def redact_request(value, *, limit=MAX_CAPTURE_CHARS):
+    """Bound stored content and scrub recognizable secrets before CI sees it."""
+    return make_redactor()(value, limit=limit)
 
 
 _REQUEST_INFO_SCALARS = (
