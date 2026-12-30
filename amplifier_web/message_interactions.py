@@ -44,17 +44,25 @@ def message(session, identity):
 
 def matches_native_terminal(session, event, native):
     """Verify a generation's exact saved checkpoint anchor against this native row."""
-    from amplifier_operations.coordination import fingerprint
     native_id = session.get("runtimeSessionId") or session.get("nativeIdentity") or session["id"]
     anchor = event.get("nativeTerminal")
-    if not isinstance(anchor, dict):
+    if (event.get("event") != "generation.finished"
+            or event.get("sessionId") != session["id"] or event.get("rootSessionId") != session["id"]
+            or not isinstance(anchor, dict)
+            or anchor.get("messageId") != native["id"]
+            or anchor.get("nativeIndex") != native["nativeIndex"]
+            or anchor.get("rootSessionId") != native_id
+            or anchor.get("generationId") != event.get("generation_id")):
         return False
+    from amplifier_operations.coordination import fingerprint
     if "nativeText" in anchor:
-        native_text_ok = anchor.get("nativeText") == native["text"]
+        if anchor.get("nativeText") != native["text"]:
+            return False
     elif isinstance(anchor.get("nativeTextDigest"), str):
-        native_text_ok = anchor["nativeTextDigest"] == fingerprint(native["text"])
+        if anchor["nativeTextDigest"] != fingerprint(native["text"]):
+            return False
     else:
-        native_text_ok = False
+        return False
     if "text" in event:
         if not isinstance(event["text"], str):
             return False
@@ -65,14 +73,7 @@ def matches_native_terminal(session, event, native):
         text_digest = event["textDigest"]
     else:
         text_digest = fingerprint("")
-    return (event.get("event") == "generation.finished"
-        and event.get("sessionId") == session["id"] and event.get("rootSessionId") == session["id"]
-        and anchor.get("messageId") == native["id"]
-        and anchor.get("nativeIndex") == native["nativeIndex"]
-        and native_text_ok
-        and anchor.get("rootSessionId") == native_id
-        and anchor.get("generationId") == event.get("generation_id")
-        and anchor.get("textDigest") == text_digest)
+    return anchor.get("textDigest") == text_digest
 
 
 def terminal_aliases(session, native, current, *, events=None, require_refs=True):

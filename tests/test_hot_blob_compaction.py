@@ -5,10 +5,11 @@ import json
 from pathlib import Path
 
 from amplifier_operations.coordination import fingerprint
+from test_service import Runtime
+
 from amplifier_web import browser_detail, history_query, message_interactions, session_projection
 from amplifier_web.automatic_history import display_identity
 from amplifier_web.service import AppService
-from test_service import Runtime
 
 
 def _make_generation_finished(session: dict, index: int, text: str, *, native_text: str | None = None) -> dict:
@@ -100,7 +101,8 @@ async def test_service_compacts_generations_in_ram_and_disk_while_preserving_rec
         session["messages"] = []
 
         replies = []
-        for i in range(8):
+        total_turns = session_projection.RECENT_RESIDENT_GENERATIONS + 4
+        for i in range(total_turns):
             reply = f"Turn {i} full response " + ("A" * 16_000)
             replies.append(reply)
             session["messages"].append(
@@ -126,19 +128,53 @@ async def test_service_compacts_generations_in_ram_and_disk_while_preserving_rec
             finished = _make_generation_finished(session, i, reply)
             await app.on_runtime_event("runtime.generation", finished)
 
-        # In RAM: only the latest RECENT_RESIDENT_GENERATIONS (2) finished entries keep prose.
-        finished_in_ram = [g for g in session["generations"] if g.get("event") == "generation.finished"]
-        assert len(finished_in_ram) == 8
-        for old in finished_in_ram[:-2]:
+        # Emit child-session finishes — they must NOT evict root resident generations.
+        for j in range(4):
+            await app.on_runtime_event(
+                "runtime.generation",
+                {
+                    "event": "generation.finished",
+                    "sessionId": f"child-{j}",
+                    "rootSessionId": sid,
+                    "generation_id": f"child-gen-{j}",
+                    "input_ids": [f"child-in-{j}"],
+                    "text": "child text " * 200,
+                },
+            )
+
+        # In RAM: only the latest RECENT_RESIDENT_GENERATIONS root finished entries keep prose.
+        root_finished_in_ram = [
+            g for g in session["generations"]
+            if g.get("event") == "generation.finished" and g.get("sessionId") == sid
+        ]
+        keep = session_projection.RECENT_RESIDENT_GENERATIONS
+        assert len(root_finished_in_ram) == total_turns
+        for old in root_finished_in_ram[:-keep]:
             assert "text" not in old
             assert "nativeText" not in old["nativeTerminal"]
             assert isinstance(old.get("textDigest"), str)
             assert isinstance(old["nativeTerminal"].get("nativeTextDigest"), str)
-        for recent in finished_in_ram[-2:]:
+        for recent in root_finished_in_ram[-keep:]:
             assert isinstance(recent.get("text"), str)
             assert isinstance(recent["nativeTerminal"].get("nativeText"), str)
+        child_finished = [g for g in session["generations"] if g.get("sessionId", "").startswith("child-")]
+        assert len(child_finished) == 4
+        for child in child_finished:
+            assert "text" not in child
 
-        # Browser projection strips BOTH text and nativeText even for the latest 2 generations.
+        # Delayed wait_for_response() and VoiceCall.recorded_generation() still recover exact text
+        # for compacted older root generations (turn 0, evicted past RECENT_RESIDENT_GENERATIONS).
+        waited = await app.wait_for_response(sid, input_id="in-0", timeout=5)
+        assert waited["text"] == replies[0]
+        from amplifier_web.voice import VoiceCall
+
+        voice_stub = object.__new__(VoiceCall)
+        voice_stub.service = app
+        voice_stub.session_id = sid
+        recovered_voice = voice_stub.recorded_generation({"generation_id": "gen-0"})
+        assert recovered_voice["text"] == replies[0]
+
+        # Browser projection strips BOTH text and nativeText even for the latest resident generations.
         projected = browser_detail.project(session)
         for row in projected["generations"]:
             assert "text" not in row
@@ -147,21 +183,21 @@ async def test_service_compacts_generations_in_ram_and_disk_while_preserving_rec
 
         # history_query snapshot compacts _historyFinals (no multi-KB prose copied).
         hq_snap = history_query._read_snapshot(session)
-        assert len(hq_snap["_historyFinals"]) == 8
+        assert len(hq_snap["_historyFinals"]) == total_turns
         for row in hq_snap["_historyFinals"]:
             assert "text" not in row
             assert "nativeText" not in row["nativeTerminal"]
 
-        # On disk ($viewPayload + view.json): ALL 8 generations are compacted (zero prose persisted).
+        # On disk ($viewPayload + view.json): ALL generations are compacted (zero prose persisted).
         view_file = session_projection.view_path(app.data_dir, session)
         persisted_view = json.loads(view_file.read_text(encoding="utf-8"))
-        assert len(persisted_view["generations"]) == 16
+        assert len(persisted_view["generations"]) == total_turns * 2 + 4
         for row in persisted_view["generations"]:
             assert "text" not in row
             if isinstance(row.get("nativeTerminal"), dict):
                 assert "nativeText" not in row["nativeTerminal"]
-        # Persisted view.json must be dramatically smaller than 8 * 2 * 16 KiB (~256 KiB).
-        assert view_file.stat().st_size < 32_000
+        # Persisted view.json must be dramatically smaller than total_turns * 2 * 16 KiB (~384 KiB).
+        assert view_file.stat().st_size < 40_000
 
         # Restarting AppService from SQLite/$viewPayload still reconciles EVERY turn via terminal_aliases!
         messages_snapshot = list(session["messages"])
@@ -176,14 +212,18 @@ async def test_service_compacts_generations_in_ram_and_disk_while_preserving_rec
                     "role": "assistant",
                     "text": replies[i],
                 }
-                for i in range(8)
+                for i in range(total_turns)
             ]
             aliases = message_interactions.terminal_aliases(
                 loaded_session, native_rows, messages_snapshot,
             )
-            assert len(aliases) == 8
-            for i in range(8):
+            assert len(aliases) == total_turns
+            for i in range(total_turns):
                 assert aliases[native_rows[i]["id"]]["id"] == f"web-msg-{i}"
+            # Even after restart (all generations compacted), wait_for_response recovers exact text.
+            loaded_session["messages"] = messages_snapshot
+            waited_after_restart = await restarted.wait_for_response(sid, input_id="in-0", timeout=5)
+            assert waited_after_restart["text"] == replies[0]
         finally:
             await restarted.close()
     finally:
@@ -250,5 +290,46 @@ async def test_runtime_events_persists_only_faults_and_cleans_legacy_routine_eve
             ("runtime.error", None),
             ("runtime.bridge", "completed"),
         ]
+
+        # Legacy mixed list (1 genuine fault + 50 noisy tool events) must NOT evict the old fault
+        # when a new fault arrives on either append path.
+        session["runtimeEvents"] = [
+            {"type": "runtime.error", "generationId": "old-fault", "error": "keep-me", "at": 1.0},
+            *[{"type": "runtime.tool", "phase": "pre", "tool": "bash", "at": 2.0 + i} for i in range(50)],
+        ]
+        await app.on_runtime_event(
+            "runtime.error",
+            {"sessionId": sid, "errorType": "RuntimeError", "error": "new-fault", "generationId": "new-fault"},
+        )
+        gen_ids = [e.get("generationId") for e in session["runtimeEvents"]]
+        assert "old-fault" in gen_ids and "new-fault" in gen_ids
+        assert all(session_projection.is_persisted_runtime_event(e) for e in session["runtimeEvents"])
     finally:
         await app.close()
+
+
+def test_matches_native_terminal_checks_cheap_scalars_before_hashing(monkeypatch):
+    import amplifier_operations.coordination as coord
+
+    session = {"id": "sess-lazy", "runtimeSessionId": "sess-lazy"}
+    target_native = {
+        "id": display_identity({"id": "sess-lazy"}, 999, "assistant", "target body"),
+        "nativeIndex": 999,
+        "role": "assistant",
+        "text": "target body",
+    }
+    non_matching = [
+        session_projection.compact_generation_event(_make_generation_finished(session, i, "x" * 20_000))
+        for i in range(100)
+    ]
+    calls = []
+    orig_fp = coord.fingerprint
+
+    def spy_fp(value):
+        calls.append(len(value))
+        return orig_fp(value)
+
+    monkeypatch.setattr(coord, "fingerprint", spy_fp)
+    for event in non_matching:
+        assert message_interactions.matches_native_terminal(session, event, target_native) is False
+    assert calls == [], f"non-matching generations must not hash: {len(calls)} calls"

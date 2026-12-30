@@ -1300,11 +1300,21 @@ class VoiceCall:
                 'content': [{'type': 'input_text', 'text': latest[1]}]}})
 
     def recorded_generation(self, event: dict) -> dict:
-        """The host's own finished record of this generation, which has its text."""
+        """The host's own finished record of this generation, with exact text recovered if compacted."""
+        from .session_projection import generation_response_text
         session = next((row for row in self.service.state.get('sessions', []) if row.get('id') == self.session_id), {})
-        return next((row for row in session.get('generations', [])
-                     if row.get('event') == 'generation.finished' and isinstance(row.get('text'), str)
-                     and row.get('generation_id') == event.get('generation_id')), event)
+        recorded = next(
+            (row for row in session.get('generations', [])
+             if row.get('event') == 'generation.finished'
+             and row.get('generation_id') == event.get('generation_id')),
+            None,
+        )
+        if recorded is None:
+            return event
+        if isinstance(recorded.get('text'), str):
+            return recorded
+        recovered = generation_response_text(session, recorded)
+        return {**recorded, 'text': recovered} if isinstance(recovered, str) else recorded
 
     async def announce_generations(self, snapshot: dict) -> None:
         if self.closed or self.closing:

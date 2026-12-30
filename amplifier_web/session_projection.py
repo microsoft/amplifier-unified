@@ -9,7 +9,7 @@ from .host.storage import SessionStore
 
 _VIEW_WITNESS_MAX = 512
 _VIEW_WITNESS: dict[tuple[int, str], tuple[int, int, int, bytes]] = {}
-RECENT_RESIDENT_GENERATIONS = 2
+RECENT_RESIDENT_GENERATIONS = 8
 MAX_PERSISTED_RUNTIME_EVENTS = 32
 _PERSISTED_RUNTIME_EVENT_TYPES = frozenset({'runtime.error', 'runtime.ended', 'runtime.bridge'})
 
@@ -44,16 +44,80 @@ def compact_generation_event(event):
     return compact
 
 
-def compact_resident_generations(generations: list, *, keep_recent: int = RECENT_RESIDENT_GENERATIONS) -> list:
-    """Keep the latest ``keep_recent`` finished generations uncompacted in RAM; compact earlier entries."""
+def compact_resident_generations(
+    generations: list, *, session_id: str | None = None, keep_recent: int = RECENT_RESIDENT_GENERATIONS,
+) -> list:
+    """Keep the latest ``keep_recent`` root finished generations uncompacted in RAM; compact earlier/child entries."""
     kept = 0
     for idx in range(len(generations) - 1, -1, -1):
         row = generations[idx]
-        if isinstance(row, dict) and row.get('event') == 'generation.finished' and kept < keep_recent:
+        is_root = (
+            session_id is None
+            or (
+                row.get('sessionId', session_id) == session_id
+                and row.get('rootSessionId', session_id) == session_id
+            )
+        )
+        if isinstance(row, dict) and row.get('event') == 'generation.finished' and is_root and kept < keep_recent:
             kept += 1
             continue
         generations[idx] = compact_generation_event(row)
     return generations
+
+
+def generation_response_text(session: dict, event: dict):
+    """Return the exact completion text for a generation event.
+
+    Uses ``event['text']`` when still resident; otherwise recovers the authoritative
+    assistant message(s) from ``session['messages']`` verified against ``event['textDigest']``.
+    """
+    if isinstance(event.get('text'), str):
+        return event['text']
+    gen_id = event.get('generation_id')
+    if not isinstance(gen_id, str) or not gen_id or not isinstance(session, dict):
+        return event.get('text')
+    messages = session.get('messages')
+    if not isinstance(messages, list):
+        return event.get('text')
+    from amplifier_operations.coordination import fingerprint
+    expected_digest = event.get('textDigest') if isinstance(event.get('textDigest'), str) else None
+    candidates: list[str] = []
+    refs = event.get('finalMessageRefs')
+    if isinstance(refs, dict) and refs.get('version') == 1 and refs.get('generationId') == gen_id:
+        sequences = refs.get('sequences')
+        if isinstance(sequences, list) and sequences and all(type(s) is int for s in sequences):
+            by_seq: dict[int, str] = {}
+            for row in messages:
+                if not isinstance(row, dict) or row.get('role') != 'assistant' or row.get('generationId') != gen_id:
+                    continue
+                receipt = row.get('runtimeMessage')
+                seq = receipt.get('sequence') if isinstance(receipt, dict) else None
+                if type(seq) is int and isinstance(row.get('text'), str):
+                    by_seq[seq] = row['text']
+            parts = [by_seq[seq] for seq in sequences if seq in by_seq]
+            if len(parts) == len(sequences):
+                candidates.append('\n\n'.join(parts))
+                if len(parts) > 1:
+                    candidates.append('\n'.join(parts))
+    gen_texts = [
+        row['text'] for row in messages
+        if isinstance(row, dict) and row.get('role') == 'assistant'
+        and row.get('generationId') == gen_id and isinstance(row.get('text'), str)
+    ]
+    if gen_texts:
+        candidates.append(gen_texts[-1])
+        if len(gen_texts) > 1:
+            candidates.append('\n\n'.join(gen_texts))
+            candidates.append('\n'.join(gen_texts))
+    if expected_digest is not None:
+        for text in candidates:
+            if fingerprint(text) == expected_digest:
+                return text
+        if expected_digest == fingerprint(''):
+            return ''
+    elif candidates:
+        return candidates[0]
+    return event.get('text')
 
 
 def is_persisted_runtime_event(event) -> bool:
