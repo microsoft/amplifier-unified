@@ -56,8 +56,9 @@ async def _refresh_without_session(app: AppService):
 def test_chats_search_and_recall_policies_registered():
     assert 'chats.search' in ACTION_DEFINITIONS
     assert ACTION_POLICIES.get('chats.search', {}).get('access') == 'peer_read'
-    assert ACTION_POLICIES.get('recall.status', {}).get('access') == 'peer_read'
-    assert ACTION_POLICIES.get('recall.refresh', {}).get('access') == 'peer_read'
+    # recall.status and recall.refresh must NOT bypass Collaboration.route via peer_read
+    assert 'recall.status' not in ACTION_POLICIES
+    assert 'recall.refresh' not in ACTION_POLICIES
     assert 'chats.search' in SAFE_ACTIONS
     assert 'sessionId' not in ACTION_DEFINITIONS['chats.search'][1]['required']
     assert ACTION_DEFINITIONS['recall.status'][1]['required'] == []
@@ -263,11 +264,14 @@ async def test_partial_and_cold_index_coverage_honesty(tmp_path):
         assert cov_cold['indexingInProgress'] is False
         assert isinstance(cov_cold['notice'], str) and 'recall.refresh' in cov_cold['notice']
 
-        # 2. Partial index: index only title_hit (content_hit still unindexed)
+        # 2. Partial index: index only title_hit with its real current signature (content_hit still unindexed)
+        from amplifier_recall.store import digest
+        from amplifier_web.recall import source_signature
         row_title = app._session(title_hit)
+        title_sig = digest([source_signature(row_title), app.recall.metadata_rows(title_hit)])
         app.recall.store.replace(
             {'id': title_hit, 'title': row_title['title'], 'workspace': row_title['workspace']},
-            'sig-1', 'rev-1', row_title['messages'],
+            title_sig, 'rev-1', row_title['messages'],
         )
         partial = (await app.dispatch('chats.search', {'query': 'obsidian', 'scope': 'all'}))['result']
         assert [item['sessionId'] for item in partial['items']] == [title_hit]
@@ -527,4 +531,210 @@ async def test_chats_search_plain_text_snippet_and_deleted_chat_excluded(tmp_pat
         assert 'beryl' in snippet.lower()
     finally:
         await app.close()
+
+
+async def test_recall_status_and_refresh_agent_auth_guards(tmp_path):
+    ws = tmp_path / 'auth-ws'
+    ws.mkdir()
+    app = AppService(tmp_path / 'app', workspace=ws, runtime=Runtime())
+    try:
+        sid_a, _ = await _make_chat(app, title='Agent A', text='Alpha notes.')
+        sid_b, _ = await _make_chat(app, title='Agent B', text='Beta notes.')
+
+        # Unauthenticated agent calls (no caller_session_id) must fail closed with 403
+        for act in ('recall.status', 'recall.refresh'):
+            with pytest.raises(AppError) as exc_unauth:
+                await app.dispatch(act, {}, origin='agent', caller_session_id=None)
+            assert exc_unauth.value.status == 403
+
+            # Forged target sessionId != caller_session_id must fail closed with 403
+            with pytest.raises(AppError) as exc_forged:
+                await app.dispatch(act, {'sessionId': sid_b}, origin='agent', caller_session_id=sid_a)
+            assert exc_forged.value.status == 403
+
+            # Valid same-caller agent call succeeds
+            ok = await app.dispatch(act, {'sessionId': sid_a}, origin='agent', caller_session_id=sid_a)
+            assert ok['accepted'] is True
+            if act == 'recall.refresh' and app.recall.task is not None:
+                await app.recall.task
+
+            # Valid sessionless UI call succeeds
+            app.state['selectedSessionId'] = None
+            ui_ok = await app.dispatch(act, {}, origin='ui')
+            assert ui_ok['accepted'] is True
+            if act == 'recall.refresh' and app.recall.task is not None:
+                await app.recall.task
+    finally:
+        await app.close()
+
+
+async def test_chats_search_prevents_toctou_leak_when_session_moves_during_fts(tmp_path, monkeypatch):
+    ws_a = tmp_path / 'toctou-a'
+    ws_b = tmp_path / 'toctou-b'
+    ws_a.mkdir()
+    ws_b.mkdir()
+    app = AppService(tmp_path / 'app', workspace=ws_a, runtime=Runtime())
+    try:
+        ws_a_id = app.state['workspaces'][0]['id']
+        ws_b_id = await _add_workspace(app, ws_b, 'ToctouBeta')
+
+        moving_id, _ = await _make_chat(
+            app,
+            title='Notes',
+            text='Rare garnet token inside moving conversation.',
+            workspace_id=ws_a_id,
+        )
+        caller_id, _ = await _make_chat(
+            app,
+            title='Caller',
+            text='Caller chat in workspace A.',
+            workspace_id=ws_a_id,
+        )
+        await _refresh_without_session(app)
+        await app.dispatch('workspace.select', {'id': ws_a_id})
+
+        original_search = app.recall.store.search
+        loop = asyncio.get_running_loop()
+        moved_event = None
+
+        def _move_on_main_loop(done_evt):
+            row = next(s for s in app.state['sessions'] if s['id'] == moving_id)
+            row['workspace'] = str(ws_b)
+            row['workspaceId'] = ws_b_id
+            app._publish()
+            done_evt.set()
+
+        import threading
+        moved = False
+
+        def search_while_moving(query, allowed, offset=0, limit=20):
+            nonlocal moved
+            result = original_search(query, allowed, offset, limit)
+            if not moved:
+                moved = True
+                done_evt = threading.Event()
+                loop.call_soon_threadsafe(_move_on_main_loop, done_evt)
+                assert done_evt.wait(timeout=5)
+            return result
+
+        monkeypatch.setattr(app.recall.store, 'search', search_while_moving)
+
+        # UI workspace-scoped search must NOT leak the moved session
+        res = (await app.dispatch('chats.search', {'query': 'garnet', 'scope': 'workspace', 'workspaceId': ws_a_id}))['result']
+        assert moved is True
+        assert res['items'] == []
+        assert res['total'] == 0
+
+        # Agent workspace-scoped search also enforces post-FTS isolation
+        row = next(s for s in app.state['sessions'] if s['id'] == moving_id)
+        row['workspace'] = str(ws_a)
+        row['workspaceId'] = ws_a_id
+        app._publish()
+        moved = False
+
+        agent_res = await app.app_bridge(
+            'dispatch',
+            {'action': 'chats.search', 'args': {'query': 'garnet', 'scope': 'workspace'}},
+            caller_id,
+        )
+        assert moved is True
+        assert agent_res['result']['items'] == []
+        assert agent_res['result']['total'] == 0
+    finally:
+        await app.close()
+
+
+async def test_chats_search_discloses_stale_messages_and_post_restart_unchecked_index(tmp_path):
+    ws = tmp_path / 'freshness-ws'
+    ws.mkdir()
+    app_dir = tmp_path / 'app'
+    app = AppService(app_dir, workspace=ws, runtime=Runtime())
+    try:
+        sid_1, _ = await _make_chat(app, title='First chat', text='Initial indexed content.')
+        sid_2, _ = await _make_chat(app, title='Second chat', text='Another indexed conversation.')
+        await _refresh_without_session(app)
+
+        # Baseline: fresh & complete
+        fresh = (await app.dispatch('chats.search', {'query': 'emerald', 'scope': 'all'}))['result']
+        assert fresh['items'] == []
+        assert fresh['coverage']['complete'] is True
+        assert fresh['coverage']['notice'] is None
+
+        # (a) Append a new unindexed message to an already-indexed chat
+        row = app._session(sid_1)
+        app._message(row, 'user', 'Brand new unindexed emerald keyword', 'text', inputOrigin='ui')
+        app._publish()
+
+        stale = (await app.dispatch('chats.search', {'query': 'emerald', 'scope': 'all'}))['result']
+        assert stale['items'] == []
+        assert stale['coverage']['complete'] is False
+        assert stale['coverage']['indexedSessions'] == 1
+        assert stale['coverage']['totalSessions'] == 2
+        assert stale['coverage']['unindexedSessions'] == 1
+        assert isinstance(stale['coverage']['notice'], str) and 'recall.refresh' in stale['coverage']['notice']
+    finally:
+        await app.close()
+
+    # (b) Restart AppService: recall.state['status'] resets to 'not_checked'
+    app2 = AppService(app_dir, workspace=ws, runtime=Runtime())
+    try:
+        assert app2.recall.state['status'] == 'not_checked'
+        restarted = (await app2.dispatch('chats.search', {'query': 'emerald', 'scope': 'all'}))['result']
+        assert restarted['items'] == []
+        assert restarted['coverage']['complete'] is False
+        assert isinstance(restarted['coverage']['notice'], str) and 'recall.refresh' in restarted['coverage']['notice']
+
+        # Even when all stored signatures match after restart, unchecked status must still disclose
+        await _refresh_without_session(app2)
+    finally:
+        await app2.close()
+
+    # (c) Clean restart when all sessions were already indexed before shutdown (no new edits):
+    # recall.state['status'] == 'not_checked' must still disclose unverified post-restart state
+    app3 = AppService(app_dir, workspace=ws, runtime=Runtime())
+    try:
+        assert app3.recall.state['status'] == 'not_checked'
+        restarted_clean = (await app3.dispatch('chats.search', {'query': 'emerald', 'scope': 'all'}))['result']
+        assert [row['sessionId'] for row in restarted_clean['items']] == [sid_1]
+        assert restarted_clean['coverage']['complete'] is False
+        assert restarted_clean['coverage']['status'] == 'not_checked'
+        assert isinstance(restarted_clean['coverage']['notice'], str)
+        assert 'recall.refresh' in restarted_clean['coverage']['notice']
+
+        # Refreshing restores complete=True
+        await _refresh_without_session(app3)
+        verified = (await app3.dispatch('chats.search', {'query': 'emerald', 'scope': 'all'}))['result']
+        assert [row['sessionId'] for row in verified['items']] == [sid_1]
+        assert verified['coverage']['complete'] is True
+        assert verified['coverage']['notice'] is None
+    finally:
+        await app3.close()
+
+
+async def test_chats_search_does_not_admit_or_decode_dormant_owners(tmp_path, monkeypatch):
+    ws = tmp_path / 'dormant-ws'
+    ws.mkdir()
+    app = AppService(tmp_path / 'app', workspace=ws, runtime=Runtime())
+    try:
+        sid_keep, _ = await _make_chat(app, title='Active chat', text='Active body.')
+        sid_dormant, _ = await _make_chat(app, title='Dormant jasper', text='Dormant jasper message.')
+        await _refresh_without_session(app)
+
+        # Evict sid_dormant from in-memory resident sessions so it is dormant in directory
+        app._save()
+        app.state['sessions'] = [row for row in app.state['sessions'] if row['id'] == sid_keep]
+        app.state['selectedSessionId'] = sid_keep
+        before = [row['id'] for row in app.state['sessions']]
+
+        monkeypatch.setattr(app, '_admit_session', lambda *a, **kw: pytest.fail('chats.search admitted a dormant owner'))
+        monkeypatch.setattr(app.directory, 'decode', lambda *a, **kw: pytest.fail('chats.search decoded a dormant owner'))
+
+        res = (await app.dispatch('chats.search', {'query': 'jasper', 'scope': 'all'}))['result']
+        assert [row['sessionId'] for row in res['items']] == [sid_dormant]
+        assert res['items'][0]['matchKind'] == 'both'
+        assert res['coverage']['complete'] is True
+        assert [row['id'] for row in app.state['sessions']] == before
+    finally:
+        await app.close()
+
 

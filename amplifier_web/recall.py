@@ -293,17 +293,23 @@ class Recall:
         try:
             if action in {'memory.configure', 'memory.create', 'memory.update', 'memory.delete'}:
                 return await self.mutation(action, args, origin, command_id, caller)
-            if action == 'recall.refresh':
+            if action in {'recall.refresh', 'recall.status'}:
+                requested_sid = args.get('sessionId')
+                if origin not in {'ui', 'user'}:
+                    if not caller:
+                        raise AppError('Recall actions require a registered calling conversation.', 403)
+                    if requested_sid and requested_sid != caller:
+                        raise AppError('Recall actions must identify the calling conversation.', 403)
                 async with self.app.lock:
-                    if args.get('sessionId'):
-                        self.app._session(args.get('sessionId'), hydrate=False)
-                    self.start()
-                await asyncio.sleep(0)
-                result = copy.deepcopy(self.state)
-            elif action == 'recall.status':
-                async with self.app.lock:
-                    if args.get('sessionId'):
-                        self.app._session(args.get('sessionId'), hydrate=False)
+                    target_sid = requested_sid or (caller if origin not in {'ui', 'user'} else None)
+                    if target_sid:
+                        self.app._session(target_sid, hydrate=False)
+                    if action == 'recall.refresh':
+                        self.start()
+                    else:
+                        result = copy.deepcopy(self.state)
+                if action == 'recall.refresh':
+                    await asyncio.sleep(0)
                     result = copy.deepcopy(self.state)
             else:
                 async with self.app.lock:

@@ -505,7 +505,6 @@ for _access, _actions in {
         "worktree.inspect", "worktree.list", "worktree.status", "worktree.check",
         "coordination.awareness", "coordination.intent.read",
         "chats.search",
-        "recall.status", "recall.refresh",
     },
     "domain_authoritative": {
         # Writes are admitted by configuration authority (model_defaults).
