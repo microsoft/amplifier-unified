@@ -47,6 +47,91 @@ LEGACY_LINKS = {"Amplifier Unified.lnk" if name == "Amplifier.lnk" else name: su
                 for name, suffix in LINKS.items()}
 REGISTRY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\AmplifierUnified-"
 
+# Official System.AppUserModel.* shell shortcut property keys (propkey.h).
+# All Start-menu shortcuts launch the same pythonw.exe binary; without distinct
+# AppUserModelIDs and ExcludeFromShowInNewInstall/StartPinOption on utility
+# shortcuts, Windows 11 Start Menu "Recently added" deduplicates them onto one
+# implicit pythonw.exe identity and can invoke a utility entry instead of
+# Amplifier.lnk (skipping launch() and the local TLS certificate trust dialog).
+_APP_USER_MODEL_FMTID = "9f4c2855-9f79-4b39-a8d0-e1d42de1d5f3"
+_IID_PROPERTY_STORE = "886d8eeb-8cf2-4446-8d02-cdba1dbdcf99"
+_PKEY_APP_USER_MODEL_ID = 5
+_PKEY_EXCLUDE_FROM_NEW_INSTALL = 8
+_PKEY_START_PIN_OPTION = 12
+_VT_BOOL = 11
+_VT_UI4 = 19
+_VT_LPWSTR = 31
+_VARIANT_TRUE = -1
+_START_PIN_NO_PIN_ON_INSTALL = 1
+_LINK_ROLES = {
+    "Amplifier.lnk": ("App", False),
+    "Amplifier status.lnk": ("Status", True),
+    "Stop Amplifier.lnk": ("Stop", True),
+    "Uninstall Amplifier.lnk": ("Uninstall", True),
+}
+
+
+class _GUID(C.Structure):
+    _fields_ = [("bytes", C.c_ubyte * 16)]
+
+
+class _PROPERTYKEY(C.Structure):
+    _fields_ = [("fmtid", _GUID), ("pid", C.c_uint32)]
+
+
+class _PROPVARIANT_VALUE(C.Union):
+    _fields_ = [
+        ("boolVal", C.c_short),
+        ("ulVal", C.c_uint32),
+        ("pwszVal", W.LPWSTR),
+        ("pad", C.c_void_p * 2),
+    ]
+
+
+class _PROPVARIANT(C.Structure):
+    _fields_ = [
+        ("vt", W.WORD),
+        ("wReserved1", W.WORD),
+        ("wReserved2", W.WORD),
+        ("wReserved3", W.WORD),
+        ("value", _PROPVARIANT_VALUE),
+    ]
+
+
+def _guid(text):
+    return _GUID((C.c_ubyte * 16).from_buffer_copy(uuid.UUID(text).bytes_le))
+
+
+def _property_key(fmtid, pid):
+    return _PROPERTYKEY(_guid(fmtid), pid)
+
+
+def _propvariant_lpwstr(text):
+    pv = _PROPVARIANT()
+    pv.vt = _VT_LPWSTR
+    pv.value.pwszVal = text
+    return pv
+
+
+def _propvariant_bool(flag):
+    pv = _PROPVARIANT()
+    pv.vt = _VT_BOOL
+    pv.value.boolVal = _VARIANT_TRUE if flag else 0
+    return pv
+
+
+def _propvariant_ui4(number):
+    pv = _PROPVARIANT()
+    pv.vt = _VT_UI4
+    pv.value.ulVal = number
+    return pv
+
+
+def shortcut_properties(root, name):
+    """Return (AppUserModelID, exclude_from_new_install) for one Start-menu entry."""
+    role, exclude = _LINK_ROLES[name]
+    return f"Amplifier.{role}.{identity(root)}", exclude
+
 
 def programs():
     if sys.platform != "win32":
@@ -95,41 +180,82 @@ def registration_values(root, version):
 
 @contextmanager
 def shell_link():
-    """A small typed IShellLinkW/IPersistFile owner; no arbitrary script bridge."""
+    """A small typed IShellLinkW/IPersistFile/IPropertyStore owner; no arbitrary script bridge."""
     ole = C.OleDLL("ole32")
     ole.CoInitializeEx.argtypes = [C.c_void_p, W.DWORD]
     ole.CoInitializeEx.restype = C.c_long
     status = ole.CoInitializeEx(None, 2)
     if status not in (0, 1):
         raise OSError("The Windows shell COM apartment could not be initialized.")
-    class GUID(C.Structure):
-        _fields_ = [("bytes", C.c_ubyte * 16)]
-    def guid(text):
-        return GUID((C.c_ubyte * 16).from_buffer_copy(uuid.UUID(text).bytes_le))
     def call(pointer, index, restype, types, *args):
         table = C.cast(pointer, C.POINTER(C.POINTER(C.c_void_p))).contents
         return C.WINFUNCTYPE(restype, C.c_void_p, *types)(table[index])(pointer, *args)
-    pointer, persist = C.c_void_p(), C.c_void_p()
+    pointer, persist, prop_store = C.c_void_p(), C.c_void_p(), C.c_void_p()
     try:
-        ole.CoCreateInstance.argtypes = [C.POINTER(GUID), C.c_void_p, W.DWORD, C.POINTER(GUID), C.POINTER(C.c_void_p)]
+        ole.CoCreateInstance.argtypes = [C.POINTER(_GUID), C.c_void_p, W.DWORD, C.POINTER(_GUID), C.POINTER(C.c_void_p)]
         ole.CoCreateInstance.restype = C.c_long
-        clsid = guid("00021401-0000-0000-c000-000000000046")
-        iid = guid("000214f9-0000-0000-c000-000000000046")
+        clsid = _guid("00021401-0000-0000-c000-000000000046")
+        iid = _guid("000214f9-0000-0000-c000-000000000046")
         if ole.CoCreateInstance(C.byref(clsid), None, 1, C.byref(iid), C.byref(pointer)) != 0:
             raise OSError("The native Windows shortcut owner is unavailable.")
-        ipersist = guid("0000010b-0000-0000-c000-000000000046")
-        if call(pointer, 0, C.c_long, [C.POINTER(GUID), C.POINTER(C.c_void_p)], C.byref(ipersist), C.byref(persist)) != 0:
+        ipersist = _guid("0000010b-0000-0000-c000-000000000046")
+        if call(pointer, 0, C.c_long, [C.POINTER(_GUID), C.POINTER(C.c_void_p)], C.byref(ipersist), C.byref(persist)) != 0:
             raise OSError("The Windows shortcut persistence owner is unavailable.")
+        iprops = _guid(_IID_PROPERTY_STORE)
+        if call(pointer, 0, C.c_long, [C.POINTER(_GUID), C.POINTER(C.c_void_p)], C.byref(iprops), C.byref(prop_store)) != 0:
+            raise OSError("The Windows shortcut property store is unavailable.")
         class Link:
-            def create(self, path, python, args, cwd, *, icon=None):
+            def create(self, path, python, args, cwd, *, icon=None, app_id=None, exclude_from_new_install=False):
                 for slot, text in ((20, str(python)), (11, args), (9, str(cwd)),
                                    (7, "Amplifier - your Windows account")):
                     if call(pointer, slot, C.c_long, [W.LPCWSTR], text) != 0:
                         raise OSError("The Windows shortcut binding could not be set.")
                 if icon is not None and call(pointer, 17, C.c_long, [W.LPCWSTR, C.c_int], str(icon), 0) != 0:
                     raise OSError("The Windows shortcut icon could not be set.")
+                if app_id is not None or exclude_from_new_install:
+                    props = []
+                    if app_id is not None:
+                        props.append((_property_key(_APP_USER_MODEL_FMTID, _PKEY_APP_USER_MODEL_ID),
+                                      _propvariant_lpwstr(str(app_id))))
+                    if exclude_from_new_install:
+                        props.append((_property_key(_APP_USER_MODEL_FMTID, _PKEY_EXCLUDE_FROM_NEW_INSTALL),
+                                      _propvariant_bool(True)))
+                        props.append((_property_key(_APP_USER_MODEL_FMTID, _PKEY_START_PIN_OPTION),
+                                      _propvariant_ui4(_START_PIN_NO_PIN_ON_INSTALL)))
+                    for key, pv in props:
+                        if call(prop_store, 6, C.c_long, [C.POINTER(_PROPERTYKEY), C.POINTER(_PROPVARIANT)],
+                                C.byref(key), C.byref(pv)) != 0:
+                            raise OSError("The Windows shortcut Start-menu properties could not be set.")
+                    if call(prop_store, 7, C.c_long, []) != 0:
+                        raise OSError("The Windows shortcut Start-menu properties could not be committed.")
                 if call(persist, 6, C.c_long, [W.LPCWSTR, W.BOOL], str(path), True) != 0:
                     raise OSError("The Windows shortcut could not be saved.")
+            def properties(self, path):
+                if call(persist, 5, C.c_long, [W.LPCWSTR, W.DWORD], str(path), 0) != 0:
+                    raise OSError("The Windows shortcut could not be read.")
+                ole.PropVariantClear.argtypes = [C.POINTER(_PROPVARIANT)]
+                ole.PropVariantClear.restype = C.c_long
+                def get_prop(pid):
+                    key = _property_key(_APP_USER_MODEL_FMTID, pid)
+                    pv = _PROPVARIANT()
+                    if call(prop_store, 5, C.c_long, [C.POINTER(_PROPERTYKEY), C.POINTER(_PROPVARIANT)],
+                            C.byref(key), C.byref(pv)) != 0:
+                        raise OSError("The Windows shortcut Start-menu property could not be read.")
+                    try:
+                        if pv.vt == _VT_LPWSTR:
+                            return pv.value.pwszVal
+                        if pv.vt == _VT_BOOL:
+                            return bool(pv.value.boolVal)
+                        if pv.vt == _VT_UI4:
+                            return int(pv.value.ulVal)
+                        return None
+                    finally:
+                        ole.PropVariantClear(C.byref(pv))
+                return {
+                    "appId": get_prop(_PKEY_APP_USER_MODEL_ID),
+                    "excludeFromNewInstall": bool(get_prop(_PKEY_EXCLUDE_FROM_NEW_INSTALL)),
+                    "startPinOption": get_prop(_PKEY_START_PIN_OPTION),
+                }
             def read(self, path, *, with_icon=False):
                 if call(persist, 5, C.c_long, [W.LPCWSTR, W.DWORD], str(path), 0) != 0:
                     raise OSError("The Windows shortcut could not be read.")
@@ -181,6 +307,7 @@ def shell_link():
                 }
         yield Link()
     finally:
+        if prop_store: call(prop_store, 2, W.ULONG, [])
         if persist: call(persist, 2, W.ULONG, [])
         if pointer: call(pointer, 2, W.ULONG, [])
         ole.CoUninitialize()
@@ -638,7 +765,10 @@ def install(root, version):
             owned.publish_private(name, b"")
             with shell_link() as link:
                 icon = _icon(root, python)
-                link.create(path, python, args, locations.paths(root)["workspace"], icon=icon)
+                app_id, exclude_from_new_install = shortcut_properties(root, name)
+                link.create(path, python, args, locations.paths(root)["workspace"],
+                            icon=icon, app_id=app_id,
+                            exclude_from_new_install=exclude_from_new_install)
                 if link.read(path, with_icon=True) != (str(python), args, str(icon), 0):
                     raise ValueError("The actual shortcut binding differs from its intended entry.")
             row["links"][name] = hashlib.sha256(owned.read_private(name, limit=65536)).hexdigest()
