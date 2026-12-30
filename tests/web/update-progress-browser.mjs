@@ -351,7 +351,7 @@ try{
  await expect.poll(noticeRead).toBe(false);
  await page.screenshot({path:output+'-release-before.png'});
  await stage('summary-queued');await expect(summary).toContainText('Included in this update · 0.20.206');
- await expect(summary).not.toContainText('Later release');await expect(overview).toContainText('Latest v0.20.207');
+ await expect(summary).not.toContainText('Later release');await expect(overview).toContainText('Ready v0.20.206 · Newer v0.20.207 available');
  await page.reload();await openSettingsPage(page,'updates');await expect(summary).toContainText('Included in this update · 0.20.206');
  await stage('summary-restarting');await expect(summary).toContainText('Included in this update · 0.20.206');
  await expect(summary).not.toContainText('Now installed');

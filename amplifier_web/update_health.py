@@ -813,9 +813,13 @@ def current(state, evidence=None, *, explicit_retry=False, connection=None, retr
                         for row in state.get('pendingSmartTools', []))):
             return result('working', 'Finishing your update',
                           'You can keep working while Amplifier finishes the update.')
+        from .safe_update import idle_wait
         return result('action-required' if state.get('error') else 'waiting',
                       'Update needs attention' if state.get('error') else 'Update ready; waiting for work',
-                      state.get('error') or 'Amplifier will finish updating when current work is finished.',
+                      state.get('error') or (
+                          'Current work can finish; new work is paused until Amplifier restarts.'
+                          if idle_wait(state) else
+                          'Amplifier will finish updating when current work is finished.'),
                       action='diagnostics' if state.get('error') else None)
     if pending_preparation(diagnostics):
         return result('action-required', 'Component preparation was interrupted',

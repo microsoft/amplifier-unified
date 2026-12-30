@@ -33,8 +33,7 @@ def wait_for_idle(manager, args, origin, request_id):
         'target': {key: args[key] for key in ('revision', 'generation', 'attemptId')},
         'attemptId': args['attemptId'], 'hostInstanceId': args['hostInstanceId'],
         'waitForIdle': {'requestId': request_id}}
-    from .update_restart import publish_targets
-    publish_targets(manager)
+    manager._derive_state()
     manager.wakeup.set()
 
 
@@ -65,8 +64,7 @@ def cancel_wait(manager, args, origin):
     state['pendingApp']['cancelledWait'] = {
         **drain['target'], 'requestId': drain['waitForIdle']['requestId']}
     drain.update(phase='released', result='cancelled')
-    from .update_restart import publish_targets
-    publish_targets(manager)
+    manager._derive_state()
 
 
 def start(manager, args, origin):
@@ -132,8 +130,39 @@ def retry_proof(manager):
 
 
 def waiting(state):
+    """True only when active worker suspension owns the drain target.
+
+    A plain waitForIdle hold pauses new work without pausing any worker or
+    pinning an older staged release, so it keeps following newer releases.
+    """
     drain = state.get('drain') or {}
-    return bool((drain.get('safeUpdate') or drain.get('waitForIdle')) and drain.get('phase') == 'waiting')
+    return bool(drain.get('phase') == 'waiting' and (drain.get('safeUpdate') or drain.get('workers')))
+
+
+def retarget_idle_wait(state, release):
+    """Advance an active plain waitForIdle hold to a newly verified candidate."""
+    drain = state.get('drain') or {}
+    if (drain.get('phase') != 'waiting' or not drain.get('waitForIdle')
+            or drain.get('safeUpdate') or drain.get('workers') or drain.get('messages')):
+        return False
+    if not all(release.get(key) for key in ('revision', 'generation', 'attemptId')):
+        return False
+    desired = {key: release[key] for key in ('revision', 'generation', 'attemptId')}
+    if drain.get('target') == desired and drain.get('attemptId') == release['attemptId']:
+        return False
+    drain['target'] = desired
+    drain['attemptId'] = release['attemptId']
+    return True
+
+
+def release_idle_wait(state, *, result='failed'):
+    """Release an active plain waitForIdle hold so a staging error never deadlocks new work."""
+    drain = state.get('drain') or {}
+    if (drain.get('phase') != 'waiting' or not drain.get('waitForIdle')
+            or drain.get('safeUpdate') or drain.get('workers') or drain.get('messages')):
+        return False
+    drain.update(phase='released', result=result)
+    return True
 
 
 async def enroll(manager):
