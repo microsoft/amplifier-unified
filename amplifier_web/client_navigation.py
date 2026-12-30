@@ -142,10 +142,10 @@ def select(service, session, command_id, fingerprint, *, include_state, caller_s
         if service.queue_clients.get(queue) != identity or service.queue_sessions.get(queue) is not None:
             continue
         if snapshot is None:
-            snapshot = service.browser_state()
+            snapshot = service.browser_state(respect_http_context=False)
         if queue.full():
             queue.get_nowait()
-        queue.put_nowait(snapshot)
+        queue.put_nowait(service.queue_snapshot(queue, snapshot))
     if client.get('kind') == 'web' or session.get('nativeProject'):
         service._task(service.history.refresh_session(session['id']))
-    return {**receipt, **({'state': snapshot or service.browser_state()} if include_state else {})}
+    return {**receipt, **({'state': service.browser_state()} if include_state else {})}

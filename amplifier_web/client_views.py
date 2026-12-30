@@ -733,14 +733,16 @@ class ClientViews:
                 continue
             session_id = service.queue_sessions.get(queue)
             if session_id is None:
-                current = browser = service.browser_state()
+                if browser is None:
+                    browser = service.browser_state(respect_http_context=False)
+                current = service.queue_snapshot(queue, browser)
             else:
                 current = service.session_state(session_id)
             if queue.full():
                 queue.get_nowait()
             queue.put_nowait(current)
         if include_state:
-            return {**receipt, 'state': browser or service.browser_state()}
+            return {**receipt, 'state': service.browser_state()}
         return receipt
 
     def save(self, identity=None, *, defer_ack=False):

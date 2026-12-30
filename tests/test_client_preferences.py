@@ -759,3 +759,259 @@ async def test_report_requires_a_signed_in_browser_that_owns_the_client(app):
         await _report(app, 'browser-a', values=dict(DEFAULTS))
     assert device.value.code == 'client_ownership'
     assert (await _agent(app, 'read', clientId='browser-a'))['result']['reported'] is False
+
+
+async def test_paired_device_client_projects_no_client_preferences(app):
+    """Paired-device clients cannot report browser localStorage and get clientPreferences: None."""
+    app.clients.attach('paired-web', kind='web', device='paired-device')
+    assert app.client_preferences.project('paired-web') is None
+    with app.clients.bind('paired-web'):
+        assert app.get_state()['clientPreferences'] is None
+
+
+async def test_http_projection_gates_client_preferences_by_browser_reportability(authenticated_client, tmp_path):
+    """Bearer-authenticated web clients get clientPreferences: None; signed-in cookie browsers get the full bridge projection."""
+    web_app = await create_app(
+        tmp_path / 'data',
+        preload_providers=False,
+        workspace=tmp_path,
+        runtime=Runtime(),
+        voice=False,
+        background_updates=False,
+        background_work=False,
+    )
+    service = web_app['service']
+    await service.dispatch('session.create', {'title': 'Projection gate test'})
+    client = await authenticated_client(web_app)
+    cookie = f'{SESSION_COOKIE}={new_session(web_app["session_secret"])}'
+    signed_in_headers = {'Authorization': '', 'Cookie': cookie}
+
+    # 1. Bearer-token HTTP client attaching, reading /api/state, and opening /api/events/ws gets clientPreferences: None.
+    bearer_attach = await client.post('/api/clients/attach', json={'clientId': 'bearer-web', 'kind': 'web', 'protocolVersion': 1})
+    assert bearer_attach.status == 200
+    bearer_attach_body = await bearer_attach.json()
+    assert bearer_attach_body['state']['clientPreferences'] is None
+    assert 'browserReportable' not in service.clients.records['bearer-web']
+
+    bearer_state = await client.get('/api/state', headers={'X-Amplifier-Client': 'bearer-web'})
+    assert bearer_state.status == 200
+    assert (await bearer_state.json())['clientPreferences'] is None
+
+    async with client.ws_connect('/api/events/ws?clientId=bearer-web') as ws:
+        frame = await ws.receive_json()
+        assert frame['event'] == 'state'
+        assert frame['data']['clientPreferences'] is None
+
+    # 2. Signed-in cookie browser attaching, reading /api/state, opening /api/events/ws, and reporting succeeds.
+    cookie_attach = await client.post(
+        '/api/clients/attach',
+        headers=signed_in_headers,
+        json={'clientId': 'cookie-web', 'kind': 'web', 'protocolVersion': 1},
+    )
+    assert cookie_attach.status == 200
+    cookie_attach_body = await cookie_attach.json()
+    assert cookie_attach_body['state']['clientPreferences']['clientId'] == 'cookie-web'
+    assert cookie_attach_body['state']['clientPreferences']['reported'] is False
+    assert cookie_attach_body['state']['clientPreferences']['values'] is None
+    assert 'browserReportable' not in service.clients.records['cookie-web']
+
+    cookie_state = await client.get('/api/state', headers={'X-Amplifier-Client': 'cookie-web', **signed_in_headers})
+    assert cookie_state.status == 200
+    assert (await cookie_state.json())['clientPreferences']['clientId'] == 'cookie-web'
+
+    async with client.ws_connect('/api/events/ws?clientId=cookie-web', headers=signed_in_headers) as ws:
+        frame = await ws.receive_json()
+        assert frame['event'] == 'state'
+        assert frame['data']['clientPreferences']['clientId'] == 'cookie-web'
+
+        report = await client.post(
+            '/api/actions',
+            headers={'X-Amplifier-Client': 'cookie-web', **signed_in_headers},
+            json={
+                'action': 'client.preferences.report',
+                'args': {
+                    'clientId': 'cookie-web',
+                    'generation': 1,
+                    'revision': 1,
+                    'storageVersion': 'v1',
+                    'values': {'enterReturnKey': 'send', 'sendScrollBehavior': 'follow'},
+                    'status': 'ready',
+                },
+            },
+        )
+        assert report.status == 200
+        report_body = await report.json()
+        assert report_body['accepted'] is True
+        assert report_body['result']['reported'] is True
+        assert report_body['result']['values']['enterReturnKey'] == 'send'
+        observed_prefs = None
+        for _ in range(5):
+            pushed = await ws.receive_json(timeout=2)
+            if pushed.get('event') == 'state' and (pushed['data'].get('clientPreferences') or {}).get('reported'):
+                observed_prefs = pushed['data']['clientPreferences']
+                break
+        assert observed_prefs is not None
+        assert observed_prefs['values']['enterReturnKey'] == 'send'
+
+    # 3. Switching auth context on an existing client does not leak or poison cached snapshots.
+    downgraded = await client.get('/api/state', headers={'X-Amplifier-Client': 'cookie-web'})
+    assert downgraded.status == 200
+    assert (await downgraded.json())['clientPreferences'] is None
+    restored = await client.get('/api/state', headers={'X-Amplifier-Client': 'cookie-web', **signed_in_headers})
+    assert restored.status == 200
+    assert (await restored.json())['clientPreferences']['values']['enterReturnKey'] == 'send'
+    assert 'browserReportable' not in service.clients.records['cookie-web']
+
+
+async def test_overlapping_bearer_ws_and_cookie_http_never_leaks_client_preferences(authenticated_client, tmp_path):
+    """Concurrent cookie HTTP/WS activity for the same clientId never leaks clientPreferences onto an open Bearer WebSocket."""
+    import asyncio
+
+    web_app = await create_app(
+        tmp_path / 'data',
+        preload_providers=False,
+        workspace=tmp_path,
+        runtime=Runtime(),
+        voice=False,
+        background_updates=False,
+        background_work=False,
+    )
+    service = web_app['service']
+    await service.dispatch('session.create', {'title': 'Overlap test'})
+    sid = session_id(service)
+    client = await authenticated_client(web_app)
+    cookie = f'{SESSION_COOKIE}={new_session(web_app["session_secret"])}'
+    signed_in_headers = {'Authorization': '', 'Cookie': cookie}
+
+    attach = await client.post('/api/clients/attach', json={'clientId': 'shared-web', 'kind': 'web', 'protocolVersion': 1})
+    assert attach.status == 200
+    assert (await attach.json())['state']['clientPreferences'] is None
+    assert 'browserReportable' not in service.clients.records['shared-web']
+
+    async def _drain_ws(ws):
+        frames = []
+        while True:
+            try:
+                frames.append(await ws.receive_json(timeout=0.15))
+            except (TimeoutError, asyncio.TimeoutError):
+                break
+        return frames
+
+    async with client.ws_connect('/api/events/ws?clientId=shared-web') as bearer_ws:
+        initial_bearer = await bearer_ws.receive_json(timeout=2)
+        assert initial_bearer['event'] == 'state'
+        assert initial_bearer['data']['clientPreferences'] is None
+
+        # A Bearer-only WebSocket does not count as an eligible browser-preferences stream.
+        read_bearer_only = await service.app_bridge(
+            'dispatch',
+            {'action': 'client.preferences.read', 'args': {'clientId': 'shared-web'}},
+            sid,
+        )
+        assert read_bearer_only['result']['connected'] is False
+
+        # Concurrent cookie-authenticated HTTP /api/state for the SAME clientId gets full clientPreferences,
+        # without flipping any shared field on the client record.
+        cookie_state = await client.get('/api/state', headers={'X-Amplifier-Client': 'shared-web', **signed_in_headers})
+        assert cookie_state.status == 200
+        cookie_state_body = await cookie_state.json()
+        assert isinstance(cookie_state_body['clientPreferences'], dict)
+        assert cookie_state_body['clientPreferences']['clientId'] == 'shared-web'
+        assert 'browserReportable' not in service.clients.records['shared-web']
+
+        # Open a concurrent cookie WebSocket for the same clientId, report preferences,
+        # queue a preference command push, and trigger both shared and client-local broadcasts.
+        async with client.ws_connect('/api/events/ws?clientId=shared-web', headers=signed_in_headers) as cookie_ws:
+            initial_cookie = await cookie_ws.receive_json(timeout=2)
+            assert initial_cookie['event'] == 'state'
+            assert initial_cookie['data']['clientPreferences']['clientId'] == 'shared-web'
+
+            report = await client.post(
+                '/api/actions',
+                headers={'X-Amplifier-Client': 'shared-web', **signed_in_headers},
+                json={
+                    'action': 'client.preferences.report',
+                    'args': {
+                        'clientId': 'shared-web',
+                        'generation': 1,
+                        'revision': 1,
+                        'storageVersion': 'v1',
+                        'values': {'enterReturnKey': 'send', 'sendScrollBehavior': 'follow'},
+                        'status': 'ready',
+                    },
+                },
+            )
+            assert report.status == 200
+            assert (await report.json())['result']['reported'] is True
+
+            # Queue a preference command push targeting shared-web.
+            cmd_res = await service.app_bridge(
+                'dispatch',
+                {
+                    'action': 'client.preferences.update',
+                    'args': {
+                        'clientId': 'shared-web',
+                        'patch': {'enterReturnKey': 'newline'},
+                        'expectedRevision': 1,
+                        'expectedStorageVersion': 'v1',
+                        'generation': 1,
+                    },
+                },
+                sid,
+            )
+            assert cmd_res['accepted'] is True
+            command_id = cmd_res['result']['command']['id']
+
+            # Trigger a shared state broadcast via cookie HTTP /api/actions.
+            broadcast = await client.post(
+                '/api/actions',
+                headers={'X-Amplifier-Client': 'shared-web', **signed_in_headers},
+                json={'action': 'session.create', 'args': {'title': 'Broadcast check'}},
+            )
+            assert broadcast.status == 200
+            broadcast_body = await broadcast.json()
+            assert broadcast_body['state']['clientPreferences']['command']['id'] == command_id
+
+            # Trigger a client-local presentation broadcast via cookie HTTP /api/actions.
+            local_view = await client.post(
+                '/api/actions',
+                headers={'X-Amplifier-Client': 'shared-web', **signed_in_headers},
+                json={'action': 'view.update', 'args': {'patch': {'navExpanded': True}}},
+            )
+            assert local_view.status == 200
+            assert (await local_view.json())['state']['clientPreferences']['command']['id'] == command_id
+
+            # Trigger a shared broadcast from a Bearer HTTP /api/actions request:
+            # its HTTP response and Bearer WS stay masked, while the Cookie WS still keeps clientPreferences.
+            bearer_action = await client.post(
+                '/api/actions',
+                headers={'X-Amplifier-Client': 'shared-web'},
+                json={'action': 'session.rename', 'args': {'id': sid, 'title': 'Renamed by bearer'}},
+            )
+            assert bearer_action.status == 200
+            assert (await bearer_action.json())['state']['clientPreferences'] is None
+
+            bearer_frames = await _drain_ws(bearer_ws)
+            cookie_frames = await _drain_ws(cookie_ws)
+
+            # Confirm the Bearer WebSocket genuinely received pushed broadcast frames,
+            # and NEVER received a non-None clientPreferences on ANY of them.
+            bearer_state_frames = [f for f in bearer_frames if f.get('event') == 'state']
+            assert len(bearer_state_frames) >= 2
+            assert all(f['data']['clientPreferences'] is None for f in bearer_state_frames)
+
+            # Confirm the Cookie WebSocket received pushed frames with the reported values + pending command,
+            # including after the Bearer HTTP broadcast.
+            cookie_state_frames = [f for f in cookie_frames if f.get('event') == 'state']
+            assert len(cookie_state_frames) >= 2
+            assert all(isinstance(f['data']['clientPreferences'], dict) for f in cookie_state_frames)
+            assert any((f['data']['clientPreferences'].get('command') or {}).get('id') == command_id for f in cookie_state_frames)
+            assert cookie_state_frames[-1]['data']['clientPreferences']['command']['id'] == command_id
+
+    # Subscriptions clean up queue_browser_reportable entries on disconnect.
+    for _ in range(50):
+        if not service.queues:
+            break
+        await asyncio.sleep(0.02)
+    assert service.queue_browser_reportable == {}
+    assert 'browserReportable' not in service.clients.records['shared-web']

@@ -135,10 +135,10 @@ def update_pins(service, action, args, command_id, fingerprint, origin, *, inclu
         client = service.queue_clients.get(queue)
         if client not in frames:
             with service.clients.bind(client):
-                frames[client] = service.browser_state()
+                frames[client] = service.browser_state(respect_http_context=False)
         if queue.full():
             queue.get_nowait()
-        queue.put_nowait(frames[client])
+        queue.put_nowait(service.queue_snapshot(queue, frames[client]))
     return {**receipt, **({'state': service.browser_state()} if include_state else {})}
 
 

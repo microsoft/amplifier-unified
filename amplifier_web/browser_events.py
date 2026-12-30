@@ -64,6 +64,7 @@ async def serve(request, service, streams):
             if isinstance(snapshot, dict) and ('_streamSeq' in snapshot or '_ephemeralStream' in snapshot):
                 snapshot = {k: v for k, v in snapshot.items() if k not in {'_streamSeq', '_ephemeralStream'}}
             snapshot = with_history_scope(request, snapshot)
+            snapshot = service.queue_snapshot(queue, snapshot)
             if 'shellClientId' in snapshot:
                 event, payload = 'shell', snapshot
             else:
