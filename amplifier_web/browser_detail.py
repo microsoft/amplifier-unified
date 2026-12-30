@@ -402,7 +402,8 @@ def project(session, *, resolver=None, message_overlay=None, work_overlay=None):
     result['workers']=[compact(row,session['id'],'workers',SUMMARY_LIMIT) for row in workers if isinstance(row, dict)]
     if summary is not None:
         result['workerSummary'] = summary
-    result['generations']=[{k:v for k,v in row.items() if k!='text'} for row in session.get('generations',[])[-20:]]
+    from .session_projection import compact_generation_event
+    result['generations']=[compact_generation_event(row) for row in session.get('generations',[])[-20:]]
     result.pop('messageQuotes', None)
     if 'historyActivity' in result:
         result['historyActivity']={'diagnostics':result['historyActivity'].get('diagnostics',[])}

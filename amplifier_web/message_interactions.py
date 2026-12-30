@@ -46,14 +46,33 @@ def matches_native_terminal(session, event, native):
     """Verify a generation's exact saved checkpoint anchor against this native row."""
     from amplifier_operations.coordination import fingerprint
     native_id = session.get("runtimeSessionId") or session.get("nativeIdentity") or session["id"]
+    anchor = event.get("nativeTerminal")
+    if not isinstance(anchor, dict):
+        return False
+    if "nativeText" in anchor:
+        native_text_ok = anchor.get("nativeText") == native["text"]
+    elif isinstance(anchor.get("nativeTextDigest"), str):
+        native_text_ok = anchor["nativeTextDigest"] == fingerprint(native["text"])
+    else:
+        native_text_ok = False
+    if "text" in event:
+        if not isinstance(event["text"], str):
+            return False
+        text_digest = fingerprint(event["text"])
+    elif "textDigest" in event:
+        if not isinstance(event["textDigest"], str):
+            return False
+        text_digest = event["textDigest"]
+    else:
+        text_digest = fingerprint("")
     return (event.get("event") == "generation.finished"
         and event.get("sessionId") == session["id"] and event.get("rootSessionId") == session["id"]
-        and (event.get("nativeTerminal") or {}).get("messageId") == native["id"]
-        and event["nativeTerminal"].get("nativeIndex") == native["nativeIndex"]
-        and event["nativeTerminal"].get("nativeText") == native["text"]
-        and event["nativeTerminal"].get("rootSessionId") == native_id
-        and event["nativeTerminal"].get("generationId") == event.get("generation_id")
-        and event["nativeTerminal"].get("textDigest") == fingerprint(event.get("text", "")))
+        and anchor.get("messageId") == native["id"]
+        and anchor.get("nativeIndex") == native["nativeIndex"]
+        and native_text_ok
+        and anchor.get("rootSessionId") == native_id
+        and anchor.get("generationId") == event.get("generation_id")
+        and anchor.get("textDigest") == text_digest)
 
 
 def terminal_aliases(session, native, current, *, events=None, require_refs=True):
