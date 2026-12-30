@@ -12,8 +12,10 @@ execution session, tools, model and private context. A singleton's
 `externalAgent.participants[].sessionId`, is its remote execution identity;
 it never becomes `runtimeSessionId`, `nativeProject`
 or `nativeIdentity`. Launch arguments and enrollment secrets are not public chat
-metadata. Host-owned messages use the existing view persistence mechanism under
-`external-conversations/<host-id-digest>` rather than a fictitious native session.
+metadata. Host-owned messages persist through the shared SQLite `$viewPayload`
+resource store rather than a fictitious native session (with read-only legacy
+fallback to `external-conversations/<host-id-digest>/view.json` for pre-upgrade
+conversations).
 
 ## Operator setup
 

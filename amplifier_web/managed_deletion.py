@@ -528,8 +528,10 @@ def _owned_orphan_paths(home, ids):
     result = []
     for identity in sorted(ids):
         validate_id(identity)
+        digest = hashlib.sha256(identity.encode()).hexdigest()
         result.append(home / 'runtime-reports' / identity)
-        result.append(home / 'workspace-resources' / 'owned' / hashlib.sha256(identity.encode()).hexdigest())
+        result.append(home / 'workspace-resources' / 'owned' / digest)
+        result.append(home / 'external-conversations' / digest)
     return result
 
 

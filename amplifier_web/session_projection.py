@@ -6,6 +6,7 @@ import uuid
 from pathlib import Path
 
 from .host.storage import SessionStore
+from .participant_capabilities import capabilities_for
 
 _VIEW_WITNESS_MAX = 512
 _VIEW_WITNESS: dict[tuple[int, str], tuple[int, int, int, bytes]] = {}
@@ -170,7 +171,7 @@ def _verified_prior_view_text(path: Path, cache: dict[str, str]):
 
 
 def view_path(home, session):
-    if session.get('externalAgent'):
+    if not capabilities_for(session).native_history_io:
         identity = hashlib.sha256(session['id'].encode()).hexdigest()
         return Path(home) / 'external-conversations' / identity / 'view.json'
     store = SessionStore.for_app(home, session['workspace'])
@@ -262,12 +263,12 @@ def hydrate(home, state, db, *, file_reader=None):
             _backfill_scheduled_agent_created(session)
             state['sessions'][index] = ColdRecord(session, db)
             continue
-        path = view_path(home, session)
         # Fail visibly rather than silently replacing lost chat history.
         if session.get('$viewPayload'):
             from .cold_display import load
             value = load(db, session['$viewPayload'])
         else:
+            path = view_path(home, session)
             value = json.loads(file_reader(path) if file_reader else path.read_text(encoding='utf-8'))
         if value.get('id') != session['id'] or not (isinstance(value.get('messages'), list)
                 or isinstance(value.get(MARKER, {}).get('messages'), dict)):
@@ -699,29 +700,33 @@ def persist(home, state, cache, *, session_ids=None, by_id=None, references=None
         # The compatible view and immutable resource represent the same value.
         # Encode once in the existing resource format, including exact Unicode.
         text = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+        cache_key = str(path)
         prior = references.get(session['id'], {}) if references is not None else {}
-        payload = prior.get('$viewPayload') if cache.get(str(path)) == text else None
+        payload = prior.get('$viewPayload') if cache.get(cache_key) == text else None
         if payload is None and db is not None:
             from .resource_files import Prepared, put_prepared
             # SQLite's committed pointer owns the exact immutable projection.
-            # view.json remains a compatible presentation, never the authority
-            # for a newer transaction that failed before its pointer committed.
+            # view.json remains a compatible presentation for native sessions
+            # (and db-less callers), never the authority for a newer transaction
+            # that failed before its pointer committed.
             encoded = text.encode()
             payload = put_prepared(db, Prepared(encoded, hashlib.sha256(encoded).hexdigest(), len(encoded)))
-        if cache.get(str(path)) != text:
-            if undo is not None:
-                # Restore the pre-transaction presentation if SQLite rejects its
-                # matching manifest. Reuse cached prior text only when the on-disk
-                # file still matches the recorded stat witness; otherwise read disk.
-                prior_text = _verified_prior_view_text(path, cache)
-                undo.append((path, prior_text))
-            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            # This replaceable compatibility view is not a history authority.
-            # Its mutable readers may retain the old object during publication.
-            from .presentation_files import atomic_write
-            atomic_write(path, text)
-            cache[str(path)] = text
-            _record_view_witness(cache, path, text)
+        write_sidecar = db is None or capabilities_for(session).native_history_io
+        if cache.get(cache_key) != text:
+            if write_sidecar:
+                if undo is not None:
+                    # Restore the pre-transaction presentation if SQLite rejects its
+                    # matching manifest. Reuse cached prior text only when the on-disk
+                    # file still matches the recorded stat witness; otherwise read disk.
+                    prior_text = _verified_prior_view_text(path, cache)
+                    undo.append((path, prior_text))
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                # This replaceable compatibility view is not a history authority.
+                # Its mutable readers may retain the old object during publication.
+                from .presentation_files import atomic_write
+                atomic_write(path, text)
+                _record_view_witness(cache, path, text)
+            cache[cache_key] = text
         # Passive owner checks need present scalar facts without loading the view
         # body. Do not invent defaults or backfill older sparse references.
         result['sessions'].append({**{key: session[key] for key in (
