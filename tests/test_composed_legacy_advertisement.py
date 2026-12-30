@@ -1,5 +1,6 @@
 """Original native evidence admits composed bytes to the unchanged old reader."""
 import copy
+from functools import partial
 import hashlib
 import io
 import json
@@ -243,6 +244,43 @@ def advertise(c):
     return release.advertise_composed(c.root, delivery.REPOSITORY, c.tag, c.source, c.dist, c.path)
 
 
+def fake_propagation(monkeypatch, stale_reads):
+    """Serve a pre-promotion catalog for the first reads; return the sleeps taken."""
+    current_read, clock, sleeps, remaining = channels.read_public, [0], [], [stale_reads]
+    stale = channels.catalog(channels.decode(current_read(channels.CATALOG_URL)))
+    stale['channels']['recommended'] = {}
+
+    def read(url, **kwargs):
+        if url == channels.CATALOG_URL and remaining[0]:
+            remaining[0] -= 1
+            return delivery.encoded(stale)
+        return current_read(url, **kwargs)
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(channels, 'read_public', read)
+    monkeypatch.setattr(delivery, 'public_readback',
+        partial(delivery.public_readback, sleep=sleep, clock=lambda: clock[0]))
+    return sleeps
+
+
+@pytest.mark.parametrize('stale_reads', [0, 3])
+def test_advertisement_waits_out_a_stale_public_catalog(composed, monkeypatch, stale_reads):
+    sleeps = fake_propagation(monkeypatch, stale_reads)
+    assert advertise(composed)['advertised'] is True
+    assert sleeps == [3] * stale_reads
+
+
+def test_advertisement_refuses_when_the_public_catalog_stays_stale(composed, monkeypatch):
+    sleeps = fake_propagation(monkeypatch, -1)
+    with pytest.raises(ValueError, match='stayed stale or different through the propagation wait'):
+        advertise(composed)
+    assert sum(sleeps) == 360  # Longer than the public URL's five-minute cache.
+    assert not any(row[:3] == ('gh', 'release', 'upload') for row in composed.calls)
+
+
 def later_original(c):
     """A new main dispatch uses maintained tools with the unchanged public plan."""
     tools = 'e' * 40
@@ -477,5 +515,6 @@ def test_advertise_composed_supports_staged_recommended_promotion_when_experimen
     bad_listing = copy.deepcopy(live_listing)
     del bad_listing['channels']['recommended'][c.targets[0]]
     live_raw = delivery.encoded(bad_listing)
+    fake_propagation(monkeypatch, 0)
     with pytest.raises(ValueError, match='Recommended does not select'):
         advertise(c)

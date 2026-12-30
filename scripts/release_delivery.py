@@ -936,12 +936,15 @@ def publish_catalog(plan, desired, *, api=checks.gh, target_channels=None, expec
     )
 
 
-def public_readback(desired, *, read=channels.read_public, sleep=time.sleep, clock=time.monotonic, timeout=360):
+def public_readback(desired, *, channel=None, read=channels.read_public, sleep=time.sleep, clock=time.monotonic,
+                    timeout=360):
+    """Wait for the public catalog to serve `desired`: the whole catalog, or one channel's selections."""
     deadline = clock() + timeout
     while True:
         raw = read(channels.CATALOG_URL)
-        if channels.catalog(channels.decode(raw)) == desired:
-            return {'url': channels.CATALOG_URL, 'sha256': digest(raw), 'catalog': desired}
+        observed = channels.catalog(channels.decode(raw))
+        if (observed if channel is None else observed['channels'][channel]) == desired:
+            return {'url': channels.CATALOG_URL, 'sha256': digest(raw), 'catalog': observed}
         if clock() >= deadline:
             raise RuntimeError('Channel commit succeeded but ordinary public propagation is pending. Resume this delivery; do not republish.')
         # Ordinary URL and cache semantics only; no cache-busting alternate URL.
