@@ -125,7 +125,12 @@ class PeerPreview:
         fields = {'id', 'role', 'text', 'createdAt', 'timestampKnown', 'inputOrigin', 'via'}
         result['items'] = [{key: value for key, value in m.items() if key in fields} |
                            ({'attribution': {'caption': m['attribution']['caption']}}
-                            if m.get('attribution') else {}) for m in result['items']]
+                            if m.get('attribution') else {}) |
+                           ({'peerPresentation': {'body': m['peerPresentation']['body'],
+                                                  'kind': m['peerPresentation']['kind']}}
+                            if isinstance(m.get('peerPresentation'), dict)
+                            and isinstance(m['peerPresentation'].get('body'), str) else {})
+                           for m in result['items']]
         return {'source': self._descriptor(current), 'capturedAt': time.time(), 'page': result}
 
     def select(self, args, origin):
