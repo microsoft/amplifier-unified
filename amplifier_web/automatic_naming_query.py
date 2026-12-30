@@ -76,7 +76,7 @@ async def read_candidates(service, cursor, *, projector_factory=ProcessProjector
         stamp = _stamp(service, directory)
         inputs = InputBudget().copy({
             'operation': 'naming_candidates', 'args': {'cursor': cursor},
-            'live': directory._live_values, 'liveExternal': sorted(getattr(directory, '_live_external', ())),
+            'live': directory._live_values,
             'notices': [row[:5] for row in directory._live_notices],
             'native': {'path': directory._native_path, 'namespace': directory._native_namespace},
             'durable': stamp[-2], 'files': stamp[-1],

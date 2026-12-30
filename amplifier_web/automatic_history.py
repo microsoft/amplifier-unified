@@ -728,6 +728,7 @@ class AutomaticHistory:
                     touched = set()
                     resident_before = {}
                     locations_changed = False
+                    dormant_names_changed = False
                     if directory_mode:
                         locations_changed = self.service.directory.sync_locations(managed_paths,
                             [row.get('path') for row in snapshot['workspaces']] + [row.get('workspace') for row in snapshot['sessions']])
@@ -739,6 +740,8 @@ class AutomaticHistory:
                         full_merge = True
                         self._existing = None
                         managed_paths = await asyncio.to_thread(catalog_locations, snapshot)
+                    if directory_mode and full_merge:
+                        dormant_names_changed = self.service.directory.reconcile_dormant_native_names(self.service._state, naming_proofs=naming_proofs)
                     count(self.service, 'catalog.merge.full' if not delta_mode or full_merge
                           else 'catalog.merge.delta')
                     from .managed_deletion import CatalogSuppression
@@ -746,7 +749,7 @@ class AutomaticHistory:
                     snapshot['workspaces'] = [row for row in snapshot['workspaces'] if row.get('nativeProject') not in deleted.projects]
                     snapshot['sessions'] = [row for row in snapshot['sessions'] if not deleted.contains(row)]
                     count(self.service, 'catalog.merge.rows', len(snapshot['sessions']))
-                    changed = bool(locations_changed or state.get('sharedHistory', {}).get('loading') or state.get('sharedHistory', {}).get('error')
+                    changed = bool(locations_changed or dormant_names_changed or state.get('sharedHistory', {}).get('loading') or state.get('sharedHistory', {}).get('error')
                                    or directory_mode and (incoming['reset'] or incoming['sessions'] or incoming['removed'] or incoming['removedProjects']))
                     globals_changed = ({'sharedHistory'} if state.get('sharedHistory', {}).get('loading')
                                        or state.get('sharedHistory', {}).get('error') else set())
