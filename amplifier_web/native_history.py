@@ -1461,6 +1461,62 @@ class NativeHistory:
         self._recovery_modified.add(name)
         self._recovery_issues_changed = True
 
+    def _sync_known_availability(self, inputs):
+        """Reconcile cached project availability against caller-probed workspaces.
+
+        Incremental recovery can suspend after recording an older availability
+        observation or remain idle while the caller already probed a change on
+        disk. Re-probe only cached projects whose availability disagrees with a
+        caller-supplied boolean observation, keeping work bounded to changed
+        folders and keeping workspace registrations, catalog queries and
+        admitted sessions consistent.
+        """
+        if not self._projects or not inputs:
+            return
+        from .native_catalog import CatalogPatchRows, CatalogRows, normalize_availability
+        by_path = None
+        for item in inputs:
+            if not isinstance(item, dict) or type(item.get('available')) is not bool:
+                continue
+            path = item.get('path')
+            if not isinstance(path, str) or not path:
+                continue
+            slug = item.get('nativeProject')
+            project = self._projects.get(slug) if isinstance(slug, str) and slug else None
+            if project is None:
+                if by_path is None:
+                    by_path = {
+                        entry['workspace'].get('path'): name
+                        for name, entry in self._projects.items()
+                        if entry['workspace'].get('path')
+                    }
+                slug = by_path.get(path)
+                project = self._projects.get(slug) if slug else None
+            if project is None:
+                continue
+            workspace = project['workspace']
+            if workspace.get('path') != path or workspace.get('available') == item['available']:
+                continue
+            try:
+                actual = Path(path).is_dir()
+            except (OSError, ValueError):
+                actual = False
+            if workspace.get('available') == actual:
+                continue
+            updated = {**workspace, 'available': actual}
+            sessions = project['sessions']
+            if self.directory and isinstance(sessions, CatalogPatchRows):
+                next_sessions = CatalogPatchRows(
+                    sessions.base,
+                    [normalize_availability(row, actual) for row in sessions.changed.values()],
+                    sessions.removed,
+                )
+            elif self.directory and isinstance(sessions, CatalogRows):
+                next_sessions = CatalogPatchRows(sessions, [])
+            else:
+                next_sessions = [normalize_availability(row, actual) for row in sessions]
+            self._set_recovered_project(slug, {'workspace': updated, 'sessions': next_sessions})
+
     def _recovery_slice(self, known, *, watching=True):
         if self._recovery is None:
             self._recovery = self._recover_projects(known)
@@ -1736,9 +1792,11 @@ class NativeHistory:
                     self._files = {path: value for path, value in self._files.items()
                                    if path.relative_to(self.home / 'projects').parts[0] in existing}
                     self._file_projects.intersection_update(existing)
-            if incremental and not root_issue and (reconcile or wildcard or self._recovery is not None or self._recovery_urgent):
-                self._recovery_slice(known, watching=watching)
-                reconcile = False  # A slice is not a completed full-library merge.
+            if incremental and not root_issue:
+                if reconcile or wildcard or self._recovery is not None or self._recovery_urgent:
+                    self._recovery_slice(known, watching=watching)
+                    reconcile = False  # A slice is not a completed full-library merge.
+                self._sync_known_availability(inputs)
             if incremental:
                 if projects or self._recovery_issues_changed:
                     issues = ([{'kind': 'unavailable-catalog-cache'}] if self._cache_error else [])
