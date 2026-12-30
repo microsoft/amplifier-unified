@@ -89,14 +89,14 @@ _NATIVE_EPOCH_TRIGGERS = frozenset({
 })
 
 
-def _local_triggers_complete(directory) -> bool:
+def _local_triggers_complete(directory) -> tuple[bool, int | None]:
     """Verify all 9 local epoch triggers exist, cached by ``PRAGMA main.schema_version``."""
     db = directory.db
     schema_row = db.execute('PRAGMA main.schema_version').fetchone()
     schema_ver = int(schema_row[0]) if schema_row else None
     cached = getattr(directory, '_local_epoch_triggers_cache', None)
     if cached is not None and cached[0] == schema_ver:
-        return cached[1]
+        return cached[1], schema_ver
     present = {
         (row[0], row[1])
         for row in db.execute(
@@ -106,10 +106,10 @@ def _local_triggers_complete(directory) -> bool:
     }
     ok = _LOCAL_EPOCH_TRIGGERS.issubset(present)
     directory._local_epoch_triggers_cache = (schema_ver, ok)
-    return ok
+    return ok, schema_ver
 
 
-def _native_triggers_complete(directory) -> bool:
+def _native_triggers_complete(directory) -> tuple[bool, int | None]:
     """Verify all 3 native epoch triggers exist, cached by ``PRAGMA history_native.schema_version``."""
     db = directory.db
     schema_row = db.execute('PRAGMA history_native.schema_version').fetchone()
@@ -117,7 +117,7 @@ def _native_triggers_complete(directory) -> bool:
     cached = getattr(directory, '_native_epoch_triggers_cache', None)
     cache_key = (directory._native_path, schema_ver)
     if cached is not None and cached[0] == cache_key:
-        return cached[1]
+        return cached[1], schema_ver
     present = {
         (row[0], row[1])
         for row in db.execute(
@@ -127,33 +127,33 @@ def _native_triggers_complete(directory) -> bool:
     }
     ok = _NATIVE_EPOCH_TRIGGERS.issubset(present)
     directory._native_epoch_triggers_cache = (cache_key, ok)
-    return ok
+    return ok, schema_ver
 
 
 def _durable_fence(directory, *, snapshot_tx: bool = False) -> tuple:
     """Compute an exact freshness fence over main DB, locations, and native DB.
 
     Only trusts ``history_local_epoch`` / ``native_rows_epoch`` when their full
-    trigger sets are verified present (cached per ``PRAGMA schema_version``).
-    When verified, unrelated writes to ``app.sqlite3`` (``execution_rows``,
-    ``session_message_rows``, ``client_views``, ``commands``, ``state_records``)
-    or ``native.sqlite3`` (``native_files``, ``native_file_sources``) never
-    invalidate ``temp.effective_root_index``. Falls back seamlessly to
-    ``PRAGMA data_version`` + non-TEMP ``db.total_changes`` otherwise.
+    trigger sets are verified present (cached per ``PRAGMA schema_version``),
+    and embeds each DB's ``schema_version`` into the verified epoch signature so
+    any drop -> write -> repair sequence without an intervening read still
+    invalidates immediately. Falls back seamlessly to ``PRAGMA data_version`` +
+    non-TEMP ``db.total_changes`` otherwise.
     """
     db = directory.db
     layout = db.execute('SELECT revision FROM history_directory_layout WHERE version=1').fetchone()
     layout_rev = layout[0] if layout is not None else None
     own_temp = getattr(directory, '_effective_temp_changes', 0)
     durable_changes = db.total_changes - own_temp
+    local_ok, local_schema = _local_triggers_complete(directory)
     local_epoch_row = None
-    if _local_triggers_complete(directory):
+    if local_ok:
         try:
             local_epoch_row = db.execute('SELECT epoch FROM history_local_epoch WHERE id=1').fetchone()
         except sqlite3.OperationalError:
             local_epoch_row = None
     if local_epoch_row is not None:
-        local_sig: tuple = ('epoch', layout_rev, int(local_epoch_row[0]))
+        local_sig: tuple = ('epoch', local_schema, layout_rev, int(local_epoch_row[0]))
     else:
         main_ver = db.execute('PRAGMA main.data_version').fetchone()
         local_sig = ('legacy', main_ver[0] if main_ver else 0, layout_rev, durable_changes)
@@ -167,17 +167,18 @@ def _durable_fence(directory, *, snapshot_tx: bool = False) -> tuple:
             'FROM history_native.native_revisions WHERE namespace=?',
             (native_ns,),
         ).fetchone()
+        nat_ok, nat_schema = _native_triggers_complete(directory)
         nat_epoch_row = None
-        if _native_triggers_complete(directory):
+        if nat_ok:
             try:
                 nat_epoch_row = db.execute('SELECT epoch FROM history_native.native_rows_epoch WHERE id=1').fetchone()
             except sqlite3.OperationalError:
                 nat_epoch_row = None
         if nat_epoch_row is not None:
             # Trigger-exact: native_files / native_file_sources writes do not bump
-            # native_rows_epoch or native_revisions, avoiding full 24k-row rebuilds.
+            # native_rows_epoch, schema_version, or native_revisions, avoiding full rebuilds.
             native_sig: tuple | None = (
-                native_path, native_ns, 'epoch', nat_rev, int(nat_epoch_row[0]),
+                native_path, native_ns, 'epoch', nat_schema, nat_rev, int(nat_epoch_row[0]),
             )
         else:
             data_ver = db.execute('PRAGMA history_native.data_version').fetchone()

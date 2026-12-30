@@ -593,6 +593,29 @@ def test_trigger_epochs_prevent_false_invalidations_and_enable_rw_local_refresh(
         after_partial_native = hdq.chats(hd, ws_state, section="shortcuts")
         assert {item["id"]: item["title"] for item in after_partial_native["items"]}[nat_id] == "Partial Native Rename"
 
+        # 5b. Drop -> write -> repair -> read (NO intervening read) MUST still invalidate
+        #     via schema_version embedded in the epoch fence (both local and native).
+        init_dir(app_db)
+        app_db.commit()
+        NativeCatalog(_cat.path, _cat.home)
+        hdq.root_count(hd, state)  # warm with restored triggers
+
+        app_db.execute("DROP TRIGGER history_local_epoch_hlr_au")
+        app_db.execute("UPDATE history_local_rows SET title='Drop Write Repair Local' WHERE id='local-agent'")
+        init_dir(app_db)
+        app_db.commit()
+        after_dwr_local = hdq.chats(hd, ws_state, section="shortcuts")
+        assert {item["id"]: item["title"] for item in after_dwr_local["items"]}["local-agent"] == "Drop Write Repair Local"
+
+        hdq.root_count(hd, state)  # warm again
+        with _cat.connect() as ndb:
+            ndb.execute("DROP TRIGGER native_rows_epoch_au")
+            ndb.execute("UPDATE native_rows SET title='Drop Write Repair Native' WHERE identity=?", (nat_id,))
+            ndb.commit()
+        NativeCatalog(_cat.path, _cat.home)
+        after_dwr_native = hdq.chats(hd, ws_state, section="shortcuts")
+        assert {item["id"]: item["title"] for item in after_dwr_native["items"]}[nat_id] == "Drop Write Repair Native"
+
         # 6. BaseException (KeyboardInterrupt) inside RW refresh rolls back BEGIN cleanly.
         effective_index.invalidate(hd)
 
