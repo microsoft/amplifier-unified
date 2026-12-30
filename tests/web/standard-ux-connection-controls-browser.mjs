@@ -33,7 +33,7 @@ for(const [id,width,height,mode] of variants.filter(([id])=>!process.env.AMPLIFI
   assert.ok(!JSON.stringify(await state()).includes('fixture-private-key'));
   await expect(surface).toContainText('Connections are stored on the Amplifier host. Existing conversations keep their settings.');
   await activate(surface.getByRole('button',{name:'Connect another service',exact:true}));
-  for(const name of ['GitHub Copilot Subscription','ChatGPT Subscription','OpenAI API','Anthropic API','Google Gemini API','OpenAI Compatible API'])await expect(surface.getByRole('button',{name:new RegExp('^'+name)})).toBeVisible();
+  for(const name of ['GitHub Copilot Subscription','ChatGPT Subscription','OpenAI API','Anthropic API','Google Gemini API','OpenAI Compatible API','vLLM'])await expect(surface.getByRole('button',{name:new RegExp('^'+name)})).toBeVisible();
   assert.equal(actions.filter(value=>value.action==='providers.save').length,0);
   await activate(surface.getByRole('button',{name:'Back',exact:true}));assert.deepEqual((await state()).setup.providers.map(row=>row.id).sort(),ids);
   await activate(surface.getByRole('button',{name:/OpenAI API.*one/}));

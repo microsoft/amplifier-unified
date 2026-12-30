@@ -160,7 +160,7 @@ class InstallationGuidanceTests(unittest.TestCase):
                 "`%USERPROFILE%\\.amplifier-provider-github-copilot` and "
                 "`%LOCALAPPDATA%\\amplifier-provider-github-copilot`. We read this in its source code. "
                 "We have not tested it on a PC.",
-                "- **ChatGPT Subscription**, **Google Gemini API** and **OpenAI Compatible API:** "
+                "- **ChatGPT Subscription**, **Google Gemini API**, **OpenAI Compatible API** and **vLLM:** "
                 "we have not tested this.")
         # The item is these sentences and nothing else: it must not say that nothing is outside the folder.
         self.assertEqual(folder.split(" depends on the AI connection: ", 1)[1], " ".join(statements))

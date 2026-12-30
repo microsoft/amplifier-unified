@@ -49,6 +49,7 @@ PROVIDER_ENV = {
     'provider-local-decisions': ('LOCAL_DECISIONS_API_KEY',),
     'provider-azure-openai': ('AZURE_OPENAI_API_KEY',),
     'provider-chat-completions': ('CHAT_COMPLETIONS_API_KEY',),
+    'provider-vllm': ('VLLM_API_KEY',),
     'provider-anthropic': ('ANTHROPIC_API_KEY',),
     'provider-gemini': ('GOOGLE_API_KEY','GEMINI_API_KEY'),
     'provider-github-copilot': ('GITHUB_TOKEN','COPILOT_AGENT_TOKEN','COPILOT_GITHUB_TOKEN','GH_TOKEN'),

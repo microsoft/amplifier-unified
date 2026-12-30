@@ -31,7 +31,7 @@ def model(tmp_path, monkeypatch):
     programs = tmp_path / "Programs"
     programs.mkdir()
     folder = programs / ("Amplifier - " + shell.identity(root))
-    state = {"registry": None, "links": {}, "icons": {}, "details": {}, "calls": [], "pins": set(), "writes": []}
+    state = {"registry": None, "links": {}, "icons": {}, "properties": {}, "details": {}, "calls": [], "pins": set(), "writes": []}
     monkeypatch.setattr(windows_files, "address", Path)
     monkeypatch.setattr(shell, "programs", lambda: programs)
     monkeypatch.setattr(shell, "SETTLE_SECONDS", 0)  # One attempt; the wait has its own test.
@@ -109,9 +109,13 @@ def model(tmp_path, monkeypatch):
     monkeypatch.setattr(deployment, "write_private", write_private)
     @contextmanager
     def link():
-        def create(path, python, args, cwd, *, icon=None):
+        def create(path, python, args, cwd, *, icon=None, app_id=None, exclude_from_new_install=False):
             state["links"][str(path)] = (str(python), args)
             state["icons"][str(path)] = (str(icon), 0) if icon is not None else ("", 0)
+            state["properties"][str(path)] = {
+                "appId": app_id,
+                "excludeFromNewInstall": exclude_from_new_install,
+            }
             state["details"][str(path)] = {
                 "cwd": str(cwd),
                 "description": "Amplifier - your Windows account",
@@ -119,7 +123,9 @@ def model(tmp_path, monkeypatch):
                 "show": 1,
             }
             path.write_bytes(json.dumps({"python": str(python), "args": args, "cwd": str(cwd),
-                                        "icon": str(icon) if icon is not None else None}).encode())
+                                        "icon": str(icon) if icon is not None else None,
+                                        "appId": app_id,
+                                        "excludeFromNewInstall": exclude_from_new_install}).encode())
         def read(path, *, with_icon=False):
             return state["links"][str(path)] + (state["icons"][str(path)] if with_icon else ())
         def details(path):
@@ -730,6 +736,15 @@ def test_user_shell_entries_have_windowless_exact_root_and_normal_remove(model):
         assert "powershell" not in args.lower() and "cmd.exe" not in args.lower()
     icon = root / "tools/amplifier-unified/Lib/site-packages/amplifier_web/static/favicon.ico"
     assert set(state["icons"].values()) == {(str(icon), 0)}
+    # Every Start-menu shortcut gets a distinct AppUserModelID, and only
+    # Amplifier.lnk is eligible for Windows 11 Start Menu "Recently added".
+    ident = shell.identity(root)
+    assert state["properties"] == {
+        str(folder / "Amplifier.lnk"): {"appId": f"Amplifier.App.{ident}", "excludeFromNewInstall": False},
+        str(folder / "Amplifier status.lnk"): {"appId": f"Amplifier.Status.{ident}", "excludeFromNewInstall": True},
+        str(folder / "Stop Amplifier.lnk"): {"appId": f"Amplifier.Stop.{ident}", "excludeFromNewInstall": True},
+        str(folder / "Uninstall Amplifier.lnk"): {"appId": f"Amplifier.Uninstall.{ident}", "excludeFromNewInstall": True},
+    }
     assert state["registry"]["DisplayIcon"] == f'"{icon}",0'
     assert state["registry"]["InstallLocation"] == str(root)
     assert "--uninstall" in state["registry"]["UninstallString"]
@@ -3573,3 +3588,30 @@ def test_native_removal_refuses_customized_drifted_shortcut_properties(native_un
     assert shell.registry(native.root) == native.registration
     assert {item.name for item in native.folder.iterdir()} == set(shell.LINKS)
     assert not native.events
+
+
+def test_shortcut_properties_give_distinct_app_ids_and_exclude_utility_shortcuts(tmp_path):
+    """Windows 11 Start Menu 'Recently added' must bind only Amplifier.lnk, not utility shortcuts."""
+    import ctypes
+    root = tmp_path / "Amplifier"
+    props = {name: shell.shortcut_properties(root, name) for name in shell.LINKS}
+    app_ids = [app_id for app_id, _ in props.values()]
+    assert len(set(app_ids)) == len(shell.LINKS)
+    assert props["Amplifier.lnk"][1] is False
+    for name in ("Amplifier status.lnk", "Stop Amplifier.lnk", "Uninstall Amplifier.lnk"):
+        assert props[name][1] is True
+    # Legacy primary shortcut shares the same App identity.
+    assert shell.shortcut_properties(root, "Amplifier Unified.lnk") == props["Amplifier.lnk"]
+    # Verify exact Win32/Win64 COM ABI layout of PROPERTYKEY and PROPVARIANT.
+    assert ctypes.sizeof(shell._PROPERTYKEY) == 20
+    expected_pv_size = 8 + 2 * ctypes.sizeof(ctypes.c_void_p)
+    assert ctypes.sizeof(shell._PROPVARIANT) == expected_pv_size
+    key = shell._property_key(shell._APP_USER_MODEL_FMTID, shell._PKEY_APP_USER_MODEL_ID)
+    assert bytes(key.fmtid.bytes) == uuid.UUID(shell._APP_USER_MODEL_FMTID).bytes_le
+    assert key.pid == 5
+    pv_str = shell._propvariant_lpwstr("Amplifier.App.test")
+    assert pv_str.vt == 31 and pv_str.value.pwszVal == "Amplifier.App.test"
+    pv_bool = shell._propvariant_bool(True)
+    assert pv_bool.vt == 11 and pv_bool.value.boolVal == -1
+    pv_ui4 = shell._propvariant_ui4(1)
+    assert pv_ui4.vt == 19 and pv_ui4.value.ulVal == 1

@@ -6006,8 +6006,8 @@ wording below is checked against the product's actual prompts and outcomes.
     `%USERPROFILE%\.amplifier-provider-github-copilot` and
     `%LOCALAPPDATA%\amplifier-provider-github-copilot`. We read this in its
     source code. We have not tested it on a PC.
-  - **ChatGPT Subscription**, **Google Gemini API** and
-    **OpenAI Compatible API:** we have not tested this.
+  - **ChatGPT Subscription**, **Google Gemini API**,
+    **OpenAI Compatible API** and **vLLM:** we have not tested this.
 - **Uninstall:** open **Settings > Apps > Installed apps**, find
   **Amplifier**, select **More options (…)**, then
   **Uninstall**, then **Uninstall** again. Amplifier first asks: "Do you also

@@ -207,6 +207,7 @@ async def test_services_are_supported_choices_not_saved_connections_and_do_not_m
     assert result['result']['kind'] == 'supported-services'
     assert result['result']['savedConnections'] is False
     assert any(row['module'] == 'provider-openai' for row in result['result']['services'])
+    assert any(row['module'] == 'provider-vllm' for row in result['result']['services'])
     assert app.clients.records == before and app.state['revision'] == revision
     assert not app.settings_test_checks
 

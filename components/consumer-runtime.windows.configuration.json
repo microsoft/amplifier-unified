@@ -46,6 +46,10 @@
     {
       "module": "provider-local-decisions",
       "source": "git+https://github.com/microsoft/amplifier-module-provider-local-decisions@main"
+    },
+    {
+      "module": "provider-vllm",
+      "source": "git+https://github.com/microsoft/amplifier-module-provider-vllm@main"
     }
   ],
   "behaviors": [
