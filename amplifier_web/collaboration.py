@@ -241,7 +241,88 @@ def restore_owner(session, host_instance, *, native_paused=False):
                 detail='The app restarted before this permission was answered. Review the saved work and ask again if needed; nothing was replayed.')
     # The marker travels with this one durable owner, not a growing process-wide
     # set of every chat visited. Same-host eviction is not another restart.
+    session.pop('_workObservationLineage', None)
     session['_collaborationHostInstanceId'] = host_instance
+
+
+def _work_observation_lineage(session):
+    """Bounded in-memory lineage of host-observed child/delegate returns.
+
+    Keyed by interruptionRevision; never persisted into user-visible state or SQLite.
+    """
+    interruption = session.get('interruptionRevision', 0)
+    lineage = session.get('_workObservationLineage')
+    if not isinstance(lineage, dict) or lineage.get('interruptionRevision') != interruption:
+        lineage = {'interruptionRevision': interruption, 'jobs': {}, 'observations': {}}
+        session['_workObservationLineage'] = lineage
+    return lineage
+
+
+def _observe_work_lineage(session, kind, payload):
+    interruption = session.get('interruptionRevision', 0)
+    existing = session.get('_workObservationLineage')
+    if isinstance(existing, dict) and existing.get('interruptionRevision') != interruption:
+        session.pop('_workObservationLineage', None)
+    if kind == 'worker.updated' and not payload.get('activityOnly'):
+        call_id = payload.get('callId')
+        if not isinstance(call_id, str) or not 1 <= len(call_id) <= 200:
+            return
+        event = payload.get('event')
+        if (event == 'job.queued'
+                or payload.get('kind') == 'session'
+                and event in {None, 'session.ready'}
+                and payload.get('status') in {'starting', 'running'}):
+            active = session.get('collaborationGeneration') or {}
+            inputs = active.get('inputIds')
+            if (active.get('id') and not active.get('terminal')
+                    and active.get('interruptionRevision', 0) == interruption
+                    and isinstance(inputs, list) and inputs
+                    and all(isinstance(i, str) and 1 <= len(i) <= 200 for i in inputs)):
+                lineage = _work_observation_lineage(session)
+                if call_id not in lineage['jobs']:
+                    lineage['jobs'][call_id] = {
+                        'generationId': active['id'],
+                        'inputIds': list(dict.fromkeys(inputs)),
+                        'interruptionRevision': interruption,
+                        'settled': False,
+                    }
+                    while len(lineage['jobs']) > 256:
+                        lineage['jobs'].pop(next(iter(lineage['jobs'])))
+        elif event in {'job.returned', 'job.failed', 'job.cancelled'}:
+            lineage = session.get('_workObservationLineage')
+            if isinstance(lineage, dict) and lineage.get('interruptionRevision') == interruption:
+                job = lineage.get('jobs', {}).get(call_id)
+                if isinstance(job, dict) and job.get('interruptionRevision') == interruption:
+                    job['settled'] = True
+    elif kind == 'runtime.status' and payload.get('event') == 'input.delivered':
+        source = payload.get('source')
+        call_id = payload.get('call_id')
+        input_id = payload.get('inputId')
+        event_interruption = payload.get('interruptionRevision', 0)
+        active = session.get('collaborationGeneration') or {}
+        if (source in {'amplifier-delegate', 'amplifier-child'}
+                and active and not active.get('terminal')
+                and active.get('interruptionRevision', 0) == interruption
+                and isinstance(input_id, str) and 1 <= len(input_id) <= 200
+                and isinstance(call_id, str) and 1 <= len(call_id) <= 200
+                and type(event_interruption) is int and event_interruption == interruption):
+            lineage = session.get('_workObservationLineage')
+            if not isinstance(lineage, dict) or lineage.get('interruptionRevision') != interruption:
+                return
+            job = lineage.get('jobs', {}).get(call_id)
+            if (isinstance(job, dict)
+                    and job.get('interruptionRevision') == interruption
+                    and job.get('inputIds')
+                    and (source != 'amplifier-delegate' or job.get('settled') is True)
+                    and input_id not in lineage['observations']):
+                lineage['observations'][input_id] = {
+                    'source': source,
+                    'callId': call_id,
+                    'originInputIds': list(job['inputIds']),
+                    'interruptionRevision': interruption,
+                }
+                while len(lineage['observations']) > 256:
+                    lineage['observations'].pop(next(iter(lineage['observations'])))
 
 
 class Collaboration:
@@ -1654,7 +1735,10 @@ class Collaboration:
             if active and not active.get('terminal'):
                 active.update(terminal=True, completed=False,
                               detail='Worker exited before terminal generation evidence was received.')
+            if payload.get('status') != 'paused':
+                session.pop('_workObservationLineage', None)
             return changed
+        _observe_work_lineage(session, kind, payload)
         if kind == "runtime.collaboration_checkpoint":
             active = session.get("collaborationGeneration") or {}
             if (payload.get("sessionId") == session["id"] and payload.get("rootSessionId") == session["id"]

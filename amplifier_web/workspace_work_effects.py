@@ -192,13 +192,20 @@ def applicability(invocation, target):
     if creation_id and (not creation or creation.get('commandAction') != 'coordination.create'
                         or creation.get('sessionId') != target['id']):
         return True, 'Commissioning receipt is unavailable; Work applicability is unknown.'
-    if creation and creation.get('workReferences') and (
-            creation.get('initialInputId') in inputs or not active.get('id')):
-        return True, None
+    expanded = []
     for identity in inputs:
+        for leaf in invocation.resolve_input_lineage(identity, target):
+            if leaf not in expanded:
+                expanded.append(leaf)
+    if creation and creation.get('workReferences') and (
+            creation.get('initialInputId') in expanded or not active.get('id')):
+        return True, None
+    for identity in expanded:
         row = _receipt(invocation, identity)
         if not row:
             if creation and creation.get('workReferences'):
+                if invocation._is_human_input(identity, target):
+                    return True, 'human_followup_unreviewed'
                 return True, 'Delivered input receipt is unavailable; Work applicability is unknown.'
             continue
         if row.get('workAssociationRef'):
@@ -210,6 +217,12 @@ def applicability(invocation, target):
                 return True, 'Input creation receipt is unavailable; Work applicability is unknown.'
             if operation.get('workReferences') or operation.get('workAssociation'):
                 return True, 'Delivered Work association is missing or incomplete.'
+        if creation and creation.get('workReferences'):
+            if invocation._is_human_input(identity, target):
+                return True, 'human_followup_unreviewed'
+            if row.get('commandAction') == 'coordination.send':
+                return True, 'untyped_followup'
+            return True, 'Delivered input receipt is unavailable; Work applicability is unknown.'
     return False, None
 
 

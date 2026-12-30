@@ -372,6 +372,7 @@ def normalize_event(event: dict, session_id: str, input_id: str | None = None):
         identity = event.get("sessionId") or event.get("session_id") or session_id
         root = event.get("rootSessionId") or event.get("root_session_id") or session_id
         return "runtime.generation", {**base, "sessionId": identity, "rootSessionId": root, "event": kind,
+            **({"call_id": event["call_id"]} if kind == "generation.started" and "call_id" in event else {}),
             **{key: event[key] for key in ("generation_id", "input_ids", "initial_input_id", "interruptionRevision",
                 "text", "nativeTerminal", "finalMessageRefs", "active_job_ids", "disposition", "error_type", "error_category", "error_code", "error_stage", "count_failure", "retryable", "accepted_input_ids", "scheduled_monitor_input_id", "scheduled_monitor_only", "observation_input_id", "observation_id") if key in event}}
     if kind == "collaboration.checkpoint":
@@ -423,7 +424,7 @@ def normalize_event(event: dict, session_id: str, input_id: str | None = None):
                if kind == 'session.ready' and type(event.get('executionSuspensionSupported')) is bool else {}),
             **({"inputId": event["input_id"]} if "input_id" in event else {}),
             **({key: event[key] for key in ('input_id', 'generation_id', 'target_generation_id',
-                'delivery', 'interruptionRevision') if key in event} if kind == 'input.delivered' else {})}
+                'delivery', 'interruptionRevision', 'source', 'call_id') if key in event} if kind == 'input.delivered' else {})}
     if kind == 'command.rejected' and 'callback_kind' in event:
         from .support_diagnostics import callback_rejection_detail
         detail = callback_rejection_detail(event)

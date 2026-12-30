@@ -103,6 +103,7 @@ class Worker:
         self.start_config = None
         self.context_bindings = {}
         self.context_inputs = []
+        self.job_assignments = {}
         self.root_generation_outcome = None
         self.failed_generation = None
         self.execution_failure = None
@@ -369,6 +370,59 @@ class Worker:
                          'runId': row.get('runId'), 'time': time.time()})
         return result
 
+    def _current_job_call(self):
+        try:
+            from amplifier_module_loop_live.scope import JOB_CALL
+        except ImportError:
+            return None
+        return JOB_CALL.get()
+
+    def _capture_generation_assignment(self):
+        runtime = getattr(self, 'runtime', None)
+        gate = getattr(self, 'activation_gate', None)
+        if (not runtime or getattr(runtime, 'closed', False) or getattr(runtime, 'stop_requested', False)
+                or gate is not None and not gate.current_valid):
+            return None
+        generation = getattr(runtime, 'generation', None) or {}
+        generation_id = generation.get('id')
+        raw_inputs = generation.get('input_ids')
+        inputs = list(dict.fromkeys(raw_inputs)) if isinstance(raw_inputs, list) else []
+        if (not self.session or not isinstance(generation_id, str) or not generation_id
+                or not inputs or any(not isinstance(i, str) or not i for i in inputs)):
+            return None
+        context = {i: copy.deepcopy(self.context_bindings[i]) for i in inputs if i in self.context_bindings}
+        session_state = getattr(self.session.coordinator, 'session_state', None) or {}
+        return {
+            'rootSessionId': self.session.coordinator.session_id,
+            'inputIds': inputs,
+            'contextBindings': context,
+            'generationId': generation_id,
+            'stopRevision': self.stop_revision,
+            'execution': {
+                key: generation.get(key, (self.start_config or {}).get(key, 0))
+                for key in ('interruptionRevision', 'executionRevision', 'configurationPendingRevision')
+            },
+            'task': {
+                key: (session_state.get('task') or {}).get(key)
+                for key in ('id', 'revision', 'status')
+            },
+        }
+
+    def _job_assignment(self, call_id=None):
+        if call_id is None:
+            call_id = self._current_job_call()
+        if not call_id:
+            return None
+        captured = self.job_assignments.get(call_id)
+        gate = getattr(self, 'activation_gate', None)
+        runtime = getattr(self, 'runtime', None)
+        if (not isinstance(captured, dict)
+                or captured.get('stopRevision') != self.stop_revision
+                or not gate or not gate.current_valid
+                or not runtime or runtime.closed or runtime.stop_requested):
+            return None
+        return captured
+
     def app_access_bridge(self, coordinator, *, assignment=None):
         lookup = getattr(coordinator, 'get_capability', None)
         existing = lookup('web.app_access.bridge') if callable(lookup) else None
@@ -487,21 +541,31 @@ class Worker:
                     recheck()
                     args["_mcpSkillAuthority"] = {"native": coordinator.session_id,
                                                  "revision": policy.authority_revision}
+            job_scope = None
+            if assigned is None and operation == 'work.effect.check':
+                job_call = self._current_job_call()
+                if job_call and args.get('toolCallId') == job_call:
+                    job_scope = self._job_assignment(job_call)
             if assigned is None:
-                runtime = getattr(self, "runtime", None)
-                generation = getattr(runtime, "generation", None) or {}
-                args["_generationId"] = generation.get("id")
+                if job_scope is not None:
+                    args["_generationId"] = job_scope["generationId"]
+                else:
+                    runtime = getattr(self, "runtime", None)
+                    generation = getattr(runtime, "generation", None) or {}
+                    args["_generationId"] = generation.get("id")
             elif origin_scope() is not None:
                 args['_generationId'] = assigned_generation
             if child := child_origin():
                 args['_childOrigin'] = child
-            all_inputs = ((getattr(getattr(self, 'runtime', None), 'generation', None) or {}).get('input_ids', [])
+            all_inputs = (job_scope['inputIds'] if job_scope is not None else
+                          (getattr(getattr(self, 'runtime', None), 'generation', None) or {}).get('input_ids', [])
                           if assigned is None else assigned)
             # Transport the complete native set, not the visual-context tail.
             # The host independently compares its canonical generation. Content
             # budgets must not truncate the identity used by that comparison.
             bound_ids = all_inputs if isinstance(all_inputs, list) else []
-            bound_context = self.context_bindings if assigned is None else assigned_context
+            bound_context = (job_scope['contextBindings'] if job_scope is not None else
+                             self.context_bindings if assigned is None else assigned_context)
             args = {**args, '_runtimeSessionId': coordinator.session_id,
                     '_inputBindings': [{'inputId': i, 'clientId': bound_context.get(i, {}).get('clientId')} for i in bound_ids],
                     '_inputClients': [bound_context.get(i, {}).get('clientId') for i in bound_ids]}
@@ -580,6 +644,11 @@ class Worker:
                 epoch, before = self.stop_revision, copy.deepcopy(arguments)
                 inputs = copy.deepcopy((generation or {}).get('input_ids'))
                 child_scope = child_origin()
+                job_call = self._current_job_call() if assigned is None else None
+                job_scope = (copy.deepcopy(self._job_assignment(job_call))
+                             if (assigned is None and dispatch and job_call
+                                 and job_call == dispatch.get('tool_call_id'))
+                             else None)
                 if assigned_run and child_scope is None:
                     return {'allowed': False, 'effectAuthorized': False,
                             'code': 'work_execution_scope_invalid',
@@ -600,7 +669,7 @@ class Worker:
                                 'code': 'work_execution_scope_invalid',
                                 'reason': 'The tool control execution owner is no longer valid. The tool was not run.'}
                     identity = control['callId']
-                elif dispatch and (generation or child_scope):
+                elif dispatch and (generation or child_scope or job_scope):
                     identity = dispatch.get('tool_call_id')
                 else:
                     return {'allowed': False, 'effectAuthorized': False,
@@ -617,6 +686,7 @@ class Worker:
                     return {'allowed': False, 'effectAuthorized': False, 'checkFailure': 'connection'}
                 scope_changed = (self.runtime is not runtime
                         or (child_origin() != child_scope if child_scope else
+                            self._job_assignment(job_call) != job_scope if job_scope else
                             runtime.generation is not generation or (generation or {}).get('input_ids') != inputs)
                         or not gate.current_valid or self.stop_revision != epoch
                         or runtime.closed or runtime.stop_requested or coordinator.cancellation.is_cancelled
@@ -650,21 +720,18 @@ class Worker:
                     if assignment['rootSessionId'] != self.session.coordinator.session_id:
                         raise ValueError('Saved child assignment belongs to another root.')
                 elif assigned is None:
-                    generation = getattr(self.runtime, 'generation', None) or {}
-                    inputs = list(generation.get('input_ids', []))
-                    context = {i: copy.deepcopy(self.context_bindings[i]) for i in inputs if i in self.context_bindings}
-                    assignment = {'rootSessionId': self.session.coordinator.session_id,
-                        'inputIds': inputs, 'contextBindings': context,
-                        'generationId': generation.get('id'), 'stopRevision': self.stop_revision,
-                        'execution': {key: generation.get(key, (self.start_config or {}).get(key, 0)) for key in
-                         ('interruptionRevision', 'executionRevision', 'configurationPendingRevision')},
-                        'task': {key: (self.session.coordinator.session_state.get('task') or {}).get(key)
-                         for key in ('id', 'revision', 'status')}}
+                    assignment = self._job_assignment() or self._capture_generation_assignment()
+                    if assignment is None:
+                        raise ValueError('No active execution generation or delivered inputs are available to admit this child.')
                 else:
                     assignment = {'rootSessionId': self.session.coordinator.session_id,
                         'inputIds': assigned, 'contextBindings': assigned_context,
                         'generationId': assigned_generation, 'stopRevision': assigned_stop,
                         'execution': assigned_execution, 'task': assigned_task}
+                if (not isinstance(assignment.get('generationId'), str) or not assignment['generationId']
+                        or not isinstance(assignment.get('inputIds'), list) or not assignment['inputIds']
+                        or any(not isinstance(i, str) or not i for i in assignment['inputIds'])):
+                    raise ValueError('No active execution generation or delivered inputs are available to admit this child.')
                 assignment = copy.deepcopy(assignment)
                 async def install_child_access(child_coordinator):
                     from amplifier_web.app_guidance import install_app_access
@@ -780,6 +847,14 @@ class Worker:
         if self.naming:self.naming.observe(event)
         if self.telemetry:
             self.telemetry.lifecycle(event)
+        if root_generation and event.get('type') == 'job.queued' and event.get('call_id'):
+            captured = self._capture_generation_assignment()
+            if captured is not None:
+                self.job_assignments[event['call_id']] = captured
+                while len(self.job_assignments) > 256:
+                    self.job_assignments.pop(next(iter(self.job_assignments)))
+        elif root_generation and event.get('type') in {'job.returned', 'job.failed', 'job.cancelled'} and event.get('call_id'):
+            self.job_assignments.pop(event['call_id'], None)
         loop = self.session.coordinator.get("orchestrator") if self.session else None
         if event.get("type", "").startswith("job.") and loop:
             job = loop.jobs.get(event.get("job_id"), {})
@@ -1688,6 +1763,7 @@ class Worker:
             return
         if op == "stop":
             self.stop_revision += 1
+            self.job_assignments.clear()
             if self.suspension:
                 self.suspension.finish('cancelled')
             if self.session:
