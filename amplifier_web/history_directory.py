@@ -50,6 +50,75 @@ def _membership(values):
     return tuple(values[COLUMNS.index(key)] for key in MEMBERSHIP_COLUMNS)
 
 
+def has_external_table(db):
+    return db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_local_external'"
+    ).fetchone() is not None
+
+
+def canonical_local_expressions(columns, *, external_expr='0', parent_expr='l.parent_id', coalesce_recent=False):
+    """Build SQL projections joining local rows (`l`) with canonical native rows (`n`).
+
+    External-agent chats own their own title/metadata and are never overlaid by
+    native catalog rows, even if a stray native directory shares their UUID.
+    Non-history-managed local rows with an explicit manual opt-out
+    (`title_source='manual'`, `auto_name=0`) also preserve their local name
+    against unpinned non-manual native rows, matching the Python merge guard.
+    """
+    native_matched = f'n.identity IS NOT NULL AND NOT ({external_expr})'
+    historic = f'{native_matched} AND l.history_managed'
+    local_manual_optout = (
+        "(COALESCE(n.name_source,'')!='manual'"
+        " AND NOT (n.has_name AND COALESCE(n.name_source,'')='')"
+        " AND COALESCE(n.name_policy_revision,0)=0"
+        " AND COALESCE(l.title_source,'')='manual'"
+        " AND COALESCE(l.auto_name,1)=0"
+        " AND NOT COALESCE(l.history_managed,0))"
+    )
+    name_current = (
+        f'{native_matched} AND NOT {local_manual_optout}'
+        ' AND COALESCE(n.name_revision,0)>=COALESCE(l.name_revision,0)'
+    )
+    policy_current = (
+        f'{name_current}'
+        ' AND COALESCE(n.name_policy_revision,0)>=COALESCE(l.name_policy_revision,0)'
+    )
+    named = f"{name_current} AND (n.has_name OR (l.history_managed AND COALESCE(l.title_source,'')!='manual'))"
+    canonical_fields = dict(
+        workspace='workspace_path',
+        workspace_id='workspace_id',
+        description='description',
+        created='created',
+        parent_id='parent_id',
+        native_parent_id='parent_id',
+        session_kind='kind',
+        purpose='purpose',
+    )
+    recent_expr = (
+        f"CASE WHEN {historic} AND l.status NOT IN ('working','starting','stopping','ready') "
+        'THEN MAX(l.recent,n.recent) ELSE l.recent END'
+    )
+    if coalesce_recent:
+        recent_expr = f'COALESCE({recent_expr}, 0)'
+    expressions = []
+    for name in columns:
+        expression = (
+            f'CASE WHEN {named} THEN n.title ELSE l.title END' if name == 'title' else
+            f'CASE WHEN {historic} AND {name_current} THEN n.description ELSE l.description END' if name == 'description' else
+            f'CASE WHEN {native_matched} THEN COALESCE((SELECT available FROM history_directory_locations p WHERE p.path=n.workspace_path),n.available) ELSE l.available END' if name == 'available' else
+            f'CASE WHEN {historic} THEN {parent_expr} ELSE l.parent_id END' if name == 'parent_id' else
+            recent_expr if name == 'recent' else
+            f'CASE WHEN {historic} THEN n.{canonical_fields[name]} ELSE l.{name} END' if name in canonical_fields else
+            f'CASE WHEN {name_current} THEN n.name_source ELSE l.name_source END' if name == 'name_source' else
+            f'CASE WHEN {policy_current} THEN n.auto_name ELSE l.auto_name END' if name == 'auto_name' else
+            f'CASE WHEN {name_current} THEN n.name_revision ELSE l.name_revision END' if name == 'name_revision' else
+            f'CASE WHEN {policy_current} THEN n.name_policy_revision ELSE l.name_policy_revision END' if name == 'name_policy_revision' else
+            f'l.{name}'
+        )
+        expressions.append(expression + ' AS ' + name)
+    return expressions
+
+
 def initialize(db, *, data_dir=None):
     from .client_presentation import initialize as presentation_initialize
     presentation_initialize(db)
@@ -57,10 +126,50 @@ def initialize(db, *, data_dir=None):
     initialize_records(db)
     columns = ','.join(f'{name} ' + ('REAL' if name in {'created', 'recent'} else
         'INTEGER' if name in {'managed', 'available', 'agent_created', 'unread',
-                              'execution', 'preparing', 'loading', 'notice_count', 'history_managed', 'auto_name', 'name_revision', 'name_policy_revision'} else 'TEXT')
+                              'execution', 'preparing', 'loading', 'notice_count', 'history_managed',
+                              'auto_name', 'name_revision', 'name_policy_revision'} else 'TEXT')
         for name in COLUMNS)
     db.execute(f'CREATE TABLE IF NOT EXISTS history_local_rows ({columns}, '
                'startup INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(id))')
+    if not has_external_table(db):
+        # Side table + triggers keep history_local_rows's 38-column layout
+        # unchanged so older app builds remain rollback-compatible and still
+        # keep history_local_external in sync during any rolled-back writes.
+        db.execute('SAVEPOINT history_local_external_init')
+        try:
+            db.execute('CREATE TABLE history_local_external(id TEXT PRIMARY KEY)')
+            db.execute(
+                'INSERT OR IGNORE INTO history_local_external(id) '
+                'SELECT id FROM history_local_rows '
+                "WHERE CASE WHEN json_valid(summary) THEN json_extract(summary, '$.externalAgent') END IS NOT NULL"
+            )
+            db.execute(
+                'CREATE TRIGGER IF NOT EXISTS history_local_external_ai '
+                'AFTER INSERT ON history_local_rows BEGIN '
+                'DELETE FROM history_local_external WHERE id=NEW.id; '
+                'INSERT INTO history_local_external(id) '
+                "SELECT NEW.id WHERE CASE WHEN json_valid(NEW.summary) THEN json_extract(NEW.summary, '$.externalAgent') END IS NOT NULL; "
+                'END'
+            )
+            db.execute(
+                'CREATE TRIGGER IF NOT EXISTS history_local_external_au '
+                'AFTER UPDATE OF summary ON history_local_rows BEGIN '
+                'DELETE FROM history_local_external WHERE id=NEW.id; '
+                'INSERT INTO history_local_external(id) '
+                "SELECT NEW.id WHERE CASE WHEN json_valid(NEW.summary) THEN json_extract(NEW.summary, '$.externalAgent') END IS NOT NULL; "
+                'END'
+            )
+            db.execute(
+                'CREATE TRIGGER IF NOT EXISTS history_local_external_ad '
+                'AFTER DELETE ON history_local_rows BEGIN '
+                'DELETE FROM history_local_external WHERE id=OLD.id; '
+                'END'
+            )
+            db.execute('RELEASE SAVEPOINT history_local_external_init')
+        except BaseException:
+            db.execute('ROLLBACK TO SAVEPOINT history_local_external_init')
+            db.execute('RELEASE SAVEPOINT history_local_external_init')
+            raise
     db.execute('CREATE INDEX IF NOT EXISTS history_local_native ON history_local_rows(native_project,native_id)')
     db.execute('CREATE INDEX IF NOT EXISTS history_local_identity ON history_local_rows(native_id)')
     db.execute('CREATE INDEX IF NOT EXISTS history_local_alias ON history_local_rows(alias_id)')
@@ -506,6 +615,7 @@ class HistoryDirectory:
         if not snapshot:
             initialize(self.db, data_dir=getattr(service, 'data_dir', None))
         self._live_values = {}
+        self._live_external = frozenset()
         self._live_notices = []
         self._live_revision = 0
         self._encoded_overlay = None
@@ -643,13 +753,19 @@ class HistoryDirectory:
     def naming_conflicts(self, rows, state):
         """Changed legacy name writes may reset revisions; re-read only conflicts."""
         residents = {(row.get('nativeProject'), row.get('nativeIdentity') or row.get('runtimeSessionId') or row['id']): row
-                     for row in state.get('sessions', ())}
+                     for row in state.get('sessions', ()) if not row.get('externalAgent')}
+        ext_guard = (
+            ' AND NOT EXISTS(SELECT 1 FROM history_local_external e WHERE e.id=l.id)'
+            if has_external_table(self.db) else ''
+        )
         pending = []
         for native in rows:
             key = (native['nativeProject'], native['nativeIdentity'])
             current = residents.get(key)
             observations = [(current.get('nativeNameRevision', 0), current.get('nativeNamePolicyRevision', 0), current.get('title'))] if current is not None else []
-            observations.extend(self.db.execute('SELECT name_revision,name_policy_revision,title FROM history_local_rows WHERE native_project=? AND native_id=?', key))
+            observations.extend(self.db.execute(
+                'SELECT name_revision,name_policy_revision,title FROM history_local_rows l '
+                f'WHERE l.native_project=? AND l.native_id=?{ext_guard}', key))
             expected = {tuple(value) for value in observations if native.get('nameRevision', 0) < value[0]
                         or native.get('namePolicyRevision', 0) < value[1]}
             if expected:
@@ -686,6 +802,8 @@ class HistoryDirectory:
                     # first makes its later save look like a second real change.
                     continue
                 row = json.loads(raw)
+                if row.get('externalAgent'):
+                    continue
                 confirmed = (row.get('nativeNameRevision', 0), row.get('nativeNamePolicyRevision', 0), row.get('title')) in (naming_proofs or {}).get((native['nativeProject'], native['nativeIdentity']), ())
                 local_manual_optout = (
                     native.get('nameSource') != 'manual'
@@ -766,9 +884,10 @@ class HistoryDirectory:
                 continue
             membership_changed |= current is None or _membership(current) != _membership(values)
             marks = ','.join('?' for _ in range(len(COLUMNS) + 1))
+            cols = ','.join((*COLUMNS, 'startup'))
             from .history_directory_observations import sync as observation_sync
             observation_sync(self, row, state=state)
-            self.db.execute(f'INSERT OR REPLACE INTO history_local_rows VALUES({marks})', (*values, startup))
+            self.db.execute(f'INSERT OR REPLACE INTO history_local_rows({cols}) VALUES({marks})', (*values, startup))
             self.db.execute('DELETE FROM history_directory_notices WHERE owner=?', (row['id'],))
             self.db.executemany('INSERT INTO history_directory_notices VALUES(?,?,?,?,?,?)', notice_rows)
             changed = True
@@ -822,6 +941,7 @@ class HistoryDirectory:
         ordinals = self._ordinals([row['id'] for row in sessions])
         sequence = self.db.execute('SELECT next FROM history_directory_order WHERE id=1').fetchone()[0]
         values = {}
+        live_external = set()
         all_notices = []
         slug_cache = {}
         for row in sessions:
@@ -834,10 +954,14 @@ class HistoryDirectory:
                 row, state, ordinal, db=self.db, slug_cache=slug_cache, return_notices=True,
             )
             values[rid] = (*record, startup)
+            if row.get('externalAgent'):
+                live_external.add(rid)
             if notice_rows:
                 all_notices.extend(notice_rows)
-        if values != self._live_values or all_notices != self._live_notices:
+        frozen_external = frozenset(live_external)
+        if values != self._live_values or all_notices != self._live_notices or frozen_external != self._live_external:
             self._live_values = values
+            self._live_external = frozen_external
             self._live_notices = all_notices
             self._live_revision += 1
         if frame is not None:
@@ -980,9 +1104,22 @@ class HistoryDirectory:
         # Extract the admitted scalar overlay once per statement. Inlining it
         # makes native ownership/parent lookups parse each live row's summary
         # again for every catalog row, even when the query only needs counts.
-        local = prefix + f'''live_rows AS MATERIALIZED (SELECT {live_columns} FROM json_each(?)), stored_local_rows AS (
-            SELECT {columns} FROM live_rows {'WHERE ' + live_lookup if scoped else ''} UNION ALL
-            SELECT {columns} FROM history_local_rows l
+        live_external = sorted(self._live_external) if self._native_path else []
+        if self._native_path:
+            live_ext_cte = (
+                'live_external_ids AS MATERIALIZED (SELECT value AS id FROM json_each(?)), '
+                if live_external else ''
+            )
+            live_ext_col = ', (id IN (SELECT id FROM live_external_ids)) AS _external_agent' if live_external else ', 0 AS _external_agent'
+            stored_ext_col = (
+                ', EXISTS(SELECT 1 FROM history_local_external e WHERE e.id=l.id) AS _external_agent'
+                if has_external_table(self.db) else ', 0 AS _external_agent'
+            )
+        else:
+            live_ext_cte = live_ext_col = stored_ext_col = ''
+        local = prefix + f'''live_rows AS MATERIALIZED (SELECT {live_columns} FROM json_each(?)), {live_ext_cte}stored_local_rows AS (
+            SELECT {columns}{live_ext_col} FROM live_rows {'WHERE ' + live_lookup if scoped else ''} UNION ALL
+            SELECT {columns}{stored_ext_col} FROM history_local_rows l
             WHERE {'(' + stored_lookup + ') AND ' if scoped else ''}l.id NOT IN (SELECT id FROM live_rows))'''
         if needs_attention:
             # Materialize receipts only for a current attention projection. A
@@ -1009,27 +1146,7 @@ class HistoryDirectory:
                  FROM history_native.native_rows p WHERE p.namespace=n.namespace AND p.project=n.project AND p.identity=n.parent_id),n.parent_id) END'''
                 if needs_parent else 'NULL'
             )
-            canonical = []
-            historic = 'n.identity IS NOT NULL AND l.history_managed'
-            name_current = 'n.identity IS NOT NULL AND n.name_revision>=l.name_revision'
-            policy_current = name_current + ' AND n.name_policy_revision>=l.name_policy_revision'
-            named = name_current + " AND (n.has_name OR (l.history_managed AND COALESCE(l.title_source,'')!='manual'))"
-            canonical_fields = dict(workspace='workspace_path', workspace_id='workspace_id', description='description',
-                created='created', parent_id='parent_id', native_parent_id='parent_id', session_kind='kind', purpose='purpose')
-            for name in COLUMNS:
-                expression = (
-                    f'CASE WHEN {named} THEN n.title ELSE l.title END' if name == 'title' else
-                    f'CASE WHEN {historic} AND {name_current} THEN n.description ELSE l.description END' if name == 'description' else
-                    f"CASE WHEN n.identity IS NOT NULL THEN COALESCE((SELECT available FROM history_directory_locations p WHERE p.path=n.workspace_path),n.available) ELSE l.available END" if name == 'available' else
-                    f'CASE WHEN {historic} THEN {parent} ELSE l.parent_id END' if name == 'parent_id' else
-                    f"CASE WHEN {historic} AND l.status NOT IN ('working','starting','stopping','ready') THEN MAX(l.recent,n.recent) ELSE l.recent END" if name == 'recent' else
-                    f'CASE WHEN {historic} THEN n.{canonical_fields[name]} ELSE l.{name} END' if name in canonical_fields else
-                    f'CASE WHEN {name_current} THEN n.name_source ELSE l.name_source END' if name == 'name_source' else
-                    f'CASE WHEN {policy_current} THEN n.auto_name ELSE l.auto_name END' if name == 'auto_name' else
-                    f'CASE WHEN {name_current} THEN n.name_revision ELSE l.name_revision END' if name == 'name_revision' else
-                    f'CASE WHEN {policy_current} THEN n.name_policy_revision ELSE l.name_policy_revision END' if name == 'name_policy_revision' else
-                    f'l.{name}')
-                canonical.append(expression + ' AS ' + name)
+            canonical = canonical_local_expressions(COLUMNS, external_expr='l._external_agent', parent_expr=parent)
             local += ', raw_local_rows AS (SELECT ' + ','.join(canonical) + ''' FROM stored_local_rows l
                 LEFT JOIN history_native.native_rows n ON n.namespace=? AND n.project=l.native_project AND n.identity=l.native_id)'''
         else:
@@ -1048,6 +1165,8 @@ class HistoryDirectory:
                   if needs_notice_status else ', local_rows AS (SELECT * FROM raw_local_rows l' + root_local_where + ')')
         rows, notices = self._overlay_parameters(include_summary='summary' in requested_fields)
         parameters = scope_params + [rows]
+        if live_external:
+            parameters.append(json.dumps(live_external, separators=(',', ':')))
         if needs_attention:
             parameters += [notices, json.dumps(state.get('attentionRead', {}), separators=(',', ':'))]
         if self._native_path:
@@ -1187,7 +1306,7 @@ class HistoryDirectory:
                 '_catalogId': values['id'], '_catalogRecentAt': values['recent']}
         else:
             row = raw
-            if self._native_path and values['history_managed']:
+            if self._native_path and values['history_managed'] and not row.get('externalAgent'):
                 current = self.db.execute('SELECT value FROM history_native.native_rows WHERE namespace=? AND project=? AND identity=?',
                     (self._native_namespace, values['native_project'], values['native_id'])).fetchone()
                 if current is not None:
@@ -1272,6 +1391,7 @@ class HistoryDirectory:
                 from types import SimpleNamespace
                 reader.bind(SimpleNamespace(path=Path(self._native_path), namespace=self._native_namespace))
             reader._live_values = dict(self._live_values)
+            reader._live_external = self._live_external
             reader._live_notices = list(self._live_notices)
             reader._frozen_state = copy.deepcopy({key: state[key] for key in (
                 'pinnedSessionIds', 'hiddenNativeSessions', 'hiddenNativeWorkspaces',

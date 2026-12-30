@@ -409,33 +409,14 @@ def _insert_local_rows(directory) -> None:
     native_path = directory._native_path
     ns = directory._native_namespace
     if native_path:
-        historic = 'n.identity IS NOT NULL AND l.history_managed'
-        name_current = 'n.identity IS NOT NULL AND n.name_revision>=l.name_revision'
-        policy_current = name_current + ' AND n.name_policy_revision>=l.name_policy_revision'
-        named = name_current + " AND (n.has_name OR (l.history_managed AND COALESCE(l.title_source,'')!='manual'))"
-        canonical_fields = {
-            'workspace': 'workspace_path',
-            'workspace_id': 'workspace_id',
-            'description': 'description',
-            'created': 'created',
-            'session_kind': 'kind',
-            'purpose': 'purpose',
-        }
-        local_exprs = []
-        for name in INDEX_COLUMNS:
-            expr = (
-                f'CASE WHEN {named} THEN n.title ELSE l.title END' if name == 'title' else
-                f'CASE WHEN {historic} AND {name_current} THEN n.description ELSE l.description END' if name == 'description' else
-                'CASE WHEN n.identity IS NOT NULL THEN COALESCE((SELECT available FROM history_directory_locations p WHERE p.path=n.workspace_path),n.available) ELSE l.available END' if name == 'available' else
-                f"COALESCE(CASE WHEN {historic} AND l.status NOT IN ('working','starting','stopping','ready') THEN MAX(l.recent,n.recent) ELSE l.recent END, 0)" if name == 'recent' else
-                f'CASE WHEN {historic} THEN n.{canonical_fields[name]} ELSE l.{name} END' if name in canonical_fields else
-                f'CASE WHEN {name_current} THEN n.name_source ELSE l.name_source END' if name == 'name_source' else
-                f'CASE WHEN {policy_current} THEN n.auto_name ELSE l.auto_name END' if name == 'auto_name' else
-                f'CASE WHEN {name_current} THEN n.name_revision ELSE l.name_revision END' if name == 'name_revision' else
-                f'CASE WHEN {policy_current} THEN n.name_policy_revision ELSE l.name_policy_revision END' if name == 'name_policy_revision' else
-                f'l.{name}'
-            )
-            local_exprs.append(expr + ' AS ' + name)
+        from .history_directory import canonical_local_expressions, has_external_table
+        external_expr = (
+            'EXISTS(SELECT 1 FROM history_local_external e WHERE e.id=l.id)'
+            if has_external_table(db) else '0'
+        )
+        local_exprs = canonical_local_expressions(
+            INDEX_COLUMNS, external_expr=external_expr, coalesce_recent=True,
+        )
         db.execute(
             f'''INSERT INTO temp.effective_root_index(row_key,{cols})
                 SELECT 'L:'||merged.id,{cols} FROM (
@@ -633,36 +614,20 @@ def build_materialized_root_cte(
         ctes.append(f'all_directory_rows AS (SELECT {base_proj} FROM temp.effective_root_index b{join_ns})')
     else:
         if directory._native_path:
-            historic = 'n.identity IS NOT NULL AND l.history_managed'
-            name_current = 'n.identity IS NOT NULL AND n.name_revision>=l.name_revision'
-            policy_current = name_current + ' AND n.name_policy_revision>=l.name_policy_revision'
-            named = name_current + " AND (n.has_name OR (l.history_managed AND COALESCE(l.title_source,'')!='manual'))"
-            canonical_fields = {
-                'workspace': 'workspace_path',
-                'workspace_id': 'workspace_id',
-                'description': 'description',
-                'created': 'created',
-                'session_kind': 'kind',
-                'purpose': 'purpose',
-            }
-            live_raw_cols = []
+            from .history_directory import canonical_local_expressions
             needed_live_raw = set(selected_cols) | {'id', 'session_kind', 'source', 'base_activity_kind', 'base_activity_label'}
-            for name in INDEX_COLUMNS:
-                if name not in needed_live_raw:
-                    continue
-                expr = (
-                    f'CASE WHEN {named} THEN n.title ELSE l.title END' if name == 'title' else
-                    f'CASE WHEN {historic} AND {name_current} THEN n.description ELSE l.description END' if name == 'description' else
-                    'CASE WHEN n.identity IS NOT NULL THEN COALESCE((SELECT available FROM history_directory_locations p WHERE p.path=n.workspace_path),n.available) ELSE l.available END' if name == 'available' else
-                    f"COALESCE(CASE WHEN {historic} AND l.status NOT IN ('working','starting','stopping','ready') THEN MAX(l.recent,n.recent) ELSE l.recent END, 0)" if name == 'recent' else
-                    f'CASE WHEN {historic} THEN n.{canonical_fields[name]} ELSE l.{name} END' if name in canonical_fields else
-                    f'CASE WHEN {name_current} THEN n.name_source ELSE l.name_source END' if name == 'name_source' else
-                    f'CASE WHEN {policy_current} THEN n.auto_name ELSE l.auto_name END' if name == 'auto_name' else
-                    f'CASE WHEN {name_current} THEN n.name_revision ELSE l.name_revision END' if name == 'name_revision' else
-                    f'CASE WHEN {policy_current} THEN n.name_policy_revision ELSE l.name_policy_revision END' if name == 'name_policy_revision' else
-                    f'l.{name}'
-                )
-                live_raw_cols.append(expr + ' AS ' + name)
+            live_external = sorted(getattr(directory, '_live_external', ()))
+            if live_external:
+                ctes.append('live_external_ids AS MATERIALIZED (SELECT value AS id FROM json_each(?))')
+                params.append(json.dumps(live_external, separators=(',', ':')))
+                external_expr = 'l.id IN (SELECT id FROM live_external_ids)'
+            else:
+                external_expr = '0'
+            live_raw_cols = canonical_local_expressions(
+                [name for name in INDEX_COLUMNS if name in needed_live_raw],
+                external_expr=external_expr,
+                coalesce_recent=True,
+            )
             ctes.append(
                 'live_merged AS (SELECT ' + ','.join(live_raw_cols)
                 + ' FROM live_rows l LEFT JOIN history_native.native_rows n '
