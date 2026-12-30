@@ -289,8 +289,14 @@ async def test_adapter_error_retry_stop_and_question_contracts(monkeypatch):
     queued_record = d_adapter.submit_question_answer(service.questions, direct, record, 'answer text', 'q-in', [], pending)
     assert queued_record is not None and queued_record['delivery']['status'] == 'queued'
     assert queued_record['revision'] == 2
-    assert len(enqueued) == 1 and enqueued[0][2]['recipientAgentId'] == 'soren'
-    assert len(pending) == 1 and pending[0][1] == (service, 'e1')
+    assert enqueued == [(
+        service,
+        direct,
+        {'text': 'answer text', 'preserveDraft': True, 'recipientAgentId': 'soren', 'deliveryMode': 'after_turn'},
+        'q-in',
+        'user',
+    )]
+    assert pending == [(external_queue.drain, (service, 'e1'))]
 
     # drain_queue routes to _drain_native vs external_queue.drain with exact arguments.
     drained = []

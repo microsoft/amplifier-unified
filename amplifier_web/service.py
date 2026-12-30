@@ -3967,12 +3967,10 @@ class AppService:
                     if args.get('id') or prepared_identity: session['id'] = args.get('id') or prepared_identity
                     # A folder whose path Windows cannot hold in the chat's saved files. Answer here, before
                     # anything is made: the session store could not even create its folder for this chat.
-                    from .participant_capabilities import capabilities_for
                     from .session_files import chat_files_identity, chat_folder_too_long
                     session_caps = capabilities_for(session)
-                    too_long = chat_folder_too_long(
-                        session.get('workspace'), chat_files_identity(session)
-                    ) if session_caps.native_history_io else None
+                    too_long = (chat_folder_too_long(session.get('workspace'), chat_files_identity(session))
+                                if session_caps.native_history_io else None)
                     if too_long:
                         raise ValueError(too_long + ' No chat was started.')
                     handoff_creation = self.handoffs.execution(
@@ -4100,7 +4098,6 @@ class AppService:
                 self.state["view"]["workSurface"] = "chat"
                 self.state["view"]["unreadVisit"] = session.get("manualUnread")
                 self.state["view"]["draft"] = session.get('draft', '')
-                from .participant_capabilities import capabilities_for
                 session_caps = capabilities_for(session)
                 if session_caps.native_history_io and (session.get('nativeProject') or bundled):
                     pending.append((self.history.refresh_session, (session['id'],)))
@@ -4108,7 +4105,6 @@ class AppService:
                     from .conversation_models import request_browse
                     pending.append((request_browse, (self.management, session)))
             elif action == "session.warm":
-                from .participant_capabilities import capabilities_for
                 session = self._session(args['id'], hydrate=False)
                 if capabilities_for(session).native_runtime:
                     pending.append((self.warmup.schedule, (session['id'],)))
@@ -4445,7 +4441,6 @@ class AppService:
                 # Receipt replay and fresh admission have already been checked
                 # under this same action lock, after all pre-admission waits.
                 # Missing browser rows are not authority to retarget fresh input.
-                from .participant_capabilities import capabilities_for
                 send_caps = capabilities_for(session)
                 if 'expectedSource' in args:
                     source = {'workspace': session.get('workspace'),

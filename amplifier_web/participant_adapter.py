@@ -323,10 +323,15 @@ def adapter_for(service: Any, session: dict[str, Any] | None) -> ParticipantAdap
     """Return the cached ParticipantAdapter matching ``session``'s capabilities."""
     adapters = getattr(service, '_participant_adapters', None)
     if adapters is None:
-        adapters = {
-            NATIVE_CAPABILITIES: NativeLoopAdapter(service),
-            EXTERNAL_DIRECT_CAPABILITIES: AcpParticipantAdapter(service, shared=False),
-            EXTERNAL_SHARED_CAPABILITIES: AcpParticipantAdapter(service, shared=True),
-        }
+        adapters = (
+            NativeLoopAdapter(service),
+            AcpParticipantAdapter(service, shared=False),
+            AcpParticipantAdapter(service, shared=True),
+        )
         service._participant_adapters = adapters
-    return adapters[capabilities_for(session)]
+    caps = capabilities_for(session)
+    if caps.native_runtime:
+        return adapters[0]
+    if caps is EXTERNAL_SHARED_CAPABILITIES:
+        return adapters[2]
+    return adapters[1]

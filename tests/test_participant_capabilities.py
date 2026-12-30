@@ -4,6 +4,7 @@ from dataclasses import FrozenInstanceError
 import pytest
 
 from amplifier_web.cold_display import ColdRecord, MARKER
+from amplifier_web.errors import AppError
 from amplifier_web.external_conversation import ExternalConversations
 from amplifier_web.participant_capabilities import (
     EXTERNAL_DIRECT_CAPABILITIES,
@@ -13,7 +14,6 @@ from amplifier_web.participant_capabilities import (
     is_external_guarded_action,
     unsupported_action_error,
 )
-from amplifier_web.service import AppError
 
 
 def test_capabilities_for_returns_frozen_singletons_and_preserves_truthiness():
