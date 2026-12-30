@@ -268,7 +268,7 @@ async def test_cancelled_download_settles_its_file_writer_before_return(monkeypa
     assert finished.is_set()
 
 
-async def test_channel_setting_persists_without_changing_update_switches(tmp_path):
+async def test_channel_setting_persists_without_changing_update_switches(tmp_path, monkeypatch):
     from amplifier_web.service import AppService, AppError
     from test_service import Runtime
     service = AppService(tmp_path, Runtime(), workspace=tmp_path)
@@ -278,11 +278,85 @@ async def test_channel_setting_persists_without_changing_update_switches(tmp_pat
         assert service.state['settings']['updates'] == {**before, 'channel': 'preview'}
         with pytest.raises(AppError, match='Choose Recommended'):
             await service.dispatch('settings.update', {'patch': {'updates': {'channel': 'latest'}}})
-        service.state['updates']['pendingApp'] = {'generation': 'a' * 32}
-        with pytest.raises(AppError, match='current update finish'):
-            await service.dispatch('settings.update', {'patch': {'updates': {'channel': 'experimental'}}})
-        assert service.state['settings']['updates']['channel'] == 'preview'
+        service.state['updates']['pendingApp'] = {'generation': 'a' * 32, 'revision': 'b' * 40, 'attemptId': 'c' * 32}
+        service.state['updates']['phase'] = 'app-staged'
+        await service.dispatch('settings.update', {'patch': {'updates': {'channel': 'experimental'}}})
+        assert service.state['settings']['updates']['channel'] == 'experimental'
+        assert service.state['updates']['pendingApp'] is None
+        assert service.state['updates']['phase'] == 'idle'
+        # Active downloads, checks, restarts, replacements, safe updates, and feature selections still block channel switches.
+        for patch in (
+            {'phase': 'checking'},
+            {'phase': 'staging'},
+            {'phase': 'validating'},
+            {'phase': 'activating'},
+            {'pendingRestart': {'version': '1.0.0'}},
+            {'pendingReplacement': {'attemptId': 'unknown'}},
+            {'pendingApp': {'generation': 'a' * 32, 'featureSelection': {'requestId': 'f1'}}},
+            {'drain': {'phase': 'waiting', 'safeUpdate': True, 'workers': {}, 'messages': []}},
+        ):
+            service.state['updates'].update(
+                phase='app-staged', pendingApp=None, pendingRestart=None, pendingReplacement=None, drain=None)
+            service.state['updates'].update(patch)
+            with pytest.raises(AppError, match='current update finish'):
+                await service.dispatch('settings.update', {'patch': {'updates': {'channel': 'preview'}}})
+            assert service.state['settings']['updates']['channel'] == 'experimental'
+        service.state['updates'].update(
+            phase='idle', pendingApp=None, pendingRestart=None, pendingReplacement=None, drain=None)
+        from amplifier_web.updates import UpdateManager
+        service.update_manager = UpdateManager(service)
+        # Lock, awaiting_restart, and unknown manual handoff states also block channel switches.
+        async with service.update_manager.lock:
+            with pytest.raises(AppError, match='current update finish'):
+                await service.dispatch('settings.update', {'patch': {'updates': {'channel': 'preview'}}})
+        service.update_manager._manual_handoff_commit_unknown = True
+        try:
+            with pytest.raises(AppError, match='current update finish'):
+                await service.dispatch('settings.update', {'patch': {'updates': {'channel': 'preview'}}})
+        finally:
+            service.update_manager._manual_handoff_commit_unknown = False
+        # Even with host-defaults authority, non-UI/user origins cannot drop a staged update or active idle wait.
+        monkeypatch.setattr(service.configuration_authority, 'capture', lambda *a, **k: None)
+        service.state['updates']['pendingApp'] = {'generation': 'a' * 32, 'revision': 'b' * 40, 'attemptId': 'c' * 32}
+        with pytest.raises(AppError, match='from Updates'):
+            await service.dispatch(
+                'settings.update', {'patch': {'updates': {'channel': 'preview'}}},
+                origin='scheduler')
         service.state['updates']['pendingApp'] = None
+        # Channel switches unconditionally invalidate current/failed/native application rows while keeping Smart Tool failures.
+        service.state['updates'].update(
+            phase='error', error='Smart tool failed', detail='Application release validated.',
+            applicationCheckWarning='Old channel warning', lastCheck=9999999999.0, lastAttempt=9999999999.0,
+            checkRetry={'after': 9999999999.0},
+            pendingSmartTools=[{'id': 'tool-1', 'failure': 'broken'}],
+            application={
+                'id': 'application', 'label': 'Amplifier', 'kind': 'app', 'current': '0.1.0',
+                'channel': 'experimental', 'status': 'current', 'latest': '0.2.0',
+                'native': {'status': 'available'}, 'shellSelection': {'kind': 'windows'},
+                'canInstall': True, 'runningRevision': 'd' * 40,
+            },
+        )
+        await service.dispatch('settings.update', {'patch': {'updates': {'channel': 'preview'}}})
+        assert service.state['settings']['updates']['channel'] == 'preview'
+        app_row = service.state['updates']['application']
+        assert app_row['channel'] == 'preview' and app_row['status'] == 'not_checked'
+        assert 'latest' not in app_row and 'native' not in app_row and 'shellSelection' not in app_row
+        assert app_row['runningRevision'] == 'd' * 40
+        assert service.state['updates']['applicationCheckWarning'] is None
+        assert service.state['updates']['lastCheck'] is None and service.state['updates']['checkRetry'] is None
+        assert service.state['updates']['phase'] == 'error' and service.state['updates']['error'] == 'Smart tool failed'
+        # Switching channel with a staged app + pendingSmartTools still clears the app-owned app-staged phase.
+        service.state['updates'].update(
+            phase='app-staged', detail='Waiting for work to finish before restarting.',
+            pendingApp={'generation': 'a' * 32, 'revision': 'b' * 40, 'attemptId': 'c' * 32})
+        await service.dispatch('settings.update', {'patch': {'updates': {'channel': 'experimental'}}})
+        assert service.state['updates']['phase'] == 'idle' and service.state['updates']['detail'] is None
+        assert service.state['updates']['error'] == 'Smart tool failed'
+        service.state['updates'].update(pendingSmartTools=[], phase='available', detail='App update available')
+        await service.dispatch('settings.update', {'patch': {'updates': {'channel': 'recommended'}}})
+        assert service.state['updates']['phase'] == 'idle' and service.state['updates']['detail'] is None
+        await service.dispatch('settings.update', {'patch': {'updates': {'channel': 'preview'}}})
+        assert service.state['settings']['updates']['channel'] == 'preview'
     finally:
         await service.close()
     restored = AppService(tmp_path, Runtime(), workspace=tmp_path)

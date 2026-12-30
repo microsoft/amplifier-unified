@@ -775,8 +775,11 @@ class UpdateManager:
             from .safe_update import release_idle_wait
             drain_changed = release_idle_wait(state, result=state['phase'])
         elif state.get('phase') == 'app-staged' and state.get('pendingApp'):
-            from .safe_update import retarget_idle_wait
+            from .safe_update import carry_cancelled_wait, retarget_idle_wait
             drain_changed = retarget_idle_wait(state, state['pendingApp'])
+            if not drain_changed:
+                drain_changed = carry_cancelled_wait(
+                    state, state['pendingApp'], getattr(self, '_stage_wait_request_id', None))
         if state.get('phase') != 'staging':
             state['downloadProgress'] = None
         from .update_health import activation, publish as publish_health, PREPARED_STARTING, PREPARED_WAITING
@@ -1403,6 +1406,7 @@ class UpdateManager:
             # The idle window may arrive between scheduled checks. Refresh once
             # before activation; a recent check also avoids duplicate requests.
             await self.check(fresh=True)
+        cancelled_after_stage = False
         async with self.lock:
             if self.closed or self.awaiting_restart():return
             if awaiting_verification(self):return
@@ -1422,6 +1426,11 @@ class UpdateManager:
             pinned = waiting(state)
             if not pending or not pinned and supersedes_staged(state.get('application', {}), pending):
                 await stage(self)
+                from .safe_update import cancelled_for_candidate
+                cancelled_after_stage = cancelled_for_candidate(self.service.state['updates'].get('pendingApp'))
+        if cancelled_after_stage:
+            await self.publish()
+            return
         await activate(self)
 
     async def install_checked(self, admitted, *, automatic=False):

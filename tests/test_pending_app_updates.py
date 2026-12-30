@@ -324,6 +324,9 @@ async def test_wait_for_idle_interrupted_staging_across_restart_releases_hold(wa
     assert w.state['pendingApp'] == w.original
     assert w.state['drain']['phase'] == 'released' and w.state['drain']['result'] == 'interrupted'
     assert not new_work_paused(w.service.state)
+    assert w.state['currentStatus']['status'] == 'action-required'
+    assert w.state['currentStatus']['title'] == 'Update was interrupted'
+    assert w.state['currentStatus']['action'] == 'install'
 
 
 async def test_worker_cannot_enroll_old_target_during_superseding_stage(waiting, monkeypatch):
@@ -350,8 +353,8 @@ async def test_worker_cannot_enroll_old_target_during_superseding_stage(waiting,
     monkeypatch.setattr(app_updates, '_stage', gated_stage)
     tick_task = asyncio.create_task(w.manager.tick())
     await entered.wait()
-    # While manager.lock is held before phase flips to staging, task.waitForUpdate must refuse the old target.
-    with pytest.raises(AppError, match='staged update or host changed'):
+    # While manager.lock is held before phase flips to staging, task.waitForUpdate must refuse cleanly.
+    with pytest.raises(AppError, match='already settling'):
         await update_drain.wait_for_update(w.service, {
             'sessionId': session['id'], 'expectedRevision': 1, 'target': selected,
         }, 'enroll-race', origin='ui')
@@ -360,6 +363,148 @@ async def test_worker_cannot_enroll_old_target_during_superseding_stage(waiting,
     assert w.state['pendingApp']['revision'] == 'b'*40
     assert w.state['drain']['target']['revision'] == 'b'*40
     assert w.state['drain']['phase'] == 'waiting'
+
+
+async def test_wait_for_idle_can_be_cancelled_while_superseding_release_downloads(waiting, monkeypatch):
+    from amplifier_web.update_restart import target
+    from amplifier_web.updates import new_work_paused
+    w = waiting
+    selected = target(w.manager)
+    await w.service.dispatch('updates.waitForIdle', selected, command_id='wait-downloading')
+    downloading, resume_download = asyncio.Event(), asyncio.Event()
+    orig_prepare = app_updates.artifacts.prepare
+    async def slow_prepare(*args, **kwargs):
+        downloading.set()
+        await resume_download.wait()
+        return await orig_prepare(*args, **kwargs)
+    monkeypatch.setattr(app_updates.artifacts, 'prepare', slow_prepare)
+    tick_task = asyncio.create_task(w.manager.tick())
+    await downloading.wait()
+    assert w.state['phase'] == 'staging'
+    action = w.state['updateAction']
+    assert action['phase'] == 'waiting' and action['canCancelWait'] is True
+    assert action['cancelTarget']['requestId'] == 'wait-downloading'
+    await w.service.dispatch('updates.cancelWait', action['cancelTarget'], command_id='cancel-mid-download')
+    assert w.state['drain']['phase'] == 'released' and w.state['drain']['result'] == 'cancelled'
+    assert not new_work_paused(w.service.state)
+    # Even if work finishes to idle while the superseding download completes, Cancel must prevent auto-restart.
+    w.service._session()['status'] = 'idle'
+    resume_download.set()
+    await tick_task
+    assert w.state['pendingApp']['revision'] == 'b'*40
+    assert w.state['pendingApp']['cancelledWait']['requestId'] == 'wait-downloading'
+    assert w.state['drain']['phase'] == 'released' and not new_work_paused(w.service.state)
+    assert not w.restarts and not w.promotions
+    # Post-lock publication must restore ready controls and never claim automatic restart.
+    assert w.state['updateAction']['phase'] == 'ready'
+    assert w.state['updateAction']['canApply'] is True
+    assert w.state['activation'] is None
+    assert w.state['currentStatus']['status'] == 'available'
+    assert w.state['currentStatus']['title'] == 'Update ready to install'
+    await w.manager.tick()
+    assert not w.restarts and not w.promotions
+    assert w.state['activation'] is None
+    assert w.state['currentStatus']['status'] == 'available'
+
+
+async def test_wait_for_idle_cancelled_during_staging_preflight_prevents_restart(waiting, monkeypatch):
+    import threading
+    from amplifier_web.update_restart import target
+    from amplifier_web.updates import new_work_paused
+    w = waiting
+    selected = target(w.manager)
+    await w.service.dispatch('updates.waitForIdle', selected, command_id='wait-preflight')
+    entered, resume_preflight = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    orig_extras = app_updates.installed_extras
+    def gated_extras():
+        loop.call_soon_threadsafe(entered.set)
+        assert resume_preflight.wait(5)
+        return orig_extras()
+    monkeypatch.setattr(app_updates, 'installed_extras', gated_extras)
+    tick_task = asyncio.create_task(w.manager.tick())
+    await entered.wait()
+    action = w.state['updateAction']
+    assert action['canCancelWait'] is True
+    await w.service.dispatch('updates.cancelWait', action['cancelTarget'], command_id='cancel-preflight')
+    w.service._session()['status'] = 'idle'
+    resume_preflight.set()
+    await tick_task
+    assert w.state['pendingApp']['revision'] == 'b'*40
+    assert w.state['pendingApp']['cancelledWait']['requestId'] == 'wait-preflight'
+    assert not new_work_paused(w.service.state)
+    assert not w.restarts and not w.promotions
+    assert w.state['updateAction']['phase'] == 'ready' and w.state['updateAction']['canApply'] is True
+    assert w.state['activation'] is None
+    assert w.state['currentStatus']['status'] == 'available'
+
+
+async def test_persisted_idle_wait_remains_cancellable_after_host_restart(waiting, tmp_path):
+    from amplifier_web.errors import AppError
+    from amplifier_web.service import AppService
+    from amplifier_web.update_restart import target
+    from amplifier_web.updates import UpdateManager, new_work_paused
+    from test_service import Runtime
+    w = waiting
+    old_target = target(w.manager)
+    await w.service.dispatch('updates.waitForIdle', old_target, command_id='wait-survives-restart')
+    stale_cancel = dict(w.state['updateAction']['cancelTarget'])
+    await w.service.close()
+    reopened = AppService(w.service.data_dir, Runtime(), workspace=tmp_path)
+    reopened.update_manager = UpdateManager(reopened)
+    try:
+        assert reopened.instance_id != w.service.instance_id
+        reopened.state['updates']['application']['canInstall'] = True
+        await reopened.update_manager.publish()
+        assert new_work_paused(reopened.state)
+        action = reopened.state['updates']['updateAction']
+        assert action['phase'] == 'waiting' and action['canCancelWait'] is True
+        assert action['cancelTarget']['hostInstanceId'] == reopened.instance_id
+        with pytest.raises(AppError, match='changed or installation has begun'):
+            await reopened.dispatch('updates.cancelWait', stale_cancel, command_id='cancel-old-host')
+        await reopened.dispatch('updates.cancelWait', action['cancelTarget'], command_id='cancel-new-host')
+        assert reopened.state['updates']['drain']['phase'] == 'released'
+        assert not new_work_paused(reopened.state)
+    finally:
+        await reopened.close()
+
+
+async def test_channel_switch_while_idle_waiting_clears_staged_candidate_and_checks_new_channel(waiting, monkeypatch):
+    from amplifier_web.state_records import load as load_saved_state
+    from amplifier_web.update_restart import target
+    from amplifier_web.updates import new_work_paused
+    w = waiting
+    w.service.state['settings']['updates']['autoCheck'] = True
+    w.state['lastCheck'] = 9999999999.0
+    w.state['lastAttempt'] = 9999999999.0
+    await w.service.dispatch('updates.waitForIdle', target(w.manager), command_id='wait-channel')
+    assert new_work_paused(w.service.state)
+    w.manager.wakeup.clear()
+    await w.service.dispatch('settings.update', {'patch': {'updates': {'channel': 'experimental'}}})
+    assert w.service.state['settings']['updates']['channel'] == 'experimental'
+    assert w.state['pendingApp'] is None
+    assert w.state['phase'] == 'idle'
+    assert w.state['drain']['phase'] == 'released' and w.state['drain']['result'] == 'channel-changed'
+    assert not new_work_paused(w.service.state)
+    assert w.manager.wakeup.is_set()
+    saved = load_saved_state(w.service.db)['updates']
+    assert saved['pendingApp'] is None and saved['drain']['phase'] == 'released'
+    checked_channels = []
+    async def fake_check(*, channel):
+        checked_channels.append(channel)
+        return {**w.state['application'], 'channel': channel, 'status': 'current', 'latest': '99.0.0'}
+    monkeypatch.setattr(app_updates, 'check', fake_check)
+    monkeypatch.setattr(w.manager, 'inventory_sources', AsyncMock(return_value=[]))
+    await w.manager.tick()
+    assert checked_channels == ['experimental']
+    # When autoCheck is disabled, channel switching must not schedule an automatic lookup.
+    w.service.state['settings']['updates']['autoCheck'] = False
+    checked_channels.clear()
+    w.manager.wakeup.clear()
+    await w.service.dispatch('settings.update', {'patch': {'updates': {'channel': 'preview'}}})
+    assert not w.manager.wakeup.is_set()
+    await w.manager.tick()
+    assert checked_channels == []
 
 
 async def test_safe_update_with_paused_worker_remains_pinned(waiting):

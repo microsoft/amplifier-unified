@@ -263,7 +263,9 @@ async def wait_for_update(service, args, command_id, *, origin, guard=None):
             if receipt.get('commandAction') != 'task.waitForUpdate' or receipt.get('arguments') != args:
                 raise AppError('This command ID already has different contents.', 409)
             return {'accepted': True, 'result': receipt, 'duplicate': True}
-        if not manager or manager.lock.locked() or target(manager) != args['target']:
+        if manager and manager.lock.locked():
+            raise AppError('An update operation is already settling. Try again shortly.', 409)
+        if not manager or target(manager) != args['target']:
             raise AppError('The staged update or host changed. Inspect its current target.', 409)
         session = service._session(args['sessionId'])
         task = session.get('task') or service.coordination.task(session['id'])

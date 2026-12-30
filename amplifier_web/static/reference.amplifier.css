@@ -120,6 +120,13 @@
   color: var(--a-muted);
 }
 
+#amp-one .a-icon:has(> .a-attention-badge) {
+  width: auto;
+  min-width: 34px;
+  padding-inline: 7px;
+  gap: 5px;
+}
+
 #amp-one :where(.a-soft, .a-primary) {
   padding: 8px 12px;
   border-radius: var(--a-control-radius);
@@ -791,6 +798,10 @@ body,
   #amp-one :is(.a-icon, .a-send) {
     min-width: 44px;
   }
+
+  #amp-one .a-icon:has(> .a-attention-badge) {
+    min-width: 44px;
+  }
 }
 
 #amp-one .a-form-grid {
@@ -1069,7 +1080,7 @@ body,
   object-fit: cover;
 }
 
-#amp-one.a-chat-shell .a-attachment > :where(.a-attachment-preview-name, .a-link, a:not([download])) {
+#amp-one.a-chat-shell .a-attachment > :where(.a-link, a:not([download])) {
   display: flex;
   flex: 1 1 auto;
   align-items: flex-start;
@@ -1080,6 +1091,37 @@ body,
   overflow: hidden;
   overflow-wrap: anywhere;
   text-align: left;
+}
+
+#amp-one.a-chat-shell .a-attachment > .a-attachment-preview-name {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 8px;
+  row-gap: 2px;
+  align-items: center;
+  justify-items: start;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  text-align: left;
+  border-radius: var(--a-control-radius);
+}
+
+#amp-one.a-chat-shell .a-attachment > .a-attachment-preview-name > img {
+  grid-row: 1 / span 2;
+  align-self: center;
+}
+
+#amp-one.a-chat-shell .a-attachment > .a-attachment-preview-name > .a-attachment-label {
+  grid-column: 2;
+  align-self: end;
+}
+
+#amp-one.a-chat-shell .a-attachment > .a-attachment-preview-name > small {
+  grid-column: 2;
+  align-self: start;
 }
 
 #amp-one.a-chat-shell .a-attachment > a:not([download]) {

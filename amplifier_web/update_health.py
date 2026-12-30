@@ -171,6 +171,9 @@ def _starting(state):
     """A prepared app that the owner's next pass activates by itself."""
     if not _prepared(state) or state.get('blockers'):
         return False
+    from .safe_update import cancelled_for_candidate
+    if cancelled_for_candidate(state.get('pendingApp')):
+        return False
     from .update_readiness import valid_update_intent
     from .updates import UpdateManager
     # Match the saved holds before tick/app reach activation. Operation locks
@@ -813,7 +816,14 @@ def current(state, evidence=None, *, explicit_retry=False, connection=None, retr
                         for row in state.get('pendingSmartTools', []))):
             return result('working', 'Finishing your update',
                           'You can keep working while Amplifier finishes the update.')
-        from .safe_update import idle_wait
+        if phase == 'interrupted' and state.get('pendingApp') and not state.get('error'):
+            return result('action-required', 'Update was interrupted',
+                          'The previous update download was interrupted. Choose Update Amplifier to try again.',
+                          action='install')
+        from .safe_update import cancelled_for_candidate, idle_wait
+        if cancelled_for_candidate(state.get('pendingApp')) and not state.get('error'):
+            return result('available', 'Update ready to install',
+                          'The update is downloaded and ready whenever you choose to restart Amplifier.')
         return result('action-required' if state.get('error') else 'waiting',
                       'Update needs attention' if state.get('error') else 'Update ready; waiting for work',
                       state.get('error') or (
