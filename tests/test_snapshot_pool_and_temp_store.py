@@ -1,6 +1,7 @@
 """Tests for warm HistoryDirectory snapshot pooling and PRAGMA temp_store=MEMORY."""
 from __future__ import annotations
 
+import copy
 import json
 import os
 import sqlite3
@@ -149,6 +150,12 @@ def test_read_snapshot_reuses_warm_connection_and_revokes_all_handles(tmp_path: 
         assert leaked_iter is leaked_cursor
         assert leaked_iter.connection is leaked_lease
         assert [row[0] for row in r1.db.execute('SELECT id FROM history_local_rows')] == ['local-1']
+        # Neither the lease nor its cursor may be shallow- or deep-copied (matching sqlite3).
+        for copy_fn in (copy.copy, copy.deepcopy):
+            with pytest.raises(TypeError):
+                copy_fn(r1.db)
+            with pytest.raises(TypeError):
+                copy_fn(leaked_cursor)
         r1.close()
         assert r1._closed is True
 
@@ -341,10 +348,17 @@ def test_read_snapshot_resets_callbacks_and_discards_tainted_connections(tmp_pat
         finally:
             r_after_udf.close()
 
-        # 3. Persistent PRAGMA writes (both direct and via cursor().execute) and custom row_factory taint & discard.
+        # 3a. Persistent PRAGMA write via cursor().execute() alone taints & discards.
+        r_cur_pragma = directory.read_snapshot(state)
+        cur_pragma_db = r_cur_pragma.db._active()
+        r_cur_pragma.db.cursor().execute('PRAGMA reverse_unordered_selects=ON')
+        r_cur_pragma.close()
+        with pytest.raises(sqlite3.ProgrammingError):
+            cur_pragma_db.execute('SELECT 1')
+
+        # 3b. Persistent PRAGMA write via direct db.execute() alone taints & discards.
         r_pragma = directory.read_snapshot(state)
         pragma_db = r_pragma.db._active()
-        r_pragma.db.cursor().execute('PRAGMA reverse_unordered_selects=ON')
         r_pragma.db.execute('PRAGMA busy_timeout=1')
         r_pragma.close()
         with pytest.raises(sqlite3.ProgrammingError):

@@ -123,6 +123,15 @@ class _SnapshotCursor:
     def __next__(self):
         return next(self._cursor)
 
+    def __copy__(self):
+        raise TypeError("cannot copy '_SnapshotCursor' object")
+
+    def __deepcopy__(self, memo):
+        raise TypeError("cannot deepcopy '_SnapshotCursor' object")
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("cannot pickle '_SnapshotCursor' object")
+
 
 class _SnapshotDBLease:
     """Narrow, checkout-scoped proxy over a pooled _SnapshotConnection; revoked on close()."""
@@ -216,6 +225,15 @@ class _SnapshotDBLease:
 
     def __exit__(self, exc_type, exc, tb):
         return self._active().__exit__(exc_type, exc, tb)
+
+    def __copy__(self):
+        raise TypeError("cannot copy '_SnapshotDBLease' object")
+
+    def __deepcopy__(self, memo):
+        raise TypeError("cannot deepcopy '_SnapshotDBLease' object")
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("cannot pickle '_SnapshotDBLease' object")
 
 
 class _SnapshotConnection(sqlite3.Connection):
