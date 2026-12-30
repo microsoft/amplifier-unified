@@ -243,18 +243,8 @@ class SessionStore:
 
     @staticmethod
     def _initial_naming_policy(directory, enabled):
-        if enabled is None:
-            return
-        from amplifier_foundation.session.metadata import (
-            SessionMetadataStore,
-            metadata_lock,
-        )
-        store = SessionMetadataStore(directory)
-        with metadata_lock(directory):
-            current = store.read()
-            if 'name_auto' not in current:
-                current.update(name_auto=enabled, name_auto_revision=current.get('name_revision', 0), name_policy_revision=1)
-                store.history._save_metadata_unlocked(current)
+        from ..naming import ensure_initial_policy
+        ensure_initial_policy(directory, enabled)
 
     def load(self, session_id, *, prepare_index=False):
         """Read native history first, without migrating or writing while browsing."""

@@ -832,7 +832,7 @@ class HistoryDirectory:
                     changed.append(row)
         self.sync(changed, state)
 
-    def reconcile_dormant_native_names(self, state, *, naming_proofs=None):
+    def reconcile_dormant_native_names(self, state):
         """Push newer native catalog names into dormant Amplifier-owned native rows."""
         if not self._native_path:
             return False
@@ -844,6 +844,14 @@ class HistoryDirectory:
             '  ON n.namespace=? AND n.project=l.native_project AND n.identity=l.native_id '
             'WHERE NOT l.history_managed '
             '  AND l.native_project IS NOT NULL AND l.native_id IS NOT NULL '
+            "  AND CASE WHEN json_valid(l.summary) THEN json_extract(l.summary, '$.externalAgent') END IS NULL "
+            "  AND NOT ("
+            "    COALESCE(n.name_source,'') != 'manual'"
+            "    AND NOT (COALESCE(n.has_name, 0) AND COALESCE(n.name_source,'') = '')"
+            '    AND COALESCE(n.name_policy_revision,0) = 0'
+            "    AND COALESCE(l.title_source,'') = 'manual'"
+            '    AND COALESCE(l.auto_name, 1) = 0'
+            '  ) '
             '  AND ('
             "    (n.has_name AND COALESCE(n.title,'') != COALESCE(l.title,'')"
             '      AND COALESCE(n.name_revision,0) >= COALESCE(l.name_revision,0))'
@@ -872,7 +880,7 @@ class HistoryDirectory:
                 native = NativeCatalog._row(project_id, native_id, native_raw)
             except (TypeError, ValueError):
                 continue
-            name_changed, _ = merge_native_metadata(row, native, naming_proofs=naming_proofs)
+            name_changed, _ = merge_native_metadata(row, native)
             if name_changed:
                 changed.append(row)
         if changed:

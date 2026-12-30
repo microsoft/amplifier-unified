@@ -198,6 +198,80 @@ async def test_reconcile_dormant_native_names_applies_unnamed_equal_revision_pol
     await restarted.close()
 
 
+async def test_reconcile_dormant_native_names_handles_null_local_auto_name_and_skips_optout_in_sql(app_factory, tmp_path):
+    from pathlib import Path
+    app = app_factory()
+    workspace = Path(app.default_workspace)
+    null_auto = app._new_session({'title': 'Same Title', 'workspace': str(workspace)})
+    null_sid = null_auto['id']
+    null_auto.update(title='Same Title', titleSource='generated', historyManaged=False,
+                     nativeNameSource='generated', nativeNameRevision=1, nativeNamePolicyRevision=0)
+    null_auto.pop('autoName', None)
+    optout = app._new_session({'title': 'Manual Optout', 'workspace': str(workspace)})
+    optout_sid = optout['id']
+    optout.update(title='Manual Optout', titleSource='manual', autoName=False, historyManaged=False,
+                  nativeNameRevision=1, nativeNamePolicyRevision=0)
+    other = app._new_session({'title': 'Selected other', 'workspace': str(workspace)})
+    app._state['sessions'].extend([null_auto, optout, other])
+    app._state['selectedSessionId'] = other['id']
+    app._save()
+    home = app.data_dir
+    await app.close()
+
+    native_session(workspace, null_sid, metadata={
+        'name': 'Same Title', 'name_source': 'generated', 'name_auto': True,
+        'name_revision': 1, 'name_policy_revision': 0,
+    })
+    native_session(workspace, optout_sid, metadata={
+        'name': 'Generated Overwrite Attempt', 'name_source': 'generated',
+        'name_revision': 2, 'name_policy_revision': 0,
+    })
+    index = NativeHistory(amplifier_home(), cache_path=home / 'native-catalog.sqlite3')
+    index.scan()
+    index.close()
+
+    restarted = app_factory(home=home)
+    assert restarted.directory.resolve(null_sid).get('autoName') is None
+    await restarted.history.refresh()
+    assert restarted.directory.resolve(null_sid)['autoName'] is True
+    assert restarted.directory.resolve(optout_sid)['title'] == 'Manual Optout'
+    assert restarted.directory.resolve(optout_sid)['autoName'] is False
+    # Re-running reconcile returns False without touching opt-out rows.
+    assert restarted.directory.reconcile_dormant_native_names(restarted._state) is False
+    await restarted.close()
+
+
+async def test_external_chat_preserves_workspace_availability_when_colliding_native_folder_is_missing(app_factory, tmp_path):
+    workspace = tmp_path / 'ext-colliding-ws'
+    workspace.mkdir()
+    app = app_factory()
+    ext = app._new_session({'title': 'Soren Chat', 'workspace': str(workspace)})
+    esid = ext['id']
+    ext['externalAgent'] = {'id': 'soren', 'label': 'Soren', 'transport': 'acp', 'remoteSessionId': 'remote-42'}
+    ext['workspaceAvailable'] = True
+    native_session(workspace, esid, metadata={'name': 'Colliding Native', 'name_source': 'manual', 'name_revision': 2})
+    other = app._new_session({'title': 'Selected other', 'workspace': app.default_workspace})
+    app._state['sessions'].extend([ext, other])
+    app._state['selectedSessionId'] = other['id']
+    app._save()
+    home = app.data_dir
+    await app.close()
+
+    # Remove the folder so the colliding native row becomes unavailable in native-catalog.sqlite3.
+    moved = workspace.with_name('ext-colliding-ws-missing')
+    workspace.rename(moved)
+    index = NativeHistory(amplifier_home(), cache_path=home / 'native-catalog.sqlite3')
+    index.scan()
+    index.close()
+
+    restarted = app_factory(home=home)
+    assert esid not in {row['id'] for row in restarted._state['sessions']}
+    resolved = restarted.directory.resolve(esid)
+    assert resolved['title'] == 'Soren Chat'
+    assert resolved['workspaceAvailable'] is True
+    await restarted.close()
+
+
 @pytest.mark.parametrize('native_meta', [
     {'name': 'Stale Native Generated Title', 'name_source': 'generated', 'name_revision': 1},
     {'name': 'Stale Native Manual Title', 'name_source': 'manual', 'name_revision': 5},

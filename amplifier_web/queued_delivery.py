@@ -69,9 +69,8 @@ def materialize(service, session, item, captured, *, manual=False):
     from .next_message_configuration import _startup_inputs
     identity = item['id']
     previous = recent_activity(session)
-    if session.get('title') in {'New chat', 'New conversation', 'A new conversation', 'Untitled conversation'}:
-        from .naming import fallback_title
-        session['title'] = fallback_title(item['text']) or item['text'][:64]
+    from .naming import apply_fallback_title
+    apply_fallback_title(session, item['text'])
     post = prepare_human_post(session)
     session['historyManaged'] = False
     session.setdefault('surfaceInputs', {})[identity] = captured.get(
