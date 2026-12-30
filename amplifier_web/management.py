@@ -17,7 +17,7 @@ class Management:
         self.settings=SettingsStore(service.data_dir)
         self.lock=asyncio.Lock()
         from .notifications import Notifications
-        self.notifications=Notifications(service.data_dir)
+        self.notifications=Notifications(service.data_dir, shared_home=lambda: self.settings.shared_home)
         service.state["notificationSettings"]=self.notifications.public()
         from .provider_catalog import CATALOG_REFRESH_INTERVAL_SECONDS, ProviderCatalog
         self.provider_catalog=ProviderCatalog(service.data_dir / "cache" / "provider-catalogs.json", ttl=CATALOG_REFRESH_INTERVAL_SECONDS)
@@ -1988,10 +1988,56 @@ class Management:
                         if mutating and configuration_operation is None:
                             current['configurationBusy'] = False
                         self.service._publish_progress(session_ids={session['id']}, record_only=True)
-        elif action=='notifications.get':
+        elif action in {'notifications.get', 'notifications.status'}:
+            public = self.notifications.public()
+            await self.publish(notificationSettings=public)
+            return public
+        elif action in {'notifications.save', 'notifications.configure'}:
+            from .errors import AppError
+            from .notifications import contains_secret_fields
+            origin = (source or {}).get('origin')
+            patch = args['patch'] if isinstance(args.get('patch'), dict) else {
+                k: v for k, v in args.items() if k != 'patch'
+            }
+            if origin == 'agent' and contains_secret_fields(patch):
+                raise AppError(
+                    'Notification credentials (botToken, token, topic) cannot be set by an agent. '
+                    'Update them in Amplifier notification settings.',
+                    403,
+                )
+            public = self.notifications.save(patch, allow_credentials=(origin != 'agent'))
+            await self.publish(notificationSettings=public)
+            reconcile = getattr(self.service, 'reconcile_notification_poller', None)
+            if callable(reconcile):
+                reconcile()
+            return public
+        elif action == 'notifications.test':
+            delivery = await self.notifications.test_channel(args['channel'])
+            public = self.notifications.public()
+            await self.publish(
+                notificationSettings=public,
+                notificationError=delivery.detail if delivery.status == 'error' else None,
+            )
+            return delivery.to_dict()
+        elif action == 'notifications.telegram.pairStart':
+            result = await self.notifications.telegram_pair_start()
             await self.publish(notificationSettings=self.notifications.public())
-        elif action=='notifications.save':
-            await self.publish(notificationSettings=self.notifications.save(args['patch']))
+            return result
+        elif action == 'notifications.telegram.pairPoll':
+            result = await self.notifications.telegram_pair_poll()
+            await self.publish(notificationSettings=self.notifications.public())
+            reconcile = getattr(self.service, 'reconcile_notification_poller', None)
+            if callable(reconcile):
+                reconcile()
+            return result
+        elif action == 'notifications.telegram.pairCancel':
+            result = self.notifications.telegram_pair_cancel()
+            await self.publish(notificationSettings=self.notifications.public())
+            return result
+        elif action == 'notifications.telegram.approvePairing':
+            result = await self.notifications.telegram_approve_pairing(args['code'], args['approve'])
+            await self.publish(notificationSettings=self.notifications.public())
+            return result
         elif action in {'permissions.get', 'permissions.save', 'permissions.reset'} and args.get('scope') == 'session':
             from .chat_permissions import target, snapshot, change, PENDING_DETAIL
             if action == 'permissions.get':

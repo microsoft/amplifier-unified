@@ -199,6 +199,7 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
         service.collaboration.start()
         service.worktrees.start()
         service.test_queue.start()
+        service.reconcile_notification_poller()
     service.history.start()
     service.event_log_view.start()
     service.performance_diagnostics.start()
@@ -225,6 +226,8 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
     setup_proxy_routes(app)
     from .private_secrets import install_routes as install_private_secret_routes
     install_private_secret_routes(app)
+    from .notifications import install_routes as install_notification_routes
+    install_notification_routes(app)
 
     def clear_reset_access():
         # Revoke pending in-memory enrollment before it could mint a new device
