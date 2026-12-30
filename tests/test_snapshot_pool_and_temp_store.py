@@ -122,9 +122,11 @@ def test_read_snapshot_sets_temp_store_memory_and_enforces_ro(tmp_path: Path):
             with pytest.raises(sqlite3.OperationalError) as native_err:
                 reader.db.execute("DELETE FROM history_native.native_rows WHERE identity='nat-1'")
             assert native_err.value.sqlite_errorcode == sqlite3.SQLITE_READONLY
+            # Unsupported mutable/untracked sqlite3.Connection APIs are rejected by the lease allowlist.
+            for forbidden in ('blobopen', 'set_authorizer', 'create_aggregate', 'create_collation', 'setlimit', 'executescript'):
+                assert not hasattr(reader.db, forbidden)
         finally:
             reader.close()
-        # Durable data in both DBs remains intact.
         assert service.db.execute('SELECT COUNT(*) FROM history_local_rows').fetchone()[0] == 1
         assert catalog is not None
         with catalog.connect() as ndb:
@@ -134,32 +136,39 @@ def test_read_snapshot_sets_temp_store_memory_and_enforces_ro(tmp_path: Path):
         service.db.close()
 
 
-def test_read_snapshot_reuses_warm_connection_and_revokes_closed_lease(tmp_path: Path):
+def test_read_snapshot_reuses_warm_connection_and_revokes_all_handles(tmp_path: Path):
     service, directory, catalog, state, ws = _seed_directory(tmp_path, with_native=True)
     try:
         r1 = directory.read_snapshot(state)
         leaked_lease = r1.db
+        leaked_execute = r1.db.execute
+        leaked_cursor = r1.db.execute('SELECT id FROM history_local_rows')
         raw_db1 = r1.db._active()
+        assert leaked_cursor.connection is leaked_lease
         r1.close()
         assert r1._closed is True
 
-        # Second checkout gets a fresh wrapper around the same warm physical connection.
+        # Second checkout reuses raw_db1 while EVERY handle from r1 is revoked.
         r2 = directory.read_snapshot(state)
         try:
             assert r2 is not r1
             assert r1._closed is True
             assert r2.db._active() is raw_db1
             assert r2.db.in_transaction is True
-            # Neither r1.db nor a previously captured lease reference may touch r2's connection.
-            with pytest.raises(sqlite3.ProgrammingError):
-                r1.db.execute('ROLLBACK')
-            with pytest.raises(sqlite3.ProgrammingError):
-                leaked_lease.execute('ROLLBACK')
+            for attack in (
+                lambda: r1.db.execute('ROLLBACK'),
+                lambda: leaked_lease.execute('ROLLBACK'),
+                lambda: leaked_execute('ROLLBACK'),
+                lambda: leaked_cursor.fetchone(),
+                lambda: leaked_cursor.connection.execute('ROLLBACK'),
+            ):
+                with pytest.raises(sqlite3.ProgrammingError):
+                    attack()
             assert r2.db.in_transaction is True
         finally:
             r2.close()
 
-        # Subsequent local update/insert/delete and native insert/delete are immediately visible.
+        # Verify local insert, update, delete and native insert, delete are visible on reuse.
         row2 = {
             'id': 'local-2',
             'title': 'Local Two',
@@ -171,19 +180,24 @@ def test_read_snapshot_reuses_warm_connection_and_revokes_closed_lease(tmp_path:
             'updatedAt': 102.0,
             'recentActivityAt': 102.0,
         }
+        state['sessions'][0]['title'] = 'Local One Updated'
         state['sessions'].append(row2)
-        directory.sync([row2], state)
+        directory.sync(state['sessions'], state)
+        service.db.execute("DELETE FROM history_local_rows WHERE id='local-2'")
         service.db.commit()
         assert catalog is not None
         _insert_native_rows(catalog, ws, [{'nativeIdentity': 'nat-2', 'title': 'Native Two'}])
+        with catalog.connect() as ndb:
+            ndb.execute("DELETE FROM native_rows WHERE identity='nat-1'")
+            ndb.commit()
 
         r3 = directory.read_snapshot(state)
         try:
             assert r3.db._active() is raw_db1
-            local_ids = {row[0] for row in r3.db.execute('SELECT id FROM history_local_rows')}
+            local_rows = dict(r3.db.execute('SELECT id, title FROM history_local_rows'))
             native_ids = {row[0] for row in r3.db.execute('SELECT identity FROM history_native.native_rows')}
-            assert local_ids == {'local-1', 'local-2'}
-            assert native_ids == {'nat-1', 'nat-2'}
+            assert local_rows == {'local-1': 'Local One Updated'}
+            assert native_ids == {'nat-2'}
         finally:
             r3.close()
     finally:
@@ -212,14 +226,12 @@ def test_read_snapshot_unfinished_cursors_and_exception_never_pin_wal_or_serve_s
         assert native_cur.fetchone() is not None
         r1.close()
 
-        # Both retained cursors must be closed and unusable after snapshot close.
         with pytest.raises(sqlite3.ProgrammingError):
             local_cur.fetchone()
         with pytest.raises(sqlite3.ProgrammingError):
             native_cur.fetchone()
         assert raw_db1.in_transaction is False
 
-        # Commit a 4th row to both DBs and verify TRUNCATE checkpoints are NOT blocked.
         row4 = {
             'id': 'local-4',
             'title': 'Local 4',
@@ -240,7 +252,6 @@ def test_read_snapshot_unfinished_cursors_and_exception_never_pin_wal_or_serve_s
         with catalog.connect() as ndb:
             assert ndb.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0] == 0
 
-        # Next pooled checkout reuses raw_db1 and sees all 4 rows in both DBs (no stale snapshot).
         r2 = directory.read_snapshot(state)
         try:
             assert r2.db._active() is raw_db1
@@ -249,8 +260,7 @@ def test_read_snapshot_unfinished_cursors_and_exception_never_pin_wal_or_serve_s
         finally:
             r2.close()
 
-        # Case 2: Exception during cursor iteration keeps cursor alive in retained traceback
-        # while finally: reader.close() runs (mirrors directory_state._metadata failure path).
+        # Case 2: Retained exception traceback holding an open cursor across finally: close().
         retained_exc = None
         r3 = directory.read_snapshot(state)
         raw_db3 = r3.db._active()
@@ -264,7 +274,6 @@ def test_read_snapshot_unfinished_cursors_and_exception_never_pin_wal_or_serve_s
         except RuntimeError as exc:
             retained_exc = exc
         assert retained_exc is not None
-        # Closing during exception unwind discards and closes the connection rather than pooling.
         with pytest.raises(sqlite3.ProgrammingError):
             raw_db3.execute('SELECT 1')
 
@@ -284,9 +293,10 @@ def test_read_snapshot_unfinished_cursors_and_exception_never_pin_wal_or_serve_s
         service.db.close()
 
 
-def test_read_snapshot_resets_callbacks_udfs_and_connection_state(tmp_path: Path):
-    service, directory, _catalog, state, _ws = _seed_directory(tmp_path, with_native=True)
+def test_read_snapshot_resets_callbacks_and_discards_tainted_connections(tmp_path: Path):
+    service, directory, _catalog, state, ws = _seed_directory(tmp_path, with_native=True)
     try:
+        # 1. Clean read with callbacks/factories still reuses connection and resets them.
         traced: list[str] = []
         progress_hits: list[int] = []
         r1 = directory.read_snapshot(state)
@@ -295,10 +305,7 @@ def test_read_snapshot_resets_callbacks_udfs_and_connection_state(tmp_path: Path
         r1.db.set_progress_handler(lambda: (progress_hits.append(1), 0)[1], 1)
         r1.db.row_factory = sqlite3.Row
         r1.db.text_factory = bytes
-        r1.db.create_function('custom_tag', 0, lambda: 'stale')
-        r1.db.execute('PRAGMA automatic_index=OFF')
-        r1.db.execute('PRAGMA query_only=ON')
-        assert r1.db.execute('SELECT custom_tag()').fetchone()[0] == b'stale'
+        assert r1.db.execute('SELECT COUNT(*) FROM history_local_rows').fetchone()[0] == 1
         r1.close()
 
         traced_before = len(traced)
@@ -308,15 +315,70 @@ def test_read_snapshot_resets_callbacks_udfs_and_connection_state(tmp_path: Path
             assert r2.db._active() is raw_db1
             assert r2.db.row_factory is None
             assert r2.db.text_factory is str
-            assert r2.db.execute('PRAGMA automatic_index').fetchone()[0] == 1
-            assert r2.db.execute('PRAGMA query_only').fetchone()[0] == 0
             assert r2.db.execute('SELECT COUNT(*) FROM history_local_rows').fetchone()[0] == 1
-            with pytest.raises(sqlite3.OperationalError):
-                r2.db.execute('SELECT custom_tag()')
         finally:
             r2.close()
         assert len(traced) == traced_before
         assert len(progress_hits) == progress_before
+
+        # 2. UDF registration (including shadowing built-in lower()) taints and discards connection.
+        r_udf = directory.read_snapshot(state)
+        udf_db = r_udf.db._active()
+        r_udf.db.create_function('lower', 1, lambda _s: 'SHADOWED')
+        assert r_udf.db.execute("SELECT lower('ABC')").fetchone()[0] == 'SHADOWED'
+        r_udf.close()
+        with pytest.raises(sqlite3.ProgrammingError):
+            udf_db.execute('SELECT 1')
+        r_after_udf = directory.read_snapshot(state)
+        try:
+            assert r_after_udf.db.execute("SELECT lower('ABC')").fetchone()[0] == 'abc'
+        finally:
+            r_after_udf.close()
+
+        # 3. Persistent PRAGMA writes and transaction replacement / TEMP DDL / rebind taint & discard.
+        r_pragma = directory.read_snapshot(state)
+        pragma_db = r_pragma.db._active()
+        r_pragma.db.execute('PRAGMA reverse_unordered_selects=ON')
+        r_pragma.db.execute('PRAGMA busy_timeout=1')
+        r_pragma.close()
+        with pytest.raises(sqlite3.ProgrammingError):
+            pragma_db.execute('SELECT 1')
+        r_after_pragma = directory.read_snapshot(state)
+        try:
+            assert r_after_pragma.db.execute('PRAGMA reverse_unordered_selects').fetchone()[0] == 0
+            assert r_after_pragma.db.execute('PRAGMA busy_timeout').fetchone()[0] == 5000
+        finally:
+            r_after_pragma.close()
+
+        # 4. Transaction replacement + TEMP table + snapshot rebind(catalog2) taints and discards.
+        catalog2 = NativeCatalog(service.data_dir / 'native-catalog-alt.sqlite3', tmp_path / 'amp-alt')
+        _insert_native_rows(catalog2, ws, [{'nativeIdentity': 'alt-only', 'title': 'Alt'}], project='proj-alt')
+        r_rebind = directory.read_snapshot(state)
+        rebind_db = r_rebind.db._active()
+        r_rebind.db.execute('CREATE TEMP TABLE temp_leak(x INT)')
+        r_rebind.db.execute('COMMIT')
+        r_rebind.bind(catalog2)
+        r_rebind.db.execute('BEGIN')
+        r_rebind.close()
+        with pytest.raises(sqlite3.ProgrammingError):
+            rebind_db.execute('SELECT 1')
+        r_after_rebind = directory.read_snapshot(state)
+        try:
+            ids = {row[0] for row in r_after_rebind.db.execute('SELECT identity FROM history_native.native_rows')}
+            assert ids == {'nat-1'}
+            with pytest.raises(sqlite3.OperationalError):
+                r_after_rebind.db.execute('SELECT * FROM temp_leak')
+        finally:
+            r_after_rebind.close()
+
+        # 5. Direct unit check of reset_for_pool's PRAGMA database_list path identity guard.
+        r_dbcheck = directory.read_snapshot(state)
+        raw_dbcheck = r_dbcheck.db._active()
+        assert raw_dbcheck.reset_for_pool(
+            app_path=(service.data_dir / 'app.sqlite3').resolve(),
+            native_path=str(catalog2.path.resolve()),
+        ) is False
+        r_dbcheck.close()
     finally:
         directory.close()
         service.db.close()
@@ -340,15 +402,7 @@ def test_read_snapshot_pool_bounds_bind_invalidation_and_teardown(tmp_path: Path
                 closed_count += 1
         assert closed_count == 2
 
-        # 2. A snapshot whose transaction was lost (rolled back mid-checkout) is discarded.
-        broken = directory.read_snapshot(state)
-        broken_db = broken.db._active()
-        broken.db.execute('ROLLBACK')
-        broken.close()
-        with pytest.raises(sqlite3.ProgrammingError):
-            broken_db.execute('SELECT 1')
-
-        # 3. Late return of an in-flight reader after bind(catalog2) is discarded, not pooled.
+        # 2. Late return of an in-flight reader after bind(catalog2) is discarded, not pooled.
         in_flight_old = directory.read_snapshot(state)
         in_flight_old_db = in_flight_old.db._active()
         old_pooled = [entry.db for entry in directory._snapshot_pool]
@@ -372,7 +426,7 @@ def test_read_snapshot_pool_bounds_bind_invalidation_and_teardown(tmp_path: Path
         finally:
             r_cat2.close()
 
-        # 4. directory.close() drains pooled connections and rejects late returns.
+        # 3. directory.close() drains pooled connections and rejects late returns.
         in_flight = directory.read_snapshot(state)
         in_flight_db = in_flight.db._active()
         warm = directory.read_snapshot(state)
@@ -412,42 +466,67 @@ def test_read_snapshot_relative_data_dir_and_journal_modes(tmp_path: Path, monke
         service.db.close()
 
 
-def test_read_snapshot_discards_pool_when_app_db_replaced(tmp_path: Path):
+def test_read_snapshot_evicts_idle_pool_and_retries_on_file_replacement(tmp_path: Path, monkeypatch):
     service, directory, _catalog, state, _ws = _seed_directory(
         tmp_path, with_native=False, journal_mode='DELETE',
     )
     try:
+        # 1. Leave an IDLE connection in the pool (and also hold a separate in-flight reader),
+        #    replace app.sqlite3 with different contents, and verify BOTH idle eviction and late-return discard.
         r1 = directory.read_snapshot(state)
-        db1 = r1.db._active()
-        r1.close()
-        assert len(directory._snapshot_pool) == 1
-
-        # Keep an in-flight reader open across the file replacement as well.
+        idle_db = r1.db._active()
         in_flight = directory.read_snapshot(state)
         in_flight_db = in_flight.db._active()
+        r1.close()
+        assert len(directory._snapshot_pool) == 1
 
         app_path = service.data_dir / 'app.sqlite3'
         replacement = service.data_dir / 'app.sqlite3.new'
         with closing(sqlite3.connect(replacement)) as dst:
             service.db.backup(dst)
-            dst.execute("UPDATE history_local_rows SET title = 'Replaced DB Title' WHERE id = 'local-1'")
+            dst.execute("UPDATE history_local_rows SET title = 'Replaced Idle Title' WHERE id = 'local-1'")
             dst.commit()
         os.replace(replacement, app_path)
 
-        # Late return of pre-replacement reader must be discarded, not pooled.
+        # Next checkout must evict and close idle_db from _snapshot_pool and read the replacement file.
+        r2 = directory.read_snapshot(state)
+        try:
+            assert r2.db._active() is not idle_db
+            with pytest.raises(sqlite3.ProgrammingError):
+                idle_db.execute('SELECT 1')
+            title = r2.db.execute("SELECT title FROM history_local_rows WHERE id = 'local-1'").fetchone()[0]
+            assert title == 'Replaced Idle Title'
+        finally:
+            r2.close()
+
         in_flight.close()
-        assert len(directory._snapshot_pool) == 0
         with pytest.raises(sqlite3.ProgrammingError):
             in_flight_db.execute('SELECT 1')
 
-        # New checkout opens the replacement DB and reads the updated row.
-        r2 = directory.read_snapshot(state)
+        # 2. Deterministic replacement during checkout triggers retry and returns the new file's data.
+        orig_checkout = directory._checkout_snapshot_conn
+        replaced_mid_checkout = False
+
+        def checkout_with_mid_replace(*args, **kwargs):
+            nonlocal replaced_mid_checkout
+            entry = orig_checkout(*args, **kwargs)
+            if not replaced_mid_checkout:
+                replaced_mid_checkout = True
+                rep2 = service.data_dir / 'app.sqlite3.new2'
+                with closing(sqlite3.connect(rep2)) as dst:
+                    service.db.backup(dst)
+                    dst.execute("UPDATE history_local_rows SET title = 'Mid Checkout Title' WHERE id = 'local-1'")
+                    dst.commit()
+                os.replace(rep2, app_path)
+            return entry
+
+        monkeypatch.setattr(directory, '_checkout_snapshot_conn', checkout_with_mid_replace)
+        r3 = directory.read_snapshot(state)
         try:
-            assert r2.db._active() is not db1
-            title = r2.db.execute("SELECT title FROM history_local_rows WHERE id = 'local-1'").fetchone()[0]
-            assert title == 'Replaced DB Title'
+            title = r3.db.execute("SELECT title FROM history_local_rows WHERE id = 'local-1'").fetchone()[0]
+            assert title == 'Mid Checkout Title'
         finally:
-            r2.close()
+            r3.close()
     finally:
         directory.close()
         service.db.close()
@@ -458,7 +537,6 @@ def test_read_snapshot_zero_etilqs_temp_files_on_large_sort(tmp_path: Path):
     service, directory, catalog, state, ws = _seed_directory(tmp_path, with_native=True)
     try:
         assert catalog is not None
-        # Seed 3,000 native rows with padded descriptions to force a >3 MiB ORDER BY sort.
         pad = 'x' * 1024
         _insert_native_rows(
             catalog,
@@ -469,7 +547,7 @@ def test_read_snapshot_zero_etilqs_temp_files_on_large_sort(tmp_path: Path):
             ],
         )
 
-        # Positive control: with PRAGMA temp_store=FILE, the same sorted query MUST open an etilqs FD.
+        # Positive control: with PRAGMA temp_store=FILE, the same DirectoryFacts sorted query opens an etilqs_ FD.
         with closing(sqlite3.connect(service.data_dir / 'app.sqlite3')) as control_db:
             control_db.execute('PRAGMA temp_store=FILE')
             control_db.execute('ATTACH DATABASE ? AS history_native', (str(catalog.path),))
@@ -477,16 +555,15 @@ def test_read_snapshot_zero_etilqs_temp_files_on_large_sort(tmp_path: Path):
             control_dir._native_path = str(catalog.path.resolve())
             control_dir._native_namespace = catalog.namespace
             control_dir._frozen_state = state
-            sql, params = control_dir.effective(state)
-            cur = control_db.execute(sql + ' SELECT * FROM directory_rows ORDER BY ordinal, id', params)
+            owner = SimpleNamespace(row_facts=lambda row, read, pins: (row, row.get('workspace'), ()))
+            control_facts = DirectoryFacts(owner, control_dir, state)
             try:
-                assert cur.fetchone() is not None
+                assert control_facts.has(0) is True
                 assert _open_etilqs_fds(), 'Positive control failed to trigger temp_store=FILE spill'
             finally:
-                cur.close()
+                control_facts.discard_block()
 
-        # Under test: pooled read_snapshot (PRAGMA temp_store=MEMORY) opens ZERO etilqs FDs
-        # while the sorted DirectoryFacts cursor is actively open.
+        # Under test: pooled read_snapshot (PRAGMA temp_store=MEMORY) opens ZERO etilqs_ FDs.
         reader = directory.read_snapshot(state)
         try:
             owner = SimpleNamespace(row_facts=lambda row, read, pins: (row, row.get('workspace'), ()))
@@ -504,7 +581,6 @@ def test_read_snapshot_zero_etilqs_temp_files_on_large_sort(tmp_path: Path):
 
 
 def test_bonus_temp_store_memory_pragmas(tmp_path: Path):
-    # 1. task_resources.connect preserves journal_mode=delete while enabling PRAGMA temp_store=MEMORY.
     res_db = task_resources.connect(tmp_path)
     try:
         assert res_db.execute('PRAGMA temp_store').fetchone()[0] == 2
@@ -512,12 +588,10 @@ def test_bonus_temp_store_memory_pragmas(tmp_path: Path):
     finally:
         res_db.close()
 
-    # 2. Diagnostics._db enables PRAGMA temp_store=MEMORY.
     diag = Diagnostics(SimpleNamespace(data_dir=tmp_path, state={}, _deleted_session_ids=set()))
     with diag._db() as diag_db:
         assert diag_db.execute('PRAGMA temp_store').fetchone()[0] == 2
 
-    # 3. history_read_model.ModelStore enables PRAGMA temp_store=MEMORY.
     store = ModelStore(tmp_path)
     try:
         assert store.db.execute('PRAGMA temp_store').fetchone()[0] == 2

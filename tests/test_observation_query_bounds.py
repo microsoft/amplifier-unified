@@ -208,8 +208,8 @@ def test_activity_counts_do_not_process_notice_receipts(tmp_path):
         assert sum(row['executionCount'] for row in results[0].values()) == 27
         # Old acknowledgements cannot change current execution/preparation/loading
         # counts. Guard query work and bound bytes, not just the small response.
-        # Allow a 1-quantum (1000-step) carry from SQLite's connection-level
-        # progress_handler remainder across pooled snapshot checkouts.
+        # Allow a 1-quantum (1000-step) carry from SQLite's progress_handler
+        # remainder across reused pooled snapshot connections.
         assert abs(measurements[1]['vm'] - measurements[0]['vm']) <= 1000
         assert measurements[1]['statementBytes'] == measurements[0]['statementBytes']
         assert state['sessions'] == []

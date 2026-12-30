@@ -34,27 +34,170 @@ def _file_id(path: Path | None) -> tuple[int, int] | None:
     return (st.st_dev, st.st_ino)
 
 
-class _SnapshotDBLease:
-    """Checkout-scoped proxy over a pooled _SnapshotConnection; revoked on close()."""
+def _is_read_only_sql(sql: str) -> bool:
+    """Return True only for single-statement read-only queries with no persistent side effects."""
+    s = sql.lstrip()
+    while s.startswith(('--', '/*')):
+        if s.startswith('--'):
+            nl = s.find('\n')
+            if nl == -1:
+                return False
+            s = s[nl + 1:].lstrip()
+        else:
+            end = s.find('*/')
+            if end == -1:
+                return False
+            s = s[end + 2:].lstrip()
+    parts = s.split(None, 1)
+    if not parts:
+        return False
+    verb = parts[0].upper()
+    if verb in {'SELECT', 'WITH'}:
+        return True
+    if verb == 'PRAGMA' and len(parts) == 2:
+        rest = parts[1]
+        return '=' not in rest and '(' not in rest
+    return False
 
-    __slots__ = ('_db',)
+
+class _SnapshotCursor:
+    """Cursor wrapper that preserves lease revocation and never exposes the raw pooled DB."""
+
+    __slots__ = ('_cursor', '_lease')
+
+    def __init__(self, lease: _SnapshotDBLease, cursor: sqlite3.Cursor):
+        self._lease = lease
+        self._cursor = cursor
+
+    @property
+    def connection(self) -> _SnapshotDBLease:
+        return self._lease
+
+    def execute(self, sql: str, parameters=()):
+        self._lease._active()
+        self._lease._note_sql(sql)
+        self._cursor.execute(sql, parameters)
+        return self
+
+    def executemany(self, sql: str, seq_of_parameters):
+        self._lease._active()
+        self._lease._note_sql(sql)
+        self._cursor.executemany(sql, seq_of_parameters)
+        return self
+
+    def fetchone(self):
+        return self._cursor.fetchone()
+
+    def fetchmany(self, size: int | None = None):
+        return self._cursor.fetchmany() if size is None else self._cursor.fetchmany(size)
+
+    def fetchall(self):
+        return self._cursor.fetchall()
+
+    def close(self) -> None:
+        self._cursor.close()
+
+    @property
+    def description(self):
+        return self._cursor.description
+
+    @property
+    def rowcount(self) -> int:
+        return self._cursor.rowcount
+
+    @property
+    def lastrowid(self):
+        return self._cursor.lastrowid
+
+    @property
+    def arraysize(self) -> int:
+        return self._cursor.arraysize
+
+    @arraysize.setter
+    def arraysize(self, value: int) -> None:
+        self._cursor.arraysize = value
+
+    def __iter__(self):
+        return iter(self._cursor)
+
+    def __next__(self):
+        return next(self._cursor)
+
+
+class _SnapshotDBLease:
+    """Narrow, checkout-scoped proxy over a pooled _SnapshotConnection; revoked on close()."""
+
+    __slots__ = ('_db', '_tainted')
 
     def __init__(self, db: _SnapshotConnection):
-        object.__setattr__(self, '_db', db)
+        self._db: _SnapshotConnection | None = db
+        self._tainted = False
 
     def _active(self) -> _SnapshotConnection:
-        db = object.__getattribute__(self, '_db')
+        db = self._db
         if db is None:
             raise sqlite3.ProgrammingError('Cannot operate on a closed snapshot database.')
         return db
 
-    def _revoke(self) -> _SnapshotConnection | None:
-        db = object.__getattribute__(self, '_db')
-        object.__setattr__(self, '_db', None)
-        return db
+    def _note_sql(self, sql: str) -> None:
+        if not isinstance(sql, str) or not _is_read_only_sql(sql):
+            self._tainted = True
+
+    def _revoke(self) -> tuple[_SnapshotConnection | None, bool]:
+        db, tainted = self._db, self._tainted
+        self._db = None
+        return db, tainted
+
+    def cursor(self) -> _SnapshotCursor:
+        return _SnapshotCursor(self, self._active().cursor())
+
+    def execute(self, sql: str, parameters=()) -> _SnapshotCursor:
+        db = self._active()
+        self._note_sql(sql)
+        return _SnapshotCursor(self, db.execute(sql, parameters))
+
+    def executemany(self, sql: str, seq_of_parameters) -> _SnapshotCursor:
+        db = self._active()
+        self._note_sql(sql)
+        return _SnapshotCursor(self, db.executemany(sql, seq_of_parameters))
+
+    def create_function(self, *args, **kwargs):
+        db = self._active()
+        self._tainted = True
+        return db.create_function(*args, **kwargs)
+
+    def set_trace_callback(self, callback):
+        return self._active().set_trace_callback(callback)
+
+    def set_progress_handler(self, handler, n: int):
+        return self._active().set_progress_handler(handler, n)
+
+    @property
+    def in_transaction(self) -> bool:
+        return self._active().in_transaction
+
+    @property
+    def total_changes(self) -> int:
+        return self._active().total_changes
+
+    @property
+    def row_factory(self):
+        return self._active().row_factory
+
+    @row_factory.setter
+    def row_factory(self, value) -> None:
+        self._active().row_factory = value
+
+    @property
+    def text_factory(self):
+        return self._active().text_factory
+
+    @text_factory.setter
+    def text_factory(self, value) -> None:
+        self._active().text_factory = value
 
     def close(self) -> None:
-        db = self._revoke()
+        db, _ = self._revoke()
         if db is not None:
             try:
                 db.finish_statements()
@@ -62,14 +205,10 @@ class _SnapshotDBLease:
             except sqlite3.Error:
                 pass
 
-    def __getattr__(self, name: str):
-        return getattr(self._active(), name)
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        setattr(self._active(), name, value)
-
     def __enter__(self):
-        self._active().__enter__()
+        db = self._active()
+        self._tainted = True
+        db.__enter__()
         return self
 
     def __exit__(self, exc_type, exc, tb):
@@ -77,12 +216,11 @@ class _SnapshotDBLease:
 
 
 class _SnapshotConnection(sqlite3.Connection):
-    """Read-only SQLite connection that tracks cursors and UDFs for clean pool reuse."""
+    """Read-only SQLite connection that tracks cursors for clean pool reuse."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._cursors: weakref.WeakSet[sqlite3.Cursor] = weakref.WeakSet()
-        self._udf_names: set[tuple[str, int]] = set()
 
     def cursor(self, *args, **kwargs):
         cur = super().cursor(*args, **kwargs)
@@ -95,16 +233,6 @@ class _SnapshotConnection(sqlite3.Connection):
     def executemany(self, *args, **kwargs):
         return self.cursor().executemany(*args, **kwargs)
 
-    def executescript(self, *args, **kwargs):
-        return self.cursor().executescript(*args, **kwargs)
-
-    def create_function(self, name, narg, func, *args, **kwargs):
-        super().create_function(name, narg, func, *args, **kwargs)
-        if func is None:
-            self._udf_names.discard((name, narg))
-        else:
-            self._udf_names.add((name, narg))
-
     def finish_statements(self) -> None:
         for cur in list(self._cursors):
             try:
@@ -113,22 +241,26 @@ class _SnapshotConnection(sqlite3.Connection):
                 pass
         self._cursors.clear()
 
-    def reset_for_pool(self, *, has_native: bool) -> bool:
+    def reset_for_pool(self, *, app_path: Path, native_path: str | None) -> bool:
         self.finish_statements()
         self.set_trace_callback(None)
         self.set_progress_handler(None, 0)
         self.row_factory = None
         self.text_factory = str
-        for name, narg in list(self._udf_names):
-            self.create_function(name, narg, None)
-        self._udf_names.clear()
         if not self.in_transaction:
             return False
         self.execute('ROLLBACK')
-        self.execute('PRAGMA automatic_index=ON')
-        self.execute('PRAGMA query_only=OFF')
-        expected = {'main', 'history_native'} if has_native else {'main'}
-        attached = {row[1] for row in self.execute('PRAGMA database_list') if row[1] != 'temp'}
+        expected: dict[str, Path] = {'main': app_path}
+        if native_path:
+            expected['history_native'] = Path(native_path).resolve()
+        attached: dict[str, Path] = {}
+        for _seq, name, filename in self.execute('PRAGMA database_list'):
+            if name == 'temp':
+                continue
+            if not filename:
+                self.finish_statements()
+                return False
+            attached[name] = Path(filename).resolve()
         self.finish_statements()
         return attached == expected and not self.in_transaction
 
@@ -1580,20 +1712,29 @@ class HistoryDirectory:
         rows = heapq.nsmallest(len(ids), candidates(), key=lambda row: row[ordinal])
         return [self.decode(row) for row in rows]
 
-    def _snapshot_app_path(self) -> Path:
-        return (Path(self.service.data_dir) / 'app.sqlite3').resolve()
+    def _snapshot_app_path(self) -> Path | None:
+        try:
+            return (Path(self.service.data_dir) / 'app.sqlite3').resolve()
+        except OSError:
+            return None
 
     def _snapshot_pool_key_for(
         self,
-        app_path: Path,
+        app_path: Path | None,
         native_path: str | None,
         native_namespace: str | None,
         generation: int,
     ) -> tuple | None:
+        if app_path is None:
+            return None
         app_fid = _file_id(app_path)
         if app_fid is None:
             return None
-        native_fid = _file_id(Path(native_path).resolve()) if native_path else None
+        try:
+            native_resolved = Path(native_path).resolve() if native_path else None
+        except OSError:
+            return None
+        native_fid = _file_id(native_resolved) if native_resolved is not None else None
         if native_path and native_fid is None:
             return None
         return (generation, app_fid, native_fid, native_path, native_namespace)
@@ -1669,61 +1810,75 @@ class HistoryDirectory:
             )
         return entry
 
-    def read_snapshot(self, state):
-        self._sync_live(state)
-        app_path = self._snapshot_app_path()
+    def _capture_snapshot_binding(self) -> tuple[Path, str | None, str | None, int, bool]:
+        app_path = (Path(self.service.data_dir) / 'app.sqlite3').resolve()
         if not self.snapshot and self._snapshot_pool_lock is not None:
             with self._snapshot_pool_lock:
-                native_path = self._native_path
-                native_namespace = self._native_namespace
-                generation = self._pool_generation
-                pool_closed = self._pool_closed
-        else:
-            native_path = self._native_path
-            native_namespace = self._native_namespace
-            generation = self._pool_generation
-            pool_closed = True
-        pool_key = self._snapshot_pool_key_for(app_path, native_path, native_namespace, generation)
-        entry = self._checkout_snapshot_conn(app_path, native_path, native_namespace, generation, pool_key)
-        db = entry.db
-        try:
-            lease = _SnapshotDBLease(db)
-            reader = HistoryDirectory(self.service, db=lease, snapshot=True)
-            reader._native_path = native_path
-            reader._native_namespace = native_namespace
-            reader._live_values = dict(self._live_values)
-            reader._live_notices = list(self._live_notices)
-            reader._frozen_state = copy.deepcopy({key: state[key] for key in (
-                'pinnedSessionIds', 'hiddenNativeSessions', 'hiddenNativeWorkspaces',
-                'attentionRead') if key in state})
-            reader._live_revision, reader._native_revision = self._live_revision, self._native_revision
-            db.execute('BEGIN')
-            db.execute('SELECT revision FROM history_directory_layout').fetchone()
-            if native_path:
-                db.execute('SELECT 1 FROM history_native.native_rows LIMIT 1').fetchone()
-            db.finish_statements()
-            if (not self.snapshot and not pool_closed and pool_key is not None
-                    and self._snapshot_pool_key_for(app_path, native_path, native_namespace, generation) == pool_key):
-                reader._pool_owner = self
-                reader._pool_entry = entry
-            return reader
-        except BaseException:
-            try:
-                db.finish_statements()
-                db.close()
-            except sqlite3.Error:
-                pass
-            raise
+                return (app_path, self._native_path, self._native_namespace,
+                        self._pool_generation, self._pool_closed)
+        return (app_path, self._native_path, self._native_namespace, self._pool_generation, True)
 
-    def _release_pooled_db(self, db: sqlite3.Connection, owner: HistoryDirectory, entry: _PooledSnapshotConn) -> None:
-        reusable = False
-        if sys.exception() is None and isinstance(db, _SnapshotConnection):
+    def read_snapshot(self, state):
+        self._sync_live(state)
+        for attempt in range(2):
+            app_path, native_path, native_namespace, generation, pool_closed = self._capture_snapshot_binding()
+            pool_key = self._snapshot_pool_key_for(app_path, native_path, native_namespace, generation)
+            entry = self._checkout_snapshot_conn(app_path, native_path, native_namespace, generation, pool_key)
+            db = entry.db
             try:
-                reusable = db.reset_for_pool(has_native=bool(entry.native_path))
-            except sqlite3.Error:
+                db.execute('BEGIN')
+                db.execute('SELECT revision FROM history_directory_layout').fetchone()
+                if native_path:
+                    db.execute('SELECT 1 FROM history_native.native_rows LIMIT 1').fetchone()
+                db.finish_statements()
+                post_key = self._snapshot_pool_key_for(app_path, native_path, native_namespace, generation)
+                if pool_key is not None and post_key != pool_key:
+                    # The underlying DB file was replaced during checkout; discard this handle
+                    # and retry once against the current file identity.
+                    db.close()
+                    if attempt == 0:
+                        continue
+                    raise sqlite3.OperationalError('Snapshot database changed during checkout.')
+                lease = _SnapshotDBLease(db)
+                reader = HistoryDirectory(self.service, db=lease, snapshot=True)
+                reader._native_path = native_path
+                reader._native_namespace = native_namespace
+                reader._live_values = dict(self._live_values)
+                reader._live_notices = list(self._live_notices)
+                reader._frozen_state = copy.deepcopy({key: state[key] for key in (
+                    'pinnedSessionIds', 'hiddenNativeSessions', 'hiddenNativeWorkspaces',
+                    'attentionRead') if key in state})
+                reader._live_revision, reader._native_revision = self._live_revision, self._native_revision
+                if not self.snapshot and not pool_closed and pool_key is not None:
+                    reader._pool_owner = self
+                    reader._pool_entry = entry
+                return reader
+            except BaseException:
+                try:
+                    db.finish_statements()
+                    db.close()
+                except sqlite3.Error:
+                    pass
+                raise
+        raise sqlite3.OperationalError('Snapshot database changed during checkout.')
+
+    def _release_pooled_db(
+        self,
+        db: sqlite3.Connection,
+        owner: HistoryDirectory,
+        entry: _PooledSnapshotConn,
+        *,
+        tainted: bool,
+    ) -> None:
+        reusable = False
+        app_path = owner._snapshot_app_path()
+        if (not tainted and sys.exception() is None
+                and app_path is not None and isinstance(db, _SnapshotConnection)):
+            try:
+                reusable = db.reset_for_pool(app_path=app_path, native_path=entry.native_path)
+            except (OSError, sqlite3.Error):
                 reusable = False
         if reusable and owner._snapshot_pool_lock is not None:
-            app_path = owner._snapshot_app_path()
             with owner._snapshot_pool_lock:
                 current_key = owner._snapshot_pool_key_for(
                     app_path, owner._native_path, owner._native_namespace, owner._pool_generation,
@@ -1758,7 +1913,10 @@ class HistoryDirectory:
         self._live_notices = []
         self._frozen_state = None
         self._encoded_overlay = None
-        db = self.db._revoke() if isinstance(self.db, _SnapshotDBLease) else self.db
+        if isinstance(self.db, _SnapshotDBLease):
+            db, tainted = self.db._revoke()
+        else:
+            db, tainted = self.db, True
         if db is None:
             return
         if owner is None or entry is None:
@@ -1769,7 +1927,7 @@ class HistoryDirectory:
             except sqlite3.Error:
                 pass
             return
-        self._release_pooled_db(db, owner, entry)
+        self._release_pooled_db(db, owner, entry, tainted=tainted)
 
     def chats(self, state: dict[str, Any], *, section: str | None = None) -> ChatPageResult:
         from .history_directory_query import chats
