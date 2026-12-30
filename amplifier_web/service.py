@@ -3557,16 +3557,10 @@ class AppService:
                         raise AppError('Restore this project folder before continuing its chat.', 409)
             if expected_revision is not None and expected_revision != self.state["revision"]:
                 raise AppError("The app changed. Refresh its state and retry.", 409)
-            external_scoped = (action.startswith('conversation.') or action in {
-                'call.start', 'worker.spawn', 'worker.stop', 'worker.steer', 'worker.message',
-                'runtime.control', 'context.recovery.request', 'context.recovery.status',
-                'configuration.inspect', 'configuration.apply',
-                'bundle.switch', 'bundle.preview', 'bundle.fork', 'bundle.save', 'bundle.export',
-                'message.edit', 'history.export', 'session.fork', 'session.recover',
-                'session.takeover', 'session.naming'})
-            if external_scoped:
+            from .participant_capabilities import capabilities_for, is_external_guarded_action
+            if is_external_guarded_action(action):
                 external_target = checked_session or args.get('sessionId') or (args.get('id') if action.startswith('session.') else None) or self.state.get('selectedSessionId')
-                if external_target and self._session(external_target, hydrate=False).get('externalAgent'):
+                if external_target and not capabilities_for(self._session(external_target, hydrate=False)).native_runtime:
                     self.external_conversations.guard(self._session(external_target), action, args)
             if recovery_operation == 'context.recovery.request':
                 # Fail closed now. A queued request could otherwise become
@@ -3973,9 +3967,12 @@ class AppService:
                     if args.get('id') or prepared_identity: session['id'] = args.get('id') or prepared_identity
                     # A folder whose path Windows cannot hold in the chat's saved files. Answer here, before
                     # anything is made: the session store could not even create its folder for this chat.
+                    from .participant_capabilities import capabilities_for
                     from .session_files import chat_files_identity, chat_folder_too_long
-                    too_long = None if session.get('externalAgent') else chat_folder_too_long(
-                        session.get('workspace'), chat_files_identity(session))
+                    session_caps = capabilities_for(session)
+                    too_long = chat_folder_too_long(
+                        session.get('workspace'), chat_files_identity(session)
+                    ) if session_caps.native_history_io else None
                     if too_long:
                         raise ValueError(too_long + ' No chat was started.')
                     handoff_creation = self.handoffs.execution(
@@ -4026,7 +4023,7 @@ class AppService:
                             resolve_new_chat_default,
                             validate_new_chat_default,
                         )
-                        if (not session.get('externalAgent') and not session.get('selection')
+                        if (session_caps.bundle_config and not session.get('selection')
                                 and session.get('sessionKind', 'root') == 'root'
                                 and not args.get('inheritConfiguration') and not args.get('purpose')):
                             managed_chat = is_managed(session)
@@ -4050,8 +4047,8 @@ class AppService:
                                     if established and established.get('model'):
                                         session['inheritedSelection'] = established
                         else:
-                            initial = (None if session.get('externalAgent') else
-                                       initial_model(self.state, args, session['workspace'], session['bundle']))
+                            initial = (initial_model(self.state, args, session['workspace'], session['bundle'])
+                                       if session_caps.bundle_config else None)
                         if initial:
                             session['initialModel'] = initial
                 except ValueError as exc:
@@ -4062,7 +4059,7 @@ class AppService:
                     if args.get('agentCreated') is True and session.get('sessionKind', 'root') == 'root':
                         session['agentCreated'] = True
                     from .attachments import compact_images_for_new_chat
-                    if (session.get('sessionKind') == 'root' and not session.get('externalAgent')
+                    if (session.get('sessionKind') == 'root' and session_caps.native_history_io
                             and origin in {'ui', 'user'} and not args.get('inheritConfiguration')
                             and not caller_session_id and compact_images_for_new_chat(self.data_dir, session['workspace'], session['id'])):
                         session['composerImageReferences'] = True
@@ -4103,14 +4100,17 @@ class AppService:
                 self.state["view"]["workSurface"] = "chat"
                 self.state["view"]["unreadVisit"] = session.get("manualUnread")
                 self.state["view"]["draft"] = session.get('draft', '')
-                if not session.get('externalAgent') and (session.get('nativeProject') or bundled):
+                from .participant_capabilities import capabilities_for
+                session_caps = capabilities_for(session)
+                if session_caps.native_history_io and (session.get('nativeProject') or bundled):
                     pending.append((self.history.refresh_session, (session['id'],)))
-                if not session.get('externalAgent') and getattr(self, 'management', None) is not None:
+                if session_caps.bundle_config and getattr(self, 'management', None) is not None:
                     from .conversation_models import request_browse
                     pending.append((request_browse, (self.management, session)))
             elif action == "session.warm":
+                from .participant_capabilities import capabilities_for
                 session = self._session(args['id'], hydrate=False)
-                if not session.get('externalAgent'):
+                if capabilities_for(session).native_runtime:
                     pending.append((self.warmup.schedule, (session['id'],)))
             elif action == 'runtime.retention.update':
                 if not callable(getattr(self.runtime, 'configure_retention', None)):
@@ -4445,10 +4445,12 @@ class AppService:
                 # Receipt replay and fresh admission have already been checked
                 # under this same action lock, after all pre-admission waits.
                 # Missing browser rows are not authority to retarget fresh input.
+                from .participant_capabilities import capabilities_for
+                send_caps = capabilities_for(session)
                 if 'expectedSource' in args:
                     source = {'workspace': session.get('workspace'),
                               'nativeIdentity': session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']}
-                    if session.get('externalAgent') or args['expectedSource'] != source:
+                    if not send_caps.native_runtime or args['expectedSource'] != source:
                         raise AppError('The conversation source changed. Nothing was sent. The original submission remains saved.',
                                        409, code='source_changed')
                 from .queued_delivery import steering_now
@@ -4457,7 +4459,7 @@ class AppService:
                     raise AppError('Next message settings changed. Review them before sending.', 409)
                 allowance = args.get('recoveryAllowance')
                 if allowance is not None:
-                    if (args['sessionId'] != session['id'] or session.get('externalAgent') or update_message
+                    if (args['sessionId'] != session['id'] or not send_caps.native_runtime or update_message
                             or session.get('pendingModelSelection') or session.get('pendingBundleSelection')):
                         raise AppError('A recovery allowance requires a fresh ordinary Send in the original chat with its current settings.', 409)
                 from .conversation_steering import target as steering_target, recover_failed_generation
@@ -7260,8 +7262,9 @@ class AppService:
         # Ordinary requests must keep their existing admission-lock order.
         # An extra no-op lock turn lets later maintenance overtake queued input.
         try:
+            from .participant_capabilities import capabilities_for
             session = self._session(identity, hydrate=False)
-            if session.get('externalAgent') or not session.get('configurationPending'):return
+            if not capabilities_for(session).bundle_config or not session.get('configurationPending'):return
         except AppError:return
         async with self.lock:
             try:session=self._session(identity, hydrate=hydrate)

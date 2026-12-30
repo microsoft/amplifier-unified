@@ -16,7 +16,8 @@ def active_generation(session):
 
 
 def check_send_now(service, session):
-    if session.get('externalAgent'):
+    from .participant_capabilities import capabilities_for
+    if not capabilities_for(session).queue_send_now:
         raise AppError('External agents deliver waiting messages in FIFO order. Resume the waiting queue instead.', 409)
     from .chat_navigation import prepare_human_post
     prepare_human_post(session)
@@ -33,7 +34,8 @@ def public_queue(session):
     queue = session.get('queuedMessages')
     if not queue:
         return {}
-    available = session.get('status') != 'stopping' and not session.get('externalAgent')
+    from .participant_capabilities import capabilities_for
+    available = session.get('status') != 'stopping' and capabilities_for(session).queue_send_now
     if not active_generation(session):
         available = available and not (session.get('configurationBusy')
             or session.get('configurationOperationFence') or session.get('fileAccessPending'))
@@ -137,9 +139,11 @@ async def deliver(service, session, item, captured, previous):
 
 
 async def drain(service, session_id, explicit_resume=False):
-    if service._session(session_id, hydrate=False).get('externalAgent'):
-        from .external_queue import drain as external_drain
-        return await external_drain(service, session_id, explicit_resume)
+    from .participant_adapter import adapter_for
+    return await adapter_for(service, service._session(session_id, hydrate=False)).drain_queue(session_id, explicit_resume)
+
+
+async def _drain_native(service, session_id, explicit_resume=False):
     from .message_queue import take_for_send
     async with service.lock:
         if not ready(service, service._session(session_id, hydrate=False), explicit_resume):

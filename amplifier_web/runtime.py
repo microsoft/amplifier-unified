@@ -930,9 +930,11 @@ class RuntimeManager:
             try:
                 # A folder whose path Windows cannot hold in the chat's saved files: say so, in
                 # place of a worker that stops at its first write. Before anything is reserved.
+                from .participant_capabilities import capabilities_for
                 from .session_files import chat_files_identity, chat_folder_too_long
-                too_long = None if session.get('externalAgent') else chat_folder_too_long(
-                    session.get('workspace'), chat_files_identity(session))
+                too_long = chat_folder_too_long(
+                    session.get('workspace'), chat_files_identity(session)
+                ) if capabilities_for(session).native_history_io else None
                 if too_long:
                     raise RuntimeStartupError(too_long + ' This attempt did not send your message.')
                 from .execution_suspension import (read as read_suspension, pending, retained, verify_runtime,

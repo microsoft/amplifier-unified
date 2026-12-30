@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from amplifier_web.cold_display import ColdRecord, MARKER
+from amplifier_web.errors import AppError
 from amplifier_web.participant_adapter import (
     AcpParticipantAdapter,
     NativeLoopAdapter,
@@ -15,7 +16,6 @@ from amplifier_web.participant_capabilities import (
     EXTERNAL_SHARED_CAPABILITIES,
     NATIVE_CAPABILITIES,
 )
-from amplifier_web.service import AppError
 
 
 def _fake_service():
@@ -104,7 +104,7 @@ def _fake_service():
             return {'duplicate': False}
 
         async def _stop_native(self, sid, *, boundary=None, current=None):
-            calls.append(('native.stop', sid, boundary))
+            calls.append(('native.stop', sid, boundary, current))
             return 'native-stopped'
 
         async def _check_native_delivery(self, sid, input_id):
@@ -163,40 +163,48 @@ async def test_shared_adapter_contract_send_stop_delivery_and_history(session_te
     adapter = adapter_for(service, session)
     assert isinstance(adapter, expected_cls)
 
-    # Ready & send admission contract.
+    # Ready & send admission contract (verifies exact argument forwarding and turn setup).
     adapter.check_send_ready(session, {})
     message = {'inputId': 'in-1', 'text': 'hello'}
-    adapter.prepare_send(session, message, {})
+    adapter.prepare_send(session, message, {'recipientAgentId': 'soren'} if not isinstance(adapter, NativeLoopAdapter) else {})
     adapter.admit_send(session, message, 'hello', 'in-1')
     snap = adapter.dispatch_snapshot(session)
     assert snap['id'] == 'chat-1'
     if adapter.shared:
         assert snap == {'id': 'chat-1', 'externalAgent': {'participation': 'shared'}, 'interruptionRevision': 2}
+        assert 'execution' not in session
+    elif isinstance(adapter, AcpParticipantAdapter):
+        assert session['execution']['turns'][0]['id'] == 'in-1'
 
-    await adapter.send(session, 'hello', 'in-1', preserve_draft=True)
+    await adapter.send(
+        session, 'hello', 'in-1', previous_activity=123.0, preserve_draft=True, retry=True, known_undelivered=True,
+    )
     delivery = await adapter.check_delivery('chat-1', 'in-1')
     assert 'delivery' in delivery
-    await adapter.load_history_page('chat-1', before=None, limit=50)
+    await adapter.load_history_page('chat-1', before=10, limit=50)
     adapter.prepare_stop(session)
-    await adapter.stop('chat-1', boundary={'interruptionRevision': 2})
+    assert session['status'] == 'stopping'
+    stop_guard = lambda: True  # noqa: E731
+    await adapter.stop('chat-1', boundary={'interruptionRevision': 2}, current=stop_guard)
     adapter.restore(session)
 
     if isinstance(adapter, NativeLoopAdapter):
-        assert session['status'] == 'stopping'
-        assert any(c[0] == 'native.send' for c in calls)
-        assert any(c[0] == 'native.stop' for c in calls)
-        assert any(c[0] == 'native.delivery' for c in calls)
-        assert any(c[0] == 'history.load' for c in calls)
+        assert ('native.send', 'chat-1', 'hello', 'in-1', 123.0, True, True, True) in calls
+        assert ('native.stop', 'chat-1', {'interruptionRevision': 2}, stop_guard) in calls
+        assert ('native.delivery', 'chat-1', 'in-1') in calls
+        assert ('history.load', 'chat-1', 10, 50, True) in calls
     else:
-        assert any(c[0] == 'ext.admit' for c in calls)
-        assert any(c[0] == 'ext.send' for c in calls)
-        assert any(c[0] == 'ext.stop' for c in calls)
-        assert any(c[0] == 'ext.delivery' for c in calls)
-        assert any(c[0] == 'ext.restore' for c in calls)
+        assert ('ext.capture_recipient', 'chat-1', 'soren') in calls
+        assert ('ext.admit', 'chat-1', 'in-1') in calls
+        assert ('ext.send', 'chat-1', 'hello', 'in-1', True, True, True) in calls
+        assert ('computers.interrupt', 'chat-1') in calls
+        assert ('ext.stop', 'chat-1') in calls
+        assert ('ext.delivery', 'chat-1', 'in-1') in calls
+        assert ('ext.restore', 'chat-1') in calls
         assert not any(c[0] == 'history.load' for c in calls)
 
 
-async def test_adapter_error_and_retry_contracts():
+async def test_adapter_error_retry_stop_and_question_contracts(monkeypatch):
     service, calls = _fake_service()
     native = {'id': 'n1', 'status': 'idle'}
     direct = {'id': 'e1', 'status': 'idle', 'externalAgent': {'id': 'soren', 'status': 'unknown', 'activeInputId': 'in-9', 'activeAgentId': 'soren'}}
@@ -206,7 +214,7 @@ async def test_adapter_error_and_retry_contracts():
     n_adapter = adapter_for(service, native)
     d_adapter = adapter_for(service, direct)
 
-    # Native rejects recipientAgentId and missing runtime/retry.
+    # Native rejects recipientAgentId and missing runtime/retry/question-answer runtime.
     with pytest.raises(AppError, match='external-agent conversation'):
         n_adapter.check_send_ready(native, {'recipientAgentId': 'soren'})
     service.runtime = None
@@ -214,6 +222,10 @@ async def test_adapter_error_and_retry_contracts():
         n_adapter.check_send_ready(native, {})
     with pytest.raises(AppError, match='message recovery'):
         n_adapter.check_retry_ready(native)
+    with pytest.raises(AppError, match='question is still pending'):
+        n_adapter.check_question_answer_ready(native)
+    # External question answer readiness does not require local runtime.
+    d_adapter.check_question_answer_ready(direct)
 
     # Native interpret_retry_result vs external interpret_retry_result.
     assert n_adapter.interpret_retry_result({'duplicate': False}) == {'delivery': 'accepted', 'resent': True}
@@ -221,26 +233,78 @@ async def test_adapter_error_and_retry_contracts():
     assert d_adapter.interpret_retry_result({'delivery': 'sending'}) == {'delivery': 'sending', 'resent': True}
     assert d_adapter.interpret_retry_result({'delivery': 'accepted'}) == {'delivery': 'accepted', 'resent': False}
 
-    # Native on_retry_error re-raises unchanged; external unwinds unstarted activeInputId and wraps code.
+    # Native on_retry_error re-raises unchanged; external unwinds unstarted activeInputId, preserving status, receipt and cause.
     orig = AppError('boom', 503)
     with pytest.raises(AppError) as n_err:
         await n_adapter.on_retry_error(native, 'in-1', {'delivery': 'failed'}, orig)
     assert n_err.value is orig
 
+    ext_cause = AppError('upstream unavailable', 503)
     with pytest.raises(AppError) as e_err:
-        await d_adapter.on_retry_error(direct, 'in-9', {'delivery': 'failed'}, AppError('settings editing', 409))
+        await d_adapter.on_retry_error(direct, 'in-9', {'delivery': 'failed'}, ext_cause)
+    assert e_err.value.status == 503
     assert e_err.value.code == 'external_retry_rejected'
+    assert e_err.value.receipt == {'delivery': 'failed', 'inputId': 'in-9', 'sessionId': 'e1'}
+    assert e_err.value.__cause__ is ext_cause
     assert 'activeInputId' not in direct['externalAgent']
     assert 'activeAgentId' not in direct['externalAgent']
     assert ('service._delivery', 'e1', 'in-9', 'failed') in calls
+
+    # When a turn is already active in external_conversations.turns, on_retry_error does not unwind.
+    direct['externalAgent'].update(activeInputId='in-10', activeAgentId='soren')
+    service.external_conversations.turns.add('e1')
+    calls.clear()
+    with pytest.raises(AppError) as active_err:
+        await d_adapter.on_retry_error(direct, 'in-10', {'delivery': 'unknown'}, AppError('busy', 409))
+    assert active_err.value.code == 'external_retry_rejected'
+    assert direct['externalAgent']['activeInputId'] == 'in-10'
+    assert not any(c[0] == 'service._delivery' for c in calls)
 
     # External prepare_stop preserves status when externalAgent.status is 'unknown'/'error'.
     d_adapter.prepare_stop(direct)
     assert direct['status'] == 'idle'
     assert ('ext_returns.cancel', 'e1') in calls
 
-    # External on_delivery_status updates pending question delivery status on unknown/failed.
-    service.questions.records[('e1', 'q-in')] = {'id': 'q1', 'delivery': {'status': 'sending'}}
-    d_adapter.on_delivery_status(direct, 'q-in', 'failed')
-    assert service.questions.records[('e1', 'q-in')]['delivery']['status'] == 'rejected'
+    # External on_delivery_status maps both 'failed' -> 'rejected' and 'unknown' -> 'unknown'.
+    service.questions.records[('e1', 'q-fail')] = {'id': 'q1', 'delivery': {'status': 'sending'}}
+    d_adapter.on_delivery_status(direct, 'q-fail', 'failed')
+    assert service.questions.records[('e1', 'q-fail')]['delivery']['status'] == 'rejected'
     assert ('questions.put', 'q1', 'rejected') in calls
+
+    service.questions.records[('e1', 'q-unk')] = {'id': 'q2', 'delivery': {'status': 'queued'}}
+    d_adapter.on_delivery_status(direct, 'q-unk', 'unknown')
+    assert service.questions.records[('e1', 'q-unk')]['delivery']['status'] == 'unknown'
+    assert ('questions.put', 'q2', 'unknown') in calls
+
+    # External submit_question_answer rejects attachments and queues text answers; native returns None.
+    record = {'id': 'q3', 'revision': 1, 'createdBy': {'participantId': 'soren'}, 'delivery': {'status': 'sending'}}
+    pending = []
+    assert n_adapter.submit_question_answer(service.questions, native, record, 'answer', 'q-in', [], pending) is None
+    with pytest.raises(AppError, match='text answers only'):
+        d_adapter.submit_question_answer(service.questions, direct, record, 'answer', 'q-in', [{'id': 'a1'}], pending)
+
+    enqueued = []
+    from amplifier_web import message_queue, queued_delivery, external_queue
+    monkeypatch.setattr(message_queue, 'enqueue', lambda *a: enqueued.append(a))
+    queued_record = d_adapter.submit_question_answer(service.questions, direct, record, 'answer text', 'q-in', [], pending)
+    assert queued_record is not None and queued_record['delivery']['status'] == 'queued'
+    assert queued_record['revision'] == 2
+    assert len(enqueued) == 1 and enqueued[0][2]['recipientAgentId'] == 'soren'
+    assert len(pending) == 1 and pending[0][1] == (service, 'e1')
+
+    # drain_queue routes to _drain_native vs external_queue.drain with exact arguments.
+    drained = []
+
+    async def fake_native_drain(svc, sid, explicit):
+        drained.append(('native.drain', sid, explicit))
+        return 'native-drained'
+
+    async def fake_ext_drain(svc, sid, explicit):
+        drained.append(('ext.drain', sid, explicit))
+        return 'ext-drained'
+
+    monkeypatch.setattr(queued_delivery, '_drain_native', fake_native_drain)
+    monkeypatch.setattr(external_queue, 'drain', fake_ext_drain)
+    assert await n_adapter.drain_queue('n1', explicit_resume=True) == 'native-drained'
+    assert await d_adapter.drain_queue('e1', explicit_resume=False) == 'ext-drained'
+    assert drained == [('native.drain', 'n1', True), ('ext.drain', 'e1', False)]

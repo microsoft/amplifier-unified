@@ -1,13 +1,16 @@
 """Transport adapter boundary separating native Amplifier loops from external ACP participants.
 
 Collapses transport-level ``if session.get('externalAgent'):`` branching in
-``AppService`` behind one minimal ``ParticipantAdapter`` protocol with two
-implementations: ``NativeLoopAdapter`` and ``AcpParticipantAdapter`` (direct or
-shared room).
+``AppService``, ``queued_delivery``, and ``questions`` behind one minimal
+``ParticipantAdapter`` protocol with two implementations:
+``NativeLoopAdapter`` and ``AcpParticipantAdapter`` (direct or shared room).
 """
 import asyncio
-from typing import Any, Protocol
+import copy
+import time
+from typing import Any, NoReturn, Protocol
 
+from .errors import AppError
 from .participant_capabilities import (
     EXTERNAL_DIRECT_CAPABILITIES,
     EXTERNAL_SHARED_CAPABILITIES,
@@ -33,10 +36,21 @@ class ParticipantAdapter(Protocol):
     def prepare_stop(self, session: dict[str, Any]) -> None: ...
     def on_delivery_status(self, session: dict[str, Any], input_id: str, status: str) -> None: ...
     def interpret_retry_result(self, result: Any) -> dict[str, Any] | None: ...
+    def check_question_answer_ready(self, session: dict[str, Any]) -> None: ...
+    def submit_question_answer(
+        self,
+        questions: Any,
+        session: dict[str, Any],
+        record: dict[str, Any],
+        prompt: str,
+        input_id: str,
+        attachments: list[Any],
+        pending: list[Any],
+    ) -> dict[str, Any] | None: ...
 
     async def on_retry_error(
         self, session: dict[str, Any], input_id: str, before: dict[str, Any], exc: Exception,
-    ) -> None: ...
+    ) -> NoReturn: ...
 
     async def send(
         self,
@@ -53,6 +67,7 @@ class ParticipantAdapter(Protocol):
     async def stop(self, sid: str, *, boundary: Any = None, current: Any = None) -> Any: ...
     async def check_delivery(self, sid: str, input_id: str) -> Any: ...
     async def load_history_page(self, session_id: str, before: Any, limit: Any) -> None: ...
+    async def drain_queue(self, session_id: str, explicit_resume: bool = False) -> Any: ...
 
 
 class NativeLoopAdapter:
@@ -68,7 +83,6 @@ class NativeLoopAdapter:
         return None
 
     def check_send_ready(self, session: dict[str, Any], args: dict[str, Any]) -> None:
-        from .service import AppError
         if not self.service.runtime:
             raise AppError("The Amplifier runtime is unavailable.")
         if args.get('recipientAgentId'):
@@ -85,7 +99,6 @@ class NativeLoopAdapter:
         return cold_snapshot(session)
 
     def check_retry_ready(self, session: dict[str, Any]) -> None:
-        from .service import AppError
         if not self.service.runtime or not hasattr(self.service.runtime, 'retry'):
             raise AppError('This runtime does not support message recovery.', 409)
 
@@ -103,9 +116,25 @@ class NativeLoopAdapter:
             return {'delivery': 'accepted', 'resent': True}
         return None
 
+    def check_question_answer_ready(self, session: dict[str, Any]) -> None:
+        if not self.service.runtime:
+            raise AppError("The Amplifier runtime is unavailable. The question is still pending.", 409)
+
+    def submit_question_answer(
+        self,
+        questions: Any,
+        session: dict[str, Any],
+        record: dict[str, Any],
+        prompt: str,
+        input_id: str,
+        attachments: list[Any],
+        pending: list[Any],
+    ) -> dict[str, Any] | None:
+        return None
+
     async def on_retry_error(
         self, session: dict[str, Any], input_id: str, before: dict[str, Any], exc: Exception,
-    ) -> None:
+    ) -> NoReturn:
         raise exc
 
     async def send(
@@ -132,6 +161,10 @@ class NativeLoopAdapter:
 
     async def load_history_page(self, session_id: str, before: Any, limit: Any) -> None:
         await self.service.history.load(session_id, before=before, limit=limit, canonical=True)
+
+    async def drain_queue(self, session_id: str, explicit_resume: bool = False) -> Any:
+        from .queued_delivery import _drain_native
+        return await _drain_native(self.service, session_id, explicit_resume)
 
 
 class AcpParticipantAdapter:
@@ -200,10 +233,37 @@ class AcpParticipantAdapter:
         delivery = result.get('delivery', 'sending') if isinstance(result, dict) else 'sending'
         return {'delivery': delivery, 'resent': delivery == 'sending'}
 
+    def check_question_answer_ready(self, session: dict[str, Any]) -> None:
+        return None
+
+    def submit_question_answer(
+        self,
+        questions: Any,
+        session: dict[str, Any],
+        record: dict[str, Any],
+        prompt: str,
+        input_id: str,
+        attachments: list[Any],
+        pending: list[Any],
+    ) -> dict[str, Any] | None:
+        from .external_queue import drain
+        from .message_queue import enqueue
+        if attachments:
+            raise AppError('This external decision card currently accepts text answers only.', 409)
+        enqueue(self.service, session, {
+            'text': prompt, 'preserveDraft': True,
+            'recipientAgentId': record['createdBy'].get('participantId'),
+            'deliveryMode': 'after_turn',
+        }, input_id, 'user')
+        record['delivery']['status'] = 'queued'
+        record.update(revision=record['revision'] + 1, updatedAt=time.time())
+        questions.store.put(record)
+        pending.append((drain, (self.service, session['id'])))
+        return copy.deepcopy(record)
+
     async def on_retry_error(
         self, session: dict[str, Any], input_id: str, before: dict[str, Any], exc: Exception,
-    ) -> None:
-        from .service import AppError
+    ) -> NoReturn:
         # External admission failed before launching a turn (e.g. endpoint
         # changed or settings edit started between dispatch and send).
         async with self.service.lock:
@@ -254,20 +314,19 @@ class AcpParticipantAdapter:
     async def load_history_page(self, session_id: str, before: Any, limit: Any) -> None:
         return None
 
+    async def drain_queue(self, session_id: str, explicit_resume: bool = False) -> Any:
+        from .external_queue import drain as external_drain
+        return await external_drain(self.service, session_id, explicit_resume)
+
 
 def adapter_for(service: Any, session: dict[str, Any] | None) -> ParticipantAdapter:
     """Return the cached ParticipantAdapter matching ``session``'s capabilities."""
     adapters = getattr(service, '_participant_adapters', None)
     if adapters is None:
-        adapters = (
-            NativeLoopAdapter(service),
-            AcpParticipantAdapter(service, shared=False),
-            AcpParticipantAdapter(service, shared=True),
-        )
+        adapters = {
+            NATIVE_CAPABILITIES: NativeLoopAdapter(service),
+            EXTERNAL_DIRECT_CAPABILITIES: AcpParticipantAdapter(service, shared=False),
+            EXTERNAL_SHARED_CAPABILITIES: AcpParticipantAdapter(service, shared=True),
+        }
         service._participant_adapters = adapters
-    caps = capabilities_for(session)
-    if caps.native_runtime:
-        return adapters[0]
-    if caps is EXTERNAL_SHARED_CAPABILITIES:
-        return adapters[2]
-    return adapters[1]
+    return adapters[capabilities_for(session)]

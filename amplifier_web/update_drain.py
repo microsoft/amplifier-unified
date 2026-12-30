@@ -568,7 +568,6 @@ async def finish(manager, reason):
                 service._publish_changes(globals={'updates'})
         from .message_delivery import find_message
         from .execution import ensure_turn
-        from .external_conversation import is_shared
         for sid, identity in drain['messages']:
             async with service.lock:
                 session = service._session(sid, hydrate=True)
@@ -585,14 +584,13 @@ async def finish(manager, reason):
                 # leaves this input uncertain and the remaining inputs queued.
                 drain['releasingInput'] = [sid, identity]
                 service._delivery(session, identity, 'sending')
-                if not is_shared(session):
+                adapter = service.adapter_for(session)
+                if not adapter.shared:
                     session['status'] = 'working'
-                    if session.get('externalAgent'):
+                    if not adapter.capabilities.native_runtime:
                         ensure_turn(session, identity, message['text'])
                 service._publish_changes(sessions={sid}, globals={'updates'})
-                captured = ({'id': sid, 'externalAgent': {'participation': 'shared'},
-                             'interruptionRevision': session.get('interruptionRevision', 0)}
-                            if is_shared(session) else copy.deepcopy(session))
+                captured = adapter.dispatch_snapshot(session) if adapter.shared else copy.deepcopy(session)
             try:
                 await service._send(captured, message['text'], identity, preserve_draft=True)
             except Exception:

@@ -72,6 +72,7 @@ CODE_LABELS = {
     "runtime_readline": ("amplifier_web.runtime", "_BoundedWorkerLines.readline"),
     "runtime_write": ("amplifier_web.runtime", "RuntimeManager._write"),
     "service_send": ("amplifier_web.service", "AppService._send"),
+    "service_send_native": ("amplifier_web.service", "AppService._send_native"),
     "service_dispatch": ("amplifier_web.service", "AppService.dispatch"),
     "service_dispatch_action": ("amplifier_web.service", "AppService._dispatch"),
     "naming_persist": ("amplifier_web.naming", "persist"),
