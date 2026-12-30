@@ -395,8 +395,48 @@ async def test_wait_for_idle_can_be_cancelled_while_superseding_release_download
     assert w.state['pendingApp']['cancelledWait']['requestId'] == 'wait-downloading'
     assert w.state['drain']['phase'] == 'released' and not new_work_paused(w.service.state)
     assert not w.restarts and not w.promotions
+    # Post-lock publication must restore ready controls and never claim automatic restart.
+    assert w.state['updateAction']['phase'] == 'ready'
+    assert w.state['updateAction']['canApply'] is True
+    assert w.state['activation'] is None
+    assert w.state['currentStatus']['status'] == 'available'
+    assert w.state['currentStatus']['title'] == 'Update ready to install'
     await w.manager.tick()
     assert not w.restarts and not w.promotions
+    assert w.state['activation'] is None
+    assert w.state['currentStatus']['status'] == 'available'
+
+
+async def test_wait_for_idle_cancelled_during_staging_preflight_prevents_restart(waiting, monkeypatch):
+    import threading
+    from amplifier_web.update_restart import target
+    from amplifier_web.updates import new_work_paused
+    w = waiting
+    selected = target(w.manager)
+    await w.service.dispatch('updates.waitForIdle', selected, command_id='wait-preflight')
+    entered, resume_preflight = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    orig_extras = app_updates.installed_extras
+    def gated_extras():
+        loop.call_soon_threadsafe(entered.set)
+        assert resume_preflight.wait(5)
+        return orig_extras()
+    monkeypatch.setattr(app_updates, 'installed_extras', gated_extras)
+    tick_task = asyncio.create_task(w.manager.tick())
+    await entered.wait()
+    action = w.state['updateAction']
+    assert action['canCancelWait'] is True
+    await w.service.dispatch('updates.cancelWait', action['cancelTarget'], command_id='cancel-preflight')
+    w.service._session()['status'] = 'idle'
+    resume_preflight.set()
+    await tick_task
+    assert w.state['pendingApp']['revision'] == 'b'*40
+    assert w.state['pendingApp']['cancelledWait']['requestId'] == 'wait-preflight'
+    assert not new_work_paused(w.service.state)
+    assert not w.restarts and not w.promotions
+    assert w.state['updateAction']['phase'] == 'ready' and w.state['updateAction']['canApply'] is True
+    assert w.state['activation'] is None
+    assert w.state['currentStatus']['status'] == 'available'
 
 
 async def test_persisted_idle_wait_remains_cancellable_after_host_restart(waiting, tmp_path):

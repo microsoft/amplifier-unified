@@ -5135,18 +5135,20 @@ class AppService:
                     updates["lastCheck"] = None
                     updates["lastAttempt"] = None
                     updates["checkRetry"] = None
+                    if updates.get("phase") == "app-staged":
+                        updates["phase"] = "idle"
+                        updates["detail"] = None
                     if not updates.get("pendingRelease") and not updates.get("pendingSmartTools"):
                         updates["error"] = None
-                        if updates.get("phase") in {"app-staged", "available", "checked", "error", "interrupted"}:
+                        if updates.get("phase") in {"available", "checked", "error", "interrupted"}:
                             updates["phase"] = "idle"
                             updates["detail"] = None
                     old_app = updates.get("application") if isinstance(updates.get("application"), dict) else {}
                     fresh_app = application_state()
                     if fresh_app.get("status") != "unsupported":
                         fresh_app["channel"] = new_channel
-                        for keep in ("runningRevision", "installMode", "canInstall"):
-                            if keep in old_app:
-                                fresh_app[keep] = old_app[keep]
+                        if "runningRevision" in old_app:
+                            fresh_app["runningRevision"] = old_app["runningRevision"]
                     updates["application"] = fresh_app
                     updates["items"] = [
                         fresh_app if row.get("id") == "application" else row

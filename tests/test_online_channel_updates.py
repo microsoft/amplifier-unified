@@ -341,10 +341,17 @@ async def test_channel_setting_persists_without_changing_update_switches(tmp_pat
         app_row = service.state['updates']['application']
         assert app_row['channel'] == 'preview' and app_row['status'] == 'not_checked'
         assert 'latest' not in app_row and 'native' not in app_row and 'shellSelection' not in app_row
-        assert app_row['runningRevision'] == 'd' * 40 and app_row['canInstall'] is True
+        assert app_row['runningRevision'] == 'd' * 40
         assert service.state['updates']['applicationCheckWarning'] is None
         assert service.state['updates']['lastCheck'] is None and service.state['updates']['checkRetry'] is None
         assert service.state['updates']['phase'] == 'error' and service.state['updates']['error'] == 'Smart tool failed'
+        # Switching channel with a staged app + pendingSmartTools still clears the app-owned app-staged phase.
+        service.state['updates'].update(
+            phase='app-staged', detail='Waiting for work to finish before restarting.',
+            pendingApp={'generation': 'a' * 32, 'revision': 'b' * 40, 'attemptId': 'c' * 32})
+        await service.dispatch('settings.update', {'patch': {'updates': {'channel': 'experimental'}}})
+        assert service.state['updates']['phase'] == 'idle' and service.state['updates']['detail'] is None
+        assert service.state['updates']['error'] == 'Smart tool failed'
         service.state['updates'].update(pendingSmartTools=[], phase='available', detail='App update available')
         await service.dispatch('settings.update', {'patch': {'updates': {'channel': 'recommended'}}})
         assert service.state['updates']['phase'] == 'idle' and service.state['updates']['detail'] is None

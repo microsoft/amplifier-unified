@@ -1406,6 +1406,7 @@ class UpdateManager:
             # The idle window may arrive between scheduled checks. Refresh once
             # before activation; a recent check also avoids duplicate requests.
             await self.check(fresh=True)
+        cancelled_after_stage = False
         async with self.lock:
             if self.closed or self.awaiting_restart():return
             if awaiting_verification(self):return
@@ -1426,8 +1427,10 @@ class UpdateManager:
             if not pending or not pinned and supersedes_staged(state.get('application', {}), pending):
                 await stage(self)
                 from .safe_update import cancelled_for_candidate
-                if cancelled_for_candidate(self.service.state['updates'].get('pendingApp')):
-                    return
+                cancelled_after_stage = cancelled_for_candidate(self.service.state['updates'].get('pendingApp'))
+        if cancelled_after_stage:
+            await self.publish()
+            return
         await activate(self)
 
     async def install_checked(self, admitted, *, automatic=False):

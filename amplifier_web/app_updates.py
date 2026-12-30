@@ -679,37 +679,41 @@ async def _require_composed_bootstrap(release, home):
 
 async def stage(manager, *, feature=None, request_id=None):
     review_mode.require_public_host(__version__)
-    from .app_features import selection
-    if feature:
-        # Warm the _observed_runtime cache off-loop before synchronous selection() reads it.
-        from .consumer_updates import running_runtime
-        await asyncio.to_thread(running_runtime, manager.home)
-    selected = selection(manager, feature, request_id) if feature else None
-    revision = selected['hostApp']['revision'] if selected else manager.service.state['updates'].get('application',{}).get('revision')
-    expected_version = selected['hostApp']['version'] if selected else manager.service.state['updates'].get('application',{}).get('latest')
-    expected_version = (expected_version.removeprefix('v')
-                        if isinstance(expected_version, str) and version_tuple(expected_version) else None)
-    extras = validated_extras(selected['extras'] if selected else await asyncio.to_thread(installed_extras))
-    manager.diagnostics.begin('application',revision,application_extras=extras,expected_version=expected_version)
-    manager.diagnostics.record('stage','started')
     from .safe_update import idle_wait
     state = manager.service.state['updates']
     drain = state.get('drain') or {}
+    # Capture any active idle-wait request before the first await so a Cancel
+    # arriving during preflight (e.g., installed_extras) is still carried onto
+    # the newly staged candidate.
     manager._stage_wait_request_id = (
         drain['waitForIdle']['requestId']
         if idle_wait(state) and isinstance(drain.get('waitForIdle'), dict)
         else None)
-    try:await _stage(manager, selected=selected, extras=extras)
-    except asyncio.CancelledError:raise
-    except Exception:
-        phase=manager.diagnostics.state.get('latest',{}).get('phase','stage')
-        if manager.diagnostics.state.get('latest',{}).get('status')!='failed':manager.diagnostics.record(phase,'failed',errorType='ValueError')
-        from .safe_update import release_idle_wait
-        release_idle_wait(manager.service.state['updates'], result='failed')
-        from .update_command_details import guidance
-        await manager.publish(phase='error',error='Application update failed during '+phase.replace('-',' ')+'. The running host was retained.'+
-                              guidance(manager.diagnostics.state.get('lastFailure', {})))
-        raise
+    try:
+        from .app_features import selection
+        if feature:
+            # Warm the _observed_runtime cache off-loop before synchronous selection() reads it.
+            from .consumer_updates import running_runtime
+            await asyncio.to_thread(running_runtime, manager.home)
+        selected = selection(manager, feature, request_id) if feature else None
+        revision = selected['hostApp']['revision'] if selected else manager.service.state['updates'].get('application',{}).get('revision')
+        expected_version = selected['hostApp']['version'] if selected else manager.service.state['updates'].get('application',{}).get('latest')
+        expected_version = (expected_version.removeprefix('v')
+                            if isinstance(expected_version, str) and version_tuple(expected_version) else None)
+        extras = validated_extras(selected['extras'] if selected else await asyncio.to_thread(installed_extras))
+        manager.diagnostics.begin('application',revision,application_extras=extras,expected_version=expected_version)
+        manager.diagnostics.record('stage','started')
+        try:await _stage(manager, selected=selected, extras=extras)
+        except asyncio.CancelledError:raise
+        except Exception:
+            phase=manager.diagnostics.state.get('latest',{}).get('phase','stage')
+            if manager.diagnostics.state.get('latest',{}).get('status')!='failed':manager.diagnostics.record(phase,'failed',errorType='ValueError')
+            from .safe_update import release_idle_wait
+            release_idle_wait(manager.service.state['updates'], result='failed')
+            from .update_command_details import guidance
+            await manager.publish(phase='error',error='Application update failed during '+phase.replace('-',' ')+'. The running host was retained.'+
+                                  guidance(manager.diagnostics.state.get('lastFailure', {})))
+            raise
     finally:
         manager._stage_wait_request_id = None
 
