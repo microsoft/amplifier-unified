@@ -1056,3 +1056,149 @@ async def test_agent_recall_progress_hides_errors_outside_its_history(tmp_path, 
             assert not any(identity in text for identity in ('hidden-internal', 'hidden-worker', other))
     finally:
         await app.close()
+
+
+async def test_bridge_passive_recall_never_admits_a_dormant_caller(tmp_path, monkeypatch):
+    ws = tmp_path / 'bridge-passive-ws'
+    ws.mkdir()
+    app = AppService(tmp_path / 'app', workspace=ws, runtime=Runtime())
+    try:
+        dormant, _ = await _make_chat(app, title='Dormant', text='Dormant body.')
+        keep, _ = await _make_chat(app, title='Keep', text='Active body.')
+        _evict(app, keep)
+        monkeypatch.setattr(app, '_admit_session', lambda *a, **kw: pytest.fail('bridge recall admitted a dormant owner'))
+
+        from amplifier_web import workspace_work_effects
+        for action in ('recall.status', 'recall.refresh'):
+            if action == 'recall.refresh':
+                # Refresh is not a safe Work action: its Work precondition still
+                # reads the caller. Isolate the bridge and passive dispatch.
+                monkeypatch.setattr(workspace_work_effects, 'check',
+                                    lambda *a: {'allowed': True, 'applicable': False})
+            for args in ({}, {'sessionId': dormant}):
+                response = await app.app_bridge('dispatch', {'action': action, 'args': args}, dormant)
+                assert response['accepted'] is True
+                assert 'state' not in response
+                if app.recall.task is not None:
+                    await app.recall.task
+            with pytest.raises(AppError) as forged:
+                await app.app_bridge('dispatch', {'action': action, 'args': {'sessionId': keep}}, dormant)
+            assert forged.value.status in {403, 409}
+        assert [row['id'] for row in app.state['sessions']] == [keep]
+    finally:
+        await app.close()
+
+
+async def test_failed_dormant_index_never_reappears_as_fresh(tmp_path, monkeypatch):
+    ws = tmp_path / 'failed-index-ws'
+    ws.mkdir()
+    app = AppService(tmp_path / 'app', workspace=ws, runtime=Runtime())
+    try:
+        broken_id, _ = await _make_chat(app, title='Notes', text='Old tourmaline reading.')
+        keep_id, _ = await _make_chat(app, title='Keep', text='Unrelated.')
+        await _refresh_without_session(app)
+        app._message(app._session(broken_id), 'user', 'Superseding peridot reading.', 'text', inputOrigin='ui')
+        app._publish()
+        _evict(app, keep_id)
+
+        original = app.recall.source
+
+        def source(identity):
+            if identity == broken_id:
+                raise ValueError('unreadable')
+            return original(identity)
+
+        async def refresh():
+            await app.dispatch('recall.refresh', {})
+            await app.recall.task
+            return app.recall.state['status']
+
+        async def assert_suppressed():
+            result = (await app.dispatch('chats.search', {'query': 'tourmaline', 'scope': 'all'}))['result']
+            assert result['items'] == []
+            assert result['coverage']['complete'] is False
+            assert result['coverage']['unindexedSessions'] == 1
+            assert 'did not finish' in result['coverage']['notice']
+
+        monkeypatch.setattr(app.recall, 'source', source)
+        assert await refresh() == 'partial'
+        await assert_suppressed()
+
+        # A later pass that stops before reaching the source proves nothing.
+        def stop():
+            raise RuntimeError('stopped')
+
+        with monkeypatch.context() as patch:
+            patch.setattr(app.recall, '_timed_sources', stop)
+            assert await refresh() == 'failed'
+            assert app.recall.failed == []
+            await assert_suppressed()
+
+        monkeypatch.setattr(app.recall, 'source', original)
+        assert await refresh() == 'ready'
+        result = (await app.dispatch('chats.search', {'query': 'peridot', 'scope': 'all'}))['result']
+        assert [item['sessionId'] for item in result['items']] == [broken_id]
+        assert result['coverage']['complete'] is True
+    finally:
+        await app.close()
+
+
+@pytest.mark.parametrize('change', ['moved', 'internal'])
+async def test_recall_search_errors_follow_membership_after_fts(tmp_path, monkeypatch, change):
+    import threading
+
+    ws_a = tmp_path / 'fts-a'
+    ws_b = tmp_path / 'fts-b'
+    ws_a.mkdir()
+    ws_b.mkdir()
+    app = AppService(tmp_path / 'app', workspace=ws_a, runtime=Runtime())
+    try:
+        ws_a_id = app.state['workspaces'][0]['id']
+        ws_b_id = await _add_workspace(app, ws_b, 'FtsBeta')
+        caller, _ = await _make_chat(app, title='Caller', text='Caller.', workspace_id=ws_a_id)
+        broken, _ = await _make_chat(app, title='Broken', text='Broken.', workspace_id=ws_a_id)
+
+        original_source = app.recall.source
+
+        def source(identity):
+            if identity == broken:
+                raise ValueError('unreadable')
+            return original_source(identity)
+
+        monkeypatch.setattr(app.recall, 'source', source)
+        await app.dispatch('recall.refresh', {})
+        await app.recall.task
+
+        async def search():
+            response = await app.app_bridge(
+                'dispatch', {'action': 'recall.search', 'args': {'query': 'absent'}}, caller)
+            return response['result']['coverage']
+
+        assert [row['sessionId'] for row in (await search())['errors']] == [broken]
+
+        loop = asyncio.get_running_loop()
+        original_search = app.recall.store.search
+
+        def search_while_changing(*args):
+            result = original_search(*args)
+            done = threading.Event()
+
+            def apply():
+                row = app._session(broken)
+                if change == 'moved':
+                    row.update(workspace=str(ws_b), workspaceId=ws_b_id)
+                else:
+                    row['sessionKind'] = 'internal'
+                app._publish()
+                done.set()
+
+            loop.call_soon_threadsafe(apply)
+            assert done.wait(timeout=5)
+            return result
+
+        monkeypatch.setattr(app.recall.store, 'search', search_while_changing)
+        coverage = await search()
+        assert coverage['errors'] == []
+        assert coverage['errorCount'] == 0
+    finally:
+        await app.close()

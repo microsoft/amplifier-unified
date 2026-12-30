@@ -222,7 +222,8 @@ def _eligible_chats(service, *, scope: str, target_workspace_id: str | None, tar
 
 
 def _fresh_indexed_ids(service, eligible_ids: set[str], indexed_signatures: dict[str, str],
-                       by_session_id: dict[str, dict[str, Any]], recall_state: dict[str, Any]) -> tuple[set[str], set[str]]:
+                       by_session_id: dict[str, dict[str, Any]], recall_state: dict[str, Any],
+                       unindexed: set[str]) -> tuple[set[str], set[str]]:
     """Split indexed sessions into fresh and known-stale without hydrating dormant owners."""
     from .recall import source_signature
     from amplifier_recall.store import digest
@@ -250,6 +251,10 @@ def _fresh_indexed_ids(service, eligible_ids: set[str], indexed_signatures: dict
         stored_sig = indexed_signatures.get(sid)
         if stored_sig is None:
             continue
+        # A failed pass still advances startedAt; it proves nothing about these.
+        if sid in unindexed:
+            stale.add(sid)
+            continue
         resident = resident_by_id.get(sid)
         if resident is not None:
             # Verify current resident signature matches the indexed snapshot.
@@ -270,7 +275,8 @@ def _fresh_indexed_ids(service, eligible_ids: set[str], indexed_signatures: dict
 
 
 def _build_coverage(*, eligible_ids: set[str], fresh_indexed_ids: set[str], stale_sessions: int,
-                    recall_state: dict[str, Any], discovery_loading: bool, discovery_has_errors: bool,
+                    failed_sessions: int, recall_state: dict[str, Any], discovery_loading: bool,
+                    discovery_has_errors: bool,
                     search_limit_notice: str | None) -> dict[str, Any]:
     total_sessions = len(eligible_ids)
     indexed_sessions = len(eligible_ids & fresh_indexed_ids)
@@ -295,6 +301,8 @@ def _build_coverage(*, eligible_ids: set[str], fresh_indexed_ids: set[str], stal
             f'Search index update is in progress ({indexed_sessions} of {total_sessions} conversations ready). '
             'Some message matches may be missing until it finishes.'
         )
+    elif failed_sessions:
+        notice = 'The last search index update did not finish for every conversation. Refresh the index to try again.'
     elif unindexed_sessions > 0:
         if stale_sessions == unindexed_sessions:
             notice = (
@@ -388,6 +396,7 @@ async def search(service, args: dict[str, Any], *, origin: str, caller_session_i
             service, args, origin=origin, caller_session_id=caller_session_id,
             archive_mode=archive_mode,
         )
+        unindexed = set(service.recall.unindexed)
 
     pre_eligible_ids = {row['sessionId'] for row in candidates}
 
@@ -446,8 +455,11 @@ async def search(service, args: dict[str, Any], *, origin: str, caller_session_i
             by_session_id = {sid: by_session_id[sid] for sid in eligible_ids}
             current_candidates = [row for row in current_candidates if row['sessionId'] in eligible_ids]
 
+        # Include failures from before FTS: a concurrent pass may have cleared
+        # them after superseded rows were already read.
+        unindexed |= service.recall.unindexed
         fresh_indexed_ids, stale_ids = _fresh_indexed_ids(
-            service, eligible_ids, indexed_signatures, by_session_id, recall_state
+            service, eligible_ids, indexed_signatures, by_session_id, recall_state, unindexed
         )
 
     title_matches: dict[str, dict[str, Any]] = {}
@@ -522,6 +534,7 @@ async def search(service, args: dict[str, Any], *, origin: str, caller_session_i
         eligible_ids=eligible_ids,
         fresh_indexed_ids=fresh_indexed_ids,
         stale_sessions=len(stale_ids),
+        failed_sessions=len(eligible_ids & unindexed),
         recall_state=recall_state,
         discovery_loading=discovery[0],
         discovery_has_errors=discovery[1],

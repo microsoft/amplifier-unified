@@ -58,6 +58,9 @@ class Recall:
             self.store.db.execute('CREATE TRIGGER IF NOT EXISTS recall_message_times_ad AFTER DELETE ON sources '
                                   'BEGIN DELETE FROM recall_message_times WHERE session_id=old.id; END')
         self.failed = []
+        # Sources a pass could not index. Their retained rows may be superseded,
+        # so they stay here until a later pass indexes them.
+        self.unindexed = set()
         self.task = None
         self.changed = asyncio.Event()
         indexed_count = (self.store.source_count() if hasattr(self.store, 'source_count')
@@ -225,7 +228,9 @@ class Recall:
                         indexed += 1
                     else:
                         unchanged += 1
+                    self.unindexed.discard(session_id)
                 except (ValueError, OSError) as exc:
+                    self.unindexed.add(session_id)
                     errors.append({'sessionId':session_id,'reason':type(exc).__name__})
                 if number % 20 == 0:
                     self.notify(processed=number+1,indexed=indexed+unchanged,errors=errors[:50])
@@ -345,7 +350,7 @@ class Recall:
 
     async def dispatch(self, action, args, origin, command_id=None, caller=None):
         from .errors import AppError
-        from .owned_history import metadata, selected, require
+        from .owned_history import metadata as scope_facts, selected, require
         try:
             if action in {'memory.configure', 'memory.create', 'memory.update', 'memory.delete'}:
                 return await self.mutation(action, args, origin, command_id, caller)
@@ -359,7 +364,7 @@ class Recall:
                 async with self.app.lock:
                     target_sid = requested_sid or (caller if origin not in {'ui', 'user'} else None)
                     # Scalar lookup: checking an identity never admits its owner.
-                    target = metadata(self.app, target_sid) if target_sid else None
+                    target = scope_facts(self.app, target_sid) if target_sid else None
                     if action == 'recall.refresh':
                         self.start()
                     else:
@@ -385,16 +390,22 @@ class Recall:
                     async with self.app.lock:
                         allowed = self.registered_ids(session, args)
                     result = await asyncio.to_thread(self.store.search,args['query'],allowed,args.get('offset',0),args.get('limit',20))
-                    retained=[]
-                    for item in result.get('items', []):
-                        try:
-                            require(self.app,session['id'],item['sessionId'],scope)
-                        except AppError:
-                            continue
-                        item['reference']['scope'] = scope
-                        retained.append(item)
-                    result['items']=retained
-                    result.update(coverage=self.view(origin, allowed=allowed), scope=scope, sourceFreshness='indexed_snapshot; verify with recall.read')
+                    # Chats can move or change kind while FTS runs: authorize
+                    # hits and coverage errors against current membership.
+                    async with self.app.lock:
+                        allowed = set(self.registered_ids(scope_facts(self.app, session['id']), args))
+                        retained=[]
+                        for item in result.get('items', []):
+                            if item['sessionId'] not in allowed:
+                                continue
+                            try:
+                                require(self.app,session['id'],item['sessionId'],scope)
+                            except AppError:
+                                continue
+                            item['reference']['scope'] = scope
+                            retained.append(item)
+                        result['items']=retained
+                        result.update(coverage=self.view(origin, allowed=allowed), scope=scope, sourceFreshness='indexed_snapshot; verify with recall.read')
                 elif action == 'recall.read':
                     scope = selected(args)
                     async with self.app.lock:
