@@ -950,6 +950,213 @@ def compact_settled_history_revisions(
     return {'removed': compacted, 'reclaimedBytes': reclaimed, 'moreWork': more_work}
 
 
+_RUNTIME_RECORD_BATCH = 64
+_RUNTIME_RECORD_CURSOR_FILE = 'housekeeping-runtime-records-cursor.json'
+
+
+def _load_runtime_record_cursor(home: Path) -> str | None:
+    path = Path(home) / _RUNTIME_RECORD_CURSOR_FILE
+    try:
+        if _is_link_or_reparse(path) or not path.is_file():
+            return None
+        data = json.loads(path.read_text(encoding='utf-8'))
+        val = data.get('lastId') if isinstance(data, dict) else None
+        return val if isinstance(val, str) and val else None
+    except (OSError, ValueError):
+        return None
+
+
+def _save_runtime_record_cursor(home: Path, last_id: str | None) -> None:
+    import tempfile
+    path = Path(home) / _RUNTIME_RECORD_CURSOR_FILE
+    tmp: Path | None = None
+    try:
+        if last_id is None:
+            if path.exists() and not _is_link_or_reparse(path):
+                path.unlink(missing_ok=True)
+            return
+        if not _unlinked_ancestors_strict(path.parent) or _is_link_or_reparse(path):
+            return
+        with tempfile.NamedTemporaryFile(
+            mode='w', encoding='utf-8', dir=path.parent,
+            prefix='.runtime-rec-cursor-', suffix='.tmp', delete=False,
+        ) as stream:
+            tmp = Path(stream.name)
+            json.dump({'lastId': last_id}, stream, separators=(',', ':'))
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        if not _unlinked_ancestors_strict(path.parent) or _is_link_or_reparse(path):
+            return
+        os.replace(tmp, path)
+        tmp = None
+    except OSError:
+        pass
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def compact_legacy_runtime_state_records(
+    home: Path,
+    active_session_ids: set[str] | None,
+    *,
+    deadline: float | None = None,
+    batch_size: int = _RUNTIME_RECORD_BATCH,
+) -> dict[str, int | bool]:
+    """Compact untouched legacy ``state_records(kind='runtime')`` rows in ``app.sqlite3``.
+
+    Applies the same ``compact_persisted_runtime_control`` transform used on writes
+    using bounded compare-and-swap (``WHERE kind='runtime' AND id=? AND value=?``)
+    updates so concurrent writers can never be overwritten and ``PRAGMA synchronous=FULL``
+    remains intact. Reports compacted SQLite payload bytes under ``compactedBytes``
+    (leaving ``reclaimedBytes=0`` so OS ``removedFileBytes`` is not inflated).
+    """
+    if active_session_ids is None:
+        return {'removed': 0, 'reclaimedBytes': 0, 'compactedBytes': 0, 'moreWork': False}
+    home = Path(home)
+    app_db = home / 'app.sqlite3'
+    if not app_db.is_file() or _is_link_or_reparse(app_db) or not _unlinked_ancestors_strict(app_db):
+        return {'removed': 0, 'reclaimedBytes': 0, 'compactedBytes': 0, 'moreWork': False}
+
+    from .session_projection import compact_persisted_runtime_control
+
+    batch_size = max(1, int(batch_size))
+    deadline = (time.monotonic() + 1.5) if deadline is None else deadline
+    start_cursor = _load_runtime_record_cursor(home)
+    last_id = start_cursor
+    compacted = 0
+    compacted_bytes = 0
+    hit_deadline = False
+    db_error = False
+
+    ro: sqlite3.Connection | None = None
+    try:
+        ro = sqlite3.connect(
+            app_db.resolve().as_uri() + '?mode=ro',
+            uri=True,
+            timeout=1.0,
+        )
+        ro.execute('PRAGMA temp_store=MEMORY')
+        ro.execute('PRAGMA busy_timeout=1000')
+        if ro.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='state_records'"
+        ).fetchone() is None:
+            return {'removed': 0, 'reclaimedBytes': 0, 'compactedBytes': 0, 'moreWork': False}
+
+        while True:
+            if time.monotonic() >= deadline:
+                hit_deadline = True
+                break
+            if last_id is None:
+                rows = ro.execute(
+                    "SELECT id, value FROM state_records WHERE kind='runtime' ORDER BY id LIMIT ?",
+                    (batch_size,),
+                ).fetchall()
+            else:
+                rows = ro.execute(
+                    "SELECT id, value FROM state_records WHERE kind='runtime' AND id > ? ORDER BY id LIMIT ?",
+                    (last_id, batch_size),
+                ).fetchall()
+            if not rows:
+                break
+
+            updates: list[tuple[str, str, str, int]] = []
+            for sid, raw in rows:
+                if sid in active_session_ids or not isinstance(raw, str):
+                    continue
+                if '"task.get"' not in raw and '\\u' not in raw:
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except (ValueError, TypeError, RecursionError):
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                new_obj = compact_persisted_runtime_control(obj)
+                if new_obj == obj:
+                    continue
+                # Match state_records.save() JSON encoding so the next write is a no-op.
+                new_raw = json.dumps(new_obj)
+                orig_len = len(raw.encode('utf-8'))
+                new_len = len(new_raw.encode('utf-8'))
+                if new_len >= orig_len:
+                    continue
+                updates.append((sid, raw, new_raw, orig_len - new_len))
+
+            if updates:
+                if _is_link_or_reparse(app_db) or not _unlinked_ancestors_strict(app_db):
+                    db_error = True
+                    break
+                wdb: sqlite3.Connection | None = None
+                try:
+                    wdb = sqlite3.connect(app_db, timeout=1.0, isolation_level=None)
+                    wdb.execute('PRAGMA temp_store=MEMORY')
+                    wdb.execute('PRAGMA busy_timeout=1000')
+                    wdb.execute('BEGIN IMMEDIATE')
+                    batch_compacted = 0
+                    batch_bytes = 0
+                    for sid, orig_raw, new_raw, saved in updates:
+                        cur = wdb.execute(
+                            "UPDATE state_records SET value=? WHERE kind='runtime' AND id=? AND value=?",
+                            (new_raw, sid, orig_raw),
+                        )
+                        if cur.rowcount == 1:
+                            batch_compacted += 1
+                            batch_bytes += saved
+                    wdb.execute('COMMIT')
+                    compacted += batch_compacted
+                    compacted_bytes += batch_bytes
+                except sqlite3.Error:
+                    if wdb is not None and wdb.in_transaction:
+                        try:
+                            wdb.execute('ROLLBACK')
+                        except sqlite3.Error:
+                            pass
+                    db_error = True
+                    break
+                finally:
+                    if wdb is not None:
+                        try:
+                            wdb.close()
+                        except sqlite3.Error:
+                            pass
+
+            last_id = rows[-1][0]
+            if len(rows) < batch_size:
+                break
+            if time.monotonic() >= deadline:
+                hit_deadline = True
+                break
+    except (OSError, sqlite3.Error):
+        db_error = True
+    finally:
+        if ro is not None:
+            try:
+                ro.close()
+            except sqlite3.Error:
+                pass
+        if hit_deadline or db_error:
+            if last_id is not None:
+                _save_runtime_record_cursor(home, last_id)
+        else:
+            _save_runtime_record_cursor(home, None)
+
+    more_work = bool(hit_deadline and not db_error and (compacted > 0 or last_id != start_cursor))
+    return {
+        'removed': compacted,
+        'reclaimedBytes': 0,
+        'compactedBytes': compacted_bytes,
+        'moreWork': more_work,
+    }
+
+
 def run_sync(
     home: Path,
     *,
@@ -1005,6 +1212,9 @@ def run_sync(
     results['agedInlineProviderPayloads'] = strip_aged_inline_provider_payloads(
         home, projects_root, active_session_ids,
         max_age_hours=provider_payload_keep_hours, deadline=deadline,
+    )
+    results['legacyRuntimeStateRecords'] = compact_legacy_runtime_state_records(
+        home, active_session_ids, deadline=deadline,
     )
     sqlite_checked = maintain_sqlite(home)
     more_work = any(bool(item.get('moreWork')) for item in results.values())

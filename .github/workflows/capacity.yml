@@ -29,11 +29,13 @@ on:
       - 'amplifier_web/service.py'
       - 'amplifier_web/history_directory.py'
       - 'amplifier_web/effective_index.py'
+      - 'amplifier_web/app_housekeeping.py'
       - 'tests/test_capacity.py'
       - 'tests/test_cold_display_perf.py'
       - 'tests/test_hot_blob_compaction.py'
       - 'tests/test_snapshot_pool_and_temp_store.py'
       - 'tests/test_worktree_task_compaction.py'
+      - 'tests/test_runtime_state_record_housekeeping.py'
       - 'tests/test_execution*.py'
       - 'tests/test_native_activity_working_set.py'
       - 'tests/test_stage9_working_execution_retention.py'
@@ -66,7 +68,7 @@ jobs:
           python scripts/web_client_build.py prepare
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
       - run: uv sync --locked --group dev
-      - run: uv run --no-sync pytest tests/test_capacity.py tests/test_cold_display_perf.py tests/test_hot_blob_compaction.py tests/test_snapshot_pool_and_temp_store.py tests/test_worktree_task_compaction.py tests/test_execution.py tests/test_execution_events.py tests/test_task_continuity.py tests/test_runtime.py tests/test_response_completion.py tests/test_session_fork.py -q
+      - run: uv run --no-sync pytest tests/test_capacity.py tests/test_cold_display_perf.py tests/test_hot_blob_compaction.py tests/test_snapshot_pool_and_temp_store.py tests/test_worktree_task_compaction.py tests/test_runtime_state_record_housekeeping.py tests/test_execution.py tests/test_execution_events.py tests/test_task_continuity.py tests/test_runtime.py tests/test_response_completion.py tests/test_session_fork.py -q
       - name: Execution storage and ordered accounting contracts
         # Select bounded ownership/recovery cases explicitly. The 3,000-row
         # deletion sweep and 28,000-node scale fixture are outside this lane.
