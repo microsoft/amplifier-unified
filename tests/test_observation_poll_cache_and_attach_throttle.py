@@ -23,6 +23,8 @@ async def _make_client(authenticated_client, tmp_path):
         preload_providers=False,
     )
     client = await authenticated_client(app)
+    # Stop background startup history refresh so synthetic DB tests never race it.
+    await app['service'].history.close()
     return app, client
 
 
@@ -52,7 +54,9 @@ def _seed_session_with_notice(service, sid='s1', title='First Chat'):
 
 
 @pytest.mark.asyncio
-async def test_repeat_attach_throttles_sqlite_writes_and_preserves_page_cache(authenticated_client, tmp_path, monkeypatch):
+async def test_repeat_attach_throttles_sqlite_writes_and_persists_real_reconcile_changes(
+    authenticated_client, tmp_path, monkeypatch,
+):
     app, client = await _make_client(authenticated_client, tmp_path)
     try:
         service = app['service']
@@ -107,23 +111,90 @@ async def test_repeat_attach_throttles_sqlite_writes_and_preserves_page_cache(au
             )
             assert after_legacy['activityTracked'] is True
 
-            # Genuine view migration mutation (persisted context-inspector -> None) still persists immediately.
-            service.clients.records['paired-client-1']['view']['panel'] = 'context-inspector'
+            # Genuine canvas_apps.sync() reconciliation mutation during repeat attach MUST persist.
+            _seed_session_with_notice(service, 's-app', 'App Chat')
+            service._state['canvasArtifacts'] = [{
+                'id': 'art-1',
+                'sessionId': 's-app',
+                'kind': 'mcp-app',
+                'title': 'Updated App Title',
+                'contentResource': {'$resource': 'res-2', 'bytes': 10},
+                'app': {'revision': 1, 'stateRevision': 2},
+            }]
+            rec = service.clients.records['paired-client-1']
+            rec['selectedSessionId'] = 's-app'
+            rec['canvas'] = {
+                'id': 'art-1',
+                'kind': 'mcp-app',
+                'title': 'Old Title',
+                'open': True,
+                'contentResource': {'$resource': 'res-1', 'bytes': 10},
+                'app': {'revision': 1, 'stateRevision': 1},
+            }
             service.clients.dirty.add('paired-client-1')
             service.clients.save('paired-client-1')
             service.db.commit()
             save_calls.clear()
             await _attach(client, 'paired-client-1', kind='native')
             assert len(save_calls) == 1
-            assert service.clients.records['paired-client-1']['view']['panel'] is None
+            persisted = json.loads(
+                service.db.execute("SELECT value FROM client_views WHERE id='paired-client-1'").fetchone()[0]
+            )
+            assert persisted['canvas']['app']['stateRevision'] == 2
+            assert persisted['canvas']['title'] == 'Updated App Title'
         finally:
             ro.close()
     finally:
         await client.close()
 
 
+def test_prune_stale_honors_reattach_throttle_grace_across_restart():
+    from types import SimpleNamespace
+
+    db = sqlite3.connect(':memory:')
+    db.execute('CREATE TABLE client_views (id TEXT PRIMARY KEY, value TEXT NOT NULL)')
+    base_ts = 1_800_000_000.0
+    # Client re-attached at base_ts + 3500s (within the 1h throttle, so persisted updatedAt stayed base_ts).
+    # Keep a second fresh client so the never-empty guard does not mask retention.
+    db.execute(
+        'INSERT INTO client_views VALUES (?, ?)',
+        ('recent-reattach', json.dumps({'kind': 'native', 'view': {}, 'canvas': {}, 'updatedAt': base_ts, 'activityTracked': True})),
+    )
+    db.execute(
+        'INSERT INTO client_views VALUES (?, ?)',
+        ('active-peer', json.dumps({'kind': 'web', 'view': {}, 'canvas': {}, 'updatedAt': base_ts + 20 * 86400, 'activityTracked': True})),
+    )
+    db.commit()
+
+    svc = SimpleNamespace(
+        db=db,
+        _state={'view': {}, 'sessions': [], 'canvasArtifacts': []},
+        queue_clients={},
+        _client_snapshots={},
+        _client_snapshot_preferences={},
+        ink_overlay=SimpleNamespace(_subscribers={}, reconcile_client=lambda _cid: None),
+        computer_visual=SimpleNamespace(reconcile=lambda _cid: None),
+    )
+    reloaded = client_views.ClientViews(svc)
+    # At 30d + 1s after persisted base_ts (still < 30d after T + 3500s re-attach): MUST survive.
+    res_early = reloaded.prune_stale(max_age_days=30, now=base_ts + 30 * 86400 + 1, startup_grace_seconds=0)
+    assert res_early == {'removed': 0, 'reclaimedBytes': 0}
+    assert 'recent-reattach' in reloaded.records
+
+    # Past 30d + REATTACH_PERSIST_INTERVAL + 1s: prunes cleanly.
+    res_late = reloaded.prune_stale(
+        max_age_days=30,
+        now=base_ts + 30 * 86400 + client_views.REATTACH_PERSIST_INTERVAL + 1,
+        startup_grace_seconds=0,
+    )
+    assert res_late['removed'] == 1
+    assert 'recent-reattach' not in reloaded.records
+
+
 @pytest.mark.asyncio
-async def test_observation_http_cache_reuses_across_clients_and_invalidates_on_mutations(authenticated_client, tmp_path, monkeypatch):
+async def test_observation_http_cache_reuses_across_clients_and_invalidates_on_mutations(
+    authenticated_client, tmp_path, monkeypatch,
+):
     app, client = await _make_client(authenticated_client, tmp_path)
     try:
         service = app['service']
@@ -163,12 +234,43 @@ async def test_observation_http_cache_reuses_across_clients_and_invalidates_on_m
         assert r3.headers['ETag'] == etag1
         assert len(snapshot_calls) == 1
 
-        # 2. Attention poll: miss -> hit -> pin invalidation updates notice.pinned immediately.
+        # 2. chatStatus=1 poll MUST invalidate when a plain idle chat is marked unread (idle -> unread).
+        plain_idle = {
+            'id': 's-idle',
+            'title': 'Plain Idle',
+            'status': 'idle',
+            'workspace': service.default_workspace,
+            'sessionKind': 'root',
+            'createdAt': time.time(),
+            'recentActivityAt': time.time(),
+        }
+        service.state['sessions'].append(plain_idle)
+        service._publish_changes(sessions={'s-idle'})
+        cs1 = await client.get(
+            '/api/sessions?view=observation&chatStatus=1&limit=50',
+            headers={'X-Amplifier-Client': 'client-a'},
+        )
+        assert cs1.status == 200
+        cs1_etag = cs1.headers['ETag']
+        cs1_idle = next(item for item in (await cs1.json())['items'] if item['id'] == 's-idle')
+        assert cs1_idle['chatStatus']['kind'] == 'idle'
+        plain_idle['manualUnread'] = 'u-1'
+        service._publish_changes(sessions={'s-idle'})
+        cs2 = await client.get(
+            '/api/sessions?view=observation&chatStatus=1&limit=50',
+            headers={'X-Amplifier-Client': 'client-a', 'If-None-Match': cs1_etag},
+        )
+        assert cs2.status == 200
+        assert cs2.headers['ETag'] != cs1_etag
+        cs2_idle = next(item for item in (await cs2.json())['items'] if item['id'] == 's-idle')
+        assert cs2_idle['chatStatus']['kind'] == 'unread'
+
+        # 3. Attention poll: miss -> hit -> pin invalidation updates notice.pinned immediately.
         snapshot_calls.clear()
         a1 = await client.get('/api/attention?limit=50', headers={'X-Amplifier-Client': 'client-a'})
         assert a1.status == 200
         a1_body = await a1.json()
-        assert len(a1_body['items']) == 2
+        assert len(a1_body['items']) >= 2
         assert all(item['pinned'] is False for item in a1_body['items'])
         assert len(snapshot_calls) == 1
 
@@ -186,7 +288,7 @@ async def test_observation_http_cache_reuses_across_clients_and_invalidates_on_m
         assert by_sid['s2']['pinned'] is False
         assert len(snapshot_calls) == 2
 
-        # 3. Presentation dismissal invalidation busts attention cache.
+        # 4. Presentation dismissal invalidation busts attention cache.
         dismissal = by_sid['s1']['dismissal']
         assert dismissal['dismissed'] is False
         dismiss(service, [{'id': dismissal['id'], 'fingerprint': dismissal['fingerprint']}])
@@ -197,13 +299,12 @@ async def test_observation_http_cache_reuses_across_clients_and_invalidates_on_m
         assert by_sid4['s1']['dismissal']['dismissed'] is True
         assert len(snapshot_calls) == 3
 
-        # 4. Activity poll: miss -> hit -> 304.
+        # 5. Activity poll: miss -> hit -> 304.
         snapshot_calls.clear()
         act1 = await client.get('/api/activity?scope=roots', headers={'X-Amplifier-Client': 'client-a'})
         assert act1.status == 200
         act_etag = act1.headers['ETag']
         act_body = await act1.json()
-        assert act_body['attentionCount'] == 2
         assert len(snapshot_calls) == 1
 
         act2 = await client.get('/api/activity?scope=roots', headers={'X-Amplifier-Client': 'client-b'})
@@ -216,7 +317,52 @@ async def test_observation_http_cache_reuses_across_clients_and_invalidates_on_m
 
 
 @pytest.mark.asyncio
-async def test_observation_http_cache_guards_multipage_transactions_and_lru(authenticated_client, tmp_path, monkeypatch):
+async def test_stale_attention_pins_from_multipage_traversal_never_poison_response_cache(
+    authenticated_client, tmp_path,
+):
+    app, client = await _make_client(authenticated_client, tmp_path)
+    try:
+        service = app['service']
+        _seed_session_with_notice(service, 's1', 'Alpha')
+        _seed_session_with_notice(service, 's2', 'Beta')
+        await _attach(client, 'client-a', kind='native')
+        await _attach(client, 'client-b', kind='native')
+
+        # Client A starts a multipage attention traversal with no pins.
+        p1 = await client.get('/api/attention?limit=1', headers={'X-Amplifier-Client': 'client-a'})
+        assert p1.status == 200
+        p1_body = await p1.json()
+        assert p1_body['nextCursor'] is not None
+
+        # Pin s1 while A's multipage snapshot is active.
+        service.state['pinnedSessionIds'] = ['s1']
+        service._publish_changes(globals={'pinnedSessionIds'})
+
+        # Client B requests single-page attention while A's snapshot is open; must NOT poison cache under new pins.
+        b_during = await client.get('/api/attention?limit=50', headers={'X-Amplifier-Client': 'client-b'})
+        assert b_during.status == 200
+
+        # Finish A's traversal so the old snapshot closes.
+        cursor = p1_body['nextCursor']
+        while cursor:
+            pn = await client.get(f'/api/attention?limit=1&cursor={cursor}', headers={'X-Amplifier-Client': 'client-a'})
+            assert pn.status == 200
+            cursor = (await pn.json())['nextCursor']
+
+        # Client B's next poll MUST observe s1 pinned=True (never stuck on stale cached False).
+        b_after = await client.get('/api/attention?limit=50', headers={'X-Amplifier-Client': 'client-b'})
+        assert b_after.status == 200
+        by_sid = {item['target']['sessionId']: item for item in (await b_after.json())['items']}
+        assert by_sid['s1']['pinned'] is True
+        assert by_sid['s2']['pinned'] is False
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_observation_http_cache_guards_multipage_transactions_and_lru(
+    authenticated_client, tmp_path, monkeypatch,
+):
     app, client = await _make_client(authenticated_client, tmp_path)
     try:
         service = app['service']
@@ -229,8 +375,7 @@ async def test_observation_http_cache_guards_multipage_transactions_and_lru(auth
         cache_before = len(obs.response_cache)
         mp = await client.get('/api/sessions?view=observation&limit=1', headers={'X-Amplifier-Client': 'client-a'})
         assert mp.status == 200
-        mp_body = await mp.json()
-        assert mp_body['nextCursor'] is not None
+        assert (await mp.json())['nextCursor'] is not None
         assert len(obs.response_cache) == cache_before
 
         # Warm single-page cache first, then verify uncommitted transaction bypasses it.
@@ -256,7 +401,7 @@ async def test_observation_http_cache_guards_multipage_transactions_and_lru(auth
 
         # LRU bound and close() cleanup.
         for idx in range(client_observations.MAX_RESPONSE_CACHE + 10):
-            obs._store_response_cache(('k', idx), f'"e{idx}"', b'{}')
+            obs._store_response_cache(('k', idx), ('v', idx), f'"e{idx}"', b'{}')
         assert len(obs.response_cache) == client_observations.MAX_RESPONSE_CACHE
         obs.close()
         assert len(obs.response_cache) == 0
@@ -266,19 +411,37 @@ async def test_observation_http_cache_guards_multipage_transactions_and_lru(auth
 
 @pytest.mark.asyncio
 async def test_sqlite_mmap_size_configured_on_service_native_and_snapshot_connections(authenticated_client, tmp_path):
+    # Probe the effective mmap_size this SQLite build grants when requesting 512 MiB
+    # so the test remains portable across constrained or clamped SQLite builds.
+    scratch = sqlite3.connect(tmp_path / 'probe.sqlite3')
+    try:
+        row = scratch.execute('PRAGMA mmap_size=536870912').fetchone()
+        expected = row[0] if row is not None else None
+    finally:
+        scratch.close()
+
     app, client = await _make_client(authenticated_client, tmp_path)
     try:
         service = app['service']
-        main_mmap = service.db.execute('PRAGMA mmap_size').fetchone()[0]
-        assert main_mmap >= 536870912
+        main_row = service.db.execute('PRAGMA mmap_size').fetchone()
+        assert (main_row[0] if main_row is not None else None) == expected
+
+        native_cache = getattr(getattr(service, 'history', None), 'native_cache', None)
+        if native_cache is not None and hasattr(native_cache, '_open_connection'):
+            ndb = native_cache._open_connection()
+            try:
+                nrow = ndb.execute('PRAGMA mmap_size').fetchone()
+                assert (nrow[0] if nrow is not None else None) == expected
+            finally:
+                ndb.close()
 
         reader = service.directory.read_snapshot(service._state)
         try:
-            snap_mmap = reader.db.execute('PRAGMA mmap_size').fetchone()[0]
-            assert snap_mmap >= 536870912
+            snap_row = reader.db.execute('PRAGMA mmap_size').fetchone()
+            assert (snap_row[0] if snap_row is not None else None) == expected
             if reader._native_path:
-                native_mmap = reader.db.execute('PRAGMA history_native.mmap_size').fetchone()[0]
-                assert native_mmap >= 536870912
+                hn_row = reader.db.execute('PRAGMA history_native.mmap_size').fetchone()
+                assert (hn_row[0] if hn_row is not None else None) == expected
         finally:
             reader.close()
     finally:

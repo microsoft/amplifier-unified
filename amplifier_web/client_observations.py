@@ -634,18 +634,28 @@ class Observations:
         directory = getattr(self.service, 'directory', None)
         return directory is None or not directory.db.in_transaction
 
-    def _cache_key(self, collection, revision, scope_key):
-        return (collection, revision, self.saved_pins, data_identity(self.service.data_dir), self.service.instance_id, scope_key)
+    def _physical_stamp(self):
+        directory = getattr(self.service, 'directory', None)
+        if directory is None:
+            return ''
+        stamp_fn = getattr(directory, 'observation_cache_stamp', None)
+        return stamp_fn(self.service._state) if callable(stamp_fn) else None
 
-    def _store_response_cache(self, key, etag, raw):
-        self.response_cache[key] = (etag, raw)
+    def _response_validator(self, revision, physical_stamp, saved_pins):
+        return (revision, physical_stamp, saved_pins, data_identity(self.service.data_dir), self.service.instance_id)
+
+    def _lookup_response_cache(self, cache_key, validator):
+        cached = self.response_cache.get(cache_key)
+        if cached is not None and cached[0] == validator:
+            self.response_cache.move_to_end(cache_key)
+            return cached[1], cached[2]
+        return None
+
+    def _store_response_cache(self, key, validator, etag, raw):
+        self.response_cache[key] = (validator, etag, raw)
         self.response_cache.move_to_end(key)
         while len(self.response_cache) > MAX_RESPONSE_CACHE:
             self.response_cache.popitem(last=False)
-
-    def response(self, request, value, status=200):
-        etag, raw = self._encode_response(value)
-        return self._http_response(request, etag, raw, status)
 
     def read_frame(self, project, *args):
         # Retain the old adapter's single-request scalar preparation at the
@@ -659,23 +669,34 @@ class Observations:
             self.refresh()
             if self.leases or self.snapshots or self.completed:
                 self.reclaim()
-            revision = (self.directory_key(collection, self.directory_revision, chat_status=True)
-                        if query.get('chatStatus') else self.revision_for(collection))
-            saved_pins = self.saved_pins
-            scope_key = json.dumps(query, sort_keys=True, separators=(',', ':'))
-            cache_key = self._cache_key(collection, revision, scope_key)
-            cached = self.response_cache.get(cache_key)
-            if cached is not None:
-                self.response_cache.move_to_end(cache_key)
-                return cached[0], cached[1], 200
-            value = self.page(collection, params)
-            etag, raw = self._encode_response(value)
-            if (value.get('nextCursor') is None
-                    and value.get('revision') == revision
-                    and self._can_cache_response()
-                    and frozenset(self.service._state.get('pinnedSessionIds', ())) == saved_pins):
-                self._store_response_cache(cache_key, etag, raw)
-            return etag, raw, 200
+            physical_stamp = self._physical_stamp()
+            if physical_stamp is not None:
+                revision = (self.directory_key(collection, self.directory_revision, chat_status=True)
+                            if query.get('chatStatus') else self.revision_for(collection))
+                saved_pins = self.saved_pins
+                scope_key = json.dumps(query, sort_keys=True, separators=(',', ':'))
+                cache_key = (collection, scope_key)
+                validator = self._response_validator(revision, physical_stamp, saved_pins)
+                hit = self._lookup_response_cache(cache_key, validator)
+                if hit is not None:
+                    return hit[0], hit[1], 200
+                existing = self.snapshots.get(revision)
+                stale_snapshot_pins = (
+                    collection == 'attention'
+                    and existing is not None
+                    and isinstance(existing['rows'], DirectoryFacts)
+                    and existing['rows'].pins != saved_pins
+                )
+                value = self.page(collection, params)
+                etag, raw = self._encode_response(value)
+                if (not stale_snapshot_pins
+                        and value.get('nextCursor') is None
+                        and value.get('revision') == revision
+                        and self._can_cache_response()
+                        and self._physical_stamp() == physical_stamp
+                        and frozenset(self.service._state.get('pinnedSessionIds', ())) == saved_pins):
+                    self._store_response_cache(cache_key, validator, etag, raw)
+                return etag, raw, 200
         etag, raw = self._encode_response(self.page(collection, params))
         return etag, raw, 200
 
@@ -686,23 +707,26 @@ class Observations:
             self.refresh()
             if self.leases or self.snapshots or self.completed:
                 self.reclaim()
-            revision = self.revision_for('activity')
-            saved_pins = self.saved_pins
-            cache_key = self._cache_key('activity', revision, scope)
-            cached = self.response_cache.get(cache_key)
-            if cached is not None:
-                self.response_cache.move_to_end(cache_key)
-                return cached[0], cached[1], 200
-            value = self.activity(scope, cursor)
-            status = 202 if value['status'] == 'collecting' else 200
-            etag, raw = self._encode_response(value)
-            if (status == 200
-                    and value.get('nextCursor') is None
-                    and value.get('revision') == revision
-                    and self._can_cache_response()
-                    and frozenset(self.service._state.get('pinnedSessionIds', ())) == saved_pins):
-                self._store_response_cache(cache_key, etag, raw)
-            return etag, raw, status
+            physical_stamp = self._physical_stamp()
+            if physical_stamp is not None:
+                revision = self.revision_for('activity')
+                saved_pins = self.saved_pins
+                cache_key = ('activity', scope)
+                validator = self._response_validator(revision, physical_stamp, saved_pins)
+                hit = self._lookup_response_cache(cache_key, validator)
+                if hit is not None:
+                    return hit[0], hit[1], 200
+                value = self.activity(scope, cursor)
+                status = 202 if value['status'] == 'collecting' else 200
+                etag, raw = self._encode_response(value)
+                if (status == 200
+                        and value.get('nextCursor') is None
+                        and value.get('revision') == revision
+                        and self._can_cache_response()
+                        and self._physical_stamp() == physical_stamp
+                        and frozenset(self.service._state.get('pinnedSessionIds', ())) == saved_pins):
+                    self._store_response_cache(cache_key, validator, etag, raw)
+                return etag, raw, status
         value = self.activity(scope, cursor)
         etag, raw = self._encode_response(value)
         return etag, raw, 202 if value['status'] == 'collecting' else 200

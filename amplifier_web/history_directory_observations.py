@@ -260,3 +260,20 @@ def revision(directory,state):
     if reusable:
         directory._observation_revision_memo = (stamp, dict(result))
     return result
+
+
+def physical_stamp(directory, state):
+    """Return a digest of every physical input that can change observation output."""
+    if directory.db.in_transaction:
+        return None
+    revision(directory, state)
+    memo = getattr(directory, '_observation_revision_memo', None)
+    if memo is None:
+        return None
+    from .client_presentation import revision as presentation_revision
+    payload = (
+        memo[0],
+        directory.db.total_changes - getattr(directory, '_effective_temp_changes', 0),
+        presentation_revision(directory.db),
+    )
+    return hashlib.sha256(repr(payload).encode('utf-8')).hexdigest()

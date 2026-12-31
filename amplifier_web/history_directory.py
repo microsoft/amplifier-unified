@@ -981,7 +981,6 @@ class HistoryDirectory:
         if self._native_path:
             self.db.execute('DETACH DATABASE history_native')
         self.db.execute('ATTACH DATABASE ? AS history_native', (path,))
-        self.db.execute('PRAGMA history_native.mmap_size=536870912')
         if not self.snapshot and self._snapshot_pool_lock is not None:
             with self._snapshot_pool_lock:
                 self._native_path, self._native_namespace = path, catalog.namespace
@@ -1002,6 +1001,11 @@ class HistoryDirectory:
     def observation_revision(self):
         from .history_directory_observations import revision
         return self.read_frame(revision, self, self._frozen_state if self.snapshot else self.service._state)
+
+    def observation_cache_stamp(self, state=None):
+        from .history_directory_observations import physical_stamp
+        target = state if state is not None else (self._frozen_state if self.snapshot else self.service._state)
+        return self.read_frame(physical_stamp, self, target)
 
     @property
     def navigation_revision(self):
@@ -1790,7 +1794,6 @@ class HistoryDirectory:
                     'ATTACH DATABASE ? AS history_native',
                     (Path(native_path).resolve().as_uri() + '?mode=ro',),
                 )
-                db.execute('PRAGMA history_native.mmap_size=536870912')
             db.finish_statements()
         except BaseException:
             try:
