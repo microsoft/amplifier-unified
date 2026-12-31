@@ -2388,6 +2388,11 @@ async def _run_serialized_cleanup(app, sid, value, held, *, deferred_out=None):
             if getattr(app, 'backup_in_progress', False):
                 raise ValueError('Resource backup is active; file cleanup remains pending.')
         purge_worker = _track_worker_future(app, _purge, app.data_dir, value)
+        def _invalidate_diagnostics_summary(_finished, target=app):
+            collector = getattr(target, 'diagnostics', None)
+            if collector is not None and hasattr(collector, 'invalidate_summary'):
+                collector.invalidate_summary()
+        purge_worker.add_done_callback(_invalidate_diagnostics_summary)
         active_worker['worker'] = purge_worker
         await asyncio.shield(purge_worker)
         active_worker['worker'] = None

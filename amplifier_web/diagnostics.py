@@ -44,6 +44,7 @@ META_KEYS = {'id','sessionId','rootSessionId','parentId','turnId','inputId','mes
              'ok','isolated','packageInEnvironment','frontendPresent','loginAvailable','standalone','providersPresent',
              'cliAbsent','appSessionId','pythonVersion','version','stage','size','count','errorCode','runtimeSessionId'}
 SECRET_KEY = re.compile(r'(?i)(api.?key|password|secret|authorization|cookie|credential|access.?token|refresh.?token)')
+IDLE_MAINTENANCE_INTERVAL = 60.0
 
 
 def metadata_fields(data):
@@ -142,7 +143,8 @@ class Diagnostics:
         self.route_since=time.time()
         self.results={};self._last_summary=None
         self._summary_lock=threading.Lock();self._summary_generation=0
-        self._cached_summary=None;self._cached_summary_generation=None
+        self._cached_summary=None;self._cached_summary_generation=None;self._cached_summary_at=0.0
+        self._last_retention_at=0.0;self._retention_key=None
         self.storage_ready=False
         try:self._initialize_storage()
         except (OSError,sqlite3.Error,ValueError):self.storage_error=True
@@ -187,6 +189,9 @@ class Diagnostics:
         self.storage_ready=True
         self._mark_summary_dirty()
 
+    def invalidate_summary(self):
+        self._mark_summary_dirty()
+
     def _mark_summary_dirty(self):
         with self._summary_lock:
             self._summary_generation+=1
@@ -198,7 +203,8 @@ class Diagnostics:
     def _can_reuse_cached_summary(self):
         cached=self._cached_summary
         if (cached is None or self.storage_error
-                or self._cached_summary_generation!=self._summary_generation_snapshot()):
+                or self._cached_summary_generation!=self._summary_generation_snapshot()
+                or time.monotonic()-self._cached_summary_at>=IDLE_MAINTENANCE_INTERVAL):
             return False
         local=cached.get('local',{})
         if (local.get('dropped')!=self.dropped
@@ -228,7 +234,6 @@ class Diagnostics:
         db.row_factory=sqlite3.Row
         db.execute('PRAGMA synchronous=NORMAL')
         db.execute('PRAGMA temp_store=MEMORY')
-        db.execute('PRAGMA mmap_size=67108864')
         try:
             with db: yield db
         finally: db.close()
@@ -286,7 +291,7 @@ class Diagnostics:
                 for d in cfg['destinations'] if d['enabled'] and stream in d['streams'] and fnmatch.fnmatchcase(workspace,d['workspacePattern'])]
         self.pending.append((identity,now,stream,data['session_id'],workspace,event['event'],data,routes))
 
-    def _persist(self,items,cfg):
+    def _persist(self,items,cfg,*,run_retention=True):
         if not self.storage_ready:self._initialize_storage()
         revisions={d['id']:route_revision(d) for d in cfg['destinations'] if cfg['enabled'] and d['enabled']}
         with self._db() as db:
@@ -332,54 +337,60 @@ class Diagnostics:
                     payload=build_event_payload(event,dest['workspace'],selected,workspace if dest['includePaths'] else None)
                     db.execute('INSERT OR IGNORE INTO deliveries(record_id,destination,revision,payload,status,updated) VALUES(?,?,?,?,?,?)',
                                (identity,dest['id'],route_revision(dest),json.dumps(payload),'pending',time.time()))
-            cutoff=time.time()-cfg['retentionDays']*86400
-            # Age-expired rows use the record_at index; count-expired rows read
-            # only the oldest excess rows via the primary-key B-tree instead of
-            # scanning maxRecords rows backward on every flush.
-            obsolete=[r[0] for r in db.execute('SELECT id FROM records WHERE at<?',(cutoff,))]
-            max_records=cfg['maxRecords']
-            if max_records>=0:
-                total=db.execute('SELECT count(*) FROM records').fetchone()[0]
-                excess=total-max_records
-                if excess>0:
-                    seen=set(obsolete)
-                    for (oid,) in db.execute('SELECT id FROM records ORDER BY seq ASC LIMIT ?',(excess,)):
-                        if oid not in seen:
-                            obsolete.append(oid)
-                            seen.add(oid)
-            if obsolete:
-                for start in range(0, len(obsolete), 500):
-                    chunk = obsolete[start:start + 500]
-                    placeholders = ','.join('?' for _ in chunk)
-                    expired = db.execute(
-                        f"SELECT count(*) FROM deliveries WHERE record_id IN ({placeholders}) AND status IN ('pending','failed')",
-                        chunk,
-                    ).fetchone()[0]
-                    if expired:
-                        db.execute("INSERT INTO counters VALUES('expiredPending',?) ON CONFLICT(name) DO UPDATE SET value=value+excluded.value", (expired,))
-                    db.execute(f"DELETE FROM deliveries WHERE record_id IN ({placeholders})", chunk)
-                    db.execute(f"DELETE FROM records WHERE id IN ({placeholders})", chunk)
-                db.execute('PRAGMA incremental_vacuum(100)')
+            retention_key=(cfg['retentionDays'],cfg['maxRecords'])
+            with self._summary_lock:
+                retention_changed=self._retention_key!=retention_key
+            if run_retention or db.total_changes>0 or retention_changed:
+                cutoff=time.time()-cfg['retentionDays']*86400
+                # Single-statement atomic age + ascending-excess trim avoids both the
+                # descending OFFSET scan and split-query races with concurrent deletion.
+                obsolete=[r[0] for r in db.execute(
+                    'SELECT id FROM records WHERE at < :cutoff '
+                    'UNION SELECT id FROM ('
+                    'SELECT id FROM records ORDER BY seq ASC '
+                    'LIMIT CASE WHEN :max_records >= 0 THEN max((SELECT count(*) FROM records) - :max_records, 0) ELSE 0 END)',
+                    {'cutoff':cutoff,'max_records':cfg['maxRecords']},
+                )]
+                if obsolete:
+                    for start in range(0, len(obsolete), 500):
+                        chunk = obsolete[start:start + 500]
+                        placeholders = ','.join('?' for _ in chunk)
+                        expired = db.execute(
+                            f"SELECT count(*) FROM deliveries WHERE record_id IN ({placeholders}) AND status IN ('pending','failed')",
+                            chunk,
+                        ).fetchone()[0]
+                        if expired:
+                            db.execute("INSERT INTO counters VALUES('expiredPending',?) ON CONFLICT(name) DO UPDATE SET value=value+excluded.value", (expired,))
+                        db.execute(f"DELETE FROM deliveries WHERE record_id IN ({placeholders})", chunk)
+                        db.execute(f"DELETE FROM records WHERE id IN ({placeholders})", chunk)
+                    db.execute('PRAGMA incremental_vacuum(100)')
+                with self._summary_lock:
+                    self._last_retention_at=time.monotonic()
+                    self._retention_key=retention_key
             # Revocation applies on restart too. Accepted rows remain as receipts.
             for row in db.execute("SELECT DISTINCT destination,revision FROM deliveries WHERE status IN ('pending','failed')").fetchall():
                 if revisions.get(row['destination'])!=row['revision']:
                     db.execute("UPDATE deliveries SET status='cancelled',payload='{}' WHERE destination=? AND revision=? AND status IN ('pending','failed')",tuple(row))
-            return db.total_changes>0
+            changed=db.total_changes>0
+        if changed:
+            self._mark_summary_dirty()
+        return changed
 
-    async def flush(self):
+    async def flush(self, *, run_retention=True):
         async with self.flush_lock:
-            await self._flush()
+            await self._flush(run_retention=run_retention)
 
-    async def _flush(self):
+    async def _flush(self, *, run_retention=True):
         items,self.pending=self.pending,[]
         was_error=self.storage_error
         try:
-            task=asyncio.create_task(asyncio.to_thread(self._persist,items,copy.deepcopy(self.config)))
+            if run_retention:
+                task=asyncio.create_task(asyncio.to_thread(self._persist,items,copy.deepcopy(self.config)))
+            else:
+                task=asyncio.create_task(asyncio.to_thread(self._persist,items,copy.deepcopy(self.config),run_retention=False))
             try:changed=await asyncio.shield(task)
             except asyncio.CancelledError:
-                changed=await task
-                if changed is not False:
-                    self._mark_summary_dirty()
+                await task
                 raise
             self.storage_error=False
             if was_error or changed is not False:
@@ -482,12 +493,13 @@ class Diagnostics:
                 if not self.storage_error:
                     self._cached_summary=summary
                     self._cached_summary_generation=generation
+                    self._cached_summary_at=time.monotonic()
         if summary!=self._last_summary and not self.service.closed:
             async with self.service.lock:
                 if (background and self._last_summary is not None and not self.observed()
                         and self.health(summary) == self.health(self._last_summary)):
                     return
-                self.service.state['diagnostics'].update(summary)
+                self.service.state['diagnostics'].update(copy.deepcopy(summary))
                 self.service._publish_changes(globals={'diagnostics'})
             self._last_summary=summary
 
@@ -495,7 +507,9 @@ class Diagnostics:
         try:
             while not self.stopping:
                 try:
-                    await self.flush()
+                    with self._summary_lock:
+                        retention_due=(time.monotonic()-self._last_retention_at)>=IDLE_MAINTENANCE_INTERVAL
+                    await self.flush(run_retention=retention_due)
                     for dest in self.config['destinations']:
                         previous=self.delivery_tasks.get(dest['id'])
                         if self.storage_ready and dest['enabled'] and (previous is None or previous.done()):
