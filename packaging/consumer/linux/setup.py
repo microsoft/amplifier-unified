@@ -137,6 +137,11 @@ def perform_setup(python, base, selected, args, destination):
     # choice. A wrapper's default must not revive an already stopped service.
     if args.port is not None:
         request["port"] = args.port
+    # A headless background host must survive the SSH session which installed
+    # it. WSL has its own keep-alive owner; foreground installs register nothing.
+    if getattr(args, "headless", False) and not (
+            args.foreground or args.no_start or os.environ.get("WSL_DISTRO_NAME")):
+        request["headless"] = True
     prepared = setup_action(python, base, request)
     if prepared.get("ok") is True and prepared.get("status") == "prepared" and prepared.get("operation"):
         return setup_action(python, base, {"schemaVersion": 1, "action": "activate",
@@ -159,13 +164,13 @@ def default_destination():
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Install the included Amplifier host for your Linux account.")
     parser.add_argument("--destination", type=Path, help="Private installation folder (default: ~/.local/share/amplifier; existing installations keep their folder)")
-    parser.add_argument("--headless", action="store_true", help="No browser or desktop shortcut")
+    parser.add_argument("--headless", action="store_true", help="No browser or desktop shortcut; the background service keeps running after sign-out")
     parser.add_argument("--foreground", action="store_true", help="Run in this terminal without background registration")
     parser.add_argument("--no-start", action="store_true", help="Install only; do not start a service or host")
     parser.add_argument("--no-open", action="store_true", help="Do not open the browser")
     parser.add_argument("--adopt-existing", action="store_true", help="Keep and adopt the detected script installation without another prompt")
     parser.add_argument("--repair", action="store_true", help="Replace the detected full installation's program files, keeping chats and settings")
-    parser.add_argument("--restore-previous", action="store_true", help="Restore the previous program after interrupted setup; keep Amplifier stopped and chats unchanged")
+    parser.add_argument("--restore-previous", action="store_true", help="Restore the previous program after interrupted setup (an unfinished new installation is removed); keep Amplifier stopped and chats unchanged")
     parser.add_argument("--make-shared-private", action="store_true", help="Confirm making the recognized Amplifier shared folder private; contents and ownership stay unchanged")
     parser.add_argument("--continue-setup", action="store_true", help="Continue an earlier setup that is confirmed ready to continue")
     parser.add_argument("--windows-sign-in", action="store_true",
@@ -231,7 +236,8 @@ def main(argv=None):
             print("Stopping the distro or Linux service ends that run; Amplifier does not start it again automatically.")
     else:
         print(result.get("message") or result.get("service", {}).get("message") or "Amplifier setup needs attention.", file=sys.stderr)
-        print("Your installed files and setup evidence are preserved.", file=sys.stderr)
+        if "rootRemoved" not in result:  # A fresh-install rollback removed them.
+            print("Your installed files and setup evidence are preserved.", file=sys.stderr)
     if args.result:
         with args.result.expanduser().absolute().open("x") as stream:
             json.dump(result, stream, indent=2)

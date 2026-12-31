@@ -7,12 +7,17 @@ from __future__ import annotations
 
 import hashlib
 import asyncio
+from contextlib import closing, nullcontext
 import copy
 import json
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
+import sqlite3
 import stat
+import subprocess
 import sys
 import uuid
 
@@ -428,11 +433,48 @@ def _require_online(expected, found):
         raise ValueError("The saved setup operation or update channel changed. Check it again before continuing.")
 
 
+def ensure_linger():
+    """Keep systemd user services running after a headless (SSH) sign-out.
+
+    Only an explicitly headless Linux setup asks for this. It makes one
+    unprivileged enable attempt, never uses sudo, and believes only the saved
+    state read back from loginctl.
+    """
+    if sys.platform != "linux":
+        return
+    import pwd
+    user = pwd.getpwuid(os.getuid()).pw_name
+    executable = shutil.which("loginctl")
+    if not executable:
+        raise ValueError("Headless setup needs systemd's loginctl to keep Amplifier running "
+                         "after you disconnect, and it was not found.")
+
+    def run(*args):
+        try:
+            return subprocess.run([executable, *args], capture_output=True, text=True,
+                                  timeout=10, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    def lingering():
+        result = run("show-user", user, "-p", "Linger")
+        return result is not None and result.returncode == 0 and result.stdout.strip() == "Linger=yes"
+
+    if lingering():
+        return
+    # --no-ask-password: a remote install must never wait on a polkit prompt.
+    run("--no-ask-password", "enable-linger", user)
+    if not lingering():
+        raise ValueError("Amplifier would stop when you disconnect. Run this, then run setup again: "
+                         f"sudo loginctl enable-linger {shlex.quote(user)}")
+
+
 async def prepare(value):
     from . import consumer_adoption as adoption, consumer_setup_discovery as discovery
     from .consumer_setup import request as payload_request
     allowed = {"schemaVersion", "action", "archive", "destination", "delivery", "revision",
-               "version", "target", "selection", "startup", "port", "makeSharedPrivate", "releaseChannel", "onlineConfirmation"}
+               "version", "target", "selection", "startup", "port", "makeSharedPrivate", "releaseChannel", "onlineConfirmation",
+               "headless"}
     if set(value) - allowed or "selection" not in value:
         raise ValueError("Choose the installation that Setup found before continuing.")
     if "releaseChannel" in value:
@@ -440,8 +482,11 @@ async def prepare(value):
         channel(value["releaseChannel"])
     if "makeSharedPrivate" in value and type(value["makeSharedPrivate"]) is not bool:
         raise ValueError("The folder privacy choice must be true or false.")
+    if "headless" in value and type(value["headless"]) is not bool:
+        raise ValueError("The headless selection must be true or false.")
     payload = payload_request({k: v for k, v in value.items()
-                               if k not in {"action", "selection", "makeSharedPrivate", "releaseChannel", "onlineConfirmation"}})
+                               if k not in {"action", "selection", "makeSharedPrivate", "releaseChannel", "onlineConfirmation",
+                                            "headless"}})
     root = installation._root(payload["destination"])
     fingerprint = _fingerprint(value)
     retry = current = None
@@ -461,6 +506,9 @@ async def prepare(value):
     if found.get("selection") != value["selection"]:
         raise ValueError("The installation changed. Check it again before continuing.")
     _require_online(value.get("onlineConfirmation"), found)
+    if value.get("headless"):
+        # Before any installation write: a refusal leaves nothing to clean up.
+        await _settled_thread(ensure_linger)
     if found["kind"] == "consumer":
         if "port" in value or value.get("makeSharedPrivate"):
             raise ValueError("Repair keeps the existing address and folder permissions.")
@@ -701,6 +749,125 @@ async def observe(operation):
         return _result(saved, status="unknown", message=f"Could not confirm the installation: {error}")
 
 
+def _require_no_user_data(root):
+    """A fresh journal can outlive a used install; saved work always wins."""
+    from . import consumer_adoption as adoption
+    from .consumer_ownership import require_unused
+    locations = installation.paths(root)
+    home, shared = locations["home"], locations["shared"]
+    refusal = "This installation already holds saved work or settings. Its files were kept."
+    for folder in (locations["workspace"], home / "chats"):
+        if os.path.lexists(folder) and any(folder.iterdir()):
+            raise ValueError(refusal)
+    if any(os.path.lexists(shared / name) for name in ("keys.env", "settings.yaml")):
+        raise ValueError(refusal)
+    require_unused(home, shared)
+    if os.path.lexists(home / "app.sqlite3"):
+        try:
+            with closing(adoption._database(home)) as db:
+                used = db.execute("SELECT 1 FROM state_records WHERE kind='session' LIMIT 1").fetchone()
+        except sqlite3.Error as error:
+            raise ValueError("The application database could not be checked. Its files were kept.") from error
+        if used:
+            raise ValueError(refusal)
+
+
+def _fresh_service(root):
+    """Whether the user unit is exactly this fresh installation's own."""
+    from . import deployment_service as services
+    locations = installation.paths(root)
+    home = locations["home"]
+    path = services.unit_path()
+    if not os.path.lexists(path) or str(home) not in path.read_text(errors="replace"):
+        return False  # Another installation's service is never touched.
+    _, raw = services.registration(home)
+    if not services.registration_targets(raw, home=home, launcher=installation._launcher_path(root),
+            workspace=locations["workspace"], ownership=locations["ownership"]):
+        raise ValueError("The service was changed after setup. It and the installation were kept.")
+    return True
+
+
+def _require_one_filesystem(path, mount):
+    """Recursive deletion must not descend into a mounted folder."""
+    from .consumer_uninstall import _mount
+
+    def fail(error):
+        raise error
+
+    for current, _, _ in os.walk(path, onerror=fail):
+        descriptor = os.open(current, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if _mount(descriptor) != mount:
+                raise ValueError("The installation contains a mounted folder. Its files were kept.")
+        finally:
+            os.close(descriptor)
+
+
+def _teardown_fresh(root, saved):
+    """Remove an unfinished new Linux installation. Caller holds the operation lock.
+
+    Only the journal's preflight-confirmed `fresh` kind grants this authority.
+    Upgrades, repairs, adoptions, completed installations and installations
+    holding saved work are never deleted here.
+    """
+    from . import consumer_setup_discovery as discovery, deployment_service as services
+    from .consumer_uninstall import _mount, _stamp
+    from .reset import assert_no_processes, repair_lock
+    if (sys.platform != "linux" or saved.get("kind") != "fresh" or "operationType" in saved
+            or saved.get("installCompleted")
+            or saved.get("phase") not in {"preparing", "prepared", "waiting", "failed", "activating", "unknown"}):
+        raise ValueError("Only an unfinished new installation can be rolled back. Its files were kept.")
+    _stamp(root)
+    changed = "This folder no longer matches the new installation. Its files were kept."
+    record = root / installation.RECORD
+    if os.path.lexists(record):
+        value = installation._read(record)
+        if value.get("root") != str(root) or "paths" in value or "adoption" in value:
+            raise ValueError(changed)
+    home = root / "app"
+    if saved.get("home", str(home)) != str(home) or os.path.lexists(root / "wsl-startup.json"):
+        raise ValueError(changed)
+    descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        mount = _mount(descriptor)
+    finally:
+        os.close(descriptor)
+    folders = [root / name for name in ("bootstrap", "bin", "app", "shared", "ownership", "workspace")
+               if os.path.lexists(root / name)]
+    for folder in folders:
+        _stamp(folder)  # Refuses a redirected or foreign folder.
+        if not folder.is_dir():
+            raise ValueError(changed)
+        _require_one_filesystem(folder, mount)
+    _require_no_user_data(root)
+    try:
+        service = _fresh_service(root)
+        if service and discovery._manager(services.unit_path()) not in {"stopped", "absent"}:
+            services._systemctl("stop", services.UNIT_NAME, timeout=60)
+        with repair_lock(home) if home.is_dir() else nullcontext(), installation._install_lock(root):
+            assert_no_processes(root / "bootstrap", home)
+            _require_no_user_data(root)  # Again, now that nothing can write.
+            if service:
+                services.uninstall(home)
+            # rmtree unlinks: it follows no symlink and leaves shared hardlinks
+            # (the runtime's package cache) intact.
+            for folder in folders:
+                shutil.rmtree(folder)
+            # The journal goes last, so an interrupted teardown can be repeated.
+            record.unlink(missing_ok=True)
+            (root / RECORD).unlink()
+    except subprocess.SubprocessError as error:
+        raise RuntimeError("The background service could not be removed. Check it, then try again.") from error
+    for name in (".consumer-install.lock", ".consumer-setup-operation.lock"):
+        (root / name).unlink(missing_ok=True)
+    kept = sorted(path.name for path in root.iterdir())
+    if not kept:
+        root.rmdir()
+    saved.update(phase="rolled-back", message="The unfinished installation was removed."
+                 + (f" Other files in {root} were kept." if kept else ""))
+    return _result(saved, serviceRemoved=service, rootRemoved=not kept)
+
+
 def rollback(operation):
     from . import consumer_adoption as adoption
     root, saved = _handle(operation)
@@ -712,6 +879,8 @@ def rollback(operation):
             result = installation.restore_repair(root, saved["id"], saved["repair"])
         elif saved["kind"] == "script":
             result = adoption.rollback_existing(root)
+        elif saved["kind"] == "fresh" and sys.platform == "linux":
+            return _teardown_fresh(root, saved)
         else:
             raise ValueError("A new installation has no earlier installation to restore.")
         saved.update(phase="rolled-back", message=result["message"])
@@ -728,7 +897,8 @@ async def start(operation):
         if saved["phase"] not in {"installed", "ready"}:
             return await observe(operation)
         current = installation.record(Path(saved["home"]))
-        saved.update(phase="starting", startup=True)
+        # Only a completed install reaches Start; its rollback authority ends here.
+        saved.update(phase="starting", startup=True, installCompleted=True)
         _save(root, saved)
         try:
             service = await _start(current["launcher"])

@@ -227,7 +227,8 @@ def test_unowned_missing_or_mismatched_material_is_not_repaired(home, tmp_path, 
         path.write_text(json.dumps(value))
     else:
         value = deployment.load_server_config(home, create=False)
-        value["public_origins"].append("https://foreign.example:18461")
+        # Extra origins are allowed; losing a required local one is not.
+        value["public_origins"][0] = "https://foreign.example:18461"
         deployment.save_server_config(home, value)
     before = snapshot(home)
     with pytest.raises((ValueError, OSError)):

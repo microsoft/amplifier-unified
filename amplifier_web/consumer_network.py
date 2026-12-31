@@ -57,9 +57,14 @@ def local_browser_material(home, origin, ca_fingerprint, leaf_fingerprint):
     if origin not in expected_origins or deployment.validate_origin(origin) != origin:
         raise ValueError("Browser trust is limited to this installation's own local address.")
     config = deployment.load_server_config(root, create=False)
+    # Additional remote (LAN/Tailscale) origins are allowed; loading the settings
+    # has already validated every entry as an exact HTTPS origin.
     if (config["tls"] != _TLS or config["port"] != identity["port"]
-            or set(config["public_origins"]) != expected_origins):
+            or not expected_origins <= set(config["public_origins"])):
         raise ValueError("This installation no longer has its consumer HTTPS settings.")
+    # The name-constrained local certificate covers only the local names, so
+    # browser trust is checked against those and never widened to remote ones.
+    local_config = {**config, "public_origins": sorted(expected_origins)}
     ca_raw, leaf_raw = material["config/tls/ca.crt"], material["config/tls/leaf.crt"]
     try:
         roots, leaves = x509.load_pem_x509_certificates(ca_raw), x509.load_pem_x509_certificates(leaf_raw)
@@ -72,7 +77,7 @@ def local_browser_material(home, origin, ca_fingerprint, leaf_fingerprint):
             raise ValueError("The local certificates changed before confirmation")
         _local_certificate_names(ca, leaf, identity["stableName"])
         if tls.ssl_context(root, config) is None or not all(
-                check.get("ok") is True for check in tls.certificate_checks(root, config)):
+                check.get("ok") is True for check in tls.certificate_checks(root, local_config)):
             raise ValueError("The configured certificates or signing keys do not verify")
     except (ValueError, TypeError, InvalidSignature, UnsupportedAlgorithm,
             x509.ExtensionNotFound, x509.DuplicateExtension) as error:
