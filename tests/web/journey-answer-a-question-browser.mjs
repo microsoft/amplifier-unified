@@ -87,7 +87,12 @@ await runJourney({name:'answer-a-question',fixture:'standard_decisions_ui_server
  await step('Look up the permissions history: the allowed change is kept with the note',async()=>{
   await history.click();
   const canvas=page.getByRole('complementary',{name:'Canvas',exact:true});
-  await expect(canvas.getByRole('heading',{name:'Permissions history',exact:true})).toBeVisible();
+  // The history opens as a disclosure in Chat overview, expanded and focused.
+  const section=canvas.locator('details[data-overview-section="permissions"]');
+  await expect(section).toHaveAttribute('open','');
+  await expect(section.locator(':scope > summary')).toContainText('Permissions history');
+  await expect(section.locator(':scope > summary')).toContainText('1 recorded decision');
+  await expect(section.locator(':scope > summary')).toBeFocused();
   await expect(canvas.getByText('Permission allowed',{exact:true})).toBeVisible();
   await expect(canvas.getByText('Note: Only for this report',{exact:true})).toBeVisible();
   await banner.getByRole('button',{name:'Hide canvas',exact:true}).click();

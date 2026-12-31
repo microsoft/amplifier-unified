@@ -183,7 +183,7 @@ try{
  await copy(canvas.getByRole('button',{name:'Copy code block',exact:true}).nth(0),raw);
  const saved=(await action('canvas.versions.inspect',{id:artifact.id,version:1,includeSource:true})).result;
  assert.equal(saved.source.content,markdown,'Copy and reload must not change saved content');
- await page.getByRole('button',{name:'Source',exact:true}).click();
+ await page.getByRole('button',{name:'View source',exact:true}).click();
  // Await the source view itself: before its response arrives the old toolbar
  // also has one Copy button, but it is a different command/control.
  await expect(canvas.locator('.a-canvas-preview > .a-canvas-code')).toBeVisible();
@@ -242,7 +242,7 @@ try{
  let heldSource;
  const requested=new Promise(resolve=>heldSource=resolve);
  await page.route('**/api/canvas/*/source?version=*',route=>heldSource(route));
- await page.getByRole('button',{name:'Source',exact:true}).click();
+ await page.getByRole('button',{name:'View source',exact:true}).click();
  let sourceTimer;
  const sourceRoute=await Promise.race([requested,new Promise((_,reject)=>{sourceTimer=setTimeout(()=>reject(Error('Selected saved-source request did not arrive')),15000)})]).finally(()=>clearTimeout(sourceTimer));
  await expect(canvas.getByText('Loading saved source…',{exact:true})).toBeVisible();
@@ -253,9 +253,10 @@ try{
  assert.equal((await action('canvas.versions.inspect',{id:storedArtifact.id,version:1,includeSource:true})).result.source.content,savedSource);
  // Hold consumer completion after the real v1 body arrives. Holding the network
  // route instead only proves abort-on-remount, not rejection of a late success.
- await page.getByRole('button',{name:'Preview',exact:true}).click();
+ await page.getByRole('button',{name:'Show preview',exact:true}).click();
  await expect(canvas.locator('.a-canvas-preview > .a-canvas-code')).toHaveCount(0);
- await expect(page.getByRole('button',{name:'Preview',exact:true})).toHaveAttribute('aria-pressed','true');
+ // One toggle owns both directions; back in preview it offers source, unpressed.
+ await expect(page.getByRole('button',{name:'View source',exact:true})).toHaveAttribute('aria-pressed','false');
  stage='successful late saved-source completion';await save();
  const expectedOldBody={id:storedArtifact.id,bytes:Buffer.byteLength(savedSource),
   sha256:createHash('sha256').update(savedSource).digest('hex')};
@@ -298,7 +299,7 @@ try{
   }});
  },expectedOldBody);
  try{
- await page.getByRole('button',{name:'Source',exact:true}).click();
+ await page.getByRole('button',{name:'View source',exact:true}).click();
  await expect.poll(async()=>{
   const facts=await page.evaluate(()=>window.blockCopyLateSource.facts);
   assert.notEqual(facts.phase,'failed',JSON.stringify(facts));
@@ -363,9 +364,9 @@ try{
  await expect.poll(async()=>(await state()).canvas.selectedVersion).toBe(1);
  // A failed saved-source read must not enable copying an empty/partial preview.
  await page.evaluate(()=>navigator.clipboard.writeText('retained on source failure'));
- await page.getByRole('button',{name:'Preview',exact:true}).click();
+ await page.getByRole('button',{name:'Show preview',exact:true}).click();
  await page.route('**/api/canvas/*/source?version=*',route=>route.fulfill({status:503,body:'Unavailable'}));
- await page.getByRole('button',{name:'Source',exact:true}).click();
+ await page.getByRole('button',{name:'View source',exact:true}).click();
  await expect(canvas.getByRole('alert')).toHaveText('The saved source could not be loaded.');
  await expect(canvas.getByRole('button',{name:'Copy canvas source',exact:true})).toHaveCount(0);
  await expect.poll(clipboard).toBe('retained on source failure');

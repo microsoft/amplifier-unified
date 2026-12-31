@@ -43,12 +43,13 @@ try{
  }
  await receipt('hold-clear');await expect(overview).toContainText('Update ready; waiting for work');
  assert.equal(actions.filter(row=>row.action==='updates.forceRestart').length,0);assert.equal(staged.updates.application.current,'0.20.165');
- await expect(identity).toHaveText('Amplifier 0.20.165 · Latest 99.0.0');await expect(overview).not.toContainText('Latest release installed');
+ // Once a release is prepared, the version line names what is ready, not only what is published.
+ await expect(identity).toHaveText('Amplifier 0.20.165 · Ready v99.0.0');await expect(overview).not.toContainText('Latest release installed');
  // A public check refreshes the channel while work is running, without turning
  // that read into an install or losing the exact qualified pending receipt.
  await receipt('newer-release');
  await updates.getByRole('button',{name:'Check for newer release',exact:true}).click();
- await expect(identity).toContainText('Amplifier 0.20.165 · Latest 99.0.1');
+ await expect(identity).toContainText('Amplifier 0.20.165 · Ready v99.0.0 · Newer v99.0.1 available');
  await expect(updates.getByRole('button',{name:'Check for newer release',exact:true})).toBeEnabled();
  const refreshed=await receipt();assert.equal(refreshed.calls.length,1);assert.equal(refreshed.checks.length,1);assert.deepEqual(refreshed.updates.pendingApp,staged.updates.pendingApp);assert.equal(refreshed.generation.active,'original-generation');
  const advanced=updates.locator('[data-part="ecosystem-update-details"]');

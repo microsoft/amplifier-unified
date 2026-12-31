@@ -48,17 +48,26 @@ try{
  assert.equal(await landingTitle.evaluate(el=>el.scrollWidth<=el.clientWidth+1),true);
  await expect(chatrow(selected).locator('.a-nav-chat-select')).toHaveAccessibleName(await landingTitle.innerText());
  assert.equal(await shortcuts.locator('.a-nav-chat-title').first().evaluate(el=>getComputedStyle(el).whiteSpace),'nowrap');
- assert.deepEqual(await details.locator('code').allTextContents(),['alpha-201',initial.paths.one]);
+ // The machine segment of a session link is the serving host's own name.
+ const sessionLinkFor=id=>new RegExp('^amplifier://sessions/[^/]+/'+id+'$');
+ const [shownLink,...shownRest]=await details.locator('code').allTextContents();
+ assert.match(shownLink,sessionLinkFor('alpha-201'));
+ assert.deepEqual(shownRest,[initial.paths.one]);
  await page.context().grantPermissions(['clipboard-read','clipboard-write']);
- await details.getByRole('button',{name:'Copy session id',exact:true}).click();
- assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),'alpha-201');
+ await details.getByRole('button',{name:'Copy session link',exact:true}).click();
+ await expect.poll(()=>page.evaluate(()=>navigator.clipboard.readText())).toBe(shownLink);
+ await details.locator('summary').filter({hasText:/^Copy$/}).click();
+ await details.getByRole('button',{name:'Copy session ID',exact:true}).click();
+ await expect.poll(()=>page.evaluate(()=>navigator.clipboard.readText())).toBe('alpha-201');
  await page.screenshot({path:out+'/chat-flyout.png'});await page.keyboard.press('Escape');
  const more=chatrow(selected).getByRole('button',{name:/Details and actions/});
  await more.focus();await page.keyboard.press('Enter');await details.waitFor();await page.keyboard.press('Escape');await expect(more).toBeFocused();
  await chatSearch.fill(initial.quietSession);await chatrow(initial.quietSession).waitFor();
  await chatrow(initial.quietSession).hover();
  await chatrow(initial.quietSession).getByRole('button',{name:/Details and actions/}).click();await details.waitFor();
- assert.deepEqual(await details.locator('code').allTextContents(),[initial.quietSession,initial.paths.one]);await page.keyboard.press('Escape');
+ const [quietLink,...quietRest]=await details.locator('code').allTextContents();
+ assert.match(quietLink,sessionLinkFor(initial.quietSession));
+ assert.deepEqual(quietRest,[initial.paths.one]);await page.keyboard.press('Escape');
  await chatSearch.fill('');await expect(recent.locator('.a-nav-chat')).toHaveCount(40);
  await recent.getByRole('button',{name:'Show more conversations'}).click();
  // The snapshot has no search entry for a moment while the view update is
