@@ -488,10 +488,12 @@ def _notification_delivery_entry(notifications=None):
         'readActions': ['notifications.get', 'notifications.status'],
         'writeActions': ['notifications.save', 'notifications.configure', 'notifications.test'],
         'guidance': (
+            'There is no Settings control in the client for Telegram, quiet hours, or delivery test yet. '
             'Use notifications.status/notifications.get to inspect and notifications.configure/notifications.save '
             'for non-secret preferences (triggers, quietHours, previewMode, channel switches). '
             'notifications.test sends a test message even during quiet hours. '
-            'Credentials (botToken, token, topic) are write-only in private keys.env via browser POST /api/notifications/credentials; '
+            'Credentials (botToken, token, topic) are write-only in private keys.env via browser POST /api/notifications/credentials '
+            'and chatId is write-only and never read back; '
             'routing targets, Telegram owner pairing, and opt-in two-way reply controls require a human UI session.'
         ),
     }

@@ -31,7 +31,7 @@ BOT = '123456789' + ':' + 'AAH' + 'fixtureTelegramSecretTokenValue_0123'
 CHAT = '-1009876543210'
 TOPIC = 'private-topic-fixture'
 TOKEN = 'tk_private_ntfy_fixture'
-SECRETS = (BOT, TOPIC, TOKEN)
+SECRETS = (BOT, CHAT, TOPIC, TOKEN)
 BOTH = {'enabled': True, 'topic': TOPIC, 'token': TOKEN,
         'telegramEnabled': True, 'telegramBotToken': BOT, 'telegramChatId': CHAT}
 SESSION = {'title': 'Fixture chat'}
@@ -205,6 +205,8 @@ def test_public_and_errors_never_return_write_only_values(tmp_path):
     owner = configured(tmp_path)
     public = owner.public()
     assert not {'topic', 'token', 'telegramBotToken', 'telegramChatId'} & set(public)
+    assert 'chatId' not in public['channels']['telegram']
+    assert public['channels']['telegram']['chatIdConfigured'] is True
     assert all(public[key] is True for key in (
         'topicConfigured', 'tokenConfigured', 'telegramBotTokenConfigured', 'telegramChatIdConfigured'))
     assert_no_secrets(public)
@@ -498,18 +500,23 @@ async def test_flat_3402_file_lifts_on_read_and_migrates_bot_token_to_keys_env_o
     assert pub['telegramBotTokenConfigured'] is True
     assert pub['telegramChatIdConfigured'] is True
     assert pub['channels']['telegram']['botTokenConfigured'] is True
+    assert pub['channels']['telegram']['chatIdConfigured'] is True
+    assert 'chatId' not in pub['channels']['telegram']
+    assert_no_secrets(pub)
     assert owner.path.read_bytes() == before
     assert not owner._keys_env_path().exists()
 
     # Saving any preference migrates telegramBotToken/topic/token into private keys.env
-    # and strips all plaintext secrets from notifications.json.
+    # and strips all plaintext credentials from notifications.json while keeping chatId write-only in public().
     owner.save({'completionBadge': True})
     saved_json = json.loads(owner.path.read_text())
     assert saved_json['schemaVersion'] == 2
     assert saved_json['channels']['telegram']['enabled'] is True
     assert saved_json['channels']['telegram']['chatId'] == CHAT
     assert saved_json['quietHours']['timezone'] == 'America/Los_Angeles'
-    assert_no_secrets(saved_json)
+    for credential in (BOT, TOPIC, TOKEN):
+        assert credential not in json.dumps(saved_json)
+    assert_no_secrets(owner.public())
     assert _read_keys(owner._keys_env_path())[KEY_TELEGRAM_BOT_TOKEN] == BOT
     assert owner.read()['telegramBotToken'] == BOT
 
@@ -592,10 +599,36 @@ async def test_agent_actions_configure_and_test_without_echoing_secrets(app, net
     agent_pref = await agent('dispatch', {'action': 'notifications.save', 'args': {'patch': {'completionBadge': True}}})
     await settle(app)
     assert_no_secrets(agent_pref)
-    await agent('dispatch', {'action': 'notifications.get', 'args': {}})
+    get_receipt = await agent('dispatch', {'action': 'notifications.get', 'args': {}, 'id': 'get-check'})
+    await settle(app)
+    get_outcome = app.state['managementResults']['get-check']
+    status_receipt = await agent('dispatch', {'action': 'notifications.status', 'args': {}})
     await settle(app)
     settings = app.state['notificationSettings']
     assert settings['telegramEnabled'] is True and settings['telegramChatIdConfigured'] is True
+    assert settings['channels']['telegram']['chatIdConfigured'] is True
+    assert 'chatId' not in settings['channels']['telegram']
+    assert status_receipt['result']['channels']['telegram']['chatIdConfigured'] is True
+    assert 'chatId' not in status_receipt['result']['channels']['telegram']
+    assert_no_secrets([get_receipt, get_outcome, status_receipt, settings])
+
+    # Newly configured v2 nested channel save also keeps chatId write-only across get/status/test.
+    v2_saved = await app.dispatch(
+        'notifications.save',
+        {'patch': {'channels': {'telegram': {'enabled': True, 'chatId': CHAT}}}},
+        origin='ui',
+        command_id='v2-save',
+    )
+    await settle(app)
+    v2_outcome = app.state['managementResults']['v2-save']
+    assert v2_outcome['phase'] == 'ready'
+    v2_status = await agent('dispatch', {'action': 'notifications.status', 'args': {}})
+    await settle(app)
+    assert_no_secrets([v2_saved, v2_outcome, v2_status, app.state['notificationSettings']])
+    assert 'chatId' not in app.state['notificationSettings']['channels']['telegram']
+    assert app.state['notificationSettings']['channels']['telegram']['chatIdConfigured'] is True
+    assert 'chatId' not in v2_status['result']['channels']['telegram']
+    assert v2_status['result']['channels']['telegram']['chatIdConfigured'] is True
 
     # No caller-supplied command id: the receipt still names a readable result.
     receipt = await agent('dispatch', {'action': 'notifications.test', 'args': {}})

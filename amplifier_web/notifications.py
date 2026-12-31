@@ -948,6 +948,7 @@ class Notifications:
         self._telegram_update_offset: int | None = None
         self._two_way_watermark: float | None = None
         self._backlog_synced: bool = False
+        self._last_poll_state_mismatch: bool = False
         self._load_outbound_map()
 
     def _shared_home(self) -> Path:
@@ -1274,7 +1275,7 @@ class Notifications:
                     "silent": telegram["silent"],
                     "botTokenConfigured": bot_token_configured,
                     "botUsername": telegram["botUsername"],
-                    "chatId": telegram["chatId"],
+                    "chatIdConfigured": chat_id_configured,
                     "ownerLabel": telegram["ownerLabel"],
                     "paired": chat_id_configured,
                     "pairingActive": self._has_active_setup_pairing(),
@@ -2115,7 +2116,7 @@ class Notifications:
         """Return True only if neither _state_epoch nor the Telegram bot token changed."""
         if self._state_epoch != captured_epoch or not captured_token_fp:
             return False
-        current_secrets = self._read_secrets({})
+        current_secrets = self._read_secrets()
         return _token_fingerprint(current_secrets["telegramBotToken"]) == captured_token_fp
 
     def _record_outbound_message(
@@ -2619,7 +2620,7 @@ class Notifications:
                 )
                 return {
                     "paired": True,
-                    "chatId": matched_chat_id,
+                    "chatIdConfigured": True,
                     "ownerLabel": matched_owner_label,
                     "botUsername": bot_username,
                 }
@@ -2952,6 +2953,7 @@ class Notifications:
         change), performs a quick timeout=0 cursor-advance pass that advances offset past
         any updates predating the startup/opt-in watermark without injecting stale backlog.
         """
+        self._last_poll_state_mismatch = False
         if self._has_active_setup_pairing():
             return []
         raw = self._read_raw()
@@ -2976,6 +2978,7 @@ class Notifications:
                     timeout=0,
                 )
                 if not self._telegram_state_matches(captured_epoch, captured_token_fp):
+                    self._last_poll_state_mismatch = True
                     return outcomes
                 for update in updates:
                     uid = update.get("update_id")
@@ -2990,6 +2993,7 @@ class Notifications:
                         await self.handle_telegram_update(update, service=service, client=client)
                     )
                     if not self._telegram_state_matches(captured_epoch, captured_token_fp):
+                        self._last_poll_state_mismatch = True
                         return outcomes
                 if len(updates) < 100:
                     break
@@ -3002,6 +3006,7 @@ class Notifications:
             timeout=timeout,
         )
         if not self._telegram_state_matches(captured_epoch, captured_token_fp):
+            self._last_poll_state_mismatch = True
             return []
         outcomes = []
         watermark = self._two_way_watermark
@@ -3021,6 +3026,7 @@ class Notifications:
                 await self.handle_telegram_update(update, service=service, client=client)
             )
             if not self._telegram_state_matches(captured_epoch, captured_token_fp):
+                self._last_poll_state_mismatch = True
                 return outcomes
         return outcomes
 
@@ -3033,7 +3039,16 @@ class Notifications:
             try:
                 async with self._make_client(timeout=40.0) as client:
                     while not getattr(service, "_close_started", False) and self.should_run_two_way_poller():
+                        self._last_poll_state_mismatch = False
                         await self.poll_two_way_once(service=service, client=client, timeout=25)
+                        if self._last_poll_state_mismatch:
+                            _LOG.warning(
+                                "Amplifier Telegram two-way poll state changed mid-poll; retrying in %.0fs",
+                                backoff,
+                            )
+                            await asyncio.sleep(backoff)
+                            backoff = min(backoff * 2.0, 60.0)
+                            continue
                         backoff = 2.0
             except asyncio.CancelledError:
                 raise

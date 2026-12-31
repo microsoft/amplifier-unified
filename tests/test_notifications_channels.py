@@ -618,14 +618,17 @@ async def test_telegram_two_stroke_owner_pairing_security_and_success(tmp_path: 
     polled_ok = await n.telegram_pair_poll()
     assert polled_ok == {
         "paired": True,
-        "chatId": "777001",
+        "chatIdConfigured": True,
         "ownerLabel": "@alice_owner",
         "botUsername": "amp_test_bot",
     }
+    assert "chatId" not in polled_ok
     pub = n.public()["channels"]["telegram"]
     assert pub["enabled"] is True
     assert pub["paired"] is True
-    assert pub["chatId"] == "777001"
+    assert pub["chatIdConfigured"] is True
+    assert "chatId" not in pub
+    assert n.read()["channels"]["telegram"]["chatId"] == "777001"
     assert pub["ownerLabel"] == "@alice_owner"
     assert pub["twoWay"]["allowFrom"] == ["777001"]
     assert pub["twoWay"]["dmPolicy"] == "allowlist"
@@ -1246,10 +1249,13 @@ async def test_app_control_actions_end_to_end_and_notification_error_hygiene(
     p_poll = await service.dispatch("notifications.telegram.pairPoll", {}, origin="ui")
     assert p_poll["result"] == {
         "paired": True,
-        "chatId": "888001",
+        "chatIdConfigured": True,
         "ownerLabel": "Ada",
         "botUsername": "e2e_amp_bot",
     }
+    assert "chatId" not in p_poll["result"]
+    assert "chatId" not in service.state["notificationSettings"]["channels"]["telegram"]
+    assert service.state["notificationSettings"]["channels"]["telegram"]["chatIdConfigured"] is True
 
     # notifications.test failure sets sanitized state['notificationError'] with ZERO token leak
     mode[0] = "fail_401"
@@ -2003,7 +2009,8 @@ async def test_pair_poll_in_flight_invalidation_discards_stale_result_and_offset
     assert n._setup_pairing is None
     pub = n.public()["channels"]["telegram"]
     assert pub["paired"] is False
-    assert pub["chatId"] is None
+    assert pub["chatIdConfigured"] is False
+    assert "chatId" not in pub
     assert pub["enabled"] is False
 
 
@@ -2080,7 +2087,9 @@ async def test_pairing_re_reads_current_disk_config_preserving_concurrent_edits(
     assert pub_after["desktop"] is False
     assert pub_after["completionBadge"] is True
     assert pub_after["quietHours"]["enabled"] is True
-    assert pub_after["channels"]["telegram"]["chatId"] == "555001"
+    assert pub_after["channels"]["telegram"]["chatIdConfigured"] is True
+    assert "chatId" not in pub_after["channels"]["telegram"]
+    assert n.read()["channels"]["telegram"]["chatId"] == "555001"
     assert pub_after["channels"]["telegram"]["enabled"] is True
 
 
@@ -2240,7 +2249,9 @@ async def test_management_boundary_fails_closed_on_missing_or_empty_origin(
         {"patch": {"channels": {"telegram": {"chatId": "5001"}}}},
         source={"origin": "ui"},
     )
-    assert ui_pub["channels"]["telegram"]["chatId"] == "5001"
+    assert ui_pub["channels"]["telegram"]["chatIdConfigured"] is True
+    assert "chatId" not in ui_pub["channels"]["telegram"]
+    assert service.management.notifications.read()["channels"]["telegram"]["chatId"] == "5001"
 
 
 @pytest.mark.asyncio
@@ -2571,8 +2582,78 @@ async def test_inflight_poll_two_way_once_discards_stale_updates_across_bot_toke
         assert outcomes2 == []
         assert n._telegram_update_offset is None
         assert n._backlog_synced is False
+        assert n._last_poll_state_mismatch is True
         assert handled_updates == []
 
 
+@pytest.mark.asyncio
+async def test_two_way_poller_handles_unmigrated_inline_token_and_backs_off_on_mismatch(
+    tmp_path: Path, monkeypatch
+):
+    """Unmigrated inline telegramBotToken in notifications.json must match _telegram_state_matches
+    without spinning, and any genuine state mismatch inside run_two_way_poller() must back off."""
+    from amplifier_web import notifications as notifications_mod
 
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("AMPLIFIER_HOME", str(shared))
+    inline_token = "333333333:AAInlineUnmigratedToken_0123456789abc"
+    get_updates_calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal get_updates_calls
+        if str(request.url).endswith("/getUpdates"):
+            get_updates_calls += 1
+            return httpx.Response(200, json={"ok": True, "result": []})
+        return httpx.Response(200, json={"ok": True, "result": {}})
+
+    n = Notifications(
+        tmp_path / "app",
+        shared_home=shared,
+        http_transport=httpx.MockTransport(handler),
+    )
+    n.path.parent.mkdir(parents=True, exist_ok=True)
+    n.path.write_text(
+        json.dumps(
+            {
+                "telegramEnabled": True,
+                "telegramBotToken": inline_token,
+                "telegramChatId": "5001",
+                "channels": {
+                    "telegram": {
+                        "enabled": True,
+                        "chatId": "5001",
+                        "twoWay": {"enabled": True, "allowFrom": ["5001"]},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert not n._keys_env_path().exists()
+
+    class DummyService:
+        _close_started = False
+
+    service = DummyService()
+    async with n._make_client(timeout=15.0) as http_client:
+        outcomes = await n.poll_two_way_once(service=service, client=http_client, timeout=5)
+    assert outcomes == []
+    assert n._backlog_synced is True
+    assert n._last_poll_state_mismatch is False
+    assert get_updates_calls == 1
+
+    # Now force repeated _telegram_state_matches() mismatches and verify run_two_way_poller
+    # sleeps with exponential backoff instead of tight-spinning getUpdates.
+    sleep_delays: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleep_delays.append(delay)
+        if len(sleep_delays) >= 2:
+            service._close_started = True
+
+    monkeypatch.setattr(n, "_telegram_state_matches", lambda epoch, fp: False)
+    monkeypatch.setattr(notifications_mod.asyncio, "sleep", fake_sleep)
+    n._backlog_synced = False
+    await n.run_two_way_poller(service)
+    assert sleep_delays == [2.0, 4.0]
 
