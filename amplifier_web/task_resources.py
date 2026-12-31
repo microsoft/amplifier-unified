@@ -44,6 +44,7 @@ def connect(home):
         raise ValueError('The resource owner ledger was replaced.')
     db = sqlite3.connect(target, timeout=5)
     db.execute('PRAGMA temp_store=MEMORY')
+    db.execute('PRAGMA mmap_size=67108864')
     db.executescript('''
         CREATE TABLE IF NOT EXISTS commands(id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS allocations(id TEXT PRIMARY KEY, workspace TEXT NOT NULL,
