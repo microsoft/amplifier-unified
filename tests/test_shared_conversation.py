@@ -8,7 +8,7 @@ import pytest
 
 from amplifier_web.external_conversation import bindings, is_shared
 from test_automatic_history import app_factory
-from test_external_conversation import until
+from test_external_conversation import settle_tasks, until
 from test_acp_participant import operations
 
 
@@ -689,12 +689,13 @@ async def test_shared_room_completion_marks_unread_notifies_and_skips_stopped_tu
     from amplifier_web.management import Management
     notified = []
 
-    async def fake_send(session_snapshot, generation):
-        notified.append((session_snapshot, generation))
+    async def fake_dispatch(event):
+        notified.append(event)
+        return []
 
     app = app_factory()
     app.management = Management(app)
-    monkeypatch.setattr(app.management.notifications, 'send', fake_send)
+    monkeypatch.setattr(app.management.notifications, 'dispatch', fake_dispatch)
     session = await room(app, tmp_path)
     sid = session['id']
 
@@ -703,7 +704,7 @@ async def test_shared_room_completion_marks_unread_notifies_and_skips_stopped_tu
     await until(lambda: len(session.get('externalStreams', {})) == 2)
     await app.dispatch('conversation.stop', {'sessionId': sid}, command_id='stop-shared-unread')
     await idle(app, sid)
-    await asyncio.gather(*list(app.tasks))
+    await settle_tasks(app)
     assert 'completion' not in session
     assert not session.get('navigationActivityPending')
     assert not any(row['id'] == 'completion:' + sid for row in app.get_state()['attention']['items'])
@@ -712,7 +713,7 @@ async def test_shared_room_completion_marks_unread_notifies_and_skips_stopped_tu
     # Clean participant replies record completion, settle navigation, and notify.
     await send(app, sid, 'hello room', 'shared-clean-1')
     await idle(app, sid)
-    await asyncio.gather(*list(app.tasks))
+    await settle_tasks(app)
     assert session['status'] == 'idle'
     assert session.get('completion') and not session.get('navigationActivityPending')
     assert session['navigationActivityAt'] >= session['completion']['at']
@@ -723,7 +724,9 @@ async def test_shared_room_completion_marks_unread_notifies_and_skips_stopped_tu
     nav_row = next(row for row in app.browser_state()['chatNavigation']['items'] if row['id'] == sid)
     assert nav_row['activity'] == {'kind': 'unread', 'label': 'New response'}
     assert nav_row['recentActivityAt'] >= session['completion']['at']
-    assert len(notified) >= 1 and all(entry[0]['id'] == sid for entry in notified)
+    replies = {row['id'] for row in session['messages'] if row['role'] == 'assistant'}
+    assert notified and all(event.kind == 'completed' and event.session_id == sid for event in notified)
+    assert {event.event_id for event in notified} <= replies
 
     # Reading clears unread; a subsequent reply creates a new completion and shows unread again.
     first_completion = dict(session['completion'])
@@ -731,7 +734,7 @@ async def test_shared_room_completion_marks_unread_notifies_and_skips_stopped_tu
     assert sid not in app.get_state()['attention']['sessions']
     await send(app, sid, 'follow up', 'shared-clean-2')
     await idle(app, sid)
-    await asyncio.gather(*list(app.tasks))
+    await settle_tasks(app)
     assert session['completion']['id'] != first_completion['id']
     assert app.get_state()['attention']['sessions'] == {sid: 1}
 

@@ -147,7 +147,8 @@ async def test_real_nested_results_keep_enclosing_and_terminal_checkpoints(tmp_p
         saved = json.loads(path.read_text())
         assert all(any(m.get('content') == f'nested-{n}' for m in saved) for n in state.calls)
         result = json.loads(state.parent_result['content'])
-        assert [call['status'] for call in result['output']['calls']] == (
+        assert result['status'] == ('failed' if fault == 'error' else 'completed')
+        assert [call['status'] for call in result['calls']] == (
             ['completed', 'failed', 'completed', 'completed'] if fault == 'error' else ['completed'] * 4)
         assert sum(m.get('tool_call_id') == 'parent' for m in saved) == 1
         assert WORK_NESTED.get() is None
@@ -188,8 +189,9 @@ async def test_parallel_real_dispatch_children_keep_enclosing_checkpoint(tmp_pat
         assert state.checkpoints.count(True) == 4
         assert len(state.transports) == 2
         result = json.loads(state.parent_result['content'])
-        assert len(result['output']['calls']) == 7
-        assert all(call['status'] == 'completed' for call in result['output']['calls'])
+        assert result['status'] == 'completed'
+        assert len(result['calls']) == 7
+        assert all(call['status'] == 'completed' for call in result['calls'])
         saved = json.loads(path.read_text())
         assert all(any(m.get('content') == f'nested-{n}' for m in saved) for n in state.calls)
     finally:
@@ -226,9 +228,10 @@ async def test_parent_program_error_keeps_completed_child_context_without_replay
         saved = json.loads(path.read_text())
         assert any(m.get('content') == 'nested-0' for m in saved)
         result = json.loads(state.parent_result['content'])
-        assert result['success'] is False
-        assert len(result['output']['calls']) == 1
-        assert result['output']['calls'][0]['status'] == 'completed'
+        assert result['status'] == 'failed'
+        assert result['output_delivery'] == {'status': 'incomplete', 'reason': 'javascript_error'}
+        assert len(result['calls']) == 1
+        assert result['calls'][0]['status'] == 'completed'
         assert sum(m.get('tool_call_id') == 'parent' for m in saved) == 1
     finally:
         await session.cleanup()

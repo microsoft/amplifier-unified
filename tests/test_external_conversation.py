@@ -755,17 +755,33 @@ async def test_retry_external_rolls_back_state_if_endpoint_changes_between_dispa
     assert sid not in app.external_conversations.turns
 
 
+async def settle_tasks(app):
+    """Wait for background work. Only a superseded progress flush may end cancelled."""
+    tasks = list(app.tasks)
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    failures = [
+        (task, result) for task, result in zip(tasks, results)
+        if isinstance(result, BaseException)
+        and not (isinstance(result, asyncio.CancelledError)
+                 and task.get_coro().__name__ == '_flush_progress')
+    ]
+    assert not failures, failures
+
+
 async def test_external_completion_marks_unread_notifies_settles_navigation_and_persists(
         app_factory, tmp_path, monkeypatch):
+    import hashlib
     from amplifier_web.management import Management
+    from amplifier_web.notifications import NotificationEvent
     notified = []
 
-    async def fake_send(session_snapshot, generation):
-        notified.append((session_snapshot, generation))
+    async def fake_dispatch(event):
+        notified.append(event)
+        return []
 
     app = app_factory()
     app.management = Management(app)
-    monkeypatch.setattr(app.management.notifications, 'send', fake_send)
+    monkeypatch.setattr(app.management.notifications, 'dispatch', fake_dispatch)
     session = await create(app, tmp_path)
     sid = session['id']
     # Select another chat so the external chat finishes in the background.
@@ -773,7 +789,7 @@ async def test_external_completion_marks_unread_notifies_settles_navigation_and_
     await app.dispatch('session.select', {'id': other['result']['sessionId']}, origin='ui')
 
     await send(app, session, 'first turn', 'first-unread')
-    await asyncio.gather(*list(app.tasks))
+    await settle_tasks(app)
 
     assistant = session['messages'][-1]
     assert assistant['role'] == 'assistant' and assistant['text'] == 'Reply: first turn'
@@ -791,15 +807,12 @@ async def test_external_completion_marks_unread_notifies_settles_navigation_and_
     assert nav_row['activity'] == {'kind': 'unread', 'label': 'New response'}
     assert nav_row['recentActivityAt'] >= assistant['createdAt']
 
-    assert len(notified) == 1
-    assert notified[0][0]['id'] == sid
-    assert notified[0][1] == {
-        'generation_id': assistant['id'],
-        'input_ids': ['first-unread'],
-        'text': 'Reply: first turn',
-        'at': assistant['createdAt'],
-        'active_job_ids': [],
-    }
+    assert notified == [NotificationEvent(
+        kind='completed', event_id=assistant['id'], session_id=sid,
+        title=session['title'], summary='Reply: first turn')]
+    # The durable completion is bound to this exact reply and its input.
+    assert session['completion']['id'] == hashlib.sha256(json.dumps(
+        [assistant['id'], ['first-unread']], sort_keys=True).encode()).hexdigest()
     first_completion = dict(session['completion'])
     await app.close()
 
@@ -840,18 +853,19 @@ async def test_external_non_clean_or_empty_turns_do_not_record_completion(app_fa
     from amplifier_web.management import Management
     notified = []
 
-    async def fake_send(session_snapshot, generation):
-        notified.append((session_snapshot, generation))
+    async def fake_dispatch(event):
+        notified.append(event)
+        return []
 
     app = app_factory()
     app.management = Management(app)
-    monkeypatch.setattr(app.management.notifications, 'send', fake_send)
+    monkeypatch.setattr(app.management.notifications, 'dispatch', fake_dispatch)
     session = await create(app, tmp_path)
     sid = session['id']
 
     # 1. Empty end_turn response sets no completion.
     await send(app, session, 'stop-end-turn-empty', 'empty-turn')
-    await asyncio.gather(*list(app.tasks))
+    await settle_tasks(app)
     assert session['status'] == 'idle'
     assert 'completion' not in session
     assert not session.get('navigationActivityPending')
@@ -863,7 +877,7 @@ async def test_external_non_clean_or_empty_turns_do_not_record_completion(app_fa
     await until(lambda: bool(session.get('streaming')))
     await app.dispatch('conversation.stop', {'sessionId': sid}, command_id='stop-now')
     await until(lambda: sid not in app.external_conversations.turns)
-    await asyncio.gather(*list(app.tasks))
+    await settle_tasks(app)
     assert session['status'] == 'stopped'
     assert 'completion' not in session
     assert not session.get('navigationActivityPending')
@@ -872,7 +886,7 @@ async def test_external_non_clean_or_empty_turns_do_not_record_completion(app_fa
 
     # 3. Abnormal stop reason (max_tokens) raises an error notice, not a completion.
     await send(app, session, 'stop-max-tokens', 'max-tokens-turn')
-    await asyncio.gather(*list(app.tasks))
+    await settle_tasks(app)
     assert 'completion' not in session
     assert session.get('error') and session.get('errorAt')
     items = app.get_state()['attention']['items']
@@ -887,7 +901,7 @@ async def test_external_non_clean_or_empty_turns_do_not_record_completion(app_fa
 
     # 4. Mid-turn disconnect (unknown delivery) sets errorAt and no completion.
     await send(app, session, 'drop-after-effect', 'drop-turn')
-    await asyncio.gather(*list(app.tasks))
+    await settle_tasks(app)
     assert 'completion' not in session
     assert session['externalAgent']['status'] == 'unknown'
     assert not any(row['id'] == 'completion:' + sid for row in app.get_state()['attention']['items'])
