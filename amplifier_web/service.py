@@ -609,6 +609,7 @@ for _action, (_, _spec) in ACTION_DEFINITIONS.items():
 ACTION_DEFINITIONS["session.create"][1]["properties"]["externalAgentId"] = string(100)
 ACTION_DEFINITIONS["session.create"][1]["properties"]["externalAgentIds"] = {
     'type': 'array', 'items': string(100), 'minItems': 1, 'uniqueItems': True}
+ACTION_DEFINITIONS["session.create"][1]["properties"]["includeLocalAgent"] = {'type': 'boolean'}
 ACTION_DEFINITIONS["conversation.send"][1]["properties"]["recipientAgentId"] = string(100)
 from .external_agent_settings import definitions as external_agent_definitions
 ACTION_DEFINITIONS.update(external_agent_definitions(schema, string))
@@ -2266,7 +2267,9 @@ class AppService:
         self._require_workspace_scaffold(workspace)
         if not Path(workspace).is_dir():
             raise AppError("The workspace folder does not exist.")
-        if args.get('externalAgentId') or args.get('externalAgentIds'):
+        if args.get('includeLocalAgent') and not (args.get('externalAgentId') or args.get('externalAgentIds')):
+            raise AppError('Choose at least one external agent to start a mixed conversation.')
+        if (args.get('externalAgentId') or args.get('externalAgentIds')) and not args.get('includeLocalAgent'):
             return self.external_conversations.create(args, workspace)
         from .bundle_selection import defaults
         selected_bundle = defaults(self.data_dir, workspace, self.state["settings"].get("appBundle"))["effective"]
@@ -2275,6 +2278,19 @@ class AppService:
             chosen = selection(args.get('selection', {}))
         except ValueError as exc:
             raise AppError(str(exc)) from None
+        if args.get('includeLocalAgent'):
+            extra = {}
+            if chosen and new_root and not args.get('inheritConfiguration'):
+                from .provider_catalog import configured_binding
+                extra['modelConnectionKey'] = configured_binding(self.data_dir, workspace, chosen['instance'], global_only=False)
+            return self.external_conversations.create_mixed(
+                args,
+                workspace,
+                bundle=args.get('bundle') or selected_bundle,
+                selection=chosen,
+                execution_session_id=args.get('executionSessionId'),
+                placement=extra,
+            )
         now = time.time()
         # Only ordinary public creation establishes placement proof. This
         # constructor also builds historical import views under existing IDs.
@@ -3378,9 +3394,12 @@ class AppService:
         prepared_draft_id = None
         from .managed_chats import is_managed, allocate, creation_identity
         managed_creation = action == 'session.create' and is_managed(args)
+        if action == 'session.create' and args.get('includeLocalAgent') and not (args.get('externalAgentId') or args.get('externalAgentIds')) and not (
+                command_id and self.db.execute('SELECT 1 FROM commands WHERE id=?', (command_id,)).fetchone()):
+            raise AppError('Choose at least one external agent to start a mixed conversation.')
         if action == 'session.create' and (args.get('externalAgentId') or args.get('externalAgentIds')) and not (
                 command_id and self.db.execute('SELECT 1 FROM commands WHERE id=?', (command_id,)).fetchone()):
-            # External chats use an explicitly chosen existing workspace. Check
+            # External and mixed chats use an explicitly chosen existing workspace. Check
             # before native creation can allocate a managed or new directory.
             workspace = args.get('workspace', '').strip()
             if managed_creation or not workspace or not Path(workspace).expanduser().is_dir():
@@ -6914,7 +6933,12 @@ class AppService:
                 # completed.
                 if status in {"idle", "stopped"} and session.get("status") == "error" and session.get("error"):
                     return
-                session["status"] = status
+                from .conversation_participants import is_mixed_conversation, set_native_participant_status
+                if is_mixed_conversation(session):
+                    set_native_participant_status(session, status)
+                    self.external_conversations.shared._status(session)
+                else:
+                    session["status"] = status
                 if status in {"starting", "ready"}:
                     session.pop("diagnosticReceipt", None)
                     if isinstance(session.get("health"), dict):
@@ -7012,7 +7036,12 @@ class AppService:
                         return
                     session['failure'] = enriched
                 settle_stream(session)
-                session["status"] = "error"
+                from .conversation_participants import is_mixed_conversation, set_native_participant_status
+                if is_mixed_conversation(session):
+                    set_native_participant_status(session, 'error')
+                    self.external_conversations.shared._status(session)
+                else:
+                    session["status"] = "error"
                 finish_execution(session,"error")
                 session["errorAt"] = time.time()
                 from .worker_diagnostics import receipt_path
@@ -7182,7 +7211,22 @@ class AppService:
                 matching_stream = not session.get('streamingInputId') or session['streamingInputId'] == payload.get('inputId')
                 repeated = duplicate(session["messages"], payload)
                 if not repeated:
-                    added = self._message(session, "assistant", payload.get("text", ""), "observation" if payload.get("observation_id") else "schedule" if payload.get("scheduled_monitor_only") else original.get("via", "call" if str(payload.get("inputId", "")).startswith("voice:") else "chat"), inputId=payload.get("inputId"), generationId=generation_id, source="amplifier", **({"streamId": session["streamingId"]} if matching_stream and session.get("streamingId") else {}), **{key: payload[key] for key in ("runtimeMessage", "createdAt", "timestampKnown", "observation_id") if key in payload})
+                    from .conversation_participants import (
+                        LOCAL_PARTICIPANT_ID,
+                        is_mixed_conversation,
+                        native_participant,
+                    )
+                    mixed_author = {}
+                    is_mixed = is_mixed_conversation(session)
+                    if is_mixed:
+                        np = native_participant(session)
+                        mixed_author = {
+                            'agentId': LOCAL_PARTICIPANT_ID,
+                            'agentLabel': (np['label'] if np is not None else 'Amplifier'),
+                        }
+                    added = self._message(session, "assistant", payload.get("text", ""), "observation" if payload.get("observation_id") else "schedule" if payload.get("scheduled_monitor_only") else original.get("via", "call" if str(payload.get("inputId", "")).startswith("voice:") else "chat"), inputId=payload.get("inputId"), generationId=generation_id, source="amplifier", **({"streamId": session["streamingId"]} if matching_stream and session.get("streamingId") else {}), **mixed_author, **{key: payload[key] for key in ("runtimeMessage", "createdAt", "timestampKnown", "observation_id") if key in payload})
+                    if is_mixed:
+                        self.external_conversations.shared.capture(session, added, skip_external=True)
                     from .input_status import quiet_ack
                     if ack := quiet_ack(session, added.get('inputId'), generation_id):
                         self._mark_quiet_replies(session, generation_id, ack)

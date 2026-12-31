@@ -377,6 +377,79 @@ class ExternalConversations:
             '_externalAgentSource': sources[rows[0]['id']] if len(rows) == 1 else {'participants': sources},
         })
 
+    def create_mixed(self, args, workspace, *, bundle, selection=None, execution_session_id=None, placement=None):
+        """Create a mixed conversation combining local native Amplifier and external ACP agents."""
+        from .conversation_participants import (
+            LOCAL_PARTICIPANT_ID,
+            make_external_participant,
+            make_native_participant,
+        )
+        if args.get('location', {}).get('kind') == 'managed' or any(
+                args.get(key) for key in ('inheritConfiguration', 'scheduledRun', 'purpose')):
+            raise AppError('Mixed conversations use an existing workspace without managed or scheduled presets.')
+        if args.get('externalAgentId') and args.get('externalAgentIds'):
+            raise AppError('Choose one external agent selection, not both forms.')
+        identities = args.get('externalAgentIds') or ([args['externalAgentId']] if args.get('externalAgentId') else [])
+        if not identities:
+            raise AppError('Choose at least one external agent to start a mixed conversation.')
+        if len(set(identities)) != len(identities):
+            raise AppError('Choose each external agent only once.')
+        if LOCAL_PARTICIPANT_ID in identities:
+            raise AppError(f"External agent ID '{LOCAL_PARTICIPANT_ID}' conflicts with the local Amplifier participant.")
+        selected = [endpoint(getattr(self.service, 'server_config', {}), identity) for identity in identities]
+        ext_rows = [{'id': row['id'], 'label': row['label'], 'status': 'idle',
+                     'capabilities': {'text': True, 'stop': True, 'nativeControls': False}} for row in selected]
+        sources = {}
+        for row in selected:
+            binding = {'fingerprint': source_identity(row), 'cwd': row.get('sessionCwd', workspace)}
+            if row.get('includeChatWorkspace') and binding['cwd'] != workspace:
+                binding['projectDirectory'] = workspace
+            sources[row['id']] = binding
+        conv_id = str(uuid.uuid4())
+        exec_id = execution_session_id or str(uuid.uuid4())
+        if exec_id == conv_id and execution_session_id is None:
+            exec_id = str(uuid.uuid4())
+        now = time.time()
+        from .naming import PLACEHOLDERS
+        explicit_title = bool(args.get('title') and args['title'] not in PLACEHOLDERS)
+        participants = [
+            make_native_participant(execution_session_id=exec_id, label='Amplifier', status='idle'),
+            *[make_external_participant(row['id'], row['label'], status='idle', shared=True) for row in ext_rows],
+        ]
+        external = {
+            'label': ', '.join(['Amplifier', *(row['label'] for row in ext_rows)]),
+            'status': 'idle',
+            'participants': ext_rows,
+            'participation': 'shared',
+            'capabilities': {'text': True, 'stop': True, 'nativeControls': True},
+        }
+        return self.service.cold_display.record({
+            **({'selection': selection} if selection else {}),
+            'id': conv_id,
+            'runtimeSessionId': exec_id,
+            'title': args.get('title') or 'New chat',
+            'titleSource': 'manual' if explicit_title else 'automatic',
+            **({'autoName': False} if explicit_title else {}),
+            'workspace': workspace,
+            'bundle': bundle,
+            'status': 'idle',
+            'createdAt': now,
+            'recentActivityAt': now,
+            'messages': [],
+            'workers': [],
+            'approvals': [],
+            'sessionKind': 'root',
+            'workingDirectory': workspace,
+            'executionRevision': 0,
+            'interruptionRevision': 0,
+            'agentRoster': [],
+            'participants': participants,
+            'externalAgent': external,
+            '_externalAgentSource': {'participants': sources},
+            '_collaborationHostInstanceId': self.service.instance_id,
+            **(placement or {}),
+        })
+
     def selected(self, session, identity=None):
         binding = addressed(session, identity)
         try:
@@ -822,8 +895,10 @@ class ExternalConversations:
 
     async def _binding(self, sid, identity, value):
         async with self.service.lock:
+            from .conversation_participants import sync_mixed_participant_bindings
             session = self.service._session(sid)
             addressed(session, identity).update(value)
+            sync_mixed_participant_bindings(session)
             self.service._publish_changes(sessions={sid})
 
     async def _run(self, sid, text, turn):

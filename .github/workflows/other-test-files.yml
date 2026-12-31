@@ -120,6 +120,7 @@ on:
       - tests/test_conversation_participants.py
       - tests/test_decoupled_execution_id.py
       - tests/test_message_store_v1.py
+      - tests/test_mixed_rooms.py
       - tests/test_participant_adapter.py
       - tests/test_participant_capabilities.py
       - tests/test_worker_store_v1.py
@@ -244,6 +245,7 @@ jobs:
           tests/test_conversation_participants.py
           tests/test_decoupled_execution_id.py
           tests/test_message_store_v1.py
+          tests/test_mixed_rooms.py
           tests/test_participant_adapter.py
           tests/test_participant_capabilities.py
           tests/test_worker_store_v1.py

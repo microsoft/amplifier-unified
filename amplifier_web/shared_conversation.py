@@ -72,7 +72,7 @@ class SharedConversations:
     def message(session, identity):
         return next((row for row in reversed(session['messages']) if row['id'] == identity), None)
 
-    def capture(self, session, message, mention=None):
+    def capture(self, session, message, mention=None, *, skip_external=False):
         if 'roomSequence' in message:
             return
         room = self.room(session)
@@ -82,20 +82,21 @@ class SharedConversations:
             message['mentionedAgentIds'] = [mention]
         if message['role'] == 'user':
             message['delivery'] = {'status': 'accepted', 'scope': 'conversation'}
-        for participant in session['externalAgent']['participants']:
-            identity = participant['id']
-            if identity == message.get('agentId'):
-                continue
-            turn = self.turns.get((session['id'], identity))
-            state = 'observing' if message.get('agentId') and turn else 'pending'
-            room['deliveries'].append({
-                'id': str(uuid.uuid5(uuid.NAMESPACE_URL, f"{session['id']}:{message['id']}:{identity}")),
-                'sourceMessageId': message['id'], 'inputId': message.get('inputId', message['id']),
-                'sequence': message['roomSequence'], 'agentId': identity, 'state': state,
-                'interruptionRevision': session.get('interruptionRevision', 0),
-            })
-            if state == 'observing':
-                self.service._task(self._aware(session['id'], turn, room['deliveries'][-1]['id']))
+        if not skip_external:
+            for participant in session['externalAgent']['participants']:
+                identity = participant['id']
+                if identity == message.get('agentId'):
+                    continue
+                turn = self.turns.get((session['id'], identity))
+                state = 'observing' if message.get('agentId') and turn else 'pending'
+                room['deliveries'].append({
+                    'id': str(uuid.uuid5(uuid.NAMESPACE_URL, f"{session['id']}:{message['id']}:{identity}")),
+                    'sourceMessageId': message['id'], 'inputId': message.get('inputId', message['id']),
+                    'sequence': message['roomSequence'], 'agentId': identity, 'state': state,
+                    'interruptionRevision': session.get('interruptionRevision', 0),
+                })
+                if state == 'observing':
+                    self.service._task(self._aware(session['id'], turn, room['deliveries'][-1]['id']))
         # Keep unresolved work and a bounded diagnostic tail. Source messages
         # remain canonical even after completed delivery details age out.
         completed = [row for row in room['deliveries'] if row['state'] not in {'pending', 'observing', 'evaluating', 'sending', 'unknown'}]
@@ -105,25 +106,36 @@ class SharedConversations:
         session['externalAgent']['pendingCount'] = sum(row['state'] in {'pending', 'observing'} for row in room['deliveries'])
 
     def guard(self, session, args):
+        from .conversation_participants import participant_by_id
         mention = args.get('recipientAgentId')
-        if mention and not any(row['id'] == mention for row in session['externalAgent']['participants']):
+        if mention and participant_by_id(session, mention) is None:
             raise AppError('Choose an agent in this conversation for the mention.', 409)
         if self.closing or self.owner.closing:
             raise AppError('The conversation host is closing. Nothing was accepted.', 409)
 
     def _status(self, session):
+        from .conversation_participants import (
+            is_mixed_conversation,
+            mixed_room_status,
+            sync_mixed_participant_bindings,
+        )
         active = any(sid == session['id'] for sid, _ in self.turns)
         pending = any(row['state'] in {'pending', 'observing'} for row in self.room(session)['deliveries'])
         session['externalAgent']['pendingCount'] = sum(row['state'] in {'pending', 'observing'} for row in self.room(session)['deliveries'])
         external = session['externalAgent']
-        status = 'working' if active or pending else 'idle'
+        ext_status = 'working' if active or pending else 'idle'
         participants = external['participants']
-        if status == 'idle' and participants and all(row.get('status') == 'error' for row in participants):
-            status = 'error'
+        if ext_status == 'idle' and participants and all(row.get('status') == 'error' for row in participants):
+            ext_status = 'error'
             external['error'] = 'All participants reported delivery failures. Check the agent connections and room context address.'
         else:
             external.pop('error', None)
-        session['status'] = external['status'] = status
+        external['status'] = ext_status
+        sync_mixed_participant_bindings(session)
+        if is_mixed_conversation(session):
+            session['status'] = mixed_room_status(session, external_active=active, external_pending=pending)
+        else:
+            session['status'] = ext_status
 
     def _record(self, session, delivery, state):
         delivery['state'] = state
@@ -224,10 +236,11 @@ class SharedConversations:
         return identity or 'source:' + origin, known
 
     def _context(self, session, delivery):
+        from .conversation_participants import participants_for
         source = self.message(session, delivery['sourceMessageId'])
         rows, remaining, truncated = [], 24000, []
         actors = {row['id']: {'id': row['id'], 'name': row['label'], 'is_agent': True}
-                  for row in session['externalAgent']['participants']}
+                  for row in participants_for(session)}
         recent = session['messages'][-32:]
         candidates = [source, *(row for row in reversed(recent)
                                 if row.get('roomSequence') and not row.get('partial') and row['id'] != source['id'])]

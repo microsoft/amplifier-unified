@@ -14,6 +14,7 @@ from .errors import AppError
 from .participant_capabilities import (
     EXTERNAL_DIRECT_CAPABILITIES,
     EXTERNAL_SHARED_CAPABILITIES,
+    MIXED_SHARED_CAPABILITIES,
     NATIVE_CAPABILITIES,
     ParticipantCapabilities,
     capabilities_for,
@@ -319,17 +320,174 @@ class AcpParticipantAdapter:
         return await external_drain(self.service, session_id, explicit_resume)
 
 
+class MixedRoomAdapter(NativeLoopAdapter):
+    """Adapter for mixed rooms pairing local native Amplifier with external ACP agents."""
+
+    capabilities: ParticipantCapabilities = MIXED_SHARED_CAPABILITIES
+    shared: bool = True
+
+    def restore(self, session: dict[str, Any]) -> None:
+        from .conversation_participants import (
+            native_participant,
+            set_native_participant_status,
+        )
+        native = native_participant(session)
+        if native is not None and native['status'] in {'starting', 'working', 'running', 'stopping'}:
+            set_native_participant_status(session, 'idle')
+        self.service.external_conversations.restore(session)
+
+    def check_send_ready(self, session: dict[str, Any], args: dict[str, Any]) -> None:
+        from .conversation_participants import LOCAL_PARTICIPANT_ID, participant_by_id
+        mention = args.get('recipientAgentId')
+        if mention is not None and participant_by_id(session, mention) is None:
+            raise AppError('Choose an agent in this conversation for the mention.', 409)
+        if mention in {None, LOCAL_PARTICIPANT_ID} and not self.service.runtime:
+            raise AppError("The Amplifier runtime is unavailable.")
+        if mention != LOCAL_PARTICIPANT_ID:
+            self.service.external_conversations.shared.guard(session, args)
+
+    def prepare_send(self, session: dict[str, Any], message: dict[str, Any], args: dict[str, Any]) -> None:
+        from .conversation_participants import LOCAL_PARTICIPANT_ID
+        mention = args.get('recipientAgentId')
+        if mention:
+            message['recipientAgentId'] = mention
+        self.service.external_conversations.shared.capture(
+            session,
+            message,
+            mention=mention,
+            skip_external=(mention == LOCAL_PARTICIPANT_ID),
+        )
+
+    def admit_send(self, session: dict[str, Any], message: dict[str, Any], text: str, input_id: str) -> None:
+        from .conversation_participants import LOCAL_PARTICIPANT_ID, set_native_participant_status
+        mention = message.get('recipientAgentId')
+        if mention in {None, LOCAL_PARTICIPANT_ID}:
+            from .execution import ensure_turn
+            ensure_turn(session, input_id, text)
+            set_native_participant_status(session, 'working')
+            session['status'] = 'working'
+            if not session.get('failure'):
+                session.pop('error', None)
+        if mention != LOCAL_PARTICIPANT_ID:
+            self.service.external_conversations.admit(session, message)
+
+    def prepare_stop(self, session: dict[str, Any]) -> None:
+        from .conversation_participants import set_native_participant_status
+        from .external_queue import clear
+        clear(self.service, session)
+        self.service.external_returns.cancel_pending_on_stop(session)
+        set_native_participant_status(session, 'stopping')
+        session['status'] = 'stopping'
+
+    async def _mark_native_send_error(self, sid: str) -> None:
+        from .conversation_participants import set_native_participant_status
+        async with self.service.lock:
+            try:
+                current = self.service._session(sid, hydrate=False)
+                set_native_participant_status(current, 'error')
+                self.service.external_conversations.shared._status(current)
+                self.service._publish_changes(sessions={sid})
+            except AppError:
+                pass
+
+    async def send(
+        self,
+        session: dict[str, Any],
+        text: str,
+        input_id: str,
+        *,
+        previous_activity: Any = None,
+        preserve_draft: bool = False,
+        retry: bool = False,
+        known_undelivered: bool = False,
+    ) -> Any:
+        from .conversation_participants import LOCAL_PARTICIPANT_ID, mixed_native_prompt
+        async with self.service.lock:
+            current = self.service._session(session['id'])
+            message = next(
+                (row for row in reversed(current.get('messages', []))
+                 if row.get('inputId') == input_id and row.get('role') == 'user'),
+                {},
+            )
+            mention = message.get('recipientAgentId')
+            run_native = mention in {None, LOCAL_PARTICIPANT_ID}
+            native_text = mixed_native_prompt(current, text, input_id) if run_native else text
+        run_external = mention != LOCAL_PARTICIPANT_ID
+        native_kw = {'retry': retry, 'known_undelivered': known_undelivered}
+        if not run_native:
+            return await self.service.external_conversations.shared.send(session, input_id, preserve_draft)
+        if not run_external:
+            try:
+                return await self.service._send_native(
+                    session, native_text, input_id, previous_activity, preserve_draft, **native_kw,
+                )
+            except BaseException:
+                await self._mark_native_send_error(session['id'])
+                raise
+        native_res, ext_res = await asyncio.gather(
+            self.service._send_native(
+                session, native_text, input_id, previous_activity, preserve_draft, **native_kw,
+            ),
+            self.service.external_conversations.shared.send(session, input_id, preserve_draft),
+            return_exceptions=True,
+        )
+        if isinstance(native_res, BaseException):
+            await self._mark_native_send_error(session['id'])
+            if isinstance(ext_res, dict):
+                return {**ext_res, 'nativeError': str(native_res)}
+            raise native_res
+        if isinstance(ext_res, BaseException):
+            raise ext_res
+        return {**ext_res, 'nativeDelivery': native_res} if isinstance(ext_res, dict) else native_res
+
+    async def stop(self, sid: str, *, boundary: Any = None, current: Any = None) -> Any:
+        from .conversation_participants import set_native_participant_status
+        results = await asyncio.gather(
+            self.service._stop_native(sid, boundary=boundary, current=current),
+            self.service.external_conversations.stop(sid),
+            return_exceptions=True,
+        )
+        async with self.service.lock:
+            try:
+                session = self.service._session(sid, hydrate=False)
+                set_native_participant_status(session, 'idle')
+                self.service.external_conversations.shared._status(session)
+                self.service._publish_changes(sessions={sid})
+            except AppError:
+                pass
+        for outcome in results:
+            if isinstance(outcome, BaseException):
+                raise outcome
+        return results[0]
+
+    async def check_delivery(self, sid: str, input_id: str) -> Any:
+        from .conversation_participants import LOCAL_PARTICIPANT_ID
+        async with self.service.lock:
+            session = self.service._session(sid)
+            message = next(
+                (row for row in reversed(session.get('messages', []))
+                 if row.get('inputId') == input_id and row.get('role') == 'user'),
+                None,
+            )
+            if message is not None and message.get('recipientAgentId') != LOCAL_PARTICIPANT_ID:
+                return self.service.external_conversations.shared.delivery(session, input_id)
+        return await self.service._check_native_delivery(sid, input_id)
+
+
 def adapter_for(service: Any, session: dict[str, Any] | None) -> ParticipantAdapter:
     """Return the cached ParticipantAdapter matching ``session``'s capabilities."""
     adapters = getattr(service, '_participant_adapters', None)
-    if adapters is None:
+    if adapters is None or len(adapters) < 4:
         adapters = (
             NativeLoopAdapter(service),
             AcpParticipantAdapter(service, shared=False),
             AcpParticipantAdapter(service, shared=True),
+            MixedRoomAdapter(service),
         )
         service._participant_adapters = adapters
     caps = capabilities_for(session)
+    if caps is MIXED_SHARED_CAPABILITIES:
+        return adapters[3]
     if caps.native_runtime:
         return adapters[0]
     if caps is EXTERNAL_SHARED_CAPABILITIES:
