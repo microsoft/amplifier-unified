@@ -202,17 +202,6 @@ class Recall:
             control = ColdRecord(control or {}, self.app.db)
         task=(control or {}).get('task.get',{}).get('task')
         if task:
-            if task.get('correctionsTruncated'):
-                session_meta = self.registered(session_id) or {'id': session_id}
-                try:
-                    from .task_continuity import _load_control
-                    canonical = (_load_control(self.app, session_meta, current_only=True) or {}).get('task')
-                    if (isinstance(canonical, dict)
-                            and canonical.get('id') == task.get('id')
-                            and canonical.get('revision', 0) >= task.get('revision', 0)):
-                        task = canonical
-                except ValueError:
-                    pass
             summary={key:task.get(key) for key in ('objective','status','constraints','corrections','blockedReason','completionEvidence','artifactRefs')}
             rows.append({'id':'task:'+task['id'],'role':'task','sourceKind':'task','recordId':task['id'],
                 'recordRevision':task.get('revision'),'text':json.dumps(summary,ensure_ascii=False,sort_keys=True)})

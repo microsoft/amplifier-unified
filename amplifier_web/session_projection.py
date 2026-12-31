@@ -137,9 +137,8 @@ def compact_persisted_runtime_events(events: list) -> list:
 
 
 PERSISTED_TASK_CHANGES_LIMIT = 64
-PERSISTED_TASK_CORRECTIONS_LIMIT = 16
-PERSISTED_TASK_CORRECTIONS_MAX_BYTES = 16 * 1024
 _PERSISTED_CHANGE_VALUE_KEYS = frozenset({'status', 'blockProvenance'})
+_DEPENDENCY_BLOCK_FIELD_KEYS = frozenset({'status', 'blockedReason', 'blockProvenance'})
 
 
 def compact_preserved(preserved):
@@ -182,6 +181,22 @@ def _slim_task_change(row):
     return {**row, 'fields': slim_fields}
 
 
+def _dependency_block_suffix_start(changes: list) -> int:
+    """Earliest index of the trailing consecutive agent dependency-block transition chain."""
+    idx = len(changes)
+    while idx > 0:
+        row = changes[idx - 1]
+        if not isinstance(row, dict) or row.get('origin') != 'agent':
+            break
+        fields = row.get('fields')
+        if (not isinstance(fields, dict) or not fields
+                or set(fields) - _DEPENDENCY_BLOCK_FIELD_KEYS
+                or fields.get('status', 'blocked') != 'blocked'):
+            break
+        idx -= 1
+    return idx
+
+
 def _compact_task_changes(task: dict, out: dict) -> None:
     changes = task.get('changes')
     if not isinstance(changes, list):
@@ -192,65 +207,25 @@ def _compact_task_changes(task: dict, out: dict) -> None:
     has_prior = type(prior_count) is int and prior_count >= 0
     out['changeCount'] = max(prior_count, len(changes)) if has_prior else len(changes)
     # Legacy blocked tasks without typed blockProvenance walk full change history in task_binding.
-    preserve_all = task.get('status') == 'blocked' and task.get('blockProvenance') is None
-    kept = changes if preserve_all else changes[-PERSISTED_TASK_CHANGES_LIMIT:]
-    out['changes'] = [_slim_task_change(row) for row in kept]
-
-
-def _compact_task_corrections(task: dict, out: dict) -> None:
-    corrections = task.get('corrections')
-    if not isinstance(corrections, list):
-        if 'corrections' in task:
-            out['corrections'] = corrections
-        return
-    prior_count = task.get('correctionCount')
-    has_prior = type(prior_count) is int and prior_count >= 0
-    total_count = max(prior_count, len(corrections)) if has_prior else len(corrections)
-    # Inspect only the bounded tail so million-entry synthetic lists stay O(1).
-    tail = corrections[-PERSISTED_TASK_CORRECTIONS_LIMIT:]
-    tail_sizes = [len(json.dumps(item, ensure_ascii=False, separators=(',', ':')).encode('utf-8')) for item in tail]
-    fits_all = (
-        len(corrections) <= PERSISTED_TASK_CORRECTIONS_LIMIT
-        and not task.get('correctionsTruncated')
-        and sum(tail_sizes) <= PERSISTED_TASK_CORRECTIONS_MAX_BYTES
-    )
-    if fits_all:
-        out['corrections'] = corrections
-        return
-    kept_reversed = []
-    used_bytes = 2  # JSON array brackets
-    for item, item_bytes in zip(reversed(tail), reversed(tail_sizes)):
-        extra = item_bytes + (1 if kept_reversed else 0)
-        if used_bytes + extra > PERSISTED_TASK_CORRECTIONS_MAX_BYTES:
-            break
-        kept_reversed.append(item)
-        used_bytes += extra
-    kept_reversed.reverse()
-    out['corrections'] = kept_reversed
-    out['correctionCount'] = total_count
-    out['correctionsTruncated'] = True
-    rev_seen: list[int] = []
-    existing_revs = task.get('correctionRevisions')
-    if isinstance(existing_revs, list):
-        rev_seen.extend(rev for rev in existing_revs if type(rev) is int)
-    rev_seen.extend(
-        row['revision']
-        for row in corrections[-PERSISTED_TASK_CHANGES_LIMIT:]
-        if isinstance(row, dict) and type(row.get('revision')) is int
-    )
-    if rev_seen:
-        out['correctionRevisions'] = list(dict.fromkeys(rev_seen))[-PERSISTED_TASK_CHANGES_LIMIT:]
+    # Modern blocked tasks must retain the full trailing agent dependency-block suffix so
+    # WorkInvocation.dependency_binding() stays exact across >64 consecutive re-blocks.
+    if task.get('status') == 'blocked' and task.get('blockProvenance') is None:
+        start = 0
+    else:
+        start = max(0, len(changes) - PERSISTED_TASK_CHANGES_LIMIT)
+        if task.get('status') == 'blocked':
+            start = min(start, _dependency_block_suffix_start(changes))
+    out['changes'] = [_slim_task_change(row) for row in changes[start:]]
 
 
 def compact_persisted_task(task):
     """Compact mirrored host ``task`` cache for persistence; canonical authority stays in control-state.json."""
     if not isinstance(task, dict) or not task:
         return task
-    out = {k: v for k, v in task.items() if k not in {'goalState', 'originalObjective', 'changes', 'corrections'}}
+    out = {k: v for k, v in task.items() if k not in {'goalState', 'originalObjective', 'changes'}}
     if isinstance(task.get('originalObjective'), str):
         out['originalObjectiveAvailable'] = True
     _compact_task_changes(task, out)
-    _compact_task_corrections(task, out)
     return out
 
 
@@ -264,9 +239,7 @@ def compact_persisted_runtime_control(control):
     tg = dict(task_get)
     history = tg.pop('history', None)
     if isinstance(history, list):
-        prior_hist = tg.get('historyCount')
-        has_prior = type(prior_hist) is int and prior_hist >= 0
-        tg['historyCount'] = max(prior_hist, len(history)) if has_prior else len(history)
+        tg['historyCount'] = len(history)
     if isinstance(tg.get('task'), dict):
         tg['task'] = compact_persisted_task(tg['task'])
     return {**control, 'task.get': tg}

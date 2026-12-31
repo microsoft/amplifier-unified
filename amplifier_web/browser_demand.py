@@ -16,7 +16,7 @@ def _task_presentation(task, sid):
     if not isinstance(task, dict):
         return task
     result = {key: value for key, value in task.items()
-              if key not in {'changes', 'goalState', 'originalObjective', 'correctionRevisions'}}
+              if key not in {'changes', 'goalState', 'originalObjective'}}
     raw_change_count = task.get('changeCount')
     has_change_count = type(raw_change_count) is int and raw_change_count >= 0
     if isinstance(task.get('changes'), list):
@@ -47,9 +47,7 @@ def _task_control_presentation(control, sid):
     raw_history_count = control.get('historyCount')
     has_history_count = type(raw_history_count) is int and raw_history_count >= 0
     if isinstance(control.get('history'), list):
-        result['historyCount'] = (
-            max(raw_history_count, len(control['history'])) if has_history_count else len(control['history'])
-        )
+        result['historyCount'] = len(control['history'])
         result['historyRef'] = {'action': 'task.history', 'args': {'sessionId': sid}}
     elif has_history_count:
         result['historyCount'] = raw_history_count

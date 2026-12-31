@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import sqlite3
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,11 +17,8 @@ from amplifier_web import (
     state_records,
     task_binding,
 )
-from amplifier_web.recall import Recall
 from amplifier_web.session_projection import (
     PERSISTED_TASK_CHANGES_LIMIT,
-    PERSISTED_TASK_CORRECTIONS_LIMIT,
-    PERSISTED_TASK_CORRECTIONS_MAX_BYTES,
     compact_persisted_runtime_control,
     compact_persisted_task,
     compact_preserved,
@@ -42,7 +39,6 @@ def test_compact_preserved_and_worktree_handoff_idempotent():
     }
     raw_before = copy.deepcopy(legacy)
     compacted = compact_worktree_handoff(legacy)
-    # Non-mutating and replaces unbounded UUID list with exact count + digest.
     assert legacy == raw_before
     assert 'messageIds' not in compacted['preserved']
     assert compacted['preserved'] == {
@@ -50,7 +46,6 @@ def test_compact_preserved_and_worktree_handoff_idempotent():
         'messageDigest': worktree_digest(ids),
         'taskId': 't-1',
     }
-    # Idempotent on already-compacted receipts.
     assert compact_worktree_handoff(compacted) == compacted
     assert compact_preserved(compacted['preserved']) is compacted['preserved']
 
@@ -86,7 +81,6 @@ def test_worktrees_display_and_receipt_cache(tmp_path: Path, monkeypatch):
     )
     worktrees = Worktrees(service)
     try:
-        # Write a legacy receipt file with 2,000 messageIds directly on disk.
         ids = [f'm-{i}' for i in range(2000)]
         receipt_id = '11111111-1111-5111-8111-111111111111'
         legacy_file = worktrees.receipt_dir / f'{receipt_id}.json'
@@ -120,7 +114,6 @@ def test_worktrees_display_and_receipt_cache(tmp_path: Path, monkeypatch):
         assert 'messageIds' not in first[0]['preserved']
         assert first[0]['preserved']['messageCount'] == 2000
         assert first[0]['preserved']['messageDigest'] == worktree_digest(ids)
-        # Legacy file on disk stays untouched until explicitly re-saved.
         assert 'messageIds' in json.loads(orig_read_text(legacy_file))['preserved']
 
         # Mutating returned dict must not poison cache; second call hits cache with 0 disk reads.
@@ -129,12 +122,24 @@ def test_worktrees_display_and_receipt_cache(tmp_path: Path, monkeypatch):
         assert len(reads) == 1
         assert second[0]['preserved']['taskId'] == 't-1'
 
-        # Saving updates the file atomically and invalidates cache.
-        updated = copy.deepcopy(second[0])
+        # Equal-size in-place edit preserving mtime still invalidates via st_ctime_ns.
+        st_before = legacy_file.stat()
+        raw_text = orig_read_text(legacy_file)
+        edited_text = raw_text.replace('"applied"', '"unknown"', 1)
+        assert len(edited_text) == len(raw_text)
+        legacy_file.write_text(edited_text)
+        os.utime(legacy_file, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+        after_external = worktrees.receipts('s-1')
+        assert after_external[0]['phase'] == 'unknown'
+        assert worktrees.read('s-1', receipt_id)['phase'] == 'unknown'
+
+        # Saving updates atomically and invalidates cache.
+        updated = copy.deepcopy(after_external[0])
+        updated['phase'] = 'applied'
         updated['revision'] = 3
         worktrees.save(updated)
         third = worktrees.receipts('s-1')
-        assert len(reads) == 2
+        assert third[0]['phase'] == 'applied'
         assert third[0]['revision'] == 3
         assert 'messageIds' not in json.loads(orig_read_text(legacy_file))['preserved']
 
@@ -146,8 +151,9 @@ def test_worktrees_display_and_receipt_cache(tmp_path: Path, monkeypatch):
         db.close()
 
 
-def _large_task(*, block_provenance=True, correction_count=200, change_count=120):
-    revision = max(change_count, correction_count)
+def _large_task(*, block_provenance=True, correction_count=25, change_count=120, trailing_blocks=1):
+    assert 1 <= trailing_blocks < change_count
+    active_count = change_count - trailing_blocks
     changes = [
         {
             'revision': i + 1,
@@ -159,27 +165,28 @@ def _large_task(*, block_provenance=True, correction_count=200, change_count=120
                 'status': 'active',
             },
         }
-        for i in range(change_count - 1)
+        for i in range(active_count)
     ]
-    changes.append({
-        'revision': revision,
-        'at': 100.0 + revision,
-        'origin': 'agent',
-        'fields': {
-            'status': 'blocked',
-            'blockedReason': 'Waiting on child ' + ('r' * 400),
-            **({'blockProvenance': {'version': 1, 'origin': 'agent', 'revision': revision, 'dependency': True}}
-               if block_provenance else {}),
-        },
-    })
+    for rev in range(active_count + 1, change_count + 1):
+        changes.append({
+            'revision': rev,
+            'at': 100.0 + rev,
+            'origin': 'agent',
+            'fields': {
+                'status': 'blocked',
+                'blockedReason': f'Waiting on child {rev} ' + ('r' * 400),
+                **({'blockProvenance': {'version': 1, 'origin': 'agent', 'revision': rev, 'dependency': True}}
+                   if block_provenance else {}),
+            },
+        })
     corrections = [
-        {'revision': i + 1, 'at': 200.0 + i, 'origin': 'agent', 'text': f'Correction {i}: ' + ('y' * 2000)}
+        {'revision': min(i + 1, change_count), 'at': 200.0 + i, 'origin': 'agent', 'text': f'Correction {i}: ' + ('y' * 200)}
         for i in range(correction_count)
     ]
     task = {
         'id': 'task-big',
-        'revision': revision,
-        'appliedRevision': revision,
+        'revision': change_count,
+        'appliedRevision': change_count,
         'status': 'blocked',
         'objective': 'Current objective',
         'originalObjective': 'Original objective ' + ('z' * 4000),
@@ -195,34 +202,20 @@ def _large_task(*, block_provenance=True, correction_count=200, change_count=120
         'goalState': {'turns_used': 50, 'reasons': ['reason ' * 2000] * 10},
     }
     if block_provenance:
-        task['blockProvenance'] = {'version': 1, 'origin': 'agent', 'revision': revision, 'dependency': True}
+        task['blockProvenance'] = {'version': 1, 'origin': 'agent', 'revision': change_count, 'dependency': True}
     return task
 
 
 def test_compact_persisted_task_and_runtime_control_bounds_and_idempotency():
-    # Small task stays untouched for corrections.
-    small = {
-        'id': 't-small',
-        'revision': 2,
-        'status': 'active',
-        'objective': 'Small',
-        'corrections': [{'revision': 2, 'text': 'tiny', 'origin': 'user', 'at': 1.0}],
-        'changes': [{'revision': 1, 'origin': 'user', 'fields': {'status': 'active'}}],
-    }
-    small_out = compact_persisted_task(small)
-    assert small_out['corrections'] == small['corrections']
-    assert 'correctionsTruncated' not in small_out
-    assert 'correctionRevisions' not in small_out
-
-    # Large task shrinks dramatically without mutating input.
-    big = _large_task()
+    big = _large_task(correction_count=25, change_count=120, trailing_blocks=1)
     big_before = copy.deepcopy(big)
     raw_bytes = len(json.dumps(big))
     compacted = compact_persisted_task(big)
     compacted_bytes = len(json.dumps(compacted))
 
+    # Non-mutating, lossless corrections, stripped goalState/originalObjective, slimmed changes.
     assert big == big_before
-    assert compacted_bytes < raw_bytes * 0.1
+    assert compacted_bytes < raw_bytes * 0.15
     assert 'goalState' not in compacted
     assert 'originalObjective' not in compacted
     assert compacted['originalObjectiveAvailable'] is True
@@ -230,44 +223,12 @@ def test_compact_persisted_task_and_runtime_control_bounds_and_idempotency():
     assert len(compacted['changes']) == PERSISTED_TASK_CHANGES_LIMIT
     assert compacted['changes'][-1]['fields']['status'] == 'blocked'
     assert compacted['changes'][-1]['fields']['blockedReason'] is True
-    assert compacted['correctionCount'] == 200
-    assert compacted['correctionsTruncated'] is True
-    assert len(compacted['corrections']) <= PERSISTED_TASK_CORRECTIONS_LIMIT
-    assert len(json.dumps(compacted['corrections'], ensure_ascii=False, separators=(',', ':')).encode('utf-8')) <= PERSISTED_TASK_CORRECTIONS_MAX_BYTES
-    assert compacted['correctionRevisions'] == list(range(200 - 64 + 1, 201))
-    # Idempotent across repeated compaction passes.
+    # All 25 corrections are retained verbatim (never silently truncated).
+    assert compacted['corrections'] == big['corrections']
+    assert 'correctionsTruncated' not in compacted
     assert compact_persisted_task(compacted) == compacted
 
-    # Single oversized correction (> 16 KiB) sets corrections=[] with exact count & flag.
-    giant = {
-        'id': 't-giant',
-        'revision': 2,
-        'status': 'active',
-        'objective': 'Giant',
-        'corrections': [{'revision': 2, 'text': 'G' * (PERSISTED_TASK_CORRECTIONS_MAX_BYTES + 100), 'origin': 'agent'}],
-    }
-    giant_out = compact_persisted_task(giant)
-    assert giant_out['corrections'] == []
-    assert giant_out['correctionCount'] == 1
-    assert giant_out['correctionsTruncated'] is True
-    assert giant_out['correctionRevisions'] == [2]
-
-    # Million-item corrections list compacts in O(1) time without serializing all entries.
-    million_task = {
-        'id': 't-million',
-        'revision': 1_000_000,
-        'status': 'active',
-        'objective': 'Million',
-        'corrections': [{'revision': 1, 'text': 'x'}] * 1_000_000,
-    }
-    started = time.monotonic()
-    million_out = compact_persisted_task(million_task)
-    assert time.monotonic() - started < 0.25
-    assert million_out['correctionCount'] == 1_000_000
-    assert million_out['correctionsTruncated'] is True
-    assert len(million_out['corrections']) == PERSISTED_TASK_CORRECTIONS_LIMIT
-
-    # Runtime control compaction strips task.get.history -> historyCount and compacts task.get.task.
+    # Runtime control compaction strips task.get.history -> historyCount and is not sticky when history shrinks.
     control = {
         'task.get': {
             'task': big,
@@ -285,117 +246,36 @@ def test_compact_persisted_task_and_runtime_control_bounds_and_idempotency():
     assert compacted_ctrl['configuration.providers'] == {'ok': True}
     assert compact_persisted_runtime_control(compacted_ctrl) == compacted_ctrl
 
-
-def test_downstream_consumers_preserve_exact_semantics_on_compacted_tasks(tmp_path: Path):
-    # 1. browser_demand preserves changeCount, historyCount, historyRef, originalObjectiveRef, and omits correctionRevisions.
-    big = _large_task()
-    compacted = compact_persisted_task(big)
-    raw_pres = browser_demand._task_presentation(big, 's-1')
-    comp_pres = browser_demand._task_presentation(compacted, 's-1')
-    assert comp_pres['changeCount'] == raw_pres['changeCount'] == 120
-    assert comp_pres['originalObjectiveAvailable'] is True
-    assert comp_pres['originalObjectiveRef'] == raw_pres['originalObjectiveRef']
-    assert comp_pres['historyRef'] == raw_pres['historyRef']
-    assert 'correctionRevisions' not in comp_pres
-
-    raw_ctrl = {'task': big, 'history': [{'id': 'old-1'}, {'id': 'old-2'}]}
-    comp_ctrl = compact_persisted_runtime_control({'task.get': raw_ctrl})['task.get']
-    raw_ctrl_pres = browser_demand._task_control_presentation(raw_ctrl, 's-1')
-    comp_ctrl_pres = browser_demand._task_control_presentation(comp_ctrl, 's-1')
-    assert comp_ctrl_pres['historyCount'] == raw_ctrl_pres['historyCount'] == 2
-    assert comp_ctrl_pres['historyRef'] == raw_ctrl_pres['historyRef']
-
-    # 2. navigation_waiting.wait_epoch matches across correction-only revision gaps beyond the 16-item tail.
-    gap_task = {
-        'id': 't-gap',
-        'revision': 50,
-        'status': 'blocked',
-        'objective': 'Wait',
-        'blockProvenance': {'version': 1, 'origin': 'agent', 'revision': 50, 'dependency': True},
-        'changes': [
-            {'revision': 10, 'origin': 'agent', 'fields': {'status': 'active', 'objective': 'Wait'}},
-            {'revision': 50, 'origin': 'agent', 'fields': {'status': 'blocked', 'blockedReason': 'waiting'}},
-        ],
-        # 39 correction-only revisions (11..49) exceed PERSISTED_TASK_CORRECTIONS_LIMIT (16).
-        'corrections': [{'revision': r, 'text': 'note ' * 300, 'origin': 'agent'} for r in range(11, 50)],
-    }
-    compacted_gap = compact_persisted_task(gap_task)
-    assert compacted_gap['correctionsTruncated'] is True
-    assert len(compacted_gap['corrections']) < 39
-    assert navigation_waiting.wait_epoch(gap_task) == 10
-    assert navigation_waiting.wait_epoch(compacted_gap) == 10
-
-    # 3. Legacy task_binding.dependency_blocked (blockProvenance=None, >64 changes) stays exact.
-    legacy_blocked = _large_task(block_provenance=False, correction_count=5, change_count=100)
-    assert task_binding.dependency_blocked(legacy_blocked) is True
-    compacted_legacy = compact_persisted_task(legacy_blocked)
-    assert len(compacted_legacy['changes']) == 100
-    assert task_binding.dependency_blocked(compacted_legacy) is True
-
-    # 4. workspace_work_invocation.dependency_binding stays exact after compaction.
-    inv = WorkInvocation.__new__(WorkInvocation)
-    inv.service = SimpleNamespace(coordination=SimpleNamespace(task=lambda _sid: {}))
-    row_raw = {'id': 's-1', 'task': big}
-    row_comp = {'id': 's-1', 'task': compacted}
-    expected = {'taskId': 'task-big', 'revision': big['revision'] - 1, 'status': 'active'}
-    assert inv.dependency_binding(row_raw, expected) is True
-    assert inv.dependency_binding(row_comp, expected) is True
-
-    # 5. Recall falls back to control-state.json when correctionsTruncated is True.
-    data_dir = tmp_path / 'recall-home'
-    control_dir = data_dir / 'sessions' / 's-recall'
-    control_dir.mkdir(parents=True)
-    canonical_task = _large_task(correction_count=40, change_count=5)
-    canonical_task['corrections'][0]['text'] = 'UNIQUE_EARLY_CORRECTION_NEEDLE_XYZ'
-    (control_dir / 'control-state.json').write_text(json.dumps({'task': canonical_task}))
-
-    compacted_cached = compact_persisted_task(canonical_task)
-    assert compacted_cached['correctionsTruncated'] is True
-    assert 'UNIQUE_EARLY_CORRECTION_NEEDLE_XYZ' not in json.dumps(compacted_cached)
-
-    recall = Recall.__new__(Recall)
-    recall.app = SimpleNamespace(
-        data_dir=data_dir,
-        db=None,
-        directory=None,
-        outputs=None,
-        state={
-            'sessions': [{'id': 's-recall', 'runtimeSessionId': 's-recall'}],
-            'runtimeControl': {'s-recall': {'task.get': {'task': compacted_cached}}},
-        },
-    )
-    rows = recall.metadata_rows('s-recall')
-    assert len(rows) == 1
-    assert 'UNIQUE_EARLY_CORRECTION_NEEDLE_XYZ' in rows[0]['text']
-
-    # When control-state.json is absent, recall gracefully indexes the cached task.
-    (control_dir / 'control-state.json').unlink()
-    fallback_rows = recall.metadata_rows('s-recall')
-    assert len(fallback_rows) == 1
-    assert fallback_rows[0]['id'] == 'task:task-big'
+    # A later observation with a shorter history list replaces the prior historyCount (not sticky).
+    shorter = {'task.get': {**compacted_ctrl['task.get'], 'history': [{'id': 'only-one'}]}}
+    compacted_shorter = compact_persisted_runtime_control(shorter)
+    assert compacted_shorter['task.get']['historyCount'] == 1
+    assert browser_demand._task_control_presentation(shorter['task.get'], 's-1')['historyCount'] == 1
 
 
-def test_persist_and_state_records_compact_view_payload_and_runtime_rows(tmp_path: Path):
+def test_persist_reload_preserves_long_dependency_binding_corrections_and_browser_contract(tmp_path: Path):
     data_dir = tmp_path / 'app-home'
     data_dir.mkdir()
     db = sqlite3.connect(data_dir / 'app.sqlite3')
     state_records.initialize(db)
     db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, value TEXT NOT NULL)')
     db.execute('CREATE TABLE IF NOT EXISTS state_resources (id TEXT PRIMARY KEY, value TEXT NOT NULL)')
-    db.execute("INSERT OR REPLACE INTO state VALUES (1, ?)", (state_records.EMPTY_BASE,))
+    db.execute('INSERT OR REPLACE INTO state VALUES (1, ?)', (state_records.EMPTY_BASE,))
 
+    # 1 active revision + 65 consecutive agent dependency-block transitions (exceeds 64-entry default tail!).
     ids = [f'm-{i}' for i in range(1500)]
-    big_task = _large_task(correction_count=60, change_count=90)
+    long_block_task = _large_task(block_provenance=True, correction_count=25, change_count=66, trailing_blocks=65)
+    legacy_block_task = _large_task(block_provenance=False, correction_count=5, change_count=100, trailing_blocks=1)
     handoff = {
         'id': 'h-1',
         'sessionId': 's-1',
         'phase': 'applied',
-        'preserved': {'messageIds': ids, 'taskId': big_task['id']},
+        'preserved': {'messageIds': ids, 'taskId': long_block_task['id']},
     }
-    session = {
+    session_1 = {
         'id': 's-1',
         'workspace': str(tmp_path / 'ws'),
-        'title': 'Test',
+        'title': 'Modern Long Block',
         'messages': [],
         'worktreeHandoffs': [handoff],
         'worktreeInspection': {
@@ -403,18 +283,26 @@ def test_persist_and_state_records_compact_view_payload_and_runtime_rows(tmp_pat
             'repositorySelection': str(tmp_path / 'ws'),
             'handoffs': [handoff],
         },
-        'task': big_task,
+        'task': long_block_task,
+    }
+    session_2 = {
+        'id': 's-2',
+        'workspace': str(tmp_path / 'ws'),
+        'title': 'Legacy Block',
+        'messages': [],
+        'task': legacy_block_task,
     }
     state = {
         'revision': 1,
-        'sessions': [session],
+        'sessions': [session_1, session_2],
         'runtimeControl': {
             's-1': {
                 'task.get': {
-                    'task': big_task,
+                    'task': long_block_task,
                     'history': [{'id': f'old-{i}', 'objective': 'h' * 2000} for i in range(10)],
                 },
             },
+            's-2': {'task.get': {'task': legacy_block_task, 'history': []}},
         },
     }
     cache: dict[str, str] = {}
@@ -422,42 +310,77 @@ def test_persist_and_state_records_compact_view_payload_and_runtime_rows(tmp_pat
     try:
         projected = session_projection.persist(data_dir, state, cache, db=db, references=references)
         refs = {row['id']: row for row in projected['sessions']}
-        state_records.save(db, state, refs, {'s-1'})
+        state_records.save(db, state, refs, {'s-1', 's-2'})
         db.commit()
 
         # In-memory state was NOT mutated.
-        assert 'handoffs' in session['worktreeInspection']
-        assert 'messageIds' in session['worktreeHandoffs'][0]['preserved']
-        assert 'goalState' in session['task']
+        assert 'handoffs' in session_1['worktreeInspection']
+        assert 'messageIds' in session_1['worktreeHandoffs'][0]['preserved']
+        assert 'goalState' in session_1['task']
         assert 'history' in state['runtimeControl']['s-1']['task.get']
 
-        # Persisted view.json and $viewPayload artifact are compacted and deduplicated.
-        view_doc = json.loads(session_projection.view_path(data_dir, session).read_text())
-        artifact_path = data_dir / 'artifacts' / (refs['s-1']['$viewPayload']['$resource'] + '.json')
-        artifact_doc = json.loads(artifact_path.read_text())
-        assert artifact_doc == view_doc
-        assert 'handoffs' not in view_doc['worktreeInspection']
-        assert 'messageIds' not in view_doc['worktreeHandoffs'][0]['preserved']
-        assert view_doc['worktreeHandoffs'][0]['preserved']['messageCount'] == 1500
-        assert 'goalState' not in view_doc['task']
-        assert view_doc['task']['correctionsTruncated'] is True
-        assert view_doc['task']['changeCount'] == 90
+        # Reload via state_records.load_owner + $viewPayload artifact (real restart path).
+        saved_s1, saved_rt1 = state_records.load_owner(db, 's-1')
+        assert saved_s1 is not None and saved_rt1 is not None
+        artifact_path = data_dir / 'artifacts' / (saved_s1['$viewPayload']['$resource'] + '.json')
+        reloaded_s1 = json.loads(artifact_path.read_text())
+        view_doc = json.loads(session_projection.view_path(data_dir, session_1).read_text())
+        assert reloaded_s1 == view_doc
 
-        # Persisted state_records(kind='runtime') strips history and compacts task.
-        runtime_raw = db.execute("SELECT value FROM state_records WHERE kind='runtime' AND id='s-1'").fetchone()[0]
-        runtime_doc = json.loads(runtime_raw)
-        assert 'history' not in runtime_doc['task.get']
-        assert runtime_doc['task.get']['historyCount'] == 10
-        assert 'goalState' not in runtime_doc['task.get']['task']
-        assert runtime_doc['task.get']['task']['correctionsTruncated'] is True
+        # Worktree dedup & compaction verified on reloaded session.
+        assert 'handoffs' not in reloaded_s1['worktreeInspection']
+        assert reloaded_s1['worktreeInspection']['repository'] == {'root': str(tmp_path / 'ws')}
+        assert 'messageIds' not in reloaded_s1['worktreeHandoffs'][0]['preserved']
+        assert reloaded_s1['worktreeHandoffs'][0]['preserved']['messageCount'] == 1500
+        assert reloaded_s1['worktreeHandoffs'][0]['preserved']['messageDigest'] == worktree_digest(ids)
+
+        # Runtime record in SQLite strips history & goalState while preserving historyCount.
+        assert 'history' not in saved_rt1['task.get']
+        assert saved_rt1['task.get']['historyCount'] == 10
+        assert 'goalState' not in saved_rt1['task.get']['task']
+
+        # 65 consecutive agent dependency-block transitions STILL pass dependency_binding after reload!
+        inv = WorkInvocation.__new__(WorkInvocation)
+        inv.service = SimpleNamespace(coordination=SimpleNamespace(task=lambda _sid: {}))
+        expected_active = {'taskId': 'task-big', 'revision': 1, 'status': 'active'}
+        assert inv.dependency_binding(session_1, expected_active) is True
+        assert inv.dependency_binding(reloaded_s1, expected_active) is True
+        assert inv.dependency_binding({'id': 's-1', 'task': saved_rt1['task.get']['task']}, expected_active) is True
+        assert task_binding.dependency_blocked(reloaded_s1['task']) is True
+        assert navigation_waiting.wait_epoch(reloaded_s1['task']) == navigation_waiting.wait_epoch(long_block_task)
+
+        # Browser presentation on reloaded session & runtime matches pre-save contract 100% (all 25 corrections!).
+        raw_pres = browser_demand._task_presentation(long_block_task, 's-1')
+        reloaded_pres = browser_demand._task_presentation(reloaded_s1['task'], 's-1')
+        assert reloaded_pres == raw_pres
+        assert len(reloaded_pres['corrections']) == 25
+
+        raw_ctrl_pres = browser_demand._task_control_presentation(state['runtimeControl']['s-1']['task.get'], 's-1')
+        reloaded_ctrl_pres = browser_demand._task_control_presentation(saved_rt1['task.get'], 's-1')
+        assert reloaded_ctrl_pres == raw_ctrl_pres
+        assert reloaded_ctrl_pres['historyCount'] == 10
+
+        # Legacy untyped blocked task (100 changes, blockProvenance=None) stays dependency_blocked after reload.
+        saved_s2, _ = state_records.load_owner(db, 's-2')
+        reloaded_s2 = json.loads((data_dir / 'artifacts' / (saved_s2['$viewPayload']['$resource'] + '.json')).read_text())
+        assert len(reloaded_s2['task']['changes']) == 100
+        assert task_binding.dependency_blocked(reloaded_s2['task']) is True
+
+        # Re-persisting the reloaded state is byte-identical (idempotent).
+        reloaded_state = {
+            'revision': 1,
+            'sessions': [reloaded_s1, reloaded_s2],
+            'runtimeControl': {'s-1': saved_rt1},
+        }
+        cache2: dict[str, str] = {}
+        projected2 = session_projection.persist(data_dir, reloaded_state, cache2, db=db, references={})
+        refs2 = {row['id']: row for row in projected2['sessions']}
+        assert refs2['s-1']['$viewPayload'] == refs['s-1']['$viewPayload']
 
         # state_records.checkpoint() applies the exact same runtime compaction.
-        state_records.checkpoint(db, {**state, 'sessions': [refs['s-1']]})
+        state_records.checkpoint(db, {**state, 'sessions': [refs['s-1'], refs['s-2']]})
         db.commit()
-        ckpt_raw = db.execute("SELECT value FROM state_records WHERE kind='runtime' AND id='s-1'").fetchone()[0]
-        ckpt_doc = json.loads(ckpt_raw)
-        assert 'history' not in ckpt_doc['task.get']
-        assert ckpt_doc['task.get']['historyCount'] == 10
-        assert 'goalState' not in ckpt_doc['task.get']['task']
+        _, ckpt_rt1 = state_records.load_owner(db, 's-1')
+        assert ckpt_rt1 == saved_rt1
     finally:
         db.close()

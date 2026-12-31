@@ -113,9 +113,6 @@ def wait_epoch(task):
     corrections = corrections[-64:] if isinstance(corrections, list) else []
     correction_revisions = {row.get('revision') for row in corrections
                             if isinstance(row, dict) and type(row.get('revision')) is int}
-    extra_revisions = task.get('correctionRevisions')
-    if isinstance(extra_revisions, list):
-        correction_revisions.update(rev for rev in extra_revisions[-64:] if type(rev) is int)
     for row in reversed(changes[-64:]):
         if not isinstance(row, dict):
             return None

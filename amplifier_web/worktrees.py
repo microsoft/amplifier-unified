@@ -286,13 +286,18 @@ class Worktrees:
 
     def _load_receipt_file(self, path):
         from .session_projection import compact_worktree_handoff
-        st = path.stat()
-        sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+        st_before = path.stat()
+        sig_before = (st_before.st_dev, st_before.st_ino, st_before.st_mtime_ns, st_before.st_ctime_ns, st_before.st_size)
         cached = self._receipt_cache.get(path.name)
-        if cached is not None and cached[0] == sig:
+        if cached is not None and cached[0] == sig_before:
             return copy.deepcopy(cached[1])
         parsed = compact_worktree_handoff(json.loads(path.read_text()))
-        self._receipt_cache[path.name] = (sig, parsed)
+        st_after = path.stat()
+        sig_after = (st_after.st_dev, st_after.st_ino, st_after.st_mtime_ns, st_after.st_ctime_ns, st_after.st_size)
+        if sig_after == sig_before:
+            self._receipt_cache[path.name] = (sig_after, parsed)
+        else:
+            self._receipt_cache.pop(path.name, None)
         return copy.deepcopy(parsed)
 
     def _all_receipts(self):
