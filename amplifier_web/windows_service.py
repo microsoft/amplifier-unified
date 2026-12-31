@@ -1210,7 +1210,8 @@ async def _launch_owned_host(spec, python, restart, *, stop_runs=(), packaged=Fa
             from .windows_files import address, directory
             home = address(spec.data_dir)
             with directory(home / "config/services", owned_root=home, create=False) as pinned:
-                pinned.publish_private("task-launcher-output.log", bytes(tail), replace=True)
+                runtime.rotate_private_log(pinned, runtime.LAUNCHER_LOG)
+                pinned.publish_private(runtime.LAUNCHER_LOG, bytes(tail), replace=True)
 
 
 async def _finish_owned_host(spec, finished, record, stop_runs):
@@ -1314,6 +1315,10 @@ def _serve_host(spec, *, _entry=None):
     entry.stage = "host-log"
     with PrivateLog(spec) as log, redirect_stdout(log), redirect_stderr(log):
         entry.stage = "host-runtime"
+        record = getattr(runner, "record", None)
+        run_tag = f" run={record['run'][:8]}" if isinstance(record, dict) and isinstance(record.get("run"), str) else ""
+        pid_tag = f" pid={record['pid']}" if isinstance(record, dict) and isinstance(record.get("pid"), int) else ""
+        print(f"=== Amplifier host start ({time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}{run_tag}{pid_tag}) ===")
         print("Windowless console for child programs: " + console["status"] + "".join(
             f" {key}={value}" for key, value in console.items()
             if key != "status" and value is not None))

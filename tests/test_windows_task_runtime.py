@@ -996,14 +996,22 @@ def test_stop_reads_the_receipt_while_the_host_writes_its_phases():
 
 def test_private_log_bounds_tail_and_coalesces_writes(monkeypatch):
     from amplifier_web import windows_files
-    snapshots = []
+    files = {}
+    flushes = []
     clock = [100.0]
     monkeypatch.setattr(runtime.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(windows_files, "address", PureWindowsPath)
     class Pinned:
+        def read_private(self, name, *, limit):
+            assert limit == runtime.LOG_LIMIT
+            if name not in files:
+                raise FileNotFoundError(name)
+            return files[name]
         def publish_private(self, name, value, *, replace):
-            assert name == runtime.LOG and replace is True
-            snapshots.append(value)
+            assert replace is True and len(value) <= runtime.LOG_LIMIT
+            files[name] = value
+            if name == runtime.LOG:
+                flushes.append(value)
     @contextmanager
     def directory(path, **kwargs):
         assert path == PureWindowsPath(spec().data_dir) / "config/services"
@@ -1014,15 +1022,155 @@ def test_private_log_bounds_tail_and_coalesces_writes(monkeypatch):
         for _ in range(100):
             assert log.write("x" * 4096) == 4096
             log.flush()
-        assert len(snapshots) == 1  # Initial empty snapshot; no per-line copies.
-        assert len(log._tail) == runtime.LOG_LIMIT
+        # Burst stays coalesced in memory: only the initial empty snapshot ran.
+        assert len(flushes) == 1
+        assert len(log._tail) == 100 * 4096 - 3 * runtime.LOG_LIMIT
+        assert len(log._pending) == 3
         clock[0] += 1
         log.write("café / 日本語\n")
-        assert len(snapshots) == 2
-        assert len(snapshots[-1]) == runtime.LOG_LIMIT
-        assert snapshots[-1].endswith("café / 日本語\n".encode())
+        assert len(flushes) == 2
+        assert len(flushes[-1]) <= runtime.LOG_LIMIT
+        assert flushes[-1].endswith("café / 日本語\n".encode())
+        # All 3 full 128 KiB overflow chunks were persisted into rotated backups .1..3.
+        for index in (1, 2, 3):
+            rotated = files[runtime.rotated_log_name(runtime.LOG, index)]
+            assert len(rotated) == runtime.LOG_LIMIT
+            assert rotated == b"x" * runtime.LOG_LIMIT
         log.write("final")
-    assert snapshots[-1].endswith(b"final") and len(snapshots) == 3
+    assert flushes[-1].endswith(b"final") and len(flushes) == 3
+
+
+def test_private_log_persists_and_rotates_across_restarts(monkeypatch):
+    from amplifier_web import windows_files
+    files = {}
+    clock = [100.0]
+    monkeypatch.setattr(runtime.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(windows_files, "address", PureWindowsPath)
+
+    class Pinned:
+        def read_private(self, name, *, limit):
+            assert limit == runtime.LOG_LIMIT
+            if name not in files:
+                raise FileNotFoundError(name)
+            return files[name]
+
+        def publish_private(self, name, value, *, replace):
+            assert replace is True and len(value) <= runtime.LOG_LIMIT
+            files[name] = value
+
+    @contextmanager
+    def directory(path, **kwargs):
+        assert path == PureWindowsPath(spec().data_dir) / "config/services"
+        assert kwargs["owned_root"] == PureWindowsPath(spec().data_dir)
+        yield Pinned()
+
+    monkeypatch.setattr(windows_files, "directory", directory)
+
+    # Absent logs raise FileNotFoundError cleanly.
+    with pytest.raises(FileNotFoundError):
+        runtime.read_log(spec())
+
+    # Boot 1..6: each restart rotates prior log into .1..4 without truncating history.
+    for boot in range(1, 7):
+        clock[0] += 10
+        with runtime.PrivateLog(spec()) as log:
+            log.write(f"boot-{boot}\n")
+
+    assert files[runtime.LOG] == b"boot-6\n"
+    assert files["task-output.1.log"] == b"boot-5\n"
+    assert files["task-output.2.log"] == b"boot-4\n"
+    assert files["task-output.3.log"] == b"boot-3\n"
+    assert files["task-output.4.log"] == b"boot-2\n"
+    assert "task-output.5.log" not in files
+    assert runtime.read_log(spec()) == "boot-2\nboot-3\nboot-4\nboot-5\nboot-6\n"
+    assert runtime.read_log(spec(), include_rotated=False) == "boot-6\n"
+
+    # Crash loop where a boot writes nothing must preserve prior rotated backups.
+    clock[0] += 10
+    with runtime.PrivateLog(spec()):
+        pass
+    assert files[runtime.LOG] == b""
+    assert files["task-output.1.log"] == b"boot-6\n"
+    clock[0] += 10
+    with runtime.PrivateLog(spec()):
+        pass
+    # Still boot-6 in .1 — empty current log did not shift away good history.
+    assert files["task-output.1.log"] == b"boot-6\n"
+    assert files["task-output.2.log"] == b"boot-5\n"
+    assert runtime.read_log(spec()) == "boot-3\nboot-4\nboot-5\nboot-6\n"
+
+
+def test_rotate_private_log_compacts_gaps_without_stale_duplicates():
+    import hashlib
+    files = {
+        runtime.LOG: b"current\n",
+        "task-output.1.log": b"newer\n",
+        # .2 and .3 intentionally absent
+        "task-output.4.log": b"oldest\n",
+    }
+
+    class Pinned:
+        def read_private(self, name, *, limit):
+            if name not in files:
+                raise FileNotFoundError(name)
+            return files[name]
+
+        def publish_private(self, name, value, *, replace):
+            assert replace is True and len(value) <= runtime.LOG_LIMIT
+            files[name] = value
+
+        def remove_private(self, name, expected_sha256):
+            assert hashlib.sha256(files[name]).hexdigest() == expected_sha256
+            del files[name]
+
+    assert runtime.rotate_private_log(Pinned(), runtime.LOG) is True
+    assert files["task-output.1.log"] == b"current\n"
+    assert files["task-output.2.log"] == b"newer\n"
+    assert files["task-output.3.log"] == b"oldest\n"
+    assert "task-output.4.log" not in files
+
+
+def test_private_log_splits_multibyte_utf8_cleanly_and_bounds_giant_writes(monkeypatch):
+    from amplifier_web import windows_files
+    files = {}
+    clock = [100.0]
+    monkeypatch.setattr(runtime.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(windows_files, "address", PureWindowsPath)
+
+    class Pinned:
+        def read_private(self, name, *, limit):
+            if name not in files:
+                raise FileNotFoundError(name)
+            return files[name]
+
+        def publish_private(self, name, value, *, replace):
+            assert replace is True and len(value) <= runtime.LOG_LIMIT
+            files[name] = value
+
+    @contextmanager
+    def directory(path, **kwargs):
+        yield Pinned()
+
+    monkeypatch.setattr(windows_files, "directory", directory)
+
+    # Straddle the 128 KiB boundary with 3-byte UTF-8 characters ("日").
+    prefix = "a" * (runtime.LOG_LIMIT - 1)
+    with runtime.PrivateLog(spec()) as log:
+        log.write(prefix + "日本語\n")
+    # Every rotated segment and active segment must decode strictly as UTF-8.
+    assert files["task-output.1.log"].decode("utf-8") == prefix
+    assert files[runtime.LOG].decode("utf-8") == "日本語\n"
+    assert runtime.read_log(spec()) == prefix + "日本語\n"
+
+    # A single giant write larger than the full retention window stays bounded and valid UTF-8.
+    files.clear()
+    giant = "日" * (runtime.LOG_LIMIT * 2)  # 6x LOG_LIMIT bytes
+    with runtime.PrivateLog(spec()) as log:
+        log.write(giant)
+    for raw in files.values():
+        assert len(raw) <= runtime.LOG_LIMIT
+        raw.decode("utf-8")
+    assert len(files) == runtime.LOG_ROTATIONS + 1
 
 
 def test_error_classes_whose_text_reaches_status_are_raised_with_fixed_text():

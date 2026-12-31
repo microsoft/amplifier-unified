@@ -2533,6 +2533,64 @@ def test_native_argv_unicode_and_quoting_roundtrip():
         kernel.LocalFree(pointer)
 
 
+def test_owned_launch_rotates_previous_launcher_output_before_replacing(monkeypatch):
+    import asyncio
+    from amplifier_web import windows_files, windows_jobs, windows_task_runtime as runtime
+
+    value = spec(supervised=True)
+    files = {runtime.LAUNCHER_LOG: b"prior launcher failure\n"}
+
+    class Pinned:
+        def read_private(self, name, *, limit):
+            if name not in files:
+                raise FileNotFoundError(name)
+            return files[name]
+
+        def publish_private(self, name, content, *, replace):
+            assert replace is True
+            files[name] = content
+
+    @contextmanager
+    def directory(path, **kwargs):
+        yield Pinned()
+
+    class Stream:
+        def __init__(self, payload):
+            self._chunks = [payload] if payload else []
+
+        async def read(self, size):
+            return self._chunks.pop(0) if self._chunks else b""
+
+    class Owner:
+        tree_empty = True
+        io_finalized = True
+        stdin = SimpleNamespace(close=lambda: None)
+
+        def __init__(self):
+            self.stdout = Stream(b"new launcher failure\n")
+            self.stderr = Stream(b"")
+
+        @classmethod
+        async def start(cls, argv, **kwargs):
+            return cls()
+
+        async def wait(self):
+            return SimpleNamespace(guard_returncode=0, payload_returncode=1, active_processes=0, output_discarded=False)
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(windows_jobs, "WindowsOwnedProcess", Owner)
+    monkeypatch.setattr(runtime, "read", lambda s: None)
+    monkeypatch.setattr(windows_files, "address", PureWindowsPath)
+    monkeypatch.setattr(windows_files, "directory", directory)
+
+    observed, code, failed = asyncio.run(service._launch_owned_host(value, value.python, None))
+    assert (observed, code, failed) == (None, 1, True)
+    assert files[runtime.LAUNCHER_LOG] == b"new launcher failure\n"
+    assert files[runtime.rotated_log_name(runtime.LAUNCHER_LOG, 1)] == b"prior launcher failure\n"
+
+
 @pytest.mark.skipif(os.name != "nt" or os.environ.get("AMPLIFIER_TEST_WINDOWS_TASKS") != "1",
                     reason="Opt-in only: AMPLIFIER_TEST_WINDOWS_TASKS=1 on an interactive Windows test account")
 def test_native_synthetic_task_create_run_exit_remove(tmp_path):

@@ -1516,3 +1516,45 @@ def test_maintenance_skips_full_file_verification_for_status_stop_and_uninstall(
     assert seen == [{}]
 
 
+def test_stop_maintenance_closes_headless_tray_after_confirmed_service_stop(tmp_path, monkeypatch):
+    from amplifier_web import windows_consumer_desktop as desktop, windows_installation, windows_service
+    events = []
+    monkeypatch.setattr(consumer, "installation", lambda root: (root, {}))
+    monkeypatch.setattr(consumer, "environment", lambda *a, **kw: {})
+    monkeypatch.setattr(windows_installation, "owner_notice", lambda text, confirm=False: True)
+    monkeypatch.setattr(windows_service, "command", lambda name, home: events.append(("service", name, home)))
+    monkeypatch.setattr(desktop, "close_tray", lambda root: events.append(("tray", root)) or [42])
+
+    result = asyncio.run(consumer.maintenance(tmp_path, "stop"))
+    assert result == {"ok": True, "operation": "stop", "userDataRetained": True, "installationFilesRetained": True}
+    assert events == [("service", "stop", tmp_path / "app"), ("tray", tmp_path)]
+
+    # Best-effort tray close failure must not turn a confirmed service stop into an error.
+    events.clear()
+    def fail_tray(root):
+        events.append(("tray-fail", root))
+        raise OSError("desktop unavailable")
+    monkeypatch.setattr(desktop, "close_tray", fail_tray)
+    result = asyncio.run(consumer.maintenance(tmp_path, "stop"))
+    assert result["ok"] is True
+    assert events == [("service", "stop", tmp_path / "app"), ("tray-fail", tmp_path)]
+
+    # When service stop fails, tray is NOT closed.
+    events.clear()
+    def fail_service(name, home):
+        events.append(("service-fail", name))
+        raise windows_service.WindowsServiceError("stop failed")
+    monkeypatch.setattr(windows_service, "command", fail_service)
+    monkeypatch.setattr(desktop, "close_tray", lambda root: events.append(("tray", root)))
+    with pytest.raises(consumer.Unfinished):
+        asyncio.run(consumer.maintenance(tmp_path, "stop"))
+    assert events == [("service-fail", "stop")]
+
+    # When user cancels the Stop confirmation, neither service stop nor tray close runs.
+    events.clear()
+    monkeypatch.setattr(windows_installation, "owner_notice", lambda text, confirm=False: False)
+    assert asyncio.run(consumer.maintenance(tmp_path, "stop")) == {"ok": True, "cancelled": True}
+    assert events == []
+
+
+

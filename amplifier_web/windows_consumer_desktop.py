@@ -876,6 +876,33 @@ def close_running(root, *, timeout=10.0, only_headless=False, created_before=Non
     return closed
 
 
+def close_tray(root, *, timeout=10.0, stats=None):
+    """Close this installation's own headless tray desktop process after service stop.
+
+    Protects visible interactive workspace windows (e.g. remote sessions or
+    unsaved drafts) and never closes an ancestor process (such as Tray Quit
+    invoking `service stop`). Delegates to the existing handle-pinned
+    `close_running(only_headless=True)` boundary so interactive windows are
+    never targeted by external window-message broadcasts. Returns closed PIDs,
+    or [] when no desktop client is installed or eligible.
+    """
+    if sys.platform != 'win32':
+        return []
+    root = Path(root)
+    selected = installed(root)
+    if selected is None:
+        return []
+    entrypoint = root / FOLDER / selected['entrypoint']
+    return close_running(
+        root,
+        timeout=timeout,
+        only_headless=True,
+        entrypoint=entrypoint,
+        ignore_passive_overlays=True,
+        stats=stats,
+    )
+
+
 def prepare(root, request, *, pending=None):
     """Selection and live-process refusal happen before Setup starts an effect."""
     from .application_retention import process_references
