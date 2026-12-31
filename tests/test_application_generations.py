@@ -438,3 +438,22 @@ async def test_bootstrap_preflight_budget_covers_consumer_inventory_without_chan
     else:
         assert options['timeout'] == 40
     assert not (tmp_path / 'home/updates/application-active.json').exists()
+
+
+@pytest.mark.parametrize('reason,readable', [
+    ('Duplicate or invalid runtime source identity', False),
+    ('Packaged runtime source bytes changed', None),
+])
+async def test_reader_before_compact_source_roots_is_unsupported_not_a_broken_candidate(tmp_path, reason, readable):
+    from amplifier_web.updates import process
+
+    _, bootstrap, candidate, receipt = isolated_launchers(tmp_path, archive=True)
+    # The on-disk reader of a launcher before 0.145.31 raises this exact refusal (#3230).
+    module = next(bootstrap.rglob('application_generations.py'))
+    module.write_text(f'def verify_candidate(target):\n    raise ValueError({reason!r})\n')
+    python = candidate / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+    if readable is None:
+        with pytest.raises(RuntimeError):
+            await generations.can_read_candidate(process, bootstrap, python, receipt)
+    else:
+        assert await generations.can_read_candidate(process, bootstrap, python, receipt) is readable

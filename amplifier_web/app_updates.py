@@ -627,6 +627,61 @@ async def check(*, channel=None):
         return {**base, 'status': 'check_failed', 'checkStage': 'release_metadata',
                 'checkReason': reason, 'detail': detail}
 
+
+def _candidate_identity(release):
+    return tuple(release.get(key) for key in ('attemptId', 'revision', 'generation'))
+
+
+async def _stable_bootstrap(home):
+    """The environment of the on-disk launcher, which app updates do not replace."""
+    from .consumer_updates import running_runtime
+    def packaged():
+        if running_runtime(home) is None:
+            return None
+        from .consumer_installation import record
+        return Path(record(home)['bootstrap']).resolve()
+    stable = await asyncio.to_thread(packaged)
+    if stable is None:
+        _, _, _, installed = await installed_target()
+        stable = Path(installed.get('installation') or sys.prefix).resolve()
+    return stable
+
+
+async def _bootstrap_can_promote(manager, bootstrap, python, validated, generation):
+    """Ask the on-disk launcher to read this candidate. Selects and replaces nothing.
+
+    False leaves a uv installation its reinstall fallback. A complete payload
+    and Windows have no fallback, so a candidate they cannot select is refused.
+    """
+    from .application_generations import supports, can_read_candidate
+    artifact, consumer = validated.get('artifact'), validated.get('consumerBundle')
+    can_promote = bool(generation and supports(bootstrap))
+    if can_promote and (artifact is not None or consumer is not None):
+        can_promote = await manager.diagnostics.run('bootstrap-artifact-compatibility',
+            can_read_candidate, process, bootstrap, python, validated, home=manager.home)
+    if consumer is not None and not can_promote:
+        error = ValueError('This launcher cannot select a complete payload; update its native installer first.')
+        error.diagnostic_facts = {'reason': 'native-installer-required'}
+        raise error
+    if sys.platform == 'win32' and (not can_promote or (artifact is None and consumer is None)):
+        raise ValueError('Windows updates require an official qualified immutable app generation; '
+                         'the current installation was not replaced.')
+    return can_promote
+
+
+async def _require_launcher_reads(manager, release, candidate, record):
+    """Refuse a payload that the on-disk launcher cannot read before it is offered.
+
+    "Waiting for work" promises an install (#3230).
+    """
+    from .consumer_updates import running_runtime
+    if ((release.get('consumerBundle') or {}).get('kind') != 'composed'
+            and await asyncio.to_thread(running_runtime, manager.home) is None):
+        return  # No installed launcher is bound to this payload; activation decides.
+    await _bootstrap_can_promote(manager, await _stable_bootstrap(manager.home),
+        candidate['prefix'], record, record['generation'])
+
+
 def _require_channel(manager, release):
     from .release_channel_settings import selected
     # A prepared historical receipt keeps its original protocol. New recipe
@@ -648,18 +703,9 @@ async def _composed_bootstrap_ready(home=None):
     """
     from .application_generations import active, bootstrap_identity, supports
     from .host.config import app_home
-    from .consumer_updates import running_runtime
     home = app_home() if home is None else home
-    def read_packaged():
-        selected = active(home)
-        if running_runtime(home) is not None:
-            from .consumer_installation import record
-            return selected, Path(record(home)['bootstrap']).resolve()
-        return selected, None
-    selected, stable = await asyncio.to_thread(read_packaged)
-    if stable is None:
-        _, _, _, installed = await installed_target()
-        stable = Path(installed['installation']).resolve()
+    selected = await asyncio.to_thread(active, home)
+    stable = await _stable_bootstrap(home)
     def check_binding():
         prefix = Path(sys.prefix).resolve()
         if not Path(__file__).resolve().is_relative_to(prefix) or not supports(stable):
@@ -705,13 +751,16 @@ async def stage(manager, *, feature=None, request_id=None):
         manager.diagnostics.record('stage','started')
         try:await _stage(manager, selected=selected, extras=extras)
         except asyncio.CancelledError:raise
-        except Exception:
+        except Exception as error:
             phase=manager.diagnostics.state.get('latest',{}).get('phase','stage')
-            if manager.diagnostics.state.get('latest',{}).get('status')!='failed':manager.diagnostics.record(phase,'failed',errorType='ValueError')
+            reason=getattr(error,'diagnostic_facts',{}).get('reason')
+            if manager.diagnostics.state.get('latest',{}).get('status')!='failed':manager.diagnostics.record(phase,'failed',errorType='ValueError',reason=reason)
             from .safe_update import release_idle_wait
             release_idle_wait(manager.service.state['updates'], result='failed')
             from .update_command_details import guidance
-            await manager.publish(phase='error',error='Application update failed during '+phase.replace('-',' ')+'. The running host was retained.'+
+            from .update_diagnostics import failure_guidance
+            await manager.publish(phase='error',error=failure_guidance({'reason':reason}) if reason=='native-installer-required' else
+                                  'Application update failed during '+phase.replace('-',' ')+'. The running host was retained.'+
                                   guidance(manager.diagnostics.state.get('lastFailure', {})))
             raise
     finally:
@@ -920,12 +969,14 @@ async def _stage_consumer(manager, release, extras):
     manager.diagnostics.sync('candidate-record', write_private, folder/'validated.json', json.dumps(record))
     _require_channel(manager, release)
     await _require_composed_bootstrap(release, manager.home)
+    await _require_launcher_reads(manager, release, candidate, record)
     manager.diagnostics.clear_failure()
     manager.diagnostics.record('stage', 'succeeded', observedVersion=version)
     intent = manager.service.state['updates'].get('applicationIntent')
-    await _publish_staged(manager, {**release, 'attemptId': record['attemptId'],
-        'generation': generation, 'extras': extras,
-        **({'updateIntent': copy.deepcopy(intent)} if intent is not None else {})})
+    staged = {**release, 'attemptId': record['attemptId'], 'generation': generation, 'extras': extras,
+        **({'updateIntent': copy.deepcopy(intent)} if intent is not None else {})}
+    manager._bootstrap_read = _candidate_identity(staged)
+    await _publish_staged(manager, staged)
 
 
 async def _publish_staged(manager, release):
@@ -976,7 +1027,7 @@ async def _activate_serialized(manager, *, force=None):
                 if isinstance(selected,dict) and isinstance(selected.get('requestId'),str):
                     from .app_features import record
                     await record(manager, selected['requestId'], 'error', detail='Feature activation failed validation. No installation was replayed; inspect the update diagnostics.')
-                from .update_diagnostics import exception_facts
+                from .update_diagnostics import exception_facts, failure_guidance
                 last=manager.diagnostics.state.get('latest',{})
                 if last.get('status')!='failed':
                     manager.diagnostics.begin('application',pending.get('revision'),application_extras=pending.get('extras'))
@@ -985,8 +1036,10 @@ async def _activate_serialized(manager, *, force=None):
                 if isinstance(state.get('pendingApp'),dict) and state['pendingApp'].get('generation') and state.get('phase')!='activating':
                     # Preserve the failed generation as evidence, but allow a later
                     # explicit Install to create a new candidate. Never retry effects.
+                    reason=exception_facts(error).get('reason')
                     await manager.publish(phase='error',pendingApp=None,appAvailable=state.get('application',{}).get('status')=='update' if selected else True,
-                        error='The staged application changed or could not be validated. Install again to prepare a new candidate.',
+                        error=failure_guidance({'reason':reason}) if reason=='native-installer-required' else
+                            'The staged application changed or could not be validated. Install again to prepare a new candidate.',
                         detail='The running host and previous candidate evidence were preserved.')
                 raise
     finally:
@@ -1211,7 +1264,19 @@ async def _activate(manager, *, force=None):
         if selected:
             from .app_features import require_preserved_components
             require_preserved_components(graph, host_graph)
+    helper_python=(consumer.python if consumer is not None else
+        marker.parent/'tools/amplifier-unified'/('Scripts/python.exe' if os.name=='nt' else 'bin/python'))
     if force is None:
+        # Active work is about to be waited for: refuse first what this launcher
+        # cannot select (#3230). The check after the wait stays authoritative,
+        # so one proof per candidate is enough here.
+        if (consumer is not None and manager.app_busy()
+                and getattr(manager, '_bootstrap_read', None) != _candidate_identity(release)):
+            manager.diagnostics.begin('application',revision,validated.get('attemptId') or release.get('attemptId'),
+                                      application_extras=release.get('extras'))
+            await _bootstrap_can_promote(manager, await _stable_bootstrap(manager.home),
+                                         helper_python, validated, generation)
+            manager._bootstrap_read = _candidate_identity(release)
         from .update_drain import prepare
         if not await prepare(manager, release):
             return
@@ -1222,8 +1287,6 @@ async def _activate(manager, *, force=None):
     previous_artifact = artifact_context(manager)
     if previous_artifact is not None:
         previous['artifact'] = previous_artifact
-    helper_python=(consumer.python if consumer is not None else
-        marker.parent/'tools/amplifier-unified'/('Scripts/python.exe' if os.name=='nt' else 'bin/python'))
     if not helper_python.is_file():
         raise ValueError('The validated app environment is missing; stage the release again')
     if graph is not None:
@@ -1236,19 +1299,9 @@ async def _activate(manager, *, force=None):
         from .application_generations import bootstrap_identity
         if bootstrap_identity(helper_python.parent.parent) != validated.get('installation'):
             raise ValueError('The qualified application installation changed')
-    from .application_generations import active, supports, can_read_candidate
+    from .application_generations import active
     bootstrap = Path(previous['installation']) if previous.get('installation') else Path(sys.prefix)
-    can_promote = bool(generation and supports(bootstrap))
-    if can_promote and (artifact is not None or consumer is not None):
-        can_promote = await manager.diagnostics.run('bootstrap-artifact-compatibility',
-            can_read_candidate, process, bootstrap, helper_python, validated, home=manager.home)
-    if consumer is not None and not can_promote:
-        error = ValueError('This launcher cannot select a complete payload; update its native installer first.')
-        error.diagnostic_facts = {'reason': 'native-installer-required'}
-        raise error
-    if sys.platform == 'win32' and (not can_promote or (artifact is None and consumer is None)):
-        raise ValueError('Windows updates require an official qualified immutable app generation; '
-                         'the current installation was not replaced.')
+    can_promote = await _bootstrap_can_promote(manager, bootstrap, helper_python, validated, generation)
     if force is not None:
         if not can_promote:
             raise ValueError('Force restart requires a qualified immutable application generation. Wait for work to finish on this installation.')

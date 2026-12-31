@@ -175,3 +175,164 @@ async def test_stage_runs_cold_cache_runtime_checks_off_event_loop(managed, tmp_
     for key, threads in observed.items():
         assert threads, f'{key} was not called'
         assert all(tid != loop_thread for tid in threads), f'{key} ran on the event loop'
+
+
+def prepared_payload(promoted, monkeypatch):
+    """Turn the prepared candidate into a complete payload; return its interpreter and graph."""
+    manager = promoted.manager
+    pending = manager.service.state['updates']['pendingApp']
+    folder = generations.directory(manager.home, pending['revision'], pending['generation'])
+    marker = folder / 'validated.json'
+    record = json.loads(marker.read_text())
+    record.pop('artifact', None)
+    record.pop('installation', None)
+    delivery = {'url': f"{app_updates.SOURCE}/releases/download/v{record['version']}/amplifier-unified-{record['version']}-linux-aarch64.zip",
+                'sha256': '1' * 64, 'manifestSha256': '2' * 64, 'target': 'linux-aarch64'}
+    record['consumerBundle'] = pending['consumerBundle'] = delivery
+    graph = copy.deepcopy(record['componentGraph'])
+    for row in graph:
+        row.pop('delivery', None)
+    record['componentGraph'] = graph
+    record['componentDigest'] = app_updates.components.digest(graph)
+    marker.write_text(json.dumps(record))
+    python = folder / 'payload/python/bin/python3.13'
+    python.parent.mkdir(parents=True)
+    python.touch()
+    runtime = SimpleNamespace(folder=folder / 'payload', python=python, environment=lambda: {})
+    monkeypatch.setattr(consumer_updates, 'selected_runtime', lambda *args, **kwargs: runtime)
+
+    async def read(*args):
+        return graph
+
+    monkeypatch.setattr(consumer_updates, 'read_graph', read)
+    return python
+
+
+def record_drain_admission(monkeypatch, events):
+    from amplifier_web import update_drain
+    original = update_drain.prepare
+
+    async def prepare(manager, release):
+        events.append('drain')
+        return await original(manager, release)
+
+    monkeypatch.setattr(update_drain, 'prepare', prepare)
+
+
+async def test_unreadable_payload_is_refused_before_the_active_work_wait(promoted, monkeypatch):
+    manager, service = promoted.manager, promoted.service
+    prepared_payload(promoted, monkeypatch)
+    events = []
+    record_drain_admission(monkeypatch, events)
+    monkeypatch.setattr(generations, 'can_read_candidate', AsyncMock(return_value=False))
+    service._session()['status'] = 'working'
+    assert manager.app_busy()
+
+    with pytest.raises(ValueError, match='launcher cannot select'):
+        await app_updates.activate(manager)
+
+    state = service.state['updates']
+    assert events == []
+    assert state['phase'] == 'error' and state['pendingApp'] is None
+    assert 'Re-run the Amplifier installer' in state['error']
+    assert manager.diagnostics.state['lastFailure']['reason'] == 'native-installer-required'
+    assert not state.get('drain') and not state.get('pendingReplacement') and not state.get('pendingRestart')
+    assert generations.active(manager.home) is None and not work_paused(service.state)
+    assert service._session()['status'] == 'working'
+    assert not promoted.probe_calls
+    promoted.restart.assert_not_awaited()
+
+
+async def test_readable_payload_is_proven_once_then_waits_for_work(promoted, monkeypatch):
+    manager, service = promoted.manager, promoted.service
+    python = prepared_payload(promoted, monkeypatch)
+    promoted.candidate_failure = None
+    events = []
+    record_drain_admission(monkeypatch, events)
+
+    async def read_candidate(*args, **kwargs):
+        events.append('compatibility')
+        return True
+
+    monkeypatch.setattr(generations, 'can_read_candidate', read_candidate)
+    status = service._session()['status']
+    service._session()['status'] = 'working'
+    pending = copy.deepcopy(service.state['updates']['pendingApp'])
+
+    await app_updates.activate(manager)
+    await app_updates.activate(manager)  # The next idle tick asks the same candidate again.
+
+    assert events == ['compatibility', 'drain', 'drain']
+    state = service.state['updates']
+    assert state['phase'] == 'app-staged' and state['pendingApp'] == pending
+    assert not state.get('pendingReplacement') and generations.active(manager.home) is None
+    promoted.restart.assert_not_awaited()
+
+    service._session()['status'] = status
+    events.clear()
+    await app_updates.activate(manager)
+    # The check after the wait stays authoritative for the actual selection.
+    assert events == ['drain', 'compatibility']
+    assert promoted.probe_calls == [python]
+    promoted.restart.assert_awaited_once_with(manager)
+
+
+@pytest.mark.parametrize('readable', [False, True])
+async def test_staging_offers_only_a_payload_that_the_launcher_reads(managed, monkeypatch, tmp_path, readable):
+    from amplifier_web import release_channels
+    from test_release_channels import recipe
+
+    manager, service = managed.manager, managed.service
+    prefix = tmp_path / 'installed'
+    site = prefix / 'lib/python3.13/site-packages'
+    (site / 'amplifier_web').mkdir(parents=True)
+    (site / 'amplifier_web/application_generations.py').touch()
+    selected = recipe()
+    delivery = release_channels.delivery({'recipe': selected})
+    service.state['updates']['application'] = {'status': 'update', 'latest': selected['version'],
+        'revision': selected['revision'], 'consumerBundle': delivery}
+    monkeypatch.setattr(app_updates, '_composed_bootstrap_ready', AsyncMock(return_value=True))
+    monkeypatch.setattr(consumer_updates, 'download', AsyncMock(return_value=tmp_path / 'download'))
+
+    async def stage_candidate(home, archive, *, delivery, revision, version, generation, **kwargs):
+        folder = generations.directory(home, revision, generation)
+        folder.mkdir(parents=True)
+        return {'revision': revision, 'generation': generation, 'version': version, 'extras': ['tui'],
+                'consumerBundle': delivery, 'componentGraph': [], 'componentDigest': 'd' * 64,
+                'folder': folder, 'prefix': folder / 'payload/python'}
+
+    monkeypatch.setattr(consumer_updates, 'stage_candidate', stage_candidate)
+    launcher_calls = []
+
+    async def process(*args, **kwargs):
+        launcher_calls.append(str(args[0]))
+        return 'compatible\n' if readable else 'unsupported\n'
+
+    monkeypatch.setattr(app_updates, 'process', process)
+    phases = []
+    publish = service._publish_changes
+
+    def observe(*args, **kwargs):
+        phases.append(service.state['updates'].get('phase'))
+        return publish(*args, **kwargs)
+
+    monkeypatch.setattr(service, '_publish_changes', observe)
+    events = []
+    record_drain_admission(monkeypatch, events)
+    service._session()['status'] = 'working'
+
+    if not readable:
+        with pytest.raises(ValueError, match='launcher cannot select'):
+            await app_updates.stage(manager)
+        state = service.state['updates']
+        assert state['phase'] == 'error' and not state.get('pendingApp')
+        assert 'app-staged' not in phases
+        assert 'Re-run the Amplifier installer' in state['error']
+        assert manager.diagnostics.state['lastFailure']['reason'] == 'native-installer-required'
+    else:
+        await app_updates.stage(manager)
+        assert service.state['updates']['phase'] == 'app-staged'
+    assert launcher_calls == [str(prefix / 'bin/python')]
+    assert events == []
+    assert service._session()['status'] == 'working'
+    assert not service.state['updates'].get('drain') and not service.state['updates'].get('pendingReplacement')

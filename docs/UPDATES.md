@@ -505,6 +505,11 @@ application generation is `0.145.31+`. Keep `DEFAULT_COMPACT_ROOTS = False` in
 `scripts/consumer_runtime_sources.py` until existing launchers migrate to a
 `0.145.31+` `bootstrap/python`.
 
+The on-disk launcher reads a complete payload when the payload is staged, and
+again before any wait for active work. A payload that it cannot read is refused
+there: it is not offered as ready, active work continues and the running app is
+unchanged.
+
 Available updates are listed immediately at the top of Settings. The application has its own card showing the installed version even before the first check, plus the latest published release after a successful check. The complete source inventory is behind **Show all sources**; failed checks are called out separately. Successfully installed application releases are removed from the pending count on restart. An installation newer than the published release is identified explicitly; application updates follow stable GitHub Releases, not every commit on main.
 
 Automatic update checks default to every **4 hours**. Under **Update preferences**, choose every **1 hour**, **4 hours**, **8 hours**, or **daily**. Existing saved schedules remain unchanged on upgrade, including the previous daily default and older 6-hour or weekly choices. Older choices are shown with an explanation until replaced. Resetting app settings restores the 4-hour check interval while leaving automatic installation off.

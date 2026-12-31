@@ -222,6 +222,7 @@ async def test_stage_consumer_throttles_progress_transitions_to_validating_and_f
 
     monkeypatch.setattr(app_updates.review_mode, "require_public_host", lambda _v: None)
     monkeypatch.setattr(app_updates, "_require_composed_bootstrap", lambda *_a, **_k: asyncio.sleep(0))
+    monkeypatch.setattr(app_updates, "_require_launcher_reads", lambda *_a, **_k: asyncio.sleep(0))
     monkeypatch.setattr(app_updates, "_require_channel", lambda *_a, **_k: None)
     monkeypatch.setattr(app_updates.components, "installed_graph", lambda: [])
     monkeypatch.setattr(app_updates.components, "digest", lambda _g: "d" * 64)

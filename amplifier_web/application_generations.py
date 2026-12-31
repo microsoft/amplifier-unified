@@ -7,6 +7,7 @@ of reinstalling the already-tested packages into the serving environment.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from contextlib import contextmanager
 import json
@@ -426,8 +427,15 @@ readable = not (sys.platform == "win32" and sys.argv[4] and
 if verify is None or not readable:
  print("unsupported")
 else:
- verify({"prefix": Path(sys.argv[1]), "folder": Path(sys.argv[2]), "componentDigest": sys.argv[3]})
- print("compatible")
+ try:
+  verify({"prefix": Path(sys.argv[1]), "folder": Path(sys.argv[2]), "componentDigest": sys.argv[3]})
+ except ValueError as error:
+  # Readers before 0.145.31 refuse compact runtime/<8 hex> source roots (#3230).
+  if str(error) != "Duplicate or invalid runtime source identity":
+   raise
+  print("unsupported")
+ else:
+  print("compatible")
 '''
     consumer = validated.get("consumerBundle")
     folder = directory(home, validated['revision'], validated['generation']) if consumer and home else Path(python).parent.parent.parent.parent
@@ -435,7 +443,8 @@ else:
     launcher = Path(bootstrap) / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
     if consumer and (Path(bootstrap).parent / 'bundle.json').is_file():
         from .consumer_installation import baseline_runtime
-        launcher = baseline_runtime(home).python
+        # Hashes the whole installed payload. Active work shares this loop.
+        launcher = (await asyncio.to_thread(baseline_runtime, home)).python
     # A consumer bootstrap verifies the complete payload before its 30s graph
     # probe. A managed Windows inventory of 20,509 files took 223s; allow twice
     # that observed scan plus the graph and startup, without assuming faster IO.
