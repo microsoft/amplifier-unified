@@ -1,5 +1,6 @@
 """Native session references with compatibility aliases for existing app rows."""
 import uuid
+from .conversation_participants import native_execution_id
 from .session_files import project_slug
 
 
@@ -10,7 +11,7 @@ ID_ACTIONS = {'feedback.excerpt.review', 'feedback.excerpt.stage', 'session.sele
 
 
 def native_id(row):
-    return row.get('nativeIdentity') or row.get('runtimeSessionId') or row['id']
+    return native_execution_id(row, prefer_native_identity=True) or row['id']
 
 
 def project(row):

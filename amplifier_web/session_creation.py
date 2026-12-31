@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import uuid
 
+from .conversation_participants import native_execution_id
 from .errors import AppError
 from .host.config import MissingConfiguredEnvironment, as_dict, expand_environment, merge, write_private
 from .managed_chats import is_managed
@@ -24,7 +25,7 @@ def source_settings(service, source, plan):
     """
     from .host.config import HostConfig, read_config
     from .host.components import declarations
-    identity = source.get('runtimeSessionId') or source['id']
+    identity = native_execution_id(source) or source['id']
     scoped = read_yaml(settings_paths(source['workspace'], session_id=identity)['session'])
     selected = HostConfig(service.data_dir, source['workspace'], scoped, service.data_dir).module_sources
     used = {row['module'] for row in declarations(plan) if isinstance(row, dict) and 'module' in row}
@@ -399,7 +400,7 @@ def _validate_denied_environment(denied):
 
 def scheduled_controls(service, source, *, selection):
     """Copy only lightweight user controls and per-chat file denials, never compiled mount plans."""
-    identity = source.get('runtimeSessionId') or source['id']
+    identity = native_execution_id(source) or source['id']
     state_path = service.data_dir / 'sessions' / identity / 'control-state.json'
     state = json.loads(state_path.read_text()) if state_path.exists() else {}
     controls = {key: copy.deepcopy(state[key]) for key in ('configurator', 'mode', 'budget') if key in state}
@@ -428,7 +429,7 @@ def _project_host_policy(service, session, plan):
     execution_workspace = session.get('workingDirectory') or workspace
     if not Path(execution_workspace).expanduser().exists():
         execution_workspace = workspace
-    identity = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
+    identity = native_execution_id(session) or session['id']
     from types import SimpleNamespace
     from .host.config import read_config
     from .host.session import _apply_host_policy, _expand_module_configuration, _retire_control_plan
@@ -461,7 +462,7 @@ def _project_host_policy(service, session, plan):
 
 
 def template(service, source):
-    identity = source.get('runtimeSessionId') or source['id']
+    identity = native_execution_id(source) or source['id']
     directory = service.data_dir / 'sessions' / identity
     effective = directory / 'effective-configuration.json'
     override = directory / 'configuration.json'
@@ -544,7 +545,7 @@ def prepare(service, args, origin, caller_session_id, *, prepared_identity=None)
 
 def apply(service, target, config):
     if config is None: return
-    identity = target.get('runtimeSessionId') or target['id']
+    identity = native_execution_id(target) or target['id']
     directory = service.data_dir / 'sessions' / identity
     if 'plan' in config:
         sources = config.get('sourceSettings')

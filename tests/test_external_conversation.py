@@ -1078,9 +1078,9 @@ async def test_external_view_persists_via_sqlite_payload_without_sidecar_and_reu
     put_calls = []
     real_put_prepared = resource_files.put_prepared
 
-    def spy_put_prepared(db, prepared):
-        put_calls.append(prepared.digest)
-        return real_put_prepared(db, prepared)
+    def spy_put_prepared(db, prepared, **kwargs):
+        put_calls.append(prepared.identity)
+        return real_put_prepared(db, prepared, **kwargs)
 
     monkeypatch.setattr(resource_files, 'put_prepared', spy_put_prepared)
     app._save(session_ids={sid})
@@ -1092,6 +1092,7 @@ async def test_external_view_persists_via_sqlite_payload_without_sidecar_and_reu
 
 
 async def test_external_legacy_view_json_hydrates_read_only_and_promotes_to_sqlite_payload(app_factory, tmp_path):
+    from contextlib import closing
     import sqlite3
     from amplifier_web import cold_display, state_records
 
@@ -1111,7 +1112,7 @@ async def test_external_legacy_view_json_hydrates_read_only_and_promotes_to_sqli
     legacy_file.parent.mkdir(parents=True, exist_ok=True)
     legacy_text = json.dumps(legacy_payload, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
     legacy_file.write_text(legacy_text, encoding='utf-8')
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn:
         raw = conn.execute("SELECT value FROM state_records WHERE kind='session' AND id=?", (sid,)).fetchone()[0]
         legacy_descriptor = {k: v for k, v in json.loads(raw).items() if k != '$viewPayload'}
         conn.execute(
