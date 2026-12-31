@@ -1005,6 +1005,9 @@ async def test_provider_count_diagnostics_reach_real_context_intelligence_captur
                      for _ in outcomes]
         assert transport_violations == [], transport_violations
         assert decisions[:3] == [None, None, None]
+        # The host suite locks an earlier provider; the native lane runs current
+        # source, which also reports the 1M window selected above.
+        assert decisions[3].pop('context_window_tokens', 1_000_000) == 1_000_000
         assert decisions[3] == {
             'estimated_input_tokens': 123 + 4096,
             'input_limit_tokens': LIMIT,

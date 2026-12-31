@@ -41,7 +41,10 @@ async def test_voice_waits_for_retained_configuration_recovery(tmp_path, pending
     session.update(configurationBusy=False, pendingConfiguration=pending)
     before = copy.deepcopy(session)
     try:
-        with pytest.raises(AppError, match='reconciling conversation settings') as error:
+        # A failed change names its recovery actions; a queued one asks to wait.
+        refusal = ('remain unresolved; recover or cancel' if pending['phase'] == 'error'
+                   else 'reconciling conversation settings')
+        with pytest.raises(AppError, match=refusal) as error:
             await service.voice_delegate('Inspect the project', 'voice:open-call:configuration', session['id'])
         assert error.value.status == 409
         assert session == before and not runtime.sent

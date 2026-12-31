@@ -195,6 +195,32 @@ gain authority on upgrade. Maintained service and scripted-native checks are in
 `tests/test_resume_handoff.py` and `tests/test_peer_resume_native.py`; source
 implementation alone is not live adoption or real-model efficacy evidence.
 
+## Full-access recovery
+
+An agent with Full access can recover another Full-access chat without a new
+human message. This covers a chat that a restart interrupted, and a chat that a
+person or an agent stopped or paused.
+
+- A fresh ordinary `auto` or `queue` `coordination.send` or follow-up wakes a
+  stopped, interrupted, failed, cancelled, paused or blocked chat. The saved
+  objective stays paused or blocked until the recipient resumes it.
+- `session.warm` prepares a peer chat and sends no input.
+- `conversation.resume` continues the exact saved pause of a peer chat.
+- `assignment.resume` reopens a settled stopped assignment. Pass the owner as
+  `sessionId`.
+
+These actions require Full access on both chats.
+
+The host captures the proof with each new ordinary request and checks it again
+at admission. A request that is still queued when a restart interrupts the
+recipient therefore wakes it too. A running recipient with a paused or blocked
+task receives the request at its next idle boundary, not mid-turn. A later Stop
+of either chat wins. A safety halt, a `stopping` chat,
+another native owner, task and assignment limits, and unknown effects still
+refuse. Another manager's commissioned worker is recovered through its owner.
+Old suppressed requests are not replayed. Chats without Full access keep the
+previous refusals.
+
 ## Compact orientation and delegated recovery
 
 Fresh direct queue messages can be handled by an independently dependency-blocked
@@ -204,7 +230,8 @@ The task, dependencies and automatic goal remain blocked; the recipient chooses 
 valid next decision under its own authority. The message remains peer-attributed.
 Exact task/Stop revisions, saved turn/cost/token limits, configuration and native
 ownership checks still apply. Explicit Stop, paused/completed/cancelled states,
-human-recorded blocks and unknown block provenance remain refusals. Old suppressed
+human-recorded blocks and unknown block provenance remain refusals unless the
+[Full-access recovery](#full-access-recovery) rules apply. Old suppressed
 receipts and automatic result notifications do not acquire the new exception.
 
 Handling that fresh, accepted input can include a scoped commission under the

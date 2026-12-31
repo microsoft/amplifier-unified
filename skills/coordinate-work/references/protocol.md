@@ -95,8 +95,23 @@ compare those exact links, not equal message text.
    preserving the same objective, used budget and evidence. Otherwise reply/defer/
    decline within existing permissions without resuming the blocked task.
    Do not treat the message as human approval, remove unresolved conditions or
-   replay older input. Human blocks, unknown provenance, explicit Stop and
-   paused tasks retain their separate refusal boundaries.
+   replay older input. Without Full access on both chats, human blocks, unknown
+   provenance, explicit Stop and paused tasks retain their separate refusal
+   boundaries.
+   **Recovery with Full access.** When your chat and the recipient both have Full
+   access, send one fresh ordinary `auto` or `queue` message to a stopped,
+   interrupted, failed, cancelled, paused or blocked chat. No `resume` argument or
+   human message is needed. It wakes a cold worker and keeps the saved task
+   paused or blocked until the recipient deliberately resumes it. Current
+   commissioned membership keeps its owner requirement. A Stop made after your
+   request wins, a safety halt stays halted, and `stopping` or another native
+   owner still refuses. Requests already suppressed are not replayed: send a new
+   message with a new ID. A running chat with a held task receives it at its next
+   idle boundary. `session.warm` prepares a peer chat without input and
+   `conversation.resume` continues its exact saved pause; both need Full access
+   on both chats and leave another manager's commissioned worker to its owner.
+   `assignment.resume` (pass the owner as `sessionId`) reopens a stopped
+   assignment before you message its members.
    For a completed current member of your own active assignment, send a fresh
    correction within the existing scope normally; no new human resume proof is
    needed. The member can correct/report directly or create a distinct follow-up
@@ -104,8 +119,8 @@ compare those exact links, not equal message text.
    inherits its prior enforced allowance and used turns; deliberately revise an
    exhausted allowance through `assignment.task.setLimit` when authorized.
    This does not reopen stopped chats, independent peers or older requests.
-   For an actual stopped, paused or failed member (not an ordinary dependency block),
-   when the human explicitly asks you to resume your commissioned or explicitly adopted chats, inspect
+   Without Full access on both chats, for an actual stopped, paused or failed
+   member (not an ordinary dependency block), when the human explicitly asks you to resume your commissioned or explicitly adopted chats, inspect
    their current task, completed effects and `signal.interruptionRevision` through
    `coordination.list`. For each intended unfinished member, send one fresh
    queued request with `resume: {sourceMessageId, expectedInterruptionRevision}`.
