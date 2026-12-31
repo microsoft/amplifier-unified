@@ -14,6 +14,7 @@ import sys
 
 import pytest
 from aiohttp import web
+from filelock import FileLock
 
 from amplifier_web import cli, consumer_setup as entry, consumer_setup_operations as operations
 from amplifier_web import consumer_installation as installation, consumer_setup_discovery as discovery
@@ -646,6 +647,220 @@ async def test_deletion_follows_the_validated_folder_not_its_name(fresh, user, m
     with pytest.raises(ValueError, match="replacement was kept"):
         operations.rollback(operation)
     assert (root / "workspace/precious").read_text() == "keep me" and outside.is_dir()
+    # A mismatch in the last folder is found before the first one is touched.
+    assert (root / "bootstrap/bundle.json").is_file() and (root / "app/config/server.yaml").is_file()
+
+
+@linux_only
+@pytest.mark.parametrize("change, survivor", [
+    ("new-file", "workspace/precious"), ("new-nested-file", "app/config/precious"),
+    ("new-folder", "shared/precious/note"), ("new-link", "workspace/link"),
+    ("new-program-file", "bootstrap/python/precious"), ("changed-file", "app/config/server.yaml"),
+])
+async def test_only_validated_entries_are_deleted(fresh, user, monkeypatch, tmp_path, change, survivor):
+    """Entries appearing or changing inside a pinned folder after validation are kept."""
+    root, request = fresh
+    operation = await failed_start(request, monkeypatch)
+    register(root)
+    await run_host(root, monkeypatch)
+    def uninstall(home, **kwargs):
+        target = root / survivor
+        if change == "new-folder":
+            target.parent.mkdir()
+        if change == "new-link":
+            target.symlink_to(tmp_path)
+        else:
+            target.write_text("keep me")
+    monkeypatch.setattr(services, "uninstall", uninstall)
+    with pytest.raises(ValueError, match="kept"):
+        operations.rollback(operation)
+    assert os.path.lexists(root / survivor) and (root / operations.RECORD).is_file()
+    if change != "new-link":
+        assert (root / survivor).read_text() == "keep me"
+
+
+@linux_only
+async def test_a_file_arriving_during_removal_keeps_its_folder(fresh, user, monkeypatch):
+    root, request = fresh
+    operation = await failed_start(request, monkeypatch)
+    real = os.unlink
+    def unlink(name, *, dir_fd=None):
+        real(name, dir_fd=dir_fd)
+        if name == "identity.json":  # Inside app/portability, while it is being emptied.
+            (root / "app/portability/precious").write_text("keep me")
+    await run_host(root, monkeypatch)
+    monkeypatch.setattr(os, "unlink", unlink)
+    with pytest.raises(ValueError, match="new files were kept"):
+        operations.rollback(operation)
+    assert (root / "app/portability/precious").read_text() == "keep me"
+
+
+# Caches and database sidecars
+
+def change_database(path, statement, *values):
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(statement, values)
+
+
+def edit_project(root, **changes):
+    path = root / "app/native-catalog.sqlite3"
+    with closing(sqlite3.connect(path)) as db, db:
+        value = json.loads(db.execute("SELECT value FROM native_projects").fetchone()[0])
+        value["workspace"].update(changes)
+        db.execute("UPDATE native_projects SET value=?", (json.dumps(value),))
+
+
+DIAGNOSTICS, CATALOG = "app/diagnostics/events.sqlite3", "app/native-catalog.sqlite3"
+USED_CACHES = {
+    "action-record": lambda root: change_database(root / DIAGNOSTICS,
+        "INSERT INTO records(id,stream,event) VALUES('one','app','app:action')"),
+    "chat-record": lambda root: change_database(root / DIAGNOSTICS,
+        "INSERT INTO records(id,stream,event) VALUES('one','conversation','prompt:submit')"),
+    "delivery": lambda root: change_database(root / DIAGNOSTICS,
+        "INSERT INTO deliveries(record_id,destination) VALUES('one','mine')"),
+    "unknown-table": lambda root: (change_database(root / DIAGNOSTICS, "CREATE TABLE mine(value)"),
+                                   change_database(root / DIAGNOSTICS, "INSERT INTO mine VALUES(1)")),
+    "chat-row": lambda root: change_database(root / CATALOG,
+        "INSERT INTO native_rows(namespace,project,identity,value) VALUES('n','p','i','{}')"),
+    "other-project": lambda root: edit_project(root, path="/srv/mine"),
+    "project-with-chats": lambda root: edit_project(root, sessionCount=1),
+    "named-chat-file": lambda root: change_database(root / CATALOG,
+        "UPDATE native_files SET value=?", json.dumps([[1, 2, 3], {"name": "mine"}, False])),
+    "foreign-chat-file": lambda root: change_database(root / CATALOG,
+        "UPDATE native_file_sources SET path=? WHERE path LIKE '%context-intelligence%'",
+        str(root / "shared/projects/p/sessions/native/metadata.json")),
+}
+
+
+@linux_only
+@pytest.mark.parametrize("use", USED_CACHES)
+async def test_used_caches_are_never_deleted(fresh, user, monkeypatch, use):
+    root, request = fresh
+    operation = await failed_start(request, monkeypatch)
+    unit = register(root)
+    await run_host(root, monkeypatch)
+    USED_CACHES[use](root)
+    user.calls.clear()
+    before = tree(root)
+    with pytest.raises(ValueError, match="saved work or settings"):
+        operations.rollback(operation)
+    assert tree(root) == before and unit.exists() and user.calls == []
+
+
+@linux_only
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+@pytest.mark.parametrize("database", [DIAGNOSTICS, CATALOG, "app/recall.sqlite3"])
+async def test_an_orphan_sidecar_keeps_the_installation(fresh, user, monkeypatch, database, suffix):
+    root, request = fresh
+    operation = await failed_start(request, monkeypatch)
+    unit = register(root)
+    await run_host(root, monkeypatch)
+    for path in (root / database).parent.glob(Path(database).name + "*"):
+        path.unlink()
+    (root / (database + suffix)).write_text("keep me")
+    user.calls.clear()
+    with pytest.raises(ValueError, match=f"saved work or settings.*{database}{suffix}"):
+        operations.rollback(operation)
+    assert (root / (database + suffix)).read_text() == "keep me" and unit.exists() and user.calls == []
+
+
+# A rollback which already started stays retryable
+
+def assert_rolling_back(root, observed):
+    assert observed["status"] == "unknown" and "started but not finished" in observed["message"]
+    assert not observed["canActivate"] and not observed["canStart"]
+    saved = installation._read(root / operations.RECORD)
+    assert saved["rollbackStarted"] is True and "installCompleted" not in saved
+
+
+def fail_after_stop(monkeypatch):
+    real = reset.assert_no_processes
+    def busy(*args):
+        raise RuntimeError("Amplifier is still closing")
+    monkeypatch.setattr(reset, "assert_no_processes", busy)
+    return lambda: monkeypatch.setattr(reset, "assert_no_processes", real)
+
+
+@linux_only
+async def test_a_failure_after_the_service_stop_can_be_retried(fresh, user, monkeypatch):
+    root, request = fresh
+    operation = await failed_start(request, monkeypatch)
+    register(root)
+    recover = fail_after_stop(monkeypatch)
+    with pytest.raises(RuntimeError, match="still closing"):
+        operations.rollback(operation)
+    assert user.state["value"] == "stopped"
+    # The service that rollback stopped must not now read as a finished installation.
+    monkeypatch.setattr(entry, "_observe", observation(False, "stopped"))
+    assert_rolling_back(root, await operations.observe(operation))
+    assert_rolling_back(root, await operations.discover(root))
+    recover()
+    result = operations.rollback(operation)
+    assert result["rootRemoved"] and result["serviceRemoved"] and not root.exists()
+
+
+@linux_only
+async def test_a_started_rollback_is_never_activated_and_still_protects_data(fresh, user, monkeypatch):
+    root, request = fresh
+    prepared = await operations.request({**request, "startup": True})
+    register(root)
+    recover = fail_after_stop(monkeypatch)
+    with pytest.raises(RuntimeError):
+        operations.rollback(prepared["operation"])
+    recover()
+    monkeypatch.setattr(entry, "_start", lambda *a: pytest.fail("Activated a removal"))
+    assert_rolling_back(root, await operations.activate(prepared["operation"]))
+    assert_rolling_back(root, await operations.request(request | {"startup": True}))
+    (root / "workspace").mkdir(exist_ok=True)
+    (root / "workspace/late.txt").write_text("keep me")
+    with pytest.raises(ValueError, match="saved work or settings"):
+        operations.rollback(prepared["operation"])
+    assert (root / "workspace/late.txt").read_text() == "keep me"
+
+
+@linux_only
+@pytest.mark.parametrize("refusal", ["user-data", "customized-unit"])
+async def test_a_refused_rollback_records_nothing(fresh, user, monkeypatch, refusal):
+    root, request = fresh
+    operation = await failed_start(request, monkeypatch)
+    unit = register(root)
+    if refusal == "user-data":
+        (root / "workspace").mkdir(exist_ok=True)
+        (root / "workspace/mine").write_text("keep me")
+    else:
+        unit.write_text(unit.read_text().replace(" serve\n", " serve --port 9999\n"))
+    before = (root / operations.RECORD).read_bytes()
+    with pytest.raises(ValueError, match="kept"):
+        operations.rollback(operation)
+    assert (root / operations.RECORD).read_bytes() == before
+
+
+class Interrupted(BaseException):
+    """The process ended: nothing may tidy up after it."""
+
+
+@linux_only
+@pytest.mark.parametrize("last", [
+    "fixture.txt", "app.sqlite3-wal", "app.sqlite3", "consumer-network.json", "server.yaml",
+    "events.jsonl", installation.RECORD,
+])
+async def test_an_interrupted_removal_is_finished_by_a_retry(fresh, user, monkeypatch, last):
+    root, request = fresh
+    operation = await failed_start(request, monkeypatch)
+    register(root)
+    await run_host(root, monkeypatch)
+    real = os.unlink
+    def unlink(name, *, dir_fd=None):
+        real(name, dir_fd=dir_fd)
+        if name == last and dir_fd is not None:
+            raise Interrupted
+    monkeypatch.setattr(os, "unlink", unlink)
+    with pytest.raises(Interrupted):
+        operations.rollback(operation)
+    monkeypatch.setattr(os, "unlink", real)
+    monkeypatch.setattr(entry, "_observe", observation(False, "stopped"))
+    assert_rolling_back(root, await operations.observe(operation))
+    assert operations.rollback(operation)["rootRemoved"] and not root.exists()
 
 
 # Completion ends rollback authority
@@ -694,6 +909,72 @@ async def test_rollback_itself_looks_for_a_finished_installation(fresh, user, mo
     assert tree(root) == before and user.calls == []
     completed = installation._read(root / operations.RECORD).get("installCompleted", False)
     assert completed is (evidence != "unobservable")
+
+
+@linux_only
+@pytest.mark.parametrize("phase", ["unknown", "activating"])
+@pytest.mark.parametrize("record, state", [
+    ("missing", "failed"), ("incomplete", "failed"), ("complete", "starting"),
+    ("complete", "not configured"), ("complete", "unavailable"), ("complete", None),
+])
+async def test_an_inconclusive_observation_never_deletes(fresh, user, monkeypatch, phase, record, state):
+    root, operation = await unknown_start(fresh, monkeypatch)
+    saved = installation._read(root / operations.RECORD)
+    installation._write(root / operations.RECORD, {**saved, "phase": phase})
+    path = root / installation.RECORD
+    if record == "missing":
+        path.unlink()
+    elif record == "incomplete":
+        installation._write(path, {**installation._read(path), "phase": "preparing"})
+    monkeypatch.setattr(entry, "_observe", observation(False, state))
+    user.calls.clear()
+    before = tree(root)
+    with pytest.raises(ValueError, match="Could not confirm whether"):
+        operations.rollback(operation)
+    assert tree(root) == before and user.calls == []
+    assert "rollbackStarted" not in installation._read(root / operations.RECORD)
+
+
+@linux_only
+async def test_success_is_not_reported_until_it_is_saved(fresh, user, monkeypatch):
+    root, operation = await unknown_start(fresh, monkeypatch)
+    monkeypatch.setattr(entry, "_observe", observation(True, "running"))
+    monkeypatch.setattr(operations, "_COMPLETION_WAIT_SECONDS", .3)
+    with FileLock(root / ".consumer-setup-operation.lock", timeout=0):
+        observed = await operations.observe(operation)
+    assert observed["status"] == "unknown" and "could not save" in observed["message"]
+    assert "installCompleted" not in installation._read(root / operations.RECORD)
+    assert (await operations.observe(operation))["status"] == "ready"
+    assert installation._read(root / operations.RECORD)["installCompleted"] is True
+
+
+@linux_only
+async def test_a_briefly_held_lock_is_waited_for(fresh, user, monkeypatch):
+    root, operation = await unknown_start(fresh, monkeypatch)
+    monkeypatch.setattr(entry, "_observe", observation(True, "running"))
+    lock = FileLock(root / ".consumer-setup-operation.lock", timeout=0)
+    lock.acquire()
+    asyncio.get_running_loop().call_later(.3, lock.release)
+    assert (await operations.observe(operation))["status"] == "ready"
+    assert installation._read(root / operations.RECORD)["installCompleted"] is True
+
+
+@linux_only
+@pytest.mark.parametrize("change, status", [
+    ({"message": "a newer note"}, "ready"), ({"id": "f" * 32}, "unknown"),
+    ({"rollbackStarted": True}, "unknown"),
+], ids=["same-operation", "another-operation", "rollback"])
+async def test_completion_is_saved_over_a_changed_journal(fresh, user, monkeypatch, change, status):
+    root, operation = await unknown_start(fresh, monkeypatch)
+    async def observe(launcher):
+        saved = installation._read(root / operations.RECORD)
+        installation._write(root / operations.RECORD, {**saved, **change})
+        return await observation(True, "running")(launcher)
+    monkeypatch.setattr(entry, "_observe", observe)
+    assert (await operations.observe(operation))["status"] == status
+    saved = installation._read(root / operations.RECORD)
+    assert saved.get("installCompleted", False) is (status == "ready")
+    assert all(saved[key] == value for key, value in change.items())
 
 
 @linux_only
