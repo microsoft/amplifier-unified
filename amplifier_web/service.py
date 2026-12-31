@@ -701,6 +701,7 @@ class AppService:
         self.smart_tool_requests = {}
         self.lock = TimedLock(self, 'state.lock.wait')
         self._creation_locks = WeakValueDictionary()
+        self._reserved_session_ids = {}
         # RuntimeManager.close() is terminal.  Every host-continuing operation
         # that retires it therefore shares this exclusion and installs a fresh
         # manager before reopening normal work.
@@ -2455,7 +2456,7 @@ class AppService:
         # conflicting retry cannot create a second folder during that interval.
         reservation = None
         exec_reservation_token = object()
-        reserved_exec_id = (args or {}).get('executionSessionId') if action == 'session.create' else None
+        reserved_ids = []
         if action == 'session.create':
             from .managed_chats import is_managed
             if not (command_id and self.db.execute('SELECT 1 FROM commands WHERE id=?', (command_id,)).fetchone()):
@@ -2474,13 +2475,15 @@ class AppService:
             if action in {'session.create', 'coordination.create', 'workspace.setup.reconcile'} and command_id:
                 lock = self._creation_locks.setdefault(command_id, asyncio.Lock())
                 async with lock:
-                    return await self._dispatch(action, args, origin, command_id, expected_revision, include_state=include_state, caller_session_id=caller_session_id, admission_check=admission_check, _exec_reservation_token=exec_reservation_token)
-            return await self._dispatch(action, args, origin, command_id, expected_revision, include_state=include_state, caller_session_id=caller_session_id, admission_check=admission_check, _exec_reservation_token=exec_reservation_token)
+                    return await self._dispatch(action, args, origin, command_id, expected_revision, include_state=include_state, caller_session_id=caller_session_id, admission_check=admission_check, _exec_reservation_token=exec_reservation_token, _reserved_ids=reserved_ids)
+            return await self._dispatch(action, args, origin, command_id, expected_revision, include_state=include_state, caller_session_id=caller_session_id, admission_check=admission_check, _exec_reservation_token=exec_reservation_token, _reserved_ids=reserved_ids)
         finally:
-            if reserved_exec_id and getattr(self, '_reserved_execution_ids', None):
-                if self._reserved_execution_ids.get(reserved_exec_id) is exec_reservation_token:
-                    self._reserved_execution_ids.pop(reserved_exec_id, None)
-            self.worktrees.release_creation(reservation)
+            try:
+                for rid in reserved_ids:
+                    if self._reserved_session_ids.get(rid) is exec_reservation_token:
+                        self._reserved_session_ids.pop(rid, None)
+            finally:
+                self.worktrees.release_creation(reservation)
 
     def _reset_preference_records(self, manager, expected, command_id, operation, notification_settings, *, scope='preferences'):
         """Commit selected preference records and their outcome together.
@@ -2539,7 +2542,7 @@ class AppService:
         except Exception:
             logging.getLogger(__name__).warning('Transient suggestion cleanup after preference reset failed')
 
-    async def _dispatch(self, action, args=None, origin="ui", command_id=None, expected_revision=None, *, include_state=True, caller_session_id=None, admission_check=None, _exec_reservation_token=None):
+    async def _dispatch(self, action, args=None, origin="ui", command_id=None, expected_revision=None, *, include_state=True, caller_session_id=None, admission_check=None, _exec_reservation_token=None, _reserved_ids=None):
         args = dict(args or {})
         if action == 'conversation.send' and 'recoveryAllowance' in args:
             from .transition_allowance import valid_request
@@ -3421,12 +3424,11 @@ class AppService:
                         prepared_draft_id = self.clients.attachment_draft_id()
                         if args.get('expectedDraftId', prepared_draft_id) != prepared_draft_id:
                             raise AppError('The original new-chat draft changed. Nothing was sent.', 409)
-                if args.get('executionSessionId') and _exec_reservation_token is not None:
-                    reserved_map = getattr(self, '_reserved_execution_ids', None)
-                    if reserved_map is None:
-                        reserved_map = {}
-                        self._reserved_execution_ids = reserved_map
-                    reserved_map[args['executionSessionId']] = _exec_reservation_token
+                if _exec_reservation_token is not None and _reserved_ids is not None:
+                    for candidate in dict.fromkeys((args.get('id') or prepared_identity, args.get('executionSessionId'))):
+                        if isinstance(candidate, str) and candidate:
+                            self._reserved_session_ids[candidate] = _exec_reservation_token
+                            _reserved_ids.append(candidate)
             # Opening/editing a draft never creates directories. First submit
             # creates only its explicit path, away from the event loop and lock.
             if managed_creation:

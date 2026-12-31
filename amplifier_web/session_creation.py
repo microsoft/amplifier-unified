@@ -518,8 +518,10 @@ def _require_fresh_identity(
         if label == 'conversation':
             raise ValueError('Use a canonical UUID for a new conversation')
         raise ValueError('Use a canonical UUID for executionSessionId')
-    reserved = getattr(service, '_reserved_execution_ids', None)
+    reserved = getattr(service, '_reserved_session_ids', None)
     if isinstance(reserved, dict) and identity in reserved and reserved[identity] is not reserved_token:
+        if label == 'conversation':
+            raise ValueError('This conversation identity already exists; reuse the original creation command receipt')
         raise ValueError('This execution session ID is already in use.')
     from .session_files import amplifier_home
     native_exists = any((amplifier_home() / 'projects').glob('*/sessions/' + identity))
@@ -532,8 +534,12 @@ def _require_fresh_identity(
         }
         for row in service.state['sessions']
     )
-    directory_exists = getattr(service, 'directory', None) is not None and service.directory.contains(identity)
-    if native_exists or (service.data_dir / 'sessions' / identity).exists() or resident_exists or directory_exists:
+    if (
+        native_exists
+        or (service.data_dir / 'sessions' / identity).exists()
+        or resident_exists
+        or (getattr(service, 'directory', None) is not None and service.directory.contains(identity))
+    ):
         if label == 'conversation':
             raise ValueError('This conversation identity already exists; reuse the original creation command receipt')
         raise ValueError('This execution session ID is already in use.')

@@ -172,7 +172,7 @@ async def test_execution_session_id_validation_and_fresh_identity_collisions(iso
         # 1. Non-canonical UUIDs are rejected for BOTH managed and workspace chats before folder creation.
         chats_dir = data_dir / 'chats'
         nonexistent_ws = tmp_path / 'never-created-ws'
-        for bad_id in ('../escape', 'bad/slash', '   ', 'has_underscore_bad', 'dots.in.id', str(uuid.uuid4()).upper()):
+        for bad_id in ('../escape', 'bad/slash', '   ', 'has_underscore_bad', 'dots.in.id', 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE'):
             with pytest.raises(AppError) as exc_m:
                 await app.dispatch('session.create', {'location': {'kind': 'managed'}, 'executionSessionId': bad_id})
             assert exc_m.value.status in {400, 409}
@@ -271,6 +271,9 @@ async def test_concurrent_managed_creates_with_same_execution_id_leave_no_orphan
 
     monkeypatch.setattr(managed_chats, 'allocate', slow_allocate)
     try:
+        # 1. Duplicate executionSessionId: second AND third callers are rejected while first is in allocate()
+        # (proves losing duplicate does NOT release winner's reservation), and unhashable payloads during
+        # an active reservation return AppError 400 without leaking worktrees._creation_paths.
         first = asyncio.create_task(app.dispatch(
             'session.create',
             {'location': {'kind': 'managed'}, 'executionSessionId': shared_exec, 'title': 'First'},
@@ -283,11 +286,70 @@ async def test_concurrent_managed_creates_with_same_execution_id_leave_no_orphan
                 {'location': {'kind': 'managed'}, 'executionSessionId': shared_exec, 'title': 'Second'},
                 command_id='conc-2',
             )
+        with pytest.raises(AppError, match='already in use'):
+            await app.dispatch(
+                'session.create',
+                {'location': {'kind': 'managed'}, 'executionSessionId': shared_exec, 'title': 'Third'},
+                command_id='conc-3',
+            )
+        for bad_val in (['x'], {'a': 1}):
+            with pytest.raises(AppError) as bad_exc:
+                await app.dispatch('session.create', {'workspace': str(ws), 'executionSessionId': bad_val})
+            assert bad_exc.value.status == 400
+        assert not app.worktrees._creation_paths
         release.set()
         receipt = await first
         assert receipt['accepted'] is True
-        # Exactly one managed chat folder was allocated — zero orphan folders.
+        assert not app._reserved_session_ids
         assert len(list((data_dir / 'chats').iterdir())) == 1
+
+        # 2. Cross-field race: {id: X, executionSessionId: Y} paused in allocate vs {id: Z, executionSessionId: X}.
+        id_x, id_y, id_z = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        entered.clear()
+        release.clear()
+        first_cross = asyncio.create_task(app.dispatch(
+            'session.create',
+            {'id': id_x, 'executionSessionId': id_y, 'location': {'kind': 'managed'}, 'title': 'Cross A'},
+            command_id='cross-1',
+        ))
+        await entered.wait()
+        with pytest.raises(AppError, match='already in use'):
+            await app.dispatch(
+                'session.create',
+                {'id': id_z, 'executionSessionId': id_x, 'location': {'kind': 'managed'}, 'title': 'Cross B'},
+                command_id='cross-2',
+            )
+        release.set()
+        cross_receipt = await first_cross
+        assert cross_receipt['accepted'] is True and cross_receipt['result']['sessionId'] == id_x
+        assert not app._reserved_session_ids
+        assert len(list((data_dir / 'chats').iterdir())) == 2  # exactly one new folder for Cross A
+
+        # 3. Failed allocate() releases the reservation so a retry with the same executionSessionId succeeds.
+        retry_exec = str(uuid.uuid4())
+        fail_once = {'active': True}
+
+        def flaky_allocate(home, identity, receipt):
+            if fail_once['active']:
+                fail_once['active'] = False
+                raise OSError('transient disk failure')
+            return real_allocate(home, identity, receipt)
+
+        monkeypatch.setattr(managed_chats, 'allocate', flaky_allocate)
+        with pytest.raises(AppError, match='transient disk failure'):
+            await app.dispatch(
+                'session.create',
+                {'location': {'kind': 'managed'}, 'executionSessionId': retry_exec, 'title': 'Retry'},
+                command_id='retry-fail',
+            )
+        assert not app._reserved_session_ids
+        retried = await app.dispatch(
+            'session.create',
+            {'location': {'kind': 'managed'}, 'executionSessionId': retry_exec, 'title': 'Retry'},
+            command_id='retry-ok',
+        )
+        assert retried['accepted'] is True
+        assert not app._reserved_session_ids
     finally:
         release.set()
         await app.close()
