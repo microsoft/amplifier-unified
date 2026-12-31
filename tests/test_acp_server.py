@@ -477,3 +477,54 @@ def test_participant_options_uses_model_defaults_supported_efforts_and_respects_
         [{'id': 'claude-haiku-3-5'}],
     )
     assert all(opt.id != 'effort' for opt in options_empty)
+
+
+async def test_acp_session_agent_created_via_meta_and_query_flag(host):
+    from amplifier_web.acp_server import SESSION_META
+    from amplifier_web.session_navigation import is_agent_created
+
+    app, client, _, workspace = host
+    service = app['service']
+    headers = {'Authorization': 'Bearer ' + app['control_token']}
+
+    # Invalid agentCreated query flag is rejected with HTTP 400.
+    with pytest.raises(WSServerHandshakeError) as exc:
+        await client.ws_connect('/api/acp', params={'workspace': str(workspace), 'agentCreated': 'maybe'}, headers=headers)
+    assert exc.value.status == 400
+
+    # 1) Default ACP connection: human-visible unless session/new passes _meta agentCreated: true.
+    peer = await connect(host)
+    try:
+        regular_id = await peer.new(workspace)
+        assert not is_agent_created(service._session(regular_id))
+
+        agent_res = await peer.call('session/new', cwd=str(workspace), mcpServers=[],
+                                    _meta={SESSION_META: {'agentCreated': True}})
+        agent_id = agent_res['result']['sessionId']
+        assert service._session(agent_id).get('agentCreated') is True
+        assert is_agent_created(service._session(agent_id))
+
+        bad_type = await peer.call('session/new', cwd=str(workspace), mcpServers=[],
+                                   _meta={SESSION_META: {'agentCreated': 'yes'}})
+        assert 'error' in bad_type
+
+        bad_key = await peer.call('session/new', cwd=str(workspace), mcpServers=[],
+                                  _meta={SESSION_META: {'agentCreated': True, 'extra': 1}})
+        assert 'error' in bad_key
+    finally:
+        await peer.socket.close()
+
+    # 2) Launcher query flag (?agentCreated=1) marks all created sessions and cannot be downgraded by peer _meta.
+    socket = await client.ws_connect('/api/acp', params={'workspace': str(workspace), 'agentCreated': '1'}, headers=headers)
+    flagged = Peer(socket)
+    try:
+        assert (await flagged.call('initialize', protocolVersion=1))['result']['protocolVersion'] == 1
+        sid_default = (await flagged.call('session/new', cwd=str(workspace), mcpServers=[]))['result']['sessionId']
+        sid_attempt_clear = (await flagged.call(
+            'session/new', cwd=str(workspace), mcpServers=[],
+            _meta={SESSION_META: {'agentCreated': False}},
+        ))['result']['sessionId']
+        assert service._session(sid_default).get('agentCreated') is True
+        assert service._session(sid_attempt_clear).get('agentCreated') is True
+    finally:
+        await socket.close()

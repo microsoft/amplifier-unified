@@ -96,6 +96,8 @@ def _parse() -> argparse.Namespace:
     acp.add_argument("--token-file", help="Private file containing the existing host owner credential")
     acp.add_argument("--ca-file", help="Trusted CA for the host, when not in the system trust store")
     acp.add_argument("--bundle", help="Bundle for new conversations; defaults to the host selection")
+    acp.add_argument("--agent-created", action="store_true",
+                     help="Mark new conversations created over this ACP attachment as agent-created")
     for name in ("run", "continue"):
         command = subcommands.add_parser(name, help="Run one task using the shared Amplifier host")
         command.add_argument("prompt", nargs="?", default="")

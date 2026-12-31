@@ -104,12 +104,13 @@ def ensure_observers(service):
 
 
 class ExecutionOwner:
-    def __init__(self, service, *, workspace, bundle, origin, enable_mcp=False):
+    def __init__(self, service, *, workspace, bundle, origin, enable_mcp=False, agent_created=False):
         self.service = service
         self.workspace = Path(workspace).resolve(strict=True)
         self.bundle = bundle
         # Trusted construction supplies the principal; peer input cannot change it.
         self.origin = origin
+        self.agent_created = bool(agent_created)
         self.mcp_capabilities = {"http": True} if enable_mcp else None
         self._attachment_id = str(uuid.uuid4())
         self.attached = set()
@@ -143,7 +144,7 @@ class ExecutionOwner:
         self.attached.add(identity)
         return identity
 
-    async def create(self, cwd, *, mcp_servers=None):
+    async def create(self, cwd, *, mcp_servers=None, agent_created=None):
         self.require_connection()
         if mcp_servers is not None and self.mcp_capabilities is None:
             raise ValueError("MCP attachment is not enabled by this trusted launcher")
@@ -151,9 +152,10 @@ class ExecutionOwner:
             raise ValueError("Ephemeral MCP servers must be a mapping")
         if Path(cwd).resolve(strict=True) != self.workspace:
             raise ValueError("This execution owner is bound to a different workspace")
-        receipt = await self.service.dispatch("session.create", {
-            "workspace": str(self.workspace), "bundle": self.bundle, "select": False,
-        }, origin=self.origin, include_state=False)
+        payload = {"workspace": str(self.workspace), "bundle": self.bundle, "select": False}
+        if self.agent_created or bool(agent_created):
+            payload["agentCreated"] = True
+        receipt = await self.service.dispatch("session.create", payload, origin=self.origin, include_state=False)
         identity = receipt["result"]["sessionId"]
         return await self._attach_session(identity, mcp_servers)
 

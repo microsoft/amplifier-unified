@@ -116,7 +116,7 @@ class InstanceProfile:
             raise ValueError('The exact negotiated public agent identity is required.')
         return {'agentId': value['agentId'], 'source': ref}
 
-    async def connect(self, cwd, value, servers, identity=None):
+    async def connect(self, cwd, value, servers, identity=None, *, agent_created=None):
         if not isinstance(value, dict) or set(value) != {'agentId', 'source'}:
             raise ValueError('Session metadata contains unsupported fields.')
         binding = self.request(value)
@@ -126,10 +126,14 @@ class InstanceProfile:
         if Path(cwd).resolve(strict=True) != self.owner.workspace:
             raise ValueError('This public agent is bound to a different workspace.')
         if identity is None:
-            await self.owner.service.dispatch('session.create', {
+            payload = {
                 'id': expected, 'workspace': str(self.owner.workspace),
                 'bundle': self.owner.bundle, 'select': False,
-            }, origin=self.owner.origin, command_id=_identity('create', binding),
+            }
+            if self.owner.agent_created or bool(agent_created):
+                payload['agentCreated'] = True
+            await self.owner.service.dispatch('session.create', payload,
+                origin=self.owner.origin, command_id=_identity('create', binding),
                 include_state=False, admission_check=lambda: self.current(binding['source']))
         async with self.owner.service.lock:
             self.current(binding['source'])

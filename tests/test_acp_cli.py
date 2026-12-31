@@ -99,3 +99,31 @@ async def test_two_stdio_launchers_share_host_and_resume_after_eof_without_repla
             if process.returncode is None:
                 process.kill()
         await asyncio.gather(*(process.wait() for process in processes))
+
+
+async def test_stdio_cli_agent_created_flag_marks_new_sessions(host, tmp_path):
+    from amplifier_web.session_navigation import is_agent_created
+
+    app, client, _, workspace = host
+    service = app['service']
+    credential = tmp_path / 'owner-token'
+    credential.write_text(app['control_token'])
+    credential.chmod(0o600)
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, '-m', 'amplifier_web',
+        '--data-dir', str(tmp_path / 'relay-does-not-own-state'), '--workspace', str(workspace),
+        'acp', '--agent-created', '--server', str(client.make_url('')).rstrip('/'), '--token-file', str(credential),
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    peer = StdioPeer(process)
+    try:
+        assert (await peer.call('initialize', protocolVersion=1))['result']['protocolVersion'] == 1
+        sid = (await peer.call('session/new', cwd=str(workspace), mcpServers=[]))['result']['sessionId']
+        assert service._session(sid).get('agentCreated') is True
+        assert is_agent_created(service._session(sid))
+        await peer.eof()
+        await until(lambda: not app['acp_connections'])
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
