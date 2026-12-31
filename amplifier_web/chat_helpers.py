@@ -311,20 +311,34 @@ def _unconfigured_resolution(cfg):
     }
 
 
-def resolve_helper_model(manager, workspace=None):
+_PROVIDER_SETUP_STAGES = frozenset({'preparation', 'import', 'schema', 'configuration', 'construction'})
+
+
+def is_provider_setup_failure(exc):
+    """True when a provider failed before any inference call could be attempted."""
+    from .provider_isolation import ProviderUnavailable
+    if isinstance(exc, ProviderUnavailable):
+        return True
+    diagnostic = getattr(exc, 'diagnostic', None)
+    return isinstance(diagnostic, dict) and diagnostic.get('stage') in _PROVIDER_SETUP_STAGES
+
+
+def resolve_helper_model(manager, workspace=None, *, exclude_providers=()):
     """Resolve the active Chat helpers provider/model/effort using provider capabilities.
 
     Zero hardcoded model IDs:
     - mode == 'custom': uses the explicitly configured enabled provider + model
       (including chatgpt_plan or any other saved provider).
     - mode == 'auto': finds the default enabled connection (lowest priority),
-      queries its cached catalog for a provider-advertised "fast" (preferring
-      "cheap") model, and falls back to that connection's configured default_model.
+      skipping any IDs in ``exclude_providers``, queries its cached catalog for
+      a provider-advertised "fast" (preferring "cheap") model, and falls back
+      to that connection's configured default_model.
     - effort: uses explicit cfg['effort'] when set; otherwise picks the lowest
       capability-supported effort automatically.
     """
     from .provider_catalog import model_key
 
+    excluded = frozenset(exclude_providers) if exclude_providers else frozenset()
     ws = str(workspace or manager.home)
     try:
         with manager.read_snapshot(ws):
@@ -372,7 +386,8 @@ def resolve_helper_model(manager, workspace=None):
                     'configured': False,
                 }
 
-            if not enabled:
+            candidates = [row for row in enabled if row['id'] not in excluded] if excluded else enabled
+            if not candidates:
                 return _unconfigured_resolution(cfg)
 
             def priority_key(item):
@@ -380,7 +395,7 @@ def resolve_helper_model(manager, workspace=None):
                 prio = (row.get('config') or {}).get('priority', 100)
                 return (prio if isinstance(prio, (int, float)) and not isinstance(prio, bool) else 100, index)
 
-            _, chosen = min(enumerate(enabled), key=priority_key)
+            _, chosen = min(enumerate(candidates), key=priority_key)
             shared_catalog_key = _catalog_key(manager, chosen['id'], ws)
             fast = (
                 catalog.fast_model(model_key(shared_catalog_key), chosen['module'])
@@ -797,30 +812,47 @@ def parse_suggestion_response(text, *, multiline=False):
 
 
 async def complete_helper(setup, workspace, *, prompt, system_prompt=None,
-                          max_output_tokens=DEFAULT_HELPER_MAX_OUTPUT_TOKENS, timeout=30):
+                          max_output_tokens=DEFAULT_HELPER_MAX_OUTPUT_TOKENS, timeout=30,
+                          exclude_providers=(), skip_setup_failures=False):
     """Run one bounded completion on the configured Chat helpers provider/model."""
-    resolved = resolve_helper_model(setup, workspace)
-    if not resolved['configured'] or not resolved['provider']:
-        raise ValueError('Configure an AI connection before using Chat helpers.')
-    result = await setup.probe(
-        'helper.complete',
-        {
-            'id': resolved['provider'],
-            'model': resolved['model'],
-            'effort': resolved['effort'],
-            'effortAuto': bool(resolved.get('effortAuto', False)),
-            'prompt': prompt,
-            'systemPrompt': system_prompt,
-            'maxOutputTokens': max_output_tokens,
-            'timeout': timeout,
-        },
-        str(workspace or setup.home),
-    )
-    if (isinstance(result, dict) and result.get('effortFallback')
-            and resolved.get('effortAuto') and resolved.get('bindingKey')
-            and resolved.get('model') and resolved.get('effort')):
-        record_rejected_auto_effort(resolved['bindingKey'], resolved['model'], resolved['effort'])
-    return result
+    excluded = set(exclude_providers)
+    last_setup_error = None
+    while True:
+        resolved = (
+            resolve_helper_model(setup, workspace, exclude_providers=excluded)
+            if excluded
+            else resolve_helper_model(setup, workspace)
+        )
+        if not resolved['configured'] or not resolved['provider']:
+            if last_setup_error is not None:
+                raise last_setup_error
+            raise ValueError('Configure an AI connection before using Chat helpers.')
+        try:
+            result = await setup.probe(
+                'helper.complete',
+                {
+                    'id': resolved['provider'],
+                    'model': resolved['model'],
+                    'effort': resolved['effort'],
+                    'effortAuto': bool(resolved.get('effortAuto', False)),
+                    'prompt': prompt,
+                    'systemPrompt': system_prompt,
+                    'maxOutputTokens': max_output_tokens,
+                    'timeout': timeout,
+                },
+                str(workspace or setup.home),
+            )
+        except Exception as exc:
+            if skip_setup_failures and resolved.get('mode') == 'auto' and is_provider_setup_failure(exc):
+                excluded.add(resolved['provider'])
+                last_setup_error = exc
+                continue
+            raise
+        if (isinstance(result, dict) and result.get('effortFallback')
+                and resolved.get('effortAuto') and resolved.get('bindingKey')
+                and resolved.get('model') and resolved.get('effort')):
+            record_rejected_auto_effort(resolved['bindingKey'], resolved['model'], resolved['effort'])
+        return result
 
 
 def action_specs(schema, string):

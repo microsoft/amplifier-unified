@@ -6,7 +6,7 @@ import sqlite3
 import time
 
 from .naming import directory_for, has_native_metadata, read
-from .naming_backfill import BUSY, NamingBackfill, default_provider
+from .naming_backfill import BUSY, NamingBackfill, default_provider, unavailable_choices
 
 
 class AttemptReceipts(MutableMapping):
@@ -92,7 +92,13 @@ class AutomaticNaming:
             if catalog is None:
                 catalog = ProviderCatalog(self.service.data_dir / 'cache' / 'provider-catalogs.json')
             setup = SetupManager(self.service.data_dir, global_only=True, allow_missing_workspace=True, catalog=catalog)
-            resolved = await asyncio.to_thread(resolve_helper_model, setup, session['workspace'])
+            unavailable = unavailable_choices(session)
+            if unavailable:
+                resolved = await asyncio.to_thread(
+                    resolve_helper_model, setup, session['workspace'], exclude_providers=unavailable,
+                )
+            else:
+                resolved = await asyncio.to_thread(resolve_helper_model, setup, session['workspace'])
             return bool(resolved['configured'])
         except (OSError, ValueError):
             return False  # Account setup can make this eligible on a later pass.

@@ -689,3 +689,254 @@ def test_saved_sample_bounds_and_fences_native_sources(tmp_path):
     path.symlink_to(other)
     with pytest.raises(ValueError):
         saved_sample(tmp_path,owner)
+
+
+async def test_live_naming_skips_preparation_failed_vllm_and_falls_back_to_healthy_mounted_provider(native_home, community):
+    import yaml
+    from amplifier_web.provider_isolation import ProviderIsolation, UnavailableProvider
+
+    settings_path = native_home / '.amplifier' / 'settings.yaml'
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text(yaml.safe_dump({
+        'config': {
+            'providers': [
+                {'id': 'vllm', 'module': 'provider-vllm', 'config': {'base_url': 'http://localhost:8000', 'default_model': 'llama-3', 'priority': 1}},
+                {'id': 'anthropic', 'module': 'provider-anthropic', 'config': {'api_key': 'k1', 'default_model': 'claude-haiku', 'priority': 10}},
+            ]
+        }
+    }))
+    host = await mounted(community, native_home, 'skip-failed-vllm', count=0)
+    vllm_spec = {'module': 'provider-vllm', 'instance_id': 'vllm', 'config': {'default_model': 'llama-3', 'priority': 1}}
+    vllm_marker = UnavailableProvider(vllm_spec, ProviderIsolation().record(vllm_spec, 'provider_preparation_failed'))
+    healthy = host.provider
+    providers = {'vllm': vllm_marker, 'anthropic': healthy}
+    original_get = host.co.get
+    host.co.get = lambda key: providers if key == 'providers' else original_get(key)
+    calls = recorder(host, [{'action': 'set', 'name': 'Healthy fallback title', 'description': 'Used anthropic'}])
+
+    namer = LiveSessionNaming(host.co, native_home / 'app', lambda _: None)
+    try:
+        await turn(namer, 1)
+        assert len(calls) == 1
+        assert calls[0][0].model == 'claude-haiku'
+        assert read(namer.directory)['name'] == 'Healthy fallback title'
+    finally:
+        await namer.close()
+
+
+async def test_live_naming_skips_unmounted_preparation_failed_vllm_on_probe_and_falls_back(native_home, community, monkeypatch):
+    import yaml
+    from amplifier_web.setup import SetupManager
+
+    settings_path = native_home / '.amplifier' / 'settings.yaml'
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text(yaml.safe_dump({
+        'config': {
+            'providers': [
+                {'id': 'vllm', 'module': 'provider-vllm', 'config': {'base_url': 'http://localhost:8000', 'default_model': 'llama-3', 'priority': 1}},
+                {'id': 'openai', 'module': 'provider-openai', 'config': {'api_key': 'k2', 'default_model': 'gpt-5-mini', 'priority': 2}},
+            ]
+        }
+    }))
+    host = await mounted(community, native_home, 'skip-probe-failed-vllm', count=0)
+    chat_calls = recorder(host, [{'action': 'set', 'name': 'Should not use chat provider'}])
+    probe_calls = []
+
+    async def fake_probe(self, action, args, workspace):
+        probe_calls.append((action, args['id'], args['model']))
+        if args['id'] == 'vllm':
+            err = ValueError('Connection discovery failed at preparation (ModuleActivationError).')
+            err.diagnostic = {'module': 'provider-vllm', 'stage': 'preparation', 'category': 'ModuleActivationError'}
+            raise err
+        return {'text': json.dumps({'action': 'set', 'name': 'Probed healthy fallback', 'description': 'Used openai'})}
+
+    monkeypatch.setattr(SetupManager, 'probe', fake_probe)
+    namer = LiveSessionNaming(host.co, native_home / 'app', lambda _: None)
+    try:
+        await turn(namer, 1)
+        assert not chat_calls
+        assert probe_calls == [
+            ('helper.complete', 'vllm', 'llama-3'),
+            ('helper.complete', 'openai', 'gpt-5-mini'),
+        ]
+        assert read(namer.directory)['name'] == 'Probed healthy fallback'
+    finally:
+        await namer.close()
+
+
+async def test_live_naming_falls_back_to_healthy_mounted_provider_when_only_saved_provider_failed(native_home, community):
+    import yaml
+    from amplifier_web.provider_isolation import ProviderIsolation, UnavailableProvider
+
+    settings_path = native_home / '.amplifier' / 'settings.yaml'
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text(yaml.safe_dump({
+        'config': {
+            'providers': [
+                {'id': 'vllm', 'module': 'provider-vllm', 'config': {'base_url': 'http://localhost:8000', 'default_model': 'llama-3', 'priority': 1}},
+            ]
+        }
+    }))
+    host = await mounted(community, native_home, 'only-saved-failed', count=0)
+    vllm_spec = {'module': 'provider-vllm', 'instance_id': 'vllm', 'config': {'default_model': 'llama-3', 'priority': 1}}
+    vllm_marker = UnavailableProvider(vllm_spec, ProviderIsolation().record(vllm_spec, 'provider_preparation_failed'))
+    providers = {'vllm': vllm_marker, 'fixture': host.provider}
+    original_get = host.co.get
+    host.co.get = lambda key: providers if key == 'providers' else original_get(key)
+    calls = recorder(host, [{'action': 'set', 'name': 'Bundle healthy fallback'}])
+
+    namer = LiveSessionNaming(host.co, native_home / 'app', lambda _: None)
+    try:
+        await turn(namer, 1)
+        assert len(calls) == 1
+        assert read(namer.directory)['name'] == 'Bundle healthy fallback'
+    finally:
+        await namer.close()
+
+
+async def test_live_naming_custom_mode_does_not_silently_substitute_broken_provider(native_home, community):
+    import yaml
+    from amplifier_web.provider_isolation import ProviderIsolation, UnavailableProvider
+
+    settings_path = native_home / '.amplifier' / 'settings.yaml'
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text(yaml.safe_dump({
+        'config': {
+            'providers': [
+                {'id': 'vllm', 'module': 'provider-vllm', 'config': {'base_url': 'http://localhost:8000', 'default_model': 'llama-3', 'priority': 1}},
+                {'id': 'anthropic', 'module': 'provider-anthropic', 'config': {'api_key': 'k1', 'default_model': 'claude-haiku', 'priority': 10}},
+            ]
+        },
+        'chat_helpers': {
+            'mode': 'custom',
+            'provider': 'vllm',
+            'model': 'llama-3',
+        },
+    }))
+    host = await mounted(community, native_home, 'custom-broken-vllm', count=0)
+    vllm_spec = {'module': 'provider-vllm', 'instance_id': 'vllm', 'config': {'default_model': 'llama-3', 'priority': 1}}
+    vllm_marker = UnavailableProvider(vllm_spec, ProviderIsolation().record(vllm_spec, 'provider_preparation_failed'))
+    providers = {'vllm': vllm_marker, 'anthropic': host.provider}
+    original_get = host.co.get
+    host.co.get = lambda key: providers if key == 'providers' else original_get(key)
+    calls = recorder(host, [{'action': 'set', 'name': 'Must not substitute'}])
+
+    namer = LiveSessionNaming(host.co, native_home / 'app', lambda _: None)
+    try:
+        with pytest.raises(ValueError):
+            await namer.suggest()
+        assert not calls
+    finally:
+        await namer.close()
+
+
+async def test_role_naming_skips_unavailable_candidate_and_uses_healthy_role_candidate(native_home, community):
+    from types import SimpleNamespace
+    from amplifier_core import HookResult
+    from amplifier_web.provider_isolation import ProviderIsolation, UnavailableProvider
+
+    host = await mounted(community, native_home, 'role-skip-vllm', count=0)
+    vllm_spec = {'module': 'provider-vllm', 'instance_id': 'vllm', 'config': {'default_model': 'llama-3', 'priority': 1}}
+    vllm_marker = UnavailableProvider(vllm_spec, ProviderIsolation().record(vllm_spec, 'provider_preparation_failed'))
+    providers = {'vllm': vllm_marker, 'anthropic': host.provider}
+    original_get = host.co.get
+    host.co.get = lambda key: providers if key == 'providers' else original_get(key)
+    calls = recorder(host, [{'action': 'set', 'name': 'Role healthy fallback'}])
+    host.co.config['hooks'] = [{'module': 'hooks-session-naming', 'config': {'model_role': 'fast'}}]
+
+    async def handler(event, data):
+        return HookResult()
+
+    host.co.hooks.register('prompt:complete', handler, name='session-naming')
+    host.co.hooks.register('session:end', handler, name='session-naming-drain')
+
+    class Resolver:
+        async def resolve(self, role):
+            return [
+                SimpleNamespace(provider='vllm', model='llama-3'),
+                SimpleNamespace(provider='anthropic', model='claude-haiku'),
+            ]
+
+    host.co.register_capability('model_role_resolver', Resolver())
+    namer = LiveSessionNaming(host.co, native_home / 'app', lambda _: None)
+    try:
+        result = await namer.suggest()
+        assert result['name'] == 'Role healthy fallback'
+        assert len(calls) == 1
+        assert calls[0][0].model == 'claude-haiku'
+    finally:
+        await namer.close()
+
+
+def test_role_provider_does_not_substitute_sibling_when_exact_instance_is_unavailable():
+    from types import SimpleNamespace
+    from amplifier_web.host.naming_provider import role_provider
+    from amplifier_web.provider_isolation import ProviderIsolation, UnavailableProvider
+
+    openai_spec = {'module': 'provider-openai', 'instance_id': 'openai', 'config': {'priority': 1}}
+    unavailable_openai = UnavailableProvider(
+        openai_spec, ProviderIsolation().record(openai_spec, 'provider_preparation_failed')
+    )
+    sibling_openai = SimpleNamespace(name='openai', module='provider-openai', priority=10)
+    providers = {'openai': unavailable_openai, 'openai-other': sibling_openai}
+
+    with pytest.raises(ValueError, match='unavailable'):
+        role_provider(providers, 'openai')
+    with pytest.raises(ValueError, match='unavailable'):
+        role_provider(providers, 'OpenAI')
+
+
+async def test_role_naming_advances_past_unavailable_exact_instance_instead_of_sibling_alias(native_home, community):
+    from types import SimpleNamespace
+    from amplifier_core import HookResult
+    from amplifier_web.provider_isolation import ProviderIsolation, UnavailableProvider
+
+    host = await mounted(community, native_home, 'role-no-sibling-hijack', count=0)
+    openai_spec = {'module': 'provider-openai', 'instance_id': 'openai', 'config': {'priority': 1}}
+    unavailable_openai = UnavailableProvider(
+        openai_spec, ProviderIsolation().record(openai_spec, 'provider_preparation_failed')
+    )
+    sibling_calls = []
+
+    class SiblingOpenAI:
+        name = 'openai'
+        module = 'provider-openai'
+        priority = 5
+
+        async def complete(self, request, **kwargs):
+            sibling_calls.append(request)
+            raise AssertionError('Sibling OpenAI instance must not be substituted for unavailable exact instance')
+
+    providers = {
+        'openai': unavailable_openai,
+        'openai-other': SiblingOpenAI(),
+        'anthropic': host.provider,
+    }
+    original_get = host.co.get
+    host.co.get = lambda key: providers if key == 'providers' else original_get(key)
+    calls = recorder(host, [{'action': 'set', 'name': 'Anthropic candidate used'}])
+    host.co.config['hooks'] = [{'module': 'hooks-session-naming', 'config': {'model_role': 'fast'}}]
+
+    async def handler(event, data):
+        return HookResult()
+
+    host.co.hooks.register('prompt:complete', handler, name='session-naming')
+    host.co.hooks.register('session:end', handler, name='session-naming-drain')
+
+    class Resolver:
+        async def resolve(self, role):
+            return [
+                SimpleNamespace(provider='openai', model='gpt-5-mini'),
+                SimpleNamespace(provider='anthropic', model='claude-haiku'),
+            ]
+
+    host.co.register_capability('model_role_resolver', Resolver())
+    namer = LiveSessionNaming(host.co, native_home / 'app', lambda _: None)
+    try:
+        result = await namer.suggest()
+        assert result['name'] == 'Anthropic candidate used'
+        assert not sibling_calls
+        assert len(calls) == 1
+        assert calls[0][0].model == 'claude-haiku'
+    finally:
+        await namer.close()

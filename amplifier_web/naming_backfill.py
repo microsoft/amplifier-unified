@@ -42,6 +42,15 @@ def default_provider(setup, workspace):
     return identity, model if isinstance(model, str) and model else None
 
 
+def unavailable_choices(session):
+    """Provider IDs already reported unavailable on a session's runtime report."""
+    return {
+        row['id']
+        for row in (session.get('runtimeReport') or {}).get('provider_choices', ())
+        if isinstance(row, dict) and row.get('available') is False and isinstance(row.get('id'), str)
+    }
+
+
 class NamingBackfill:
     def __init__(self, service, *, complete=None, concurrency=2, timeout=120):
         self.service = service
@@ -59,7 +68,10 @@ class NamingBackfill:
             catalog = ProviderCatalog(self.service.data_dir / 'cache' / 'provider-catalogs.json')
         setup = SetupManager(self.service.data_dir, global_only=True, allow_missing_workspace=True, catalog=catalog)
         workspace = session['workspace']
-        result = await complete_helper(setup, workspace, prompt=prompt, max_output_tokens=1024, timeout=60)
+        result = await complete_helper(
+            setup, workspace, prompt=prompt, max_output_tokens=1024, timeout=60,
+            exclude_providers=unavailable_choices(session), skip_setup_failures=True,
+        )
         return result['text']
 
     @property
