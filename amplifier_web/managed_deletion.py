@@ -533,6 +533,14 @@ def _owned_orphan_paths(home, ids):
     return result
 
 
+def _legacy_external_view_paths(home, ids):
+    result = []
+    for identity in sorted(ids):
+        validate_id(identity)
+        result.append(home / 'external-conversations' / hashlib.sha256(identity.encode()).hexdigest())
+    return result
+
+
 def _paths(app, marker, sessions, ids):
     managed = marker.get('managed', True)
     folder = Path(marker['workspace'])
@@ -621,6 +629,7 @@ def _paths(app, marker, sessions, ids):
         validate_id(identity)
         paths.append(app.data_dir / 'sessions' / identity)
     paths.extend(_owned_orphan_paths(app.data_dir, ids))
+    paths.extend(_legacy_external_view_paths(app.data_dir, ids))
     # Native workers run under their verified root's execution lease. Their IDs
     # need not be shared-store addresses. Keep every native path in the plan;
     # only checkpoint/lease addresses use Foundation's stricter root grammar.
@@ -936,6 +945,7 @@ def plan(app, sid, history=None, *, include_file_stats=False, include_file_stamp
         row, marker, sessions, ids, paths, project, native_ids = scope(app, history)
         shared_ids = native_ids  # history cleanup refuses unsupported identities
         paths.extend(_owned_orphan_paths(app.data_dir, ids))
+        paths.extend(_legacy_external_view_paths(app.data_dir, ids))
         paths = list(dict.fromkeys(paths))
         preserve_workspace = True
     else:
@@ -2722,8 +2732,11 @@ async def dispatch(app, action, args, origin, include_state, history=None):
                     value['dbCleaned'] = True
                     app.db.execute("UPDATE managed_deletions SET value=? WHERE id=? AND phase='confirmed'", (_json(value), sid))
                     app.questions.store.version += 1
+                    deleted_external_keys = {
+                        str(p / 'view.json') for p in _legacy_external_view_paths(app.data_dir, value['ids'])
+                    }
                     for path in list(app._view_cache):
-                        if any(Path(path).is_relative_to(item['path']) for item in value['paths']):
+                        if path in deleted_external_keys or any(Path(path).is_relative_to(item['path']) for item in value['paths']):
                             app._view_cache.pop(path, None)
                     app._save_full(reason='Confirmed deletion reconciles catalog, controller stores and references')
                     _invalidate_history_project(app, value.get('project'))

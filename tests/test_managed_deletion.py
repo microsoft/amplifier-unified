@@ -881,6 +881,9 @@ async def test_delete_cleans_all_auxiliary_orphans_and_empty_dirs(app, tmp_path)
     owned_res = app.data_dir / 'workspace-resources' / 'owned' / hashlib.sha256(sid.encode()).hexdigest()
     owned_res.mkdir(parents=True)
     (owned_res / 'artifact.txt').write_text('temp')
+    legacy_ext_view = app.data_dir / 'external-conversations' / hashlib.sha256(sid.encode()).hexdigest()
+    legacy_ext_view.mkdir(parents=True)
+    (legacy_ext_view / 'view.json').write_text('{}')
     # Seed auxiliary app.sqlite3 tables
     app.db.execute('CREATE TABLE IF NOT EXISTS suggestion_cache (session_id TEXT PRIMARY KEY, source_key TEXT NOT NULL, suggestion TEXT, updated_at REAL NOT NULL)')
     app.db.execute('CREATE TABLE IF NOT EXISTS automatic_naming_attempts (id TEXT PRIMARY KEY, source TEXT NOT NULL)')
@@ -898,6 +901,7 @@ async def test_delete_cleans_all_auxiliary_orphans_and_empty_dirs(app, tmp_path)
     await managed_deletion.wait_pending_purges(app)
     assert not reports_dir.exists()
     assert not owned_res.exists()
+    assert not legacy_ext_view.exists()
     assert not native.exists()
     assert not store.checkpoint_path.exists()
     for table in ('suggestion_cache', 'automatic_naming_attempts', 'feedback_excerpts', 'new_chat_handoffs', 'collaboration_preparations'):
@@ -907,6 +911,49 @@ async def test_delete_cleans_all_auxiliary_orphans_and_empty_dirs(app, tmp_path)
     empty_dir.mkdir()
     managed_deletion._cleanup_empty_dirs({'checkpointDirs': [str(empty_dir)]})
     assert not empty_dir.exists()
+
+
+async def test_delete_preserves_post_staging_external_dir_and_evicts_external_view_cache(app, monkeypatch):
+    import hashlib
+    from amplifier_web.session_projection import view_path
+
+    # 1. A replacement external-conversations/<digest> directory created after staging
+    # must NOT be removed by post-purge _cleanup_workspace_resources().
+    row = await create(app, 'ext-post-stage')
+    sid = row['id']
+    legacy_dir = app.data_dir / 'external-conversations' / hashlib.sha256(sid.encode()).hexdigest()
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / 'view.json').write_text('{"old":true}', encoding='utf-8')
+
+    original_stage = managed_deletion._stage
+    recreated = {'done': False}
+
+    def stage_then_recreate(plan, **kwargs):
+        original_stage(plan, **kwargs)
+        if not recreated['done']:
+            recreated['done'] = True
+            legacy_dir.mkdir(parents=True, exist_ok=True)
+            (legacy_dir / 'view.json').write_text('{"replacement":true}', encoding='utf-8')
+
+    monkeypatch.setattr(managed_deletion, '_stage', stage_then_recreate)
+    result = await command(app, 'web', 'session.delete', {'id': sid})
+    assert result['result']['deleted'] is True
+    await managed_deletion.wait_pending_purges(app)
+    assert recreated['done'] is True
+    assert (legacy_dir / 'view.json').read_text(encoding='utf-8') == '{"replacement":true}'
+
+    # 2. Deleting a chat whose external view cache key has no on-disk sidecar directory
+    # still evicts that key from app._view_cache.
+    monkeypatch.setattr(managed_deletion, '_stage', original_stage)
+    row2 = await create(app, 'ext-cache-evict')
+    sid2 = row2['id']
+    fake_ext_key = str(view_path(app.data_dir, {'id': sid2, 'externalAgent': {'id': 'fixture'}}))
+    app._view_cache[fake_ext_key] = '{"cached":true}'
+    assert not (app.data_dir / 'external-conversations' / hashlib.sha256(sid2.encode()).hexdigest()).exists()
+    result2 = await command(app, 'web', 'session.delete', {'id': sid2})
+    assert result2['result']['deleted'] is True
+    await managed_deletion.wait_pending_purges(app)
+    assert fake_ext_key not in app._view_cache
 
 
 async def test_new_identical_resource_after_staging_is_preserved(app, monkeypatch):

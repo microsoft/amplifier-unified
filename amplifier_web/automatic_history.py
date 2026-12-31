@@ -14,6 +14,7 @@ import uuid
 LOG = logging.getLogger(__name__)
 
 from .history_read_retry import retry_indexed_read
+from .participant_capabilities import capabilities_for
 from .performance_diagnostics import measured, measure, count, TimedLock
 from .session_files import amplifier_home, is_session_scratch_project, project_slug, scratch_project_prefix
 from .managed_chats import catalog_locations
@@ -650,7 +651,7 @@ class AutomaticHistory:
                         # nothing merely because discovery observed its files.
                         admitted = {(row.get('nativeProject') or (project_slug(row['workspace']) if row.get('workspace') else None),
                                      row.get('nativeIdentity') or row.get('runtimeSessionId') or row['id'])
-                                    for row in self.service._state['sessions'] if not row.get('externalAgent')}
+                                    for row in self.service._state['sessions'] if capabilities_for(row).native_history_io}
                         workspace_projects = {row['nativeProject'] for row in incoming['workspaces']}
                         refresh_keys = admitted if full_merge else {
                             key for key in admitted if key[0] in workspace_projects}
@@ -865,7 +866,7 @@ class AutomaticHistory:
                         previous = existing.get(key)
                         if previous is None and directory_mode:
                             continue  # selection/action admission owns the working set
-                        if previous is not None and previous.get('externalAgent'):
+                        if previous is not None and not capabilities_for(previous).native_history_io:
                             continue  # External conversations own their metadata; never overlay from native rows.
                         if previous is not None:
                             resident_before[previous['id']] = resident_catalog_facts(previous)
