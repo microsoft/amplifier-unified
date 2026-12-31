@@ -106,8 +106,10 @@ compare those exact links, not equal message text.
    commissioned membership keeps its owner requirement. A Stop made after your
    request wins, a safety halt stays halted, and `stopping` or another native
    owner still refuses. Requests already suppressed are not replayed: send a new
-   message with a new ID. `session.warm` prepares a peer chat without input,
-   `conversation.resume` continues its exact saved pause, and
+   message with a new ID. A running chat with a held task receives it at its next
+   idle boundary. `session.warm` prepares a peer chat without input and
+   `conversation.resume` continues its exact saved pause; both need Full access
+   on both chats and leave another manager's commissioned worker to its owner.
    `assignment.resume` (pass the owner as `sessionId`) reopens a stopped
    assignment before you message its members.
    For a completed current member of your own active assignment, send a fresh

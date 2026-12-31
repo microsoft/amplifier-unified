@@ -37,10 +37,11 @@ def _authority(service, action, session, origin, caller):
         source = session
         if caller != session["id"]:
             source = service.collaboration.source({}, origin, caller, hydrate=False)
-            if (action != "conversation.resume" or not service.access_mode.full(source)
-                    or not service.access_mode.full(session)):
+            from .peer_recovery import authority
+            if action != "conversation.resume" or not authority(service, source, session):
                 raise AppError("Pause must target the calling conversation. Resuming another "
-                               "conversation requires Full access for both.", 403)
+                               "conversation requires Full access for both, and another manager's "
+                               "commissioned worker is resumed by its owner.", 403)
         else:
             service.collaboration.source({}, origin, caller, hydrate=False)
         service.collaboration.active_binding(source)

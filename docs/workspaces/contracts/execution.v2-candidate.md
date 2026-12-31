@@ -768,7 +768,9 @@ access, one fresh ordinary `auto` or `queue` input may wake a stopped,
 interrupted, failed, cancelled, paused or blocked recipient. This includes a
 chat that a person stopped or paused. It does not resume the saved objective.
 The same authority permits `session.warm`, `conversation.resume` of the exact
-saved pause, and `assignment.resume` of a settled stopped assignment. A Stop made
+saved pause, and `assignment.resume` of a settled stopped assignment. Another
+manager's commissioned worker is recovered only by its owner. A running
+recipient with a held task takes the input at an idle boundary. A Stop made
 after the request, a safety halt, `stopping`, native ownership, limits and
 unknown effects still refuse. Refused or suppressed requests are not replayed.
 Other refusals in this document for stopped, paused or blocked chats apply when

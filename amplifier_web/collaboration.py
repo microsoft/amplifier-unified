@@ -1392,9 +1392,12 @@ class Collaboration:
             inactive = target.get("status") in peer_recovery.STOPPED
             if target.get("status") == "stopping" or inactive and not (resuming or recovering):
                 return "The recipient is stopped or unavailable."
-            if inactive and recovering and (reason := peer_resume.safety_halt(target)):
-                return reason
             task = target.get("task") or self.service.coordination.task(target["id"])
+            # Recovery never passes a saved safety halt, whether the chat is
+            # stopped or only its task is held.
+            if (recovering and (inactive or task.get("status") in peer_recovery.HELD_TASKS)
+                    and (reason := peer_resume.safety_halt(target))):
+                return reason
             from .completed_followup import matches_request
             completed_followup = matches_request(self.service, receipt, task)
             if (task.get("status") in {"paused", "blocked", "completed", "cancelled"}
@@ -2436,9 +2439,13 @@ class Collaboration:
                 # The configuration owner captures Full, actual caller/target
                 # and peer ancestry before its commit. No other peer control.
                 return None
-            if action in {'session.warm', 'conversation.resume'} and self.service.access_mode.full(source):
-                # Preparing a chat sends nothing. Resume keeps its own exact
-                # pause checks and also requires a Full-access recipient.
+            if action == 'session.warm':
+                from .peer_recovery import authority
+                if authority(self.service, source, self.service._session(target, hydrate=False)):
+                    return None
+            if action == 'conversation.resume' and self.service.access_mode.full(source):
+                # The execution owner checks both chats, commissioned ownership
+                # and the exact pause, again at dispatch.
                 return None
             if action == "conversation.send":
                 self.error("A user must explicitly authorize a current collaboration grant.")

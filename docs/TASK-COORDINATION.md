@@ -209,8 +209,13 @@ person or an agent stopped or paused.
 - `assignment.resume` reopens a settled stopped assignment. Pass the owner as
   `sessionId`.
 
-The host captures the proof with the new request and checks it again at
-admission. A later Stop of either chat wins. A safety halt, a `stopping` chat,
+These actions require Full access on both chats.
+
+The host captures the proof with each new ordinary request and checks it again
+at admission. A request that is still queued when a restart interrupts the
+recipient therefore wakes it too. A running recipient with a paused or blocked
+task receives the request at its next idle boundary, not mid-turn. A later Stop
+of either chat wins. A safety halt, a `stopping` chat,
 another native owner, task and assignment limits, and unknown effects still
 refuse. Another manager's commissioned worker is recovered through its owner.
 Old suppressed requests are not replayed. Chats without Full access keep the

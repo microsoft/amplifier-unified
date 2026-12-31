@@ -142,9 +142,11 @@ async def deliver(controls, runtime, args, activation, authorize, stop_epoch=lam
     from amplifier_module_loop_live.runtime import Input
     if generation.get("id"):
         capability = _steering_capability(controls)
+        # Inputs that open an inactive or held objective start at an idle
+        # boundary; they never steer a running turn.
         if (capability is None or runtime.steering_closed
                 or permission.get("completedTaskInput") or permission.get("blockedTaskInput")
-                or permission.get("humanResume")):
+                or permission.get("humanResume") or permission.get("recoveryInput")):
             return refused("Waiting for a supported recipient boundary.", waiting=True)
         # No await between reading the current native generation and submit.
         # Do not convert a submission exception into a no-effect refusal.
