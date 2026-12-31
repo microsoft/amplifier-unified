@@ -41,7 +41,7 @@ try{
   await expect(card).toContainText('reviewed.txt');await expect(card).toContainText('Write the same reviewed file.');
   // Exactly the agent's three choices decide. The only other buttons read or
   // copy the request, so they are named rather than counted.
-  await expect(card.locator('button[data-action="approval.respond"]')).toHaveCount(3);
+  await expect(card.getByRole('button').and(card.locator('[data-action="approval.respond"]'))).toHaveCount(3);
   assert.deepEqual(await card.getByRole('button').evaluateAll(nodes=>nodes.filter(node=>node.dataset.action!=='approval.respond').map(node=>node.textContent.trim())),['Show full request','Copy request']);
   const identity=await card.getAttribute('data-approval-id');
   await page.reload();await expect(page.locator(`[data-approval-id="${identity}"]`)).toHaveCount(1);
