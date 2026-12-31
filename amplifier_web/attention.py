@@ -4,6 +4,8 @@ import json
 import math
 from collections import Counter
 
+from .message_interactions import QUIET_ACK_REACTIONS
+
 
 CONNECTION_FAILURE_ACTIONS = {
     'smartTools.call', 'smartTools.schemas', 'smartTools.discover',
@@ -147,7 +149,8 @@ def session_item_at(session, read, position):
     elif position == 1:
         completion = session.get('completion')
         if completion:
-            return item('completion:' + session['id'], 'Response ready', version=completion['id'],
+            title = 'Finished without a reply' if completion.get('outcome') == 'empty' else 'Response ready'
+            return item('completion:' + session['id'], title, version=completion['id'],
                         label=session.get('title', 'Conversation'), completedAt=completion.get('at'))
     elif position == 2:
         if session.get('error'):
@@ -290,14 +293,121 @@ def reviewed_session_errors(attention):
             and item.get('id') == 'session:' + item['sessionId']}
 
 
-def completed(session, generation):
+_QUIET_ACKS = {emoji.replace('\ufe0f', ''): emoji for emoji in QUIET_ACK_REACTIONS}
+
+
+def quiet_ack_emoji(text):
+    """The canonical reaction when the whole text is exactly one of them."""
+    return _QUIET_ACKS.get((text or '').strip().replace('\ufe0f', ''))
+
+
+def _human(message):
+    """A person wrote or chose this input. Peers, schedules and agents did not."""
+    if message.get('role') != 'user' or message.get('observation'):
+        return False
+    if message.get('via') in {'peer', 'schedule', 'observation'}:
+        return False
+    if message.get('via') == 'question':
+        provenance = message.get('answerProvenance') or {}
+        return provenance.get('origin') in {'ui', 'user'}
+    return message.get('inputOrigin') in {'ui', 'user', 'voice'}
+
+
+def _voice(message):
+    return (message.get('via') == 'call' or message.get('inputOrigin') == 'voice'
+            or str(message.get('inputId', '')).startswith('voice:')
+            or (message.get('answerProvenance') or {}).get('via') == 'call')
+
+
+def human_inputs(session, input_ids):
+    """The covered human messages, in conversation order."""
+    wanted = {value for value in input_ids or () if isinstance(value, str)}
+    if not wanted:
+        return []
+    return [row for row in session.get('messages', ())
+            if row.get('inputId') in wanted and _human(row)]
+
+
+def decision_provenance(session, input_ids, generation_id):
+    """Bind a decision to its turn's latest human input, or to nothing."""
+    people = human_inputs(session, input_ids)
+    if not people or not isinstance(generation_id, str) or not generation_id:
+        return {}
+    return {'inputId': people[-1]['inputId'], 'generationId': generation_id}
+
+
+def _decision_pending(session, inputs, since):
+    """A decision of this turn: bound to it, or of unknown origin and raised during it."""
+    from .input_status import pending_decisions
+    for _, record, owner in pending_decisions(session):
+        if owner in inputs:
+            return True
+        if owner is None:
+            raised = _timestamp(record.get('createdAt'))
+            if raised is None or since is None or raised >= since:
+                return True
+    return False
+
+
+def classify_completion_outcome(session, generation, *, quiet_allowed=True):
+    """One answer for unread, push and receipts about how a root turn ended.
+
+    ``reply``: public text was written. ``quiet_reaction``: a person's ordinary
+    turn was answered by one reaction emoji alone. ``empty``: a person's turn
+    got no text at all. ``needs_input``: no text while a decision is pending.
+    ``failed``: the generation failed. ``silent``: nothing to announce.
+    """
+    if generation.get('event') == 'generation.failed':
+        return {'kind': 'failed'}
+    text = str(generation.get('text') or '').strip()
+    emoji = quiet_ack_emoji(text)
+    if text and not emoji:
+        return {'kind': 'reply'}
+    identity = generation.get('generation_id')
+    written = [str(row.get('text') or '').strip() for row in session.get('messages', ())
+               if identity and row.get('role') == 'assistant' and row.get('generationId') == identity]
+    # An answer written earlier in the turn must never be hidden.
+    if any(value and (emoji is None or quiet_ack_emoji(value) != emoji) for value in written):
+        return {'kind': 'reply'}
+    ids = list(dict.fromkeys(value for value in generation.get('input_ids') or () if isinstance(value, str)))
+    people = human_inputs(session, ids)
+    since = min((value for row in people if (value := _timestamp(row.get('createdAt'))) is not None),
+                default=None)
+    pending = _decision_pending(session, set(ids), since)
+    from .input_status import current_generation_epoch
+    ordinary = (generation.get('disposition') in (None, 'manager_turn_finished')
+                and current_generation_epoch(session, identity)
+                and session.get('status') not in {'stopping', 'stopped'}
+                and (session.get('failure') or {}).get('generationId') != identity)
+    if emoji:
+        covered = {row['inputId'] for row in people}
+        quiet = (quiet_allowed and ordinary and not pending and ids and covered == set(ids)
+                 and not any(_voice(row) for row in people)
+                 and not session.get('parentSessionId')
+                 and session.get('sessionKind', 'root') not in {'internal', 'worker'}
+                 and not generation.get('goal_run')
+                 and not generation.get('scheduled_monitor_input_id')
+                 and not generation.get('observation_input_id'))
+        return ({'kind': 'quiet_reaction', 'emoji': emoji, 'target': people[-1]} if quiet
+                else {'kind': 'reply'})
+    if pending:
+        return {'kind': 'needs_input'}
+    if generation.get('active_job_ids') or not people or not ordinary:
+        return {'kind': 'silent'}
+    return {'kind': 'empty'}
+
+
+def completed(session, generation, outcome=None):
     """Only manager completion with no delegated work outstanding is ready.
 
     Text blocks, tool results, idle/startup notices and child-session events do
-    not establish this boundary. Keep one durable marker per conversation.
+    not establish this boundary. Keep one durable marker per conversation. A
+    quiet acknowledgment never creates or clears it.
     """
-    if generation.get('active_job_ids') or not generation.get('text','').strip():
+    outcome = outcome or classify_completion_outcome(session, generation, quiet_allowed=False)
+    if generation.get('active_job_ids') or outcome['kind'] not in {'reply', 'empty'}:
         return
     identity=[generation.get('generation_id'),generation.get('input_ids',[])]
     session['completion']={'id':hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest(),
-                           'at':generation['at']}
+                           'at':generation['at'],
+                           **({'outcome': 'empty'} if outcome['kind'] == 'empty' else {})}

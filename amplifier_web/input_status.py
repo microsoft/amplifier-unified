@@ -2,6 +2,10 @@
 
 This is not admission, request membership, a model-read receipt or a goal ledger.
 Only native root lifecycle and live execution observations can advance it.
+
+The public ``receipt`` is derived when a row is annotated, from the stored phase,
+the currently actionable human decisions and the currently running workers.
+It is never stored as a fact.
 """
 import copy
 import math
@@ -14,6 +18,10 @@ BASES = {'generation_started', 'execution_observed', 'generation_finished',
          'steering_queued', 'steering_context', 'steering_failed',
          'steering_unknown', 'human_decision', 'execution_interrupted',
          'no_evidence'}
+RECEIPT_VERSION = 1
+RUNNING_WORKERS = {'queued', 'pending', 'starting', 'running', 'working', 'stopping'}
+# Receipts that live facts can change without a new lifecycle observation.
+WATCHED_RECEIPTS = {'needs_input', 'background'}
 TERMINAL_RANK = {'generation_finished': 1, 'waiting_workers': 1,
                  'generation_detached': 2, 'generation_failed': 3}
 
@@ -59,7 +67,69 @@ def public(value, expected):
         result['generationId'] = value['generationId']
     if value['phase'] == 'failed' and isinstance(value.get('failure'), dict):
         result['failure'] = copy.deepcopy(value['failure'])
+    ack = value.get('quietAck')
+    if (isinstance(ack, dict) and isinstance(ack.get('emoji'), str)
+            and identity(ack.get('messageId'))):
+        result['quietAck'] = {'emoji': ack['emoji'], 'messageId': ack['messageId']}
     return result
+
+
+def pending_decisions(session):
+    """Yield only the decisions that a person can act on now."""
+    automatic = set(session.get('_autoSettling') or ())
+    for approval in session.get('approvals') or ():
+        if (not isinstance(approval, dict) or approval.get('status') not in (None, 'pending')
+                or approval.get('resolutionReason')):
+            continue
+        # Full access settles these itself. An explicit human requirement or a
+        # failed automatic delivery still needs the person.
+        if (approval.get('id') in automatic and not approval.get('requiresHuman')
+                and not approval.get('deliveryError')):
+            continue
+        yield 'approval', approval, identity(approval.get('inputId'))
+    for question in session.get('questions') or ():
+        if isinstance(question, dict) and question.get('status') == 'pending':
+            yield 'question', question, identity(question.get('sourceInputId'))
+
+
+def _needs_input(session, exact):
+    bound = [(kind, record) for kind, record, owner in pending_decisions(session)
+             if owner == exact and identity(record.get('id'))]
+    if not bound:
+        return None
+    kind, record = bound[0]
+    value = {'kind': kind, 'id': record['id'], 'count': len(bound)}
+    if identity(record.get('messageId')):
+        value['messageId'] = record['messageId']
+    return value
+
+
+def workers_running(session):
+    return any(isinstance(row, dict) and row.get('status') in RUNNING_WORKERS
+               for row in session.get('workers') or ())
+
+
+def receipt(session, entry, status, needs_input=None):
+    """What happened to this input, in priority order. None means show nothing."""
+    if needs_input:
+        return 'needs_input'
+    phase, basis = status.get('phase'), status.get('basis')
+    if phase == 'failed':
+        return 'problem'
+    # Entries written before receipts existed are never relabelled.
+    if entry.get('receiptVersion', 0) < RECEIPT_VERSION:
+        return None
+    if basis == 'execution_interrupted':
+        return 'interrupted'
+    if phase in {'queued', 'included', 'working'}:
+        return 'working'
+    if phase not in {'done', 'waiting'}:
+        return None
+    if entry.get('_empty'):
+        return 'empty'
+    if phase == 'waiting' and not entry.get('_backgroundEnded') and workers_running(session):
+        return 'background'
+    return 'quiet' if status.get('quietAck') else 'done'
 
 
 def annotate(session, row):
@@ -68,8 +138,20 @@ def annotate(session, row):
     exact = input_id(row)
     if exact:
         entry = _entry(session, exact)
-        result['inputStatus'] = public(entry.get('inputStatus'), exact) or {
+        status = public(entry.get('inputStatus'), exact) or {
             'version': 1, 'inputId': exact, 'phase': 'unknown', 'basis': 'no_evidence'}
+        needs = _needs_input(session, exact)
+        derived = receipt(session, entry, status, needs)
+        if derived:
+            status['receipt'] = derived
+        if needs:
+            status['needsInput'] = needs
+        # A client keeps the newest copy, so a receipt change must be newer
+        # even when no lifecycle observation moved the stored time.
+        changed = timestamp(entry.get('_receiptAt'))
+        if changed is not None and changed > status.get('updatedAt', 0):
+            status['updatedAt'] = changed
+        result['inputStatus'] = status
     return result
 
 
@@ -85,9 +167,69 @@ def _save(session, exact, status, *, generation_start=None, closed=False):
         entry['_terminalRank'] = TERMINAL_RANK[status['basis']]
     if timestamp(generation_start) is not None:
         entry['_generationStartedAt'] = generation_start
-    if entry == _entry(session, exact):
+    prior = _entry(session, exact)
+    carried = {key: prior[key] for key in ('_receipt', '_receiptAt') if key in prior}
+    unversioned = {key: value for key, value in prior.items() if key != 'receiptVersion'}
+    if {**entry, **carried} == unversioned:
+        return  # A repeated observation cannot upgrade a historical entry.
+    session.setdefault('messageAnnotations', {})[PREFIX + exact] = {
+        **entry, **carried, 'receiptVersion': RECEIPT_VERSION}
+    if status.get('basis') == 'waiting_workers':
+        _watch(session, {*(session.get('_receiptWatch') or ()), exact})
+
+
+def _watch(session, inputs):
+    if inputs:
+        session['_receiptWatch'] = sorted(inputs)
+    else:
+        session.pop('_receiptWatch', None)
+
+
+def refresh(session):
+    """Advance an annotation's public time when live facts change its receipt.
+
+    Visits only inputs with a pending decision or background work, never the
+    whole annotation store. Stored lifecycle times keep ordering evidence.
+    """
+    watched = set(session.get('_receiptWatch') or ())
+    candidates = watched | {owner for _, _, owner in pending_decisions(session) if owner}
+    if not candidates:
         return
-    session.setdefault('messageAnnotations', {})[PREFIX + exact] = entry
+    keep = set()
+    for exact in candidates:
+        entry = _entry(session, exact)
+        if not entry:
+            continue
+        status = entry['inputStatus']
+        derived = receipt(session, entry, status, _needs_input(session, exact))
+        if derived != entry.get('_receipt'):
+            shown = max(timestamp(entry.get('_receiptAt')) or 0, timestamp(status.get('updatedAt')) or 0)
+            entry['_receipt'] = derived
+            entry['_receiptAt'] = max(time.time(), shown + .001)
+        if derived != 'needs_input' and status.get('basis') == 'waiting_workers' and derived != 'background':
+            entry['_backgroundEnded'] = True  # Later, unrelated work is not this turn's.
+        if derived in WATCHED_RECEIPTS:
+            keep.add(exact)
+    if keep != watched:
+        _watch(session, keep)
+
+
+def quiet_ack(session, exact, generation_id):
+    status = _entry(session, exact).get('inputStatus', {}) if identity(exact) else {}
+    return status.get('quietAck') if status.get('generationId') == generation_id else None
+
+
+def ending(session, input_ids, generation_id, *, quiet_ack=None, empty=False):
+    """Record how this exact finished generation closed, on its covered inputs."""
+    for exact in input_ids:
+        entry = _entry(session, exact) if identity(exact) else {}
+        status = entry.get('inputStatus', {})
+        if status.get('generationId') != generation_id or status.get('phase') not in {'done', 'waiting'}:
+            continue
+        if quiet_ack:
+            entry['inputStatus'] = {**status, 'quietAck': dict(quiet_ack)}
+        if empty:
+            entry['_empty'] = True
 
 
 def _root(session, event):
@@ -112,7 +254,7 @@ def record_failure(session, failure):
         entry['inputStatus'] = {**status, 'failure': saved}
 
 
-def _current_generation_epoch(session, gen):
+def current_generation_epoch(session, gen):
     """After Stop, only its existing exact generation/epoch binding can run."""
     revision = session.get('interruptionRevision', 0)
     if revision == 0:
@@ -155,7 +297,7 @@ def generation(session, event):
               'generation.failed': ('failed', 'generation_failed'),
               'generation.detached': ('unknown', 'generation_detached')}
     if (kind not in phases or not isinstance(event.get('input_ids'), list)
-            or not _current_generation_epoch(session, gen)):
+            or not current_generation_epoch(session, gen)):
         return
     phase, basis = phases[kind]
     for exact in dict.fromkeys(value for value in event['input_ids'] if identity(value)):
@@ -193,7 +335,7 @@ def execution(session, event):
     entry = _entry(session, exact)
     prior = entry.get('inputStatus', {})
     gen = identity(event.get('generationId'))
-    if (not _current_generation_epoch(session, gen)
+    if (not current_generation_epoch(session, gen)
             or entry.get('_closed') or prior.get('generationId') not in (None, gen)
             or timestamp(prior.get('updatedAt')) is not None and started < prior['updatedAt']):
         return
@@ -217,7 +359,7 @@ def steering(session, message):
                'applied': ('included', 'steering_context'),
                'held': ('failed', 'steering_failed'),
                'unknown': ('unknown', 'steering_unknown')}
-    if not exact or not gen or disposition not in mapping or not _current_generation_epoch(session, gen):
+    if not exact or not gen or disposition not in mapping or not current_generation_epoch(session, gen):
         return
     entry = _entry(session, exact)
     prior = entry.get('inputStatus', {})
@@ -233,23 +375,6 @@ def steering(session, message):
               'phase': phase, 'basis': basis, 'updatedAt': at}
     _save(session, exact, status, generation_start=entry.get('_generationStartedAt'),
           closed=disposition == 'held')
-
-
-def human_wait(session, event):
-    # Current native approval events usually lack this binding. An ambient
-    # pending question or approval is never evidence about the latest message.
-    if not _root(session, event) or not identity(event.get('id')):
-        return
-    exact, gen = identity(event.get('inputId')), identity(event.get('generationId'))
-    if not exact or not gen:
-        return
-    entry = _entry(session, exact)
-    prior = entry.get('inputStatus', {})
-    if entry.get('_closed') or prior.get('generationId') != gen:
-        return
-    _save(session, exact, {**prior, 'phase': 'waiting', 'basis': 'human_decision',
-                          'updatedAt': time.time()},
-          generation_start=entry.get('_generationStartedAt'))
 
 
 def interrupt(session, *, unbound_only=False):

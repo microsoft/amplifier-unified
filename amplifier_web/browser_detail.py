@@ -9,7 +9,7 @@ MESSAGE_LIMIT=60
 NATIVE_MESSAGE_LIMIT=100
 NODE_LIMIT=100
 SUMMARY_LIMIT=512
-PRIVATE_SESSION_FIELDS = frozenset({'_deleting', '_deleting_preserve_workspace', '_externalAgentPins', '_externalAgentSource', '_externalRoom', '_inheritedTracked', '_lastForegroundDispatch', '_lastPromptUsage', '_previousTurnBinding', '_reportedPlan', '_queuedMessageInputs', '_workObservationLineage', 'handoffProvenance', 'agentRoster'})
+PRIVATE_SESSION_FIELDS = frozenset({'_autoSettling', '_receiptWatch', '_deleting', '_deleting_preserve_workspace', '_externalAgentPins', '_externalAgentSource', '_externalRoom', '_inheritedTracked', '_lastForegroundDispatch', '_lastPromptUsage', '_previousTurnBinding', '_reportedPlan', '_queuedMessageInputs', '_workObservationLineage', 'handoffProvenance', 'agentRoster'})
 
 
 def digest(text):return sha256(text.encode()).hexdigest()

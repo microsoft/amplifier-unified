@@ -358,6 +358,15 @@ They may acknowledge a simple request without an extra written acknowledgment;
 they do not mean the requested work completed and never start a new turn.
 Existing unattributed reactions are not retroactively assigned an actor.
 
+When a person's ordinary turn is answered by exactly one reaction emoji, the
+host records it as Amplifier's reaction on that message, without an unread mark
+or completion notification. The input status then carries `quietAck` and
+`receipt: "quiet"`, and the saved assistant row carries
+`quietAck.targetMessageId`. Status that needs the person arrives as
+`receipt: "needs_input"` with `needsInput`; it points at the existing card and
+never submits a decision. Field meanings and the exact conditions are in
+[per-input work observations](../clients/live-sessions.md#per-input-work-observations).
+
 Interactive reaction clicks show pending local intent immediately. Their
 authenticated metadata write does not wait for a conversational step, start or
 steer a model turn, or change Stop or approval authority. A confirmed receipt

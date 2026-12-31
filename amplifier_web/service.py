@@ -1246,6 +1246,9 @@ class AppService:
         prior_revision = getattr(self, '_saved_revision', None)
         from .state_projections import detail_facts
         index = self.projections.sessions(self._state) if session_ids is not None else None
+        for row in (self._state['sessions'] if session_ids is None else
+                    (index.by_id[sid] for sid in session_ids if sid in index.by_id)):
+            self._refresh_receipts(row)
         facts = {sid: detail_facts(index.by_id[sid]) for sid in session_ids or () if sid in index.by_id}
         prior_facts = getattr(self, '_saved_detail_facts', {})
         narrow = bool(record_only and detail_only and session_ids is not None
@@ -6490,6 +6493,77 @@ class AppService:
                     current.update(status='error', error=str(exc))
                 self._publish_changes(sessions={session['id']})
 
+    def _refresh_receipts(self, session):
+        """Read only hot decision fields; cold transcripts are never hydrated."""
+        approvals = dict.get(session, 'approvals') or ()
+        if not (approvals or dict.get(session, 'questions') or dict.get(session, '_receiptWatch')):
+            return
+        automatic = [row['id'] for row in approvals if self._settles_automatically(session, row)]
+        if automatic:
+            session['_autoSettling'] = automatic
+        else:
+            session.pop('_autoSettling', None)
+        from .input_status import refresh
+        refresh(session)
+
+    def _settles_automatically(self, session, approval):
+        """Whether Full access, not a person, resolves this pending approval."""
+        access = getattr(self, 'access_mode', None)
+        if (access is None or approval.get('status') not in (None, 'pending')
+                or approval.get('requiresHuman') or approval.get('deliveryError')):
+            return False
+        if access.full(session):
+            return True
+        if approval.get('source') != 'external':
+            return False
+        waiter = self.external_conversations.approvals.pending.get(approval.get('id'))
+        return bool(waiter and access.external_approval_full(
+            session, human_origin=bool(getattr(waiter[2], 'human_origin', False))))
+
+    def _mark_quiet_replies(self, session, generation_id, ack):
+        """Let a client show the saved emoji reply as the reaction it became."""
+        from .attention import quiet_ack_emoji
+        for row in session['messages']:
+            if (row.get('role') == 'assistant' and row.get('generationId') == generation_id
+                    and quiet_ack_emoji(row.get('text')) == ack['emoji']):
+                row['quietAck'] = {'emoji': ack['emoji'], 'targetMessageId': ack['messageId']}
+
+    def _settle_completion(self, session, payload, event, scheduled):
+        """One classification drives unread, push, receipts and quiet reactions."""
+        from .attention import classify_completion_outcome, completed
+        from . import input_status
+        replayed = bool(payload.get('replay') or payload.get('historical'))
+        goal = self.coordination.task(session['id']).get('status') == 'active'
+        outcome = classify_completion_outcome(
+            session, {**event, 'goal_run': bool(goal or event.get('goal_run'))},
+            quiet_allowed=not (scheduled or replayed))
+        generation_id, input_ids = payload.get('generation_id'), payload.get('input_ids', [])
+        if outcome['kind'] == 'quiet_reaction':
+            from .message_interactions import set_reaction
+            set_reaction(session, outcome['target'], 'assistant', outcome['emoji'], True)
+            ack = {'emoji': outcome['emoji'], 'messageId': outcome['target']['id']}
+            input_status.ending(session, input_ids, generation_id, quiet_ack=ack)
+            self._mark_quiet_replies(session, generation_id, ack)
+        elif outcome['kind'] == 'empty' and not (scheduled or replayed):
+            input_status.ending(session, input_ids, generation_id, empty=True)
+        if not scheduled:
+            completed(session, event, outcome)
+        if (
+            outcome['kind'] == 'reply'
+            and self.management
+            and not scheduled
+            and not replayed
+            and session.get('sessionKind', 'root') not in {'internal', 'worker'}
+            and not session.get('parentSessionId')
+        ):
+            from .cold_display import cold_snapshot
+            self._task(self._notify_completion(cold_snapshot(session), copy.deepcopy(payload)))
+        pending = payload.get('active_job_ids', [])
+        ended = {'quiet_reaction': 'Finished quietly', 'empty': 'Finished without a reply'}
+        self._activity(session, 'waiting-workers' if pending else 'processing',
+            f'Waiting for {len(pending)} delegated tasks' if pending
+            else ended.get(outcome['kind'], 'Response ready'))
+
     def _ingest_runtime_execution(self, session, payload):
         if 'reportedPlan' in payload:
             worker = getattr(self.runtime, 'workers', {}).get(session['id'])
@@ -7056,22 +7130,6 @@ class AppService:
                             if (turn.get('inputId', turn['id']) in payload.get('input_ids', [])
                                     and turn.get('generationId') in {None, payload.get('generation_id')}):
                                 turn.update(phase='completed', endedAt=event['at'])
-                    if not scheduled_generation:
-                        from .attention import completed
-                        completed(session,event)
-                    if (
-                        self.management
-                        and not scheduled_generation
-                        and not payload.get('replay')
-                        and not payload.get('historical')
-                        and session.get('sessionKind', 'root') not in {'internal', 'worker'}
-                        and not session.get('parentSessionId')
-                    ):
-                        from .cold_display import cold_snapshot
-                        self._task(self._notify_completion(cold_snapshot(session),copy.deepcopy(payload)))
-                    pending = payload.get("active_job_ids", [])
-                    self._activity(session, "waiting-workers" if pending else "processing",
-                        f"Waiting for {len(pending)} delegated tasks" if pending else "Response ready")
             elif kind == "assistant.message":
                 from .assistant_messages import duplicate
                 original = next((m for m in reversed(session["messages"]) if m.get("inputId") == payload.get("inputId") and m["role"] == "user"), {})
@@ -7079,7 +7137,10 @@ class AppService:
                 matching_stream = not session.get('streamingInputId') or session['streamingInputId'] == payload.get('inputId')
                 repeated = duplicate(session["messages"], payload)
                 if not repeated:
-                    self._message(session, "assistant", payload.get("text", ""), "observation" if payload.get("observation_id") else "schedule" if payload.get("scheduled_monitor_only") else original.get("via", "call" if str(payload.get("inputId", "")).startswith("voice:") else "chat"), inputId=payload.get("inputId"), generationId=generation_id, source="amplifier", **({"streamId": session["streamingId"]} if matching_stream and session.get("streamingId") else {}), **{key: payload[key] for key in ("runtimeMessage", "createdAt", "timestampKnown", "observation_id") if key in payload})
+                    added = self._message(session, "assistant", payload.get("text", ""), "observation" if payload.get("observation_id") else "schedule" if payload.get("scheduled_monitor_only") else original.get("via", "call" if str(payload.get("inputId", "")).startswith("voice:") else "chat"), inputId=payload.get("inputId"), generationId=generation_id, source="amplifier", **({"streamId": session["streamingId"]} if matching_stream and session.get("streamingId") else {}), **{key: payload[key] for key in ("runtimeMessage", "createdAt", "timestampKnown", "observation_id") if key in payload})
+                    from .input_status import quiet_ack
+                    if ack := quiet_ack(session, added.get('inputId'), generation_id):
+                        self._mark_quiet_replies(session, generation_id, ack)
                 if matching_stream and (not repeated or session.get("streaming") == payload.get("text")):
                     session.pop("streaming", None)
                     session.pop("streamingId", None)
@@ -7130,6 +7191,9 @@ class AppService:
                     approval = next((a for a in session['approvals'] if a['id'] == identity), None)
                     if not approval or approval.get('status') != 'pending':
                         return
+                    from .attention import decision_provenance
+                    approval.update(decision_provenance(
+                        session, payload.get('inputIds'), payload.get('generationId')))
                 elif (identity.startswith(('provider-handoff:', 'setup-proxy:', 'browser-handoff:'))
                       or payload.get('kind') in {'provider-handoff', 'setup-proxy', 'browser-handoff'}):
                     # The host owns provider-handoff, setup-proxy, and browser-handoff cards exclusively; a worker
@@ -7139,10 +7203,12 @@ class AppService:
                     approval = next((a for a in session['approvals'] if a['id'] == identity), None)
                     if approval is not None:
                         return
-                    approval = {**payload, "status": "pending"}
+                    from .attention import decision_provenance
+                    approval = {key: value for key, value in payload.items()
+                                if key not in {'inputId', 'inputIds', 'generationId'}}
+                    approval.update(decision_provenance(
+                        session, payload.get('inputIds'), payload.get('generationId')), status="pending")
                     session["approvals"].append(approval)
-                from .input_status import human_wait
-                human_wait(session, payload)
                 self._activity(session, "approval", "Waiting for your approval")
                 requires_human = (
                     not self.access_mode.full(session)
@@ -7241,6 +7307,9 @@ class AppService:
                     apply_response_completion(session, payload)
                     if payload.get('event') == 'generation.failed':
                         record_failure(session, session.get('failure') or {})
+                # After the input receipts above have their terminal phase.
+                if root_generation and current_generation and payload.get('event') == 'generation.finished':
+                    self._settle_completion(session, payload, event, scheduled_generation)
             if (kind == 'runtime.generation' and root_generation and payload.get('event') == 'generation.started'
                     and (session.get('collaborationGeneration') or {}).get('id') == payload.get('generation_id')
                     and before_generation[0] != payload.get('generation_id')):

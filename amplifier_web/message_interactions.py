@@ -5,7 +5,9 @@ import json
 import re
 
 QUOTE_LIMIT = 4000
-REACTIONS = ['👍', '❤️', '😂', '🎉', '😮', '😢', '👎', '✅']
+REACTIONS = ['👍', '❤️', '😂', '🎉', '😮', '😢', '👎', '✅', '🤔', '👀', '🙏', '🔥']
+# A final reply that is exactly one of these can end a person's turn quietly.
+QUIET_ACK_REACTIONS = ('👍', '👎', '❤️', '🎉', '😂', '😮', '🤔', '👀', '🙏', '🔥', '✅')
 ACTIONS = {'message.reply', 'message.replyClear', 'message.reaction', 'message.reveal'}
 
 
@@ -40,6 +42,22 @@ def message(session, identity):
     if row is None or row.get('role') not in {'user', 'assistant'} or row.get('observation'):
         raise AppError('The original message is not available in this chat. Load earlier history if needed; its saved quote is still available.', 404)
     return row
+
+
+def set_reaction(session, row, actor, emoji, present):
+    """Write one actor's desired reaction state. It has no other authority."""
+    key = 'assistantReactions' if actor == 'assistant' else 'reactions'
+    annotations = session.setdefault('messageAnnotations', {}).setdefault(row['id'], {})
+    selected = set(annotations.get(key, []))
+    (selected.add if present else selected.discard)(emoji)
+    updated = [value for value in REACTIONS if value in selected]
+    if updated != annotations.get(key, []):
+        session['messageAnnotationRevision'] = session.get('messageAnnotationRevision', 0) + 1
+        if actor == 'user':
+            session['messageReactionOrder'] = [identity for identity in session.get('messageReactionOrder', [])
+                if identity != row['id']][-31:] + [row['id']]
+    annotations[key] = updated
+    return annotations
 
 
 def matches_native_terminal(session, event, native):
@@ -196,17 +214,7 @@ def command(service, action, args, *, origin="ui"):
                 or row.get('via') in {'peer', 'schedule'}
                 or service.peer_attribution.resolve(session, [row])[0].get('attribution')):
             raise AppError('Amplifier can react only to a human message in this conversation.', 400)
-        key = 'assistantReactions' if actor == 'assistant' else 'reactions'
-        annotations = session.setdefault('messageAnnotations', {}).setdefault(row['id'], {})
-        selected = set(annotations.get(key, []))
-        (selected.add if args['present'] else selected.discard)(args['emoji'])
-        updated = [emoji for emoji in REACTIONS if emoji in selected]
-        if updated != annotations.get(key, []):
-            session['messageAnnotationRevision'] = session.get('messageAnnotationRevision', 0) + 1
-            if actor == 'user':
-                session['messageReactionOrder'] = [identity for identity in session.get('messageReactionOrder', [])
-                    if identity != row['id']][-31:] + [row['id']]
-        annotations[key] = updated
+        annotations = set_reaction(session, row, actor, args['emoji'], args['present'])
         return {'sessionId': session['id'], 'messageId': row['id'], **copy.deepcopy(annotations),
                 'annotationRevision': session.get('messageAnnotationRevision', 0), 'reactionActor': actor, 'sent': False}
     client = service.clients.record()

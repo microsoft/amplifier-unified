@@ -96,7 +96,8 @@ def test_finished_with_jobs_waits_and_unknown_start_time_is_not_fabricated():
     session = {'id': 'root'}
     input_status.generation(session, lifecycle('finished', at=20, active_job_ids=['job']))
     assert status(session) == {'version': 1, 'inputId': 'input', 'generationId': 'g',
-        'phase': 'waiting', 'basis': 'waiting_workers', 'updatedAt': 20, 'endedAt': 20}
+        'phase': 'waiting', 'basis': 'waiting_workers', 'updatedAt': 20, 'endedAt': 20,
+        'receipt': 'done'}  # Delegated jobs without a running worker row are not live.
     ingest(session, call(startedAt=21))
     assert status(session)['phase'] == 'waiting'
     input_status.generation(session, lifecycle('failed', at=25))
@@ -124,7 +125,7 @@ def test_projection_uses_only_exact_user_identity_and_strips_borrowed_claims():
     native = {'id': 'new-native-display-id', 'role': 'user', 'nativeInputId': 'input'}
     assert input_status.annotate(session, native)['inputStatus'] == status(session)
     assert set(status(session)) == {'version', 'inputId', 'phase', 'basis',
-                                    'startedAt', 'updatedAt', 'generationId'}
+                                    'startedAt', 'updatedAt', 'generationId', 'receipt'}
     assert 'private body' not in json.dumps(session)
     assert input_status.native_input_id('user', {'version': 1, 'kind': 'steer', 'id': 'input'}) == 'input'
     for marker in [{'version': True, 'kind': 'user', 'id': 'input'},
@@ -242,7 +243,7 @@ def test_steering_queue_context_and_terminal_are_separate_evidence(monkeypatch):
     queued = message('steer', steering={'generationId': 'g', 'disposition': 'queued', 'queuedAt': 11})
     input_status.steering(session, queued)
     assert status(session, 'steer') == {'version': 1, 'inputId': 'steer', 'generationId': 'g',
-        'phase': 'queued', 'basis': 'steering_queued', 'updatedAt': 11}
+        'phase': 'queued', 'basis': 'steering_queued', 'updatedAt': 11, 'receipt': 'working'}
     applied = deepcopy(queued)
     applied['steering'].update(disposition='applied', contextAt=15)
     input_status.steering(session, applied)
@@ -302,21 +303,16 @@ def test_unexecuted_steering_is_fenced_on_loss_without_fabricated_start(disposit
     assert status(session, 'steer') == lost
 
 
-def test_human_wait_requires_exact_input_and_generation_not_ambient_pending(monkeypatch):
+def test_needs_input_requires_an_exact_binding_and_never_changes_the_stored_phase():
     session = {'id': 'root', 'approvals': [{'id': 'ambient', 'status': 'pending'}]}
     input_status.generation(session, lifecycle())
-    event = {'id': 'question', 'sessionId': 'root', 'rootSessionId': 'root',
-             'inputId': 'input', 'generationId': 'g'}
-    for change in [{'inputId': None}, {'generationId': None}, {'generationId': 'other'},
-                   {'sessionId': 'child'}, {'rootSessionId': None}]:
-        input_status.human_wait(session, {**event, **change})
-        assert status(session)['phase'] == 'working'
-    monkeypatch.setattr(input_status.time, 'time', lambda: 15)
-    input_status.human_wait(session, event)
-    assert status(session)['phase'] == 'waiting'
-    assert status(session)['basis'] == 'human_decision'
-    ingest(session, call(id='successor', startedAt=18))
-    assert status(session)['phase'] == 'working'
+    assert status(session)['receipt'] == 'working' and 'needsInput' not in status(session)
+    session['approvals'].append({'id': 'bound', 'status': 'pending', 'inputId': 'input'})
+    assert status(session)['receipt'] == 'needs_input'
+    assert status(session)['needsInput'] == {'kind': 'approval', 'id': 'bound', 'count': 1}
+    assert status(session)['phase'] == 'working' and status(session)['basis'] == 'generation_started'
+    session['approvals'][-1]['status'] = 'allow'
+    assert status(session)['receipt'] == 'working' and 'needsInput' not in status(session)
 
 
 async def test_provider_admission_cause_is_not_fitted_request_membership_or_read(monkeypatch):
