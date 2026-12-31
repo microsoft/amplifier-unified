@@ -54,7 +54,6 @@ class Worktrees:
         self._moving_paths = ()
         self._uncertain_paths = ()
         self._unverified_placements = set()
-        self._receipt_cache = {}
         self.recoverable = []
         saved_owners = {}
         for path in self.receipt_dir.glob('*.json'):
@@ -284,36 +283,12 @@ class Worktrees:
         return {**projected, 'displayState': state, 'detail': detail,
             'waitingFor': projected.get('waitingFor', []) if projected['phase'] == 'pending' else []}
 
-    def _load_receipt_file(self, path):
-        from .session_projection import compact_worktree_handoff
-        st_before = path.stat()
-        sig_before = (st_before.st_dev, st_before.st_ino, st_before.st_mtime_ns, st_before.st_ctime_ns, st_before.st_size)
-        cached = self._receipt_cache.get(path.name)
-        if cached is not None and cached[0] == sig_before:
-            return copy.deepcopy(cached[1])
-        parsed = compact_worktree_handoff(json.loads(path.read_text()))
-        st_after = path.stat()
-        sig_after = (st_after.st_dev, st_after.st_ino, st_after.st_mtime_ns, st_after.st_ctime_ns, st_after.st_size)
-        if sig_after == sig_before:
-            self._receipt_cache[path.name] = (sig_after, parsed)
-        else:
-            self._receipt_cache.pop(path.name, None)
-        return copy.deepcopy(parsed)
-
-    def _all_receipts(self):
-        paths = sorted(self.receipt_dir.glob('*.json'))
-        present = {path.name for path in paths}
-        for stale in list(self._receipt_cache):
-            if stale not in present:
-                self._receipt_cache.pop(stale, None)
-        return [self._load_receipt_file(path) for path in paths]
-
     def receipts(self, sid):
-        return [self.display(record) for record in self._all_receipts() if sid is None or record['sessionId'] == sid]
+        records = [json.loads(path.read_text()) for path in sorted(self.receipt_dir.glob('*.json'))]
+        return [self.display(record) for record in records if sid is None or record['sessionId'] == sid]
     def save(self, record):
         record.update(self.display(record))
         atomic(self.receipt_dir / (record['id'] + '.json'), record)
-        self._receipt_cache.pop(record['id'] + '.json', None)
     def read(self, sid, identity):
         try: uuid.UUID(identity)
         except (ValueError, TypeError): raise ValueError('Invalid handoff identity') from None
@@ -548,7 +523,7 @@ class Worktrees:
     def sync(self):
         records = self.git.records()
         self._refresh_uncertain_paths(records)
-        handoffs = self._all_receipts()
+        handoffs = [json.loads(path.read_text()) for path in sorted(self.receipt_dir.glob('*.json'))]
         by_session, by_handoff, unresolved = {}, {}, set()
         for record in records:
             by_session.setdefault(record.get('sessionId'), []).append(record)

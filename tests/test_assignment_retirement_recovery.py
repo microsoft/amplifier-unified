@@ -93,7 +93,8 @@ async def test_lost_completion_retry_publishes_but_retirement_does_not_hydrate(m
         assert receipt['reuseBinding']['targetTask'] == fingerprint(task)
         assert receipt['result']['inputSent'] is False
         assert app.assignments.current(source)['members'][target['id']]['status'] == 'retired'
-        assert target['task'] == expected_projection
+        from amplifier_web.session_projection import compact_persisted_task
+        assert target['task'] == (compact_persisted_task(expected_projection) if restart else expected_projection)
         for key in ('messages', 'lastInterruption', 'interruptionRevision'):
             assert target.get(key) == before.get(key)
         assert not app.runtime.inputs
@@ -117,7 +118,8 @@ async def test_lost_successor_can_retire_but_cannot_authorize_standing_reuse(mem
         receipt = await retire_ui(app, source, target)
         assert receipt['reuseBinding'] is None
         assert app.assignments.current(target) is None
-        assert target['task'] == stale and not app.runtime.inputs
+        from amplifier_web.session_projection import compact_persisted_task
+        assert target['task'] == (compact_persisted_task(stale) if restart else stale) and not app.runtime.inputs
         from amplifier_web.assignment_adoption import reusable_retirement
         assert not reusable_retirement(app, source, target)
     assert ctx.native.state_path().read_bytes() == saved

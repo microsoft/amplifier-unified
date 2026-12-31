@@ -1,4 +1,4 @@
-"""Browser-only view contracts. Durable and agent state retain complete evidence.
+"""Browser-only view contracts. Canonical control/transcript files retain complete evidence.
 
 A panel change is a normal scoped view update, so its next snapshot atomically
 brings the requested data. Closing it retires that data from the browser and

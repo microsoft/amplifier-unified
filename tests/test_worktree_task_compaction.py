@@ -68,7 +68,7 @@ def test_compact_worktree_inspection_strips_only_handoffs():
     assert compact_worktree_inspection(compacted) is compacted
 
 
-def test_worktrees_display_and_receipt_cache(tmp_path: Path, monkeypatch):
+def test_worktrees_display_compacts_legacy_and_observes_in_place_edits(tmp_path: Path):
     data_dir = tmp_path / 'data'
     data_dir.mkdir()
     db = sqlite3.connect(data_dir / 'app.sqlite3')
@@ -98,42 +98,26 @@ def test_worktrees_display_and_receipt_cache(tmp_path: Path, monkeypatch):
         }
         legacy_file.write_text(json.dumps(legacy_payload))
 
-        reads = []
-        orig_read_text = Path.read_text
-
-        def counted_read_text(self, *args, **kwargs):
-            if self.parent == worktrees.receipt_dir:
-                reads.append(self.name)
-            return orig_read_text(self, *args, **kwargs)
-
-        monkeypatch.setattr(Path, 'read_text', counted_read_text)
-
         first = worktrees.receipts('s-1')
-        assert len(reads) == 1
         assert len(first) == 1
         assert 'messageIds' not in first[0]['preserved']
         assert first[0]['preserved']['messageCount'] == 2000
         assert first[0]['preserved']['messageDigest'] == worktree_digest(ids)
-        assert 'messageIds' in json.loads(orig_read_text(legacy_file))['preserved']
+        # Untouched legacy file on disk stays intact until explicitly re-saved.
+        assert 'messageIds' in json.loads(legacy_file.read_text())['preserved']
 
-        # Mutating returned dict must not poison cache; second call hits cache with 0 disk reads.
-        first[0]['preserved']['taskId'] = 'mutated'
-        second = worktrees.receipts('s-1')
-        assert len(reads) == 1
-        assert second[0]['preserved']['taskId'] == 't-1'
-
-        # Equal-size in-place edit preserving mtime still invalidates via st_ctime_ns.
+        # Equal-size in-place edit preserving mtime is immediately observed on every OS (no stale cache).
         st_before = legacy_file.stat()
-        raw_text = orig_read_text(legacy_file)
-        edited_text = raw_text.replace('"applied"', '"unknown"', 1)
+        raw_text = legacy_file.read_text()
+        edited_text = raw_text.replace('"applied"', '"pending"', 1)
         assert len(edited_text) == len(raw_text)
         legacy_file.write_text(edited_text)
         os.utime(legacy_file, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
         after_external = worktrees.receipts('s-1')
-        assert after_external[0]['phase'] == 'unknown'
-        assert worktrees.read('s-1', receipt_id)['phase'] == 'unknown'
+        assert after_external[0]['phase'] == 'pending'
+        assert worktrees.read('s-1', receipt_id)['phase'] == 'pending'
 
-        # Saving updates atomically and invalidates cache.
+        # Saving updates atomically and writes bounded preserved metadata.
         updated = copy.deepcopy(after_external[0])
         updated['phase'] = 'applied'
         updated['revision'] = 3
@@ -141,12 +125,10 @@ def test_worktrees_display_and_receipt_cache(tmp_path: Path, monkeypatch):
         third = worktrees.receipts('s-1')
         assert third[0]['phase'] == 'applied'
         assert third[0]['revision'] == 3
-        assert 'messageIds' not in json.loads(orig_read_text(legacy_file))['preserved']
+        assert 'messageIds' not in json.loads(legacy_file.read_text())['preserved']
 
-        # Deleting the file evicts the stale cache entry.
         legacy_file.unlink()
         assert worktrees.receipts('s-1') == []
-        assert worktrees._receipt_cache == {}
     finally:
         db.close()
 
@@ -382,5 +364,38 @@ def test_persist_reload_preserves_long_dependency_binding_corrections_and_browse
         db.commit()
         _, ckpt_rt1 = state_records.load_owner(db, 's-1')
         assert ckpt_rt1 == saved_rt1
+    finally:
+        db.close()
+
+
+def test_assignment_adoption_token_invariant_across_compacted_reload(tmp_path: Path):
+    from amplifier_web import assignment_adoption
+
+    db = sqlite3.connect(':memory:')
+    db.execute('CREATE TABLE commands (id TEXT PRIMARY KEY, receipt TEXT NOT NULL)')
+    ws = str(tmp_path / 'ws')
+    active_assignment = {
+        'id': 'a-1',
+        'revision': 1,
+        'status': 'active',
+        'ownerSessionId': 'src',
+        'workspace': ws,
+        'members': {},
+    }
+    fake_app = SimpleNamespace(
+        db=db,
+        runtime=None,
+        assignments=SimpleNamespace(current=lambda row: active_assignment if row['id'] == 'src' else None),
+        coordination=SimpleNamespace(task=lambda _sid: {}),
+        state={'runtimeControl': {}},
+    )
+    source_chat = {'id': 'src', 'workspace': ws, 'sessionKind': 'root'}
+    raw_task = _large_task(block_provenance=True, correction_count=10, change_count=70, trailing_blocks=65)
+    target_before = {'id': 's-1', 'workspace': ws, 'title': 'Target', 'status': 'idle', 'messages': [], 'task': raw_task}
+    target_after = {**target_before, 'task': compact_persisted_task(raw_task)}
+    try:
+        token_before = assignment_adoption.inspect(fake_app, source_chat, target_before)['revision']
+        token_after = assignment_adoption.inspect(fake_app, source_chat, target_after)['revision']
+        assert token_before == token_after
     finally:
         db.close()
