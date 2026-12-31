@@ -192,6 +192,11 @@ def _parse() -> argparse.Namespace:
         diagnostic.add_argument("--verbose", action="store_true", help="Show technical details")
         diagnostic.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
     service.add_argument("--wait", type=int, choices=range(0, 121), default=0, metavar="SECONDS", help="Wait up to this many seconds for service readiness (status only)")
+    linked = subcommands.add_parser("linked-instances", help="Connect this Amplifier with another installation")
+    linked_commands = linked.add_subparsers(dest="linked_command", required=True)
+    offer = linked_commands.add_parser("offer", help="Create a single-use code another installation can join with")
+    offer.add_argument("--origin", required=True, help="This installation's configured HTTPS address")
+    offer.add_argument("--json", action="store_true", help="Print the result as JSON")
     completion = subcommands.add_parser("completion", help="Print shell completion setup")
     completion.add_argument("shell", choices=["bash", "zsh", "fish"])
     args = parser.parse_args()
@@ -330,6 +335,40 @@ def _config(args, data_dir: Path) -> None:
             save_server_config(data_dir, DEFAULT_SERVER)
         else:
             save_server_config(data_dir, setting_set(config, args.key, setting_get(DEFAULT_SERVER, args.key)))
+
+
+def _linked_instances_offer(args, data_dir: Path) -> None:
+    """Mint one offer in the ledger the running host reads; settings are only read."""
+    import json
+    import uuid
+    from .deployment import load_server_config
+    from .errors import AppError
+    from .linked_instances import LinkedInstances, _origin
+    try:
+        _origin(args.origin)
+        # Only saved settings: a serving override here could mint an offer for an
+        # address this installation was never configured to publish.
+        links = LinkedInstances(data_dir, load_server_config(data_dir, create=False))
+        links.require_enabled()
+        offer = links.offer({"commandId": "cli-" + uuid.uuid4().hex, "origin": args.origin})
+    except (AppError, OSError, ValueError) as error:
+        code = getattr(error, "code", None) or "link_configuration"
+        message = {
+            "link_invalid": "Use an exact https:// address, such as https://computer.example:8941.",
+            "link_unsupported": "Turn on linked_instances, add this address to public_origins, keep "
+                                "Amplifier's local certificate, and restart Amplifier.",
+        }.get(code, str(error))
+        if args.json:
+            print(json.dumps({"ok": False, "code": code, "message": message}))
+        else:
+            print(message, file=sys.stderr)
+        raise SystemExit(1) from None
+    if args.json:
+        print(json.dumps({"ok": True, "code": offer["code"], "origin": args.origin,
+                          "expiresAt": offer["expiresAt"]}))
+    else:
+        print(offer["code"])
+        print("This code works once and expires in 5 minutes.", file=sys.stderr)
 
 
 def _doctor(data_dir: Path) -> None:
@@ -1282,6 +1321,9 @@ def main():
         return
     if args.command == "config":
         _config(args, data_dir)
+        return
+    if args.command == "linked-instances":
+        _linked_instances_offer(args, data_dir)
         return
     if args.command == "browsers":
         if args.browsers_command == "password":
