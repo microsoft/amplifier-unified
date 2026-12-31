@@ -288,3 +288,99 @@ async def test_backfill_skips_external_agent_chats_even_with_colliding_native_di
     assert called == []
     assert result['named'] == []
     assert result['skipped'] == [{'id': ext['id'], 'reason': 'External agent chats are not eligible for automatic naming.'}]
+
+
+async def test_backfill_probe_skips_preparation_failed_vllm_and_falls_back_to_healthy_provider(tmp_path, monkeypatch):
+    import yaml
+    from amplifier_web.automatic_naming import AutomaticNaming
+    from amplifier_web.chat_helpers import complete_helper
+    from amplifier_web.setup import SetupManager
+
+    monkeypatch.setenv('AMPLIFIER_HOME', str(tmp_path / '.amplifier'))
+    settings_path = tmp_path / '.amplifier' / 'settings.yaml'
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text(yaml.safe_dump({
+        'config': {
+            'providers': [
+                {'id': 'vllm', 'module': 'provider-vllm', 'config': {'base_url': 'http://localhost:8000', 'default_model': 'llama-3', 'priority': 1}},
+                {'id': 'anthropic', 'module': 'provider-anthropic', 'config': {'api_key': 'k1', 'default_model': 'claude-haiku', 'priority': 10}},
+            ]
+        }
+    }))
+    service = AppService(tmp_path / 'app', Runtime(), workspace=tmp_path)
+    try:
+        probe_calls = []
+
+        async def fake_probe(self, action, args, workspace):
+            probe_calls.append((action, args['id'], args['model']))
+            if args['id'] == 'vllm':
+                err = ValueError('Connection discovery failed at preparation (ModuleActivationError).')
+                err.diagnostic = {'module': 'provider-vllm', 'stage': 'preparation', 'category': 'ModuleActivationError'}
+                raise err
+            return {'text': reply('Backfill healthy fallback')}
+
+        monkeypatch.setattr(SetupManager, 'probe', fake_probe)
+        backfill_runner = NamingBackfill(service)
+
+        # Case 1: cold session without runtimeReport probes vllm, skips preparation failure, falls back to anthropic.
+        cold_session = {'id': 'cold-1', 'workspace': str(tmp_path)}
+        text = await backfill_runner._probe_complete(cold_session, 'Name this chat')
+        assert json.loads(text)['name'] == 'Backfill healthy fallback'
+        assert probe_calls == [
+            ('helper.complete', 'vllm', 'llama-3'),
+            ('helper.complete', 'anthropic', 'claude-haiku'),
+        ]
+
+        # Case 2: session whose runtimeReport already marks vllm unavailable skips vllm immediately without probing it.
+        probe_calls.clear()
+        reported_session = {
+            'id': 'live-1',
+            'workspace': str(tmp_path),
+            'runtimeReport': {
+                'provider_choices': [
+                    {'id': 'vllm', 'available': False, 'failure': {'module': 'provider-vllm', 'reason_code': 'provider_preparation_failed'}},
+                    {'id': 'anthropic'},
+                ]
+            },
+        }
+        text = await backfill_runner._probe_complete(reported_session, 'Name this chat')
+        assert json.loads(text)['name'] == 'Backfill healthy fallback'
+        assert probe_calls == [('helper.complete', 'anthropic', 'claude-haiku')]
+
+        # Case 3: AutomaticNaming._provider_ready stays True with a healthy fallback, False if all providers failed.
+        auto = AutomaticNaming(service)
+        assert await auto._provider_ready(reported_session) is True
+        all_failed = {
+            'id': 'live-2',
+            'workspace': str(tmp_path),
+            'runtimeReport': {
+                'provider_choices': [
+                    {'id': 'vllm', 'available': False},
+                    {'id': 'anthropic', 'available': False},
+                ]
+            },
+        }
+        assert await auto._provider_ready(all_failed) is False
+
+        # Case 4: default complete_helper (used by prompt suggestions) does NOT fall back unless skip_setup_failures=True.
+        probe_calls.clear()
+        setup = SetupManager(tmp_path / 'app', global_only=True, allow_missing_workspace=True)
+        with pytest.raises(ValueError, match='preparation'):
+            await complete_helper(setup, str(tmp_path), prompt='Suggest next message')
+        assert probe_calls == [('helper.complete', 'vllm', 'llama-3')]
+
+        # Case 5: post-inference API error does NOT silently fall back even with skip_setup_failures=True.
+        probe_calls.clear()
+
+        async def api_fail_probe(self, action, args, workspace):
+            probe_calls.append(args['id'])
+            err = ValueError('Rate limit exceeded')
+            err.diagnostic = {'module': 'provider-vllm', 'stage': 'probe', 'category': 'RateLimitError'}
+            raise err
+
+        monkeypatch.setattr(SetupManager, 'probe', api_fail_probe)
+        with pytest.raises(ValueError, match='Rate limit'):
+            await backfill_runner._probe_complete(cold_session, 'Name this chat')
+        assert probe_calls == ['vllm']
+    finally:
+        await service.close()

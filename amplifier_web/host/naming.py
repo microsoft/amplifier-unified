@@ -108,6 +108,7 @@ class LiveSessionNaming:
             adapter=self
             class AppNamingHook(module.SessionNamingHook):
                 def _select_session_provider(self, providers):
+                    from ..provider_isolation import UnavailableProvider
                     # Unified's live pin is an orchestrator selection, not the
                     # Foundation CLI's conversation.provider_pin capability.
                     loop = coordinator.get('orchestrator')
@@ -117,9 +118,13 @@ class LiveSessionNaming:
                         original = selected.original if isinstance(selected, SelectedProvider) else selected
                         for name, provider in providers.items():
                             if provider is original:
+                                if isinstance(provider, UnavailableProvider):
+                                    return None, None
                                 return name, provider
                         raise ValueError('The selected naming provider is no longer mounted. Choose a provider before naming.')
-                    return super()._select_session_provider(providers)
+                    available = {name: provider for name, provider in providers.items()
+                                 if not isinstance(provider, UnavailableProvider)}
+                    return super()._select_session_provider(available)
                 async def _call_provider(self, prompt, *args, **kwargs):
                     if getattr(self, 'refresh_title', False):
                         prompt = TITLE_UPDATE_PROMPT.format(

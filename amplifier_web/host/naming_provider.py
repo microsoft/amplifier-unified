@@ -15,16 +15,33 @@ def _provider_priority(provider):
     return prio if isinstance(prio, (int, float)) and not isinstance(prio, bool) else 100
 
 
+def _is_unavailable(provider):
+    from ..provider_isolation import UnavailableProvider
+    return isinstance(provider, UnavailableProvider)
+
+
+def _unavailable_provider_ids(providers):
+    ids = set()
+    for key, value in (providers or {}).items():
+        if _is_unavailable(value):
+            ids.add(key)
+            instance_id = getattr(value, 'instance_id', None)
+            if isinstance(instance_id, str) and instance_id:
+                ids.add(instance_id)
+    return ids
+
+
 def role_provider(providers, name):
     """Match a role target against mounted provider instances, including custom instance names."""
-    if name in providers:
-        return name, providers[name]
+    available = {key: value for key, value in providers.items() if not _is_unavailable(value)}
+    if name in available:
+        return name, available[name]
     if not isinstance(name, str) or not name.strip():
         raise ValueError('Naming role must identify a mounted provider instance.')
     target = name.strip().lower()
     bare = target.removeprefix('provider-')
     matches = []
-    for index, (key, value) in enumerate(providers.items()):
+    for index, (key, value) in enumerate(available.items()):
         key_lower = str(key).lower()
         prov_name = str(getattr(value, 'name', '') or '').lower()
         prov_module = str(getattr(value, 'module', '') or '').lower()
@@ -92,32 +109,43 @@ async def _call_mounted(hook, provider, prompt, *, model=None, effort=None, effo
     return text or None
 
 
-async def complete(hook, prompt):
-    providers = hook.coordinator.get('providers') or {}
-    home = getattr(hook, 'naming_home', None)
-    workspace = getattr(hook, 'naming_workspace', None)
+async def _complete_via_chat_helpers(hook, providers, home, workspace, prompt):
+    from ..chat_helpers import is_provider_setup_failure, record_rejected_auto_effort, resolve_helper_model
+    from ..provider_catalog import ProviderCatalog
+    from ..setup import SetupManager
 
-    # Prefer unified Chat helpers resolution when saved settings configure a provider.
-    if home is not None:
-        from ..chat_helpers import record_rejected_auto_effort, resolve_helper_model
-        from ..provider_catalog import ProviderCatalog
-        from ..setup import SetupManager
+    try:
+        catalog = ProviderCatalog(Path(home) / 'cache' / 'provider-catalogs.json')
+        setup = SetupManager(home, global_only=True, allow_missing_workspace=True, catalog=catalog)
+    except (OSError, ValueError):
+        return False, None
+
+    excluded = _unavailable_provider_ids(providers)
+    last_setup_error = None
+    while True:
         try:
-            catalog = ProviderCatalog(Path(home) / 'cache' / 'provider-catalogs.json')
-            setup = SetupManager(home, global_only=True, allow_missing_workspace=True, catalog=catalog)
-            resolved = resolve_helper_model(setup, workspace)
+            resolved = (
+                resolve_helper_model(setup, workspace, exclude_providers=excluded)
+                if excluded
+                else resolve_helper_model(setup, workspace)
+            )
         except (OSError, ValueError):
             resolved = {'configured': False}
-        if resolved.get('configured') and resolved.get('provider'):
-            target_id = resolved['provider']
-            if target_id in providers:
-                return await _call_mounted(
-                    hook, providers[target_id], prompt,
-                    model=resolved.get('model'),
-                    effort=resolved.get('effort'),
-                    effort_auto=bool(resolved.get('effortAuto', False)),
-                    binding_key=resolved.get('bindingKey'),
-                )
+        if not (resolved.get('configured') and resolved.get('provider')):
+            break
+        target_id = resolved['provider']
+        if target_id in providers:
+            if _is_unavailable(providers[target_id]) and resolved.get('mode') == 'auto':
+                excluded.add(target_id)
+                continue
+            return True, await _call_mounted(
+                hook, providers[target_id], prompt,
+                model=resolved.get('model'),
+                effort=resolved.get('effort'),
+                effort_auto=bool(resolved.get('effortAuto', False)),
+                binding_key=resolved.get('bindingKey'),
+            )
+        try:
             result = await setup.probe(
                 'helper.complete',
                 {
@@ -131,17 +159,43 @@ async def complete(hook, prompt):
                 },
                 str(workspace or home),
             )
-            if (result.get('effortFallback') and resolved.get('effortAuto')
-                    and resolved.get('bindingKey') and resolved.get('model') and resolved.get('effort')):
-                record_rejected_auto_effort(resolved['bindingKey'], resolved['model'], resolved['effort'])
-            text = result.get('text') or ''
-            if not text:
-                log.warning('The naming helper returned no text; the current name was kept.')
-            return text or None
+        except Exception as exc:
+            if resolved.get('mode') == 'auto' and is_provider_setup_failure(exc):
+                log.warning(
+                    'Skipping naming provider %s after preparation failure; trying next healthy provider.',
+                    target_id,
+                )
+                excluded.add(target_id)
+                last_setup_error = exc
+                continue
+            raise
+        if (result.get('effortFallback') and resolved.get('effortAuto')
+                and resolved.get('bindingKey') and resolved.get('model') and resolved.get('effort')):
+            record_rejected_auto_effort(resolved['bindingKey'], resolved['model'], resolved['effort'])
+        text = result.get('text') or ''
+        if not text:
+            log.warning('The naming helper returned no text; the current name was kept.')
+        return True, text or None
+
+    if last_setup_error is not None and not any(not _is_unavailable(p) for p in providers.values()):
+        raise last_setup_error
+    return False, None
+
+
+async def complete(hook, prompt):
+    providers = hook.coordinator.get('providers') or {}
+    home = getattr(hook, 'naming_home', None)
+    workspace = getattr(hook, 'naming_workspace', None)
+
+    # Prefer unified Chat helpers resolution when saved settings configure a provider.
+    if home is not None:
+        handled, text = await _complete_via_chat_helpers(hook, providers, home, workspace, prompt)
+        if handled:
+            return text
 
     # Fallback when no saved global providers exist (e.g., isolated unit tests).
     name, provider = hook._select_session_provider(providers)
-    if provider is None:
+    if provider is None or _is_unavailable(provider):
         raise ValueError('The selected naming provider is unavailable.')
     model = getattr(hook, 'selected_model', None)
     if hook.config.model_role:
@@ -152,8 +206,20 @@ async def complete(hook, prompt):
             resolved_roles = await resolver.resolve(hook.config.model_role)
             if not resolved_roles:
                 raise ValueError('The configured naming role has no available candidate; no other connection was used.')
-            name, provider = role_provider(providers, resolved_roles[0].provider)
-            model = resolved_roles[0].model
-            if not isinstance(model, str) or not model.strip():
-                raise ValueError('The configured naming role did not select a model.')
+            chosen = None
+            last_error = None
+            for candidate in resolved_roles:
+                try:
+                    name, provider = role_provider(providers, candidate.provider)
+                except ValueError as exc:
+                    last_error = exc
+                    continue
+                model = candidate.model
+                if not isinstance(model, str) or not model.strip():
+                    raise ValueError('The configured naming role did not select a model.')
+                chosen = (name, provider, model)
+                break
+            if chosen is None:
+                raise last_error or ValueError('The configured naming role has no available candidate; no other connection was used.')
+            name, provider, model = chosen
     return await _call_mounted(hook, provider, prompt, model=model)
