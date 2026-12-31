@@ -22,6 +22,7 @@ import time
 import uuid
 from types import SimpleNamespace
 
+from .conversation_participants import native_execution_id
 from .managed_chats import is_managed, metadata
 from .session_files import amplifier_home, project_slug, validate_id
 
@@ -336,23 +337,24 @@ def _scope(app, sid, *, allow_deleting=False):
             raise ValueError(UNOWNED)
         root = folder.parent
         _safe(root/'managed-chat.json')
-        native_id = row.get('nativeIdentity') or row.get('runtimeSessionId') or row['id']
-        if native_id != marker['id'] or not is_top_level(row):
+        root_native_id = native_execution_id(row, prefer_native_identity=True) or row['id']
+        if marker['id'] not in {row['id'], root_native_id} or not is_top_level(row):
             raise ValueError('Delete the managed conversation that owns this worker instead.')
         directory = getattr(app, 'directory', None)
         sessions = ([app._admit_session(item) for item in directory.select('workspace=?', (str(folder),), limit=-1)]
                     if directory is not None else [item for item in app.state['sessions'] if item.get('workspace') == str(folder)])
-        ids = {row['id'], marker['id']}
+        ids = {row['id'], marker['id'], root_native_id}
         for item in sessions:
             if item['id'] != row['id'] and is_top_level(item):
                 raise ValueError('Another conversation uses this chat folder. Archive it instead; no files were removed.')
-            ids.update(filter(None, (item['id'], item.get('nativeIdentity'), item.get('runtimeSessionId'))))
+            ids.update(filter(None, (item['id'], item.get('nativeIdentity'), item.get('runtimeSessionId'),
+                                     native_execution_id(item, prefer_native_identity=True))))
         children = (directory.select('parent_id IN (SELECT value FROM json_each(?))', (json.dumps(sorted(ids)),), limit=-1)
                     if directory is not None else app.state['sessions'])
         for item in children:
             if item.get('parentId') in ids and not is_top_level(item) and item.get('workspace') != str(folder):
                 raise ValueError('A worker uses a separate folder. Archive this chat until that worker is detached.')
-        marker = {**marker, 'managed': True}
+        marker = {**marker, 'managed': True, 'nativeId': root_native_id}
         return row, marker, sessions, ids
 
     # Workspace chat: delete only this conversation's history/records; preserve workspace files.
@@ -361,7 +363,7 @@ def _scope(app, sid, *, allow_deleting=False):
     workspace = row.get('workspace', '')
     if not isinstance(workspace, str) or not workspace:
         raise ValueError(UNOWNED)
-    native_id = row.get('nativeIdentity') or row.get('runtimeSessionId') or row['id']
+    native_id = native_execution_id(row, prefer_native_identity=True) or row['id']
     validate_id(row['id'])
     validate_id(native_id)
     directory = getattr(app, 'directory', None)
@@ -380,7 +382,8 @@ def _scope(app, sid, *, allow_deleting=False):
                     sessions_by_id[admitted['id']] = admitted
                     added = True
                 before = len(ids)
-                ids.update(filter(None, (admitted['id'], admitted.get('nativeIdentity'), admitted.get('runtimeSessionId'))))
+                ids.update(filter(None, (admitted['id'], admitted.get('nativeIdentity'), admitted.get('runtimeSessionId'),
+                                         native_execution_id(admitted, prefer_native_identity=True))))
                 if len(ids) != before:
                     added = True
         if not added:
@@ -547,7 +550,8 @@ def _paths(app, marker, sessions, ids):
     project = marker.get('project') or project_slug(folder)
     native = _safe(amplifier_home() / 'projects' / project / 'sessions')
     paths = [folder.parent] if managed else []
-    native_ids = {marker['id']}
+    root_native_id = marker.get('nativeId') or marker['id']
+    native_ids = {root_native_id}
     native_meta = {}
     if managed:
         if native.exists():
@@ -575,7 +579,7 @@ def _paths(app, marker, sessions, ids):
                 native_ids.add(directory.name)
             for identity, info in native_meta.items():
                 seen = {identity}
-                while identity != marker['id']:
+                while identity != root_native_id:
                     identity = native_meta.get(identity, {}).get('parent_id')
                     if not identity or identity in seen:
                         raise ValueError('Unrelated history uses this folder. Archive the chat instead; its history was preserved.')
@@ -634,7 +638,7 @@ def _paths(app, marker, sessions, ids):
     # need not be shared-store addresses. Keep every native path in the plan;
     # only checkpoint/lease addresses use Foundation's stricter root grammar.
     shared_ids = {identity for identity in native_ids if shared_identity(identity)}
-    if managed and (marker['id'] not in shared_ids or any(identity not in native_meta for identity in native_ids - shared_ids)):
+    if managed and (root_native_id not in shared_ids or any(identity not in native_meta for identity in native_ids - shared_ids)):
         raise ValueError(UNOWNED)
     for identity in native_ids - shared_ids:
         fence = native / identity / 'transfer-fence.json'

@@ -22,6 +22,7 @@ import time
 import uuid
 from typing import Any, Awaitable, Callable
 
+from .conversation_participants import native_execution_id
 from .runtime_protocol import INPUT_CONTROLS, MAX_MESSAGE_BYTES, encode_message
 from .update_drain import UpdateDeferred
 from .performance_diagnostics import measure, measured
@@ -735,8 +736,8 @@ class RuntimeManager:
                 return selected
             from .host.config import read_config
             config = read_config(session['workspace'], home=home,
-                                 session_id=session.get('runtimeSessionId') or session['id'])
-            runtime_id = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
+                                 session_id=native_execution_id(session, include_native_identity=False) or session['id'])
+            runtime_id = native_execution_id(session) or session['id']
             from .session_files import validate_id
             validate_id(runtime_id)
             edited_path = Path(home) / 'sessions' / runtime_id / 'configuration.json'
@@ -938,7 +939,7 @@ class RuntimeManager:
                     raise RuntimeStartupError(too_long + ' This attempt did not send your message.')
                 from .execution_suspension import (read as read_suspension, pending, retained, verify_runtime,
                     runtime_binding, packaged_binding, verify_packaged_runtime)
-                runtime_id = session.get('runtimeSessionId') or session.get('nativeIdentity') or sid
+                runtime_id = native_execution_id(session) or sid
                 suspended = read_suspension(home, runtime_id)
                 packaged_runtime = None
                 if retained(suspended) and suspended.get('kind') == 'child':
@@ -1099,7 +1100,7 @@ class RuntimeManager:
             public = str(exc) if isinstance(exc, RuntimeStartupError) else ('The conversation worker could not start. This attempt did not send your message.'
                       if detail['category'] == 'unknown' else f"{kind}: {detail['summary']} {detail['guidance']}")
             diagnostic = await asyncio.to_thread(save_startup_failure,
-                {'runtime_id': session.get('runtimeSessionId') or session.get('nativeIdentity') or sid,
+                {'runtime_id': native_execution_id(session) or sid,
                  'phase': 'runtime-setup'}, None,
                 failure=setup_failure_detail(exc),
                 home=home, exception=exc)
@@ -1154,7 +1155,7 @@ class RuntimeManager:
         # The worker restores normal history from its checkpoint. Sending the
         # browser's execution logs, catalogs and attachment history is redundant.
         config = {key:session[key] for key in ('id','workspace','workingDirectory','executionRevision','interruptionRevision','bundle','selection','inheritedSelection','forkContext','replaceSavedSelection','bundleReplacement','composerImageReferences') if key in session}
-        config['id'] = session.get('runtimeSessionId') or session.get('nativeIdentity') or sid
+        config['id'] = native_execution_id(session) or sid
         config['configurationPendingRevision'] = session.get('configurationPendingRevision', 0)
         if execution_runtime is not None:
             config['_executionRuntime'] = execution_runtime
@@ -2467,7 +2468,7 @@ class RuntimeManager:
             if expected_owner and expected_owner.get('acquisition_id') != busy.owner.get('acquisition_id'):
                 raise
             store = SharedSessionStore(session['workspace'],
-                session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id'])
+                native_execution_id(session) or session['id'])
             result = await request_release(store, expected_owner=busy.owner, request_id=uuid.uuid4().hex,
                 requester_app='Amplifier', timeout=timeout)
             # Attempt the real acquisition even if the final reply was lost.
@@ -2574,7 +2575,7 @@ class RuntimeManager:
         lock = self._locks.get(sid)
         if self._closed or sid in self._preparations or (lock and lock.locked()) or self._row_settling(row):
             raise RuntimeError('Wait for this chat and its workers to settle before continuing.')
-        native = session.get('runtimeSessionId') or session.get('nativeIdentity') or sid
+        native = native_execution_id(session) or sid
         store = (SharedSessionStore.from_identity({'version': 1,
                     'workspace': session['workspace'], 'sessionId': native})
                  if retained_workspace else SharedSessionStore(session['workspace'], native))
@@ -2597,7 +2598,7 @@ class RuntimeManager:
             raise RuntimeError('Session handoff and transfer fencing are unavailable on Windows; no ownership was changed.')
         from amplifier_foundation.session import SharedSessionStore, SessionBusyError, request_release
         sid = session['id']
-        store = SharedSessionStore(session['workspace'], session.get('runtimeSessionId') or session.get('nativeIdentity') or sid)
+        store = SharedSessionStore(session['workspace'], native_execution_id(session) or sid)
         async with self._admission(sid):
             if guard is not None: guard()
             row = self.workers.get(sid)
@@ -2727,7 +2728,7 @@ class RuntimeManager:
         """
         from .execution_suspension import read
         from .host.config import app_home
-        identity = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
+        identity = native_execution_id(session) or session['id']
         saved = read(self.home or app_home(), identity)
         if not saved or saved['state'] in {'completed', 'cancelled'}:
             return {'resumed': False, 'state': saved['state'] if saved else 'absent'}
@@ -2744,7 +2745,7 @@ class RuntimeManager:
         """Read this instance's durable disposition without remount or input."""
         from .execution_suspension import read, child_references, children_settled, retained
         from .host.config import app_home
-        identity = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
+        identity = native_execution_id(session) or session['id']
         self._check_execution(session['id'], session)
         record = read(self.home or app_home(), identity)
         if record is None or (record['state'] == 'claimed' and record.get('kind') != 'child'
@@ -2807,7 +2808,7 @@ class RuntimeManager:
         from amplifier_foundation.session import SharedSessionStore
         home = self.home or app_home()
         sid = session['id']
-        identity = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
+        identity = native_execution_id(session) or session['id']
         revision = session.get('interruptionRevision', 0)
         directory = session['workspace']
         execution_revision = session.get('executionRevision', 0)
@@ -2820,7 +2821,7 @@ class RuntimeManager:
             self._check_execution(sid, session)
             if (session.get('interruptionRevision', 0) != revision or session['workspace'] != directory
                     or session.get('executionRevision', 0) != execution_revision
-                    or (session.get('runtimeSessionId') or session.get('nativeIdentity') or sid) != identity
+                    or (native_execution_id(session) or sid) != identity
                     or (current is not None and not current())):
                 raise RuntimeError('The Stop owner changed before saved execution cancellation settled')
             row = self.workers.get(sid)

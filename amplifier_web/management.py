@@ -2166,8 +2166,9 @@ class Management:
                 'version': 1, 'op': 'open', 'sessionId': args['id'],
                 'workspace': args['workspace'], 'limit': 100})
             async with self.service.lock:
+                from .conversation_participants import native_execution_id
                 session = next((s for s in self.service.state['sessions']
-                                if s['id'] == result['id']), None)
+                                if result['id'] in {s['id'], native_execution_id(s)}), None)
                 if session and Path(session['workspace']).resolve() != Path(result['workspace']):
                     raise ValueError('This session ID is already open for a different workspace.')
                 if session is None:

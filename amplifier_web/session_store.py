@@ -447,7 +447,8 @@ def fork_session(home, source, target_id, *, turn=None, after_message_id=None, b
         raise ValueError('Wait for delegated work to stop before creating a recovery copy.')
     home = Path(home)
     store = SessionStore.for_app(home, source.get("workspace") or Path.cwd())
-    source_id = source.get("runtimeSessionId") or source["id"]
+    from .conversation_participants import native_execution_id
+    source_id = native_execution_id(source, include_native_identity=False) or source["id"]
     source_dir = home / "sessions" / source_id
     target_dir = home / "sessions" / target_id
     if not prepare_only and (target_dir.exists() or (store.directory(target_id) / "transcript.jsonl").exists()):

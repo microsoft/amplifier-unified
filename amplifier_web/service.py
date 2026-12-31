@@ -116,7 +116,7 @@ ACTION_DEFINITIONS = {
     "canvas.close": ("Close the canvas without losing its content", schema()),
     "canvas.event": ("Record an A2UI button interaction in shared agent-visible state", schema({"surfaceId":string(100),"componentId":string(100),"name":string(200),"value":{}},["surfaceId","componentId","name"])),
     "session.draft": ("Open configurable new-chat setup without creating a conversation or starting work. Optional workspaceId binds an explicit workspace path to an available registration. Edit view.newSessionDraft. The user must submit the first message to create this chat; an agent cannot finish this through raw session.create. For an authorized task in the caller's inherited workspace, use coordination.create instead. For an authorized independent chat and opening brief in another existing folder, including unattended Full access, use session.handoff.start without a second confirmation; use session.handoff.propose for suggestions.", schema({"workspace": string(4000), "workspaceId": {**string(100), "minLength": 1}, "location": LOCATION}, [])),
-    "session.create": ("Create a conversation through the human UI or host-managed creation flow. Direct agent calls are refused, including after session.draft; coordination.create commissions a task in the caller's inherited workspace, not an independent chat in another folder. session.handoff.start creates and delivers an independent chat directly under Full access or an explicit user request; session.handoff.propose reserves human review for suggestions; session.handoff.read inspects its durable outcome without replay. location.kind managed allocates a private app-owned folder (not a security sandbox); workspace uses an existing or explicitly supplied new folder. Reviewed inheritance does not copy history, tasks or running work; select:false preserves the view. agentCreated:true marks a new root chat as agent-created for sidebar filtering without changing permissions. purpose creates (or reuses an idle matching) internal session omitted from chat lists, never selected, e.g. terminal-tool. expectedDraftId guards the originating private unnamed draft during fromDraft creation.", schema({"id": string(100), "location": LOCATION, "title": string(200), "purpose": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,79}$"}, "bundle": string(2000), "workspace": string(4000), "select": {"type": "boolean"}, "agentCreated": {"type": "boolean"}, "fromDraft": {"type": "boolean"}, "expectedDraftId": {"type": "string", "pattern": "^[a-f0-9]{32}$"}, "selection": {"type": "object", "properties": {"instance": string(200), "model": string(500), "effort": string(100)}, "additionalProperties": False}, "inheritConfiguration": schema({"sessionId": string(200), "configurationHash": string(100)}, ["sessionId", "configurationHash"]), "scheduledRun": schema({"sessionId": string(200), "runId": string(200)}, ["sessionId", "runId"])}, [])),
+    "session.create": ("Create a conversation through the human UI or host-managed creation flow. Direct agent calls are refused, including after session.draft; coordination.create commissions a task in the caller's inherited workspace, not an independent chat in another folder. session.handoff.start creates and delivers an independent chat directly under Full access or an explicit user request; session.handoff.propose reserves human review for suggestions; session.handoff.read inspects its durable outcome without replay. location.kind managed allocates a private app-owned folder (not a security sandbox); workspace uses an existing or explicitly supplied new folder. Reviewed inheritance does not copy history, tasks or running work; select:false preserves the view. agentCreated:true marks a new root chat as agent-created for sidebar filtering without changing permissions. purpose creates (or reuses an idle matching) internal session omitted from chat lists, never selected, e.g. terminal-tool. expectedDraftId guards the originating private unnamed draft during fromDraft creation. Optional executionSessionId binds a native conversation's Foundation execution session ID independently of conversation id.", schema({"id": string(100), "executionSessionId": {**string(100), "minLength": 1}, "location": LOCATION, "title": string(200), "purpose": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,79}$"}, "bundle": string(2000), "workspace": string(4000), "select": {"type": "boolean"}, "agentCreated": {"type": "boolean"}, "fromDraft": {"type": "boolean"}, "expectedDraftId": {"type": "string", "pattern": "^[a-f0-9]{32}$"}, "selection": {"type": "object", "properties": {"instance": string(200), "model": string(500), "effort": string(100)}, "additionalProperties": False}, "inheritConfiguration": schema({"sessionId": string(200), "configurationHash": string(100)}, ["sessionId", "configurationHash"]), "scheduledRun": schema({"sessionId": string(200), "runId": string(200)}, ["sessionId", "runId"])}, [])),
     "session.plans": ("Read current plan progress and recorded trajectory for up to 50 chats without selecting them. Include items for at most one chat to inspect its todo list.", schema({"ids":{"type":"array","minItems":1,"maxItems":50,"uniqueItems":True,"items":string(200)},"includeItems":{"type":"boolean"}},["ids"])),
     "session.select": ("Select an existing conversation without preparing a runtime or sending input. Agents require an originating or explicitly named connected client displaying the calling chat; no detached/global fallback. The selection receipt is not render confirmation; session.selection reads its current client-bound status. Saved chatReference and peerPreview proofs remain UI-only.", schema({"id": string(100), "clientId": string(100), "chatReference": schema({
         "id": string(100), "version": {"type": "integer", "minimum": 1},
@@ -2255,6 +2255,41 @@ class AppService:
                 409,
             )
 
+    def _validate_execution_session_id(self, args, *, workspace=None, managed=False):
+        exec_id = args.get('executionSessionId')
+        if exec_id is None:
+            return None
+        if args.get('externalAgentId') or args.get('externalAgentIds'):
+            raise ValueError('External chats bind their remote execution session automatically.')
+        from .session_files import validate_id
+        validate_id(exec_id)
+        if managed:
+            from .managed_deletion import shared_identity
+            if not shared_identity(exec_id):
+                raise ValueError('Use a valid execution session ID for a managed chat.')
+        from .conversation_participants import native_execution_id
+        for existing in self.state.get('sessions', ()):
+            if exec_id in {
+                existing.get('id'),
+                existing.get('runtimeSessionId'),
+                existing.get('nativeIdentity'),
+                native_execution_id(existing),
+            }:
+                raise ValueError('This execution session ID is already in use.')
+        if getattr(self, 'directory', None) is not None and self.directory.resolve(exec_id) is not None:
+            raise ValueError('This execution session ID is already in use.')
+        target_workspace = workspace
+        if target_workspace is None and not managed:
+            try:
+                target_workspace = self._session_destination(args)
+            except (ValueError, OSError):
+                target_workspace = None
+        if target_workspace and Path(target_workspace).is_dir():
+            from .host.storage import SessionStore
+            if (SessionStore.for_app(self.data_dir, target_workspace).directory(exec_id) / 'transcript.jsonl').exists():
+                raise ValueError('A saved native transcript already exists for this execution session ID.')
+        return exec_id
+
     def _new_session(self, args, *, new_root=False):
         from .shared_settings import read_settings
         workspace = self._session_destination(args)
@@ -2288,7 +2323,8 @@ class AppService:
                 global_only=args.get('location',{}).get('kind')=='managed')
         from .naming import PLACEHOLDERS
         explicit_title = bool(args.get("title") and args["title"] not in PLACEHOLDERS)
-        return self.cold_display.record({**({'selection': chosen} if chosen else {}), **({'location': {'kind': 'managed'}} if args.get('location', {}).get('kind') == 'managed' else {}), "id": str(uuid.uuid4()), "title": args.get("title") or "New chat", "titleSource": "manual" if explicit_title else "automatic", **({"autoName": False} if explicit_title and new_root else {}), "bundle": args.get("bundle") or selected_bundle, "workspace": workspace, "status": "idle", "createdAt": now, "recentActivityAt": now, "messages": [], "workers": [], "approvals": [], '_collaborationHostInstanceId': self.instance_id, **placement})
+        exec_id = args.get('executionSessionId')
+        return self.cold_display.record({**({'selection': chosen} if chosen else {}), **({'location': {'kind': 'managed'}} if args.get('location', {}).get('kind') == 'managed' else {}), **({'runtimeSessionId': exec_id} if exec_id else {}), "id": str(uuid.uuid4()), "title": args.get("title") or "New chat", "titleSource": "manual" if explicit_title else "automatic", **({"autoName": False} if explicit_title and new_root else {}), "bundle": args.get("bundle") or selected_bundle, "workspace": workspace, "status": "idle", "createdAt": now, "recentActivityAt": now, "messages": [], "workers": [], "approvals": [], '_collaborationHostInstanceId': self.instance_id, **placement})
 
     def _reusable_internal(self, candidate):
         """An idle internal session for the same purpose, folder and bundle."""
@@ -3404,6 +3440,7 @@ class AppService:
                     raise AppError('The app changed. Refresh its state and retry.', 409)
                 try:
                     selection(args.get('selection', {}))
+                    self._validate_execution_session_id(args, managed=managed_creation)
                     if managed_creation:
                         prepared_identity = creation_identity(self.data_dir, args, command_id)
                     prepare(self, args, origin, caller_session_id, prepared_identity=prepared_identity)
@@ -4048,6 +4085,7 @@ class AppService:
                     raise AppError('Choose a workspace folder before starting this chat.')
                 from .session_creation import prepare, apply
                 try:
+                    self._validate_execution_session_id(args, workspace=prepared_workspace, managed=managed_creation)
                     inherited = prepare(self, args, origin, caller_session_id, prepared_identity=prepared_identity)
                     session = self._new_session({**args, 'workspace': prepared_workspace} if prepared_workspace else args,
                                                 new_root=True)
@@ -4085,6 +4123,7 @@ class AppService:
                             assignment['members'][session['id']]['status'] = 'bound'
                             self.assignments.save(assignment)
                     reused = (self._reusable_internal(session) if args.get('purpose') and not args.get('id')
+                              and not args.get('executionSessionId')
                               and not prepared_identity and not args.get('inheritConfiguration') and not args.get('selection') else None)
                     if reused is None:
                         apply(self, session, inherited)
@@ -4144,9 +4183,12 @@ class AppService:
                     if args.get('agentCreated') is True and session.get('sessionKind', 'root') == 'root':
                         session['agentCreated'] = True
                     from .attachments import compact_images_for_new_chat
+                    from .conversation_participants import native_execution_id
                     if (session.get('sessionKind') == 'root' and session_caps.native_history_io
                             and origin in {'ui', 'user'} and not args.get('inheritConfiguration')
-                            and not caller_session_id and compact_images_for_new_chat(self.data_dir, session['workspace'], session['id'])):
+                            and not caller_session_id and compact_images_for_new_chat(
+                                self.data_dir, session['workspace'],
+                                native_execution_id(session, include_native_identity=False) or session['id'])):
                         session['composerImageReferences'] = True
                     if args.get('fromDraft') and command_id:
                         session['creationCommandId'] = command_id
@@ -4382,10 +4424,12 @@ class AppService:
                 # loop-live checkpoints before publishing idle. Fork that full
                 # context (including tool receipts), never reconstruct a running
                 # session from the visible assistant bubbles alone.
+                from .conversation_participants import native_execution_id
                 from .session_store import fork_session
                 media_origins = {} if source.get('nativeProject') else None
                 try:
-                    session.update(fork_session(self.data_dir,source,session["id"],turn=args.get("turn"),after_message_id=args.get('afterMessageId'),
+                    target_exec_id = native_execution_id(session, include_native_identity=False) or session["id"]
+                    session.update(fork_session(self.data_dir,source,target_exec_id,turn=args.get("turn"),after_message_id=args.get('afterMessageId'),
                                                 recovery=action == "session.recover", media_origins=media_origins))
                 except ValueError as exc:
                     raise AppError(str(exc),409) from exc
