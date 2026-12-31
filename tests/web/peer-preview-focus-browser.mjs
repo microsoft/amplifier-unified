@@ -32,16 +32,14 @@ async function exercise(width,dismiss){
   const pane=page.getByRole('log',{name:'Conversation messages',exact:true}),composer=page.getByRole('textbox',{name:'Message Amplifier',exact:true});
   await page.evaluate(async()=>{const s=window.amplifier.getState();const r=await window.amplifier.dispatch('attachment.add',{sessionId:s.selectedSessionId,name:'focus-retained.txt',base64:btoa('Synthetic draft attachment')});if(!r.accepted)throw Error('Attachment not accepted');window.peerFocusDocument=crypto.randomUUID()});
   await composer.focus();
-  // The composer is a ProseMirror editor. When it gets focus, its focus handler
-  // (prosemirror-view 1.42.6, src/input.ts, handlers.focus) starts a 20 ms
-  // timer. When that runs, the editor compares the page's selection with the
-  // one it last recorded and, if they differ, writes its stored selection back.
-  // Keys sent inside that window move the caret in the page and can be undone
-  // by it; a person cannot type that soon after focus. This timer is created
-  // after the editor's own and has the same delay, so it ends after the editor
-  // has settled. It is a precondition of the selection below, made once; it is
-  // not a retry and nothing is selected again.
-  await page.evaluate(()=>new Promise(resolve=>setTimeout(resolve,20)));
+  // The composer is a ProseMirror editor (prosemirror-view 1.42.6). For 200 ms
+  // after it takes focus (src/domobserver.ts, lastFocus), a collapsed selection
+  // that no click or touch made is treated as a browser focus artefact: the
+  // editor writes its stored selection back over it, here on the keyup of Home.
+  // Its 20 ms focus timer ends inside the same window. A person cannot type that
+  // soon after focus. Waiting the window out is a precondition of the selection
+  // below, made once; it is not a retry and nothing is selected again.
+  await page.evaluate(()=>new Promise(resolve=>setTimeout(resolve,250)));
   await composer.press('Home');await composer.press('ArrowRight');await composer.press('ArrowRight');await composer.press('ArrowRight');await composer.press('Shift+ArrowRight');
   const selection=()=>composer.evaluate(n=>{
    const selected=getSelection();if(!selected?.rangeCount||!n.contains(selected.anchorNode)||!n.contains(selected.focusNode))return null;

@@ -121,7 +121,7 @@ try{
  }
  await formatted(original.locator('.a-markdown'));
  // Discriminator: deliberately flatten DOM text; semantic line-break assertion must fail.
- const flattened=await original.locator('pre code').textContent();assert.notEqual(flattened.replace(/\s+/g,' '),flattened);
+ const flattened=await original.locator('.a-markdown pre code').textContent();assert.notEqual(flattened.replace(/\s+/g,' '),flattened);
  if(process.env.PEER_NEGATIVE_FLATTEN==='1'){
   await original.locator('.a-markdown').evaluate(n=>{
    const walker=document.createTreeWalker(n,NodeFilter.SHOW_TEXT);let text;
