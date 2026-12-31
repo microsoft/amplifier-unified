@@ -725,8 +725,11 @@ try{
  assert.equal((await action('canvas.select',{id:closingId})).accepted,true);
  await expect.poll(async()=>(await state()).canvas.id).toBe(closingId);
  await expect(settingsTab).toHaveCount(1);await expect(settingsTab).toHaveAttribute('aria-selected','true');
+ const reopenedNavMode=await canvas.getAttribute('data-navigation');
+ assert.ok(['compact','tabs'].includes(reopenedNavMode));
+ if(reopenedNavMode==='tabs')await expect(settingsTab).toBeVisible();
  await expect(documentPicker).toBeVisible();
- await expect(documentPicker).toHaveAccessibleName(/^Open documents, \d+ open, Settings$/);
+ await expect(documentPicker).toHaveAccessibleName(reopenedNavMode==='compact'?/^Open documents, \d+ open, Settings$/:/^Open documents, \d+ open$/);
  const reopened=await state();assert.equal(reopened.canvas.kind,'settings');
  assert.equal(reopened.canvasArtifacts.find(row=>row.id===closingId).tabOpen,true);
  assert.equal((await action('canvas.tabClose',{id:closingId})).accepted,true);

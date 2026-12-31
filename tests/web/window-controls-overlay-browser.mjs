@@ -286,6 +286,7 @@ try{
   const rect={x:80,y:0,width:1200,height:32};await geometry(rect);
   await expect(page.getByRole('banner').getByRole('button',{name:'Chat',exact:true})).toHaveCount(0);
   const wcoCanvas=page.locator('#workspace-canvas'),wcoCanvasWasOpen=await wcoCanvas.isVisible();
+  const wcoCanvasWasOverview=wcoCanvasWasOpen&&await wcoCanvas.getAttribute('data-mode')==='overview';
   if(!wcoCanvasWasOpen){
    await page.getByRole('button',{name:'Open canvas',exact:true}).click();
    await page.waitForFunction(()=>!window.amplifier.getState().canvas?.visibilityPending&&!!window.amplifier.getState().canvas?.open);
@@ -306,7 +307,12 @@ try{
   await expect(page.locator('.a-overlay')).toBeVisible();assert.ok((await page.locator('.a-overlay').boundingBox()).y>=48);
   await expect(page.locator('.a-work-header')).toHaveAttribute('inert','');
   await action('view.update',{patch:{panel:null}});
-  if(!wcoCanvasWasOpen)await page.evaluate(()=>{const s=window.amplifier.getState();return window.amplifier.dispatch('canvas.visibility',{open:false,sessionId:s.selectedSessionId??null,canvasId:s.canvas?.id??null})});
+  if(!wcoCanvasWasOpen){
+   await page.evaluate(()=>{const s=window.amplifier.getState();return window.amplifier.dispatch('canvas.visibility',{open:false,sessionId:s.selectedSessionId??null,canvasId:s.canvas?.id??null})});
+  }else if(!wcoCanvasWasOverview){
+   await action('view.update',{patch:{canvasDraft:{library:false}}});
+   await expect(wcoCanvas).toHaveAttribute('data-mode','artifact');
+  }
   const palette=await action('theme.list');
   for(const id of ['builtin:default','builtin:atelier','builtin:aurora','builtin:graphite']){
     assert.ok(palette.result.items.some(row=>row.id===id));
