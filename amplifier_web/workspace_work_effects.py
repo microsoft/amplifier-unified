@@ -96,6 +96,7 @@ SAFE_ACTIONS = frozenset({
     'assignment.tasks.wait', 'workspace.environments.removal.read',
     'workspace.environments.removal.list', 'settings.connection.services',
     'verification.surfaces',
+    'remoteInstall.discover', 'remoteInstall.status',
 })
 SAFE_TOOLS = frozenset({'read_file', 'grep', 'glob'})
 

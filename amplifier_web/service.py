@@ -465,6 +465,8 @@ from .browser_handoff import BrowserHandoffManager, definitions as browser_hando
 BROWSER_HANDOFF_ACTIONS = _register_actions(browser_handoff_definitions(schema, string))
 from .private_secrets import PrivateSecretStore, definitions as private_secrets_definitions
 PRIVATE_SECRETS_ACTIONS = _register_actions(private_secrets_definitions(schema, string))
+from .remote_install import RemoteInstaller, definitions as remote_install_definitions
+REMOTE_INSTALL_ACTIONS = _register_actions(remote_install_definitions(schema, string))
 
 from .session_identity import ID_ACTIONS as SESSION_ID_ACTIONS
 # Host-owned classifications, not capabilities inferred from an action's suffix.
@@ -505,6 +507,7 @@ for _access, _actions in {
         "setupProxy.status",
         "computers.handoff.status",
         "secrets.status",
+        "remoteInstall.discover", "remoteInstall.probe", "remoteInstall.plan", "remoteInstall.status",
         "notifications.get",
         "notifications.status",
         "settings.connection.services",
@@ -533,6 +536,7 @@ for _access, _actions in {
         "computers.handoff.request",
         "secrets.request",
         "secrets.revoke",
+        "remoteInstall.apply",
         "notifications.save",
         "notifications.configure",
         "notifications.test",
@@ -631,6 +635,7 @@ class AppService:
         cleanup_stale_spools(self.data_dir)
         from .linked_instances import LinkedInstances
         self.linked_instances = LinkedInstances(self.data_dir, server_config or {"public_origins": []})
+        self.remote_install = RemoteInstaller(self.linked_instances, spawn=lambda coroutine: self._task(coroutine))
         self.db = sqlite3.connect(self.data_dir / "app.sqlite3")
         (self.data_dir / "app.sqlite3").chmod(0o600)
         from .storage_migration import check_storage_layout
@@ -2148,6 +2153,8 @@ class AppService:
             return self.provider_handoff.request_hash(approval['id'])
         if approval['id'].startswith('setup-proxy:'):
             return self.setup_proxy.request_hash(approval['id'])
+        if approval['id'].startswith('remote-install:'):
+            return self.remote_install.request_hash(approval['id'])
         if approval['id'].startswith('browser-handoff:'):
             return self.browser_handoff.request_hash(approval['id'])
         value = {'approval': approval, 'workspace': session['workspace'],
@@ -2749,6 +2756,10 @@ class AppService:
         if action == 'approval.respond' and args['id'].startswith('setup-proxy:'):
             return await self.setup_proxy.decide(args, origin, command_id,
                                                  admission_check=admission_check)
+        if action == 'approval.respond' and args['id'].startswith('remote-install:'):
+            from .remote_install import decide as remote_install_decide
+            return await remote_install_decide(self, args, origin, admission_check=admission_check,
+                                               include_state=include_state)
         if action == 'approval.respond' and args['id'].startswith('browser-handoff:'):
             raise AppError('Use computers.handoff.continue, complete, or cancel for browser handoffs.', 409)
         guard_history_action(self, action, args, origin, caller_session_id)
@@ -3101,6 +3112,7 @@ class AppService:
                     self.setup_proxy.end_for_session(args['id'])
                     self.browser_handoff.end_for_session(args['id'])
                     self.private_secrets.end_for_session(args['id'])
+                    self.remote_install.drop_session(args['id'])
             return out
         if action == 'smartTools.call' and self.computers.recognized(args.get('id'), args.get('name')):
             # Reuse the durable generic operation owner but return its actual
@@ -3122,6 +3134,10 @@ class AppService:
             )
         if action.startswith('computers.'):
             return await self.computers.dispatch(action, args, origin, caller_session_id, command_id)
+        if action in REMOTE_INSTALL_ACTIONS:
+            from .remote_install import dispatch as remote_install_dispatch
+            return await remote_install_dispatch(self, action, args, origin, caller_session_id,
+                                                 admission_check=admission_check)
         if action in VERIFICATION_ACTIONS:
             from .deliverable_verification import dispatch as verification_dispatch
             return await verification_dispatch(self, action, args, origin, caller_session_id, admission_check=admission_check)
@@ -7205,9 +7221,9 @@ class AppService:
                     from .attention import decision_provenance
                     approval.update(decision_provenance(
                         session, payload.get('inputIds'), payload.get('generationId')))
-                elif (identity.startswith(('provider-handoff:', 'setup-proxy:', 'browser-handoff:'))
-                      or payload.get('kind') in {'provider-handoff', 'setup-proxy', 'browser-handoff'}):
-                    # The host owns provider-handoff, setup-proxy, and browser-handoff cards exclusively; a worker
+                elif (identity.startswith(('provider-handoff:', 'setup-proxy:', 'browser-handoff:', 'remote-install:'))
+                      or payload.get('kind') in {'provider-handoff', 'setup-proxy', 'browser-handoff', 'remote-install'}):
+                    # The host owns provider-handoff, setup-proxy, browser-handoff and remote-install cards; a worker
                     # cannot forge or replace one via approval.requested.
                     return
                 else:
@@ -7251,7 +7267,7 @@ class AppService:
                     )))
             elif kind == "approval.resolved":
                 resolved_id = payload.get("id")
-                if isinstance(resolved_id, str) and resolved_id.startswith(("provider-handoff:", "setup-proxy:", "browser-handoff:")):
+                if isinstance(resolved_id, str) and resolved_id.startswith(("provider-handoff:", "setup-proxy:", "browser-handoff:", "remote-install:")):
                     return
                 for approval in session["approvals"]:
                     if approval["id"] == resolved_id:
@@ -8054,7 +8070,7 @@ class AppService:
                     result['result'] = {**result['result'], 'sessionId': action_args['sessionId'], 'readOnly': True}
                 return result
             compact_smart_tool = args['action'].startswith('smartTools.')
-            compact_domain_receipt = args['action'] in SETTINGS_ACTIONS or args['action'] in CLIENT_PREFERENCE_ACTIONS or args['action'].startswith(('session.handoff.', 'capability.', 'coordination.', 'worktree.', 'assignment.', 'integration.', 'workspace.', 'permissions.', 'providers.', 'configuration.', 'bundles.', 'modules.', 'sources.', 'locations.', 'outputs.', 'instanceBranding.', 'verification.', 'context.recovery.', 'secrets.')) or args['action'] == 'runtime.provenance' or (args['action'] == 'runtime.control' and str(action_args.get('operation', '')).startswith('context.recovery.'))
+            compact_domain_receipt = args['action'] in SETTINGS_ACTIONS or args['action'] in CLIENT_PREFERENCE_ACTIONS or args['action'].startswith(('session.handoff.', 'capability.', 'coordination.', 'worktree.', 'assignment.', 'integration.', 'workspace.', 'permissions.', 'providers.', 'configuration.', 'bundles.', 'modules.', 'sources.', 'locations.', 'outputs.', 'instanceBranding.', 'verification.', 'context.recovery.', 'secrets.', 'remoteInstall.')) or args['action'] == 'runtime.provenance' or (args['action'] == 'runtime.control' and str(action_args.get('operation', '')).startswith('context.recovery.'))
             task_action = action_args.get('operation') if args['action'] == 'runtime.control' else args['action']
             compact_task_receipt = (isinstance(task_action, str) and task_action in task_definitions(schema, string)
                                     or args['action'].startswith('assignment.task.'))

@@ -549,6 +549,36 @@ def _check_repair_target(target, found, original=None):
         raise ValueError("The installation changed while preparing Repair. Check its current setup before continuing.")
 
 
+def _pinned(args, selection):
+    """A reviewed remote plan names the exact release recipe it may install."""
+    expected = getattr(args, "recipe_sha256", None)
+    if expected is not None and selection.get("artifact", {}).get("sha256") != expected:
+        raise ValueError("The release channel no longer offers the reviewed version. Make a new plan.")
+    return selection
+
+
+def _rollback_fresh(python, destination, operation, folder):
+    """The guarded fresh-install rollback, run by the verified package, never the installed files."""
+    def setup(name, request):
+        _write_new(folder / name, {"schemaVersion": 1, **request})
+        completed = subprocess.run([str(python), "-B", "-I", "-m", "amplifier_web.consumer_setup",
+                                    "--request", str(folder / name)], capture_output=True, text=True, timeout=300)
+        return channels.decode(completed.stdout.splitlines()[-1].encode())
+
+    try:
+        if not os.path.lexists(destination):
+            return {"status": "not-needed", "message": "Nothing was installed."}
+        operation = operation or setup("rollback-discover.json",
+                                       {"action": "discover", "destination": str(destination)}).get("operation")
+        if not operation:
+            return {"status": "kept", "message": "Setup saved no operation to roll back. The files were kept."}
+        result = setup("rollback.json", {"action": "rollback", "operation": operation})
+        return {"status": "rolled-back" if result.get("status") == "rolled-back" else "kept",
+                "message": str(result.get("message", ""))[:500]}
+    except (OSError, ValueError, IndexError, AttributeError, subprocess.SubprocessError):
+        return {"status": "unknown", "message": "Removal did not confirm its result. Check that computer."}
+
+
 def install(args):
     args._phase = "validate"
     with _repair_target(getattr(args, "_expected_home", None)) as target:
@@ -569,7 +599,7 @@ def _install(args, target):
     if not destination.is_absolute():
         raise ValueError("Choose an absolute installation folder.")
     args._phase = "resolve"
-    selection = _selection(args)
+    selection = _pinned(args, _selection(args))
     # A verified package supplies discovery even if the old app is damaged.
     # Keep its preparation in this process; a native confirmation is not a
     # second installer invocation or another download of identical bytes.
@@ -603,7 +633,7 @@ def _install(args, target):
         while True:
             if chosen != selection["channel"]:
                 args._phase = "resolve"
-                selection = channels.resolve(chosen)
+                selection = _pinned(args, channels.resolve(chosen))
                 args._phase = "prepare"
                 inputs, prepared = prepare(selection)
             request = _install_request(args, destination, selection, inputs, prepared)
@@ -661,6 +691,9 @@ def _install(args, target):
             result = _backend(prepared["python"], request, folder / "install.json")
             if result.get("ok") is False or result.get("status") not in {"ready", "installed"}:
                 result = {**result, "failurePhase": "install"}
+            if (getattr(args, "rollback_failed_install", False) and found.get("kind") == "fresh"
+                    and result.get("status") not in {"ready", "installed"}):
+                result["rollback"] = _rollback_fresh(prepared["python"], destination, result.get("operation"), folder)
             if "completeHost" in selection:
                 return {**result, "channel": chosen, "completeHost": {
                     **{key: request[key] for key in ("version", "revision", "target")},
@@ -674,6 +707,9 @@ def _install(args, target):
 def main(argv=None, *, expected_home=None):
     parser = argparse.ArgumentParser(description="Install or repair Amplifier. Your chats and settings are kept.")
     parser.add_argument("--channel", choices=channels.CHANNELS)
+    parser.add_argument("--recipe-sha256", help="Install only the release recipe with this checksum")
+    parser.add_argument("--rollback-failed-install", action="store_true",
+                        help="If a new Linux installation does not finish, remove it when that is proven safe")
     parser.add_argument("--host-archive", type=Path, help="Use this complete host ZIP without downloading software")
     parser.add_argument("--host-archive-sha256", help="Selected complete host ZIP checksum")
     parser.add_argument("--host-manifest-sha256", help="Selected complete host manifest checksum")

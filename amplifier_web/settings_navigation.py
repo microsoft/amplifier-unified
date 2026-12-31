@@ -21,6 +21,7 @@ _BRIDGE_ACTIONS = {
 _CAPACITY = (('modelCapacity.read',), ('modelCapacity.set',))
 _SMART_TOOLS_READ = (('smartTools.catalog',), ())
 _TERMINAL = (('terminal.devices',), ('terminal.prepare', 'terminal.revoke'))
+_REMOTE_INSTALL = (('remoteInstall.discover', 'remoteInstall.status'), ('remoteInstall.apply',))
 _SCHEDULE = (('schedule.list', 'schedule.overview'),
              ('schedule.create', 'schedule.update', 'schedule.pause', 'schedule.resume', 'schedule.cancel'))
 
@@ -43,6 +44,8 @@ _HOST_ACTIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     'repair': (('maintenance.repairInfo',), ()),
     'diagnostics.diagnostic-capture': (('diagnostics.records',), ()),
     'history': (('history.list', 'history.shared.list'), ()),
+    'linked-instances': _REMOTE_INSTALL,
+    'linked-instances.connections-between-amplifiers': _REMOTE_INSTALL,
 }
 
 # Explicit, structured justifications keyed by entry ID for entries where
@@ -116,26 +119,6 @@ _EXPLICIT_EMPTY_ACTION_JUSTIFICATIONS: dict[str, dict[str, dict[str, str]]] = {
         'read': {
             'code': 'state-snapshot-read',
             'reason': 'Ready conversation retention settings are exposed in host state without a separate read action.',
-        },
-    },
-    'linked-instances': {
-        'read': {
-            'code': 'privileged-http-management',
-            'reason': 'Linked Amplifier instance pairing uses dedicated authenticated host management routes rather than agent bridge actions.',
-        },
-        'write': {
-            'code': 'privileged-http-management',
-            'reason': 'Pairing or revoking linked Amplifier instances is user-gated on the authenticated management surface.',
-        },
-    },
-    'linked-instances.connections-between-amplifiers': {
-        'read': {
-            'code': 'privileged-http-management',
-            'reason': 'Linked Amplifier connections are inspected only through authenticated host management endpoints.',
-        },
-        'write': {
-            'code': 'privileged-http-management',
-            'reason': 'Linking or unlinking Amplifier instances requires direct user confirmation outside agent actions.',
         },
     },
     'remote-sign-in': {
