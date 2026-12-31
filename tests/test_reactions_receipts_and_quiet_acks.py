@@ -489,6 +489,63 @@ async def test_annotation_read_resolves_native_history_rows(chat, tmp_path, monk
     assert status['inputId'] == 'a' and status['receipt'] == 'needs_input'
 
 
+@pytest.mark.parametrize('kind', ['approval', 'question'])
+async def test_decision_on_an_unobserved_input_is_delivered_replaced_and_cleared(chat, kind):
+    target = chat.person('a')['id']  # No lifecycle observation ever reaches this input.
+
+    async def read():
+        result = await annotations(chat.app, chat.sid, [target])
+        return result['items'][target].get('inputStatus'), result['revision']
+
+    def stored():
+        return (chat.session['messageAnnotations'][input_status.PREFIX + 'a']['_receiptAt'],
+                chat.session.get('messageAnnotationRevision', 0))
+
+    assert await read() == (None, 0)
+    if kind == 'approval':
+        await approve(chat, 'x')
+        first = 'x'
+    else:
+        first = (await ask(chat, 'a', 'g'))['id']
+    created, revision = await read()
+    before = stored()
+    assert revision == before[1] > 0
+    assert created['basis'] == 'no_evidence' and created['receipt'] == 'needs_input'
+    assert created['needsInput'] == {'kind': kind, 'id': first, 'count': 1}
+    assert created == chat.projected('a')
+
+    if kind == 'approval':
+        await approve(chat, 'y')  # The count moves, then the ID.
+        counted = stored()
+        assert advanced(before, counted) and chat.status('a')['needsInput']['count'] == 2
+        await chat.event('approval.resolved', id='x', decision='allow')
+        before = counted
+    else:
+        await chat.app.dispatch('question.supersede', {'sessionId': chat.sid, 'id': first,
+            'expectedRevision': 1, 'prompt': 'Which colour?', 'required': True, 'dependency': 'deploy'})
+    replaced, revision = await read()
+    after = stored()
+    assert advanced(before, after) and revision == after[1]
+    current = replaced['needsInput']['id']
+    assert replaced['receipt'] == 'needs_input' and current != first
+    assert replaced['updatedAt'] > created['updatedAt']
+
+    if kind == 'approval':
+        await chat.event('approval.resolved', id=current, decision='allow')
+    else:
+        question = chat.session['questions'][-1]
+        await chat.app.dispatch('question.answer', {'sessionId': chat.sid, 'id': current,
+            'expectedRevision': question['revision'], 'text': 'The blue one'})
+    cleared, revision = await read()
+    assert advanced(after, stored()) and revision == stored()[1]
+    assert cleared['basis'] == 'no_evidence' and cleared['updatedAt'] > replaced['updatedAt']
+    assert 'receipt' not in cleared and 'needsInput' not in cleared
+    assert cleared == chat.projected('a') and '_receiptWatch' not in chat.session
+    settled = stored()
+    chat.app._publish()  # Nothing more to say.
+    assert stored() == settled
+
+
 # --- Background work ----------------------------------------------------------
 
 async def test_background_comes_from_live_workers_and_worker_failure_is_not_a_problem(chat):

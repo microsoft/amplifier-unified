@@ -592,7 +592,10 @@ def read_annotations(session, identities, *, db=None, saved_rows=()):
     rows.update(_resident_rows(session, identities, db))
     for key, row in rows.items():
         status = input_annotation(session, row).get('inputStatus')
-        if status and status['basis'] != 'no_evidence':
+        # Without lifecycle evidence, only a decision or its removal is news.
+        # A tracked removal carries the newer time that replaces the old copy.
+        if status and (status['basis'] != 'no_evidence'
+                       or 'needsInput' in status or 'updatedAt' in status):
             items[key]['inputStatus'] = status
         if row.get('quietAck'):
             items[key]['quietAck'] = copy.deepcopy(row['quietAck'])

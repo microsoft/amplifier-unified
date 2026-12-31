@@ -74,6 +74,10 @@ def public(value, expected):
     return result
 
 
+def _unobserved(exact):
+    return {'version': 1, 'inputId': exact, 'phase': 'unknown', 'basis': 'no_evidence'}
+
+
 def pending_decisions(session):
     """Yield only the decisions that a person can act on now."""
     automatic = set(session.get('_autoSettling') or ())
@@ -145,8 +149,7 @@ def annotate(session, row):
     exact = input_id(row)
     if exact:
         entry = _entry(session, exact)
-        status = public(entry.get('inputStatus'), exact) or {
-            'version': 1, 'inputId': exact, 'phase': 'unknown', 'basis': 'no_evidence'}
+        status = public(entry.get('inputStatus'), exact) or _unobserved(exact)
         needs = _needs_input(session, exact)
         derived = receipt(session, entry, status, needs)
         if derived:
@@ -206,10 +209,16 @@ def refresh(session):
     keep, changed = set(), False
     for exact in candidates:
         entry = _entry(session, exact)
-        if not entry:
-            continue
-        status = entry['inputStatus']
         needs = _needs_input(session, exact)
+        if not entry:
+            key = PREFIX + exact
+            if not needs or key in session.get('messageAnnotations', {}):
+                continue
+            # A decision can bind an input that no lifecycle observation reached.
+            # Without receiptVersion it never claims more than needs_input.
+            entry = {'inputStatus': _unobserved(exact)}
+            session.setdefault('messageAnnotations', {})[key] = entry
+        status = entry['inputStatus']
         derived = receipt(session, entry, status, needs)
         # One decision can replace another, or the count can move, while the
         # receipt itself stays ``needs_input``.

@@ -433,7 +433,9 @@ client with an open historical window then reads
 `POST /api/conversation/annotations` `{sessionId, messageIds}` again. Each item
 has `reactions` and `assistantReactions`. It also has a freshly derived
 `inputStatus` when the message has a saved input record, and `quietAck` when the
-saved row has one. The read does not load the transcript. An item without
+saved row has one. A pending decision also creates that record for an input with
+no lifecycle observation (`basis: "no_evidence"`). After the decision ends, the
+read returns that status with a newer `updatedAt` and no `needsInput`. The read does not load the transcript. An item without
 `inputStatus` gives no new status evidence; keep the current one.
 
 #### How a turn ends: reply, quiet reaction, empty
