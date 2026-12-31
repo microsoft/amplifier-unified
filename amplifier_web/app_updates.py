@@ -669,17 +669,21 @@ async def _bootstrap_can_promote(manager, bootstrap, python, validated, generati
     return can_promote
 
 
-async def _require_launcher_reads(manager, release, candidate, record):
+async def _require_launcher_reads(manager, candidate, record):
     """Refuse a payload that the on-disk launcher cannot read before it is offered.
 
-    "Waiting for work" promises an install (#3230).
+    "Waiting for work" promises an install (#3230). True means that the launcher
+    read this payload. False means that no launcher could be resolved to ask.
     """
     from .consumer_updates import running_runtime
-    if ((release.get('consumerBundle') or {}).get('kind') != 'composed'
-            and await asyncio.to_thread(running_runtime, manager.home) is None):
-        return  # No installed launcher is bound to this payload; activation decides.
-    await _bootstrap_can_promote(manager, await _stable_bootstrap(manager.home),
-        candidate['prefix'], record, record['generation'])
+    try:
+        bootstrap = await _stable_bootstrap(manager.home)
+    except (OSError, RuntimeError, ValueError):
+        if await asyncio.to_thread(running_runtime, manager.home) is not None:
+            raise
+        return False  # Nothing was verified; activation must still ask.
+    return await _bootstrap_can_promote(manager, bootstrap, candidate['prefix'],
+                                        record, record['generation'])
 
 
 def _require_channel(manager, release):
@@ -969,13 +973,14 @@ async def _stage_consumer(manager, release, extras):
     manager.diagnostics.sync('candidate-record', write_private, folder/'validated.json', json.dumps(record))
     _require_channel(manager, release)
     await _require_composed_bootstrap(release, manager.home)
-    await _require_launcher_reads(manager, release, candidate, record)
+    launcher_read = await _require_launcher_reads(manager, candidate, record)
     manager.diagnostics.clear_failure()
     manager.diagnostics.record('stage', 'succeeded', observedVersion=version)
     intent = manager.service.state['updates'].get('applicationIntent')
     staged = {**release, 'attemptId': record['attemptId'], 'generation': generation, 'extras': extras,
         **({'updateIntent': copy.deepcopy(intent)} if intent is not None else {})}
-    manager._bootstrap_read = _candidate_identity(staged)
+    if launcher_read:
+        manager._bootstrap_read = _candidate_identity(staged)
     await _publish_staged(manager, staged)
 
 
@@ -1274,9 +1279,9 @@ async def _activate(manager, *, force=None):
                 and getattr(manager, '_bootstrap_read', None) != _candidate_identity(release)):
             manager.diagnostics.begin('application',revision,validated.get('attemptId') or release.get('attemptId'),
                                       application_extras=release.get('extras'))
-            await _bootstrap_can_promote(manager, await _stable_bootstrap(manager.home),
-                                         helper_python, validated, generation)
-            manager._bootstrap_read = _candidate_identity(release)
+            if await _bootstrap_can_promote(manager, await _stable_bootstrap(manager.home),
+                                            helper_python, validated, generation):
+                manager._bootstrap_read = _candidate_identity(release)
         from .update_drain import prepare
         if not await prepare(manager, release):
             return

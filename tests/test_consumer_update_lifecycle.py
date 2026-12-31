@@ -336,3 +336,64 @@ async def test_staging_offers_only_a_payload_that_the_launcher_reads(managed, mo
     assert events == []
     assert service._session()['status'] == 'working'
     assert not service.state['updates'].get('drain') and not service.state['updates'].get('pendingReplacement')
+
+
+async def test_payload_not_verified_at_staging_is_still_checked_before_the_active_work_wait(
+        managed, monkeypatch, tmp_path):
+    from test_app_features import BASELINE, CANDIDATE
+
+    manager, service = managed.manager, managed.service
+    prefix = tmp_path / 'installed'
+    site = prefix / 'lib/python3.13/site-packages'
+    (site / 'amplifier_web').mkdir(parents=True)
+    (site / 'amplifier_web/application_generations.py').touch()
+    version = next(row['version'] for row in CANDIDATE if row['name'] == 'amplifier-unified')
+    revision = 'a' * 40
+    delivery = {'url': f'{app_updates.SOURCE}/releases/download/v{version}/amplifier-unified-{version}-linux-aarch64.zip',
+                'sha256': '1' * 64, 'manifestSha256': '2' * 64, 'target': 'linux-aarch64'}
+    service.state['updates']['application'] = {'status': 'update', 'latest': version,
+        'revision': revision, 'consumerBundle': delivery}
+    graph = copy.deepcopy(CANDIDATE)
+    for row in graph:
+        row.pop('delivery', None)
+    monkeypatch.setattr(consumer_updates, 'running_runtime', lambda home=None: None)
+    monkeypatch.setattr(consumer_updates, 'download', AsyncMock(return_value=tmp_path / 'download'))
+    python = tmp_path / 'payload-python'
+
+    async def stage_candidate(home, archive, *, delivery, revision, version, generation, **kwargs):
+        folder = generations.directory(home, revision, generation)
+        folder.mkdir(parents=True)
+        (folder / 'components.txt').write_text(app_updates.components.requirements(graph))
+        return {'revision': revision, 'generation': generation, 'version': version, 'extras': ['tui'],
+                'consumerBundle': delivery, 'componentGraph': graph,
+                'componentDigest': app_updates.components.digest(graph),
+                'folder': folder, 'prefix': folder / 'payload/python'}
+
+    monkeypatch.setattr(consumer_updates, 'stage_candidate', stage_candidate)
+    monkeypatch.setattr(consumer_updates, 'selected_runtime', lambda *args, **kwargs: SimpleNamespace(
+        folder=tmp_path / 'payload', python=python, environment=lambda: {}))
+    check = AsyncMock(return_value=False)
+    monkeypatch.setattr(generations, 'can_read_candidate', check)
+    events = []
+    record_drain_admission(monkeypatch, events)
+    service._session()['status'] = 'working'
+    assert app_updates.components.installed_graph() == BASELINE
+
+    resolve = app_updates.installed_target
+    monkeypatch.setattr(app_updates, 'installed_target', AsyncMock(side_effect=ValueError('not resolvable yet')))
+    await app_updates.stage(manager)
+    assert service.state['updates']['phase'] == 'app-staged'
+    assert getattr(manager, '_bootstrap_read', None) is None
+    check.assert_not_awaited()
+
+    monkeypatch.setattr(app_updates, 'installed_target', resolve)
+    assert manager.app_busy()
+    with pytest.raises(ValueError, match='launcher cannot select'):
+        await app_updates.activate(manager)
+
+    check.assert_awaited_once()
+    assert events == []
+    state = service.state['updates']
+    assert state['phase'] == 'error' and state['pendingApp'] is None
+    assert not state.get('drain') and not state.get('pendingReplacement')
+    assert service._session()['status'] == 'working'
