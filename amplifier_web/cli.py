@@ -55,6 +55,13 @@ def run_service_stop(data_dir: Path) -> None:
         deployment_service.command("stop", data_dir)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
         raise SystemExit(f"Service stop did not complete: {exc}") from None
+    if sys.platform == "win32":
+        try:
+            from . import windows_consumer_desktop as desktop, windows_consumer_paths as locations
+            root = locations.from_home(Path(data_dir))
+            desktop.close_tray(root)
+        except (OSError, ValueError, RuntimeError):
+            pass
 
 
 def _data_dir(value: str | None) -> Path:

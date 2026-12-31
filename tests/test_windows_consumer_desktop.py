@@ -1254,6 +1254,31 @@ def test_launch_verifies_before_recycling_and_retries_foreground_after_headless_
     assert events == []
 
 
+def test_close_tray_uses_headless_close_without_full_verification(tmp_path, monkeypatch):
+    root = tmp_path / 'Amplifier'
+    root.mkdir()
+    calls = []
+
+    monkeypatch.setattr(desktop.sys, 'platform', 'linux')
+    assert desktop.close_tray(root) == []
+
+    monkeypatch.setattr(desktop.sys, 'platform', 'win32')
+    monkeypatch.setattr(desktop, 'installed', lambda r: None)
+    assert desktop.close_tray(root) == []
+
+    monkeypatch.setattr(desktop, 'installed', lambda r: {'entrypoint': 'Amplifier.exe'})
+    monkeypatch.setattr(desktop, 'verified', lambda *a, **kw: pytest.fail('close_tray must not hash payload files'))
+    monkeypatch.setattr(desktop, 'close_running', lambda r, **kw: calls.append((r, kw)) or [303])
+
+    assert desktop.close_tray(root) == [303]
+    assert len(calls) == 1
+    called_root, kwargs = calls[0]
+    assert called_root == root
+    assert kwargs['only_headless'] is True
+    assert kwargs['ignore_passive_overlays'] is True
+    assert kwargs['entrypoint'] == root / desktop.FOLDER / 'Amplifier.exe'
+
+
 @pytest.mark.skipif(desktop.sys.platform != 'win32', reason='native Win32 window enumeration check')
 def test_pids_with_visible_windows_distinguishes_real_hidden_and_visible_windows():
     import ctypes

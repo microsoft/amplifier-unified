@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import deque
 from contextlib import contextmanager
 import ctypes as C
 import errno
+import hashlib
 import io
 import json
 import os
@@ -30,6 +32,7 @@ RECOVERY_STOP = "task-recovery-stop.json"
 RESTART = "task-restart.json"
 RESTART_EXIT = 75
 LOG = "task-output.log"
+LAUNCHER_LOG = "task-launcher-output.log"
 FAILURE = "task-failure.json"
 # Error classes whose text is a FIXED sentence that this product wrote for the
 # owner. Do not add a class whose text can hold a path, an address or another
@@ -41,6 +44,7 @@ _OWNER_SENTENCES = {"WindowsServiceError", "TaskNotConfirmed", "HiddenConsoleErr
 _ADDRESS_IN_USE = "Another program is using the address or port that Amplifier saved for this app."
 _FAILURE_STAGES = {"task-state", "environment", "workspace", "desktop", "containment"}
 LOG_LIMIT = 128 * 1024
+LOG_ROTATIONS = 4
 _FIELDS = {"schema", "registration", "run", "pid", "created", "image", "phase"}
 _PHASES = {"starting", "listening", "stopping", "stopped", "failed"}
 
@@ -644,14 +648,103 @@ class Runner:
         app.cleanup_ctx.append(lifetime)
 
 
+def rotated_log_name(name: str, index: int) -> str:
+    """Return the bounded rotated sibling filename (e.g. task-output.1.log)."""
+    if type(index) is not int or not 1 <= index <= LOG_ROTATIONS:
+        raise ValueError("Invalid rotated log index.")
+    stem, dot, ext = name.rpartition(".")
+    if not dot or not stem or not ext:
+        return f"{name}.{index}"
+    return f"{stem}.{index}.{ext}"
+
+
+def _split_utf8(data: bytes | bytearray, limit: int) -> tuple[bytes, bytearray]:
+    """Split `data` into a prefix of at most `limit` bytes without cutting a UTF-8 sequence."""
+    if len(data) <= limit:
+        return bytes(data), bytearray()
+    cut = limit
+    back = 0
+    while cut > 0 and back < 3 and (data[cut] & 0xC0) == 0x80:
+        cut -= 1
+        back += 1
+    if cut == 0:
+        cut = limit
+    return bytes(data[:cut]), bytearray(data[cut:])
+
+
+def _push_rotated_chunks(
+    pinned,
+    name: str,
+    chunks: list[bytes] | tuple[bytes, ...],
+    *,
+    limit: int = LOG_LIMIT,
+    max_backups: int = LOG_ROTATIONS,
+) -> bool:
+    """Compact existing .1..N backups with non-empty `chunks` (oldest to newest) as .k..1.
+
+    Uses only the existing PinnedDirectory private-file boundary (read_private,
+    publish_private(replace=True), and remove_private). Never shifts backups for
+    empty content and never leaves stale duplicates when an intermediate backup
+    slot was missing.
+    """
+    non_empty = [chunk[:limit] for chunk in chunks if chunk]
+    if not non_empty or max_backups < 1:
+        return False
+    slot_bytes: dict[int, bytes] = {}
+    reader = getattr(pinned, "read_private", None)
+    if callable(reader):
+        for index in range(1, max_backups + 1):
+            try:
+                slot_bytes[index] = reader(rotated_log_name(name, index), limit=limit)
+            except FileNotFoundError:
+                continue
+    existing_oldest_first = [slot_bytes[i] for i in range(max_backups, 0, -1) if slot_bytes.get(i)]
+    final_newest_first = list(reversed((existing_oldest_first + non_empty)[-max_backups:]))
+    for index, chunk in enumerate(final_newest_first, start=1):
+        if slot_bytes.get(index) != chunk:
+            pinned.publish_private(rotated_log_name(name, index), chunk, replace=True)
+    remover = getattr(pinned, "remove_private", None)
+    if callable(remover):
+        for index in range(len(final_newest_first) + 1, max_backups + 1):
+            if index in slot_bytes:
+                remover(rotated_log_name(name, index), hashlib.sha256(slot_bytes[index]).hexdigest())
+    return True
+
+
+def rotate_private_log(
+    pinned,
+    name: str,
+    *,
+    limit: int = LOG_LIMIT,
+    max_backups: int = LOG_ROTATIONS,
+) -> bool:
+    """Preserve a non-empty existing private log into bounded .1..N backups before replacing it.
+
+    An absent or empty current log leaves existing backups untouched so a
+    crash-looping startup cannot erase earlier diagnostics.
+    """
+    reader = getattr(pinned, "read_private", None)
+    if not callable(reader) or max_backups < 1:
+        return False
+    try:
+        current = reader(name, limit=limit)
+    except FileNotFoundError:
+        return False
+    if not current:
+        return False
+    return _push_rotated_chunks(pinned, name, (current,), limit=limit, max_backups=max_backups)
+
+
 class PrivateLog(io.TextIOBase):
-    """A private 128 KiB UTF-8 tail with at most one snapshot per second."""
+    """A private rotating UTF-8 log (128 KiB segments, bounded backups, coalesced writes)."""
     def __init__(self, spec):
         self.spec = spec
         self._tail = bytearray()
+        self._pending: deque[bytes] = deque(maxlen=LOG_ROTATIONS)
         self._lock = threading.RLock()
         self._last = 0.0
         self._dirty = True
+        self._initialized = False
         self.flush(force=True)
 
     @property
@@ -666,11 +759,24 @@ class PrivateLog(io.TextIOBase):
             raise TypeError("Task logs require text.")
         encoded = text.encode("utf-8", errors="replace")
         with self._lock:
-            self._tail.extend(encoded[-LOG_LIMIT:])
-            if len(self._tail) > LOG_LIMIT:
-                del self._tail[:-LOG_LIMIT]
-            self._dirty = True
-            self.flush()
+            if encoded:
+                cap = LOG_LIMIT * (LOG_ROTATIONS + 1)
+                if len(encoded) > cap:
+                    start = len(encoded) - cap
+                    skip = 0
+                    while start < len(encoded) and skip < 3 and (encoded[start] & 0xC0) == 0x80:
+                        start += 1
+                        skip += 1
+                    encoded = encoded[start:]
+                    self._tail.clear()
+                    self._pending.clear()
+                self._tail.extend(encoded)
+                while len(self._tail) > LOG_LIMIT:
+                    chunk, self._tail = _split_utf8(self._tail, LOG_LIMIT)
+                    if chunk:
+                        self._pending.append(chunk)
+                self._dirty = True
+                self.flush()
         return len(text)
 
     def flush(self, *, force=False):
@@ -682,8 +788,15 @@ class PrivateLog(io.TextIOBase):
                 return
             from .windows_files import directory
             root = _root(self.spec)
+            pending = list(self._pending)
             with directory(root / "config/services", owned_root=root, create=True) as pinned:
+                if not self._initialized:
+                    rotate_private_log(pinned, LOG, limit=LOG_LIMIT, max_backups=LOG_ROTATIONS)
+                    self._initialized = True
+                if pending:
+                    _push_rotated_chunks(pinned, LOG, pending, limit=LOG_LIMIT, max_backups=LOG_ROTATIONS)
                 pinned.publish_private(LOG, bytes(self._tail), replace=True)
+            self._pending.clear()
             self._last, self._dirty = now, False
 
     def close(self):
@@ -692,8 +805,24 @@ class PrivateLog(io.TextIOBase):
         super().close()
 
 
-def read_log(spec):
+def read_log(spec, *, include_rotated=True):
     from .windows_files import directory
     root = _root(spec)
     with directory(root / "config/services", owned_root=root, create=False) as pinned:
-        return pinned.read_private(LOG, limit=LOG_LIMIT).decode("utf-8", errors="replace")
+        chunks = []
+        if include_rotated:
+            for index in range(LOG_ROTATIONS, 0, -1):
+                try:
+                    raw = pinned.read_private(rotated_log_name(LOG, index), limit=LOG_LIMIT)
+                except FileNotFoundError:
+                    continue
+                if raw:
+                    chunks.append(raw)
+        try:
+            current = pinned.read_private(LOG, limit=LOG_LIMIT)
+        except FileNotFoundError:
+            if not chunks:
+                raise
+        else:
+            chunks.append(current)
+        return b"".join(chunks).decode("utf-8", errors="replace")

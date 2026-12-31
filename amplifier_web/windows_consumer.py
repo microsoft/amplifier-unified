@@ -798,9 +798,11 @@ async def _uninstall(root):
                     # the app stops. Remove the entries only when the task is gone.
                     with shell.removal(root, progress=mark) as finish:
                         uninstall(locations.home(root), progress=mark)
+                        _close_desktop_tray(root)
                         result = finish()
                 else:
                     uninstall(locations.home(root), progress=mark)
+                    _close_desktop_tray(root)
                     result = {}
                 from .windows_cli_path import remove as remove_cli_path
                 remove_cli_path(locations.home(root))
@@ -902,9 +904,12 @@ async def _delete(root, certificate, *, resumed):
             earlier[0] = True
 
     def remove():
+        def stop_service_and_tray():
+            uninstall(locations.home(root), progress=mark)
+            _close_desktop_tray(root)
         try:
             return windows_uninstall.remove(
-                root, progress=mark, stop=lambda: uninstall(locations.home(root), progress=mark),
+                root, progress=mark, stop=stop_service_and_tray,
                 certificate=lambda: _forget_root(certificate))
         except windows_uninstall.Busy as busy:
             raise Refused("busy", busy) from None
@@ -953,6 +958,15 @@ async def _delete(root, certificate, *, resumed):
             "afterExit": started, "programLeft": last["left"] if last else None}
 
 
+def _close_desktop_tray(root):
+    """Best-effort close of this installation's headless tray app after stopping the service."""
+    try:
+        from . import windows_consumer_desktop as desktop
+        return desktop.close_tray(root)
+    except (OSError, ValueError, RuntimeError):
+        return []
+
+
 async def maintenance(root, operation):
     """Status, Stop and Uninstall from the Start menu or the Apps list.
 
@@ -990,6 +1004,7 @@ async def maintenance(root, operation):
         if not owner_notice("Stop Amplifier's background app?", confirm=True):
             return {"ok": True, "cancelled": True}
         await asyncio.to_thread(command, "stop", locations.home(checked))
+        await asyncio.to_thread(_close_desktop_tray, checked)
         return {"ok": True, "operation": operation, "userDataRetained": True,
                 "installationFilesRetained": True}
     except Unfinished:

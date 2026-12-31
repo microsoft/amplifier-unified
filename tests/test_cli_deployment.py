@@ -581,3 +581,33 @@ def test_cli_main_service_stop_uses_shared_helper_and_rejects_replace(tmp_path, 
     monkeypatch.setattr(sys, "argv", ["amplifier", "--data-dir", str(tmp_path), "service", "stop"])
     with pytest.raises(SystemExit, match="Service stop did not complete: stop refused"):
         cli.main()
+
+
+def test_run_service_stop_closes_headless_tray_on_windows_consumer_root(tmp_path, monkeypatch):
+    from amplifier_web import deployment_service, windows_consumer_desktop as desktop
+    root = tmp_path / "Amplifier"
+    home = root / "app"
+    home.mkdir(parents=True)
+    events = []
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(deployment_service, "command", lambda name, data_dir: events.append(("service", name, Path(data_dir))))
+    monkeypatch.setattr(desktop, "close_tray", lambda actual_root: events.append(("tray", Path(actual_root))) or [101])
+
+    cli.run_service_stop(home)
+    assert events == [("service", "stop", home), ("tray", root)]
+
+    # Non-consumer data_dir (not named 'app') still stops the service cleanly without touching tray.
+    events.clear()
+    other = tmp_path / "custom-data"
+    other.mkdir()
+    cli.run_service_stop(other)
+    assert events == [("service", "stop", other)]
+
+    # Service stop failure skips tray close.
+    events.clear()
+    def refuse(name, data_dir):
+        raise RuntimeError("busy")
+    monkeypatch.setattr(deployment_service, "command", refuse)
+    with pytest.raises(SystemExit, match="Service stop did not complete: busy"):
+        cli.run_service_stop(home)
+    assert events == []
