@@ -673,13 +673,16 @@ async def _require_launcher_reads(manager, candidate, record):
     """Refuse a payload that the on-disk launcher cannot read before it is offered.
 
     "Waiting for work" promises an install (#3230). True means that the launcher
-    read this payload. False means that no launcher could be resolved to ask.
+    read this payload. False means that it was not asked here.
     """
     from .consumer_updates import running_runtime
+    packaged = await asyncio.to_thread(running_runtime, manager.home) is not None
+    if not packaged and (record.get('consumerBundle') or {}).get('kind') != 'composed':
+        return False  # Staging needs no uv discovery; activation must still ask.
     try:
         bootstrap = await _stable_bootstrap(manager.home)
     except (OSError, RuntimeError, ValueError):
-        if await asyncio.to_thread(running_runtime, manager.home) is not None:
+        if packaged:
             raise
         return False  # Nothing was verified; activation must still ask.
     return await _bootstrap_can_promote(manager, bootstrap, candidate['prefix'],
