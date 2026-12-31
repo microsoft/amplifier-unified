@@ -28,7 +28,9 @@ try{
  await titleRow.getByRole('button',{name:'Details and actions for Plan a neighborhood garden',exact:true}).click();
  const dialog=page.getByRole('dialog',{name:'Details for Plan a neighborhood garden',exact:true});
  await expect(dialog.getByText('Preview from the first message. Rename this chat to give it a permanent name.',{exact:true})).toBeVisible();
- await expect(dialog.getByText(ready.sessionId,{exact:true})).toBeVisible();
+ // Chat details identify the chat through its session link, which carries the exact ID.
+ await expect(dialog.locator('[data-session-link] code')).toBeVisible();
+ await expect(dialog.locator('[data-session-link] code')).toHaveText(new RegExp('^amplifier://sessions/[^/]+/'+ready.sessionId+'$'));
  await dialog.getByRole('button',{name:'Rename Plan a neighborhood garden',exact:true}).click();
  await page.getByRole('button',{name:'Auto name now',exact:true}).click();
  await expect(page.getByRole('textbox',{name:/New name for/})).toHaveValue('Neighborhood garden plan');

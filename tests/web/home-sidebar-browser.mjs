@@ -126,12 +126,19 @@ try{
  const pinnedRow=sidebar.locator(`[data-sidebar-section=pinned] [data-session-id="${pinTarget.id}"]`);
  await pinnedRow.hover();
  await pinnedRow.getByRole('button',{name:/Details and actions/}).click();await expect(details).toBeVisible();
- assert.deepEqual(await details.locator('code').allTextContents(),['alpha-198',pinTarget.workspace]);
- assert.ok(await details.evaluate(node=>[...node.querySelectorAll('.a-navigation-copy,dl')].findIndex(n=>n.textContent.includes('Session ID'))<[...node.querySelectorAll('.a-navigation-copy,dl')].findIndex(n=>n.textContent.startsWith('Workspace'))));
+ // The machine segment of a session link is the serving host's own name.
+ const [pinnedLink,...pinnedRest]=await details.locator('code').allTextContents();
+ assert.match(pinnedLink,/^amplifier:\/\/sessions\/[^/]+\/alpha-198$/);
+ assert.deepEqual(pinnedRest,[pinTarget.workspace]);
+ assert.ok(await details.evaluate(node=>[...node.querySelectorAll('.a-navigation-copy,dl')].findIndex(n=>n.textContent.startsWith('Session link'))<[...node.querySelectorAll('.a-navigation-copy,dl')].findIndex(n=>n.textContent.startsWith('Workspace'))));
+ assert.ok(await details.evaluate(node=>[...node.querySelectorAll('.a-navigation-copy,dl')].some(n=>n.textContent.startsWith('Session link'))),'Chat details keep the session identity block');
  await expect(details).not.toContainText('Discovered in');await expect(details.getByRole('button',{name:/^Move .* (up|down)$/})).toHaveCount(0);
  await page.context().grantPermissions(['clipboard-read','clipboard-write']);
- await details.getByRole('button',{name:'Copy session id',exact:true}).click();
- assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),'alpha-198');
+ await details.getByRole('button',{name:'Copy session link',exact:true}).click();
+ await expect.poll(()=>page.evaluate(()=>navigator.clipboard.readText())).toBe(pinnedLink);
+ await details.locator('summary').filter({hasText:/^Copy$/}).click();
+ await details.getByRole('button',{name:'Copy session ID',exact:true}).click();
+ await expect.poll(()=>page.evaluate(()=>navigator.clipboard.readText())).toBe('alpha-198');
  await page.screenshot({path:join(output,'compact-pinned-flyout.png')});await page.keyboard.press('Escape');
  await expect(pinnedRow.getByRole('button',{name:/Details and actions/})).toBeFocused();
  if(!originalPins.includes(pinTarget.id))await act('session.pin',{id:pinTarget.id,pinned:false});

@@ -35,7 +35,11 @@ try{
  await expect(panel).not.toContainText('Error type: str');
  await expect(panel).not.toContainText('Conversation usage');
  await expect(panel).not.toContainText('recovery copy');
- await expect(panel.getByText(alpha,{exact:true})).toBeVisible();
+ // The panel names the chat through its session link, which carries the exact identity.
+ const sessionLink=panel.locator('[data-session-link] code');
+ await expect(sessionLink).toBeVisible();
+ await expect(sessionLink).toHaveText(new RegExp('^amplifier://sessions/[^/]+/'+alpha+'$'));
+ await expect(panel.getByRole('button',{name:'Copy session link',exact:true})).toBeVisible();
  await expect(panel.getByText('Saved worker message',{exact:true})).not.toBeVisible();
  await panel.getByText('Technical details',{exact:true}).click();
  await expect(panel.getByText('Saved worker message',{exact:true})).toBeVisible();
