@@ -514,8 +514,9 @@ async def test_real_tool_exec_uses_same_live_writer_and_inner_receipts(tmp_path,
                     ToolCall(id=f'parent-{calls}', name='tool_exec', arguments={'code': code}),
                     tools, coordinator.hooks, None, coordinator)
             parent = json.loads(result[2])
-            assert parent['success'] is success, parent
-            nested = parent['output']['calls']
+            assert result.success is success, parent
+            assert parent['status'] == ('completed' if success else 'failed'), parent
+            nested = parent['calls']
             assert len(nested) == 1 and nested[0]['success'] is success, parent
             assert nested[0]['status'] == ('completed' if success else 'failed'), parent
             return parent

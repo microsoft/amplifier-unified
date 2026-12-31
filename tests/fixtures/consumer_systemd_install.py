@@ -1646,7 +1646,9 @@ class InstalledMaintenance(InstalledJourney):
                 files[relative] = proof_api().digest(proof_api().read(path))
         from amplifier_web.notifications import Notifications, PRESENTATION_DEFAULTS
         notification = Notifications(self.host.home).read()
-        notification = {key: item for key, item in notification.items() if key not in PRESENTATION_DEFAULTS}
+        # previewMode is the saved form of the preview switch, so Reset owns it too.
+        notification = {key: item for key, item in notification.items()
+                        if key not in PRESENTATION_DEFAULTS and key != 'previewMode'}
         with closing(self.host.database()) as db:
             client_rows = db.execute('SELECT id,value FROM client_views LIMIT 101').fetchall()
             shell_rows = db.execute("SELECT kind,id,value FROM shell_records WHERE kind NOT IN ('change','command') LIMIT 1001").fetchall()
@@ -1787,7 +1789,8 @@ class InstalledMaintenance(InstalledJourney):
         after = self.preferences(step)
         expected = {**DEFAULTS, 'executionVisibility': {'step': True, 'turn': True, 'conversation': True}}
         if (after['appearance']['values'] != expected
-                or any(after['notifications'].get(key) != value for key, value in PRESENTATION_DEFAULTS.items())):
+                or any(after['notifications'].get(key) != value for key, value in PRESENTATION_DEFAULTS.items())
+                or after['notifications'].get('previewMode') != 'minimal'):
             raise ValueError('The two named preference owners did not reach their actual defaults')
         return after
 
