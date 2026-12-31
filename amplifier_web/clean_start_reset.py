@@ -433,6 +433,9 @@ async def _reset(manager, args, command_id, source):
             started = True
             SetupManager(service.data_dir, store=manager.settings).clean_start(before['shared'])
             notifications = manager.notifications.clean_start(before['preferences']['notifications'])
+            reconcile = getattr(service, 'reconcile_notification_poller', None)
+            if callable(reconcile):
+                reconcile()
             if before['tools'] is not None:
                 service.smart_tools.clean_start(before['tools'])
             if before['links'] is not None:

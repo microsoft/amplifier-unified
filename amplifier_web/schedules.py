@@ -553,7 +553,19 @@ class Schedules:
                 schedule.update(status='completed' if run['phase'] == 'completed' else 'needs_review', reviewReason=None if run['phase'] == 'completed' else 'The last scheduled run did not complete successfully.', revision=schedule['revision'] + 1)
                 self.store.put(schedule)
         if notify and self.app.management:
-            self.app._task(self.app.management.notifications.send(copy.deepcopy(session), {'generation_id': run['id'], 'text': text}))
+            notifications = getattr(self.app.management, 'notifications', None)
+            if callable(getattr(notifications, 'dispatch', None)):
+                from .notifications import NotificationEvent
+                self.app._task(self.app._notify_event(NotificationEvent(
+                    kind='failed' if failure else 'completed',
+                    event_id=f"schedule:{run['id']}",
+                    session_id=session.get('id'),
+                    title=session.get('title') or 'Amplifier',
+                    summary=None if failure else text,
+                    urgent=bool(failure),
+                )))
+            elif notifications is not None:
+                self.app._task(notifications.send(copy.deepcopy(session), {'generation_id': run['id'], 'text': text}))
 
     def _save_notice(self, sid, identity, text):
         notices = self.app.state.get('scheduleNotifications', [])

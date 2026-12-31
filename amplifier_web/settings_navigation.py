@@ -333,7 +333,18 @@ _FALLBACK_PAGE_ACTIONS = {
     'smart-tools': (['smartTools.catalog'], ['smartTools.configure']),
     'voice': (['voice.configuration'], ['voice.configure']),
     'appearance': (['appearance.preferences.read'], ['appearance.preferences.update', 'appearance.preferences.select']),
-    'notifications': (['notifications.get'], ['notifications.save', 'notifications.test']),
+    'notifications': (
+        ['notifications.get', 'notifications.status'],
+        [
+            'notifications.save',
+            'notifications.configure',
+            'notifications.test',
+            'notifications.telegram.pairStart',
+            'notifications.telegram.pairPoll',
+            'notifications.telegram.pairCancel',
+            'notifications.telegram.approvePairing',
+        ],
+    ),
     'history': ([], ['history.importFile', 'history.cleanup']),
     'storage': (['storage.cleanup.read', 'storage.cleanup.preview'], ['storage.cleanup.save', 'storage.cleanup.run']),
     'updates': (['updates.check', 'updates.diagnostics'], ['updates.install']),
@@ -473,14 +484,17 @@ def _notification_delivery_entry(notifications=None):
         'breadcrumbs': [*base_crumbs, label],
         'pageId': 'notifications',
         'scope': 'app',
-        'keywords': ['telegram', 'bot token', 'chat id', 'quiet hours', 'do not disturb', 'test notification'],
-        'readActions': ['notifications.get'],
-        'writeActions': ['notifications.save', 'notifications.test'],
+        'keywords': ['telegram', 'bot token', 'chat id', 'quiet hours', 'do not disturb', 'test notification', 'two-way', 'pairing'],
+        'readActions': ['notifications.get', 'notifications.status'],
+        'writeActions': ['notifications.save', 'notifications.configure', 'notifications.test'],
         'guidance': (
-            'There is no Settings control for these yet. notifications.save patch: telegramEnabled, '
-            'telegramBotToken, telegramChatId, quietHoursEnabled, quietHoursStart, quietHoursEnd, '
-            'quietHoursTimezone. notifications.test sends a test message. Telegram is outbound only. '
-            'Credentials are write-only and never read back.'
+            'There is no Settings control in the client for Telegram, quiet hours, or delivery test yet. '
+            'Use notifications.status/notifications.get to inspect and notifications.configure/notifications.save '
+            'for non-secret preferences (triggers, quietHours, previewMode, channel switches). '
+            'notifications.test sends a test message even during quiet hours. '
+            'Credentials (botToken, token, topic) are write-only in private keys.env via browser POST /api/notifications/credentials '
+            'and chatId is write-only and never read back; '
+            'routing targets, Telegram owner pairing, and opt-in two-way reply controls require a human UI session.'
         ),
     }
     if notifications:
@@ -520,7 +534,22 @@ def _fallback_entries():
         ('plan-location', 'Plan location', 'appearance', 'device', ['appearance.preferences.read'], ['appearance.preferences.update']),
         ('reasoning-effort', 'Reasoning effort', 'ai-connections', 'app', ['providers.list'], ['providers.save']),
         ('automatic-cleanup', 'Automatic cleanup', 'storage', 'app', ['storage.cleanup.read'], ['storage.cleanup.save']),
-        ('phone-notifications', 'Phone notifications', 'notifications', 'app', ['notifications.get'], ['notifications.save', 'notifications.test']),
+        (
+            'phone-notifications',
+            'Phone notifications',
+            'notifications',
+            'app',
+            ['notifications.get', 'notifications.status'],
+            [
+                'notifications.save',
+                'notifications.configure',
+                'notifications.test',
+                'notifications.telegram.pairStart',
+                'notifications.telegram.pairPoll',
+                'notifications.telegram.pairCancel',
+                'notifications.telegram.approvePairing',
+            ],
+        ),
         ('pinned-workspaces', 'Pinned workspaces', 'workspaces', 'device', ['locations.list'], ['view.update']),
         ('sign-in-password', 'Set or change the password', 'remote-sign-in', 'app', [], []),
     ):
