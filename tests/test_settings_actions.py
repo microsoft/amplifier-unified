@@ -9,6 +9,7 @@ import pytest
 
 from amplifier_web.service import AppError
 from test_agent_canvas_scope import app, caller, command
+from client_records import without_activity_clock
 
 
 async def test_settings_catalog_is_single_passive_call(app, monkeypatch):
@@ -236,7 +237,7 @@ async def test_select_queues_exact_read_only_owner_and_replays_once(settings_app
     draft = view['aiConnectionEditor'] if owner == 'global' else view['configurationDrafts']['workspace:' + workspace_id]['aiConnectionEditor']
     assert draft['module'] == 'provider-openai' and draft['credentialMode'] == 'auto'
     assert draft['scope'] == scope and draft['initializeRouting'] is False
-    assert app.clients.records['other'] == other
+    assert without_activity_clock(app.clients.records['other']) == without_activity_clock(other)
     revision, identity = app.state['revision'], draft['id']
     again = await agent(app, 'settings.connection.select',
         {'module': 'provider-openai', 'scope': scope, 'configurationTarget': target}, 'select-openai')
@@ -448,7 +449,7 @@ async def test_global_canvas_settings_returns_from_workspace_browsing_without_re
     assert record['canvas']['kind'] == 'settings' and record['canvas']['open']
     assert (record['selectedSessionId'], record['selectedWorkspaceId']) == selected
     assert caller_view(app)['configurationDrafts'] == workspace_drafts
-    assert app.clients.records['other'] == other
+    assert without_activity_clock(app.clients.records['other']) == without_activity_clock(other)
     assert not app.settings_test_checks
 
 

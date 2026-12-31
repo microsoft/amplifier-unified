@@ -9,6 +9,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+from client_records import without_activity_clock
 
 
 @pytest.mark.parametrize("wrong", ["uid", "home", "namespace", "interfaces"])
@@ -3108,7 +3109,8 @@ async def test_retained_scoped_http_detail_covers_check_wait_cancel_and_both_ack
         # Start from an observed client, as the retained installation already
         # has. Its first ordinary frame initializes an attachment-draft slot.
         assert (service.state['settings'], service.state['view']) == before[:2]
-        assert all(service.clients.records[proof.client][key] == value for key, value in before[2].items())
+        assert all(service.clients.records[proof.client][key] == value
+                   for key, value in without_activity_clock(before[2]).items())
         before = copy.deepcopy((service.state['settings'], service.state['view'], service.clients.records[proof.client]))
         # Reproduce a busy startup without making its local ready-file witness
         # depend on any HTTP frame. Protected settings/view likewise need no
@@ -3173,7 +3175,9 @@ async def test_retained_scoped_http_detail_covers_check_wait_cancel_and_both_ack
         proof.read_only = True
         stable = (await required_state())['updates']
         assert settled({**health, 'instanceId': 'stable45'}, stable, stage, installed, operation, None)
-        assert copy.deepcopy((service.state['settings'], service.state['view'], service.clients.records[proof.client])) == before
+        assert (service.state['settings'], service.state['view'],
+                without_activity_clock(service.clients.records[proof.client])) == (
+                    *before[:2], without_activity_clock(before[2]))
         assert all(parse_qs(urlsplit(path).query)['clientId'] == [proof.client] for path in calls)
         assert any(any('$statePath' in json.dumps(row['value']) for row in page.get('items', [])) for page in pages)
         assert not any(any(word in path for word in ('releaseNotes', 'diagnostics', 'qualification', 'workers')) for path in calls)

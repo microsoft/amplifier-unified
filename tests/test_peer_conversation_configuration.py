@@ -388,7 +388,7 @@ def test_retained_malformed_settings_repair_keeps_claims_and_transaction(tmp_pat
     db = sqlite3.connect(tmp_path / 'repair.sqlite3')
     try:
         db.execute('CREATE TABLE state_records(kind TEXT,id TEXT,value TEXT,PRIMARY KEY(kind,id))')
-        service = SimpleNamespace(db=db, state={'sessions': []})
+        service = SimpleNamespace(db=db, state={'sessions': []}, data_dir=tmp_path)
         PromptSuggestions(service)
         if legacy_trigger:
             # Retain the exact prior legacy tables/trigger to exercise the

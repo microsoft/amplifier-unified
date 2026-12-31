@@ -203,8 +203,9 @@ async def test_shell_query_fence_prepares_live_rows_once_and_observes_current_fa
 
 async def test_explicit_session_projection_retains_unscoped_hydration(service, monkeypatch):
     seen = []
-    def project(session_id):
+    def project(session_id, *, respect_http_context):
         assert service.directory._read_frame.get() is None
+        assert respect_http_context is True
         seen.append(session_id)
         return {'owner': session_id}
     monkeypatch.setattr(service, '_browser_state', project)
