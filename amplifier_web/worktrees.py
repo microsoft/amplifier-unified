@@ -54,6 +54,7 @@ class Worktrees:
         self._moving_paths = ()
         self._uncertain_paths = ()
         self._unverified_placements = set()
+        self._receipt_cache = {}
         self.recoverable = []
         saved_owners = {}
         for path in self.receipt_dir.glob('*.json'):
@@ -278,15 +279,36 @@ class Worktrees:
                         detail = 'Recovery confirmed placement in the originally requested target folder.'
             except (OSError, ValueError, KeyError):
                 pass
-        return {**record, 'displayState': state, 'detail': detail,
-            'waitingFor': record.get('waitingFor', []) if record['phase'] == 'pending' else []}
+        from .session_projection import compact_worktree_handoff
+        projected = compact_worktree_handoff(record)
+        return {**projected, 'displayState': state, 'detail': detail,
+            'waitingFor': projected.get('waitingFor', []) if projected['phase'] == 'pending' else []}
+
+    def _load_receipt_file(self, path):
+        from .session_projection import compact_worktree_handoff
+        st = path.stat()
+        sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+        cached = self._receipt_cache.get(path.name)
+        if cached is not None and cached[0] == sig:
+            return copy.deepcopy(cached[1])
+        parsed = compact_worktree_handoff(json.loads(path.read_text()))
+        self._receipt_cache[path.name] = (sig, parsed)
+        return copy.deepcopy(parsed)
+
+    def _all_receipts(self):
+        paths = sorted(self.receipt_dir.glob('*.json'))
+        present = {path.name for path in paths}
+        for stale in list(self._receipt_cache):
+            if stale not in present:
+                self._receipt_cache.pop(stale, None)
+        return [self._load_receipt_file(path) for path in paths]
 
     def receipts(self, sid):
-        records = [json.loads(path.read_text()) for path in sorted(self.receipt_dir.glob('*.json'))]
-        return [self.display(record) for record in records if sid is None or record['sessionId'] == sid]
+        return [self.display(record) for record in self._all_receipts() if sid is None or record['sessionId'] == sid]
     def save(self, record):
         record.update(self.display(record))
         atomic(self.receipt_dir / (record['id'] + '.json'), record)
+        self._receipt_cache.pop(record['id'] + '.json', None)
     def read(self, sid, identity):
         try: uuid.UUID(identity)
         except (ValueError, TypeError): raise ValueError('Invalid handoff identity') from None
@@ -521,7 +543,7 @@ class Worktrees:
     def sync(self):
         records = self.git.records()
         self._refresh_uncertain_paths(records)
-        handoffs = [json.loads(path.read_text()) for path in sorted(self.receipt_dir.glob('*.json'))]
+        handoffs = self._all_receipts()
         by_session, by_handoff, unresolved = {}, {}, set()
         for record in records:
             by_session.setdefault(record.get('sessionId'), []).append(record)
@@ -700,7 +722,9 @@ class Worktrees:
                 if session.get('executionRevision', 0) != args['expectedExecutionRevision']: raise ValueError('The execution folder revision changed; inspect it again')
                 target = self.record(sid, args['id'])['path'] if args.get('id') else session['workspace']
                 target_binding = self.placement_binding(session, target, args.get('id'))
-            record = {'id': identity, 'sessionId': sid, 'signature': signature, 'revision': 1, 'phase': 'pending', 'executionHost': local_host_identity(), 'source': session.get('workingDirectory') or session['workspace'], 'target': target, 'historyHome': session['workspace'], 'executionRevision': session.get('executionRevision', 0), 'createdAt': time.time(), 'inputsReplayed': False, 'origin': origin, 'detail': 'Saving and releasing the old runtime before changing its execution folder.', 'preserved': {'messageIds': [m['id'] for m in session['messages']], 'taskId': session.get('task', {}).get('id') if session.get('task') else None}, 'reconciles': previous['id'] if previous else None, 'evidence': args.get('evidence')}
+            message_ids = [m['id'] for m in session['messages']]
+            preserved = {'messageCount': len(message_ids), 'messageDigest': digest(message_ids), 'taskId': session.get('task', {}).get('id') if session.get('task') else None}
+            record = {'id': identity, 'sessionId': sid, 'signature': signature, 'revision': 1, 'phase': 'pending', 'executionHost': local_host_identity(), 'source': session.get('workingDirectory') or session['workspace'], 'target': target, 'historyHome': session['workspace'], 'executionRevision': session.get('executionRevision', 0), 'createdAt': time.time(), 'inputsReplayed': False, 'origin': origin, 'detail': 'Saving and releasing the old runtime before changing its execution folder.', 'preserved': preserved, 'reconciles': previous['id'] if previous else None, 'evidence': args.get('evidence')}
             record['sourceBinding'] = self.placement_binding(session, record['source'], inherited=True)
             record['targetBinding'] = target_binding
             if previous:

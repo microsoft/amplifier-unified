@@ -16,14 +16,20 @@ def _task_presentation(task, sid):
     if not isinstance(task, dict):
         return task
     result = {key: value for key, value in task.items()
-              if key not in {'changes', 'goalState', 'originalObjective'}}
+              if key not in {'changes', 'goalState', 'originalObjective', 'correctionRevisions'}}
+    raw_change_count = task.get('changeCount')
+    has_change_count = type(raw_change_count) is int and raw_change_count >= 0
     if isinstance(task.get('changes'), list):
-        result['changeCount'] = len(task['changes'])
+        result['changeCount'] = (
+            max(raw_change_count, len(task['changes'])) if has_change_count else len(task['changes'])
+        )
+    elif has_change_count:
+        result['changeCount'] = raw_change_count
     identity, revision = task.get('id'), task.get('revision')
     if isinstance(identity, str) and identity:
         result['historyRef'] = {'action': 'task.history',
                                 'args': {'sessionId': sid, 'taskId': identity}}
-        original = isinstance(task.get('originalObjective'), str)
+        original = isinstance(task.get('originalObjective'), str) or task.get('originalObjectiveAvailable') is True
         result['originalObjectiveAvailable'] = original
         if original and type(revision) is int and revision > 0:
             result['originalObjectiveRef'] = {'action': 'task.detail', 'args': {
@@ -38,8 +44,15 @@ def _task_control_presentation(control, sid):
     result = {key: value for key, value in control.items() if key != 'history'}
     if 'task' in control:
         result['task'] = _task_presentation(control['task'], sid)
+    raw_history_count = control.get('historyCount')
+    has_history_count = type(raw_history_count) is int and raw_history_count >= 0
     if isinstance(control.get('history'), list):
-        result['historyCount'] = len(control['history'])
+        result['historyCount'] = (
+            max(raw_history_count, len(control['history'])) if has_history_count else len(control['history'])
+        )
+        result['historyRef'] = {'action': 'task.history', 'args': {'sessionId': sid}}
+    elif has_history_count:
+        result['historyCount'] = raw_history_count
         result['historyRef'] = {'action': 'task.history', 'args': {'sessionId': sid}}
     return result
 
