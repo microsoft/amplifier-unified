@@ -928,12 +928,9 @@ def _pristine_global(root, saved, name, value):
         return value.items() <= {"setupJourney": "welcome", "mode": "chat", "panel": None, "draft": "",
                                  "scheme": "system", "layout": "balanced", "navChatScope": "workspace"}.items()
     if name == "notificationSettings":
-        defaults = {"needsInput": False, "desktop": True, "preview": False, "completionBadge": False,
-                    "enabled": False, "server": "https://ntfy.sh", "telegramEnabled": False,
-                    "quietHoursEnabled": False, "quietHoursStart": "22:00", "quietHoursEnd": "07:00",
-                    "quietHoursTimezone": "", "topicConfigured": False, "tokenConfigured": False,
-                    "telegramBotTokenConfigured": False, "telegramChatIdConfigured": False}
-        return value.items() <= defaults.items()
+        from .notifications import Notifications
+        nowhere = Path(os.devnull)  # No saved file or credential: exactly what a new host publishes.
+        return value == Notifications(nowhere, shared_home=nowhere).public()
     if name == "settings":
         channels = {"recommended", saved.get("releaseChannel", "recommended")}
         updates = dict(value.get("updates", {}))
