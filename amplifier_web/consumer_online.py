@@ -567,7 +567,11 @@ def _occupied(args, found):
 
 
 def _rollback_fresh(python, destination, operation, folder):
-    """The guarded fresh-install rollback, run by the verified package, never the installed files."""
+    """The guarded fresh-install rollback, run by the verified package, never the installed files.
+
+    Only an operation this attempt created is removed. The destination is never
+    searched for one: what is saved there may be another installation's.
+    """
     def setup(name, request):
         _write_new(folder / name, {"schemaVersion": 1, **request})
         completed = subprocess.run([str(python), "-B", "-I", "-m", "amplifier_web.consumer_setup",
@@ -577,10 +581,9 @@ def _rollback_fresh(python, destination, operation, folder):
     try:
         if not os.path.lexists(destination):
             return {"status": "not-needed", "message": "Nothing was installed."}
-        operation = operation or setup("rollback-discover.json",
-                                       {"action": "discover", "destination": str(destination)}).get("operation")
         if not operation:
-            return {"status": "kept", "message": "Setup saved no operation to roll back. The files were kept."}
+            return {"status": "kept", "message": "Removal was not run: Setup did not return an operation "
+                                                 "that this attempt created. The files were kept."}
         result = setup("rollback.json", {"action": "rollback", "operation": operation})
         return {"status": "rolled-back" if result.get("status") == "rolled-back" else "kept",
                 "message": str(result.get("message", ""))[:500]}
@@ -707,7 +710,9 @@ def _install(args, target):
                 result = {**result, "failurePhase": "install"}
             if (getattr(args, "rollback_failed_install", False) and found.get("kind") == "fresh"
                     and result.get("status") not in {"ready", "installed"}):
-                result["rollback"] = _rollback_fresh(prepared["python"], destination, result.get("operation"), folder)
+                # An operation already saved when this plan was made belongs to an earlier attempt.
+                owned = result.get("operation") if result.get("operation") != planned.get("operation") else None
+                result["rollback"] = _rollback_fresh(prepared["python"], destination, owned, folder)
             if "completeHost" in selection:
                 return {**result, "channel": chosen, "completeHost": {
                     **{key: request[key] for key in ("version", "revision", "target")},

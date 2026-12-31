@@ -865,6 +865,39 @@ def test_setup_rolls_back_only_an_unfinished_fresh_install(
         assert result.get("rollback") == ({"status": "rolled-back", "message": "Removed."} if rolls_back else None)
 
 
+@pytest.mark.parametrize("returned, planned", [(False, False), (True, True)],
+                         ids=["competing-install", "earlier-operation"])
+def test_setup_never_rolls_back_an_operation_it_did_not_create(
+        bootstrap_inputs, monkeypatch, tmp_path, capsys, returned, planned):
+    from test_consumer_online import offered
+    other = {"id": "b" * 32, "root": str(tmp_path / "installed")}
+    kept = tmp_path / "installed" / "other-installation"
+
+    def backend(python, request, path):
+        if request["action"] != "install":
+            found = offered(request)
+            return {**found, "operation": other} if planned and request["action"] == "plan" else found
+        # Another installation saved its unfinished operation at the destination.
+        kept.parent.mkdir()
+        kept.write_text("theirs")
+        return {"schemaVersion": 1, "ok": False, "status": "failed", "message": "Check it again.",
+                **({"operation": other} if returned else {})}
+
+    def run(command, **options):
+        # Discovery would hand back the other operation, and rollback would remove it.
+        request = json.loads(Path(command[-1]).read_text())
+        if request["action"] == "rollback":
+            kept.unlink()
+        return subprocess.CompletedProcess(command, 0, json.dumps({"status": "rolled-back", "operation": other}))
+
+    monkeypatch.setattr(consumer_online, "_backend", backend)
+    monkeypatch.setattr(consumer_online.subprocess, "run", run)
+    consumer_online.main([*bootstrap_inputs, "--rollback-failed-install", "--yes"])
+    rollback = json.loads(capsys.readouterr().out)["rollback"]
+    assert kept.read_text() == "theirs"
+    assert rollback["status"] == "kept" and rollback["message"].startswith("Removal was not run")
+
+
 @pytest.mark.parametrize("appeared", [{"kind": "consumer"}, {"operation": {"id": "b" * 32, "root": "/x"}}],
                          ids=["installed", "unfinished"])
 def test_fresh_only_refuses_an_installation_which_appears_after_discovery(
